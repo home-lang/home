@@ -901,7 +901,7 @@ pub const JSON5Parser = struct {
     }
 };
 
-const identifier = @import("../js_parser/lexer/identifier.zig");
+const identifier = @import("js_identifiers");
 const std = @import("std");
 
 const bun = @import("bun");

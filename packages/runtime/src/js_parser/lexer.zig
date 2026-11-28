@@ -3403,7 +3403,7 @@ const InvalidEscapeSequenceFormatter = struct {
 const string = []const u8;
 
 const FeatureFlags = @import("../bun_core/feature_flags.zig");
-const JSIdentifier = @import("./lexer/identifier.zig");
+const JSIdentifier = @import("js_identifiers");
 const tables = @import("./lexer_tables.zig");
 
 const bun = @import("bun");

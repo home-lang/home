@@ -2277,6 +2277,7 @@ pub fn build(b: *std.Build) void {
     const home_rt_pkg = createPackage(b, "packages/runtime/src/home.zig", target, optimize, zig_test_framework);
     home_rt_pkg.addImport("home", home_rt_pkg);
     home_rt_pkg.addImport("bun", home_rt_pkg);
+    home_rt_pkg.addImport("js_identifiers", js_identifiers_pkg);
     home_test_pkg.addImport("home", home_rt_pkg);
     home_test_pkg.addImport("home_rt", home_rt_pkg);
     // JSC bring-up: the `ZigGeneratedClasses` module that `jsc/jsc.zig` imports

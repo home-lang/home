@@ -52,7 +52,7 @@ test {
     _ = @import("bun_alloc/NullableAllocator.zig");
     _ = @import("string/HashedString.zig");
     _ = @import("string/PathString.zig");
-    _ = @import("js_parser/lexer/identifier.zig");
+    _ = @import("js_identifiers");
     _ = @import("css/properties/svg.zig");
     _ = @import("ptr/weak_ptr.zig");
     // Phase 12.2 M1 (2026-05-19) — JSC bridge scaffold (opaques +
