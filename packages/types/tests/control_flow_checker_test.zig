@@ -2,6 +2,10 @@ const std = @import("std");
 const home = @import("home");
 
 fn checkSource(source: []const u8) !bool {
+    return checkSourceInMode(source, false);
+}
+
+fn checkSourceInMode(source: []const u8, kernel_mode: bool) !bool {
     const allocator = std.testing.allocator;
     var lexer = home.lexer.Lexer.init(allocator, source);
     var tokens = try lexer.tokenize();
@@ -25,8 +29,38 @@ fn checkSource(source: []const u8) !bool {
     defer program.deinit(allocator);
 
     var checker = home.types.TypeChecker.init(allocator, program);
+    checker.kernel_mode = kernel_mode;
     defer checker.deinit();
     return checker.check();
+}
+
+test "checker types direct freestanding MMIO and CPU calls" {
+    const source =
+        \\fn copy_register(address: u64): u32 {
+        \\    let value = arch_mmio_read32(address)
+        \\    arch_mmio_write32(address, value)
+        \\    barrier_full()
+        \\    return value
+        \\}
+    ;
+    try std.testing.expect(try checkSourceInMode(source, true));
+    try std.testing.expect(!try checkSource(source));
+
+    for ([_][]const u8{
+        "fn bad() { arch_mmio_write32(1) }",
+        "fn bad() { arch_mmio_write32(1, true) }",
+        "fn bad() { arch_mmio_write32(address: 1, value: 2) }",
+        "fn bad(): bool { return arch_mmio_read32(1) }",
+    }) |invalid| {
+        try std.testing.expect(!try checkSourceInMode(invalid, true));
+    }
+}
+
+test "declared functions keep precedence over freestanding primitives" {
+    try std.testing.expect(try checkSourceInMode(
+        \\fn arch_mmio_read32(): bool { return true }
+        \\fn answer(): bool { return arch_mmio_read32() }
+    , true));
 }
 
 fn checkSourceWithImportsAtPath(source: []const u8, source_path: []const u8) !bool {

@@ -929,6 +929,76 @@ pub const TypeError = error{
     DivisionByZero,
 } || std.mem.Allocator.Error;
 
+fn kernelIntrinsic(comptime params: []const Type, comptime result: Type) Type {
+    return .{ .Function = .{ .params = params, .return_type = &result } };
+}
+
+// Signatures for the direct calls lowered by HomeKernelCodegen.generateIntrinsic.
+const kernel_intrinsic_types = std.StaticStringMap(Type).initComptime(.{
+    .{ "outb", kernelIntrinsic(&.{.U16, .U8}, .Void) },
+    .{ "outw", kernelIntrinsic(&.{.U16, .U16}, .Void) },
+    .{ "outl", kernelIntrinsic(&.{.U16, .U32}, .Void) },
+    .{ "inb", kernelIntrinsic(&.{.U16}, .U8) },
+    .{ "inw", kernelIntrinsic(&.{.U16}, .U16) },
+    .{ "inl", kernelIntrinsic(&.{.U16}, .U32) },
+    .{ "arch_halt", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_disable_interrupts", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_enable_interrupts", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_nop", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_spin_hint", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_wait_event", kernelIntrinsic(&.{}, .Void) },
+    .{ "hlt", kernelIntrinsic(&.{}, .Void) },
+    .{ "cli", kernelIntrinsic(&.{}, .Void) },
+    .{ "sti", kernelIntrinsic(&.{}, .Void) },
+    .{ "nop", kernelIntrinsic(&.{}, .Void) },
+    .{ "pause", kernelIntrinsic(&.{}, .Void) },
+    .{ "cpu_halt", kernelIntrinsic(&.{}, .Void) },
+    .{ "cpu_disable_interrupts", kernelIntrinsic(&.{}, .Void) },
+    .{ "cpu_enable_interrupts", kernelIntrinsic(&.{}, .Void) },
+    .{ "cpu_nop", kernelIntrinsic(&.{}, .Void) },
+    .{ "cpu_spin_hint", kernelIntrinsic(&.{}, .Void) },
+    .{ "mfence", kernelIntrinsic(&.{}, .Void) },
+    .{ "barrier_full", kernelIntrinsic(&.{}, .Void) },
+    .{ "barrier_loads", kernelIntrinsic(&.{}, .Void) },
+    .{ "barrier_stores", kernelIntrinsic(&.{}, .Void) },
+    .{ "barrier_sync", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_compiler_barrier", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_memory_barrier", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_allow_user_access", kernelIntrinsic(&.{}, .Void) },
+    .{ "arch_forbid_user_access", kernelIntrinsic(&.{}, .Void) },
+    .{ "mmio_read8", kernelIntrinsic(&.{.U64}, .U8) },
+    .{ "mmio_write8", kernelIntrinsic(&.{.U64, .U8}, .Void) },
+    .{ "arch_mmio_read8", kernelIntrinsic(&.{.U64}, .U8) },
+    .{ "arch_mmio_write8", kernelIntrinsic(&.{.U64, .U8}, .Void) },
+    .{ "mmio_read16", kernelIntrinsic(&.{.U64}, .U16) },
+    .{ "mmio_write16", kernelIntrinsic(&.{.U64, .U16}, .Void) },
+    .{ "arch_mmio_read16", kernelIntrinsic(&.{.U64}, .U16) },
+    .{ "arch_mmio_write16", kernelIntrinsic(&.{.U64, .U16}, .Void) },
+    .{ "mmio_read32", kernelIntrinsic(&.{.U64}, .U32) },
+    .{ "mmio_write32", kernelIntrinsic(&.{.U64, .U32}, .Void) },
+    .{ "arch_mmio_read32", kernelIntrinsic(&.{.U64}, .U32) },
+    .{ "arch_mmio_write32", kernelIntrinsic(&.{.U64, .U32}, .Void) },
+    .{ "mmio_read64", kernelIntrinsic(&.{.U64}, .U64) },
+    .{ "mmio_write64", kernelIntrinsic(&.{.U64, .U64}, .Void) },
+    .{ "arch_mmio_read64", kernelIntrinsic(&.{.U64}, .U64) },
+    .{ "arch_mmio_write64", kernelIntrinsic(&.{.U64, .U64}, .Void) },
+    .{ "arch_save_interrupts", kernelIntrinsic(&.{}, .U64) },
+    .{ "arch_read_timestamp", kernelIntrinsic(&.{}, .U64) },
+    .{ "arch_read_stack_pointer", kernelIntrinsic(&.{}, .U64) },
+    .{ "arch_user_access_allowed", kernelIntrinsic(&.{}, .U64) },
+    .{ "arch_restore_interrupts", kernelIntrinsic(&.{.U64}, .Void) },
+    .{ "arch_write_stack_pointer", kernelIntrinsic(&.{.U64}, .Void) },
+    .{ "arch_invalidate_tlb_page", kernelIntrinsic(&.{.U64}, .Void) },
+    .{ "arch_read_sysreg", kernelIntrinsic(&.{.String}, .U64) },
+    .{ "arch_write_sysreg", kernelIntrinsic(&.{.String, .U64}, .Void) },
+    .{ "arch_atomic_add64", kernelIntrinsic(&.{.U64, .U64}, .U64) },
+    .{ "arch_atomic_cmpxchg32", kernelIntrinsic(&.{.U64, .U32, .U32}, .U32) },
+    .{ "arch_atomic_xchg32", kernelIntrinsic(&.{.U64, .U32}, .U32) },
+    .{ "arch_atomic_add32", kernelIntrinsic(&.{.U64, .U32}, .U32) },
+    .{ "arch_atomic_load32", kernelIntrinsic(&.{.U64}, .U32) },
+    .{ "arch_atomic_store32", kernelIntrinsic(&.{.U64, .U32}, .Void) },
+});
+
 pub const TypeChecker = struct {
     allocator: std.mem.Allocator,
     program: *const ast.Program,
@@ -956,6 +1026,8 @@ pub const TypeChecker = struct {
     module_namespaces: std.StringHashMap(Type),
     /// Optional I/O context for file operations
     io: ?Io = null,
+    /// Enable signatures for direct calls lowered by the freestanding backend.
+    kernel_mode: bool = false,
     /// Names that were declared with `let NAME: TYPE` and have not yet
     /// received a value. Reads of these names trigger a "used before
     /// initialization" warning. A later assignment removes the name.
@@ -3997,7 +4069,16 @@ pub const TypeChecker = struct {
     fn inferCallExpression(self: *TypeChecker, call: *const ast.CallExpr) TypeError!Type {
         if (call.callee.* == .Identifier) {
             const func_name = call.callee.Identifier.name;
-            const func_type = self.env.get(func_name) orelse {
+            const declared_type = self.env.get(func_name);
+            const intrinsic_type = if (self.kernel_mode and declared_type == null)
+                kernel_intrinsic_types.get(func_name)
+            else
+                null;
+            if (intrinsic_type != null and call.named_args.len != 0) {
+                try self.addError("Kernel intrinsics require positional arguments", call.node.loc);
+                return error.TypeMismatch;
+            }
+            const func_type = declared_type orelse intrinsic_type orelse {
                 // Function may be from an imported module — we don't
                 // know its parameter types, so we walk arguments for
                 // init-tracking side effects in the obvious cases:

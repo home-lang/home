@@ -3290,6 +3290,7 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
     var type_checker = TypeChecker.initWithSourcePath(allocator, program, file_path);
     type_checker.comptime_store = &comptime_store;
     type_checker.io = g_io;
+    type_checker.kernel_mode = options.kernel_mode;
     defer type_checker.deinit();
 
     const type_check_passed = try type_checker.check();
