@@ -47,6 +47,7 @@ pub const JSObjectCallAsFunctionCallback = *const fn (
 
 pub extern "c" fn JSGarbageCollect(ctx: ?*JSContextRef) void;
 pub extern "c" fn JSGlobalContextCreate(global_class: ?*anyopaque) ?*JSContextRef;
+pub extern "c" fn ZJSGlobalContextCreateGarbageCollected(enable_jit: bool) ?*JSContextRef;
 pub extern "c" fn JSGlobalContextRelease(ctx: ?*JSContextRef) void;
 pub extern "c" fn JSGlobalContextRetain(ctx: ?*JSContextRef) ?*JSContextRef;
 pub extern "c" fn JSContextGetGlobalObject(ctx: ?*JSContextRef) ?*JSObject;

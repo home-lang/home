@@ -130,10 +130,63 @@ pub const Loop = struct {
         return id;
     }
 
-    fn hasReferences(self: *Loop) bool {
+    pub fn hasReferences(self: *Loop) bool {
         for (self.tasks.items) |task| if (task.referenced) return true;
         for (self.immediates.items) |task| if (task.referenced) return true;
         return false;
+    }
+
+    pub const StepResult = struct {
+        progressed: bool = false,
+        diagnostic: ?[]u8 = null,
+        /// Milliseconds until the earliest pending timer (referenced or unreferenced),
+        /// or null if there are no pending timers. 0 means due immediately.
+        next_wait_ms: ?i32 = null,
+    };
+
+    /// Run one non-blocking turn of due timers, queued immediates, and
+    /// microtask checkpoints. Designed to integrate with an outer poll() loop
+    /// (HTTP server, async pipes, background fetches, POSIX signals).
+    pub fn stepOnce(self: *Loop, handler: *types.JSValue) !StepResult {
+        var progressed = false;
+        if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+        const timer_cutoff = self.next_id - 1;
+        const phase_time = try now();
+        while (self.earliestTimer(timer_cutoff, phase_time)) |index| {
+            const task = self.tasks.swapRemove(index);
+            defer self.release(task);
+            if (task.interval_ns != 0) {
+                var repeated = task;
+                repeated.deadline = try std.math.add(u64, try now(), task.interval_ns);
+                try self.tasks.append(self.allocator, repeated);
+                api.JSValueProtect(self.ctx, @ptrCast(repeated.function));
+            }
+            progressed = true;
+            if (try self.invoke(task.function, handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+            if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+        }
+        const immediate_cutoff = self.next_id - 1;
+        while (self.nextImmediate(immediate_cutoff)) |index| {
+            const task = self.immediates.swapRemove(index);
+            defer self.release(task);
+            progressed = true;
+            if (try self.invoke(task.function, handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+            if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+        }
+        var next_wait_ms: ?i32 = null;
+        if (self.immediates.items.len > 0) {
+            next_wait_ms = 0;
+        } else if (self.earliestTimer(std.math.maxInt(u64), std.math.maxInt(u64))) |index| {
+            const current = try now();
+            const deadline = self.tasks.items[index].deadline;
+            if (deadline <= current) {
+                next_wait_ms = 0;
+            } else {
+                const diff_ms = (deadline - current + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+                next_wait_ms = @intCast(@min(diff_ms, @as(u64, std.math.maxInt(i32))));
+            }
+        }
+        return .{ .progressed = progressed, .diagnostic = null, .next_wait_ms = next_wait_ms };
     }
 
     fn earliestTimer(self: *Loop, cutoff: u64, deadline: u64) ?usize {
@@ -171,7 +224,7 @@ pub const Loop = struct {
         return null;
     }
 
-    fn checkpoint(self: *Loop, handler: *types.JSValue) !?[]u8 {
+    pub fn checkpoint(self: *Loop, handler: *types.JSValue) !?[]u8 {
         const jobs = try evaluate.evaluateUtf8Detailed(self.allocator, self.ctx, "", "home:timer-checkpoint", 1);
         defer jobs.deinit(self.allocator);
         if (jobs.exception) |thrown| return try evaluate.valueToUtf8(self.allocator, self.ctx, thrown);

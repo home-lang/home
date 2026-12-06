@@ -850,6 +850,43 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(home_tool_exe);
         const home_tool_step = b.step("home-tool", "Build Home's native JS/TS repository-tool runner");
         home_tool_step.dependOn(&b.addInstallArtifact(home_tool_exe, .{}).step);
+
+        // Slim standalone application runtime (`home-app`): omits Home's TS
+        // compiler (`ts_driver`/`hir`/`ts_checker`) so shipped desktop and CLI
+        // binaries stay compact (~4.5-5 MB) while providing concurrent HTTP/1.1,
+        // native TLS 1.3 fetch, streaming async pipes, SQLite, and POSIX I/O.
+        const tool_app_runtime_pkg = createPackage(b, "packages/runtime/src/jsc/tool_app_runtime.zig", target, optimize, zig_test_framework);
+        tool_app_runtime_pkg.addImport("tool_errno_native", tool_errno_c.createModule());
+        tool_app_runtime_pkg.addImport("bun", tool_compat_pkg);
+        tool_app_runtime_pkg.addImport("tool_glob_matcher", tool_glob_matcher_pkg);
+        tool_app_runtime_pkg.addImport("tool_markdown_parser", tool_markdown_parser_pkg);
+        tool_app_runtime_pkg.addImport("build_options", tool_build_options_module);
+        tool_app_runtime_pkg.addImport("tool_yaml_parser", tool_yaml_parser_pkg);
+        tool_app_runtime_pkg.addImport("tool_sqlite_native", tool_sqlite_native_pkg);
+        tool_app_runtime_pkg.link_libc = true;
+        if (tool_use_zig_js) {
+            linkZigJs(b, tool_app_runtime_pkg, configured_zig_js_root);
+        } else {
+            tool_app_runtime_pkg.linkFramework("JavaScriptCore", .{});
+        }
+        const home_app_exe = b.addExecutable(.{
+            .name = "home-app",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("packages/runtime/src/jsc/app_main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        home_app_exe.root_module.addImport("tool_app_runtime", tool_app_runtime_pkg);
+        home_app_exe.root_module.addImport("build_options", tool_build_options_module);
+        const home_app_step = b.step("home-app", "Build Home's slim standalone application runtime");
+        home_app_step.dependOn(&b.addInstallArtifact(home_app_exe, .{}).step);
+        const run_home_app_smoke = b.addRunArtifact(home_app_exe);
+        run_home_app_smoke.addArgs(&.{ "run", "packages/runtime/test/home_app_smoke.js" });
+        run_home_app_smoke.expectStdOutEqual("HOME APP RUNTIME SMOKE OK\n");
+        const home_app_smoke_step = b.step("home-app-smoke", "Run Home's standalone application runtime smoke test");
+        home_app_smoke_step.dependOn(&run_home_app_smoke.step);
         const run_home_tool_smoke = b.addRunArtifact(home_tool_exe);
         run_home_tool_smoke.setCwd(b.path(""));
         run_home_tool_smoke.addArgs(&.{ "run", "packages/runtime/src/jsc/tool_smoke.ts" });

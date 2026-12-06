@@ -81,16 +81,31 @@ fn mode(value: Stdio) std.process.SpawnOptions.StdIo {
     };
 }
 
-fn spawnPath(io: std.Io, path: []const u8, argv: []const []const u8, cwd: ?[]const u8, env: *const std.process.Environ.Map, options: Options) !std.process.Child {
-    return std.process.spawn(io, .{
-        .exe = .{ .explicit = .{ .dir = .cwd(), .path = path } },
-        .argv = argv,
-        .cwd = if (cwd) |path_name| .{ .path = path_name } else .inherit,
-        .environ_map = env,
-        .stdin = mode(options.stdio[0]),
-        .stdout = mode(options.stdio[1]),
-        .stderr = mode(options.stdio[2]),
-    });
+fn spawnPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, argv: []const []const u8, cwd: ?[]const u8, env: *const std.process.Environ.Map, options: Options) !std.process.Child {
+    if (comptime @hasField(std.process.SpawnOptions, "exe")) {
+        return std.process.spawn(io, .{
+            .exe = .{ .explicit = .{ .dir = .cwd(), .path = path } },
+            .argv = argv,
+            .cwd = if (cwd) |path_name| .{ .path = path_name } else .inherit,
+            .environ_map = env,
+            .stdin = mode(options.stdio[0]),
+            .stdout = mode(options.stdio[1]),
+            .stderr = mode(options.stdio[2]),
+        });
+    } else {
+        const resolved_argv = try allocator.alloc([]const u8, argv.len);
+        defer allocator.free(resolved_argv);
+        resolved_argv[0] = path;
+        @memcpy(resolved_argv[1..], argv[1..]);
+        return std.process.spawn(io, .{
+            .argv = resolved_argv,
+            .cwd = if (cwd) |path_name| .{ .path = path_name } else .inherit,
+            .environ_map = env,
+            .stdin = mode(options.stdio[0]),
+            .stdout = mode(options.stdio[1]),
+            .stderr = mode(options.stdio[2]),
+        });
+    }
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cwd: ?[]const u8, env: *const std.process.Environ.Map, input: []const u8, limit: usize) !Result {
@@ -100,7 +115,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, c
 pub fn runOptions(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, cwd: ?[]const u8, env: *const std.process.Environ.Map, input: []const u8, limit: usize, options: Options) !Result {
     if (argv.len == 0 or input.len > max_bytes or limit > max_bytes) return error.UnsupportedCapture;
     var child = if (!options.search_path or std.mem.indexOfScalar(u8, argv[0], '/') != null)
-        try spawnPath(io, argv[0], argv, cwd, env, options)
+        try spawnPath(allocator, io, argv[0], argv, cwd, env, options)
     else search: {
         // Node uses the supplied environment's PATH, or the POSIX default when
         // it is absent. Zig's .search uses the parent environment instead.
@@ -109,7 +124,7 @@ pub fn runOptions(allocator: std.mem.Allocator, io: std.Io, argv: []const []cons
         while (directories.next()) |directory| {
             const candidate = try std.fs.path.join(allocator, &.{ if (directory.len == 0) "." else directory, argv[0] });
             defer allocator.free(candidate);
-            if (spawnPath(io, candidate, argv, cwd, env, options)) |started| break :search started else |err| switch (err) {
+            if (spawnPath(allocator, io, candidate, argv, cwd, env, options)) |started| break :search started else |err| switch (err) {
                 error.FileNotFound, error.NotDir => continue,
                 error.AccessDenied => denied = true,
                 else => return err,

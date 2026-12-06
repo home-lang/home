@@ -29,6 +29,7 @@
 // the minimum needed to validate the binding round-trip.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const extern_fns = @import("extern_fns.zig");
 const opaques = @import("opaques.zig");
 
@@ -60,6 +61,24 @@ pub const Engine = struct {
     pub fn init(allocator: std.mem.Allocator) !Engine {
         const context = extern_fns.JSGlobalContextCreate(null) orelse
             return error.JSCInitFailed;
+
+        return .{
+            .allocator = allocator,
+            .vm = null,
+            .context = context,
+        };
+    }
+
+    /// Construct a garbage-collected realm suitable for long-running servers
+    /// and desktop daemons. On zig-js this enables precise GC and lets the
+    /// caller choose bytecode-only execution (`enable_jit = false`, zero
+    /// MAP_JIT for App Sandbox / Mac App Store). On system JSC it falls back
+    /// to `JSGlobalContextCreate(null)` which is already garbage-collected.
+    pub fn initGarbageCollected(allocator: std.mem.Allocator, enable_jit: bool) !Engine {
+        const context = if (comptime @hasDecl(build_options, "use_zig_js") and build_options.use_zig_js)
+            extern_fns.ZJSGlobalContextCreateGarbageCollected(enable_jit) orelse return error.JSCInitFailed
+        else
+            extern_fns.JSGlobalContextCreate(null) orelse return error.JSCInitFailed;
 
         return .{
             .allocator = allocator,

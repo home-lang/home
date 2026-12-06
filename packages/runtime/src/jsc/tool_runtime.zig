@@ -23,6 +23,7 @@ pub const util_types = @import("tool_util_types.zig");
 pub const spawn = @import("tool_spawn.zig");
 pub const sqlite = @import("tool_sqlite.zig");
 pub const host = @import("tool_host.zig");
+pub const app_host = @import("tool_app_host.zig");
 pub const builtins = @import("tool_builtins.zig");
 pub const yaml = @import("tool_yaml.zig");
 pub const modules = @import("tool_modules.zig");
