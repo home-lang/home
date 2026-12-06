@@ -160,7 +160,7 @@
       "name": "home-options-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-module-corpus-2026-10-13/options/probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-module-corpus-2026-10-13/options/probe.mjs"
       ],
       "exit": -5
     }
@@ -1063,7 +1063,7 @@
       "name": "home-options-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-module-corpus-2026-10-13/options/probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-module-corpus-2026-10-13/options/probe.mjs"
       ],
       "exit": 0
     }

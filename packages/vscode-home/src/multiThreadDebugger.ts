@@ -1,7 +1,3 @@
-import {
-    DebugProtocol
-} from 'vscode-debugprotocol';
-
 /**
  * Multi-Threaded Debugger
  *

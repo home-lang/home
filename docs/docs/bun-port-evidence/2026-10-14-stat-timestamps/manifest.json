@@ -19,7 +19,7 @@
     {
       "name": "node-control-2",
       "command": [
-        "/Users/chris/.local/share/pantry/global/packages/nodejs.org/v26.10.0/bin/node",
+        "~/.local/share/pantry/global/packages/nodejs.org/v26.10.0/bin/node",
         "tests/runtime/native-stat-timestamps.test.mjs"
       ],
       "env": {},
@@ -28,7 +28,7 @@
     {
       "name": "home-disabled",
       "command": [
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/bin/home",
+        "~/Code/Home/lang-bun-port/zig-out/bin/home",
         "tests/runtime/native-stat-timestamps.test.mjs"
       ],
       "env": {},
@@ -37,7 +37,7 @@
     {
       "name": "home-enabled",
       "command": [
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/bin/home",
+        "~/Code/Home/lang-bun-port/zig-out/bin/home",
         "tests/runtime/native-stat-timestamps.test.mjs"
       ],
       "env": {
@@ -57,7 +57,7 @@
     {
       "name": "ownership",
       "command": [
-        "/Users/chris/.bun/bin/bun",
+        "~/.bun/bin/bun",
         "test",
         "build-support/bundle-native-modules.test.ts"
       ],

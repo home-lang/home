@@ -1457,7 +1457,7 @@
       "name": "home-display-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-remaining-corpus-2026-10-14/display/probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-remaining-corpus-2026-10-14/display/probe.mjs"
       ],
       "exit": 0
     },
@@ -1465,7 +1465,7 @@
       "name": "home-nested-display-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-remaining-corpus-2026-10-14/display/nested-probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-remaining-corpus-2026-10-14/display/nested-probe.mjs"
       ],
       "exit": 0
     }

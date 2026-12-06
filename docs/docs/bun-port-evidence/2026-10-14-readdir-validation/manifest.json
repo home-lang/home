@@ -102,7 +102,7 @@
       {
         "name": "node-alpn-callback",
         "command": [
-          "/Users/chris/.local/share/pantry/global/packages/nodejs.org/v26.10.0/bin/node",
+          "~/.local/share/pantry/global/packages/nodejs.org/v26.10.0/bin/node",
           "tests/runtime/native-https-alpn-callback.test.mjs"
         ],
         "exit": 0
@@ -110,7 +110,7 @@
       {
         "name": "home-alpn-callback",
         "command": [
-          "/Users/chris/Code/Home/lang-bun-port/zig-out/bin/home",
+          "~/Code/Home/lang-bun-port/zig-out/bin/home",
           "tests/runtime/native-https-alpn-callback.test.mjs"
         ],
         "exit": 0
@@ -118,7 +118,7 @@
       {
         "name": "home-alpn-storage",
         "command": [
-          "/Users/chris/Code/Home/lang-bun-port/zig-out/bin/home",
+          "~/Code/Home/lang-bun-port/zig-out/bin/home",
           "tests/runtime/native-https-alpn-storage.test.mjs"
         ],
         "exit": 0
@@ -126,7 +126,7 @@
       {
         "name": "home-fetch-connection",
         "command": [
-          "/Users/chris/Code/Home/lang-bun-port/zig-out/bin/home",
+          "~/Code/Home/lang-bun-port/zig-out/bin/home",
           "tests/runtime/native-fetch-connection-timing.test.mjs"
         ],
         "exit": 0
@@ -134,7 +134,7 @@
       {
         "name": "home-init-entry",
         "command": [
-          "/Users/chris/Code/Home/lang-bun-port/zig-out/bin/home",
+          "~/Code/Home/lang-bun-port/zig-out/bin/home",
           "tests/runtime/native-init-existing-entry.test.mjs"
         ],
         "exit": 0

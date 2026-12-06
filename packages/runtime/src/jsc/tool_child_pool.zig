@@ -52,15 +52,30 @@ pub const Pool = struct {
     }
 
     fn spawnPath(self: *Pool, path: []const u8, argv: []const []const u8, cwd: ?[]const u8, env: *const std.process.Environ.Map, inherit: [3]bool) !std.process.Child {
-        return std.process.spawn(self.threaded.io(), .{
-            .exe = .{ .explicit = .{ .dir = .cwd(), .path = path } },
-            .argv = argv,
-            .cwd = if (cwd) |p| .{ .path = p } else .inherit,
-            .environ_map = env,
-            .stdin = if (inherit[0]) .inherit else .ignore,
-            .stdout = if (inherit[1]) .inherit else .ignore,
-            .stderr = if (inherit[2]) .inherit else .ignore,
-        });
+        if (comptime @hasField(std.process.SpawnOptions, "exe")) {
+            return std.process.spawn(self.threaded.io(), .{
+                .exe = .{ .explicit = .{ .dir = .cwd(), .path = path } },
+                .argv = argv,
+                .cwd = if (cwd) |p| .{ .path = p } else .inherit,
+                .environ_map = env,
+                .stdin = if (inherit[0]) .inherit else .ignore,
+                .stdout = if (inherit[1]) .inherit else .ignore,
+                .stderr = if (inherit[2]) .inherit else .ignore,
+            });
+        } else {
+            const resolved_argv = try self.allocator.alloc([]const u8, argv.len);
+            defer self.allocator.free(resolved_argv);
+            resolved_argv[0] = path;
+            @memcpy(resolved_argv[1..], argv[1..]);
+            return std.process.spawn(self.threaded.io(), .{
+                .argv = resolved_argv,
+                .cwd = if (cwd) |p| .{ .path = p } else .inherit,
+                .environ_map = env,
+                .stdin = if (inherit[0]) .inherit else .ignore,
+                .stdout = if (inherit[1]) .inherit else .ignore,
+                .stderr = if (inherit[2]) .inherit else .ignore,
+            });
+        }
     }
 
     pub fn poll(self: *Pool, id: u64) !?std.process.Child.Term {

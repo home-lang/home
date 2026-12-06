@@ -1247,7 +1247,7 @@
       "name": "home-script-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-script-options-2026-10-14/probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-script-options-2026-10-14/probe.mjs"
       ],
       "exit": 0
     },
@@ -1255,7 +1255,7 @@
       "name": "home-bounds-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-script-options-2026-10-14/bounds-probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-script-options-2026-10-14/bounds-probe.mjs"
       ],
       "exit": 0
     },
@@ -1263,7 +1263,7 @@
       "name": "home-cold-cache-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-script-options-2026-10-14/cold-cache-probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-script-options-2026-10-14/cold-cache-probe.mjs"
       ],
       "exit": 0
     }

@@ -700,7 +700,7 @@
       "name": "home-options-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-context-corpus-2026-10-14/options/probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-context-corpus-2026-10-14/options/probe.mjs"
       ],
       "exit": 0
     },
@@ -708,7 +708,7 @@
       "name": "home-proxy-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-context-corpus-2026-10-14/options/proxy-probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-context-corpus-2026-10-14/options/proxy-probe.mjs"
       ],
       "exit": 0
     }
@@ -751,7 +751,7 @@
       "name": "home-options-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-context-corpus-2026-10-14/options/probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-context-corpus-2026-10-14/options/probe.mjs"
       ],
       "exit": 0
     },
@@ -759,7 +759,7 @@
       "name": "home-proxy-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/vm-context-corpus-2026-10-14/options/proxy-probe.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/vm-context-corpus-2026-10-14/options/proxy-probe.mjs"
       ],
       "exit": 0
     }

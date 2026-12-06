@@ -504,9 +504,28 @@ pub fn build(b: *std.Build) void {
     // The production Bun-compatible runtime keeps its existing JSC switch.
     // Repository tooling uses the separate public-C runner selected below so a
     // zig-js build never drags in Home's private/generated WebKit surface.
-    const legacy_enable_jsc = b.option(bool, "enable_jsc", "Enable a native JavaScript engine (legacy compatibility option)") orelse (target.result.os.tag == .macos);
-    const configured_zig_js_root = b.option([]const u8, "zig-js-root", "Path to the zig-js checkout (defaults to HOME_ZIG_JS_ROOT or $HOME/Code/Libraries/zig-js)") orelse
+    const engine_io = std.Io.Threaded.global_single_threaded.io();
+    const explicit_enable_jsc = b.option(bool, "enable_jsc", "Enable a native JavaScript engine (legacy compatibility option)");
+    const has_bun_native_prereqs = blk: {
+        if (target.result.os.tag != .macos) break :blk false;
+        b.root.root_dir.handle.access(engine_io, ".native/liblolhtml.a", .{}) catch break :blk false;
+        const bun_obj_root = expandTilde(b, b.graph.environ_map.get("HOME_BUN_OBJ_ROOT") orelse bun_obj_root_default);
+        const bun_webkit_lib = expandTilde(b, b.graph.environ_map.get("HOME_BUN_WEBKIT_LIB") orelse defaultWebkitLib(b, target));
+        const bun_webkit_root = std.fs.path.dirname(bun_webkit_lib) orelse bun_webkit_lib;
+        std.Io.Dir.accessAbsolute(engine_io, b.fmt("{s}/include/JavaScriptCore/JSType.h", .{bun_webkit_root}), .{}) catch break :blk false;
+        var obj_dir = std.Io.Dir.openDirAbsolute(engine_io, bun_obj_root, .{ .iterate = false }) catch break :blk false;
+        obj_dir.close(engine_io);
+        break :blk true;
+    };
+    const legacy_enable_jsc = explicit_enable_jsc orelse has_bun_native_prereqs;
+    const pantry_zig_js_root = "pantry/zig-js";
+    const have_pantry_zig_js = blk: {
+        std.Io.Dir.cwd().access(engine_io, "pantry/zig-js/zig-out/lib/libzig-js.a", .{}) catch break :blk false;
+        break :blk true;
+    };
+    const configured_zig_js_root = b.option([]const u8, "zig-js-root", "Path to the zig-js package or checkout (defaults to pantry/zig-js, HOME_ZIG_JS_ROOT, or $HOME/Code/Libraries/zig-js)") orelse
         b.graph.environ_map.get("HOME_ZIG_JS_ROOT") orelse blk: {
+        if (have_pantry_zig_js) break :blk pantry_zig_js_root;
         const home_dir = b.graph.environ_map.get("HOME") orelse break :blk "";
         break :blk b.pathJoin(&.{ home_dir, "Code", "Libraries", "zig-js" });
     };
@@ -514,7 +533,6 @@ pub fn build(b: *std.Build) void {
         ""
     else
         b.pathJoin(&.{ configured_zig_js_root, "zig-out", "lib", "libzig-js.a" });
-    const engine_io = std.Io.Threaded.global_single_threaded.io();
     const have_zig_js = default_zig_js_archive.len != 0 and
         blk: {
             std.Io.Dir.cwd().access(engine_io, default_zig_js_archive, .{}) catch break :blk false;

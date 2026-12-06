@@ -13,22 +13,25 @@ set -uo pipefail
 
 cd "$(git rev-parse --show-toplevel)" || exit 1
 
-echo "==> installing JS/TS dev dependencies (bun)"
-bun install || echo "WARNING: bun install failed; pickier/tsc may be unavailable"
+echo "==> installing pinned native toolchain and dependencies (pantry)"
+if command -v pantry >/dev/null 2>&1; then
+  if ! pantry install; then
+    echo "ERROR: pantry install failed" >&2
+    exit 1
+  fi
+else
+  echo "==> pantry CLI not found on PATH; falling back to bun + ts-pantry"
+  bun install || echo "WARNING: bun install failed; pickier/tsc may be unavailable"
 
-# `ts-pantry install` takes an explicit package rather than reading the
-# manifest, so feed it every pin from pantry.json's `dependencies`. That keeps
-# the pinned version in one place instead of duplicating it here.
-deps=$(bun --print 'Object.entries(require("./pantry.json").dependencies ?? {}).map(([n, v]) => `${n}@${v}`).join(" ")')
-if [ -z "$deps" ]; then
-  echo "ERROR: pantry.json declares no dependencies to install" >&2
-  exit 1
-fi
+  deps=$(bun --print 'Object.entries(require("./pantry.json").dependencies ?? {}).map(([n, v]) => `${n}@${v}`).join(" ")')
+  if [ -z "$deps" ]; then
+    echo "ERROR: pantry.json declares no dependencies to install" >&2
+    exit 1
+  fi
 
-echo "==> installing pinned native toolchain (pantry): $deps"
-# shellcheck disable=SC2086 -- deps is an intentional space-separated list
-if ! bunx --bun ts-pantry install $deps; then
-  cat >&2 <<'MSG'
+  # shellcheck disable=SC2086 -- deps is an intentional space-separated list
+  if ! bunx --bun ts-pantry install $deps; then
+    cat >&2 <<'MSG'
 
 ERROR: pantry could not install the pinned Zig toolchain.
 
@@ -43,7 +46,8 @@ In a restricted environment (Claude Code on the web, CI sandboxes, corporate
 proxies) allowlist both, then re-run this script. Until then `zig build` and
 `zig build test` cannot run.
 MSG
-  exit 1
+    exit 1
+  fi
 fi
 
 if [ -x pantry/.bin/zig ]; then

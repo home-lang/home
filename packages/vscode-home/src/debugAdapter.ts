@@ -3,7 +3,6 @@ import {
     InitializedEvent,
     TerminatedEvent,
     StoppedEvent,
-    BreakpointEvent,
     OutputEvent,
     Thread,
     StackFrame,

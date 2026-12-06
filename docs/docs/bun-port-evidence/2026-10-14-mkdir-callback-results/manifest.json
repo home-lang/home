@@ -359,7 +359,7 @@
       "name": "home-mkdir-probe",
       "argv": [
         "zig-out/bin/home",
-        "/Users/chris/Code/Home/lang-bun-port/zig-out/fs-directory-corpus-2026-10-14/probe/mkdir.mjs"
+        "~/Code/Home/lang-bun-port/zig-out/fs-directory-corpus-2026-10-14/probe/mkdir.mjs"
       ],
       "exit": 0
     }

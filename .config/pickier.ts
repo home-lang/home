@@ -21,9 +21,14 @@ const config: PickierConfig = {
     '**/.zig-cache/**',
     '**/pantry/**',
     '**/pantry_modules/**',
+    '**/.pantry-zig-018/**',
     '**/.home-cache/**',
     '**/.test-cache/**',
     '**/_submodules/**',
+    '**/bun-test-scratch/**',
+    '**/storage/**',
+    '**/file:/**',
+    '**/.ts-cloud/**',
     '**/packages/runtime/upstream/**',
     '**/packages/runtime/test/**',
     '**/packages/bundler/test/upstream/**',
@@ -75,6 +80,7 @@ const config: PickierConfig = {
     'markdown/no-duplicate-heading': 'off',
     'markdown/single-trailing-newline': 'off',
     'markdown/link-image-style': 'off',
+    'markdown/no-reversed-links': 'off',
   },
 }
 
