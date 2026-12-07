@@ -1820,6 +1820,74 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
     }
+    if (typeof fs.open !== 'function' && typeof fs.openSync === 'function') {
+      fs.open = function open(path, flags, mode, cb) {
+        if (typeof flags === 'function') { cb = flags; flags = 'r'; mode = 0o666; }
+        else if (typeof mode === 'function') { cb = mode; mode = 0o666; }
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { cb(null, fs.openSync(path, flags, mode)); } catch (e) { cb(e); } });
+      };
+    }
+    if (typeof fs.close !== 'function' && typeof fs.closeSync === 'function') {
+      fs.close = function close(fd, cb) {
+        queueMicrotask(() => { try { fs.closeSync(fd); if (typeof cb === 'function') cb(null); } catch (e) { if (typeof cb === 'function') cb(e); } });
+      };
+    }
+    if (typeof fs.read !== 'function' && typeof fs.readSync === 'function') {
+      fs.read = function read(fd, buffer, offset, length, position, cb) {
+        if (typeof buffer === 'function') { cb = buffer; buffer = Buffer.alloc(16384); offset = 0; length = 16384; position = null; }
+        else if (typeof offset === 'function') { cb = offset; offset = 0; length = buffer.byteLength; position = null; }
+        else if (typeof offset === 'object' && offset !== null) {
+          const o = offset;
+          cb = length;
+          offset = o.offset ?? 0;
+          length = o.length ?? (buffer.byteLength - offset);
+          position = o.position ?? null;
+        }
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { const n = fs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); } catch (e) { cb(e); } });
+      };
+    }
+    if (typeof fs.write !== 'function' && typeof fs.writeSync === 'function') {
+      fs.write = function write(fd, data, ...rest) {
+        const cb = typeof rest[rest.length - 1] === 'function' ? rest.pop() : null;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => {
+          try {
+            const n = fs.writeSync(fd, data, ...rest);
+            cb(null, n, data);
+          } catch (e) { cb(e); }
+        });
+      };
+    }
+    if (typeof fs.fstat !== 'function' && typeof fs.fstatSync === 'function') {
+      fs.fstat = function fstat(fd, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+        queueMicrotask(() => { try { cb(null, fs.fstatSync(fd, opts)); } catch (e) { cb(e); } });
+      };
+    }
+    if (typeof fs.ftruncate !== 'function' && typeof fs.ftruncateSync === 'function') {
+      fs.ftruncate = function ftruncate(fd, lenOrCb, maybeCb) {
+        const cb = typeof lenOrCb === 'function' ? lenOrCb : maybeCb;
+        const len = typeof lenOrCb === 'function' ? 0 : lenOrCb;
+        queueMicrotask(() => { try { fs.ftruncateSync(fd, len); if (typeof cb === 'function') cb(null); } catch (e) { if (typeof cb === 'function') cb(e); } });
+      };
+    }
+    if (typeof fs.fsync !== 'function' && typeof fs.fsyncSync === 'function') {
+      fs.fsync = function fsync(fd, cb) {
+        queueMicrotask(() => { try { fs.fsyncSync(fd); if (typeof cb === 'function') cb(null); } catch (e) { if (typeof cb === 'function') cb(e); } });
+      };
+    }
+  }
+
+  // events.listenerCount supporting EventEmitter & EventTarget
+  if (builtins.events && typeof builtins.events.listenerCount !== 'function') {
+    builtins.events.listenerCount = function listenerCount(emitter, eventName) {
+      if (emitter && typeof emitter.listenerCount === 'function') return emitter.listenerCount(eventName);
+      if (builtins.events.getEventListeners) return builtins.events.getEventListeners(emitter, eventName).length;
+      return 0;
+    };
   }
 
   // ---- 15. node:worker_threads (MessageChannel/Port, receiveMessageOnPort, envData, Worker) ----

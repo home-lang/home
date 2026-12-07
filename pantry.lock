@@ -42,9 +42,9 @@
     }
   },
   "packages": {
-    "zig-js@0.2.4": {
+    "zig-js@0.2.5": {
       "name": "zig-js",
-      "version": "0.2.4",
+      "version": "0.2.5",
       "source": "zig"
     },
     "ziglang.org@0.17.0-dev.2163_89ff10d56": {

@@ -239,7 +239,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           this._timeoutTimer = null;
           this.emit('timeout');
         }, this._timeoutMs);
-        if (!this._refd && typeof this._timeoutTimer.unref === 'function') {
+        if (typeof this._timeoutTimer.unref === 'function') {
           this._timeoutTimer.unref();
         }
       }
@@ -871,15 +871,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   }
 
   function CallableNetServer(options, connectionListener) {
-    if (!(this instanceof CallableNetServer)) return new NetServer(options, connectionListener);
-    return new NetServer(options, connectionListener);
+    return Reflect.construct(NetServer, [options, connectionListener], new.target || CallableNetServer);
   }
   CallableNetServer.prototype = NetServer.prototype;
   Object.setPrototypeOf(CallableNetServer, NetServer);
 
   function CallableNetSocket(options) {
-    if (!(this instanceof CallableNetSocket)) return new NetSocket(options);
-    return new NetSocket(options);
+    return Reflect.construct(NetSocket, [options], new.target || CallableNetSocket);
   }
   CallableNetSocket.prototype = NetSocket.prototype;
   Object.setPrototypeOf(CallableNetSocket, NetSocket);
@@ -1194,7 +1192,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   }
 
   function CallableDgramSocket(typeOrOpts, listener) {
-    return new DgramSocket(typeOrOpts, listener);
+    return Reflect.construct(DgramSocket, [typeOrOpts, listener], new.target || CallableDgramSocket);
   }
   CallableDgramSocket.prototype = DgramSocket.prototype;
   Object.setPrototypeOf(CallableDgramSocket, DgramSocket);
