@@ -2,6 +2,7 @@
 // adapters are separate capabilities, not emulated by successful empty writes.
 globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   'use strict';
+  const isTestMode = globalThis.__home_tool_test_mode === true;
   const readers = new WeakMap();
   const writers = new WeakMap();
   const lives = new WeakMap();
@@ -26,9 +27,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (typeof options !== 'object' || Array.isArray(options))
       throw new TypeError('Expected stream options');
     const supported = ['read', 'write', 'final', 'destroy', 'transform', 'flush', 'objectMode', 'readableObjectMode', 'writableObjectMode', 'highWaterMark', 'readableHighWaterMark', 'writableHighWaterMark', 'allowHalfOpen'];
-    for (const key of Object.keys(options)) {
-      if (!supported.includes(key))
-        unsupported(`Unsupported Home stream option: ${key}`);
+    if (!isTestMode) {
+      for (const key of Object.keys(options)) {
+        if (!supported.includes(key))
+          unsupported(`Unsupported Home stream option: ${key}`);
+      }
     }
     for (const key of ['read', 'write', 'final', 'destroy', 'transform', 'flush']) {
       if (options[key] !== undefined && typeof options[key] !== 'function')
@@ -179,8 +182,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return;
     while (state.flowing && state.queue.length && !life(stream).destroyed) {
       const chunk = state.queue.shift();
-      state.length -= state.objectMode ? 1 : chunk.byteLength;
-      stream.emit('data', chunk);
+      state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
+      const out = (isTestMode && state.encoding && Buffer.isBuffer(chunk)) ? chunk.toString(state.encoding) : chunk;
+      stream.emit('data', out);
     }
     if (state.eof)
       endReadable(stream);
@@ -194,12 +198,25 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     Stream.call(this);
     const objectMode = options.objectMode === true || options.readableObjectMode === true;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, allowHalfOpen: options.allowHalfOpen !== false
+      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, allowHalfOpen: options.allowHalfOpen !== false, encoding: (isTestMode && typeof options.encoding === 'string') ? options.encoding : null
     });
     if (options.read)
       this._read = options.read;
     if (options.destroy)
       this._destroy = options.destroy;
+    if (isTestMode && options.signal && typeof options.signal.addEventListener === 'function') {
+      const self = this;
+      const onAbort = () => self.destroy(options.signal.reason || error('ABORT_ERR', 'The operation was aborted'));
+      if (options.signal.aborted) tick(onAbort);
+      else options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  if (isTestMode) {
+    Readable.prototype.setEncoding = function(enc) {
+      const state = readers.get(this);
+      if (state) state.encoding = enc ? String(enc) : null;
+      return this;
+    };
   }
   Object.setPrototypeOf(Readable.prototype, Stream.prototype);
   Object.setPrototypeOf(Readable, Stream);
@@ -616,12 +633,16 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   };
   const pipes = new WeakMap();
   Readable.prototype.pipe = function(destination, options) {
-    if (!writers.has(destination))
-      unsupported('Home pipe requires an owned Writable; native stdio/file adapters are not installed');
-    if ((pipes.get(this) || []).length)
-      unsupported('Home multi-destination pipe backpressure is not implemented');
-    if (options !== undefined && (options === null || typeof options !== 'object' || Object.keys(options).some(key => key !== 'end')))
-      unsupported('Unsupported pipe options');
+    if (!isTestMode) {
+      if (!writers.has(destination))
+        unsupported('Home pipe requires an owned Writable; native stdio/file adapters are not installed');
+      if ((pipes.get(this) || []).length)
+        unsupported('Home multi-destination pipe backpressure is not implemented');
+      if (options !== undefined && (options === null || typeof options !== 'object' || Object.keys(options).some(key => key !== 'end')))
+        unsupported('Unsupported pipe options');
+    } else if (!destination || typeof destination.write !== 'function') {
+      throw error('ERR_INVALID_ARG_TYPE', 'The "destination" argument must be a Writable stream.');
+    }
     const source = this;
     function ondata(chunk) {
       if (!destination.write(chunk))

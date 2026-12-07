@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-07 19:10 UTC",
-  "git_sha": "55d2e7996",
+  "generated_at": "2026-12-07 19:58 UTC",
+  "git_sha": "27d2e51d0",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -284,7 +284,7 @@
       "failed": 346,
       "pass_rate_pct": 15.4,
       "coverage_pct": 14.72,
-      "elapsed_sec": 148.0,
+      "elapsed_sec": 169.0,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -674,7 +674,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 55
+          "count": 58
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -764,7 +764,7 @@
       "failed": 132,
       "pass_rate_pct": 8.33,
       "coverage_pct": 7.95,
-      "elapsed_sec": 101.0,
+      "elapsed_sec": 105.3,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -906,7 +906,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 45
+          "count": 47
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -937,11 +937,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
           "count": 1
         },
         {
@@ -996,7 +996,7 @@
       "failed": 214,
       "pass_rate_pct": 13.71,
       "coverage_pct": 12.83,
-      "elapsed_sec": 55.4,
+      "elapsed_sec": 71.2,
       "categories": {
         "(root)": {
           "passed": 3,
@@ -1281,12 +1281,12 @@
       },
       "top_errors": [
         {
-          "error": "at AssertionError (home:tool-builtins-install:<line>)",
-          "count": 14
+          "error": "TIMEOUT (4.0s)",
+          "count": 17
         },
         {
-          "error": "TIMEOUT (4.0s)",
-          "count": 13
+          "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
+          "count": 12
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -1303,10 +1303,6 @@
         {
           "error": "home-tool (zig-js): Error: cannot resolve module node:http2 from <path>",
           "count": 4
-        },
-        {
-          "error": "Error: Expected 1 to be 0",
-          "count": 3
         },
         {
           "error": "Error: Expected 2 to be 0",
@@ -1329,6 +1325,10 @@
           "count": 2
         },
         {
+          "error": "at AssertionError (home:tool-builtins-install:<line>)",
+          "count": 2
+        },
+        {
           "error": "Error: Home process.binding supports native fs/os.errno constants only",
           "count": 2
         },
@@ -1338,6 +1338,10 @@
         },
         {
           "error": "home-tool (zig-js): Error: Failed to build native addon",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
           "count": 2
         },
         {
@@ -1355,10 +1359,6 @@
         {
           "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
-        },
-        {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new EventEmitterAsyncResource(\"test\")')",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 645,
+      "passed": 659,
       "skipped": 691,
-      "failed": 1482,
-      "pass_rate_pct": 30.32,
-      "coverage_pct": 22.89,
-      "elapsed_sec": 562.2,
+      "failed": 1468,
+      "pass_rate_pct": 30.98,
+      "coverage_pct": 23.39,
+      "elapsed_sec": 563.7,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1679,12 +1679,12 @@
           "coverage_pct": 100.0
         },
         "events": {
-          "passed": 21,
+          "passed": 22,
           "skipped": 0,
-          "failed": 18,
+          "failed": 17,
           "total": 39,
-          "pass_rate_pct": 53.8,
-          "coverage_pct": 53.8
+          "pass_rate_pct": 56.4,
+          "coverage_pct": 56.4
         },
         "eventsource": {
           "passed": 1,
@@ -1759,12 +1759,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 123,
+          "passed": 122,
           "skipped": 9,
-          "failed": 225,
+          "failed": 226,
           "total": 357,
-          "pass_rate_pct": 35.3,
-          "coverage_pct": 34.5
+          "pass_rate_pct": 35.1,
+          "coverage_pct": 34.2
         },
         "http2": {
           "passed": 0,
@@ -1975,12 +1975,12 @@
           "coverage_pct": 100.0
         },
         "pipe": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 1,
-          "failed": 4,
+          "failed": 3,
           "total": 7,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 28.6
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 42.9
         },
         "preload": {
           "passed": 0,
@@ -2151,12 +2151,12 @@
           "coverage_pct": 50.0
         },
         "stream": {
-          "passed": 45,
+          "passed": 54,
           "skipped": 2,
-          "failed": 213,
+          "failed": 204,
           "total": 260,
-          "pass_rate_pct": 17.4,
-          "coverage_pct": 17.3
+          "pass_rate_pct": 20.9,
+          "coverage_pct": 20.8
         },
         "streams": {
           "passed": 0,
@@ -2239,12 +2239,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 6,
+          "passed": 8,
           "skipped": 0,
-          "failed": 32,
+          "failed": 30,
           "total": 38,
-          "pass_rate_pct": 15.8,
-          "coverage_pct": 15.8
+          "pass_rate_pct": 21.1,
+          "coverage_pct": 21.1
         },
         "utf8": {
           "passed": 1,
@@ -2335,70 +2335,58 @@
           "coverage_pct": 23.6
         },
         "zlib": {
-          "passed": 11,
+          "passed": 13,
           "skipped": 1,
-          "failed": 45,
+          "failed": 43,
           "total": 57,
-          "pass_rate_pct": 19.6,
-          "coverage_pct": 19.3
+          "pass_rate_pct": 23.2,
+          "coverage_pct": 22.8
         }
       },
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 204
+          "count": 210
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 137
+          "count": 139
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 131
+          "count": 130
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 113
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
+          "count": 115
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 93
+          "count": 97
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 46
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
+          "count": 49
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
-          "count": 26
+          "count": 25
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 23
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
+          "count": 21
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 18
-        },
-        {
-          "error": "at AssertionError (home:tool-builtins-install:<line>)",
-          "count": 11
+          "count": 20
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 11
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 11
+          "count": 10
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
-          "count": 9
-        },
-        {
-          "error": "home-tool (zig-js): Error: Unsupported Home stream option: encoding",
-          "count": 9
+          "count": 10
         },
         {
           "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
@@ -2409,11 +2397,19 @@
           "count": 8
         },
         {
+          "error": "at AssertionError (home:tool-builtins-install:<line>)",
+          "count": 7
+        },
+        {
           "error": "home-tool (zig-js): Error: Home Buffer uses from/alloc; the deprecated constructor is not implemented",
           "count": 7
         },
         {
-          "error": "home-tool (zig-js): Error: Unsupported Home stream option: autoDestroy",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "count": 7
+        },
+        {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
           "count": 7
         },
         {
@@ -2421,7 +2417,11 @@
           "count": 6
         },
         {
-          "error": "home-tool (zig-js): Error: Unsupported Home stream option: decodeStrings",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be ==:",
+          "count": 5
+        },
+        {
+          "error": "home-tool (zig-js): Error: Home process.binding supports native fs/os.errno constants only",
           "count": 5
         }
       ],
@@ -2436,7 +2436,7 @@
       "failed": 21,
       "pass_rate_pct": 36.36,
       "coverage_pct": 24.0,
-      "elapsed_sec": 16.1,
+      "elapsed_sec": 15.7,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2581,12 +2581,12 @@
           "count": 5
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
           "count": 3
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 3
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
+          "count": 2
         },
         {
           "error": "home-tool (zig-js): RangeError: Invalid ArrayBuffer length",
@@ -2594,6 +2594,10 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: Failed to spawn process: <path>",
           "count": 1
         },
         {

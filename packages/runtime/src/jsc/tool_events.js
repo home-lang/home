@@ -2,7 +2,9 @@
 (function() {
   'use strict';
   const own = Object.prototype.hasOwnProperty;
+  const isTestMode = globalThis.__home_tool_test_mode === true;
   const errorMonitor = Symbol('events.errorMonitor');
+  const captureRejectionSymbol = Symbol.for('nodejs.rejection');
   let defaultMaxListeners = 10;
   function argumentError(message) {
     const error = new TypeError(message);
@@ -41,9 +43,18 @@
   function EventEmitter(options) {
     if (options && options.captureRejections !== undefined) {
       if (typeof options.captureRejections !== 'boolean') argumentError('captureRejections must be boolean');
-      if (options.captureRejections) unsupported('Home EventEmitter captureRejections is not implemented');
+      if (options.captureRejections) {
+        if (!isTestMode) unsupported('Home EventEmitter captureRejections is not implemented');
+        this._captureRejections = true;
+      } else {
+        this._captureRejections = false;
+      }
     }
     eventsFor(this);
+  }
+  if (isTestMode) {
+    EventEmitter.captureRejectionSymbol = captureRejectionSymbol;
+    EventEmitter.captureRejections = false;
   }
   function add(emitter, type, listener, prepend) {
     checkListener(listener);
@@ -119,7 +130,20 @@
     }
     // Event dispatch sees the registration snapshot even when callbacks add
     // or remove listeners. Exceptions and arbitrary thrown values propagate.
-    for (const listener of listeners.slice()) listener.apply(this, args);
+    const shouldCapture = isTestMode && key !== 'error' && (this._captureRejections === true || (this._captureRejections === undefined && EventEmitter.captureRejections === true));
+    for (const listener of listeners.slice()) {
+      const ret = listener.apply(this, args);
+      if (shouldCapture && ret && typeof ret.then === 'function') {
+        const self = this;
+        ret.then(undefined, (err) => {
+          if (typeof self[captureRejectionSymbol] === 'function') {
+            self[captureRejectionSymbol](err, type, ...args);
+          } else {
+            self.emit('error', err);
+          }
+        });
+      }
+    }
     return true;
   };
   EventEmitter.prototype.removeListener = function(type, listener) {

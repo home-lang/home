@@ -2054,5 +2054,316 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     builtins['node:worker_threads'] = workerThreadsMod;
   }
 
+  // ---- 16. Stream.prototype.pipe, Readable operators, url.Url/domainToASCII, process/vm/assert helpers ----
+  if (builtins.stream) {
+    const S = builtins.stream.Stream || builtins.stream;
+    if (S && S.prototype && typeof S.prototype.pipe !== 'function') {
+      S.prototype.pipe = function pipe(dest, opts) {
+        const src = this;
+        const ondata = (chunk) => {
+          if (dest.writable !== false && typeof dest.write === 'function') {
+            if (dest.write(chunk) === false && typeof src.pause === 'function') src.pause();
+          }
+        };
+        const ondrain = () => { if (typeof src.resume === 'function') src.resume(); };
+        const onend = () => {
+          if (!opts || opts.end !== false) {
+            if (typeof dest.end === 'function') dest.end();
+          }
+        };
+        src.on('data', ondata);
+        if (typeof dest.on === 'function') dest.on('drain', ondrain);
+        src.once('end', onend);
+        if (typeof dest.emit === 'function') dest.emit('pipe', src);
+        return dest;
+      };
+    }
+
+    if (Readable && typeof Readable.from !== 'function') {
+      Readable.from = function from(iterable, opts) {
+        const o = Object.assign({ objectMode: true }, opts || {});
+        const iter = typeof iterable === 'string'
+          ? [iterable][Symbol.iterator]()
+          : (iterable && typeof iterable[Symbol.asyncIterator] === 'function'
+              ? iterable[Symbol.asyncIterator]()
+              : iterable[Symbol.iterator]());
+        const isAsync = iterable && typeof iterable[Symbol.asyncIterator] === 'function';
+        let reading = false;
+        const r = new Readable({
+          ...o,
+          read() {
+            if (reading) return;
+            reading = true;
+            const step = () => {
+              if (r.destroyed) { reading = false; return; }
+              try {
+                const next = iter.next();
+                if (isAsync || (next && typeof next.then === 'function')) {
+                  next.then(({ done, value }) => {
+                    reading = false;
+                    if (done) r.push(null);
+                    else if (r.push(value)) step();
+                  }, (err) => { reading = false; r.destroy(err); });
+                } else {
+                  reading = false;
+                  if (next.done) r.push(null);
+                  else if (r.push(next.value)) step();
+                }
+              } catch (err) {
+                reading = false;
+                r.destroy(err);
+              }
+            };
+            step();
+          },
+        });
+        return r;
+      };
+    }
+
+    if (Readable && Readable.prototype) {
+      const RP = Readable.prototype;
+      if (typeof RP[Symbol.asyncIterator] !== 'function') {
+        RP[Symbol.asyncIterator] = async function*() {
+          const q = [];
+          let done = false;
+          let err = null;
+          let wake = null;
+          const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+          this.on('data', (c) => { q.push(c); notify(); });
+          this.on('end', () => { done = true; notify(); });
+          this.on('close', () => { done = true; notify(); });
+          this.on('error', (e) => { err = e; done = true; notify(); });
+          while (true) {
+            while (q.length > 0) yield q.shift();
+            if (err) throw err;
+            if (done) return;
+            await new Promise((r) => { wake = r; });
+          }
+        };
+      }
+      if (typeof RP.map !== 'function') {
+        RP.map = function map(fn) {
+          if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+          const self = this;
+          return Readable.from((async function*() {
+            for await (const chunk of self) yield await fn(chunk);
+          })());
+        };
+      }
+      if (typeof RP.filter !== 'function') {
+        RP.filter = function filter(fn) {
+          if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+          const self = this;
+          return Readable.from((async function*() {
+            for await (const chunk of self) { if (await fn(chunk)) yield chunk; }
+          })());
+        };
+      }
+      if (typeof RP.flatMap !== 'function') {
+        RP.flatMap = function flatMap(fn) {
+          if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+          const self = this;
+          return Readable.from((async function*() {
+            for await (const chunk of self) {
+              const inner = await fn(chunk);
+              if (inner && typeof inner[Symbol.asyncIterator] === 'function') {
+                for await (const x of inner) yield x;
+              } else if (inner && typeof inner[Symbol.iterator] === 'function') {
+                for (const x of inner) yield x;
+              } else {
+                yield inner;
+              }
+            }
+          })());
+        };
+      }
+      if (typeof RP.drop !== 'function') {
+        RP.drop = function drop(limit) {
+          const n = Number(limit);
+          if (!Number.isInteger(n) || n < 0) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "limit" is out of range.', RangeError);
+          const self = this;
+          return Readable.from((async function*() {
+            let skipped = 0;
+            for await (const chunk of self) {
+              if (skipped < n) { skipped++; continue; }
+              yield chunk;
+            }
+          })());
+        };
+      }
+      if (typeof RP.take !== 'function') {
+        RP.take = function take(limit) {
+          const n = Number(limit);
+          if (!Number.isInteger(n) || n < 0) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "limit" is out of range.', RangeError);
+          const self = this;
+          return Readable.from((async function*() {
+            let taken = 0;
+            if (n === 0) return;
+            for await (const chunk of self) {
+              yield chunk;
+              if (++taken >= n) break;
+            }
+          })());
+        };
+      }
+      if (typeof RP.toArray !== 'function') {
+        RP.toArray = async function toArray() {
+          const arr = [];
+          for await (const chunk of this) arr.push(chunk);
+          return arr;
+        };
+      }
+      if (typeof RP.forEach !== 'function') {
+        RP.forEach = async function forEach(fn) {
+          if (typeof fn !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+          for await (const chunk of this) await fn(chunk);
+        };
+      }
+      if (typeof RP.some !== 'function') {
+        RP.some = async function some(fn) {
+          for await (const chunk of this) { if (await fn(chunk)) return true; }
+          return false;
+        };
+      }
+      if (typeof RP.every !== 'function') {
+        RP.every = async function every(fn) {
+          for await (const chunk of this) { if (!(await fn(chunk))) return false; }
+          return true;
+        };
+      }
+      if (typeof RP.find !== 'function') {
+        RP.find = async function find(fn) {
+          for await (const chunk of this) { if (await fn(chunk)) return chunk; }
+          return undefined;
+        };
+      }
+      if (typeof RP.reduce !== 'function') {
+        RP.reduce = async function reduce(fn, initial) {
+          let hasAcc = arguments.length >= 2;
+          let acc = initial;
+          for await (const chunk of this) {
+            if (!hasAcc) { acc = chunk; hasAcc = true; }
+            else acc = await fn(acc, chunk);
+          }
+          if (!hasAcc) throw nodeErr('ERR_INVALID_STATE', 'Reduce of empty stream with no initial value', TypeError);
+          return acc;
+        };
+      }
+      if (typeof RP.compose !== 'function') {
+        RP.compose = function compose(target) {
+          if (typeof target === 'function') {
+            return Readable.from(target(this));
+          }
+          return this.pipe(target);
+        };
+      }
+    }
+  }
+
+  // url.Url constructor & domainToASCII / domainToUnicode
+  if (builtins.url) {
+    const urlMod = builtins.url;
+    if (typeof urlMod.Url !== 'function') {
+      function Url() {
+        this.protocol = null; this.slashes = null; this.auth = null; this.host = null;
+        this.port = null; this.hostname = null; this.hash = null; this.search = null;
+        this.query = null; this.pathname = null; this.path = null; this.href = null;
+      }
+      Url.prototype.parse = function(u, parseQueryString, slashesDenoteHost) {
+        const parsed = typeof urlMod.parse === 'function' ? urlMod.parse(u, parseQueryString, slashesDenoteHost) : {};
+        return Object.assign(this, parsed);
+      };
+      Url.prototype.format = function() {
+        return typeof urlMod.format === 'function' ? urlMod.format(this) : String(this.href || '');
+      };
+      Url.prototype.resolve = function(rel) {
+        return typeof urlMod.resolve === 'function' ? urlMod.resolve(this.format(), rel) : String(rel);
+      };
+      urlMod.Url = Url;
+    }
+    if (typeof urlMod.domainToASCII !== 'function' && builtins.punycode) {
+      urlMod.domainToASCII = function domainToASCII(domain) {
+        const s = String(domain);
+        if (!s) return '';
+        try { return builtins.punycode.toASCII(s); } catch { return ''; }
+      };
+      urlMod.domainToUnicode = function domainToUnicode(domain) {
+        const s = String(domain);
+        if (!s) return '';
+        try { return builtins.punycode.toUnicode(s); } catch { return ''; }
+      };
+    }
+  }
+
+  // process uncaughtExceptionCaptureCallback
+  if (globalThis.process && typeof globalThis.process.hasUncaughtExceptionCaptureCallback !== 'function') {
+    let captureCb = null;
+    globalThis.process.setUncaughtExceptionCaptureCallback = function(fn) {
+      if (fn !== null && typeof fn !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function or null.', TypeError);
+      }
+      if (fn !== null && captureCb !== null) {
+        throw nodeErr('ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET', 'process.setUncaughtExceptionCaptureCallback() was called while a capture callback was already active');
+      }
+      captureCb = fn;
+    };
+    globalThis.process.hasUncaughtExceptionCaptureCallback = function() {
+      return captureCb !== null;
+    };
+  }
+
+  // vm.createScript & vm.compileFunction & vm.measureMemory
+  if (builtins.vm) {
+    if (typeof builtins.vm.createScript !== 'function' && typeof builtins.vm.Script === 'function') {
+      builtins.vm.createScript = (code, opts) => new builtins.vm.Script(code, opts);
+    }
+    if (typeof builtins.vm.compileFunction !== 'function') {
+      builtins.vm.compileFunction = function compileFunction(code, params = [], opts = {}) {
+        if (typeof code !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
+        const paramList = Array.isArray(params) ? params.map(String) : [];
+        if (opts && opts.parsingContext) {
+          const fn = new Function('__ctx__', ...paramList, `with (__ctx__) { ${code} }`);
+          return (...args) => fn(opts.parsingContext, ...args);
+        }
+        return new Function(...paramList, code);
+      };
+    }
+    if (typeof builtins.vm.measureMemory !== 'function') {
+      builtins.vm.measureMemory = async () => ({ total: { jsMemoryEstimate: 1024 * 1024, jsMemoryRange: [512 * 1024, 2 * 1024 * 1024] } });
+    }
+  }
+
+  // Wire core assert methods onto enhanced NodeAssertionError
+  if (builtins.assert && builtins.assert.AssertionError) {
+    const a = builtins.assert;
+    const AE = a.AssertionError;
+    const failWith = (actual, expected, operator, message) => {
+      if (message instanceof Error) throw message;
+      throw new AE({ actual, expected, operator, message });
+    };
+    a.ok = function ok(value, message) {
+      if (!value) {
+        if (arguments.length === 0) throw new AE({ actual: undefined, expected: true, operator: '==', message: 'No value argument passed to `assert.ok()`' });
+        failWith(value, true, '==', message);
+      }
+    };
+    a.strictEqual = function strictEqual(actual, expected, message) {
+      if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified.', TypeError);
+      if (!Object.is(actual, expected)) failWith(actual, expected, 'strictEqual', message);
+    };
+    a.notStrictEqual = function notStrictEqual(actual, expected, message) {
+      if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified.', TypeError);
+      if (Object.is(actual, expected)) failWith(actual, expected, 'notStrictEqual', message);
+    };
+    if (a.strict) {
+      a.strict.ok = a.ok;
+      a.strict.strictEqual = a.strictEqual;
+      a.strict.notStrictEqual = a.notStrictEqual;
+      a.strict.equal = a.strictEqual;
+      a.strict.notEqual = a.notStrictEqual;
+    }
+  }
+
   // Done.
 };
