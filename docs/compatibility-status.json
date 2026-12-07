@@ -1,7 +1,12 @@
 {
-  "generated_at": "2026-12-07 02:43 UTC",
-  "git_sha": "686f9dd02",
+  "generated_at": "2026-12-07 03:37 UTC",
+  "git_sha": "ddb321133",
   "zig_js_version": "0.2.4",
+  "ts_unwired_corpora": {
+    "fourslash": 6567,
+    "projects": 198,
+    "transpile": 22
+  },
   "suites": {
     "ts_cli": {
       "name": "ts_cli",
@@ -274,352 +279,401 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 73,
-      "skipped": 0,
+      "passed": 54,
+      "skipped": 19,
       "failed": 355,
-      "pass_rate_pct": 17.06,
-      "elapsed_sec": 50.2,
+      "pass_rate_pct": 13.2,
+      "coverage_pct": 12.62,
+      "elapsed_sec": 39.7,
       "categories": {
         "(root)": {
-          "passed": 4,
-          "skipped": 0,
+          "passed": 1,
+          "skipped": 3,
           "failed": 5,
           "total": 9,
-          "pass_rate_pct": 44.4
+          "pass_rate_pct": 16.7,
+          "coverage_pct": 11.1
         },
         "binary": {
-          "passed": 1,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "bundler": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "compile": {
-          "passed": 1,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "console": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "cookie": {
           "passed": 1,
           "skipped": 0,
           "failed": 4,
           "total": 5,
-          "pass_rate_pct": 20.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "cron": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "crypto": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "css": {
           "passed": 1,
           "skipped": 0,
           "failed": 15,
           "total": 16,
-          "pass_rate_pct": 6.2
+          "pass_rate_pct": 6.2,
+          "coverage_pct": 6.2
         },
         "dns": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "fetch": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "ffi": {
-          "passed": 1,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 1,
           "failed": 4,
           "total": 5,
-          "pass_rate_pct": 20.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "glob": {
           "passed": 2,
           "skipped": 0,
           "failed": 4,
           "total": 6,
-          "pass_rate_pct": 33.3
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         },
         "http": {
-          "passed": 3,
-          "skipped": 0,
+          "passed": 1,
+          "skipped": 2,
           "failed": 45,
           "total": 48,
-          "pass_rate_pct": 6.2
+          "pass_rate_pct": 2.2,
+          "coverage_pct": 2.1
         },
         "image": {
           "passed": 0,
           "skipped": 0,
           "failed": 4,
           "total": 4,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "import-attributes": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "ini": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "io": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "jsc": {
           "passed": 3,
           "skipped": 0,
           "failed": 3,
           "total": 6,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "jsc-stress": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "json5": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "jsonc": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "jsonl": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "md": {
           "passed": 2,
           "skipped": 0,
           "failed": 4,
           "total": 6,
-          "pass_rate_pct": 33.3
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         },
         "net": {
-          "passed": 1,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 1,
           "failed": 4,
           "total": 5,
-          "pass_rate_pct": 20.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "patch": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "perf": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "perf_hooks": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "plugin": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "repl": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "resolve": {
-          "passed": 6,
-          "skipped": 0,
+          "passed": 4,
+          "skipped": 2,
           "failed": 30,
           "total": 36,
-          "pass_rate_pct": 16.7
+          "pass_rate_pct": 11.8,
+          "coverage_pct": 11.1
         },
         "s3": {
-          "passed": 1,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 1,
           "failed": 10,
           "total": 11,
-          "pass_rate_pct": 9.1
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "shell": {
           "passed": 5,
           "skipped": 0,
           "failed": 33,
           "total": 38,
-          "pass_rate_pct": 13.2
+          "pass_rate_pct": 13.2,
+          "coverage_pct": 13.2
         },
         "sourcemap": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "spawn": {
-          "passed": 7,
-          "skipped": 0,
+          "passed": 5,
+          "skipped": 2,
           "failed": 33,
           "total": 40,
-          "pass_rate_pct": 17.5
+          "pass_rate_pct": 13.2,
+          "coverage_pct": 12.5
         },
         "sqlite": {
           "passed": 1,
           "skipped": 0,
           "failed": 2,
           "total": 3,
-          "pass_rate_pct": 33.3
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         },
         "stream": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "sys": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "terminal": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "test": {
-          "passed": 19,
-          "skipped": 0,
+          "passed": 16,
+          "skipped": 3,
           "failed": 56,
           "total": 75,
-          "pass_rate_pct": 25.3
+          "pass_rate_pct": 22.2,
+          "coverage_pct": 21.3
         },
         "transpiler": {
           "passed": 0,
           "skipped": 0,
           "failed": 5,
           "total": 5,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "typescript": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "udp": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "util": {
-          "passed": 12,
-          "skipped": 0,
+          "passed": 10,
+          "skipped": 2,
           "failed": 44,
           "total": 56,
-          "pass_rate_pct": 21.4
+          "pass_rate_pct": 18.5,
+          "coverage_pct": 17.9
         },
         "wasm": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "websocket": {
           "passed": 0,
           "skipped": 0,
           "failed": 4,
           "total": 4,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "webview": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "yaml": {
           "passed": 1,
           "skipped": 0,
           "failed": 2,
           "total": 3,
-          "pass_rate_pct": 33.3
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         }
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (5.0s)",
+          "error": "TIMEOUT (3.5s)",
           "count": 54
         },
         {
@@ -699,142 +753,160 @@
           "count": 2
         }
       ],
-      "title": "Bun Official Test Suite (js/bun)",
+      "title": "Bun Core Runtime (js/bun)",
       "source": "packages/runtime/test/test/js/bun/**"
     },
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 14,
-      "skipped": 0,
+      "passed": 7,
+      "skipped": 7,
       "failed": 137,
-      "pass_rate_pct": 9.27,
-      "elapsed_sec": 30.6,
+      "pass_rate_pct": 4.86,
+      "coverage_pct": 4.64,
+      "elapsed_sec": 22.1,
       "categories": {
         "(root)": {
           "passed": 1,
           "skipped": 0,
           "failed": 5,
           "total": 6,
-          "pass_rate_pct": 16.7
+          "pass_rate_pct": 16.7,
+          "coverage_pct": 16.7
         },
         "abort": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "broadcastchannel": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "console": {
           "passed": 1,
           "skipped": 0,
           "failed": 3,
           "total": 4,
-          "pass_rate_pct": 25.0
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 25.0
         },
         "crypto": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "encoding": {
           "passed": 0,
           "skipped": 0,
           "failed": 8,
           "total": 8,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "fetch": {
-          "passed": 7,
-          "skipped": 0,
+          "passed": 4,
+          "skipped": 3,
           "failed": 54,
           "total": 61,
-          "pass_rate_pct": 11.5
+          "pass_rate_pct": 6.9,
+          "coverage_pct": 6.6
         },
         "html": {
           "passed": 0,
           "skipped": 0,
           "failed": 5,
           "total": 5,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "intl": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "request": {
           "passed": 0,
           "skipped": 0,
           "failed": 4,
           "total": 4,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "streams": {
           "passed": 0,
           "skipped": 0,
           "failed": 7,
           "total": 7,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "timers": {
           "passed": 1,
           "skipped": 0,
           "failed": 7,
           "total": 8,
-          "pass_rate_pct": 12.5
+          "pass_rate_pct": 12.5,
+          "coverage_pct": 12.5
         },
         "url": {
-          "passed": 1,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 1,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "urlpattern": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "util": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "websocket": {
-          "passed": 3,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 3,
           "failed": 20,
           "total": 23,
-          "pass_rate_pct": 13.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "workers": {
           "passed": 0,
           "skipped": 0,
           "failed": 12,
           "total": 12,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         }
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (5.0s)",
-          "count": 39
+          "error": "TIMEOUT (3.5s)",
+          "count": 41
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -858,10 +930,6 @@
         },
         {
           "error": "TypeError: ReadableStream Request body requires duplex",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: TypeError: timer.refresh is not a function. (In 'timer.refresh()', 'timer.refresh' is undefi",
           "count": 2
         },
         {
@@ -893,11 +961,15 @@
           "count": 1
         },
         {
+          "error": "TypeError: readableStreamFromArray([input.value]).pipeThrough is not a function. (In 'readableStreamFromArray([input.val",
+          "count": 1
+        },
+        {
           "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
           "count": 1
         },
         {
-          "error": "TypeError: readableStreamFromArray([input.value]).pipeThrough is not a function. (In 'readableStreamFromArray([input.val",
+          "error": "TypeError: input.pipeThrough is not a function. (In 'input.pipeThrough(new TextDecoderStream())', 'input.pipeThrough' is",
           "count": 1
         },
         {
@@ -909,272 +981,308 @@
           "count": 1
         },
         {
-          "error": "TypeError: input.pipeThrough is not a function. (In 'input.pipeThrough(new TextDecoderStream())', 'input.pipeThrough' is",
+          "error": "TypeError: Invalid digest: sha3-256",
           "count": 1
         }
       ],
-      "title": "Web API Test Suite (js/web)",
+      "title": "Web Platform APIs (js/web)",
       "source": "packages/runtime/test/test/js/web/**"
     },
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 39,
-      "skipped": 0,
+      "passed": 23,
+      "skipped": 16,
       "failed": 226,
-      "pass_rate_pct": 14.72,
-      "elapsed_sec": 22.3,
+      "pass_rate_pct": 9.24,
+      "coverage_pct": 8.68,
+      "elapsed_sec": 18.8,
       "categories": {
         "(root)": {
-          "passed": 5,
-          "skipped": 0,
+          "passed": 3,
+          "skipped": 2,
           "failed": 16,
           "total": 21,
-          "pass_rate_pct": 23.8
+          "pass_rate_pct": 15.8,
+          "coverage_pct": 14.3
         },
         "assert": {
           "passed": 1,
           "skipped": 0,
           "failed": 4,
           "total": 5,
-          "pass_rate_pct": 20.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "async_hooks": {
           "passed": 1,
           "skipped": 0,
           "failed": 4,
           "total": 5,
-          "pass_rate_pct": 20.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "child_process": {
           "passed": 0,
           "skipped": 0,
           "failed": 8,
           "total": 8,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "console": {
           "passed": 1,
           "skipped": 0,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "crypto": {
           "passed": 1,
           "skipped": 0,
           "failed": 16,
           "total": 17,
-          "pass_rate_pct": 5.9
+          "pass_rate_pct": 5.9,
+          "coverage_pct": 5.9
         },
         "dgram": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "diagnostics_channel": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "dns": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "events": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "fs": {
-          "passed": 4,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 4,
           "failed": 17,
           "total": 21,
-          "pass_rate_pct": 19.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "http": {
-          "passed": 2,
-          "skipped": 0,
+          "passed": 1,
+          "skipped": 1,
           "failed": 20,
           "total": 22,
-          "pass_rate_pct": 9.1
+          "pass_rate_pct": 4.8,
+          "coverage_pct": 4.5
         },
         "http2": {
           "passed": 0,
           "skipped": 0,
           "failed": 5,
           "total": 5,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "inspector": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "module": {
           "passed": 1,
           "skipped": 0,
           "failed": 7,
           "total": 8,
-          "pass_rate_pct": 12.5
+          "pass_rate_pct": 12.5,
+          "coverage_pct": 12.5
         },
         "net": {
           "passed": 1,
           "skipped": 0,
           "failed": 6,
           "total": 7,
-          "pass_rate_pct": 14.3
+          "pass_rate_pct": 14.3,
+          "coverage_pct": 14.3
         },
         "os": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "path": {
-          "passed": 8,
-          "skipped": 0,
+          "passed": 7,
+          "skipped": 1,
           "failed": 11,
           "total": 19,
-          "pass_rate_pct": 42.1
+          "pass_rate_pct": 38.9,
+          "coverage_pct": 36.8
         },
         "perf_hooks": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "process": {
-          "passed": 3,
-          "skipped": 0,
+          "passed": 2,
+          "skipped": 1,
           "failed": 14,
           "total": 17,
-          "pass_rate_pct": 17.6
+          "pass_rate_pct": 12.5,
+          "coverage_pct": 11.8
         },
         "promise": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "readline": {
           "passed": 0,
           "skipped": 0,
           "failed": 7,
           "total": 7,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "stream": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "string_decoder": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "test_runner": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "timers": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "timers.promises": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "tls": {
-          "passed": 2,
-          "skipped": 0,
+          "passed": 0,
+          "skipped": 2,
           "failed": 20,
           "total": 22,
-          "pass_rate_pct": 9.1
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "url": {
-          "passed": 9,
-          "skipped": 0,
+          "passed": 4,
+          "skipped": 5,
           "failed": 8,
           "total": 17,
-          "pass_rate_pct": 52.9
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 23.5
         },
         "util": {
           "passed": 0,
           "skipped": 0,
           "failed": 17,
           "total": 17,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "v8": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "vm": {
           "passed": 0,
           "skipped": 0,
           "failed": 7,
           "total": 7,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "watch": {
           "passed": 0,
           "skipped": 0,
           "failed": 5,
           "total": 5,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "worker_threads": {
           "passed": 0,
           "skipped": 0,
           "failed": 5,
           "total": 5,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "zlib": {
           "passed": 0,
           "skipped": 0,
           "failed": 9,
           "total": 9,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         }
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (5.0s)",
-          "count": 18
+          "error": "TIMEOUT (3.5s)",
+          "count": 20
         },
         {
           "error": "at AssertionError (home:tool-builtins-install:<line>)",
@@ -1193,16 +1301,16 @@
           "count": 7
         },
         {
-          "error": "Error: Expected function to throw",
-          "count": 4
-        },
-        {
           "error": "Error: Expected 1 to be 0",
           "count": 4
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module node:http2 from <path>",
           "count": 4
+        },
+        {
+          "error": "Error: Expected function to throw",
+          "count": 3
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -1221,11 +1329,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected NOT: Expected function not to throw",
+          "error": "Error: Home process.binding supports native fs/os.errno constants only",
           "count": 2
         },
         {
-          "error": "Error: Home process.binding supports native fs/os.errno constants only",
+          "error": "Error: Expected NOT: Expected function not to throw",
           "count": 2
         },
         {
@@ -1241,7 +1349,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected promise to reject, but it resolved",
+          "error": "Uncaught uncaughtException: Error: Home AsyncLocalStorage disable and async resource lifecycle hooks are not implemented",
           "count": 1
         },
         {
@@ -1249,11 +1357,11 @@
           "count": 1
         },
         {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new EventEmitterAsyncResource(\"test\")')",
+          "error": "Error: Expected promise to reject, but it resolved",
           "count": 1
         }
       ],
-      "title": "Bun Node.js Compat Suite (js/node)",
+      "title": "Bun Node.js Compat (js/node)",
       "source": "packages/runtime/test/test/js/node/**/*.test.*"
     },
     "node_parallel": {
@@ -2411,6 +2519,1683 @@
       ],
       "title": "Official Node.js Test Suite (test/sequential)",
       "source": "packages/runtime/test/test/js/node/test/sequential/test-*"
+    },
+    "bun_regression": {
+      "name": "bun_regression",
+      "total": 396,
+      "passed": 62,
+      "skipped": 18,
+      "failed": 316,
+      "pass_rate_pct": 16.4,
+      "coverage_pct": 15.66,
+      "elapsed_sec": 29.1,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 2,
+          "total": 2,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "issue": {
+          "passed": 62,
+          "skipped": 18,
+          "failed": 314,
+          "total": 394,
+          "pass_rate_pct": 16.5,
+          "coverage_pct": 15.7
+        }
+      },
+      "top_errors": [
+        {
+          "error": "TIMEOUT (3.5s)",
+          "count": 35
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
+          "count": 26
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 12
+        },
+        {
+          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
+          "count": 9
+        },
+        {
+          "error": "TypeError: net.createServer is not a function. (In 'net.createServer((socket) => {",
+          "count": 8
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
+          "count": 5
+        },
+        {
+          "error": "Error: Expected function to throw",
+          "count": 4
+        },
+        {
+          "error": "ReferenceError: Can't find variable: HTMLRewriter",
+          "count": 4
+        },
+        {
+          "error": "Error: Expected false to be true",
+          "count": 4
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module node:http2 from <path>",
+          "count": 4
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module ws from <path>",
+          "count": 3
+        },
+        {
+          "error": "TypeError: Expected a native file URL object",
+          "count": 3
+        },
+        {
+          "error": "SyntaxError: JSON Parse error: Unexpected EOF",
+          "count": 3
+        },
+        {
+          "error": "TypeError: Bun.serve requires a fetch(request) handler",
+          "count": 3
+        },
+        {
+          "error": "TypeError: Path must be a string",
+          "count": 3
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module node-fetch from <path>",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected NOT: Expected 0 to be 0",
+          "count": 2
+        },
+        {
+          "error": "Error: Failed with exit code 1",
+          "count": 2
+        },
+        {
+          "error": "TypeError: Transpiler requires an options object",
+          "count": 2
+        },
+        {
+          "error": "Error: Command <path> failed:",
+          "count": 2
+        }
+      ],
+      "title": "Bun Regressions (regression/)",
+      "source": "packages/runtime/test/test/regression/**"
+    },
+    "bun_cli": {
+      "name": "bun_cli",
+      "total": 152,
+      "passed": 7,
+      "skipped": 3,
+      "failed": 142,
+      "pass_rate_pct": 4.7,
+      "coverage_pct": 4.61,
+      "elapsed_sec": 20.7,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 8,
+          "total": 8,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "create": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "env": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 2,
+          "total": 2,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "hot": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 3,
+          "total": 3,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "init": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "inspect": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 4,
+          "total": 4,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "install": {
+          "passed": 1,
+          "skipped": 1,
+          "failed": 71,
+          "total": 73,
+          "pass_rate_pct": 1.4,
+          "coverage_pct": 1.4
+        },
+        "run": {
+          "passed": 5,
+          "skipped": 2,
+          "failed": 35,
+          "total": 42,
+          "pass_rate_pct": 12.5,
+          "coverage_pct": 11.9
+        },
+        "test": {
+          "passed": 1,
+          "skipped": 0,
+          "failed": 15,
+          "total": 16,
+          "pass_rate_pct": 6.2,
+          "coverage_pct": 6.2
+        },
+        "watch": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 2,
+          "total": 2,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "TIMEOUT (3.5s)",
+          "count": 22
+        },
+        {
+          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
+          "count": 17
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
+          "count": 16
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module verdaccio/bin/verdaccio from <path>",
+          "count": 9
+        },
+        {
+          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
+          "count": 6
+        },
+        {
+          "error": "Error: Expected 2 to be 0",
+          "count": 5
+        },
+        {
+          "error": "Error: Failed with exit code 1",
+          "count": 4
+        },
+        {
+          "error": "Uncaught unhandledRejection: ExpectError: Expected 1 to be 0",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected \"usage: home-tool [--conditions <name>]... eval <typescript> [--print] | home-tool run <file> [args...] ",
+          "count": 2
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: Cannot destructure property 'parseLockfile' from null or undefined value",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected \"\" to contain \"ok\"",
+          "count": 2
+        },
+        {
+          "error": "Uncaught unhandledRejection: TypeError: test.todoIf is not a function. (In 'test.todoIf(isCI || isWindows)', 'test.todoI",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"\" to be \"hello\"",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected undefined to contain \"Loaded 129 directories\"",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module strip-ansi from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: describe.todoIf is not a function. (In 'describe.todoIf(isBroken && isWindows)', 'describ",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"\" to contain \".only is disabled in CI environments\"",
+          "count": 1
+        },
+        {
+          "error": "TypeError: isOperatingSystemMatch is not a function. (In 'isOperatingSystemMatch(os)', 'isOperatingSystemMatch' is undef",
+          "count": 1
+        },
+        {
+          "error": "Uncaught unhandledRejection: TypeError: test.todoIf is not a function. (In 'test.todoIf(isWindows)', 'test.todoIf' is un",
+          "count": 1
+        },
+        {
+          "error": "TypeError: net.createServer is not a function. (In 'net.createServer((socket) => {",
+          "count": 1
+        }
+      ],
+      "title": "Bun CLI (cli/)",
+      "source": "packages/runtime/test/test/cli/**"
+    },
+    "bun_bundler": {
+      "name": "bun_bundler",
+      "total": 92,
+      "passed": 4,
+      "skipped": 0,
+      "failed": 88,
+      "pass_rate_pct": 4.35,
+      "coverage_pct": 4.35,
+      "elapsed_sec": 6.5,
+      "categories": {
+        "(root)": {
+          "passed": 1,
+          "skipped": 0,
+          "failed": 48,
+          "total": 49,
+          "pass_rate_pct": 2.0,
+          "coverage_pct": 2.0
+        },
+        "css": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 8,
+          "total": 8,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "esbuild": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 13,
+          "total": 13,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "resolver": {
+          "passed": 1,
+          "skipped": 0,
+          "failed": 2,
+          "total": 3,
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
+        },
+        "transpiler": {
+          "passed": 2,
+          "skipped": 0,
+          "failed": 17,
+          "total": 19,
+          "pass_rate_pct": 10.5,
+          "coverage_pct": 10.5
+        }
+      },
+      "top_errors": [
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module esbuild from <path>",
+          "count": 57
+        },
+        {
+          "error": "TIMEOUT (3.5s)",
+          "count": 4
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
+          "count": 3
+        },
+        {
+          "error": "Error: Expected { stdout: \"\", stderr: \"home-tool (zig-js): TypeError: Bun.build is not a function. (In 'Bun.build({ entr",
+          "count": 2
+        },
+        {
+          "error": "TypeError: Bun.build is not a function. (In 'Bun.build({ entrypoints: [join(dir, \"app.js\")], compile: { outfile: join(di",
+          "count": 1
+        },
+        {
+          "error": "TypeError: Bun.build is not a function. (In 'Bun.build({ entrypoints: [join(String(dir), \"app.js\")], compile: true, sour",
+          "count": 1
+        },
+        {
+          "error": "TypeError: Bun.build is not a function. (In 'Bun.build({ entrypoints: [\"/entry.js\"], files: { \"/entry.js\": `import data ",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: describe.skipIf(!isWindows).concurrent is not a function. (In 'describe.skipIf(!isWindows",
+          "count": 1
+        },
+        {
+          "error": "TypeError: Bun.build is not a function. (In 'Bun.build({ entrypoints: [join(String(dir), \"ismapp.ts\")], compile: { outfi",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module ../../packages/bun-native-bundler-plugin-api/bundler_plugin.h from <pat",
+          "count": 1
+        },
+        {
+          "error": "TypeError: Bun.build is not a function. (In 'Bun.build({ entrypoints: [path.join(String(dir), \"src\", \"index.js\")], outdi",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot emit module <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): ReferenceError: Can't find variable: __decorate",
+          "count": 1
+        },
+        {
+          "error": "TypeError: Bun.build is not a function. (In 'Bun.build({ entrypoints: [`${dir}/index.html`], compile: true, target: \"bro",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
+          "count": 1
+        },
+        {
+          "error": "TypeError: undefined is not an object (evaluating 'WithStatic.boop')",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 0 to be 1",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): SyntaxError: Function statements must have a name.",
+          "count": 1
+        },
+        {
+          "error": "TypeError: expect([path.join(__home_import_meta_0.dir, \"sloppy-mode-fixture.ts\")]).toRun is not a function. (In 'expect(",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"[objectObject]112343245266666666\" to be \"{\\\"c\u00f3digo\\\":1,\\\"c\u00f3digo2\\\":2,\\\"c\u00f3digo3\\\":3,\\\"c\u00f3digo4\\\":4,\\\"c\u00f3di",
+          "count": 1
+        }
+      ],
+      "title": "Bun Bundler (bundler/)",
+      "source": "packages/runtime/test/test/bundler/**"
+    },
+    "bun_third_party": {
+      "name": "bun_third_party",
+      "total": 120,
+      "passed": 0,
+      "skipped": 2,
+      "failed": 118,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 1.6,
+      "categories": {
+        "@azure": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "@duckdb": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "@electric-sql": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "@fastify": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "@napi-rs": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "astro": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "body-parser": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 3,
+          "total": 3,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "comlink": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "duckdb": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "es-module-lexer": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "esbuild": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "express": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 9,
+          "total": 9,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "grpc-js": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 29,
+          "total": 29,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "hono": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 2,
+          "total": 2,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "http2-wrapper": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "jsonwebtoken": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 33,
+          "total": 33,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "mongodb": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "msw": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "next-auth": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "nodemailer": {
+          "passed": 0,
+          "skipped": 1,
+          "failed": 0,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "pg": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "pg-gateway": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "pino": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "pnpm": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "postgres": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "prisma": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "prompts": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "remix": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "resvg": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "rollup-v4": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "socket.io": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 11,
+          "total": 11,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "solc": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "st": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "stripe": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "svelte": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "undici-h2": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "webpack": {
+          "passed": 0,
+          "skipped": 1,
+          "failed": 0,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "wpt-h2": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "yargs": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module jsonwebtoken from <path>",
+          "count": 31
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @grpc/grpc-js from <path>",
+          "count": 16
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module socket.io from <path>",
+          "count": 11
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module express from <path>",
+          "count": 9
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @grpc/grpc-js/build/src from <path>",
+          "count": 6
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @napi-rs/canvas from <path>",
+          "count": 2
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @electric-sql/pglite from <path>",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
+          "count": 2
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @fastify/websocket from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module astro from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @azure/service-bus from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module body-parser from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @duckdb/node-api from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module comlink from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module duckdb from <path>",
+          "count": 1
+        },
+        {
+          "error": "Error: Failed with exit code 1",
+          "count": 1
+        },
+        {
+          "error": "SyntaxError: JSON Parse error: Unexpected EOF",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @grpc/grpc-js/build/src/duration from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @grpc/grpc-js/build/src/metadata from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module @grpc/grpc-js/build/src/logging from <path>",
+          "count": 1
+        }
+      ],
+      "title": "Bun Third-Party Ecosystem (js/third_party/)",
+      "source": "packages/runtime/test/test/js/third_party/**"
+    },
+    "bun_napi": {
+      "name": "bun_napi",
+      "total": 60,
+      "passed": 0,
+      "skipped": 0,
+      "failed": 60,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 1.1,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 5,
+          "total": 5,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "node-napi-tests": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 55,
+          "total": 55,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 24
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: test.todoIf is not a function. (In 'test.todoIf([\"test.js\"].includes(file))', 'test.todoI",
+          "count": 6
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module ../../src/jsc/bindings/libuv/generate_uv_posix_stubs_constants from <pa",
+          "count": 2
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot emit module <path>",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: it.todoIf is not a function. (In 'it.todoIf(isCI && (isMacOS || isMusl))', 'it.todoIf' is",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: building napi-app addons failed",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: test.todoIf is not a function. (In 'test.todoIf([\"test.js\", \"test-gcable.js\", \"test-gcabl",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: test.todoIf is not a function. (In 'test.todoIf([\"test.js\", \"test-uncaught.js\", \"test-asy",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: test.todoIf is not a function. (In 'test.todoIf([\"test-resolve-async.js\", \"test-async-hoo",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "node-gyp rebuild in <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: test.todoIf is not a function. (In 'test.todoIf([\"test.js\", \"test2.js\", \"test_threads.js\"",
+          "count": 1
+        }
+      ],
+      "title": "Bun N-API (napi/)",
+      "source": "packages/runtime/test/test/napi/**"
+    },
+    "bun_sql": {
+      "name": "bun_sql",
+      "total": 35,
+      "passed": 4,
+      "skipped": 13,
+      "failed": 18,
+      "pass_rate_pct": 18.18,
+      "coverage_pct": 11.43,
+      "elapsed_sec": 0.9,
+      "categories": {
+        "(root)": {
+          "passed": 4,
+          "skipped": 13,
+          "failed": 18,
+          "total": 35,
+          "pass_rate_pct": 18.2,
+          "coverage_pct": 11.4
+        }
+      },
+      "top_errors": [
+        {
+          "error": "TypeError: net.createServer is not a function. (In 'net.createServer(onSocket)', 'net.createServer' is undefined)",
+          "count": 10
+        },
+        {
+          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL(undefined, { adapter: \"sqlite\", filename: \":memory:\" })')",
+          "count": 1
+        },
+        {
+          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL(\"sqlite://:memory:\")')",
+          "count": 1
+        },
+        {
+          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL(\"mysql://urluser:urlpass@urlhost:3306/urldb\", { hostname:",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
+          "count": 1
+        },
+        {
+          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL(url)')",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new SQL(\"sqlite://:memory:\")')",
+          "count": 1
+        },
+        {
+          "error": "TypeError: undefined is not a constructor (evaluating 'new SQL({ ...base, username: \"u\" })')",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"\" to be \"onclose: ERR_MYSQL_CONNECTION_CLOSED\\nuncaught: boom from onclose\\nclosed\\nquery rejected: ERR",
+          "count": 1
+        }
+      ],
+      "title": "Bun SQL (js/sql/)",
+      "source": "packages/runtime/test/test/js/sql/**"
+    },
+    "bun_bake": {
+      "name": "bun_bake",
+      "total": 24,
+      "passed": 1,
+      "skipped": 0,
+      "failed": 23,
+      "pass_rate_pct": 4.17,
+      "coverage_pct": 4.17,
+      "elapsed_sec": 0.6,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 4,
+          "total": 4,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "dev": {
+          "passed": 1,
+          "skipped": 0,
+          "failed": 19,
+          "total": 20,
+          "pass_rate_pct": 5.0,
+          "coverage_pct": 5.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module esbuild from <path>",
+          "count": 17
+        },
+        {
+          "error": "Error: Expected null to be undefined",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module peechy from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module source-map from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: Cannot destructure property 'parseRoutePattern' from null or undefined value",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected value to be defined, got undefined",
+          "count": 1
+        },
+        {
+          "error": "Error: Failed with exit code 1",
+          "count": 1
+        }
+      ],
+      "title": "Bun Bake / DevServer (bake/)",
+      "source": "packages/runtime/test/test/bake/**"
+    },
+    "bun_integration": {
+      "name": "bun_integration",
+      "total": 21,
+      "passed": 2,
+      "skipped": 1,
+      "failed": 18,
+      "pass_rate_pct": 10.0,
+      "coverage_pct": 9.52,
+      "elapsed_sec": 3.5,
+      "categories": {
+        "bun-lambda": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "bun-types": {
+          "passed": 2,
+          "skipped": 0,
+          "failed": 2,
+          "total": 4,
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
+        },
+        "esbuild": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "expo-app": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "jsdom": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "mysql2": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "nest": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "next-pages": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 3,
+          "total": 3,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "sass": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "sharp": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "svelte": {
+          "passed": 0,
+          "skipped": 1,
+          "failed": 1,
+          "total": 2,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "typegraphql": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 3,
+          "total": 3,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "vite-build": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module reflect-metadata from <path>",
+          "count": 4
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: Cannot destructure property 'parseLockfile' from null or undefined value",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
+          "count": 2
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot emit module <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module jsdom from <path>",
+          "count": 1
+        },
+        {
+          "error": "Error: ENOENT: stat '<path>'",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module mysql2/promise from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module p-queue from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module sass from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module sharp from <path>",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: ENOENT: stat '<path>'",
+          "count": 1
+        },
+        {
+          "error": "TIMEOUT (3.5s)",
+          "count": 1
+        }
+      ],
+      "title": "Bun Integration (integration/)",
+      "source": "packages/runtime/test/test/integration/**"
+    },
+    "bun_deno": {
+      "name": "bun_deno",
+      "total": 16,
+      "passed": 3,
+      "skipped": 1,
+      "failed": 12,
+      "pass_rate_pct": 20.0,
+      "coverage_pct": 18.75,
+      "elapsed_sec": 0.3,
+      "categories": {
+        "abort": {
+          "passed": 1,
+          "skipped": 0,
+          "failed": 0,
+          "total": 1,
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
+        },
+        "crypto": {
+          "passed": 1,
+          "skipped": 0,
+          "failed": 1,
+          "total": 2,
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
+        },
+        "encoding": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "event": {
+          "passed": 1,
+          "skipped": 0,
+          "failed": 2,
+          "total": 3,
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
+        },
+        "fetch": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 5,
+          "total": 5,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "performance": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "url": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 2,
+          "total": 2,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "v8": {
+          "passed": 0,
+          "skipped": 1,
+          "failed": 0,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "Error: Expected an error to be thrown",
+          "count": 2
+        },
+        {
+          "error": "TypeError: ReadableStream Request body requires duplex",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected \"\u0089\u0095\u009f\u00bf\" to equal \"\u2030\u2022\u0178\u00bf\"",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected undefined to be truthy",
+          "count": 1
+        },
+        {
+          "error": "TypeError: blob.stream is not a function. (In 'blob.stream()', 'blob.stream' is undefined)",
+          "count": 1
+        },
+        {
+          "error": "Error: Unsupported SubtleCrypto key format: jwk",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected null to equal \"2\"",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 1 to equal 2",
+          "count": 1
+        },
+        {
+          "error": "TypeError: Invalid URL",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected false to be truthy",
+          "count": 1
+        }
+      ],
+      "title": "Bun Deno Compat (js/deno/)",
+      "source": "packages/runtime/test/test/js/deno/**"
+    },
+    "bun_valkey": {
+      "name": "bun_valkey",
+      "total": 15,
+      "passed": 0,
+      "skipped": 11,
+      "failed": 4,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 3.7,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 1,
+          "failed": 3,
+          "total": 4,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "integration": {
+          "passed": 0,
+          "skipped": 1,
+          "failed": 0,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "reliability": {
+          "passed": 0,
+          "skipped": 4,
+          "failed": 1,
+          "total": 5,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "unit": {
+          "passed": 0,
+          "skipped": 5,
+          "failed": 0,
+          "total": 5,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "Error: Expected \"\" to contain \"OK:\"",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
+          "count": 1
+        },
+        {
+          "error": "TypeError: net.createServer is not a function. (In 'net.createServer((socket) => {",
+          "count": 1
+        },
+        {
+          "error": "TIMEOUT (3.5s)",
+          "count": 1
+        }
+      ],
+      "title": "Bun Valkey / Redis (js/valkey/)",
+      "source": "packages/runtime/test/test/js/valkey/**"
+    },
+    "bun_internal": {
+      "name": "bun_internal",
+      "total": 14,
+      "passed": 0,
+      "skipped": 1,
+      "failed": 13,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 0.2,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 1,
+          "failed": 13,
+          "total": 14,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module ../../scripts/glob-sources.ts from <path>",
+          "count": 3
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module ../../scripts/build/config.ts from <path>",
+          "count": 2
+        },
+        {
+          "error": "TypeError: undefined is not an object (evaluating 'bindgen.requiredAndOptionalArg')",
+          "count": 1
+        },
+        {
+          "error": "TypeError: linearFifoOrderedRemoveProbe is not a function. (In 'linearFifoOrderedRemoveProbe(1)', 'linearFifoOrderedRemo",
+          "count": 1
+        },
+        {
+          "error": "TypeError: undefined is not a constructor (evaluating 'new Dequeue()')",
+          "count": 1
+        },
+        {
+          "error": "TypeError: highlighter is not a function. (In 'highlighter(\"`can do ${123} ${'123'} ${`123`}`\")', 'highlighter' is undef",
+          "count": 1
+        },
+        {
+          "error": "TypeError: Bun.build is not a function. (In 'Bun.build({ entrypoints: [`${dir}/input.css`], outdir: dir })', 'Bun.build'",
+          "count": 1
+        },
+        {
+          "error": "TypeError: escapePowershell is not a function. (In 'escapePowershell(\"foo\")', 'escapePowershell' is undefined)",
+          "count": 1
+        },
+        {
+          "error": "Error: ENOENT: readdir '<path>' (FileNotFound)",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected undefined to be a function",
+          "count": 1
+        }
+      ],
+      "title": "Bun Internals (internal/)",
+      "source": "packages/runtime/test/test/internal/**"
+    },
+    "bun_first_party": {
+      "name": "bun_first_party",
+      "total": 5,
+      "passed": 0,
+      "skipped": 0,
+      "failed": 5,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 0.4,
+      "categories": {
+        "undici": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 2,
+          "total": 2,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "utf-8-validate": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "ws": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 2,
+          "total": 2,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module utf-8-validate from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module ws from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module tls from <path>",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: The superclass is not a constructor.",
+          "count": 1
+        },
+        {
+          "error": "TypeError: The superclass is not a constructor.",
+          "count": 1
+        }
+      ],
+      "title": "Bun First-Party (js/first_party/)",
+      "source": "packages/runtime/test/test/js/first_party/**"
+    },
+    "bun_workerd": {
+      "name": "bun_workerd",
+      "total": 3,
+      "passed": 0,
+      "skipped": 0,
+      "failed": 3,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 0.2,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 3,
+          "total": 3,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "ReferenceError: Can't find variable: HTMLRewriter",
+          "count": 1
+        },
+        {
+          "error": "home-tool (zig-js): RangeError: Readable byte streams are not implemented",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"home-tool (zig-js): ReferenceError: Can't find variable: HTMLRewriter\" to be \"\"",
+          "count": 1
+        }
+      ],
+      "title": "Bun Workerd Compat (js/workerd/)",
+      "source": "packages/runtime/test/test/js/workerd/**"
+    },
+    "bun_junit": {
+      "name": "bun_junit",
+      "total": 1,
+      "passed": 0,
+      "skipped": 0,
+      "failed": 1,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 0.1,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module xml2js from <path>",
+          "count": 1
+        }
+      ],
+      "title": "Bun JUnit Reporter (js/junit-reporter/)",
+      "source": "packages/runtime/test/test/js/junit-reporter/**"
+    },
+    "bun_v8": {
+      "name": "bun_v8",
+      "total": 1,
+      "passed": 0,
+      "skipped": 0,
+      "failed": 1,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 0.3,
+      "categories": {
+        "(root)": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "home-tool (zig-js): TypeError: describe.skipIf(!canBuildNodeAddons()).todoIf is not a function. (In 'describe.skipIf(!ca",
+          "count": 1
+        }
+      ],
+      "title": "Bun V8 C++ API (v8/)",
+      "source": "packages/runtime/test/test/v8/**"
+    },
+    "bun_config": {
+      "name": "bun_config",
+      "total": 1,
+      "passed": 0,
+      "skipped": 0,
+      "failed": 1,
+      "pass_rate_pct": 0.0,
+      "coverage_pct": 0.0,
+      "elapsed_sec": 0.6,
+      "categories": {
+        "bunfig": {
+          "passed": 0,
+          "skipped": 0,
+          "failed": 1,
+          "total": 1,
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        }
+      },
+      "top_errors": [
+        {
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 1
+        }
+      ],
+      "title": "Bun Config (config/)",
+      "source": "packages/runtime/test/test/config/**"
+    },
+    "ts_compiler": {
+      "name": "ts_compiler",
+      "title": "Official TypeScript Compiler Corpus (coarse; 1,747 / 6,537 sampled at 98.1%)",
+      "source": "_submodules/typescript-go/_submodules/TypeScript/tests/cases/compiler/**",
+      "source_files": 6537,
+      "sampled_total": 1747,
+      "total": 6537,
+      "passed": 1714,
+      "skipped": 0,
+      "failed": 4823,
+      "pass_rate_pct": 98.11,
+      "coverage_pct": 26.22
     }
   }
 }

@@ -179,6 +179,7 @@ export default {
         text: 'Parity',
         items: [
           { text: 'Parity Status', link: '/docs/PARITY-STATUS' },
+          { text: 'Test Suite Roadmap', link: '/docs/COMPATIBILITY_STATUS' },
           { text: 'Capability Matrix', link: '/docs/CAPABILITY_MATRIX' },
           { text: 'TypeScript', link: '/docs/PARITY-TYPESCRIPT' },
           { text: 'Node.js', link: '/docs/PARITY-NODE' },
@@ -284,6 +285,7 @@ export default {
         text: 'Parity & Status',
         items: [
           { text: 'Parity Status', link: '/docs/PARITY-STATUS' },
+          { text: 'Test Suite Roadmap', link: '/docs/COMPATIBILITY_STATUS' },
           { text: 'Capability Matrix', link: '/docs/CAPABILITY_MATRIX' },
           { text: 'TypeScript', link: '/docs/PARITY-TYPESCRIPT' },
           { text: 'Node.js', link: '/docs/PARITY-NODE' },

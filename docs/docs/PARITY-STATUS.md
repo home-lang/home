@@ -40,6 +40,7 @@ scripts/measure-parity.sh --diff       # fail if this page drifted
 **Per-feature drill-downs** — modeled after Bun's
 [Node.js compatibility doc](https://bun.com/docs/runtime/nodejs-apis):
 
+- **[100% Coverage Test Suite Roadmap](/docs/COMPATIBILITY_STATUS)** — live per-category pass / skip / fail counts across the complete upstream **TypeScript**, **Node.js** (all 47 core modules), **Bun** (all 19 suites), and **Web Platform** test suites
 - [TypeScript parity](/docs/PARITY-TYPESCRIPT) — every TypeScript feature with 🟢 / 🟡 / 🔴 status
 - [Node.js parity](/docs/PARITY-NODE) — every `node:*` module with 🟢 / 🟡 / 🔴 / ❌ status
 - [Bun parity](/docs/PARITY-BUN) — every Bun API + phase-by-phase port status
@@ -53,10 +54,11 @@ scripts/measure-parity.sh --diff       # fail if this page drifted
 
 | Area | Coverage | Source |
 |---|---|---|
-| **TypeScript — coarse corpus** | Withdrawn; actual corpus revalidation pending | `HOME_TS_CONFORMANCE_FULL=1` against upstream conformance corpus |
-| **TypeScript — exact (byte-for-byte)** | Withdrawn; prior harness fabricated matches | Pinned tsgo baselines; all previously reported corpus passes require fresh validation |
-| **TypeScript — baseline-aware (19 folders)** | Previous count withdrawn | per-fixture `.errors.txt` byte comparison |
-| **TypeScript — named-category survey** | Previous count withdrawn | `assignmentCompatibility` + `comparable` + `inOperator` + `stringLiteral` |
+| **TypeScript — coarse conformance corpus** | **3,748 / 3,817 runnable — 98.2%** (372 skipped, 69 failed; 52/52 categories) | `HOME_TS_CONFORMANCE_FULL=1` against pinned `typescript-go` / `TypeScript` conformance corpus; see [Test Suite Roadmap](/docs/COMPATIBILITY_STATUS) |
+| **TypeScript — CLI & checker parity** | **30 / 30 suites — 100.0%** (vs TS 7.0.2 & 5.9.3) | `scripts/run-ts-cli-compat.py` + `test-tsc-streams` (168/168) + Zod 4.5.2 unmodeled-any ratchet (`3 <= 3`) |
+| **TypeScript — compiler corpus (coarse)** | **1,714 / 1,747 sampled — 98.1%** (6,537 total files) | `HOME_TS_COMPILER_FULL=1`; `fourslash/` (6,567), `projects/` (198), and `transpile/` (22) tracked in [Test Suite Roadmap](/docs/COMPATIBILITY_STATUS) |
+| **Node.js — official `test/parallel` + `sequential`** | **407 / 2,162 runnable — 18.8%** (706 skipped, 1,755 failed; 2,868 total) | Real official `nodejs/node` suite on `home-tool test` (`zig-js@0.2.4`); all 47 core modules tracked in [Test Suite Roadmap](/docs/COMPATIBILITY_STATUS) |
+| **Bun — all 19 upstream suites + Web Platform** | **165+ genuine passing suites** (skips & 0-pass excluded; 1,862 total files) | Real vendored `oven-sh/bun` test suites (`js/bun`, `regression`, `js/node`, `js/web`, `cli`, `bundler`, `sql`, `napi`, etc.) in [Test Suite Roadmap](/docs/COMPATIBILITY_STATUS) |
 | **TypeScript — diagnostic codes emitted** | **1,620 / 2,079 — ~77.9%** | [Diagnostic code status](/docs/TS_DIAGNOSTIC_CODE_STATUS) — codes referenced from production source; 459 catalog-only remain, but **0 are reachable parity targets** (the reachable subset is complete) — ~455 are dead-in-reference + 4 blocked, see [Diagnostic reachability](/docs/TS_DIAGNOSTIC_REACHABILITY) |
 | **LSP wire methods** | **76 / ~80 — ~95%** | `SUPPORTED_METHODS` in `packages/ts_lsp_server/`; LSP 3.17 sync/lifecycle complete, notebook + window meta wired, workspaceSymbol/resolve + $/progress + codeAction/resolve + workspace/textDocumentContent (LSP 3.18) |
 | **Bun runtime — source files present** | **1,449 files in `packages/runtime/src/`** | live count from `scripts/measure-parity.sh --values`; audited Bun baseline is 1,193 files |
