@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-07 23:08 UTC",
-  "git_sha": "d2f05e220",
+  "generated_at": "2026-12-07 23:34 UTC",
+  "git_sha": "7307395a6",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -284,7 +284,7 @@
       "failed": 341,
       "pass_rate_pct": 16.42,
       "coverage_pct": 15.65,
-      "elapsed_sec": 161.3,
+      "elapsed_sec": 166.0,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -674,7 +674,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 54
+          "count": 56
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -682,7 +682,7 @@
         },
         {
           "error": "Error: Expected function to throw",
-          "count": 8
+          "count": 7
         },
         {
           "error": "Error: Expected 1 to be 0",
@@ -759,12 +759,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 13,
+      "passed": 12,
       "skipped": 7,
-      "failed": 131,
-      "pass_rate_pct": 9.03,
-      "coverage_pct": 8.61,
-      "elapsed_sec": 97.1,
+      "failed": 132,
+      "pass_rate_pct": 8.33,
+      "coverage_pct": 7.95,
+      "elapsed_sec": 101.3,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -775,12 +775,12 @@
           "coverage_pct": 16.7
         },
         "abort": {
-          "passed": 3,
+          "passed": 2,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "broadcastchannel": {
           "passed": 0,
@@ -906,7 +906,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 37
+          "count": 40
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -991,12 +991,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 37,
+      "passed": 38,
       "skipped": 17,
-      "failed": 211,
-      "pass_rate_pct": 14.92,
-      "coverage_pct": 13.96,
-      "elapsed_sec": 54.7,
+      "failed": 210,
+      "pass_rate_pct": 15.32,
+      "coverage_pct": 14.34,
+      "elapsed_sec": 56.2,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1087,12 +1087,12 @@
           "coverage_pct": 9.5
         },
         "http": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 1,
-          "failed": 17,
+          "failed": 16,
           "total": 22,
-          "pass_rate_pct": 19.0,
-          "coverage_pct": 18.2
+          "pass_rate_pct": 23.8,
+          "coverage_pct": 22.7
         },
         "http2": {
           "passed": 0,
@@ -1301,6 +1301,10 @@
           "count": 9
         },
         {
+          "error": "Error: Expected 1 to be 0",
+          "count": 4
+        },
+        {
           "error": "home-tool (zig-js): Error: cannot resolve module node:http2 from <path>",
           "count": 4
         },
@@ -1310,10 +1314,6 @@
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
-          "count": 3
-        },
-        {
-          "error": "Error: Expected 1 to be 0",
           "count": 3
         },
         {
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 728,
+      "passed": 770,
       "skipped": 691,
-      "failed": 1399,
-      "pass_rate_pct": 34.23,
-      "coverage_pct": 25.83,
-      "elapsed_sec": 507.8,
+      "failed": 1357,
+      "pass_rate_pct": 36.2,
+      "coverage_pct": 27.32,
+      "elapsed_sec": 519.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1391,12 +1391,12 @@
           "coverage_pct": 100.0
         },
         "assert": {
-          "passed": 3,
+          "passed": 6,
           "skipped": 0,
-          "failed": 12,
+          "failed": 9,
           "total": 15,
-          "pass_rate_pct": 20.0,
-          "coverage_pct": 20.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "async_hooks": {
           "passed": 9,
@@ -1527,12 +1527,12 @@
           "coverage_pct": 0.0
         },
         "console": {
-          "passed": 6,
+          "passed": 5,
           "skipped": 0,
-          "failed": 8,
+          "failed": 9,
           "total": 14,
-          "pass_rate_pct": 42.9,
-          "coverage_pct": 42.9
+          "pass_rate_pct": 35.7,
+          "coverage_pct": 35.7
         },
         "coverage": {
           "passed": 0,
@@ -1591,12 +1591,12 @@
           "coverage_pct": 0.0
         },
         "dgram": {
-          "passed": 41,
+          "passed": 42,
           "skipped": 4,
-          "failed": 21,
+          "failed": 20,
           "total": 66,
-          "pass_rate_pct": 66.1,
-          "coverage_pct": 62.1
+          "pass_rate_pct": 67.7,
+          "coverage_pct": 63.6
         },
         "diagnostics_channel": {
           "passed": 8,
@@ -1679,12 +1679,12 @@
           "coverage_pct": 100.0
         },
         "events": {
-          "passed": 22,
+          "passed": 30,
           "skipped": 0,
-          "failed": 17,
+          "failed": 9,
           "total": 39,
-          "pass_rate_pct": 56.4,
-          "coverage_pct": 56.4
+          "pass_rate_pct": 76.9,
+          "coverage_pct": 76.9
         },
         "eventsource": {
           "passed": 1,
@@ -1759,12 +1759,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 140,
+          "passed": 142,
           "skipped": 9,
-          "failed": 208,
+          "failed": 206,
           "total": 357,
-          "pass_rate_pct": 40.2,
-          "coverage_pct": 39.2
+          "pass_rate_pct": 40.8,
+          "coverage_pct": 39.8
         },
         "http2": {
           "passed": 0,
@@ -1887,20 +1887,20 @@
           "coverage_pct": 0.0
         },
         "module": {
-          "passed": 14,
+          "passed": 15,
           "skipped": 2,
-          "failed": 29,
+          "failed": 28,
           "total": 45,
-          "pass_rate_pct": 32.6,
-          "coverage_pct": 31.1
+          "pass_rate_pct": 34.9,
+          "coverage_pct": 33.3
         },
         "net": {
-          "passed": 64,
+          "passed": 65,
           "skipped": 3,
-          "failed": 76,
+          "failed": 75,
           "total": 143,
-          "pass_rate_pct": 45.7,
-          "coverage_pct": 44.8
+          "pass_rate_pct": 46.4,
+          "coverage_pct": 45.5
         },
         "no": {
           "passed": 1,
@@ -2151,12 +2151,12 @@
           "coverage_pct": 50.0
         },
         "stream": {
-          "passed": 55,
+          "passed": 82,
           "skipped": 2,
-          "failed": 203,
+          "failed": 176,
           "total": 260,
-          "pass_rate_pct": 21.3,
-          "coverage_pct": 21.2
+          "pass_rate_pct": 31.8,
+          "coverage_pct": 31.5
         },
         "streams": {
           "passed": 0,
@@ -2346,27 +2346,27 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 190
+          "count": 188
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 139
+          "count": 144
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 127
-        },
-        {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 111
+          "count": 117
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 102
+          "count": 108
+        },
+        {
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
+          "count": 108
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 51
+          "count": 58
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -2374,34 +2374,34 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 24
+          "count": 25
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 22
+          "count": 21
+        },
+        {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
+          "count": 13
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
-          "count": 11
+          "count": 12
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 10
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 10
-        },
-        {
-          "error": "at AssertionError (home:tool-builtins-install:<line>)",
-          "count": 8
         },
         {
           "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
           "count": 8
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "error": "at AssertionError (home:tool-builtins-install:<line>)",
           "count": 7
         },
         {
@@ -2413,7 +2413,7 @@
           "count": 5
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be ==:",
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
           "count": 5
         },
         {
@@ -2436,7 +2436,7 @@
       "failed": 19,
       "pass_rate_pct": 42.42,
       "coverage_pct": 28.0,
-      "elapsed_sec": 14.2,
+      "elapsed_sec": 14.8,
       "categories": {
         "buffer": {
           "passed": 0,

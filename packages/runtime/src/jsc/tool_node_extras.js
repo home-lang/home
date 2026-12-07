@@ -270,6 +270,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   utilApi.isDeepStrictEqual = isDeepStrictEqual;
   utilApi.inspect = function(val, opts) { return inspectValue(val, opts, 0, null); };
+  globalThis.__home_util_inspect = utilApi.inspect;
   utilApi.format = format;
   utilApi.formatWithOptions = formatWithOptions;
   utilApi.callbackify = callbackify;
@@ -287,7 +288,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   function matchesErrorSpec(actual, expected) {
     if (expected === undefined || expected === null) return true;
-    if (expected instanceof RegExp) return expected.test(String(actual && actual.message !== undefined ? actual.message : actual));
+    if (expected instanceof RegExp) {
+      if (actual && typeof actual === 'object') {
+        const msg = actual.message !== undefined ? String(actual.message) : '';
+        if (expected.test(msg)) return true;
+        const name = actual.name !== undefined ? String(actual.name) : 'Error';
+        const codeTag = actual.code !== undefined ? ` [${actual.code}]` : '';
+        if (expected.test(`${name}${codeTag}: ${msg}`)) return true;
+        try { if (expected.test(String(actual))) return true; } catch (_) {}
+        return false;
+      }
+      return expected.test(String(actual));
+    }
     if (typeof expected === 'function') {
       if (expected.prototype !== undefined && actual instanceof expected) return true;
       if (Error.isPrototypeOf(expected)) return false;
@@ -903,47 +915,86 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
   }
 
+  let callTrackerExiting = false;
+  let callTrackerExitHooked = false;
+  function noop() {}
   class CallTracker {
-    constructor() { this._calls = []; this._byFn = new WeakMap(); }
+    constructor() {
+      this._calls = [];
+      this._byFn = new WeakMap();
+      if (!callTrackerExitHooked && globalThis.process && typeof globalThis.process.prependListener === 'function') {
+        callTrackerExitHooked = true;
+        globalThis.process.prependListener('exit', () => { callTrackerExiting = true; });
+      }
+    }
     calls(fn, exact) {
-      if (typeof fn === 'number') { exact = fn; fn = undefined; }
+      if (callTrackerExiting || (globalThis.process && globalThis.process._exiting)) {
+        const err = new Error('Cannot call CallTracker.calls() during process exit');
+        err.code = 'ERR_UNAVAILABLE_DURING_EXIT';
+        throw err;
+      }
+      if (typeof fn === 'number') { exact = fn; fn = noop; }
+      else if (fn === undefined) { fn = noop; }
+      else if (typeof fn !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function');
       const expected = exact === undefined ? 1 : exact;
-      if (!Number.isInteger(expected) || expected < 1) argError('ERR_OUT_OF_RANGE', 'exact must be >= 1', true);
-      const target = typeof fn === 'function' ? fn : function() {};
-      const entry = { expected, actual: 0, calls: [], stack: new Error().stack };
+      if (typeof expected !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "exact" argument must be of type number');
+      if (!Number.isInteger(expected) || expected < 1) argError('ERR_OUT_OF_RANGE', 'The value of "exact" is out of range. It must be >= 1', true);
+      const name = (fn && typeof fn.name === 'string' && fn.name) ? fn.name : 'noop';
+      const entry = { name, expected, actual: 0, calls: [], stack: new Error().stack };
       this._calls.push(entry);
-      const tracked = function tracked(...args) {
-        entry.actual++;
-        entry.calls.push(Object.freeze({ thisArg: this, arguments: Object.freeze(args.slice()) }));
-        return target.apply(this, args);
-      };
+      const tracked = new Proxy(fn, {
+        apply(target, thisArg, argList) {
+          entry.actual++;
+          const frozenArgs = Object.freeze(Array.prototype.slice.call(argList));
+          entry.calls.push(Object.freeze({ thisArg, arguments: frozenArgs }));
+          return Reflect.apply(target, thisArg, argList);
+        },
+      });
       this._byFn.set(tracked, entry);
       return tracked;
     }
     getCalls(fn) {
-      const entry = this._byFn.get(fn);
+      const entry = (fn && (typeof fn === 'function' || typeof fn === 'object')) ? this._byFn.get(fn) : undefined;
       if (!entry) argError('ERR_INVALID_ARG_VALUE', 'The argument "fn" must be a tracked function');
       return Object.freeze(entry.calls.slice());
     }
     report() {
-      return this._calls.filter(c => c.actual !== c.expected).map(c => ({
-        message: `Expected function to be executed ${c.expected} time(s) but was executed ${c.actual} time(s).`,
-        actual: c.actual,
-        expected: c.expected,
-        operator: 'CallTracker',
-      }));
+      const out = [];
+      for (let i = 0; i < this._calls.length; i++) {
+        const c = this._calls[i];
+        if (c.actual !== c.expected) {
+          out.push({
+            message: `Expected the ${c.name} function to be executed ${c.expected} time(s) but was executed ${c.actual} time(s).`,
+            actual: c.actual,
+            expected: c.expected,
+            operator: c.name,
+            stack: c.stack,
+          });
+        }
+      }
+      return out;
     }
     verify() {
       const errors = this.report();
-      if (errors.length > 0) throw new AssertionError({ message: errors[0].message, operator: 'CallTracker' });
+      if (errors.length === 1) {
+        throw new AssertionError({ message: errors[0].message, actual: errors[0].actual, expected: errors[0].expected, operator: errors[0].operator });
+      }
+      if (errors.length > 1) {
+        throw new AssertionError({ message: 'Functions were not called the expected number of times', operator: 'CallTracker' });
+      }
     }
     reset(fn) {
       if (fn !== undefined) {
-        const entry = this._byFn.get(fn);
-        if (entry) { entry.actual = 0; entry.calls.length = 0; }
+        const entry = (fn && (typeof fn === 'function' || typeof fn === 'object')) ? this._byFn.get(fn) : undefined;
+        if (!entry) argError('ERR_INVALID_ARG_VALUE', 'The argument "fn" must be a tracked function');
+        entry.actual = 0;
+        entry.calls.length = 0;
         return;
       }
-      for (const c of this._calls) { c.actual = 0; c.calls.length = 0; }
+      for (let i = 0; i < this._calls.length; i++) {
+        this._calls[i].actual = 0;
+        this._calls[i].calls.length = 0;
+      }
     }
   }
   assert.CallTracker = CallTracker;
@@ -1254,28 +1305,79 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
       };
     }
+    const etMaxListeners = new WeakMap();
+    const etListeners = new WeakMap();
+    if (globalThis.__home_tool_test_mode === true && typeof globalThis.EventTarget === 'function' && !globalThis.EventTarget.prototype.__home_et_tracked) {
+      const origAdd = globalThis.EventTarget.prototype.addEventListener;
+      const origRem = globalThis.EventTarget.prototype.removeEventListener;
+      globalThis.EventTarget.prototype.addEventListener = function addEventListener(type, listener, options) {
+        const ret = origAdd.call(this, type, listener, options);
+        if (listener && (typeof listener === 'function' || typeof listener === 'object')) {
+          const k = String(type);
+          const cap = Boolean(typeof options === 'boolean' ? options : (options && options.capture));
+          let byType = etListeners.get(this);
+          if (!byType) { byType = new Map(); etListeners.set(this, byType); }
+          let list = byType.get(k);
+          if (!list) { list = []; byType.set(k, list); }
+          if (!list.some(e => e.listener === listener && e.capture === cap)) {
+            list.push({ listener, capture: cap });
+          }
+        }
+        return ret;
+      };
+      globalThis.EventTarget.prototype.removeEventListener = function removeEventListener(type, listener, options) {
+        const ret = origRem.call(this, type, listener, options);
+        const byType = etListeners.get(this);
+        if (byType) {
+          const k = String(type);
+          const list = byType.get(k);
+          if (list) {
+            const cap = Boolean(typeof options === 'boolean' ? options : (options && options.capture));
+            const idx = list.findIndex(e => e.listener === listener && e.capture === cap);
+            if (idx !== -1) list.splice(idx, 1);
+          }
+        }
+        return ret;
+      };
+      Object.defineProperty(globalThis.EventTarget.prototype, '__home_et_tracked', { value: true });
+    }
     if (typeof builtins.events.getEventListeners !== 'function') {
       builtins.events.getEventListeners = function getEventListeners(emitter, name) {
         if (emitter && typeof emitter.listeners === 'function') return emitter.listeners(name);
-        return [];
+        if (emitter && typeof emitter.addEventListener === 'function') {
+          const byType = etListeners.get(emitter);
+          const list = byType ? byType.get(String(name)) : null;
+          return list ? list.map(e => e.listener) : [];
+        }
+        argError('ERR_INVALID_ARG_TYPE', 'The "emitter" argument must be an instance of EventEmitter or EventTarget');
       };
     }
     if (typeof builtins.events.setMaxListeners !== 'function') {
       builtins.events.setMaxListeners = function setMaxListeners(n = 10, ...targets) {
-        if (typeof n !== 'number' || n < 0 || Number.isNaN(n)) argError('ERR_OUT_OF_RANGE', 'The value of "n" is out of range', true);
+        if (typeof n !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "n" argument must be of type number');
+        if (n < 0 || Number.isNaN(n)) argError('ERR_OUT_OF_RANGE', 'The value of "n" is out of range', true);
         if (targets.length === 0) {
           if (builtins.events.EventEmitter) builtins.events.EventEmitter.defaultMaxListeners = n;
           return;
         }
         for (const t of targets) {
-          if (t && typeof t.setMaxListeners === 'function') t.setMaxListeners(n);
+          if (t && typeof t.setMaxListeners === 'function') {
+            t.setMaxListeners(n);
+          } else if (t && typeof t.addEventListener === 'function') {
+            etMaxListeners.set(t, n);
+          } else {
+            argError('ERR_INVALID_ARG_TYPE', 'The "eventTarget" argument must be an instance of EventEmitter or EventTarget');
+          }
         }
       };
     }
     if (typeof builtins.events.getMaxListeners !== 'function') {
       builtins.events.getMaxListeners = function getMaxListeners(emitter) {
         if (emitter && typeof emitter.getMaxListeners === 'function') return emitter.getMaxListeners();
-        if (emitter && typeof emitter.addEventListener === 'function') return (builtins.events.EventEmitter && builtins.events.EventEmitter.defaultMaxListeners) || 10;
+        if (emitter && typeof emitter.addEventListener === 'function') {
+          if (etMaxListeners.has(emitter)) return etMaxListeners.get(emitter);
+          return (builtins.events.EventEmitter && builtins.events.EventEmitter.defaultMaxListeners) || 10;
+        }
         argError('ERR_INVALID_ARG_TYPE', 'The "emitter" argument must be an instance of EventEmitter or EventTarget');
       };
     }

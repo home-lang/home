@@ -12,13 +12,24 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     tick(() => callback(...args));
   }
   function error(code, message) {
-    const Type = ['ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE', 'ERR_STREAM_NULL_VALUES', 'ERR_MISSING_ARGS'].includes(code) ? TypeError : Error;
+    const Type = ['ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE', 'ERR_STREAM_NULL_VALUES', 'ERR_MISSING_ARGS', 'ERR_UNKNOWN_ENCODING'].includes(code) ? TypeError : Error;
     const failure = new Type(message);
     failure.code = code;
     return failure;
   }
   function unsupported(message) {
     throw error('ERR_HOME_UNSUPPORTED', message);
+  }
+  let defaultHighWaterMarkBytes = 65536;
+  let defaultHighWaterMarkObject = 16;
+  function getDefaultHighWaterMark(objectMode) {
+    return objectMode ? defaultHighWaterMarkObject : defaultHighWaterMarkBytes;
+  }
+  function setDefaultHighWaterMark(objectMode, value) {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0)
+      throw error('ERR_INVALID_ARG_VALUE', 'highWaterMark must be a non-negative integer');
+    if (objectMode) defaultHighWaterMarkObject = value;
+    else defaultHighWaterMarkBytes = value;
   }
   function optionsFor(options) {
     if (options === undefined || options === null)
@@ -33,9 +44,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           unsupported(`Unsupported Home stream option: ${key}`);
       }
     }
-    for (const key of ['read', 'write', 'final', 'destroy', 'transform', 'flush']) {
+    const fnKeys = isTestMode ? ['read', 'write', 'writev', 'final', 'destroy', 'transform', 'flush', 'construct'] : ['read', 'write', 'final', 'destroy', 'transform', 'flush'];
+    for (const key of fnKeys) {
       if (options[key] !== undefined && typeof options[key] !== 'function')
-        throw new TypeError(`Expected function ${key}`);
+        throw error('ERR_INVALID_ARG_TYPE', `Expected function ${key}`);
     }
     for (const key of ['objectMode', 'readableObjectMode', 'writableObjectMode', 'allowHalfOpen']) {
       if (options[key] !== undefined && typeof options[key] !== 'boolean')
@@ -46,7 +58,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   function watermark(options, side, objectMode) {
     const size = options[`${side}HighWaterMark`] === undefined ? options.highWaterMark : options[`${side}HighWaterMark`];
     if (size === undefined)
-      return objectMode ? 16 : 65536;
+      return objectMode ? defaultHighWaterMarkObject : defaultHighWaterMarkBytes;
     if (!Number.isInteger(size) || size < 0)
       throw error('ERR_INVALID_ARG_VALUE', 'highWaterMark must be a non-negative integer');
     return size;
@@ -57,11 +69,58 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       throw new TypeError('Expected an owned Home stream');
     return state;
   }
-  function Stream() {
-    EventEmitter.call(this);
-    lives.set(this, {
-      destroyed: false, closed: false, error: null, closeWaiters: []
+  function startConstruct(stream) {
+    const state = lives.get(stream);
+    if (!state || state.constructStarted) return;
+    state.constructStarted = true;
+    state.constructed = false;
+    state.constructing = true;
+    tick(function() {
+      let called = false;
+      function done(err) {
+        if (called) {
+          stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Callback called multiple times'));
+          return;
+        }
+        called = true;
+        state.constructing = false;
+        state.constructed = true;
+        if (err) {
+          if (state.destroyed) {
+            if (state.error === null) state.error = err;
+            for (const fn of state.constructWaiters.splice(0)) fn();
+          } else {
+            stream.destroy(err);
+          }
+          return;
+        }
+        for (const fn of state.constructWaiters.splice(0)) fn();
+      }
+      try {
+        stream._construct(done);
+      } catch (thrown) {
+        done(thrown || error('ERR_HOME_STREAM_ABRUPT', '_construct threw a falsy value'));
+      }
     });
+  }
+  function Stream(options) {
+    EventEmitter.call(this);
+    const opts = (options && typeof options === 'object') ? options : {};
+    lives.set(this, {
+      destroyed: false,
+      closed: false,
+      error: null,
+      closeWaiters: [],
+      destroyCallbacks: [],
+      autoDestroy: isTestMode ? opts.autoDestroy !== false : true,
+      emitClose: isTestMode ? opts.emitClose !== false : true,
+      constructed: true,
+      constructing: false,
+      constructStarted: false,
+      constructWaiters: [],
+    });
+    if (isTestMode && opts.construct) this._construct = opts.construct;
+    if (isTestMode && typeof this._construct === 'function') startConstruct(this);
   }
   Object.setPrototypeOf(Stream.prototype, EventEmitter.prototype);
   Object.setPrototypeOf(Stream, EventEmitter);
@@ -82,8 +141,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   Stream.prototype._destroy = function(failure, callback) {
     callback(failure);
   };
-  Stream.prototype.destroy = function(failure) {
+  Stream.prototype.destroy = function(failure, callback) {
     const state = life(this);
+    if (isTestMode && typeof callback === 'function') {
+      if (state.closed) {
+        deferCallback(callback, state.error || null);
+      } else {
+        state.destroyCallbacks.push(callback);
+      }
+    }
     if (state.destroyed)
       return this;
     state.destroyed = true;
@@ -97,8 +163,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         if (item.callback)
           deferCallback(item.callback, failure || error('ERR_STREAM_DESTROYED', 'Stream was destroyed'));
       }
-      for (const callback of writer.endCallbacks.splice(0))
-        deferCallback(callback, failure || error('ERR_STREAM_DESTROYED', 'Stream was destroyed'));
+      for (const cb of writer.endCallbacks.splice(0))
+        deferCallback(cb, failure || error('ERR_STREAM_DESTROYED', 'Stream was destroyed'));
     }
     let called = false;
     const stream = this;
@@ -110,26 +176,37 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         state.error = cleanupError;
       tick(function() {
         try {
-          if (state.error !== null)
+          if (state.error !== null && state.destroyCallbacks.length === 0)
             stream.emit('error', state.error);
         }
         finally {
           state.closed = true;
-          stream.emit('close');
+          for (const cb of state.destroyCallbacks.splice(0))
+            cb(state.error || null);
+          if (state.emitClose !== false)
+            stream.emit('close');
           for (const notify of state.closeWaiters.splice(0))
             notify();
         }
       });
     }
-    try {
-      this._destroy(failure || null, done);
-    }
-    catch (thrown) {
-      done(thrown || error('ERR_HOME_STREAM_ABRUPT', '_destroy threw a falsy value'));
+    const runDestroy = () => {
+      try {
+        stream._destroy(state.error || failure || null, done);
+      }
+      catch (thrown) {
+        done(thrown || error('ERR_HOME_STREAM_ABRUPT', '_destroy threw a falsy value'));
+      }
+    };
+    if (isTestMode && !state.constructed) {
+      state.constructWaiters.push(runDestroy);
+    } else {
+      runDestroy();
     }
     return this;
   };
   function autoDestroy(stream) {
+    if (life(stream).autoDestroy === false) return;
     const reader = readers.get(stream), writer = writers.get(stream);
     if ((!reader || reader.endEmitted) && (!writer || writer.finished))
       stream.destroy();
@@ -139,8 +216,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return Buffer.from(chunk, encoding === undefined ? 'utf8' : encoding);
     if (ArrayBuffer.isView(chunk) && chunk instanceof Uint8Array)
       return Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    if (ArrayBuffer.isView(chunk))
+    if (ArrayBuffer.isView(chunk)) {
+      if (isTestMode)
+        return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
       unsupported('Home binary stream chunks currently require Uint8Array/Buffer views');
+    }
     throw error('ERR_INVALID_ARG_TYPE', 'Expected a string, Buffer or Uint8Array chunk');
   }
   function scheduleRead(stream) {
@@ -155,8 +235,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   }
   function requestRead(stream) {
     const state = readers.get(stream);
-    if (state.reading || state.eof || life(stream).destroyed)
+    const l = life(stream);
+    if (state.reading || state.eof || l.destroyed)
       return;
+    if (isTestMode && !l.constructed) {
+      l.constructWaiters.push(() => requestRead(stream));
+      return;
+    }
     state.reading = true;
     try {
       stream._read(state.highWaterMark);
@@ -184,6 +269,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       const chunk = state.queue.shift();
       state.length -= state.objectMode ? 1 : (chunk && typeof chunk.byteLength === 'number' ? chunk.byteLength : String(chunk).length);
       const out = (isTestMode && state.encoding && Buffer.isBuffer(chunk)) ? chunk.toString(state.encoding) : chunk;
+      state.didRead = true;
       stream.emit('data', out);
     }
     if (state.eof)
@@ -191,14 +277,22 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     else if (state.flowing && !state.queue.length)
       requestRead(stream);
   }
+  function normalizeStreamEnc(enc) {
+    if (enc === null || enc === undefined) return null;
+    const s = String(enc).toLowerCase();
+    if (s === 'utf-8') return 'utf8';
+    if (s === 'utf-16le' || s === 'ucs2' || s === 'ucs-2') return 'utf16le';
+    if (s === 'binary') return 'latin1';
+    return s;
+  }
   function Readable(options) {
     if (!this || !(this instanceof Stream))
       return new Readable(options);
     options = optionsFor(options);
-    Stream.call(this);
+    Stream.call(this, options);
     const objectMode = options.objectMode === true || options.readableObjectMode === true;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, allowHalfOpen: options.allowHalfOpen !== false, encoding: (isTestMode && typeof options.encoding === 'string') ? options.encoding : null
+      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: (isTestMode && typeof options.encoding === 'string') ? normalizeStreamEnc(options.encoding) : null
     });
     if (options.read)
       this._read = options.read;
@@ -212,10 +306,96 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
   }
   if (isTestMode) {
-    Readable.prototype.setEncoding = function(enc) {
+    Readable.prototype.setEncoding = function setEncoding(enc) {
       const state = readers.get(this);
-      if (state) state.encoding = enc ? String(enc) : null;
+      if (state) {
+        if (enc === null || enc === undefined) {
+          state.encoding = null;
+          return this;
+        }
+        const norm = normalizeStreamEnc(enc);
+        if (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(norm)) {
+          throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${enc}`);
+        }
+        state.encoding = norm;
+        if (!state.objectMode && state.queue.length > 0) {
+          let newLen = 0;
+          for (let i = 0; i < state.queue.length; i++) {
+            const c = state.queue[i];
+            if (Buffer.isBuffer(c)) {
+              const s = c.toString(norm);
+              state.queue[i] = s;
+              newLen += s.length;
+            } else if (typeof c === 'string') {
+              newLen += c.length;
+            }
+          }
+          state.length = newLen;
+        }
+      }
       return this;
+    };
+    Readable.prototype.unshift = function unshift(chunk, encoding) {
+      const state = readers.get(this);
+      if (life(this).destroyed) return false;
+      if (chunk === null) {
+        state.reading = false;
+        state.eof = true;
+        notifyReadable(this);
+        scheduleRead(this);
+        return false;
+      }
+      if (state.eof) {
+        this.destroy(error('ERR_STREAM_UNSHIFT_AFTER_END_EVENT', 'stream.unshift() after end event'));
+        return false;
+      }
+      if (chunk === undefined && !state.objectMode) return state.length < state.highWaterMark;
+      let value;
+      if (state.objectMode) {
+        value = chunk;
+      } else if (typeof chunk === 'string' && state.encoding) {
+        const encNorm = encoding ? normalizeStreamEnc(encoding) : 'utf8';
+        value = encNorm === state.encoding ? chunk : Buffer.from(chunk, encNorm).toString(state.encoding);
+        if (value.length === 0) return state.length < state.highWaterMark;
+      } else {
+        value = bytes(chunk, encoding);
+        if (value.byteLength === 0) return state.length < state.highWaterMark;
+        if (state.encoding) value = value.toString(state.encoding);
+      }
+      state.queue.unshift(value);
+      state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
+      if (state.flowing) scheduleRead(this);
+      else notifyReadable(this);
+      return state.length < state.highWaterMark;
+    };
+    Readable.prototype.wrap = function wrap(oldStream) {
+      const state = readers.get(this);
+      let paused = false;
+      const self = this;
+      oldStream.on('end', () => {
+        if (!state.eof) self.push(null);
+      });
+      oldStream.on('data', (chunk) => {
+        if (!self.push(chunk)) {
+          paused = true;
+          if (typeof oldStream.pause === 'function') oldStream.pause();
+        }
+      });
+      for (const prop in oldStream) {
+        if (self[prop] === undefined && typeof oldStream[prop] === 'function') {
+          self[prop] = function(...args) { return oldStream[prop](...args); };
+        }
+      }
+      for (const ev of ['error', 'close', 'destroy', 'pause', 'resume']) {
+        oldStream.on(ev, (...args) => self.emit(ev, ...args));
+      }
+      self._read = function() {
+        if (paused) {
+          paused = false;
+          if (typeof oldStream.resume === 'function') oldStream.resume();
+        }
+      };
+      return self;
     };
   }
   Object.setPrototypeOf(Readable.prototype, Stream.prototype);
@@ -242,12 +422,22 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       state.reading = false;
       return state.length < state.highWaterMark;
     }
-    const value = state.objectMode ? chunk : bytes(chunk, encoding);
+    let value;
+    if (state.objectMode) {
+      value = chunk;
+    } else if (isTestMode && typeof chunk === 'string' && state.encoding) {
+      const encNorm = encoding ? normalizeStreamEnc(encoding) : 'utf8';
+      value = encNorm === state.encoding ? chunk : Buffer.from(chunk, encNorm).toString(state.encoding);
+    } else {
+      value = bytes(chunk, encoding);
+    }
     state.reading = false;
-    if (!state.objectMode && value.byteLength === 0)
+    if (!state.objectMode && (typeof value === 'string' ? value.length === 0 : value.byteLength === 0))
       return state.length < state.highWaterMark;
+    if (isTestMode && !state.objectMode && state.encoding && Buffer.isBuffer(value))
+      value = value.toString(state.encoding);
     state.queue.push(value);
-    state.length += state.objectMode ? 1 : value.byteLength;
+    state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
     notifyReadable(this);
     if (state.flowing)
       scheduleRead(this);
@@ -277,6 +467,21 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       value = state.queue.shift();
       state.length--;
     }
+    else if (isTestMode && state.encoding) {
+      const wanted = size === undefined ? state.length : Math.min(size, state.length);
+      let out = '';
+      let remaining = wanted;
+      while (remaining > 0 && state.queue.length > 0) {
+        let next = state.queue.shift();
+        if (Buffer.isBuffer(next)) next = next.toString(state.encoding);
+        const count = Math.min(remaining, next.length);
+        out += next.slice(0, count);
+        if (count < next.length) state.queue.unshift(next.slice(count));
+        remaining -= count;
+      }
+      state.length -= out.length;
+      value = out;
+    }
     else {
       const wanted = size === undefined ? state.length : Math.min(size, state.length);
       const chunks = [];
@@ -296,6 +501,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       scheduleRead(this);
     else if (state.length < state.highWaterMark)
       tick(() => requestRead(this));
+    state.didRead = true;
     this.emit('data', value);
     return value;
   };
@@ -319,10 +525,14 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   };
   Readable.prototype.on = function(name, listener) {
     EventEmitter.prototype.on.call(this, name, listener);
-    if (name === 'data' && readers.get(this).flowing !== false)
+    const state = readers.get(this);
+    if (name === 'data' && state.flowing !== false) {
       this.resume();
-    if (name === 'readable')
-      requestRead(this);
+    }
+    if (name === 'readable') {
+      if (state.queue.length > 0 || state.eof) notifyReadable(this);
+      else requestRead(this);
+    }
     return this;
   };
   Readable.prototype.addListener = Readable.prototype.on;
@@ -355,13 +565,56 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   property(Readable.prototype, 'readableFlowing', function() {
     return readers.get(this).flowing;
   });
+  if (isTestMode) {
+    property(Readable.prototype, 'readableEncoding', function() {
+      return readers.get(this).encoding;
+    });
+    property(Readable.prototype, 'readableDidRead', function() {
+      return readers.get(this).didRead;
+    });
+    property(Readable.prototype, 'readableAborted', function() {
+      const r = readers.get(this);
+      const l = life(this);
+      return Boolean(r && r.readableEnabled !== false && !r.endEmitted && (l.destroyed || l.error !== null));
+    });
+    property(Readable.prototype, '_readableState', function() {
+      const r = readers.get(this);
+      return {
+        get objectMode() { return r.objectMode; },
+        get highWaterMark() { return r.highWaterMark; },
+        get length() { return r.length; },
+        get ended() { return r.eof; },
+        get endEmitted() { return r.endEmitted; },
+        get reading() { return r.reading; },
+        get flowing() { return r.flowing; },
+        get encoding() { return r.encoding; },
+        get resumeScheduled() { return r.scheduled; },
+      };
+    });
+  }
   function initWritable(stream, options) {
     const objectMode = options.objectMode === true || options.writableObjectMode === true;
     writers.set(stream, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'writable', objectMode), writing: false, needDrain: false, ending: false, finalizing: false, finished: false, pendingCallbacks: 0, endCallbacks: []
+      queue: [],
+      length: 0,
+      objectMode,
+      highWaterMark: watermark(options, 'writable', objectMode),
+      writing: false,
+      needDrain: false,
+      ending: false,
+      finalizing: false,
+      finished: false,
+      pendingCallbacks: 0,
+      endCallbacks: [],
+      corked: 0,
+      writableEnabled: options.writable !== false,
+      decodeStrings: options.decodeStrings !== false,
+      defaultEncoding: typeof options.defaultEncoding === 'string' ? normalizeStreamEnc(options.defaultEncoding) : 'utf8',
     });
     if (options.write)
       stream._write = options.write;
+    if (isTestMode && options.writev)
+      stream._writev = options.writev;
     if (options.final)
       stream._final = options.final;
     if (options.destroy)
@@ -371,7 +624,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (!this || !(this instanceof Stream))
       return new Writable(options);
     options = optionsFor(options);
-    Stream.call(this);
+    Stream.call(this, options);
     initWritable(this, options);
   }
   Object.setPrototypeOf(Writable.prototype, Stream.prototype);
@@ -382,8 +635,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   };
   function finishWritable(stream) {
     const state = writers.get(stream);
-    if (!state.ending || state.writing || state.queue.length || state.pendingCallbacks || state.finalizing || state.finished || life(stream).destroyed)
+    const l = life(stream);
+    if (!state.ending || state.writing || state.queue.length || state.pendingCallbacks || state.finalizing || state.finished || l.destroyed)
       return;
+    if (isTestMode && !l.constructed) {
+      l.constructWaiters.push(() => finishWritable(stream));
+      return;
+    }
     state.finalizing = true;
     let called = false;
     function done(failure) {
@@ -407,51 +665,149 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         autoDestroy(stream);
       });
     }
-    if (typeof stream._final === 'function')
-      stream._final(done);
+    if (typeof stream._final === 'function') {
+      try {
+        stream._final(done);
+      } catch (thrown) {
+        stream.destroy(thrown || error('ERR_HOME_STREAM_ABRUPT', '_final threw a falsy value'));
+      }
+    }
     else done();
   }
-  function pumpWrite(stream) {
+  function pumpWrite(stream, fromUncork) {
     const state = writers.get(stream);
-    if (state.writing || life(stream).destroyed || life(stream).error !== null)
-      return;
-    const item = state.queue.shift();
-    if (!item) {
-      finishWritable(stream);
-      return;
-    }
-    state.writing = true;
-    let called = false;
-    stream._write(item.chunk, item.encoding, function(failure) {
-      if (called) {
-        stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Stream callback called twice'));
+    const l = life(stream);
+    while (true) {
+      if (state.writing || l.destroyed || l.error !== null)
+        return;
+      if (isTestMode && !l.constructed) {
+        l.constructWaiters.push(() => pumpWrite(stream, fromUncork));
         return;
       }
-      called = true;
-      state.writing = false;
-      state.length -= item.length;
-      if (failure)
-        life(stream).error = failure;
-      state.pendingCallbacks++;
-      tick(function() {
-        state.pendingCallbacks--;
-        const callback = item.callback;
-        if (callback)
-          callback(failure || undefined);
-        if (failure) {
-          stream.destroy(failure);
-          return;
-        }
-        if (life(stream).destroyed)
-          return;
-        if (state.needDrain && state.length === 0 && !state.ending) {
-          state.needDrain = false;
-          stream.emit('drain');
-        }
-        pumpWrite(stream);
+      if (isTestMode && state.corked > 0)
+        return;
+      if (isTestMode && typeof stream._writev === 'function' && (state.queue.length > 1 || (fromUncork && state.queue.length > 0) || (stream._write === Writable.prototype._write && state.queue.length > 0))) {
+        fromUncork = false;
+        const batch = state.queue.splice(0);
+        const batchLength = batch.reduce((acc, it) => acc + it.length, 0);
+        state.writing = true;
+        let called = false;
+        let syncDone = false;
+        let inCall = true;
+        const chunks = batch.map(it => ({ chunk: it.chunk, encoding: it.encoding }));
+        stream._writev(chunks, function(failure) {
+          if (called) {
+            stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Stream callback called twice'));
+            return;
+          }
+          called = true;
+          state.writing = false;
+          state.length -= batchLength;
+          if (failure) l.error = failure;
+          const afterWrite = () => {
+            for (const it of batch) {
+              if (it.callback) it.callback(failure || undefined);
+            }
+            if (failure) {
+              stream.destroy(failure);
+              return;
+            }
+            if (life(stream).destroyed) return;
+            if (state.needDrain && state.length === 0 && !state.ending) {
+              state.needDrain = false;
+              stream.emit('drain');
+            }
+            pumpWrite(stream);
+            finishWritable(stream);
+          };
+          if (inCall) {
+            syncDone = true;
+            state.pendingCallbacks++;
+            tick(function() {
+              state.pendingCallbacks--;
+              afterWrite();
+            });
+          } else {
+            state.pendingCallbacks++;
+            tick(function() {
+              state.pendingCallbacks--;
+              afterWrite();
+            });
+          }
+        });
+        inCall = false;
+        if (syncDone && !l.destroyed && l.error === null && state.queue.length > 0) continue;
+        return;
+      }
+      const item = state.queue.shift();
+      if (!item) {
         finishWritable(stream);
+        return;
+      }
+      state.writing = true;
+      let called = false;
+      let syncDone = false;
+      let inCall = true;
+      stream._write(item.chunk, item.encoding, function(failure) {
+        if (called) {
+          stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Stream callback called twice'));
+          return;
+        }
+        called = true;
+        state.writing = false;
+        state.length -= item.length;
+        if (failure)
+          life(stream).error = failure;
+        if (isTestMode && inCall) {
+          syncDone = true;
+          state.pendingCallbacks++;
+          tick(function() {
+            state.pendingCallbacks--;
+            const callback = item.callback;
+            if (callback)
+              callback(failure || undefined);
+            if (failure) {
+              stream.destroy(failure);
+              return;
+            }
+            if (life(stream).destroyed)
+              return;
+            if (state.needDrain && state.length === 0 && !state.ending) {
+              state.needDrain = false;
+              stream.emit('drain');
+            }
+            pumpWrite(stream);
+            finishWritable(stream);
+          });
+        } else {
+          state.pendingCallbacks++;
+          tick(function() {
+            state.pendingCallbacks--;
+            const callback = item.callback;
+            if (callback)
+              callback(failure || undefined);
+            if (failure) {
+              stream.destroy(failure);
+              return;
+            }
+            if (life(stream).destroyed)
+              return;
+            if (state.needDrain && state.length === 0 && !state.ending) {
+              state.needDrain = false;
+              stream.emit('drain');
+            }
+            pumpWrite(stream);
+            finishWritable(stream);
+          });
+        }
       });
-    });
+      inCall = false;
+      if (isTestMode && syncDone && !l.destroyed && l.error === null && state.queue.length > 0) {
+        fromUncork = false;
+        continue;
+      }
+      return;
+    }
   }
   Writable.prototype.write = function(chunk, encoding, callback) {
     if (typeof encoding === 'function') {
@@ -463,7 +819,18 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const state = writers.get(this);
     if (chunk === null)
       throw error('ERR_STREAM_NULL_VALUES', 'May not write null values to a stream');
-    const value = state.objectMode ? chunk : bytes(chunk, encoding);
+    const enc = encoding !== undefined ? normalizeStreamEnc(encoding) : state.defaultEncoding;
+    let value;
+    if (state.objectMode) {
+      value = chunk;
+    } else if (isTestMode && !state.decodeStrings && typeof chunk === 'string') {
+      if (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(enc)) {
+        throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${encoding}`);
+      }
+      value = chunk;
+    } else {
+      value = bytes(chunk, enc);
+    }
     if (state.ending || life(this).destroyed || life(this).error !== null) {
       const failure = life(this).error || error(state.ending ? 'ERR_STREAM_WRITE_AFTER_END' : 'ERR_STREAM_DESTROYED', 'Cannot write to a completed stream');
       if (callback)
@@ -472,12 +839,16 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         this.destroy(failure);
       return false;
     }
-    const length = state.objectMode ? 1 : value.byteLength;
+    const length = state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
     state.queue.push({
-      chunk: value, encoding: ArrayBuffer.isView(value) ? 'buffer' : encoding || 'utf8', callback, length
+      chunk: value,
+      encoding: state.objectMode ? (isTestMode ? encoding : (ArrayBuffer.isView(value) ? 'buffer' : (enc || 'utf8'))) : (ArrayBuffer.isView(value) ? 'buffer' : (enc || 'utf8')),
+      callback,
+      length
     });
     state.length += length;
-    pumpWrite(this);
+    if (!isTestMode || state.corked === 0)
+      pumpWrite(this);
     const accepted = life(this).error === null && (state.length < state.highWaterMark || state.length === 0);
     if (!accepted)
       state.needDrain = true;
@@ -501,12 +872,79 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (callback) {
       if (state.finished)
         deferCallback(callback);
+      else if (isTestMode) {
+        const self = this;
+        let done = false;
+        const onFinish = () => { if (!done) { done = true; callback(); } };
+        this.once('finish', onFinish);
+        state.endCallbacks.push((err) => {
+          if (!done && err) {
+            done = true;
+            self.removeListener('finish', onFinish);
+            callback(err);
+          }
+        });
+      }
       else state.endCallbacks.push(callback);
     }
     state.ending = true;
+    if (isTestMode && state.corked > 0) {
+      state.corked = 0;
+      pumpWrite(this, true);
+    }
     finishWritable(this);
     return this;
   };
+  if (isTestMode) {
+    Writable.prototype.cork = function cork() {
+      const state = writers.get(this);
+      if (state) state.corked++;
+    };
+    Writable.prototype.uncork = function uncork() {
+      const state = writers.get(this);
+      if (state && state.corked > 0) {
+        state.corked--;
+        if (state.corked === 0) pumpWrite(this, true);
+      }
+    };
+    Writable.prototype.setDefaultEncoding = function setDefaultEncoding(encoding) {
+      let enc = encoding;
+      if (typeof enc === 'string') enc = enc.toLowerCase();
+      if (typeof enc !== 'string' || (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(enc))) {
+        const disp = typeof encoding === 'string' ? encoding : (typeof globalThis.__home_util_inspect === 'function' ? globalThis.__home_util_inspect(encoding) : String(encoding));
+        throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${disp}`);
+      }
+      writers.get(this).defaultEncoding = normalizeStreamEnc(enc);
+      return this;
+    };
+    property(Writable.prototype, 'writableCorked', function() {
+      return writers.get(this).corked;
+    });
+    property(Writable.prototype, 'writableAborted', function() {
+      const w = writers.get(this);
+      const l = life(this);
+      return Boolean(w && w.writableEnabled !== false && !w.finished && (l.destroyed || l.error !== null));
+    });
+    property(Writable.prototype, 'writableDefaultEncoding', function() {
+      return writers.get(this).defaultEncoding;
+    });
+    property(Writable.prototype, '_writableState', function() {
+      const w = writers.get(this);
+      return {
+        get objectMode() { return w.objectMode; },
+        get highWaterMark() { return w.highWaterMark; },
+        get length() { return w.length; },
+        get ending() { return w.ending; },
+        get ended() { return w.ending; },
+        get finished() { return w.finished; },
+        get needDrain() { return w.needDrain; },
+        get corked() { return w.corked; },
+        get bufferedRequestCount() { return w.queue.length; },
+        get defaultEncoding() { return w.defaultEncoding; },
+        get decodeStrings() { return w.decodeStrings; },
+      };
+    });
+  }
   property(Writable.prototype, 'writable', function() {
     return !life(this).destroyed && life(this).error === null && !writers.get(this).ending;
   });
@@ -552,15 +990,18 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (!this || !(this instanceof Stream))
       return new Transform(options);
     options = optionsFor(options);
-    Duplex.call(this, options);
+    const customFinal = options.final;
+    const duplexOpts = (isTestMode && customFinal) ? Object.assign({}, options, { final: undefined }) : options;
+    Duplex.call(this, duplexOpts);
     transforms.set(this, {
-      pending: null
+      pending: null,
+      customFinal: isTestMode ? customFinal : null,
     });
     if (options.transform)
       this._transform = options.transform;
     if (options.flush)
       this._flush = options.flush;
-    if (options.final)
+    if (options.final && !isTestMode)
       unsupported('Home Transform final hooks require composition with flush');
   }
   Object.setPrototypeOf(Transform.prototype, Duplex.prototype);
@@ -601,6 +1042,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   };
   Transform.prototype._final = function(callback) {
     let called = false;
+    const tState = transforms.get(this);
     const done = (failure, output) => {
       if (called) {
         callback(error('ERR_MULTIPLE_CALLBACK', 'Flush callback called twice'));
@@ -616,9 +1058,20 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this.push(null);
       callback();
     };
-    if (typeof this._flush === 'function')
-      this._flush(done);
-    else done();
+    const runFlush = (err) => {
+      if (err) {
+        done(err);
+        return;
+      }
+      if (typeof this._flush === 'function')
+        this._flush(done);
+      else done();
+    };
+    if (isTestMode && tState && typeof tState.customFinal === 'function') {
+      tState.customFinal.call(this, runFlush);
+    } else {
+      runFlush();
+    }
   };
   function PassThrough(options) {
     if (!this || !(this instanceof Stream))
@@ -855,11 +1308,32 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     pipelinePromise(...streams).then(() => callback(), callback);
     return sequence[sequence.length - 1];
   }
+  function finished(stream, options, callback) {
+    if (typeof options === 'function') {
+      callback = options;
+      options = {};
+    }
+    if (typeof callback !== 'function')
+      throw error('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
+    let cancelled = false;
+    finishedPromise(stream, options).then(
+      () => { if (!cancelled) callback(); },
+      (err) => { if (!cancelled) callback(err); }
+    );
+    return function cleanup() { cancelled = true; };
+  }
   const promises = {
     pipeline: pipelinePromise, finished: finishedPromise
   };
   Object.assign(Stream, {
     Stream, Readable, Writable, Duplex, Transform, PassThrough, pipeline, promises
   });
+  if (isTestMode) {
+    Object.assign(Stream, {
+      finished,
+      getDefaultHighWaterMark,
+      setDefaultHighWaterMark,
+    });
+  }
   return Stream;
 };

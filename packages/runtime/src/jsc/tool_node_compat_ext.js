@@ -3960,6 +3960,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         out += '\n';
         if (this._ignoreErrors) {
+          if (stream && typeof stream.on === 'function') {
+            if (!this._swallowedStreams) this._swallowedStreams = new WeakSet();
+            if (!this._swallowedStreams.has(stream)) {
+              this._swallowedStreams.add(stream);
+              stream.on('error', () => {});
+            }
+          }
           try { stream.write(out); } catch {}
         } else {
           stream.write(out);
@@ -4068,6 +4075,878 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof globalThis.process.abort !== 'function') {
       globalThis.process.abort = () => { globalThis.process.exit(134); };
     }
+  }
+
+  // ---- 20. Batch 20: node:stream/consumers, Readable async iterator & functional helpers, duplexPair, Duplex.from, compose, toWeb/fromWeb, enhanced finished/pipeline ----
+  if (stream && Readable && Writable && Duplex) {
+    // 20a. Readable.prototype[Symbol.asyncIterator], .iterator(), [Symbol.asyncDispose]
+    function makeReadableAsyncIterator(readable, options) {
+      const destroyOnReturn = !options || options.destroyOnReturn !== false;
+      const chunks = [];
+      let ended = Boolean(readable.readableEnded);
+      let closed = Boolean(readable.closed);
+      let err = readable.errored || null;
+      let wake = null;
+      let cleaned = false;
+      const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+      const onData = (chunk) => {
+        chunks.push(chunk);
+        if (chunks.length >= 16 && typeof readable.pause === 'function') readable.pause();
+        notify();
+      };
+      const onEnd = () => { ended = true; notify(); };
+      const onError = (e) => { if (err === null) err = e; closed = true; notify(); };
+      const onClose = () => { closed = true; notify(); };
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        readable.removeListener('data', onData);
+        readable.removeListener('end', onEnd);
+        readable.removeListener('error', onError);
+        readable.removeListener('close', onClose);
+      };
+      readable.on('data', onData);
+      readable.once('end', onEnd);
+      readable.once('error', onError);
+      readable.once('close', onClose);
+
+      return {
+        async next() {
+          while (true) {
+            if (chunks.length > 0) {
+              const value = chunks.shift();
+              if (chunks.length < 8 && !ended && !closed && typeof readable.resume === 'function' && readable.isPaused && readable.isPaused()) {
+                readable.resume();
+              }
+              return { value, done: false };
+            }
+            if (err !== null) {
+              const e = err;
+              err = null;
+              cleanup();
+              throw e;
+            }
+            if (ended || closed) {
+              cleanup();
+              return { value: undefined, done: true };
+            }
+            await new Promise((r) => { wake = r; });
+          }
+        },
+        async return(value) {
+          cleanup();
+          if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
+            readable.destroy();
+          }
+          return { value, done: true };
+        },
+        async throw(e) {
+          cleanup();
+          if (destroyOnReturn && !readable.destroyed && typeof readable.destroy === 'function') {
+            readable.destroy(e);
+          }
+          throw e;
+        },
+        [Symbol.asyncIterator]() { return this; },
+      };
+    }
+
+    if (typeof Readable.prototype.iterator !== 'function') {
+      Readable.prototype.iterator = function iterator(options) {
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        return makeReadableAsyncIterator(this, options);
+      };
+    }
+    if (typeof Readable.prototype[Symbol.asyncIterator] !== 'function') {
+      Readable.prototype[Symbol.asyncIterator] = function asyncIterator() {
+        return makeReadableAsyncIterator(this);
+      };
+    }
+    if (typeof Symbol.asyncDispose === 'symbol') {
+      if (typeof Readable.prototype[Symbol.asyncDispose] !== 'function') {
+        Readable.prototype[Symbol.asyncDispose] = function asyncDispose() {
+          return new Promise((resolve) => {
+            if (this.closed) { resolve(); return; }
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            abortErr.code = 'ABORT_ERR';
+            const onClose = () => resolve();
+            this.once('close', onClose);
+            this.destroy(abortErr);
+          });
+        };
+      }
+      if (typeof Writable.prototype[Symbol.asyncDispose] !== 'function') {
+        Writable.prototype[Symbol.asyncDispose] = Readable.prototype[Symbol.asyncDispose];
+      }
+    }
+
+    // 20b. Readable.prototype functional helpers (map, filter, flatMap, drop, take, forEach, toArray, some, find, every, reduce)
+    function validateHelperOpts(options) {
+      if (options === undefined) return {};
+      if (typeof options !== 'object' || options === null) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (options.concurrency !== undefined) {
+        if (typeof options.concurrency !== 'number') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.concurrency" property must be of type number.', TypeError);
+        }
+        if (!Number.isInteger(options.concurrency) || options.concurrency < 1) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.concurrency" is out of range.', RangeError);
+        }
+      }
+      return options;
+    }
+    function validateHelperFn(fn) {
+      if (typeof fn !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+      }
+    }
+    function validateHelperLimit(limit) {
+      if (typeof limit !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "limit" argument must be of type number.', TypeError);
+      }
+      if (Number.isNaN(limit) || limit < 0) {
+        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "limit" is out of range.', RangeError);
+      }
+    }
+    function checkHelperSignal(signal) {
+      if (signal && signal.aborted) {
+        throw signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted');
+      }
+    }
+
+    Readable.prototype.map = function map(fn, options) {
+      validateHelperFn(fn);
+      const opts = validateHelperOpts(options);
+      const src = this;
+      const ac = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort(opts.signal.reason);
+        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+      }
+      async function* gen() {
+        checkHelperSignal(ac.signal);
+        for await (const chunk of src) {
+          checkHelperSignal(ac.signal);
+          const mapped = await fn(chunk, { signal: ac.signal });
+          if (mapped === null) throw nodeErr('ERR_STREAM_NULL_VALUES', 'May not yield null values');
+          yield mapped;
+        }
+      }
+      return Readable.from(gen(), { objectMode: true, signal: opts.signal });
+    };
+
+    Readable.prototype.filter = function filter(fn, options) {
+      validateHelperFn(fn);
+      const opts = validateHelperOpts(options);
+      const src = this;
+      const ac = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort(opts.signal.reason);
+        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+      }
+      async function* gen() {
+        checkHelperSignal(ac.signal);
+        for await (const chunk of src) {
+          checkHelperSignal(ac.signal);
+          if (await fn(chunk, { signal: ac.signal })) yield chunk;
+        }
+      }
+      return Readable.from(gen(), { objectMode: true, signal: opts.signal });
+    };
+
+    Readable.prototype.flatMap = function flatMap(fn, options) {
+      validateHelperFn(fn);
+      const opts = validateHelperOpts(options);
+      const src = this;
+      const ac = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort(opts.signal.reason);
+        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+      }
+      async function* gen() {
+        checkHelperSignal(ac.signal);
+        for await (const chunk of src) {
+          checkHelperSignal(ac.signal);
+          const sub = await fn(chunk, { signal: ac.signal });
+          if (sub != null && (typeof sub[Symbol.asyncIterator] === 'function' || typeof sub[Symbol.iterator] === 'function')) {
+            for await (const item of sub) {
+              checkHelperSignal(ac.signal);
+              yield item;
+            }
+          } else if (sub !== undefined) {
+            yield sub;
+          }
+        }
+      }
+      return Readable.from(gen(), { objectMode: true, signal: opts.signal });
+    };
+
+    Readable.prototype.drop = function drop(limit, options) {
+      validateHelperLimit(limit);
+      const opts = validateHelperOpts(options);
+      const src = this;
+      async function* gen() {
+        let skipped = 0;
+        for await (const chunk of src) {
+          checkHelperSignal(opts.signal);
+          if (skipped < limit) { skipped++; continue; }
+          yield chunk;
+        }
+      }
+      return Readable.from(gen(), { objectMode: true, signal: opts.signal });
+    };
+
+    Readable.prototype.take = function take(limit, options) {
+      validateHelperLimit(limit);
+      const opts = validateHelperOpts(options);
+      const src = this;
+      async function* gen() {
+        if (limit === 0) return;
+        let count = 0;
+        for await (const chunk of src) {
+          checkHelperSignal(opts.signal);
+          yield chunk;
+          count++;
+          if (count >= limit) break;
+        }
+      }
+      return Readable.from(gen(), { objectMode: true, signal: opts.signal });
+    };
+
+    Readable.prototype.forEach = async function forEach(fn, options) {
+      validateHelperFn(fn);
+      const opts = validateHelperOpts(options);
+      const ac = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort(opts.signal.reason);
+        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+      }
+      checkHelperSignal(ac.signal);
+      for await (const chunk of this) {
+        checkHelperSignal(ac.signal);
+        await fn(chunk, { signal: ac.signal });
+      }
+    };
+
+    Readable.prototype.toArray = async function toArray(options) {
+      const opts = validateHelperOpts(options);
+      checkHelperSignal(opts.signal);
+      const out = [];
+      for await (const chunk of this) {
+        checkHelperSignal(opts.signal);
+        out.push(chunk);
+      }
+      return out;
+    };
+
+    Readable.prototype.some = async function some(fn, options) {
+      validateHelperFn(fn);
+      const opts = validateHelperOpts(options);
+      const ac = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort(opts.signal.reason);
+        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+      }
+      checkHelperSignal(ac.signal);
+      for await (const chunk of this) {
+        checkHelperSignal(ac.signal);
+        if (await fn(chunk, { signal: ac.signal })) return true;
+      }
+      return false;
+    };
+
+    Readable.prototype.find = async function find(fn, options) {
+      validateHelperFn(fn);
+      const opts = validateHelperOpts(options);
+      const ac = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort(opts.signal.reason);
+        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+      }
+      checkHelperSignal(ac.signal);
+      for await (const chunk of this) {
+        checkHelperSignal(ac.signal);
+        if (await fn(chunk, { signal: ac.signal })) return chunk;
+      }
+      return undefined;
+    };
+
+    Readable.prototype.every = async function every(fn, options) {
+      validateHelperFn(fn);
+      const opts = validateHelperOpts(options);
+      const ac = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort(opts.signal.reason);
+        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+      }
+      checkHelperSignal(ac.signal);
+      for await (const chunk of this) {
+        checkHelperSignal(ac.signal);
+        if (!(await fn(chunk, { signal: ac.signal }))) return false;
+      }
+      return true;
+    };
+
+    Readable.prototype.reduce = async function reduce(fn, initial, options) {
+      validateHelperFn(fn);
+      const hasInitial = arguments.length >= 2;
+      const opts = validateHelperOpts(options);
+      const ac = new AbortController();
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort(opts.signal.reason);
+        else opts.signal.addEventListener('abort', () => ac.abort(opts.signal.reason), { once: true });
+      }
+      checkHelperSignal(ac.signal);
+      let acc = initial;
+      let initialized = hasInitial;
+      for await (const chunk of this) {
+        checkHelperSignal(ac.signal);
+        if (!initialized) {
+          acc = chunk;
+          initialized = true;
+        } else {
+          acc = await fn(acc, chunk, { signal: ac.signal });
+        }
+      }
+      if (!initialized) {
+        throw new TypeError('Reduce of empty stream with no initial value');
+      }
+      return acc;
+    };
+
+    // 20c. node:stream/consumers
+    async function collectConsumerBytes(src) {
+      const parts = [];
+      let total = 0;
+      const pushChunk = (chunk) => {
+        if (chunk === null || chunk === undefined) return;
+        let u8;
+        if (typeof chunk === 'string') {
+          u8 = new TextEncoder().encode(chunk);
+        } else if (ArrayBuffer.isView(chunk)) {
+          u8 = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        } else if (chunk instanceof ArrayBuffer) {
+          u8 = new Uint8Array(chunk);
+        } else {
+          u8 = new TextEncoder().encode(String(chunk));
+        }
+        parts.push(u8);
+        total += u8.byteLength;
+      };
+      if (src && typeof src.getReader === 'function') {
+        const reader = src.getReader();
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            pushChunk(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } else if (src && (typeof src[Symbol.asyncIterator] === 'function' || typeof src[Symbol.iterator] === 'function')) {
+        for await (const chunk of src) pushChunk(chunk);
+      } else {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Readable, ReadableStream, or AsyncIterable.', TypeError);
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const p of parts) {
+        out.set(p, offset);
+        offset += p.byteLength;
+      }
+      return out;
+    }
+
+    const streamConsumers = {
+      async arrayBuffer(s) {
+        const u8 = await collectConsumerBytes(s);
+        return u8.buffer;
+      },
+      async bytes(s) {
+        return await collectConsumerBytes(s);
+      },
+      async buffer(s) {
+        const u8 = await collectConsumerBytes(s);
+        return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+      },
+      async blob(s) {
+        const u8 = await collectConsumerBytes(s);
+        return new Blob([u8]);
+      },
+      async text(s) {
+        const u8 = await collectConsumerBytes(s);
+        return new TextDecoder('utf-8').decode(u8);
+      },
+      async json(s) {
+        const str = await streamConsumers.text(s);
+        return JSON.parse(str);
+      },
+    };
+    builtins['stream/consumers'] = streamConsumers;
+    builtins['node:stream/consumers'] = streamConsumers;
+    stream.consumers = streamConsumers;
+
+    // 20d. stream.duplexPair
+    stream.duplexPair = function duplexPair(options) {
+      const opts = options && typeof options === 'object' ? options : {};
+      let peer0, peer1;
+      function makeSide(getPeer) {
+        const d = new Duplex(Object.assign({}, opts, {
+          read() {},
+          write(chunk, encoding, cb) {
+            const peer = getPeer();
+            if (!peer || peer.destroyed) { cb(); return; }
+            peer.push(chunk, encoding);
+            cb();
+          },
+          final(cb) {
+            const peer = getPeer();
+            if (peer && !peer.destroyed) peer.push(null);
+            cb();
+          },
+          destroy(err, cb) {
+            const peer = getPeer();
+            if (peer && !peer.destroyed) peer.destroy(err);
+            cb(err);
+          },
+        }));
+        return d;
+      }
+      peer0 = makeSide(() => peer1);
+      peer1 = makeSide(() => peer0);
+      return [peer0, peer1];
+    };
+
+    // 20e. Web Streams interop (toWeb / fromWeb)
+    Readable.toWeb = function toWeb(nodeReadable, options) {
+      if (!nodeReadable || typeof nodeReadable.on !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "streamReadable" argument must be an instance of Readable.', TypeError);
+      }
+      const isBytes = options && options.type === 'bytes';
+      return new globalThis.ReadableStream({
+        type: isBytes ? 'bytes' : undefined,
+        start(controller) {
+          let closed = false;
+          nodeReadable.on('data', (chunk) => {
+            if (closed) return;
+            const out = isBytes && !(chunk instanceof Uint8Array)
+              ? (typeof chunk === 'string' ? new TextEncoder().encode(chunk) : new Uint8Array(chunk))
+              : chunk;
+            try { controller.enqueue(out); } catch {}
+          });
+          nodeReadable.once('end', () => {
+            if (closed) return;
+            closed = true;
+            try { controller.close(); } catch {}
+          });
+          nodeReadable.once('error', (err) => {
+            if (closed) return;
+            closed = true;
+            try { controller.error(err); } catch {}
+          });
+          nodeReadable.once('close', () => {
+            if (closed) return;
+            closed = true;
+            try { controller.close(); } catch {}
+          });
+        },
+        cancel(reason) {
+          if (typeof nodeReadable.destroy === 'function') nodeReadable.destroy(reason);
+        },
+      });
+    };
+
+    Readable.fromWeb = function fromWeb(readableStream, options) {
+      if (!readableStream || typeof readableStream.getReader !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "readableStream" argument must be an instance of ReadableStream.', TypeError);
+      }
+      const reader = readableStream.getReader();
+      let reading = false;
+      const r = new Readable(Object.assign({}, options || {}, {
+        read() {
+          if (reading) return;
+          reading = true;
+          reader.read().then(({ value, done }) => {
+            reading = false;
+            if (r.destroyed) return;
+            if (done) r.push(null);
+            else r.push(value);
+          }, (err) => {
+            reading = false;
+            r.destroy(err);
+          });
+        },
+        destroy(err, cb) {
+          reader.cancel(err).then(() => cb(err), () => cb(err));
+        },
+      }));
+      return r;
+    };
+
+    Writable.toWeb = function toWeb(nodeWritable) {
+      if (!nodeWritable || typeof nodeWritable.write !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "streamWritable" argument must be an instance of Writable.', TypeError);
+      }
+      return new globalThis.WritableStream({
+        write(chunk) {
+          return new Promise((resolve, reject) => {
+            nodeWritable.write(chunk, (err) => err ? reject(err) : resolve());
+          });
+        },
+        close() {
+          return new Promise((resolve, reject) => {
+            if (nodeWritable.writableFinished) { resolve(); return; }
+            const onErr = (e) => reject(e);
+            nodeWritable.once('error', onErr);
+            nodeWritable.end(() => {
+              nodeWritable.removeListener('error', onErr);
+              resolve();
+            });
+          });
+        },
+        abort(reason) {
+          if (typeof nodeWritable.destroy === 'function') nodeWritable.destroy(reason);
+        },
+      });
+    };
+
+    Writable.fromWeb = function fromWeb(writableStream, options) {
+      if (!writableStream || typeof writableStream.getWriter !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "writableStream" argument must be an instance of WritableStream.', TypeError);
+      }
+      const writer = writableStream.getWriter();
+      return new Writable(Object.assign({}, options || {}, {
+        write(chunk, encoding, cb) {
+          writer.write(chunk).then(() => cb(), (err) => cb(err));
+        },
+        final(cb) {
+          writer.close().then(() => cb(), (err) => cb(err));
+        },
+        destroy(err, cb) {
+          writer.abort(err).then(() => cb(err), () => cb(err));
+        },
+      }));
+    };
+
+    Duplex.toWeb = function toWeb(nodeDuplex) {
+      return { readable: Readable.toWeb(nodeDuplex), writable: Writable.toWeb(nodeDuplex) };
+    };
+
+    Duplex.fromWeb = function fromWeb(pair, options) {
+      if (!pair || typeof pair !== 'object' || !pair.readable || !pair.writable) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pair" argument must be an object with readable and writable Web Streams.', TypeError);
+      }
+      const reader = pair.readable.getReader();
+      const writer = pair.writable.getWriter();
+      let reading = false;
+      const d = new Duplex(Object.assign({}, options || {}, {
+        read() {
+          if (reading) return;
+          reading = true;
+          reader.read().then(({ value, done }) => {
+            reading = false;
+            if (d.destroyed) return;
+            if (done) d.push(null);
+            else d.push(value);
+          }, (err) => {
+            reading = false;
+            d.destroy(err);
+          });
+        },
+        write(chunk, encoding, cb) {
+          writer.write(chunk).then(() => cb(), (err) => cb(err));
+        },
+        final(cb) {
+          writer.close().then(() => cb(), (err) => cb(err));
+        },
+        destroy(err, cb) {
+          Promise.allSettled([reader.cancel(err), writer.abort(err)]).then(() => cb(err));
+        },
+      }));
+      return d;
+    };
+
+    // 20f. Duplex.from & stream.compose & Readable.prototype.compose
+    Duplex.from = function duplexFrom(body) {
+      if (body instanceof Duplex) return body;
+      if (body && typeof body === 'object' && body.readable && body.writable) {
+        if (typeof body.readable.getReader === 'function' && typeof body.writable.getWriter === 'function') {
+          return Duplex.fromWeb(body);
+        }
+        const r = body.readable;
+        const w = body.writable;
+        const d = new Duplex({
+          objectMode: Boolean(r.readableObjectMode || w.writableObjectMode),
+          readableObjectMode: Boolean(r.readableObjectMode),
+          writableObjectMode: Boolean(w.writableObjectMode),
+          read() { if (typeof r.resume === 'function') r.resume(); },
+          write(chunk, enc, cb) { w.write(chunk, enc, cb); },
+          final(cb) { w.end(cb); },
+          destroy(err, cb) {
+            if (typeof r.destroy === 'function') r.destroy(err);
+            if (typeof w.destroy === 'function') w.destroy(err);
+            cb(err);
+          },
+        });
+        r.on('data', (c) => { if (!d.push(c) && typeof r.pause === 'function') r.pause(); });
+        r.once('end', () => d.push(null));
+        r.once('error', (e) => d.destroy(e));
+        w.once('error', (e) => d.destroy(e));
+        return d;
+      }
+      if (typeof body === 'string' || Buffer.isBuffer(body) || body instanceof Uint8Array) {
+        const d = new PassThrough();
+        d.end(body);
+        return d;
+      }
+      if (body instanceof Readable) {
+        const d = new Duplex({
+          objectMode: body.readableObjectMode,
+          read() { if (typeof body.resume === 'function') body.resume(); },
+          write(_c, _e, cb) { cb(); },
+          destroy(err, cb) { body.destroy(err); cb(err); },
+        });
+        body.on('data', (c) => { if (!d.push(c)) body.pause(); });
+        body.once('end', () => d.push(null));
+        body.once('error', (e) => d.destroy(e));
+        return d;
+      }
+      if (body instanceof Writable) {
+        const d = new Duplex({
+          objectMode: body.writableObjectMode,
+          read() { d.push(null); },
+          write(c, e, cb) { body.write(c, e, cb); },
+          final(cb) { body.end(cb); },
+          destroy(err, cb) { body.destroy(err); cb(err); },
+        });
+        body.once('error', (e) => d.destroy(e));
+        return d;
+      }
+      if (body && typeof body.then === 'function') {
+        const d = new Duplex({ objectMode: true, read() {}, write(_c, _e, cb) { cb(); } });
+        body.then((val) => { if (val !== null && val !== undefined) d.push(val); d.push(null); }, (e) => d.destroy(e));
+        return d;
+      }
+      if (typeof body === 'function') {
+        const input = new PassThrough({ objectMode: true });
+        const output = new PassThrough({ objectMode: true });
+        let started = false;
+        const start = () => {
+          if (started) return;
+          started = true;
+          Promise.resolve().then(async () => {
+            const res = await body(input);
+            if (res != null && (typeof res[Symbol.asyncIterator] === 'function' || typeof res[Symbol.iterator] === 'function')) {
+              for await (const item of res) output.write(item);
+            } else if (res !== undefined && res !== null) {
+              output.write(res);
+            }
+            output.end();
+          }).catch((e) => output.destroy(e));
+        };
+        const d = Duplex.from({ readable: output, writable: input });
+        const origWrite = d.write.bind(d);
+        d.write = function(...args) { start(); return origWrite(...args); };
+        const origEnd = d.end.bind(d);
+        d.end = function(...args) { start(); return origEnd(...args); };
+        return d;
+      }
+      if (body && (typeof body[Symbol.asyncIterator] === 'function' || typeof body[Symbol.iterator] === 'function')) {
+        return Duplex.from(Readable.from(body));
+      }
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "body" argument is not convertible to a Duplex stream.', TypeError);
+    };
+
+    stream.compose = function compose(...streams) {
+      if (streams.length === 0) throw nodeErr('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
+      if (streams.length === 1 && Array.isArray(streams[0])) streams = streams[0];
+      if (streams.length === 1) return Duplex.from(streams[0]);
+      const stages = streams.map(s => Duplex.from(s));
+      for (let i = 0; i < stages.length - 1; i++) {
+        stages[i].pipe(stages[i + 1]);
+        stages[i].on('error', (e) => stages[stages.length - 1].destroy(e));
+      }
+      return Duplex.from({ readable: stages[stages.length - 1], writable: stages[0] });
+    };
+
+    Readable.prototype.compose = function composeMethod(target, options) {
+      const s = stream.compose(this, target);
+      if (options && options.signal) stream.addAbortSignal(options.signal, s);
+      return s;
+    };
+
+    // 20g. Enhanced stream.finished & stream.promises.finished & stream.pipeline supporting AbortSignal, non-owned EventEmitters, and async iterable stages
+    const origFinishedPromise = stream.promises.finished;
+    const origPipelinePromise = stream.promises.pipeline;
+
+    async function enhancedFinishedPromise(s, options) {
+      const opts = options === undefined ? {} : options;
+      if (opts === null || typeof opts !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      const signal = opts.signal;
+      if (signal && signal.aborted) {
+        throw signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted');
+      }
+      const isOwned = s instanceof stream.Stream;
+      if (isOwned && !signal && opts.error === undefined) {
+        return origFinishedPromise(s, {
+          readable: opts.readable,
+          writable: opts.writable,
+          cleanup: opts.cleanup,
+        });
+      }
+      if (!s || typeof s.on !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "stream" argument must be an instance of Stream.', TypeError);
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        let ended = Boolean(s.readableEnded);
+        let finished = Boolean(s.writableFinished);
+        const wantR = opts.readable !== false && ('readable' in s || 'readableEnded' in s);
+        const wantW = opts.writable !== false && ('writable' in s || 'writableFinished' in s);
+        const cleanup = () => {
+          s.removeListener('end', onEnd);
+          s.removeListener('finish', onFinish);
+          s.removeListener('close', onClose);
+          s.removeListener('error', onError);
+          if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+        };
+        const settle = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (err) reject(err);
+          else resolve();
+        };
+        const checkDone = () => {
+          if (s.errored) { settle(s.errored); return; }
+          if ((!wantR || ended) && (!wantW || finished)) settle();
+        };
+        const onEnd = () => { ended = true; checkDone(); };
+        const onFinish = () => { finished = true; checkDone(); };
+        const onError = (err) => { if (opts.error !== false) settle(err || nodeErr('ERR_STREAM_DESTROYED', 'Stream failed')); };
+        const onClose = () => {
+          if ((!wantR || ended) && (!wantW || finished)) settle();
+          else settle(nodeErr('ERR_STREAM_PREMATURE_CLOSE', 'Premature close'));
+        };
+        const onAbort = () => settle(signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted'));
+        if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
+        s.on('end', onEnd);
+        s.on('finish', onFinish);
+        s.on('error', onError);
+        s.on('close', onClose);
+        process.nextTick(() => {
+          if (s.closed) onClose();
+          else checkDone();
+        });
+      });
+    }
+
+    function enhancedFinished(s, options, cb) {
+      if (typeof options === 'function') { cb = options; options = {}; }
+      if (typeof cb !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      }
+      let cancelled = false;
+      enhancedFinishedPromise(s, options).then(
+        () => { if (!cancelled) cb(); },
+        (err) => { if (!cancelled) cb(err); }
+      );
+      return function cleanup() { cancelled = true; };
+    }
+
+    async function enhancedPipelinePromise(...args) {
+      let opts = {};
+      let stages = args;
+      if (Array.isArray(args[0])) {
+        stages = args[0];
+        if (args.length > 1 && args[1] && typeof args[1] === 'object') opts = args[1];
+      }
+      const signal = opts && opts.signal;
+      if (signal && signal.aborted) {
+        throw signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted');
+      }
+      if (stages.length < 2) {
+        throw nodeErr('ERR_MISSING_ARGS', 'pipeline requires at least two streams', TypeError);
+      }
+      const allOwned = !signal && opts.end === undefined && stages.every((s, idx) =>
+        (s instanceof stream.Stream) &&
+        (idx === stages.length - 1 || typeof s.pipe === 'function') &&
+        (idx === 0 || typeof s.write === 'function')
+      );
+      if (allOwned) return origPipelinePromise(...stages);
+
+      // General pipeline supporting async iterables, generator functions, and signal
+      const converted = [];
+      let finalResult;
+      const lastStage = stages[stages.length - 1];
+      const lastIsFn = typeof lastStage === 'function';
+      const limit = lastIsFn ? stages.length - 1 : stages.length;
+
+      for (let i = 0; i < limit; i++) {
+        const st = stages[i];
+        if (st instanceof stream.Stream || (st && typeof st.on === 'function' && (typeof st.pipe === 'function' || typeof st.write === 'function'))) {
+          converted.push(st);
+        } else if (typeof st === 'function') {
+          converted.push(Duplex.from(st));
+        } else if (st && (typeof st[Symbol.asyncIterator] === 'function' || typeof st[Symbol.iterator] === 'function')) {
+          converted.push(Readable.from(st));
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'Invalid pipeline stage.', TypeError);
+        }
+      }
+
+      if (signal) {
+        for (const s of converted) stream.addAbortSignal(signal, s);
+      }
+
+      for (let i = 0; i < converted.length - 1; i++) {
+        const endOpt = (i === converted.length - 2 && opts.end === false) ? { end: false } : undefined;
+        converted[i].pipe(converted[i + 1], endOpt);
+      }
+
+      if (lastIsFn) {
+        const lastInput = converted[converted.length - 1];
+        finalResult = await lastStage(lastInput, { signal });
+        return finalResult;
+      }
+
+      const waiters = converted.map((s, idx) => enhancedFinishedPromise(s, {
+        readable: idx < converted.length - 1,
+        writable: idx > 0 && !(idx === converted.length - 1 && opts.end === false),
+        signal,
+      }));
+      try {
+        await Promise.all(waiters);
+      } catch (err) {
+        for (const s of converted) {
+          if (typeof s.destroy === 'function' && !s.destroyed) s.destroy(err);
+        }
+        throw err;
+      }
+      return undefined;
+    }
+
+    function enhancedPipeline(...args) {
+      const cb = args.pop();
+      if (typeof cb !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      }
+      const seq = Array.isArray(args[0]) ? args[0] : args;
+      enhancedPipelinePromise(...args).then((res) => cb(null, res), (err) => cb(err));
+      return seq[seq.length - 1];
+    }
+
+    stream.finished = enhancedFinished;
+    stream.pipeline = enhancedPipeline;
+    stream.promises.finished = enhancedFinishedPromise;
+    stream.promises.pipeline = enhancedPipelinePromise;
   }
 
   // Done.
