@@ -585,6 +585,39 @@ fn operation(
         defer allocator.free(terminated);
         const result = std.c.chmod(terminated.ptr, @intFromFloat(mode));
         if (result != 0) return nativeFailure(c, object, std.posix.errno(result), "chmod");
+    } else if (std.mem.eql(u8, op, "symlink")) {
+        if (count < 3 or args[2] == null) return failure(c, object, error.Unsupported);
+        const link_path = string(c, args[2], allocator) orelse return failure(c, object, error.OutOfMemory);
+        defer allocator.free(link_path);
+        if (std.mem.indexOfScalar(u8, link_path, 0) != null) return failure(c, object, error.Unsupported);
+        const target_z = bun.dupeZ(allocator, u8, path) catch return failure(c, object, error.OutOfMemory);
+        defer allocator.free(target_z);
+        const link_z = bun.dupeZ(allocator, u8, link_path) catch return failure(c, object, error.OutOfMemory);
+        defer allocator.free(link_z);
+        const result = std.c.symlink(target_z.ptr, link_z.ptr);
+        if (result != 0) return nativeFailure(c, object, std.posix.errno(result), "symlink");
+    } else if (std.mem.eql(u8, op, "readlink")) {
+        const path_z = bun.dupeZ(allocator, u8, path) catch return failure(c, object, error.OutOfMemory);
+        defer allocator.free(path_z);
+        var buf: [4096]u8 = undefined;
+        const n = std.c.readlink(path_z.ptr, &buf, buf.len);
+        if (n < 0) return nativeFailure(c, object, std.posix.errno(n), "readlink");
+        const target_str = buf[0..@intCast(n)];
+        const target_z = bun.dupeZ(allocator, u8, target_str) catch return failure(c, object, error.OutOfMemory);
+        defer allocator.free(target_z);
+        const js_str = api.JSStringCreateWithUTF8CString(target_z.ptr);
+        defer api.JSStringRelease(js_str);
+        set(c, object, "value", api.JSValueMakeString(c, js_str));
+    } else if (std.mem.eql(u8, op, "truncate")) {
+        const len_num: f64 = if (count >= 3 and api.JSValueIsNumber(c, args[2])) api.JSValueToNumber(c, args[2], exception) else 0;
+        if (!std.math.isFinite(len_num) or len_num < 0) return failure(c, object, error.Unsupported);
+        const path_z = bun.dupeZ(allocator, u8, path) catch return failure(c, object, error.OutOfMemory);
+        defer allocator.free(path_z);
+        const PosixTrunc = struct {
+            extern "c" fn truncate([*:0]const u8, std.c.off_t) c_int;
+        };
+        const result = PosixTrunc.truncate(path_z.ptr, @intFromFloat(len_num));
+        if (result != 0) return nativeFailure(c, object, std.posix.errno(result), "truncate");
     } else if (std.mem.eql(u8, op, "rename")) {
         if (count < 3 or args[2] == null) return failure(c, object, error.Unsupported);
         const destination = string(c, args[2], allocator) orelse return failure(c, object, error.OutOfMemory);

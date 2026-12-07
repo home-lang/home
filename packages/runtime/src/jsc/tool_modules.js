@@ -214,7 +214,9 @@
       if (dependency.builtin) return dependency.exports;
       if (dependency.state === 'failed') throw dependency.error;
       if (dependency.asynchronous && dependency.state !== 'evaluated') throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
-      return dependency.module.exports;
+      const mod = dependency.module || Module._cache[dependency.payload.path];
+      if (!mod) throw moduleError('ERR_HOME_MODULE_LINK', `Dependency module not initialized: ${request}`);
+      return mod.exports;
     }
     function dynamicImport(specifier, options) {
       let request;
@@ -277,7 +279,11 @@
       if (record.payload.esModule || !record.module) throw record.error;
       record.state = 'linked';
     }
-    if (Module._cache[record.payload.path]) return record;
+    const cachedModule = Module._cache[record.payload.path];
+    if (cachedModule) {
+      if (!record.module) record.module = cachedModule;
+      return record;
+    }
     record.state = 'evaluating';
     prepare(record, asMain, parent);
     try {

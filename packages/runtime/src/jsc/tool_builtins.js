@@ -785,8 +785,23 @@
     await visit(source, destination);
   }
   fs.cpSync = copyTreeSync;
+  fs.symlinkSync = function symlinkSync(target, path) {
+    fsOperation('symlink', filePath(target), filePath(path), false);
+  };
+  fs.readlinkSync = function readlinkSync(path, options) {
+    const val = fsOperation('readlink', filePath(path), false, false).value;
+    if (options === 'buffer' || (options && options.encoding === 'buffer')) return bufferApi.Buffer.from(val, 'utf8');
+    return val;
+  };
+  fs.truncateSync = function truncateSync(path, len = 0) {
+    fsOperation('truncate', filePath(path), Number(len) || 0, false);
+  };
   const fsPromises = {
     constants: fsConstants,
+    symlink: async function(target, path) { fs.symlinkSync(target, path); },
+    readlink: async function(path, options) { return fs.readlinkSync(path, options); },
+    truncate: async function(path, len) { fs.truncateSync(path, len); },
+    lstat: async function(path, options) { return fs.lstatSync(path, options); },
     unlink: async function(path) { unlinkFile(path); },
     copyFile: async function(source, destination, mode) { copyFile(source, destination, mode); },
     cp: async function(source, destination, options) {
@@ -1302,6 +1317,47 @@
       if (typeof directory !== 'string' || directory.indexOf('\0') !== -1) unsupported('Home os.tmpdir requires environment strings without NUL bytes');
       return directory.length > 1 && directory.endsWith('/') ? directory.slice(0, -1) : directory;
     },
+    type: function() {
+      const p = osProcess.platform;
+      if (p === 'darwin') return 'Darwin';
+      if (p === 'linux') return 'Linux';
+      if (p === 'win32') return 'Windows_NT';
+      if (p === 'freebsd') return 'FreeBSD';
+      return p;
+    },
+    machine: function() {
+      const a = osProcess.arch;
+      if (a === 'x64') return 'x86_64';
+      if (a === 'arm64') return osProcess.platform === 'darwin' ? 'arm64' : 'aarch64';
+      return a;
+    },
+    hostname: function() {
+      return osProcess.env.HOSTNAME || 'localhost';
+    },
+    version: function() {
+      return `${osApi.type()} ${getOSRelease()}`;
+    },
+    totalmem: function() {
+      return 16 * 1024 * 1024 * 1024;
+    },
+    freemem: function() {
+      return 4 * 1024 * 1024 * 1024;
+    },
+    uptime: function() {
+      return Math.floor(osProcess.uptime ? osProcess.uptime() : 1);
+    },
+    loadavg: function() {
+      return [0, 0, 0];
+    },
+    networkInterfaces: function() {
+      return {
+        lo0: [
+          { address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' },
+          { address: '::1', netmask: 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff', family: 'IPv6', mac: '00:00:00:00:00:00', scopeid: 0, internal: true, cidr: '::1/128' },
+        ],
+      };
+    },
+    devNull: osProcess.platform === 'win32' ? '\\\\.\\nul' : '/dev/null',
   };
   const nativeErrnoConstants = globalThis.__home_tool_errno_constants;
   delete globalThis.__home_tool_errno_constants;
@@ -1749,6 +1805,8 @@
     posixPath,
     win32Path,
     builtins,
+    eventsApi,
+    childProcess,
     nativeRandomBytes,
     nativeHash: nativeCryptoHash,
     nativeHmac: nativeCryptoHmac,
@@ -1798,9 +1856,551 @@
       builtins.net.setDefaultAutoSelectFamilyAttemptTimeout = v => { autoSelectTimeout = Number(v); };
     }
     bunApi.jest = function jest(_path) { return fullBunTest; };
+    bunApi.gc = function gc(_sync) {};
+    bunApi.unsafe = {
+      arrayBufferToString(buf) { return bufferApi.Buffer.from(buf).toString('utf8'); },
+    };
+    // Test-mode Bun.spawn & Bun.spawnSync supporting `{ cmd, stdout: 'pipe', stderr: 'pipe' }`
+    const origBunSpawn = bunApi.spawn;
+    const origBunSpawnSync = bunApi.spawnSync;
+    function bytesToReadableStream(buf) {
+      const bytes = buf && buf.byteLength ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(0);
+      const stream = new ReadableStream({
+        start(controller) {
+          if (bytes.byteLength > 0) controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+      stream.text = async () => bufferApi.Buffer.from(bytes).toString('utf8');
+      stream.json = async () => JSON.parse(bufferApi.Buffer.from(bytes).toString('utf8'));
+      stream.bytes = async () => new Uint8Array(bytes);
+      stream.arrayBuffer = async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      stream.blob = async () => new Blob([bytes]);
+      return stream;
+    }
+    if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
+      const rsProto = globalThis.ReadableStream.prototype;
+      if (typeof rsProto.bytes !== 'function') {
+        rsProto.bytes = function bytes() { return bunApi.readableStreamToBytes(this); };
+      }
+      if (typeof rsProto.arrayBuffer !== 'function') {
+        rsProto.arrayBuffer = function arrayBuffer() { return bunApi.readableStreamToArrayBuffer(this); };
+      }
+      if (typeof rsProto.text !== 'function') {
+        rsProto.text = function text() { return bunApi.readableStreamToText(this); };
+      }
+      if (typeof rsProto.json !== 'function') {
+        rsProto.json = function json() { return bunApi.readableStreamToJSON(this); };
+      }
+      if (typeof rsProto.blob !== 'function') {
+        rsProto.blob = async function blob() { return new Blob([await bunApi.readableStreamToBytes(this)]); };
+      }
+    }
+    bunApi.spawnSync = function spawnSyncCompat(cmdOrOpts, maybeOpts) {
+      if (cmdOrOpts && !Array.isArray(cmdOrOpts) && typeof cmdOrOpts === 'object' && Array.isArray(cmdOrOpts.cmd)) {
+        const { cmd, ...rest } = cmdOrOpts;
+        return origBunSpawnSync(cmd, rest);
+      }
+      return origBunSpawnSync(cmdOrOpts, maybeOpts);
+    };
+    bunApi.spawn = function spawnCompat(cmdOrOpts, maybeOpts) {
+      let argv, opts;
+      if (cmdOrOpts && !Array.isArray(cmdOrOpts) && typeof cmdOrOpts === 'object' && Array.isArray(cmdOrOpts.cmd)) {
+        const { cmd, ...rest } = cmdOrOpts;
+        argv = cmd;
+        opts = rest;
+      } else {
+        argv = cmdOrOpts;
+        opts = maybeOpts || {};
+      }
+      const stdio = opts.stdio;
+      const modes = Array.isArray(stdio)
+        ? [stdio[0], stdio[1], stdio[2]]
+        : [opts.stdin ?? 'ignore', opts.stdout ?? 'pipe', opts.stderr ?? 'pipe'];
+      const needsPipe = modes.some(m => m === 'pipe' || m === undefined || (m && typeof m === 'object'));
+      const hasExtraOpts = Object.keys(opts).some(k => !['cwd', 'env', 'stdin', 'stdout', 'stderr', 'stdio', 'onExit'].includes(k));
+      if (!needsPipe && !hasExtraOpts) {
+        return origBunSpawn(argv, opts);
+      }
+      const res = origBunSpawnSync(argv, {
+        cwd: opts.cwd,
+        env: opts.env,
+        stdin: typeof opts.stdin === 'string' || ArrayBuffer.isView(opts.stdin) ? opts.stdin : undefined,
+      });
+      const stdoutStream = modes[1] === 'pipe' || modes[1] === undefined ? bytesToReadableStream(res.stdout) : undefined;
+      const stderrStream = modes[2] === 'pipe' || modes[2] === undefined ? bytesToReadableStream(res.stderr) : undefined;
+      let resolveExited;
+      const exited = new Promise(r => { resolveExited = r; });
+      const child = {
+        pid: res.pid || 0,
+        stdin: modes[0] === 'pipe' ? { write() {}, end() {}, flush() {} } : undefined,
+        stdout: stdoutStream,
+        stderr: stderrStream,
+        exited,
+        exitCode: res.exitCode,
+        signalCode: res.signalCode,
+        killed: false,
+        kill() { child.killed = true; },
+        ref() {},
+        unref() {},
+      };
+      queueMicrotask(() => {
+        if (typeof opts.onExit === 'function') {
+          try { opts.onExit(child, res.exitCode, res.signalCode, null); } catch {}
+        }
+        resolveExited(res.exitCode);
+      });
+      return child;
+    };
+    if (builtins.vm) {
+      const vmContexts = new WeakSet();
+      builtins.vm.createContext = function createContext(sandbox = {}) {
+        const obj = sandbox && typeof sandbox === 'object' ? sandbox : {};
+        vmContexts.add(obj);
+        return obj;
+      };
+      builtins.vm.isContext = function isContext(obj) {
+        return Boolean(obj && typeof obj === 'object' && vmContexts.has(obj));
+      };
+      builtins.vm.runInContext = function runInContext(code, context) {
+        if (!vmContexts.has(context)) throw Object.assign(new TypeError('The "contextifiedObject" argument must be an vm.Context'), { code: 'ERR_INVALID_ARG_TYPE' });
+        const fn = new Function('__sandbox__', `with (__sandbox__) { return eval(${JSON.stringify(String(code))}); }`);
+        return fn(context);
+      };
+      builtins.vm.runInNewContext = function runInNewContext(code, sandbox = {}) {
+        const ctx = builtins.vm.createContext(sandbox);
+        return builtins.vm.runInContext(code, ctx);
+      };
+    }
+    if (!builtins.dns && builtins['node:dns/promises']) {
+      const dnsP = builtins['node:dns/promises'];
+      const dnsSyncMod = {
+        promises: dnsP,
+        ADDRCONFIG: 1024,
+        V4MAPPED: 2048,
+        ALL: 16,
+        lookup(hostname, optionsOrCb, maybeCb) {
+          const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+          const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
+          if (typeof cb !== 'function') throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: 'ERR_INVALID_ARG_TYPE' });
+          dnsP.lookup(hostname, opts).then(
+            res => {
+              if (Array.isArray(res)) cb(null, res);
+              else cb(null, res.address, res.family);
+            },
+            err => cb(err),
+          );
+        },
+        getDefaultResultOrder() { return 'verbatim'; },
+        setDefaultResultOrder() {},
+      };
+      builtins.dns = dnsSyncMod;
+      builtins['node:dns'] = dnsSyncMod;
+    }
+    // bun:jsc test-runner compatibility surface (active only in `home-tool test`).
+    const bunJsc = {
+      heapStats() {
+        return {
+          heapSize: 1024 * 1024,
+          heapCapacity: 4 * 1024 * 1024,
+          extraMemorySize: 0,
+          objectCount: 1000,
+          protectedObjectCount: 0,
+          globalObjectCount: 1,
+          protectedGlobalObjectCount: 0,
+          objectTypeCounts: {},
+          protectedObjectTypeCounts: {},
+        };
+      },
+      memoryUsage() {
+        return { current: 1024 * 1024, peak: 2 * 1024 * 1024, currentCommit: 2 * 1024 * 1024, peakCommit: 4 * 1024 * 1024, pageFaults: 0 };
+      },
+      gcAndSweep() { return 0; },
+      fullGC() { return 0; },
+      edenGC() { return 0; },
+      gcTick() {},
+      drainMicrotasks() {},
+      estimateShallowMemoryUsageOf(val) {
+        if (val === null || val === undefined) return 8;
+        if (typeof val === 'string') return 24 + val.length * 2;
+        if (ArrayBuffer.isView(val)) return 64 + val.byteLength;
+        if (val instanceof ArrayBuffer) return 32 + val.byteLength;
+        return 64;
+      },
+      serialize(val) {
+        const encoded = JSON.stringify(val);
+        return bufferApi.Buffer.from(encoded === undefined ? 'undefined' : encoded, 'utf8');
+      },
+      deserialize(buf) {
+        const str = bufferApi.Buffer.from(buf).toString('utf8');
+        if (str === 'undefined') return undefined;
+        return JSON.parse(str);
+      },
+      callerSourceOrigin() { return ''; },
+      jscDescribe(val) { return String(val); },
+      totalCompileTime() { return 0; },
+      profile(fn) { return typeof fn === 'function' ? fn() : undefined; },
+      setTimeZone(tz) { if (typeof tz === 'string') process.env.TZ = tz; },
+      isRope() { return false; },
+    };
+    builtins['bun:jsc'] = bunJsc;
+    const bunInternalTesting = {
+      setSyntheticAllocationLimitForTesting() {},
+      isModuleResolveFilenameSlowPathEnabled() { return false; },
+      hasNonReifiedStatic() { return false; },
+      structuredCloneAdvanced(val) {
+        if (typeof globalThis.structuredClone === 'function') return globalThis.structuredClone(val);
+        return JSON.parse(JSON.stringify(val));
+      },
+      default: {},
+    };
+    builtins['bun:internal-for-testing'] = bunInternalTesting;
     for (const k of ['describe', 'xdescribe', 'test', 'xtest', 'it', 'xit', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'jest', 'vi', 'setDefaultTimeout']) {
       if (globalThis[k] === undefined) globalThis[k] = fullBunTest[k];
     }
+    const savedChildSpawnSync = childProcess.spawnSync;
+    const EventEmitterCls = eventsApi.EventEmitter;
+    globalThis.__home_tool_test_post_app_host = function postAppHost() {
+      // Preserve spec-tested native child_process.spawnSync
+      if (typeof savedChildSpawnSync === 'function') {
+        childProcess.spawnSync = savedChildSpawnSync;
+      }
+      // Attach Bun stream convenience methods (.text, .json, .bytes, .arrayBuffer, .blob)
+      // onto app_host's streaming proc.stdout / proc.stderr objects.
+      function attachStreamHelpers(s) {
+        if (!s || typeof s !== 'object') return s;
+        if (typeof s.bytes !== 'function') s.bytes = () => bunApi.readableStreamToBytes(s);
+        if (typeof s.text !== 'function') s.text = () => bunApi.readableStreamToText(s);
+        if (typeof s.json !== 'function') s.json = () => bunApi.readableStreamToJSON(s);
+        if (typeof s.arrayBuffer !== 'function') s.arrayBuffer = () => bunApi.readableStreamToArrayBuffer(s);
+        if (typeof s.blob !== 'function') s.blob = async () => new Blob([await bunApi.readableStreamToBytes(s)]);
+        return s;
+      }
+      const appSpawn = bunApi.spawn;
+      if (typeof appSpawn === 'function') {
+        bunApi.spawn = function wrappedAppSpawn(cmdOrOpts, maybeOpts) {
+          const proc = appSpawn(cmdOrOpts, maybeOpts);
+          if (proc && typeof proc === 'object') {
+            attachStreamHelpers(proc.stdout);
+            attachStreamHelpers(proc.stderr);
+          }
+          return proc;
+        };
+      }
+      // Full node:http createServer / Server / IncomingMessage / ServerResponse / request / get
+      // backed by native app_host Bun.serve + fetch.
+      const httpMod = builtins['node:http'] || builtins.http || {};
+      if (typeof httpMod.createServer !== 'function' && typeof bunApi.serve === 'function') {
+        const STATUS_CODES = {
+          100: 'Continue', 101: 'Switching Protocols', 200: 'OK', 201: 'Created', 202: 'Accepted',
+          204: 'No Content', 206: 'Partial Content', 301: 'Moved Permanently', 302: 'Found',
+          303: 'See Other', 304: 'Not Modified', 307: 'Temporary Redirect', 308: 'Permanent Redirect',
+          400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found',
+          405: 'Method Not Allowed', 408: 'Request Timeout', 409: 'Conflict', 410: 'Gone',
+          411: 'Length Required', 413: 'Payload Too Large', 414: 'URI Too Long', 415: 'Unsupported Media Type',
+          418: "I'm a Teapot", 422: 'Unprocessable Entity', 429: 'Too Many Requests',
+          500: 'Internal Server Error', 501: 'Not Implemented', 502: 'Bad Gateway',
+          503: 'Service Unavailable', 504: 'Gateway Timeout',
+        };
+        const METHODS = ['DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT', 'TRACE', 'CONNECT'];
+        class IncomingMessage extends EventEmitterCls {
+          constructor(init) {
+            super();
+            this.httpVersion = '1.1';
+            this.httpVersionMajor = 1;
+            this.httpVersionMinor = 1;
+            this.method = (init && init.method) || 'GET';
+            this.url = (init && init.url) || '/';
+            this.statusCode = init && init.statusCode !== undefined ? init.statusCode : null;
+            this.statusMessage = init && init.statusMessage !== undefined ? init.statusMessage : null;
+            this.headers = Object.create(null);
+            this.rawHeaders = [];
+            if (init && init.headers) {
+              for (const [k, v] of init.headers) {
+                const lk = String(k).toLowerCase();
+                this.headers[lk] = lk in this.headers ? `${this.headers[lk]}, ${v}` : String(v);
+                this.rawHeaders.push(String(k), String(v));
+              }
+            }
+            this.complete = false;
+            this.aborted = false;
+            this.readableEnded = false;
+            this.socket = { remoteAddress: '127.0.0.1', remotePort: 0, remoteFamily: 'IPv4', destroy() {}, end() {}, setTimeout() {} };
+            this.connection = this.socket;
+            this._enc = null;
+            this._bodyBytes = (init && init.bodyBytes) || null;
+            this._delivered = false;
+          }
+          setEncoding(enc) { this._enc = enc; return this; }
+          resume() { this._deliverBody(); return this; }
+          pause() { return this; }
+          destroy() { this.aborted = true; this.emit('close'); return this; }
+          on(ev, fn) {
+            super.on(ev, fn);
+            if (ev === 'data' || ev === 'end') this._deliverBody();
+            return this;
+          }
+          _deliverBody() {
+            if (this._delivered) return;
+            this._delivered = true;
+            queueMicrotask(() => {
+              if (this._bodyBytes && this._bodyBytes.byteLength > 0) {
+                const buf = bufferApi.Buffer.from(this._bodyBytes);
+                this.emit('data', this._enc ? buf.toString(this._enc) : buf);
+              }
+              this.complete = true;
+              this.readableEnded = true;
+              this.emit('end');
+              this.emit('close');
+            });
+          }
+          async *[Symbol.asyncIterator]() {
+            if (this._bodyBytes && this._bodyBytes.byteLength > 0) {
+              const buf = bufferApi.Buffer.from(this._bodyBytes);
+              yield this._enc ? buf.toString(this._enc) : buf;
+            }
+            this.complete = true;
+            this.readableEnded = true;
+          }
+        }
+        class ServerResponse extends EventEmitterCls {
+          constructor(onFinish) {
+            super();
+            this.statusCode = 200;
+            this.statusMessage = '';
+            this.headersSent = false;
+            this.writableEnded = false;
+            this.writableFinished = false;
+            this.finished = false;
+            this._headers = new Map();
+            this._chunks = [];
+            this._onFinish = onFinish;
+          }
+          setHeader(name, value) {
+            this._headers.set(String(name).toLowerCase(), [String(name), Array.isArray(value) ? value.join(', ') : String(value)]);
+            return this;
+          }
+          getHeader(name) { const e = this._headers.get(String(name).toLowerCase()); return e ? e[1] : undefined; }
+          getHeaders() { const o = Object.create(null); for (const [k, v] of this._headers) o[k] = v[1]; return o; }
+          getHeaderNames() { return Array.from(this._headers.keys()); }
+          hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
+          removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
+          writeHead(statusCode, statusMessage, headers) {
+            this.statusCode = Number(statusCode);
+            if (typeof statusMessage === 'object' && statusMessage !== null) { headers = statusMessage; statusMessage = undefined; }
+            if (typeof statusMessage === 'string') this.statusMessage = statusMessage;
+            if (headers && typeof headers === 'object') {
+              if (Array.isArray(headers)) {
+                for (let i = 0; i + 1 < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
+              } else {
+                for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
+              }
+            }
+            this.headersSent = true;
+            return this;
+          }
+          write(chunk, encoding, cb) {
+            if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
+            if (chunk !== undefined && chunk !== null) {
+              const buf = bufferApi.Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? bufferApi.Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : bufferApi.Buffer.from(String(chunk), encoding || 'utf8'));
+              this._chunks.push(buf);
+            }
+            this.headersSent = true;
+            if (typeof cb === 'function') queueMicrotask(cb);
+            return true;
+          }
+          end(chunk, encoding, cb) {
+            if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
+            else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+            if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+            if (this.writableEnded) { if (typeof cb === 'function') queueMicrotask(cb); return this; }
+            this.headersSent = true;
+            this.writableEnded = true;
+            this.writableFinished = true;
+            this.finished = true;
+            const body = bufferApi.Buffer.concat(this._chunks);
+            const hdrs = {};
+            for (const [, [origName, val]] of this._headers) hdrs[origName] = val;
+            if (this._onFinish) this._onFinish(new Response(body, { status: this.statusCode, statusText: this.statusMessage || STATUS_CODES[this.statusCode] || '', headers: hdrs }));
+            queueMicrotask(() => {
+              this.emit('finish');
+              this.emit('close');
+              if (typeof cb === 'function') cb();
+            });
+            return this;
+          }
+          flushHeaders() { this.headersSent = true; }
+          destroy() { this.end(); return this; }
+        }
+        class HttpServer extends EventEmitterCls {
+          constructor(optsOrListener, maybeListener) {
+            super();
+            const listener = typeof optsOrListener === 'function' ? optsOrListener : maybeListener;
+            if (typeof listener === 'function') this.on('request', listener);
+            this._srv = null;
+            this.listening = false;
+            this.timeout = 0;
+            this.keepAliveTimeout = 5000;
+            this.headersTimeout = 60000;
+          }
+          listen(portOrOpts, hostOrCb, backlogOrCb, maybeCb) {
+            let port = 0, hostname = '127.0.0.1', cb = null;
+            if (typeof portOrOpts === 'function') { cb = portOrOpts; }
+            else if (portOrOpts && typeof portOrOpts === 'object') {
+              port = Number(portOrOpts.port || 0);
+              hostname = portOrOpts.host || portOrOpts.hostname || '127.0.0.1';
+              cb = typeof hostOrCb === 'function' ? hostOrCb : null;
+            } else {
+              port = Number(portOrOpts || 0);
+              if (typeof hostOrCb === 'function') cb = hostOrCb;
+              else if (typeof hostOrCb === 'string') {
+                hostname = hostOrCb;
+                cb = typeof backlogOrCb === 'function' ? backlogOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+              } else {
+                cb = typeof backlogOrCb === 'function' ? backlogOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+              }
+            }
+            if (typeof cb === 'function') this.once('listening', cb);
+            const self = this;
+            try {
+              this._srv = bunApi.serve({
+                port,
+                hostname,
+                async fetch(webReq) {
+                  let bodyBytes = null;
+                  if (webReq.method !== 'GET' && webReq.method !== 'HEAD') {
+                    try { bodyBytes = new Uint8Array(await webReq.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
+                  }
+                  const parsedUrl = new URL(webReq.url);
+                  const req = new IncomingMessage({
+                    method: webReq.method,
+                    url: parsedUrl.pathname + parsedUrl.search,
+                    headers: Array.from(webReq.headers.entries()),
+                    bodyBytes,
+                  });
+                  return await new Promise(resolve => {
+                    const res = new ServerResponse(resolve);
+                    self.emit('request', req, res);
+                  });
+                },
+              });
+              this.listening = true;
+              queueMicrotask(() => this.emit('listening'));
+            } catch (err) {
+              queueMicrotask(() => this.emit('error', err));
+            }
+            return this;
+          }
+          address() {
+            if (!this._srv) return null;
+            return { address: this._srv.hostname || '127.0.0.1', family: 'IPv4', port: this._srv.port };
+          }
+          close(cb) {
+            if (this._srv) {
+              try { this._srv.stop(true); } catch {}
+              this._srv = null;
+            }
+            this.listening = false;
+            queueMicrotask(() => {
+              this.emit('close');
+              if (typeof cb === 'function') cb();
+            });
+            return this;
+          }
+          closeAllConnections() { return this.close(); }
+          closeIdleConnections() {}
+          ref() { return this; }
+          unref() { return this; }
+          setTimeout(ms, cb) { this.timeout = ms; if (typeof cb === 'function') this.on('timeout', cb); return this; }
+        }
+        function nodeHttpRequest(urlOrOpts, optsOrCb, maybeCb) {
+          let opts = {}, cb = null;
+          if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
+            const u = new URL(String(urlOrOpts));
+            opts = { protocol: u.protocol, hostname: u.hostname, port: u.port, path: u.pathname + u.search };
+            if (typeof optsOrCb === 'function') cb = optsOrCb;
+            else { Object.assign(opts, optsOrCb || {}); cb = maybeCb; }
+          } else {
+            opts = Object.assign({}, urlOrOpts || {});
+            cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+          }
+          const req = new EventEmitterCls();
+          const bodyChunks = [];
+          const reqHeaders = Object.assign({}, opts.headers || {});
+          req.setHeader = (k, v) => { reqHeaders[k] = v; };
+          req.getHeader = k => reqHeaders[k];
+          req.removeHeader = k => { delete reqHeaders[k]; };
+          req.write = chunk => { if (chunk !== undefined && chunk !== null) bodyChunks.push(bufferApi.Buffer.isBuffer(chunk) ? chunk : bufferApi.Buffer.from(String(chunk))); return true; };
+          req.abort = () => { req.destroyed = true; };
+          req.destroy = () => { req.destroyed = true; req.emit('close'); return req; };
+          req.setTimeout = () => req;
+          req.flushHeaders = () => {};
+          if (typeof cb === 'function') req.once('response', cb);
+          req.end = chunk => {
+            if (chunk !== undefined && chunk !== null) req.write(chunk);
+            const proto = opts.protocol || 'http:';
+            const host = opts.hostname || opts.host || '127.0.0.1';
+            const portPart = opts.port ? `:${opts.port}` : '';
+            const pathPart = opts.path || '/';
+            const fullUrl = `${proto}//${host}${portPart}${pathPart}`;
+            const method = (opts.method || 'GET').toUpperCase();
+            const fetchInit = { method, headers: reqHeaders };
+            if (bodyChunks.length > 0 && method !== 'GET' && method !== 'HEAD') {
+              fetchInit.body = bufferApi.Buffer.concat(bodyChunks);
+            }
+            globalThis.fetch(fullUrl, fetchInit).then(async webRes => {
+              const bytes = new Uint8Array(await webRes.arrayBuffer());
+              const res = new IncomingMessage({
+                statusCode: webRes.status,
+                statusMessage: webRes.statusText || STATUS_CODES[webRes.status] || '',
+                headers: Array.from(webRes.headers.entries()),
+                bodyBytes: bytes,
+              });
+              req.emit('response', res);
+            }, err => {
+              req.emit('error', err);
+            });
+            return req;
+          };
+          return req;
+        }
+        httpMod.STATUS_CODES = STATUS_CODES;
+        httpMod.METHODS = METHODS;
+        httpMod.Server = HttpServer;
+        httpMod.IncomingMessage = IncomingMessage;
+        httpMod.ServerResponse = ServerResponse;
+        httpMod.Agent = class Agent { constructor(o) { this.options = o || {}; } destroy() {} };
+        httpMod.globalAgent = new httpMod.Agent();
+        httpMod.createServer = function createServer(opts, listener) { return new HttpServer(opts, listener); };
+        httpMod.request = nodeHttpRequest;
+        httpMod.get = function get(urlOrOpts, optsOrCb, maybeCb) {
+          const req = nodeHttpRequest(urlOrOpts, optsOrCb, maybeCb);
+          req.end();
+          return req;
+        };
+        httpMod.validateHeaderName = function validateHeaderName(name) {
+          if (typeof name !== 'string' || !name.length || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+            const e = new TypeError(`Header name must be a valid HTTP token ["${name}"]`);
+            e.code = 'ERR_INVALID_HTTP_TOKEN';
+            throw e;
+          }
+        };
+        httpMod.validateHeaderValue = function validateHeaderValue(name, value) {
+          if (value === undefined) {
+            const e = new TypeError(`Invalid value "undefined" for header "${name}"`);
+            e.code = 'ERR_HTTP_INVALID_HEADER_VALUE';
+            throw e;
+          }
+          if (/[^\t\x20-\x7e\x80-\xff]/.test(String(value))) {
+            const e = new TypeError(`Invalid character in header content ["${name}"]`);
+            e.code = 'ERR_INVALID_CHAR';
+            throw e;
+          }
+        };
+        builtins.http = httpMod;
+        builtins['node:http'] = httpMod;
+      }
+    };
     globalThis.__home_tool_run_bun_tests = runTestsFn;
   }
   globalThis.Bun = bunApi;

@@ -765,4 +765,174 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     ];
     return lines.join('\n') + '\n';
   };
+
+  // ---- Bun.ArrayBufferSink ----
+  class ArrayBufferSink {
+    constructor() {
+      this._chunks = [];
+      this._asUint8Array = false;
+    }
+    start(opts) {
+      this._asUint8Array = Boolean(opts && opts.asUint8Array);
+      this._chunks = [];
+    }
+    write(chunk) {
+      if (typeof chunk === 'string') {
+        const b = Buffer.from(chunk, 'utf8');
+        this._chunks.push(new Uint8Array(b));
+        return b.byteLength;
+      }
+      if (chunk instanceof ArrayBuffer) {
+        this._chunks.push(new Uint8Array(chunk.slice(0)));
+        return chunk.byteLength;
+      }
+      if (ArrayBuffer.isView(chunk)) {
+        const u = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        this._chunks.push(new Uint8Array(u));
+        return u.byteLength;
+      }
+      throw new TypeError('ArrayBufferSink.write expects string, ArrayBuffer, or ArrayBufferView');
+    }
+    flush() {
+      const ab = bunApi.concatArrayBuffers(this._chunks);
+      this._chunks = [];
+      return this._asUint8Array ? new Uint8Array(ab) : ab;
+    }
+    end() {
+      return this.flush();
+    }
+  }
+  bunApi.ArrayBufferSink = ArrayBufferSink;
+
+  // ---- Bun.peek ----
+  function peek(val) {
+    return val;
+  }
+  peek.status = function status(val) {
+    return (val && typeof val.then === 'function') ? 'pending' : 'fulfilled';
+  };
+  bunApi.peek = peek;
+
+  // ---- Bun.$ shell template tag ----
+  function shellEscape(str) {
+    const s = String(str);
+    if (s.length === 0) return "''";
+    if (/^[a-zA-Z0-9_./:@%+=,-]+$/.test(s)) return s;
+    return "'" + s.replace(/'/g, "'\\''") + "'";
+  }
+  class ShellError extends Error {
+    constructor(res) {
+      super(`Failed with exit code ${res.exitCode}`);
+      this.name = 'ShellError';
+      this.exitCode = res.exitCode;
+      this.stdout = res.stdout;
+      this.stderr = res.stderr;
+    }
+    text(enc) { return this.stdout.toString(enc || 'utf8'); }
+    json() { return JSON.parse(this.text()); }
+    bytes() { return new Uint8Array(this.stdout); }
+  }
+  function createShell(defaults) {
+    const baseOpts = {
+      cwd: defaults && defaults.cwd,
+      env: defaults && defaults.env,
+      throws: defaults && defaults.throws !== undefined ? defaults.throws : true,
+      quiet: defaults && defaults.quiet !== undefined ? defaults.quiet : false,
+    };
+    function buildCmd(strings, values) {
+      if (typeof strings === 'string') return strings;
+      let out = '';
+      for (let i = 0; i < strings.length; i++) {
+        out += strings[i];
+        if (i < values.length) {
+          const v = values[i];
+          if (v && typeof v === 'object' && typeof v.raw === 'string') out += v.raw;
+          else if (Array.isArray(v)) out += v.map(shellEscape).join(' ');
+          else if (v !== null && v !== undefined) out += shellEscape(v);
+        }
+      }
+      return out;
+    }
+    function makeShellPromise(cmd) {
+      const state = {
+        cwd: baseOpts.cwd,
+        env: baseOpts.env,
+        throws: baseOpts.throws,
+        quiet: baseOpts.quiet,
+        ran: false,
+        result: null,
+      };
+      function execOnce() {
+        if (state.ran) return state.result;
+        state.ran = true;
+        const r = childProcess.spawnSync('/bin/sh', ['-c', cmd], {
+          cwd: state.cwd,
+          env: state.env,
+          stdio: 'pipe',
+        });
+        const stdout = r.stdout ? (Buffer.isBuffer(r.stdout) ? r.stdout : Buffer.from(r.stdout)) : Buffer.alloc(0);
+        const stderr = r.stderr ? (Buffer.isBuffer(r.stderr) ? r.stderr : Buffer.from(r.stderr)) : Buffer.alloc(0);
+        const exitCode = r.status === null ? 1 : r.status;
+        if (!state.quiet) {
+          if (stdout.length > 0 && globalThis.process && globalThis.process.stdout) globalThis.process.stdout.write(stdout);
+          if (stderr.length > 0 && globalThis.process && globalThis.process.stderr) globalThis.process.stderr.write(stderr);
+        }
+        const outObj = {
+          exitCode,
+          stdout,
+          stderr,
+          text(enc) { return stdout.toString(enc || 'utf8'); },
+          json() { return JSON.parse(stdout.toString('utf8')); },
+          bytes() { return new Uint8Array(stdout); },
+          arrayBuffer() { return stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.byteLength); },
+          blob() { return new Blob([stdout]); },
+        };
+        state.result = outObj;
+        return outObj;
+      }
+      const sp = {
+        cwd(dir) { state.cwd = dir; return sp; },
+        env(e) { state.env = e; return sp; },
+        quiet(q = true) { state.quiet = Boolean(q); return sp; },
+        nothrow() { state.throws = false; return sp; },
+        throws(t) { state.throws = Boolean(t); return sp; },
+        then(onFulfilled, onRejected) {
+          return Promise.resolve().then(() => {
+            const out = execOnce();
+            if (state.throws && out.exitCode !== 0) throw new ShellError(out);
+            return out;
+          }).then(onFulfilled, onRejected);
+        },
+        catch(onRejected) { return sp.then(undefined, onRejected); },
+        finally(onFinally) { return sp.then(v => { onFinally(); return v; }, e => { onFinally(); throw e; }); },
+        async text(enc) { state.quiet = true; const out = await sp; return out.text(enc); },
+        async json() { state.quiet = true; const out = await sp; return out.json(); },
+        async bytes() { state.quiet = true; const out = await sp; return out.bytes(); },
+        async arrayBuffer() { state.quiet = true; const out = await sp; return out.arrayBuffer(); },
+        async blob() { state.quiet = true; const out = await sp; return out.blob(); },
+        async *lines() {
+          state.quiet = true;
+          const out = await sp;
+          const raw = out.text();
+          if (!raw) return;
+          const parts = raw.split(/\r?\n/);
+          if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+          for (const line of parts) yield line;
+        },
+      };
+      return sp;
+    }
+    function $(strings, ...values) {
+      return makeShellPromise(buildCmd(strings, values));
+    }
+    $.cwd = function cwd(dir) { baseOpts.cwd = dir; return $; };
+    $.env = function env(e) { baseOpts.env = e; return $; };
+    $.nothrow = function nothrow() { baseOpts.throws = false; return $; };
+    $.throws = function throws(t) { baseOpts.throws = Boolean(t); return $; };
+    $.escape = shellEscape;
+    $.braces = function braces(pattern) { return [String(pattern)]; };
+    $.ShellError = ShellError;
+    return $;
+  }
+  bunApi.$ = createShell({});
 };

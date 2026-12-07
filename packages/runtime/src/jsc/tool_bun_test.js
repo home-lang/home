@@ -566,6 +566,75 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
   };
 
+  // ---- Fake Timers (jest.useFakeTimers / vi.useFakeTimers) ----
+  let fakeTimersActive = false;
+  let fakeNow = Date.now();
+  let nextFakeId = 1;
+  const fakeQueue = new Map();
+  const realTimers = {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval,
+    setImmediate: globalThis.setImmediate,
+    clearImmediate: globalThis.clearImmediate,
+    Date: globalThis.Date,
+    performanceNow: globalThis.performance && globalThis.performance.now ? globalThis.performance.now.bind(globalThis.performance) : null,
+  };
+  let fakePerfStart = 0;
+
+  function FakeDate(...args) {
+    if (!(this instanceof FakeDate)) return new realTimers.Date(fakeNow).toString();
+    if (args.length === 0) return new realTimers.Date(fakeNow);
+    return new realTimers.Date(...args);
+  }
+  FakeDate.prototype = realTimers.Date.prototype;
+  FakeDate.now = () => fakeNow;
+  FakeDate.parse = realTimers.Date.parse;
+  FakeDate.UTC = realTimers.Date.UTC;
+  Object.setPrototypeOf(FakeDate, realTimers.Date);
+
+  function scheduleFake(fn, delay, interval, args) {
+    const id = nextFakeId++;
+    const ms = Math.max(0, Number(delay) || 0);
+    const entry = { id, fn, delay: ms, runAt: fakeNow + ms, interval: interval ? Math.max(1, ms) : 0, args, refed: true };
+    fakeQueue.set(id, entry);
+    const handle = {
+      _id: id,
+      ref() { entry.refed = true; return handle; },
+      unref() { entry.refed = false; return handle; },
+      hasRef() { return entry.refed; },
+      refresh() { entry.runAt = fakeNow + entry.delay; fakeQueue.set(id, entry); return handle; },
+      [Symbol.toPrimitive]() { return id; },
+    };
+    return handle;
+  }
+  function clearFake(idOrHandle) {
+    if (idOrHandle && typeof idOrHandle === 'object' && typeof idOrHandle._id === 'number') {
+      fakeQueue.delete(idOrHandle._id);
+    } else {
+      fakeQueue.delete(idOrHandle);
+    }
+  }
+  function nextDueTimer(limitTime) {
+    let best = null;
+    for (const t of fakeQueue.values()) {
+      if (t.runAt <= limitTime && (!best || t.runAt < best.runAt || (t.runAt === best.runAt && t.id < best.id))) {
+        best = t;
+      }
+    }
+    return best;
+  }
+  function runFakeTimer(t) {
+    fakeNow = t.runAt;
+    if (t.interval > 0) {
+      t.runAt = fakeNow + t.interval;
+    } else {
+      fakeQueue.delete(t.id);
+    }
+    if (typeof t.fn === 'function') t.fn(...t.args);
+  }
+
   const jestApi = {
     fn: wrappedMock,
     spyOn: baseMocks.spyOn,
@@ -577,6 +646,105 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     },
     restoreAllMocks: wrappedMock.restore,
     setTimeout: setDefaultTimeout,
+    useFakeTimers(opts) {
+      if (fakeTimersActive) jestApi.useRealTimers();
+      fakeTimersActive = true;
+      fakeQueue.clear();
+      const nowOpt = opts && opts.now !== undefined ? opts.now : realTimers.Date.now();
+      fakeNow = nowOpt instanceof realTimers.Date ? nowOpt.getTime() : Number(nowOpt);
+      fakePerfStart = fakeNow;
+      globalThis.Date = FakeDate;
+      globalThis.setTimeout = (fn, delay = 0, ...args) => scheduleFake(fn, delay, false, args);
+      globalThis.clearTimeout = clearFake;
+      globalThis.setInterval = (fn, delay = 0, ...args) => scheduleFake(fn, delay, true, args);
+      globalThis.clearInterval = clearFake;
+      globalThis.setImmediate = (fn, ...args) => scheduleFake(fn, 0, false, args);
+      globalThis.clearImmediate = clearFake;
+      if (globalThis.performance) globalThis.performance.now = () => fakeNow - fakePerfStart;
+      return jestApi;
+    },
+    useRealTimers() {
+      if (!fakeTimersActive) return jestApi;
+      fakeTimersActive = false;
+      fakeQueue.clear();
+      globalThis.Date = realTimers.Date;
+      globalThis.setTimeout = realTimers.setTimeout;
+      globalThis.clearTimeout = realTimers.clearTimeout;
+      globalThis.setInterval = realTimers.setInterval;
+      globalThis.clearInterval = realTimers.clearInterval;
+      globalThis.setImmediate = realTimers.setImmediate;
+      globalThis.clearImmediate = realTimers.clearImmediate;
+      if (globalThis.performance && realTimers.performanceNow) globalThis.performance.now = realTimers.performanceNow;
+      return jestApi;
+    },
+    isFakeTimers() { return fakeTimersActive; },
+    setSystemTime(now) {
+      const val = now === undefined ? realTimers.Date.now() : (now instanceof realTimers.Date ? now.getTime() : Number(now));
+      fakeNow = val;
+      if (!fakeTimersActive) {
+        globalThis.Date = FakeDate;
+      }
+      return jestApi;
+    },
+    getRealSystemTime() { return realTimers.Date.now(); },
+    now() { return fakeTimersActive ? fakeNow : realTimers.Date.now(); },
+    getTimerCount() { return fakeQueue.size; },
+    clearAllTimers() { fakeQueue.clear(); return jestApi; },
+    advanceTimersByTime(ms) {
+      const target = fakeNow + Number(ms || 0);
+      let steps = 0;
+      while (steps++ < 100000) {
+        const next = nextDueTimer(target);
+        if (!next) break;
+        runFakeTimer(next);
+      }
+      fakeNow = target;
+      return jestApi;
+    },
+    async advanceTimersByTimeAsync(ms) {
+      const target = fakeNow + Number(ms || 0);
+      let steps = 0;
+      while (steps++ < 100000) {
+        await Promise.resolve();
+        const next = nextDueTimer(target);
+        if (!next) break;
+        runFakeTimer(next);
+        await Promise.resolve();
+      }
+      fakeNow = target;
+      return jestApi;
+    },
+    advanceTimersToNextTimer(steps = 1) {
+      for (let i = 0; i < steps; i++) {
+        const next = nextDueTimer(Infinity);
+        if (!next) break;
+        runFakeTimer(next);
+      }
+      return jestApi;
+    },
+    runAllTimers() {
+      let steps = 0;
+      while (fakeQueue.size > 0 && steps++ < 100000) {
+        const next = nextDueTimer(Infinity);
+        if (!next) break;
+        runFakeTimer(next);
+      }
+      return jestApi;
+    },
+    runOnlyPendingTimers() {
+      const snapIds = new Set(fakeQueue.keys());
+      let steps = 0;
+      while (steps++ < 100000) {
+        let best = null;
+        for (const t of fakeQueue.values()) {
+          if (snapIds.has(t.id) && (!best || t.runAt < best.runAt || (t.runAt === best.runAt && t.id < best.id))) best = t;
+        }
+        if (!best) break;
+        snapIds.delete(best.id);
+        runFakeTimer(best);
+      }
+      return jestApi;
+    },
   };
 
   // node:test compatibility adapter (active in test mode).
@@ -649,6 +817,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     beforeEach,
     afterEach,
     setDefaultTimeout,
+    setSystemTime: jestApi.setSystemTime,
     __nodeTest: nodeTest,
     __runAllTests: runAllTests,
   };

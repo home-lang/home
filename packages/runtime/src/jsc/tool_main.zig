@@ -84,6 +84,19 @@ fn runSource(
         enable_test.deinit(allocator);
     }
     tool_runtime.builtins.install(allocator, ctx);
+    var app_host: ?tool_runtime.app_host.Host = if (test_mode) tool_runtime.app_host.Host.init(allocator, ctx) else null;
+    defer if (app_host) |*h| h.deinit();
+    if (app_host) |*h| {
+        h.install(global, true);
+        const post_hook = try tool_runtime.evaluate.evaluateUtf8Detailed(
+            allocator,
+            ctx,
+            "if (typeof globalThis.__home_tool_test_post_app_host === 'function') { const fn = globalThis.__home_tool_test_post_app_host; delete globalThis.__home_tool_test_post_app_host; fn(); }",
+            "home:tool-test-post-app-host",
+            1,
+        );
+        post_hook.deinit(allocator);
+    }
     tool_runtime.modules.installWithConditions(allocator, ctx, global, conditions);
 
     const evaluation = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, source, source_url, 1);
@@ -97,7 +110,11 @@ fn runSource(
     }
     if (evaluation.value) |value| tool_runtime.extern_fns.JSValueProtect(ctx, value);
     defer if (evaluation.value) |value| tool_runtime.extern_fns.JSValueUnprotect(ctx, value);
-    if (try timers.drain(uncaught_handler)) |diagnostic| {
+    const drain_diag = if (app_host) |*h|
+        try h.runEventLoop(&timers, uncaught_handler)
+    else
+        try timers.drain(uncaught_handler);
+    if (drain_diag) |diagnostic| {
         defer allocator.free(diagnostic);
         std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, diagnostic });
         return 1;
@@ -154,18 +171,33 @@ pub fn main(init: std.process.Init) !void {
             try conditions.append(allocator, iterator.next() orelse usage());
         } else if (std.mem.startsWith(u8, command, "--conditions=")) {
             try conditions.append(allocator, command["--conditions=".len..]);
+        } else if (std.mem.eql(u8, command, "--smol") or
+            std.mem.eql(u8, command, "--no-warnings") or
+            std.mem.eql(u8, command, "--expose-gc") or
+            std.mem.eql(u8, command, "--no-deprecation") or
+            std.mem.eql(u8, command, "--experimental-vm-modules") or
+            std.mem.startsWith(u8, command, "--max-old-space-size"))
+        {
+            // Ignore common Node/Bun runtime flags when spawned as a test subprocess.
         } else break;
         command = iterator.next() orelse usage();
     }
 
-    if (std.mem.eql(u8, command, "eval")) {
+    if (std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "-v")) {
+        const stdout = std.Io.File.stdout();
+        try stdout.writeStreamingAll(g_io, "1.2.0\n");
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "eval") or std.mem.eql(u8, command, "-e") or std.mem.eql(u8, command, "--eval") or std.mem.eql(u8, command, "-p") or std.mem.eql(u8, command, "--print")) {
+        const print_flag_cmd = std.mem.eql(u8, command, "-p") or std.mem.eql(u8, command, "--print");
         const input = iterator.next() orelse usage();
         const flag = iterator.next();
-        if (flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
+        if (std.mem.eql(u8, command, "eval") and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
         const emitted = try emitTypeScript(allocator, input, false);
         defer allocator.free(emitted);
         const argv = [_][]const u8{ "home-tool", "eval" };
-        const code = try runSource(allocator, emitted, "home:tool-eval", &argv, flag != null, false, conditions.items, false);
+        const code = try runSource(allocator, emitted, "home:tool-eval", &argv, print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print")), false, conditions.items, false);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -239,6 +271,23 @@ pub fn main(init: std.process.Init) !void {
             if (code != 0) any_failed = true;
         }
         if (any_failed) std.process.exit(1);
+        return;
+    }
+
+    // Direct script invocation: `home-tool <script.js|ts|mjs|cjs> [args...]`
+    // Used when Node/Bun test suites spawn `process.execPath` directly.
+    if (!std.mem.startsWith(u8, command, "-")) {
+        const cwd = try std.process.currentPathAlloc(g_io, allocator);
+        defer allocator.free(cwd);
+        const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, command });
+        defer allocator.free(entry_path);
+        var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try argv.append(allocator, "home-tool");
+        try argv.append(allocator, entry_path);
+        while (iterator.next()) |arg| try argv.append(allocator, arg);
+        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, false);
+        if (code != 0) std.process.exit(code);
         return;
     }
 

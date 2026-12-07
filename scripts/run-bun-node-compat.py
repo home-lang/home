@@ -26,9 +26,11 @@ def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int 
     cmd = [str(home_tool), mode, str(path)]
     with tempfile.TemporaryDirectory(prefix="home-node-compat-") as tmpdir:
         env = os.environ.copy()
+        env["NODE_TEST_DIR"] = tmpdir
         env["NODE_TEST_TMPDIR"] = tmpdir
+        env["TEST_SERIAL_ID"] = str(os.getpid())
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, start_new_session=True)
             dt = time.monotonic() - t0
             out = (proc.stdout + "\n" + proc.stderr).strip().splitlines()
             summary = out[-1] if out else ""
@@ -116,7 +118,8 @@ def main() -> None:
     manifest_path = repo_root / "tests/compat/upstream-passing.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        entries = manifest.get("fast" if args.fast else "tests", manifest.get("tests", []))
+        all_tests = manifest.get("tests") or sorted(set(manifest.get("bun", [])) | set(manifest.get("node", [])))
+        entries = manifest.get("fast", all_tests[:50]) if args.fast else all_tests
         print(f"=== Curated upstream Bun & Node.js tests ({len(entries)} files) ===", flush=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futs = []
