@@ -1,0 +1,937 @@
+//! Native non-blocking POSIX TCP, IPC (Unix domain), and UDP sockets for
+//! `home-tool` test/compatibility mode (`node:net`, `node:dgram`, `Bun.listen`,
+//! `Bun.connect`). Installed ONLY when `test_mode == true` so `home-tool run`
+//! profile contracts remain untouched.
+const std = @import("std");
+const builtin = @import("builtin");
+const api = @import("extern_fns.zig");
+const opaques = @import("opaques.zig");
+
+const c = std.c;
+const JSContextRef = opaques.JSContextRef;
+const JSObject = opaques.JSObject;
+const JSValue = opaques.JSValue;
+
+extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+extern "c" fn connect(fd: c_int, addr: *const anyopaque, len: c.socklen_t) c_int;
+extern "c" fn accept(fd: c_int, addr: ?*anyopaque, len: ?*c.socklen_t) c_int;
+extern "c" fn sendto(fd: c_int, buf: *const anyopaque, len: usize, flags: c_int, dest: ?*const anyopaque, addrlen: c.socklen_t) isize;
+extern "c" fn recvfrom(fd: c_int, buf: *anyopaque, len: usize, flags: c_int, src: ?*anyopaque, addrlen: ?*c.socklen_t) isize;
+extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *anyopaque) c_int;
+extern "c" fn inet_ntop(af: c_int, src: *const anyopaque, dst: [*]u8, size: c.socklen_t) ?[*:0]const u8;
+extern "c" fn getpeername(fd: c_int, addr: *anyopaque, len: *c.socklen_t) c_int;
+extern "c" fn getsockopt(fd: c_int, level: c_int, optname: c_int, optval: *anyopaque, optlen: *c.socklen_t) c_int;
+extern "c" fn shutdown(fd: c_int, how: c_int) c_int;
+
+const PollFd = extern struct { fd: c_int, events: c_short, revents: c_short };
+extern "c" fn poll(fds: [*]PollFd, nfds: c_uint, timeout: c_int) c_int;
+
+const POLLIN: c_short = 0x0001;
+const POLLOUT: c_short = 0x0004;
+const POLLERR: c_short = 0x0008;
+const POLLHUP: c_short = 0x0010;
+const POLLNVAL: c_short = 0x0020;
+
+const IPPROTO_IP: c_int = 0;
+const IPPROTO_TCP: c_int = 6;
+const IPPROTO_IPV6: c_int = 41;
+const TCP_NODELAY: c_int = 1;
+const IPV6_V6ONLY: c_int = if (builtin.os.tag == .macos) 27 else 26;
+const IP_TTL_OPT: c_int = if (builtin.os.tag == .macos) 4 else 2;
+const SO_NOSIGPIPE_OPT: c_int = 0x1022;
+const MSG_NOSIGNAL_FLAG: c_int = if (builtin.os.tag == .linux) 0x4000 else 0;
+const O_NONBLOCK_BIT: c_int = if (builtin.os.tag == .macos) 0x0004 else 0x0800;
+
+fn getErrno() c_int {
+    return c._errno().*;
+}
+
+fn isWouldBlock(err: c_int) bool {
+    if (err == @intFromEnum(c.E.AGAIN)) return true;
+    if (comptime @hasField(c.E, "WOULDBLOCK")) {
+        return err == @intFromEnum(c.E.WOULDBLOCK);
+    }
+    return false;
+}
+
+fn isInProgress(err: c_int) bool {
+    return err == @intFromEnum(c.E.INPROGRESS);
+}
+
+fn errnoCodeName(err: c_int) []const u8 {
+    return switch (err) {
+        @intFromEnum(c.E.ADDRINUSE) => "EADDRINUSE",
+        @intFromEnum(c.E.ADDRNOTAVAIL) => "EADDRNOTAVAIL",
+        @intFromEnum(c.E.CONNREFUSED) => "ECONNREFUSED",
+        @intFromEnum(c.E.CONNRESET) => "ECONNRESET",
+        @intFromEnum(c.E.PIPE) => "EPIPE",
+        @intFromEnum(c.E.TIMEDOUT) => "ETIMEDOUT",
+        @intFromEnum(c.E.ACCES) => "EACCES",
+        @intFromEnum(c.E.PERM) => "EPERM",
+        @intFromEnum(c.E.NOENT) => "ENOENT",
+        @intFromEnum(c.E.INVAL) => "EINVAL",
+        @intFromEnum(c.E.BADF) => "EBADF",
+        @intFromEnum(c.E.NOTCONN) => "ENOTCONN",
+        @intFromEnum(c.E.ISCONN) => "EISCONN",
+        @intFromEnum(c.E.HOSTUNREACH) => "EHOSTUNREACH",
+        @intFromEnum(c.E.NETUNREACH) => "ENETUNREACH",
+        @intFromEnum(c.E.AFNOSUPPORT) => "EAFNOSUPPORT",
+        @intFromEnum(c.E.MSGSIZE) => "EMSGSIZE",
+        @intFromEnum(c.E.AGAIN) => "EAGAIN",
+        else => "EIO",
+    };
+}
+
+fn configureNonBlocking(fd: c_int) void {
+    const flags = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
+    if (flags >= 0) {
+        _ = c.fcntl(fd, c.F.SETFL, flags | O_NONBLOCK_BIT);
+    }
+    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    if (comptime builtin.os.tag == .macos) {
+        var one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, SO_NOSIGPIPE_OPT, &one, @sizeOf(c_int));
+    }
+}
+
+fn makeJsString(ctx: *JSContextRef, text: []const u8) ?*JSValue {
+    const allocator = std.heap.smp_allocator;
+    const z = allocator.dupeSentinel(u8, text, 0) catch return api.JSValueMakeNull(ctx);
+    defer allocator.free(z);
+    const s = api.JSStringCreateWithUTF8CString(z.ptr) orelse return api.JSValueMakeNull(ctx);
+    defer api.JSStringRelease(s);
+    return api.JSValueMakeString(ctx, s);
+}
+
+fn readJsString(allocator: std.mem.Allocator, ctx: *JSContextRef, val: ?*JSValue) ?[:0]u8 {
+    if (val == null or api.JSValueIsUndefined(ctx, val) or api.JSValueIsNull(ctx, val)) return null;
+    const js_str = api.JSValueToStringCopy(ctx, val, null) orelse return null;
+    defer api.JSStringRelease(js_str);
+    const max_len = api.JSStringGetLength(js_str) * 4 + 1;
+    const buf = allocator.alloc(u8, max_len) catch return null;
+    const written = api.JSStringGetUTF8CString(js_str, buf.ptr, max_len);
+    const actual = if (written > 0) written - 1 else 0;
+    const out = allocator.dupeSentinel(u8, buf[0..actual], 0) catch {
+        allocator.free(buf);
+        return null;
+    };
+    allocator.free(buf);
+    return out;
+}
+
+fn argInt(ctx: *JSContextRef, count: usize, args: [*c]const ?*JSValue, idx: usize, default_val: c_int) c_int {
+    if (idx >= count or args[idx] == null or api.JSValueIsUndefined(ctx, args[idx]) or api.JSValueIsNull(ctx, args[idx])) {
+        return default_val;
+    }
+    const n = api.JSValueToNumber(ctx, args[idx], null);
+    if (std.math.isNan(n) or std.math.isInf(n)) return default_val;
+    return @intFromFloat(n);
+}
+
+fn argBool(ctx: *JSContextRef, count: usize, args: [*c]const ?*JSValue, idx: usize, default_val: bool) bool {
+    if (idx >= count or args[idx] == null or api.JSValueIsUndefined(ctx, args[idx])) return default_val;
+    return api.JSValueToBoolean(ctx, args[idx]);
+}
+
+const SockAddrUnion = extern union {
+    sa: c.sockaddr,
+    in4: c.sockaddr.in,
+    in6: c.sockaddr.in6,
+    un: c.sockaddr.un,
+    storage: c.sockaddr.storage,
+};
+
+const ResolvedEndpoint = struct {
+    addr: SockAddrUnion,
+    len: c.socklen_t,
+    family: c_int,
+};
+
+fn parseEndpoint(host_opt: ?[:0]const u8, port: u16, req_family: c_int) ?ResolvedEndpoint {
+    const raw_host: [:0]const u8 = host_opt orelse "";
+    var host: [:0]const u8 = raw_host;
+    if (std.mem.eql(u8, host, "localhost")) {
+        host = if (req_family == 6) "::1" else "127.0.0.1";
+    }
+
+    // Try IPv6 first if requested or if host contains ':'
+    const try_v6 = (req_family == 6) or (req_family == 0 and std.mem.indexOfScalar(u8, host, ':') != null);
+    if (try_v6) {
+        var ep: ResolvedEndpoint = .{
+            .addr = std.mem.zeroes(SockAddrUnion),
+            .len = @sizeOf(c.sockaddr.in6),
+            .family = c.AF.INET6,
+        };
+        ep.addr.in6.family = c.AF.INET6;
+        ep.addr.in6.port = std.mem.nativeToBig(u16, port);
+        if (host.len == 0 or std.mem.eql(u8, host, "::")) {
+            return ep;
+        }
+        if (inet_pton(c.AF.INET6, host.ptr, &ep.addr.in6.addr) == 1) {
+            return ep;
+        }
+        if (req_family == 6) return null;
+    }
+
+    // IPv4
+    var ep: ResolvedEndpoint = .{
+        .addr = std.mem.zeroes(SockAddrUnion),
+        .len = @sizeOf(c.sockaddr.in),
+        .family = c.AF.INET,
+    };
+    ep.addr.in4.family = c.AF.INET;
+    ep.addr.in4.port = std.mem.nativeToBig(u16, port);
+    if (host.len == 0 or std.mem.eql(u8, host, "0.0.0.0")) {
+        ep.addr.in4.addr = 0;
+        return ep;
+    }
+    if (inet_pton(c.AF.INET, host.ptr, &ep.addr.in4.addr) == 1) {
+        return ep;
+    }
+    // Fallback to loopback if requested empty/unspecified, otherwise fail
+    return null;
+}
+
+const FormattedAddr = struct {
+    buf: [64]u8 = undefined,
+    len: usize = 0,
+    port: u16 = 0,
+    family: []const u8 = "IPv4",
+
+    fn slice(self: *const FormattedAddr) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn formatSockAddr(addr: *const SockAddrUnion) FormattedAddr {
+    var out: FormattedAddr = .{};
+    if (addr.sa.family == c.AF.INET) {
+        out.family = "IPv4";
+        out.port = std.mem.bigToNative(u16, addr.in4.port);
+        if (inet_ntop(c.AF.INET, &addr.in4.addr, &out.buf, out.buf.len)) |ptr| {
+            out.len = std.mem.len(ptr);
+        }
+    } else if (addr.sa.family == c.AF.INET6) {
+        out.family = "IPv6";
+        out.port = std.mem.bigToNative(u16, addr.in6.port);
+        if (inet_ntop(c.AF.INET6, &addr.in6.addr, &out.buf, out.buf.len)) |ptr| {
+            out.len = std.mem.len(ptr);
+        }
+    }
+    return out;
+}
+
+fn errnoJson(ctx: *JSContextRef, err: c_int) ?*JSValue {
+    var buf: [160]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{{\"errno\":-{d},\"code\":\"{s}\"}}", .{ err, errnoCodeName(err) }) catch return api.JSValueMakeNull(ctx);
+    return makeJsString(ctx, text);
+}
+
+fn tcpListen(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    const host = if (count >= 1) readJsString(allocator, cx, args[0]) else null;
+    defer if (host) |h| allocator.free(h);
+    const port_i = argInt(cx, count, args, 1, 0);
+    if (port_i < 0 or port_i > 65535) return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    const req_family = argInt(cx, count, args, 2, 0);
+    const backlog = argInt(cx, count, args, 3, 511);
+    const reuse_addr = argBool(cx, count, args, 4, true);
+
+    const ep = parseEndpoint(host, @intCast(port_i), req_family) orelse return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    const fd = socket(ep.family, c.SOCK.STREAM, 0);
+    if (fd < 0) return errnoJson(cx, getErrno());
+    configureNonBlocking(fd);
+
+    if (reuse_addr) {
+        var one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    }
+    if (ep.family == c.AF.INET6 and req_family == 6) {
+        var one: c_int = 1;
+        _ = c.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, @sizeOf(c_int));
+    }
+
+    if (c.bind(fd, &ep.addr.sa, ep.len) != 0) {
+        const err = getErrno();
+        _ = c.close(fd);
+        return errnoJson(cx, err);
+    }
+    const eff_backlog: c_uint = @intCast(if (backlog > 0) backlog else 511);
+    if (c.listen(fd, eff_backlog) != 0) {
+        const err = getErrno();
+        _ = c.close(fd);
+        return errnoJson(cx, err);
+    }
+
+    var bound: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    var bound_len: c.socklen_t = @sizeOf(SockAddrUnion);
+    _ = c.getsockname(fd, &bound.sa, &bound_len);
+    const fmt = formatSockAddr(&bound);
+
+    var out_buf: [256]u8 = undefined;
+    const json = std.fmt.bufPrint(
+        &out_buf,
+        "{{\"fd\":{d},\"address\":\"{s}\",\"port\":{d},\"family\":\"{s}\"}}",
+        .{ fd, fmt.slice(), fmt.port, fmt.family },
+    ) catch return api.JSValueMakeNull(cx);
+    return makeJsString(cx, json);
+}
+
+fn ipcListen(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    const path = if (count >= 1) readJsString(allocator, cx, args[0]) else null;
+    defer if (path) |p| allocator.free(p);
+    const p = path orelse return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    const backlog = argInt(cx, count, args, 1, 511);
+
+    var addr: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    addr.un.family = c.AF.UNIX;
+    if (p.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    @memcpy(addr.un.path[0..p.len], p);
+    addr.un.path[p.len] = 0;
+
+    const fd = socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return errnoJson(cx, getErrno());
+    configureNonBlocking(fd);
+
+    const len: c.socklen_t = @intCast(@offsetOf(c.sockaddr.un, "path") + p.len + 1);
+    if (c.bind(fd, &addr.sa, len) != 0) {
+        const err = getErrno();
+        _ = c.close(fd);
+        return errnoJson(cx, err);
+    }
+    const eff_backlog: c_uint = @intCast(if (backlog > 0) backlog else 511);
+    if (c.listen(fd, eff_backlog) != 0) {
+        const err = getErrno();
+        _ = c.close(fd);
+        return errnoJson(cx, err);
+    }
+
+    var out_buf: [128]u8 = undefined;
+    const json = std.fmt.bufPrint(&out_buf, "{{\"fd\":{d}}}", .{fd}) catch return api.JSValueMakeNull(cx);
+    return makeJsString(cx, json);
+}
+
+fn tcpAccept(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const server_fd = argInt(cx, count, args, 0, -1);
+    if (server_fd < 0) return errnoJson(cx, @intFromEnum(c.E.BADF));
+
+    var peer: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    var peer_len: c.socklen_t = @sizeOf(SockAddrUnion);
+    const client_fd = accept(server_fd, &peer.sa, &peer_len);
+    if (client_fd < 0) {
+        const err = getErrno();
+        if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+        return errnoJson(cx, err);
+    }
+    configureNonBlocking(client_fd);
+
+    var local: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    var local_len: c.socklen_t = @sizeOf(SockAddrUnion);
+    _ = c.getsockname(client_fd, &local.sa, &local_len);
+    const peer_fmt = formatSockAddr(&peer);
+    const local_fmt = formatSockAddr(&local);
+
+    var out_buf: [384]u8 = undefined;
+    const json = std.fmt.bufPrint(
+        &out_buf,
+        "{{\"fd\":{d},\"remoteAddress\":\"{s}\",\"remotePort\":{d},\"remoteFamily\":\"{s}\",\"localAddress\":\"{s}\",\"localPort\":{d},\"localFamily\":\"{s}\"}}",
+        .{ client_fd, peer_fmt.slice(), peer_fmt.port, peer_fmt.family, local_fmt.slice(), local_fmt.port, local_fmt.family },
+    ) catch return api.JSValueMakeNull(cx);
+    return makeJsString(cx, json);
+}
+
+fn tcpConnect(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    const host = if (count >= 1) readJsString(allocator, cx, args[0]) else null;
+    defer if (host) |h| allocator.free(h);
+    const port_i = argInt(cx, count, args, 1, 0);
+    if (port_i < 0 or port_i > 65535) return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    const req_family = argInt(cx, count, args, 2, 0);
+    const local_host = if (count >= 4) readJsString(allocator, cx, args[3]) else null;
+    defer if (local_host) |lh| allocator.free(lh);
+    const local_port = argInt(cx, count, args, 4, 0);
+
+    const eff_host: ?[:0]const u8 = if (host != null and host.?.len > 0) host else null;
+    const ep = parseEndpoint(eff_host orelse (if (req_family == 6) "::1" else "127.0.0.1"), @intCast(port_i), req_family) orelse
+        return errnoJson(cx, @intFromEnum(c.E.INVAL));
+
+    const fd = socket(ep.family, c.SOCK.STREAM, 0);
+    if (fd < 0) return errnoJson(cx, getErrno());
+    configureNonBlocking(fd);
+
+    if (local_host != null or local_port > 0) {
+        if (parseEndpoint(local_host, @intCast(@max(0, local_port)), if (ep.family == c.AF.INET6) 6 else 4)) |lep| {
+            var one: c_int = 1;
+            _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+            if (c.bind(fd, &lep.addr.sa, lep.len) != 0) {
+                const err = getErrno();
+                _ = c.close(fd);
+                return errnoJson(cx, err);
+            }
+        }
+    }
+
+    var connecting = false;
+    if (connect(fd, &ep.addr.sa, ep.len) != 0) {
+        const err = getErrno();
+        if (isInProgress(err) or isWouldBlock(err)) {
+            connecting = true;
+        } else {
+            _ = c.close(fd);
+            return errnoJson(cx, err);
+        }
+    }
+
+    var local: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    var local_len: c.socklen_t = @sizeOf(SockAddrUnion);
+    _ = c.getsockname(fd, &local.sa, &local_len);
+    const local_fmt = formatSockAddr(&local);
+    const remote_fmt = formatSockAddr(&ep.addr);
+
+    var out_buf: [384]u8 = undefined;
+    const json = std.fmt.bufPrint(
+        &out_buf,
+        "{{\"fd\":{d},\"connecting\":{s},\"localAddress\":\"{s}\",\"localPort\":{d},\"localFamily\":\"{s}\",\"remoteAddress\":\"{s}\",\"remotePort\":{d},\"remoteFamily\":\"{s}\"}}",
+        .{
+            fd,
+            if (connecting) "true" else "false",
+            local_fmt.slice(),
+            local_fmt.port,
+            local_fmt.family,
+            remote_fmt.slice(),
+            remote_fmt.port,
+            remote_fmt.family,
+        },
+    ) catch return api.JSValueMakeNull(cx);
+    return makeJsString(cx, json);
+}
+
+fn ipcConnect(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    const path = if (count >= 1) readJsString(allocator, cx, args[0]) else null;
+    defer if (path) |p| allocator.free(p);
+    const p = path orelse return errnoJson(cx, @intFromEnum(c.E.INVAL));
+
+    var addr: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    addr.un.family = c.AF.UNIX;
+    if (p.len >= addr.un.path.len) return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    @memcpy(addr.un.path[0..p.len], p);
+    addr.un.path[p.len] = 0;
+
+    const fd = socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return errnoJson(cx, getErrno());
+    configureNonBlocking(fd);
+
+    const len: c.socklen_t = @intCast(@offsetOf(c.sockaddr.un, "path") + p.len + 1);
+    var connecting = false;
+    if (connect(fd, &addr.sa, len) != 0) {
+        const err = getErrno();
+        if (isInProgress(err) or isWouldBlock(err)) {
+            connecting = true;
+        } else {
+            _ = c.close(fd);
+            return errnoJson(cx, err);
+        }
+    }
+
+    var out_buf: [128]u8 = undefined;
+    const json = std.fmt.bufPrint(&out_buf, "{{\"fd\":{d},\"connecting\":{s}}}", .{ fd, if (connecting) "true" else "false" }) catch return api.JSValueMakeNull(cx);
+    return makeJsString(cx, json);
+}
+
+fn checkConnect(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+
+    var pfd = [1]PollFd{.{ .fd = fd, .events = POLLOUT, .revents = 0 }};
+    const pr = poll(&pfd, 1, 0);
+    if (pr < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
+    if (pr == 0) return api.JSValueMakeNumber(cx, 0);
+
+    var so_err: c_int = 0;
+    var opt_len: c.socklen_t = @sizeOf(c_int);
+    if (getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &so_err, &opt_len) != 0) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
+    }
+    if (so_err != 0) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(so_err)));
+    }
+    return api.JSValueMakeNumber(cx, 1);
+}
+
+fn sockRead(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    const max_bytes_i = argInt(cx, count, args, 1, 65536);
+    const max_bytes: usize = @intCast(@min(@max(max_bytes_i, 1), 1024 * 1024));
+
+    const allocator = std.heap.smp_allocator;
+    const buf = allocator.alloc(u8, max_bytes) catch return api.JSValueMakeNull(cx);
+    defer allocator.free(buf);
+
+    const n = c.recv(fd, buf.ptr, buf.len, 0);
+    if (n > 0) {
+        const un: usize = @intCast(n);
+        const ta = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, un, null) orelse return api.JSValueMakeNull(cx);
+        if (api.JSObjectGetTypedArrayBytesPtr(cx, ta, null)) |dst| {
+            @memcpy(@as([*]u8, @ptrCast(dst))[0..un], buf[0..un]);
+        }
+        return @ptrCast(ta);
+    }
+    if (n == 0) return api.JSValueMakeNumber(cx, 0);
+    const err = getErrno();
+    if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+}
+
+fn sockWrite(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0 or count < 2 or args[1] == null) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    }
+    if (api.JSValueGetTypedArrayType(cx, args[1], null) == .kJSTypedArrayTypeNone) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    }
+    const obj = api.JSValueToObject(cx, args[1], null) orelse return api.JSValueMakeNumber(cx, 0);
+    const base_len = api.JSObjectGetTypedArrayByteLength(cx, obj, null);
+    const ptr = api.JSObjectGetTypedArrayBytesPtr(cx, obj, null) orelse return api.JSValueMakeNumber(cx, 0);
+    const off_i = argInt(cx, count, args, 2, 0);
+    const len_i = argInt(cx, count, args, 3, @intCast(base_len));
+    const off: usize = @min(@as(usize, @intCast(@max(0, off_i))), base_len);
+    const rem = base_len - off;
+    const len: usize = @min(@as(usize, @intCast(@max(0, len_i))), rem);
+    if (len == 0) return api.JSValueMakeNumber(cx, 0);
+
+    const bytes: [*]const u8 = @ptrCast(ptr);
+    const n = c.send(fd, bytes + off, len, MSG_NOSIGNAL_FLAG);
+    if (n >= 0) return api.JSValueMakeNumber(cx, @floatFromInt(n));
+    const err = getErrno();
+    if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+}
+
+fn sockShutdownWrite(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNumber(cx, 0);
+    if (shutdown(fd, c.SHUT.WR) != 0) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
+    }
+    return api.JSValueMakeNumber(cx, 0);
+}
+
+fn sockClose(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNumber(cx, 0);
+    if (c.close(fd) != 0) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
+    }
+    return api.JSValueMakeNumber(cx, 0);
+}
+
+fn sockAddr(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNull(cx);
+
+    var local: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    var local_len: c.socklen_t = @sizeOf(SockAddrUnion);
+    const has_local = c.getsockname(fd, &local.sa, &local_len) == 0;
+    const local_fmt = if (has_local) formatSockAddr(&local) else FormattedAddr{};
+
+    var peer: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    var peer_len: c.socklen_t = @sizeOf(SockAddrUnion);
+    const has_peer = getpeername(fd, &peer.sa, &peer_len) == 0;
+    const peer_fmt = if (has_peer) formatSockAddr(&peer) else FormattedAddr{};
+
+    var out_buf: [384]u8 = undefined;
+    const json = std.fmt.bufPrint(
+        &out_buf,
+        "{{\"localAddress\":\"{s}\",\"localPort\":{d},\"localFamily\":\"{s}\",\"remoteAddress\":\"{s}\",\"remotePort\":{d},\"remoteFamily\":\"{s}\"}}",
+        .{ local_fmt.slice(), local_fmt.port, local_fmt.family, peer_fmt.slice(), peer_fmt.port, peer_fmt.family },
+    ) catch return api.JSValueMakeNull(cx);
+    return makeJsString(cx, json);
+}
+
+fn sockSetOpt(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0 or count < 3) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    const opt_name = readJsString(allocator, cx, args[1]) orelse return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    defer allocator.free(opt_name);
+    var val: c_int = argInt(cx, count, args, 2, 0);
+
+    var rc: c_int = 0;
+    if (std.mem.eql(u8, opt_name, "noDelay")) {
+        rc = c.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &val, @sizeOf(c_int));
+    } else if (std.mem.eql(u8, opt_name, "keepAlive")) {
+        rc = c.setsockopt(fd, c.SOL.SOCKET, c.SO.KEEPALIVE, &val, @sizeOf(c_int));
+    } else if (std.mem.eql(u8, opt_name, "broadcast")) {
+        rc = c.setsockopt(fd, c.SOL.SOCKET, c.SO.BROADCAST, &val, @sizeOf(c_int));
+    } else if (std.mem.eql(u8, opt_name, "reuseAddr")) {
+        rc = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &val, @sizeOf(c_int));
+    } else if (std.mem.eql(u8, opt_name, "ttl")) {
+        rc = c.setsockopt(fd, IPPROTO_IP, IP_TTL_OPT, &val, @sizeOf(c_int));
+    } else if (std.mem.eql(u8, opt_name, "recvBufSize")) {
+        rc = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVBUF, &val, @sizeOf(c_int));
+    } else if (std.mem.eql(u8, opt_name, "sendBufSize")) {
+        rc = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDBUF, &val, @sizeOf(c_int));
+    }
+    if (rc != 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
+    return api.JSValueMakeNumber(cx, 0);
+}
+
+fn sockPoll(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (count < 1 or args[0] == null) return api.JSValueMakeNull(cx);
+    const fds_obj = api.JSValueToObject(cx, args[0], null) orelse return api.JSValueMakeNull(cx);
+    const n_fds = api.JSObjectGetTypedArrayLength(cx, fds_obj, null);
+    if (n_fds == 0) {
+        return @ptrCast(api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, 0, null) orelse return api.JSValueMakeNull(cx));
+    }
+    const fds_ptr = api.JSObjectGetTypedArrayBytesPtr(cx, fds_obj, null) orelse return api.JSValueMakeNull(cx);
+    const fds_slice: [*]const i32 = @ptrCast(@alignCast(fds_ptr));
+
+    const allocator = std.heap.smp_allocator;
+    const pfds = allocator.alloc(PollFd, n_fds) catch return api.JSValueMakeNull(cx);
+    defer allocator.free(pfds);
+
+    const want_out_ptr: ?[*]const u8 = if (count >= 2 and args[1] != null and api.JSValueGetTypedArrayType(cx, args[1], null) != .kJSTypedArrayTypeNone) blk: {
+        const wo_obj = api.JSValueToObject(cx, args[1], null) orelse break :blk null;
+        if (api.JSObjectGetTypedArrayLength(cx, wo_obj, null) < n_fds) break :blk null;
+        const p = api.JSObjectGetTypedArrayBytesPtr(cx, wo_obj, null) orelse break :blk null;
+        break :blk @ptrCast(p);
+    } else null;
+
+    for (0..n_fds) |i| {
+        const ev: c_short = if (want_out_ptr != null and want_out_ptr.?[i] != 0) (POLLIN | POLLOUT) else POLLIN;
+        pfds[i] = .{ .fd = @intCast(fds_slice[i]), .events = ev, .revents = 0 };
+    }
+
+    const timeout_ms = argInt(cx, count, args, 2, 0);
+    _ = poll(pfds.ptr, @intCast(n_fds), timeout_ms);
+
+    const out_ta = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, n_fds, null) orelse return api.JSValueMakeNull(cx);
+    if (api.JSObjectGetTypedArrayBytesPtr(cx, out_ta, null)) |dst_ptr| {
+        const dst: [*]u8 = @ptrCast(dst_ptr);
+        for (0..n_fds) |i| {
+            var mask: u8 = 0;
+            if ((pfds[i].revents & POLLIN) != 0) mask |= 1;
+            if ((pfds[i].revents & POLLOUT) != 0) mask |= 2;
+            if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) mask |= 4;
+            if ((pfds[i].revents & POLLHUP) != 0) mask |= 8;
+            dst[i] = mask;
+        }
+    }
+    return @ptrCast(out_ta);
+}
+
+fn udpCreate(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fam = argInt(cx, count, args, 0, 4);
+    const af: c_int = if (fam == 6) c.AF.INET6 else c.AF.INET;
+    const fd = socket(af, c.SOCK.DGRAM, 0);
+    if (fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
+    configureNonBlocking(fd);
+    if (af == c.AF.INET6) {
+        var one: c_int = 1;
+        _ = c.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, @sizeOf(c_int));
+    }
+    return api.JSValueMakeNumber(cx, @floatFromInt(fd));
+}
+
+fn udpBind(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return errnoJson(cx, @intFromEnum(c.E.BADF));
+    const host = if (count >= 2) readJsString(allocator, cx, args[1]) else null;
+    defer if (host) |h| allocator.free(h);
+    const port_i = argInt(cx, count, args, 2, 0);
+    if (port_i < 0 or port_i > 65535) return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    const fam = argInt(cx, count, args, 3, 4);
+    const reuse_addr = argBool(cx, count, args, 4, false);
+
+    if (reuse_addr) {
+        var one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    }
+
+    const ep = parseEndpoint(host, @intCast(port_i), fam) orelse return errnoJson(cx, @intFromEnum(c.E.INVAL));
+    if (c.bind(fd, &ep.addr.sa, ep.len) != 0) {
+        return errnoJson(cx, getErrno());
+    }
+
+    var bound: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    var bound_len: c.socklen_t = @sizeOf(SockAddrUnion);
+    _ = c.getsockname(fd, &bound.sa, &bound_len);
+    const fmt = formatSockAddr(&bound);
+
+    var out_buf: [256]u8 = undefined;
+    const json = std.fmt.bufPrint(
+        &out_buf,
+        "{{\"address\":\"{s}\",\"port\":{d},\"family\":\"{s}\"}}",
+        .{ fmt.slice(), fmt.port, fmt.family },
+    ) catch return api.JSValueMakeNull(cx);
+    return makeJsString(cx, json);
+}
+
+fn udpConnect(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    const host = if (count >= 2) readJsString(allocator, cx, args[1]) else null;
+    defer if (host) |h| allocator.free(h);
+    const port_i = argInt(cx, count, args, 2, 0);
+    const fam = argInt(cx, count, args, 3, 4);
+
+    const ep = parseEndpoint(host orelse (if (fam == 6) "::1" else "127.0.0.1"), @intCast(@max(0, port_i)), fam) orelse
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    if (connect(fd, &ep.addr.sa, ep.len) != 0) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
+    }
+    return api.JSValueMakeNumber(cx, 0);
+}
+
+fn udpSendTo(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0 or count < 2 or args[1] == null) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    }
+    const obj = api.JSValueToObject(cx, args[1], null) orelse return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+    const base_len = api.JSObjectGetTypedArrayByteLength(cx, obj, null);
+    const ptr = api.JSObjectGetTypedArrayBytesPtr(cx, obj, null);
+    const off_i = argInt(cx, count, args, 2, 0);
+    const len_i = argInt(cx, count, args, 3, @intCast(base_len));
+    const off: usize = @min(@as(usize, @intCast(@max(0, off_i))), base_len);
+    const len: usize = @min(@as(usize, @intCast(@max(0, len_i))), base_len - off);
+
+    const host = if (count >= 5) readJsString(allocator, cx, args[4]) else null;
+    defer if (host) |h| allocator.free(h);
+    const port_i = argInt(cx, count, args, 5, 0);
+    const fam = argInt(cx, count, args, 6, 4);
+
+    var dummy: u8 = 0;
+    const data_ptr: *const anyopaque = if (len > 0 and ptr != null) @ptrCast(@as([*]const u8, @ptrCast(ptr.?)) + off) else @ptrCast(&dummy);
+
+    const n: isize = if (port_i > 0) blk: {
+        const ep = parseEndpoint(host orelse (if (fam == 6) "::1" else "127.0.0.1"), @intCast(port_i), fam) orelse
+            return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.INVAL))));
+        break :blk sendto(fd, data_ptr, len, MSG_NOSIGNAL_FLAG, &ep.addr.sa, ep.len);
+    } else c.send(fd, data_ptr, len, MSG_NOSIGNAL_FLAG);
+
+    if (n >= 0) return api.JSValueMakeNumber(cx, @floatFromInt(n));
+    const err = getErrno();
+    if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+}
+
+fn udpRecvFrom(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    const max_bytes_i = argInt(cx, count, args, 1, 65536);
+    const max_bytes: usize = @intCast(@min(@max(max_bytes_i, 1), 256 * 1024));
+
+    const allocator = std.heap.smp_allocator;
+    const buf = allocator.alloc(u8, max_bytes) catch return api.JSValueMakeNull(cx);
+    defer allocator.free(buf);
+
+    var src: SockAddrUnion = std.mem.zeroes(SockAddrUnion);
+    var src_len: c.socklen_t = @sizeOf(SockAddrUnion);
+    const n = recvfrom(fd, buf.ptr, buf.len, 0, &src.sa, &src_len);
+    if (n < 0) {
+        const err = getErrno();
+        if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+    }
+
+    const un: usize = @intCast(n);
+    const ta = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, un, null) orelse return api.JSValueMakeNull(cx);
+    if (un > 0) {
+        if (api.JSObjectGetTypedArrayBytesPtr(cx, ta, null)) |dst| {
+            @memcpy(@as([*]u8, @ptrCast(dst))[0..un], buf[0..un]);
+        }
+    }
+    const fmt = formatSockAddr(&src);
+    const items = [_]?*JSValue{
+        @ptrCast(ta),
+        makeJsString(cx, fmt.slice()),
+        api.JSValueMakeNumber(cx, @floatFromInt(fmt.port)),
+        makeJsString(cx, fmt.family),
+    };
+    return @ptrCast(api.JSObjectMakeArray(cx, items.len, &items, null) orelse return api.JSValueMakeNull(cx));
+}
+
+fn setFn(ctx: *JSContextRef, obj: *JSObject, name: [:0]const u8, cb: api.JSObjectCallAsFunctionCallback) void {
+    const js_name = api.JSStringCreateWithUTF8CString(name.ptr) orelse return;
+    defer api.JSStringRelease(js_name);
+    const fn_obj = api.JSObjectMakeFunctionWithCallback(ctx, js_name, cb) orelse return;
+    api.JSObjectSetProperty(ctx, obj, js_name, @ptrCast(fn_obj), 0, null);
+}
+
+pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
+    const host_obj = api.JSObjectMake(ctx, null, null) orelse return;
+    setFn(ctx, host_obj, "tcpListen", tcpListen);
+    setFn(ctx, host_obj, "ipcListen", ipcListen);
+    setFn(ctx, host_obj, "tcpAccept", tcpAccept);
+    setFn(ctx, host_obj, "tcpConnect", tcpConnect);
+    setFn(ctx, host_obj, "ipcConnect", ipcConnect);
+    setFn(ctx, host_obj, "checkConnect", checkConnect);
+    setFn(ctx, host_obj, "read", sockRead);
+    setFn(ctx, host_obj, "write", sockWrite);
+    setFn(ctx, host_obj, "shutdownWrite", sockShutdownWrite);
+    setFn(ctx, host_obj, "close", sockClose);
+    setFn(ctx, host_obj, "sockAddr", sockAddr);
+    setFn(ctx, host_obj, "setOpt", sockSetOpt);
+    setFn(ctx, host_obj, "poll", sockPoll);
+    setFn(ctx, host_obj, "udpCreate", udpCreate);
+    setFn(ctx, host_obj, "udpBind", udpBind);
+    setFn(ctx, host_obj, "udpConnect", udpConnect);
+    setFn(ctx, host_obj, "udpSendTo", udpSendTo);
+    setFn(ctx, host_obj, "udpRecvFrom", udpRecvFrom);
+
+    const key = api.JSStringCreateWithUTF8CString("__home_tool_sockets") orelse return;
+    defer api.JSStringRelease(key);
+    api.JSObjectSetProperty(ctx, @ptrCast(global), key, @ptrCast(host_obj), 0, null);
+}

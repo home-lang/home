@@ -80,6 +80,7 @@ fn runSource(
     databases.install(global);
     tool_runtime.util_types.install(ctx, global);
     if (test_mode) {
+        tool_runtime.sockets.install(ctx, global);
         const enable_test = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "globalThis.__home_tool_test_mode = true;", "home:tool-test-mode", 1);
         enable_test.deinit(allocator);
     }

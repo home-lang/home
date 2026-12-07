@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-07 05:20 UTC",
-  "git_sha": "2fd4368e6",
+  "generated_at": "2026-12-07 06:00 UTC",
+  "git_sha": "d86cdfca5",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -279,12 +279,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 60,
+      "passed": 61,
       "skipped": 19,
-      "failed": 349,
-      "pass_rate_pct": 14.67,
-      "coverage_pct": 14.02,
-      "elapsed_sec": 81.2,
+      "failed": 348,
+      "pass_rate_pct": 14.91,
+      "coverage_pct": 14.25,
+      "elapsed_sec": 157.9,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -391,12 +391,12 @@
           "coverage_pct": 33.3
         },
         "http": {
-          "passed": 2,
+          "passed": 4,
           "skipped": 2,
-          "failed": 44,
+          "failed": 42,
           "total": 48,
-          "pass_rate_pct": 4.3,
-          "coverage_pct": 4.2
+          "pass_rate_pct": 8.7,
+          "coverage_pct": 8.3
         },
         "image": {
           "passed": 0,
@@ -559,12 +559,12 @@
           "coverage_pct": 0.0
         },
         "spawn": {
-          "passed": 7,
+          "passed": 6,
           "skipped": 2,
-          "failed": 31,
+          "failed": 32,
           "total": 40,
-          "pass_rate_pct": 18.4,
-          "coverage_pct": 17.5
+          "pass_rate_pct": 15.8,
+          "coverage_pct": 15.0
         },
         "sqlite": {
           "passed": 1,
@@ -674,7 +674,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 43
+          "count": 53
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -764,7 +764,7 @@
       "failed": 134,
       "pass_rate_pct": 6.94,
       "coverage_pct": 6.62,
-      "elapsed_sec": 58.5,
+      "elapsed_sec": 98.8,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -906,10 +906,14 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 39
+          "count": 44
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
+          "count": 4
+        },
+        {
+          "error": "ReferenceError: Can't find variable: WebSocket",
           "count": 4
         },
         {
@@ -933,11 +937,11 @@
           "count": 2
         },
         {
-          "error": "TypeError: Bun.listen is not a function. (In 'Bun.listen({ socket: { data(socket, data) {",
-          "count": 2
+          "error": "Error: Expected { name: \"AbortError\", message: \"This operation was aborted\", code: 20, INDEX_SIZE_ERR: 1, DOMSTRING_SIZE",
+          "count": 1
         },
         {
-          "error": "Error: Expected { name: \"AbortError\", message: \"This operation was aborted\", code: 20, INDEX_SIZE_ERR: 1, DOMSTRING_SIZE",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
           "count": 1
         },
         {
@@ -949,10 +953,6 @@
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
-          "count": 1
-        },
-        {
           "error": "Error: Expected \"{}\" to be \"ArrayBuffer(0) []\"",
           "count": 1
         },
@@ -961,15 +961,15 @@
           "count": 1
         },
         {
+          "error": "TypeError: Invalid digest: sha3-256",
+          "count": 1
+        },
+        {
           "error": "TypeError: readableStreamFromArray([input.value]).pipeThrough is not a function. (In 'readableStreamFromArray([input.val",
           "count": 1
         },
         {
           "error": "TypeError: crypto.subtle.generateKey is not a function. (In 'crypto.subtle.generateKey(\"Ed25519\", true, [\"sign\", \"verify",
-          "count": 1
-        },
-        {
-          "error": "TypeError: Invalid digest: sha3-256",
           "count": 1
         },
         {
@@ -992,11 +992,11 @@
       "name": "bun_node",
       "total": 265,
       "passed": 29,
-      "skipped": 16,
-      "failed": 220,
-      "pass_rate_pct": 11.65,
+      "skipped": 17,
+      "failed": 219,
+      "pass_rate_pct": 11.69,
       "coverage_pct": 10.94,
-      "elapsed_sec": 33.2,
+      "elapsed_sec": 67.7,
       "categories": {
         "(root)": {
           "passed": 3,
@@ -1048,8 +1048,8 @@
         },
         "dgram": {
           "passed": 0,
-          "skipped": 0,
-          "failed": 1,
+          "skipped": 1,
+          "failed": 0,
           "total": 1,
           "pass_rate_pct": 0.0,
           "coverage_pct": 0.0
@@ -1281,12 +1281,12 @@
       },
       "top_errors": [
         {
-          "error": "at AssertionError (home:tool-builtins-install:<line>)",
-          "count": 14
+          "error": "TIMEOUT (4.0s)",
+          "count": 18
         },
         {
-          "error": "TIMEOUT (4.0s)",
-          "count": 13
+          "error": "at AssertionError (home:tool-builtins-install:<line>)",
+          "count": 14
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module tls from <path>",
@@ -1313,10 +1313,6 @@
           "count": 3
         },
         {
-          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
-          "count": 3
-        },
-        {
           "error": "Error: Expected 2 to be 0",
           "count": 3
         },
@@ -1325,11 +1321,11 @@
           "count": 2
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module node:inspector from <path>",
+          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
           "count": 2
         },
         {
-          "error": "Error: Expected NOT: Expected function not to throw",
+          "error": "home-tool (zig-js): Error: cannot resolve module node:inspector from <path>",
           "count": 2
         },
         {
@@ -1359,6 +1355,10 @@
         {
           "error": "home-tool (zig-js): Error: Glob: ERR_HOME_UNSUPPORTED_GLOB",
           "count": 1
+        },
+        {
+          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 426,
-      "skipped": 690,
-      "failed": 1702,
-      "pass_rate_pct": 20.02,
-      "coverage_pct": 15.12,
-      "elapsed_sec": 246.8,
+      "passed": 550,
+      "skipped": 691,
+      "failed": 1577,
+      "pass_rate_pct": 25.86,
+      "coverage_pct": 19.52,
+      "elapsed_sec": 494.3,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1479,20 +1479,20 @@
           "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 15,
-          "skipped": 4,
-          "failed": 70,
+          "passed": 14,
+          "skipped": 3,
+          "failed": 72,
           "total": 89,
-          "pass_rate_pct": 17.6,
-          "coverage_pct": 16.9
+          "pass_rate_pct": 16.3,
+          "coverage_pct": 15.7
         },
         "cli": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "client": {
           "passed": 1,
@@ -1503,12 +1503,12 @@
           "coverage_pct": 100.0
         },
         "cluster": {
-          "passed": 0,
-          "skipped": 2,
-          "failed": 52,
+          "passed": 10,
+          "skipped": 3,
+          "failed": 41,
           "total": 54,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 19.6,
+          "coverage_pct": 18.5
         },
         "common": {
           "passed": 1,
@@ -1591,12 +1591,12 @@
           "coverage_pct": 0.0
         },
         "dgram": {
-          "passed": 0,
-          "skipped": 3,
-          "failed": 63,
+          "passed": 41,
+          "skipped": 4,
+          "failed": 21,
           "total": 66,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 66.1,
+          "coverage_pct": 62.1
         },
         "diagnostics_channel": {
           "passed": 8,
@@ -1759,12 +1759,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 58,
+          "passed": 70,
           "skipped": 9,
-          "failed": 290,
+          "failed": 278,
           "total": 357,
-          "pass_rate_pct": 16.7,
-          "coverage_pct": 16.2
+          "pass_rate_pct": 20.1,
+          "coverage_pct": 19.6
         },
         "http2": {
           "passed": 0,
@@ -1831,12 +1831,12 @@
           "coverage_pct": 100.0
         },
         "listen": {
-          "passed": 2,
+          "passed": 0,
           "skipped": 0,
-          "failed": 0,
+          "failed": 2,
           "total": 2,
-          "pass_rate_pct": 100.0,
-          "coverage_pct": 100.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "math": {
           "passed": 1,
@@ -1895,12 +1895,12 @@
           "coverage_pct": 31.1
         },
         "net": {
-          "passed": 4,
-          "skipped": 4,
-          "failed": 135,
+          "passed": 63,
+          "skipped": 3,
+          "failed": 77,
           "total": 143,
-          "pass_rate_pct": 2.9,
-          "coverage_pct": 2.8
+          "pass_rate_pct": 45.0,
+          "coverage_pct": 44.1
         },
         "no": {
           "passed": 1,
@@ -1975,12 +1975,12 @@
           "coverage_pct": 100.0
         },
         "pipe": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 1,
-          "failed": 5,
+          "failed": 4,
           "total": 7,
-          "pass_rate_pct": 16.7,
-          "coverage_pct": 14.3
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 28.6
         },
         "preload": {
           "passed": 0,
@@ -1999,12 +1999,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 26,
+          "passed": 27,
           "skipped": 1,
-          "failed": 57,
+          "failed": 56,
           "total": 84,
-          "pass_rate_pct": 31.3,
-          "coverage_pct": 31.0
+          "pass_rate_pct": 32.5,
+          "coverage_pct": 32.1
         },
         "promise": {
           "passed": 4,
@@ -2063,12 +2063,12 @@
           "coverage_pct": 0.0
         },
         "ref": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "regression": {
           "passed": 1,
@@ -2207,12 +2207,12 @@
           "coverage_pct": 57.1
         },
         "timers": {
-          "passed": 29,
+          "passed": 31,
           "skipped": 2,
-          "failed": 25,
+          "failed": 23,
           "total": 56,
-          "pass_rate_pct": 53.7,
-          "coverage_pct": 51.8
+          "pass_rate_pct": 57.4,
+          "coverage_pct": 55.4
         },
         "tls": {
           "passed": 2,
@@ -2255,12 +2255,12 @@
           "coverage_pct": 100.0
         },
         "util": {
-          "passed": 5,
-          "skipped": 3,
+          "passed": 4,
+          "skipped": 4,
           "failed": 14,
           "total": 22,
-          "pass_rate_pct": 26.3,
-          "coverage_pct": 22.7
+          "pass_rate_pct": 22.2,
+          "coverage_pct": 18.2
         },
         "v8": {
           "passed": 3,
@@ -2346,31 +2346,23 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 139
-        },
-        {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 129
-        },
-        {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 97
+          "count": 178
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 76
+          "count": 134
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module dgram from <path>",
-          "count": 75
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "count": 131
+        },
+        {
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
+          "count": 100
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 61
-        },
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module cluster from <path>",
-          "count": 57
+          "count": 75
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module stream/iter from <path>",
@@ -2378,39 +2370,31 @@
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 33
+          "count": 37
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 33
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer()', 'net.createServer' is undef",
-          "count": 29
+          "count": 35
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
           "count": 24
         },
         {
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
+          "count": 15
+        },
+        {
           "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(`",
           "count": 14
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 13
-        },
-        {
           "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(__filename)')",
-          "count": 13
+          "count": 14
         },
         {
           "error": "home-tool (zig-js): TypeError: require(\"util\").debuglog is not a function. (In 'require(\"util\").debuglog(\"test\")', 'requ",
-          "count": 12
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer(common.mustNotCall())', 'net.cr",
-          "count": 12
+          "count": 13
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
@@ -2421,8 +2405,24 @@
           "count": 10
         },
         {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "count": 10
+        },
+        {
           "error": "home-tool (zig-js): Error: cannot resolve module stream/web from <path>",
           "count": 10
+        },
+        {
+          "error": "home-tool (zig-js): Error: Unsupported Home stream option: encoding",
+          "count": 9
+        },
+        {
+          "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
+          "count": 8
+        },
+        {
+          "error": "home-tool (zig-js): Error: Home Buffer uses from/alloc; the deprecated constructor is not implemented",
+          "count": 7
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2431,12 +2431,12 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 8,
-      "skipped": 16,
-      "failed": 26,
-      "pass_rate_pct": 23.53,
-      "coverage_pct": 16.0,
-      "elapsed_sec": 6.3,
+      "passed": 11,
+      "skipped": 17,
+      "failed": 22,
+      "pass_rate_pct": 33.33,
+      "coverage_pct": 22.0,
+      "elapsed_sec": 15.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2471,12 +2471,12 @@
           "coverage_pct": 0.0
         },
         "dgram": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "fs": {
           "passed": 1,
@@ -2519,12 +2519,12 @@
           "coverage_pct": 0.0
         },
         "net": {
-          "passed": 1,
-          "skipped": 0,
-          "failed": 9,
+          "passed": 3,
+          "skipped": 1,
+          "failed": 6,
           "total": 10,
-          "pass_rate_pct": 10.0,
-          "coverage_pct": 10.0
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 30.0
         },
         "perf_hooks": {
           "passed": 0,
@@ -2577,27 +2577,15 @@
       },
       "top_errors": [
         {
-          "error": "home-tool (zig-js): TypeError: net.createConnection is not a function. (In 'net.createConnection(common.PORT)', 'net.cre",
+          "error": "TIMEOUT (4.0s)",
+          "count": 5
+        },
+        {
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
           "count": 3
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 2
-        },
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module dgram from <path>",
-          "count": 2
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 2
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer()', 'net.createServer' is undef",
-          "count": 2
-        },
-        {
-          "error": "TIMEOUT (4.0s)",
           "count": 2
         },
         {
@@ -2621,15 +2609,11 @@
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module cluster from <path>",
+          "error": "Uncaught uncaughtException: TypeError: process.getActiveResourcesInfo is not a function. (In 'process.getActiveResources",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer(common.mustCall((socket) => {",
-          "count": 1
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer(common.mustNotCall())', 'net.cr",
+          "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
           "count": 1
         },
         {

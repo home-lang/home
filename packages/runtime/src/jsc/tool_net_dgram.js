@@ -1,0 +1,1397 @@
+// Native POSIX socket layer for `node:net`, `node:dgram`, `Bun.listen`,
+// `Bun.connect`, and `Bun.udpSocket` in `home-tool` test/compatibility mode.
+// Activated strictly when `globalThis.__home_tool_test_mode === true` and
+// `globalThis.__home_tool_sockets` is installed.
+globalThis.__home_tool_install_net_dgram = function(builtins) {
+  'use strict';
+  const native = globalThis.__home_tool_sockets;
+  if (!native) return;
+  delete globalThis.__home_tool_sockets;
+
+  const { EventEmitter } = builtins.events;
+  const { Duplex } = builtins.stream;
+  const Buffer = globalThis.Buffer;
+
+  const ERRNO_NAMES = {
+    1: 'EPERM', 2: 'ENOENT', 9: 'EBADF', 13: 'EACCES', 22: 'EINVAL',
+    32: 'EPIPE', 35: 'EAGAIN', 36: 'EINPROGRESS', 47: 'EAFNOSUPPORT',
+    48: 'EADDRINUSE', 49: 'EADDRNOTAVAIL', 51: 'ENETUNREACH',
+    54: 'ECONNRESET', 56: 'EISCONN', 57: 'ENOTCONN', 60: 'ETIMEDOUT',
+    61: 'ECONNREFUSED', 65: 'EHOSTUNREACH',
+  };
+
+  function makeSysError(codeOrErrno, syscall, extra) {
+    let code = typeof codeOrErrno === 'string' ? codeOrErrno : (ERRNO_NAMES[Math.abs(codeOrErrno)] || 'EIO');
+    let errno = typeof codeOrErrno === 'number' ? (codeOrErrno < 0 ? codeOrErrno : -codeOrErrno) : -1;
+    const msg = extra && extra.address !== undefined
+      ? `${syscall} ${code} ${extra.address}${extra.port !== undefined ? ':' + extra.port : ''}`
+      : `${syscall} ${code}`;
+    const err = new Error(msg);
+    err.errno = errno;
+    err.code = code;
+    err.syscall = syscall;
+    if (extra) Object.assign(err, extra);
+    return err;
+  }
+
+  function makeNodeError(code, message, Ctor = Error) {
+    const err = new Ctor(message);
+    err.code = code;
+    return err;
+  }
+
+  function parseJson(raw) {
+    if (typeof raw !== 'string') return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+
+  function validatePort(port, name = 'port', allowZero = true) {
+    if (typeof port !== 'number' && typeof port !== 'string') {
+      throw makeNodeError('ERR_SOCKET_BAD_PORT', `${name} should be >= ${allowZero ? 0 : 1} and < 65536. Received ${port}.`, RangeError);
+    }
+    const n = typeof port === 'string' ? (port.trim() === '' ? NaN : Number(port)) : port;
+    if (!Number.isInteger(n) || n < (allowZero ? 0 : 1) || n > 65535) {
+      throw makeNodeError('ERR_SOCKET_BAD_PORT', `${name} should be >= ${allowZero ? 0 : 1} and < 65536. Received ${port}.`, RangeError);
+    }
+    return n;
+  }
+
+  function toBytes(chunk, encoding) {
+    if (Buffer.isBuffer(chunk)) return chunk;
+    if (chunk instanceof Uint8Array) return chunk;
+    if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+    if (typeof chunk === 'string') return Buffer.from(chunk, encoding || 'utf8');
+    throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
+  }
+
+  // ---- Shared non-blocking poll loop ----
+  const registry = new Map(); // fd -> { fd, kind, refd, wantOut, onPoll }
+  let pollTimer = null;
+  let burstScheduled = false;
+
+  function syncTimerRef() {
+    if (registry.size === 0) {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      return;
+    }
+    if (pollTimer === null) {
+      pollTimer = setInterval(pumpOnce, 2);
+    }
+    let anyRefd = false;
+    for (const entry of registry.values()) {
+      if (entry.refd) { anyRefd = true; break; }
+    }
+    if (anyRefd) {
+      if (typeof pollTimer.ref === 'function') pollTimer.ref();
+    } else {
+      if (typeof pollTimer.unref === 'function') pollTimer.unref();
+    }
+  }
+
+  function registerFd(entry) {
+    if (entry.fd < 0) return;
+    registry.set(entry.fd, entry);
+    syncTimerRef();
+    scheduleBurst();
+  }
+
+  function unregisterFd(fd) {
+    if (fd < 0) return;
+    registry.delete(fd);
+    syncTimerRef();
+  }
+
+  function scheduleBurst() {
+    if (burstScheduled || registry.size === 0) return;
+    burstScheduled = true;
+    const t = setTimeout(() => {
+      burstScheduled = false;
+      pumpOnce();
+    }, 0);
+    if (typeof t.unref === 'function') t.unref();
+  }
+
+  function pumpOnce() {
+    if (registry.size === 0) {
+      syncTimerRef();
+      return;
+    }
+    const entries = Array.from(registry.values());
+    const n = entries.length;
+    const fds = new Int32Array(n);
+    const wantOut = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      fds[i] = entries[i].fd;
+      wantOut[i] = entries[i].wantOut() ? 1 : 0;
+    }
+    const revents = native.poll(fds, wantOut, 0);
+    if (!revents) return;
+    let didWork = false;
+    for (let i = 0; i < n; i++) {
+      const mask = revents[i];
+      if (mask !== 0 && registry.has(entries[i].fd)) {
+        didWork = true;
+        try {
+          entries[i].onPoll(mask);
+        } catch (err) {
+          queueMicrotask(() => { throw err; });
+        }
+      }
+    }
+    if (didWork && registry.size > 0) scheduleBurst();
+  }
+
+  // ---- node:net ----
+  let defaultAutoSelectFamily = true;
+  let defaultAutoSelectFamilyAttemptTimeout = 250;
+
+  class NetSocket extends Duplex {
+    constructor(options) {
+      const opts = options && typeof options === 'object' ? options : {};
+      super(opts);
+      this._fd = -1;
+      this._handle = null;
+      this._refd = true;
+      this._paused = false;
+      this._encoding = null;
+      this._readChunks = [];
+      this._readByteLen = 0;
+      this._writeQueue = [];
+      this._writeOffset = 0;
+      this._wantEnd = false;
+      this._shutdownSent = false;
+      this._hadError = false;
+      this._server = null;
+      this._timeoutMs = 0;
+      this._timeoutTimer = null;
+
+      this._destroyed = false;
+      this._readableEnded = false;
+      this._writableEnded = false;
+      this._writableFinished = false;
+      this._error = null;
+
+      this.connecting = false;
+      this.pending = true;
+      this.allowHalfOpen = Boolean(opts.allowHalfOpen);
+      this.bytesRead = 0;
+      this.bytesWritten = 0;
+      this.localAddress = undefined;
+      this.localPort = undefined;
+      this.localFamily = undefined;
+      this.remoteAddress = undefined;
+      this.remotePort = undefined;
+      this.remoteFamily = undefined;
+      this.autoSelectFamilyAttemptedAddresses = [];
+
+      if (typeof opts.fd === 'number' && opts.fd >= 0) {
+        this._attachFd(opts.fd, {});
+      }
+      if (opts.signal && typeof opts.signal.addEventListener === 'function') {
+        const onAbort = () => this.destroy(opts.signal.reason || makeNodeError('ABORT_ERR', 'The operation was aborted'));
+        if (opts.signal.aborted) queueMicrotask(onAbort);
+        else opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    get destroyed() { return this._destroyed; }
+    set destroyed(v) { this._destroyed = Boolean(v); }
+    get readableEnded() { return this._readableEnded; }
+    get writableEnded() { return this._writableEnded; }
+    get writableFinished() { return this._writableFinished; }
+    get readable() { return !this._destroyed && !this._readableEnded; }
+    get writable() { return !this._destroyed && !this._writableEnded; }
+    get closed() { return this._destroyed; }
+    get errored() { return this._error; }
+
+    get readyState() {
+      if (this.connecting) return 'opening';
+      if (this.destroyed || this._fd < 0) return 'closed';
+      if (this.readableEnded && this.writableEnded) return 'closed';
+      if (this.readableEnded) return 'writeOnly';
+      if (this.writableEnded) return 'readOnly';
+      return 'open';
+    }
+
+    get writableLength() {
+      let total = 0;
+      for (let i = 0; i < this._writeQueue.length; i++) {
+        total += this._writeQueue[i].buf.byteLength - (i === 0 ? this._writeOffset : 0);
+      }
+      return total;
+    }
+
+    get bufferSize() {
+      return this.writableLength;
+    }
+
+    _resetTimeout() {
+      if (this._timeoutTimer !== null) {
+        clearTimeout(this._timeoutTimer);
+        this._timeoutTimer = null;
+      }
+      if (this._timeoutMs > 0 && !this.destroyed && this._fd >= 0) {
+        this._timeoutTimer = setTimeout(() => {
+          this._timeoutTimer = null;
+          this.emit('timeout');
+        }, this._timeoutMs);
+        if (!this._refd && typeof this._timeoutTimer.unref === 'function') {
+          this._timeoutTimer.unref();
+        }
+      }
+    }
+
+    _attachFd(fd, meta) {
+      const self = this;
+      this._fd = fd;
+      this._handle = {
+        fd,
+        reading: true,
+        close(cb) { self._closeNative(false); if (typeof cb === 'function') queueMicrotask(cb); },
+        ref() { self.ref(); },
+        unref() { self.unref(); },
+        setNoDelay(v) { self.setNoDelay(v); },
+        setKeepAlive(e, d) { self.setKeepAlive(e, d); },
+      };
+      this.pending = false;
+      if (meta.localAddress) this.localAddress = meta.localAddress;
+      if (meta.localPort !== undefined) this.localPort = meta.localPort;
+      if (meta.localFamily) this.localFamily = meta.localFamily;
+      if (meta.remoteAddress) this.remoteAddress = meta.remoteAddress;
+      if (meta.remotePort !== undefined) this.remotePort = meta.remotePort;
+      if (meta.remoteFamily) this.remoteFamily = meta.remoteFamily;
+      registerFd({
+        fd,
+        kind: 'tcp',
+        get refd() { return self._refd; },
+        wantOut: () => self.connecting || self._writeQueue.length > 0 || (self._wantEnd && !self._shutdownSent),
+        onPoll: (mask) => self._handlePoll(mask),
+      });
+      this._resetTimeout();
+    }
+
+    _handlePoll(mask) {
+      if (this.destroyed || this._fd < 0) return;
+
+      // 1. Finish non-blocking connect
+      if (this.connecting) {
+        const st = native.checkConnect(this._fd);
+        if (st === 0) return;
+        if (st < 0) {
+          this.connecting = false;
+          this.destroy(makeSysError(st, 'connect', { address: this.remoteAddress, port: this.remotePort }));
+          return;
+        }
+        this.connecting = false;
+        this.pending = false;
+        const addrInfo = parseJson(native.sockAddr(this._fd));
+        if (addrInfo) {
+          if (addrInfo.localAddress) this.localAddress = addrInfo.localAddress;
+          if (addrInfo.localPort) this.localPort = addrInfo.localPort;
+          if (addrInfo.localFamily) this.localFamily = addrInfo.localFamily;
+          if (addrInfo.remoteAddress) this.remoteAddress = addrInfo.remoteAddress;
+          if (addrInfo.remotePort) this.remotePort = addrInfo.remotePort;
+          if (addrInfo.remoteFamily) this.remoteFamily = addrInfo.remoteFamily;
+        }
+        this._resetTimeout();
+        this.emit('connect');
+        this.emit('ready');
+      }
+
+      // 2. Flush pending writes
+      if (this._writeQueue.length > 0 || (this._wantEnd && !this._shutdownSent)) {
+        this._flushWrites();
+        if (this.destroyed || this._fd < 0) return;
+      }
+
+      // 3. Read incoming bytes (unless paused)
+      if ((mask & (1 | 8 | 4)) !== 0 && !this._paused && !this.readableEnded) {
+        for (let iter = 0; iter < 16; iter++) {
+          if (this.destroyed || this._fd < 0 || this._paused || this.readableEnded) break;
+          const res = native.read(this._fd, 65536);
+          if (res === null) break; // EAGAIN
+          if (typeof res === 'number') {
+            if (res === 0) {
+              this._readableEnded = true;
+              this.emit('end');
+              if (!this.allowHalfOpen && !this._writableEnded) {
+                this.end();
+              } else if (this._writableFinished || !this.allowHalfOpen) {
+                this._closeNative(false);
+              }
+              break;
+            } else {
+              // Negative errno
+              if (res === -54) { // ECONNRESET
+                this.destroy(makeSysError(res, 'read'));
+              } else {
+                this.destroy(makeSysError(res, 'read'));
+              }
+              break;
+            }
+          } else {
+            this.bytesRead += res.byteLength;
+            this._resetTimeout();
+            const buf = Buffer.from(res.buffer, res.byteOffset, res.byteLength);
+            const hasDataListener = this.listenerCount('data') > 0;
+            const hasReadableListener = this.listenerCount('readable') > 0;
+            if (hasDataListener) {
+              const payload = this._encoding ? buf.toString(this._encoding) : buf;
+              this.emit('data', payload);
+            } else if (hasReadableListener) {
+              this._readChunks.push(buf);
+              this._readByteLen += buf.byteLength;
+              this.emit('readable');
+            } else {
+              // Buffer until a 'data' or 'readable' listener is attached
+              this._readChunks.push(buf);
+              this._readByteLen += buf.byteLength;
+            }
+          }
+        }
+      }
+    }
+
+    _flushWrites() {
+      if (this.destroyed || this._fd < 0 || this.connecting) return;
+      let flushedAny = false;
+      while (this._writeQueue.length > 0) {
+        const head = this._writeQueue[0];
+        const rem = head.buf.byteLength - this._writeOffset;
+        if (rem <= 0) {
+          this._writeQueue.shift();
+          this._writeOffset = 0;
+          if (typeof head.cb === 'function') head.cb(null);
+          continue;
+        }
+        const n = native.write(this._fd, head.buf, this._writeOffset, rem);
+        if (n === null) break; // EAGAIN, wait for POLLOUT
+        if (n < 0) {
+          const err = makeSysError(n, 'write');
+          const cbs = this._writeQueue.splice(0);
+          this._writeOffset = 0;
+          for (const item of cbs) {
+            if (typeof item.cb === 'function') item.cb(err);
+          }
+          this.destroy(err);
+          return;
+        }
+        this.bytesWritten += n;
+        this._writeOffset += n;
+        this._resetTimeout();
+        if (this._writeOffset >= head.buf.byteLength) {
+          this._writeQueue.shift();
+          this._writeOffset = 0;
+          flushedAny = true;
+          if (typeof head.cb === 'function') head.cb(null);
+        } else {
+          break;
+        }
+      }
+      if (flushedAny && this._writeQueue.length === 0) {
+        this.emit('drain');
+      }
+      if (this._wantEnd && this._writeQueue.length === 0 && !this._shutdownSent) {
+        this._shutdownSent = true;
+        native.shutdownWrite(this._fd);
+        this._writableFinished = true;
+        this.emit('finish');
+        if (this._readableEnded || !this.allowHalfOpen) {
+          // Wait briefly for peer FIN or close if peer already ended
+          if (this._readableEnded) {
+            this._closeNative(false);
+          }
+        }
+      }
+    }
+
+    _closeNative(hadError) {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      this.connecting = false;
+      if (this._timeoutTimer !== null) {
+        clearTimeout(this._timeoutTimer);
+        this._timeoutTimer = null;
+      }
+      const fd = this._fd;
+      this._fd = -1;
+      this._handle = null;
+      if (fd >= 0) {
+        unregisterFd(fd);
+        native.close(fd);
+      }
+      if (this._server) {
+        this._server._onSocketClosed(this);
+        this._server = null;
+      }
+      const had = Boolean(hadError || this._hadError);
+      queueMicrotask(() => this.emit('close', had));
+    }
+
+    connect(...args) {
+      let opts = {};
+      let cb;
+      if (typeof args[0] === 'object' && args[0] !== null) {
+        opts = args[0];
+        if (typeof args[1] === 'function') cb = args[1];
+      } else if (typeof args[0] === 'string' && isNaN(Number(args[0]))) {
+        opts = { path: args[0] };
+        if (typeof args[1] === 'function') cb = args[1];
+      } else {
+        opts = { port: args[0] };
+        if (typeof args[1] === 'string') {
+          opts.host = args[1];
+          if (typeof args[2] === 'function') cb = args[2];
+        } else if (typeof args[1] === 'function') {
+          cb = args[1];
+        }
+      }
+      if (typeof cb === 'function') this.once('connect', cb);
+
+      if (opts.path) {
+        const res = parseJson(native.ipcConnect(String(opts.path)));
+        if (!res || res.errno !== undefined) {
+          const err = makeSysError(res ? res.code : 'ENOENT', 'connect', { address: String(opts.path) });
+          queueMicrotask(() => this.destroy(err));
+          return this;
+        }
+        this.connecting = Boolean(res.connecting);
+        this._attachFd(res.fd, {});
+        if (!this.connecting) {
+          queueMicrotask(() => {
+            if (!this.destroyed) {
+              this.emit('connect');
+              this.emit('ready');
+              this._flushWrites();
+            }
+          });
+        }
+        return this;
+      }
+
+      const port = validatePort(opts.port, 'port', false);
+      const host = opts.host || 'localhost';
+      const family = opts.family === 4 || opts.family === 6 ? opts.family : 0;
+      const localAddr = opts.localAddress || '';
+      const localPort = opts.localPort ? validatePort(opts.localPort, 'localPort', true) : 0;
+
+      const res = parseJson(native.tcpConnect(String(host), port, family, String(localAddr), localPort));
+      if (!res || res.errno !== undefined) {
+        const err = makeSysError(res ? res.code : 'ECONNREFUSED', 'connect', { address: String(host), port });
+        queueMicrotask(() => this.destroy(err));
+        return this;
+      }
+
+      if (opts.noDelay) native.setOpt(res.fd, 'noDelay', 1);
+      if (opts.keepAlive) native.setOpt(res.fd, 'keepAlive', 1);
+
+      // Keep connecting=true until the async connect microtask fires so
+      // synchronous writes right after net.connect() queue cleanly (Node semantics).
+      const alreadyConnected = !res.connecting;
+      this.connecting = true;
+      this._attachFd(res.fd, res);
+      if (alreadyConnected) {
+        queueMicrotask(() => {
+          if (!this._destroyed && this.connecting) {
+            this.connecting = false;
+            this.pending = false;
+            this.emit('connect');
+            this.emit('ready');
+            this._flushWrites();
+            scheduleBurst();
+          }
+        });
+      }
+      return this;
+    }
+
+    on(event, listener) {
+      super.on(event, listener);
+      if (event === 'data' && this._readChunks.length > 0) {
+        queueMicrotask(() => this._drainReadChunksToData());
+      } else if (event === 'readable' && this._readChunks.length > 0) {
+        queueMicrotask(() => this.emit('readable'));
+      }
+      return this;
+    }
+
+    addListener(event, listener) {
+      return this.on(event, listener);
+    }
+
+    _drainReadChunksToData() {
+      if (this._paused || this._readChunks.length === 0) return;
+      const chunks = this._readChunks.splice(0);
+      this._readByteLen = 0;
+      for (const buf of chunks) {
+        if (this._paused) {
+          this._readChunks.unshift(buf);
+          this._readByteLen += buf.byteLength;
+          break;
+        }
+        const payload = this._encoding ? buf.toString(this._encoding) : buf;
+        this.emit('data', payload);
+      }
+    }
+
+    read(size) {
+      if (this._readChunks.length === 0) return null;
+      const combined = this._readChunks.length === 1 ? this._readChunks[0] : Buffer.concat(this._readChunks);
+      if (typeof size === 'number' && size > 0 && size < combined.byteLength) {
+        const out = combined.subarray(0, size);
+        const rest = combined.subarray(size);
+        this._readChunks = [rest];
+        this._readByteLen = rest.byteLength;
+        return this._encoding ? out.toString(this._encoding) : out;
+      }
+      this._readChunks = [];
+      this._readByteLen = 0;
+      return this._encoding ? combined.toString(this._encoding) : combined;
+    }
+
+    write(chunk, encoding, cb) {
+      if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (this.destroyed || this.writableEnded) {
+        const err = makeNodeError('ERR_STREAM_WRITE_AFTER_END', 'write after end');
+        if (typeof cb === 'function') queueMicrotask(() => cb(err));
+        else queueMicrotask(() => this.emit('error', err));
+        return false;
+      }
+      const buf = toBytes(chunk, encoding);
+      this._writeQueue.push({ buf, cb });
+      if (!this.connecting && this._fd >= 0) {
+        this._flushWrites();
+        scheduleBurst();
+      }
+      return this._writeQueue.length === 0;
+    }
+
+    end(chunk, encoding, cb) {
+      if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
+      else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (typeof cb === 'function') this.once('finish', cb);
+      if (chunk !== undefined && chunk !== null) {
+        this.write(chunk, encoding);
+      }
+      this._writableEnded = true;
+      this._wantEnd = true;
+      if (!this.connecting && this._fd >= 0) {
+        this._flushWrites();
+        scheduleBurst();
+      }
+      return this;
+    }
+
+    destroy(err) {
+      if (this._destroyed) return this;
+      if (err) {
+        this._error = err;
+        this._hadError = true;
+        queueMicrotask(() => this.emit('error', err));
+      }
+      this._closeNative(Boolean(err));
+      return this;
+    }
+
+    resetAndDestroy() {
+      return this.destroy();
+    }
+
+    pause() {
+      this._paused = true;
+      return this;
+    }
+
+    resume() {
+      this._paused = false;
+      scheduleBurst();
+      return this;
+    }
+
+    isPaused() {
+      return this._paused;
+    }
+
+    setEncoding(enc) {
+      this._encoding = enc || 'utf8';
+      return this;
+    }
+
+    setTimeout(msecs, cb) {
+      this._timeoutMs = Number(msecs) || 0;
+      if (typeof cb === 'function') this.once('timeout', cb);
+      this._resetTimeout();
+      return this;
+    }
+
+    setNoDelay(noDelay = true) {
+      if (this._fd >= 0) native.setOpt(this._fd, 'noDelay', noDelay ? 1 : 0);
+      return this;
+    }
+
+    setKeepAlive(enable = false, _initialDelay = 0) {
+      if (this._fd >= 0) native.setOpt(this._fd, 'keepAlive', enable ? 1 : 0);
+      return this;
+    }
+
+    address() {
+      if (this._fd < 0 || this.destroyed) return {};
+      const info = parseJson(native.sockAddr(this._fd));
+      if (!info || !info.localAddress) {
+        return this.localAddress ? { address: this.localAddress, family: this.localFamily || 'IPv4', port: this.localPort || 0 } : {};
+      }
+      return { address: info.localAddress, family: info.localFamily, port: info.localPort };
+    }
+
+    ref() {
+      this._refd = true;
+      syncTimerRef();
+      return this;
+    }
+
+    unref() {
+      this._refd = false;
+      syncTimerRef();
+      return this;
+    }
+  }
+
+  class NetServer extends EventEmitter {
+    constructor(options, connectionListener) {
+      super();
+      let opts = {};
+      let listener = connectionListener;
+      if (typeof options === 'function') {
+        listener = options;
+      } else if (options && typeof options === 'object') {
+        opts = options;
+      }
+      this._fd = -1;
+      this._handle = null;
+      this._refd = true;
+      this._address = null;
+      this._ipcPath = null;
+      this._connections = new Set();
+      this._closing = false;
+      this._allowHalfOpen = Boolean(opts.allowHalfOpen);
+      this._pauseOnConnect = Boolean(opts.pauseOnConnect);
+      this._noDelay = Boolean(opts.noDelay);
+      this._keepAlive = Boolean(opts.keepAlive);
+      this.listening = false;
+      this.maxConnections = undefined;
+      if (typeof listener === 'function') this.on('connection', listener);
+    }
+
+    listen(...args) {
+      if (this.listening) {
+        throw makeNodeError('ERR_SERVER_ALREADY_LISTEN', 'Listen method has been called more than once without closing.');
+      }
+      let opts = {};
+      let cb;
+      if (args.length > 0 && typeof args[args.length - 1] === 'function') {
+        cb = args.pop();
+      }
+      if (args.length === 0) {
+        opts = { port: 0 };
+      } else if (typeof args[0] === 'object' && args[0] !== null) {
+        opts = args[0];
+        if (!('port' in opts) && !('path' in opts) && !('fd' in opts) && !('handle' in opts)) {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' must have the property "port" or "path". Received ${opts}`, TypeError);
+        }
+        if ('port' in opts && opts.port !== undefined && opts.port !== null && typeof opts.port !== 'number' && typeof opts.port !== 'string') {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' is invalid. Received ${opts}`, TypeError);
+        }
+      } else if (typeof args[0] === 'boolean' || typeof args[0] === 'symbol') {
+        throw makeNodeError('ERR_INVALID_ARG_VALUE', `The argument 'options' is invalid. Received ${String(args[0])}`, TypeError);
+      } else if (typeof args[0] === 'string' && args[0].trim() !== '' && isNaN(Number(args[0]))) {
+        opts = { path: args[0], backlog: typeof args[1] === 'number' ? args[1] : undefined };
+      } else {
+        opts = { port: args[0] };
+        if (typeof args[1] === 'string') {
+          opts.host = args[1];
+          if (typeof args[2] === 'number') opts.backlog = args[2];
+        } else if (typeof args[1] === 'number') {
+          opts.backlog = args[1];
+        }
+      }
+
+      if (typeof cb === 'function') this.once('listening', cb);
+      const backlog = typeof opts.backlog === 'number' ? opts.backlog : 511;
+
+      const hasPort = 'port' in opts && (opts.port !== undefined || !opts.path);
+      if (opts.path && !('port' in opts)) {
+        const res = parseJson(native.ipcListen(String(opts.path), backlog));
+        if (!res || res.errno !== undefined) {
+          const err = makeSysError(res ? res.code : 'EADDRINUSE', 'listen', { address: String(opts.path) });
+          queueMicrotask(() => this.emit('error', err));
+          return this;
+        }
+        this._fd = res.fd;
+        this._ipcPath = String(opts.path);
+        this._address = this._ipcPath;
+      } else {
+        const port = hasPort && opts.port !== undefined && opts.port !== null ? validatePort(opts.port, 'port', true) : 0;
+        const host = opts.host !== undefined && opts.host !== null ? String(opts.host) : '';
+        const family = host.includes(':') ? 6 : (host ? 4 : 0);
+        const res = parseJson(native.tcpListen(host, port, family, backlog, true));
+        if (!res || res.errno !== undefined) {
+          const err = makeSysError(res ? res.code : 'EADDRINUSE', 'listen', { address: host || '0.0.0.0', port });
+          queueMicrotask(() => this.emit('error', err));
+          return this;
+        }
+        this._fd = res.fd;
+        this._address = { address: res.address, family: res.family, port: res.port };
+      }
+
+      this.listening = true;
+      this._closing = false;
+      const self = this;
+      this._handle = {
+        fd: this._fd,
+        onconnection: null,
+        close(cb2) { self.close(cb2); },
+        ref() { self.ref(); },
+        unref() { self.unref(); },
+      };
+      registerFd({
+        fd: this._fd,
+        kind: 'tcp-server',
+        get refd() { return self._refd; },
+        wantOut: () => false,
+        onPoll: () => self._acceptPending(),
+      });
+
+      if (opts.signal && typeof opts.signal.addEventListener === 'function') {
+        const onAbort = () => this.close();
+        if (opts.signal.aborted) queueMicrotask(onAbort);
+        else opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      queueMicrotask(() => {
+        if (this.listening) this.emit('listening');
+      });
+      return this;
+    }
+
+    _acceptPending() {
+      if (!this.listening || this._fd < 0) return;
+      for (let i = 0; i < 32; i++) {
+        if (!this.listening || this._fd < 0) break;
+        const raw = native.tcpAccept(this._fd);
+        if (raw === null) break;
+        const info = parseJson(raw);
+        if (!info || info.errno !== undefined) break;
+        if (typeof this.maxConnections === 'number' && this._connections.size >= this.maxConnections) {
+          native.close(info.fd);
+          this.emit('drop', {
+            localAddress: info.localAddress,
+            localPort: info.localPort,
+            localFamily: info.localFamily,
+            remoteAddress: info.remoteAddress,
+            remotePort: info.remotePort,
+            remoteFamily: info.remoteFamily,
+          });
+          continue;
+        }
+        const sock = new NetSocket({ allowHalfOpen: this._allowHalfOpen });
+        sock._server = this;
+        if (this._noDelay) native.setOpt(info.fd, 'noDelay', 1);
+        if (this._keepAlive) native.setOpt(info.fd, 'keepAlive', 1);
+        if (this._pauseOnConnect) sock._paused = true;
+        sock._attachFd(info.fd, info);
+        this._connections.add(sock);
+        this.emit('connection', sock);
+      }
+    }
+
+    _onSocketClosed(sock) {
+      this._connections.delete(sock);
+      if (this._closing && this._connections.size === 0) {
+        this._closing = false;
+        queueMicrotask(() => this.emit('close'));
+      }
+    }
+
+    address() {
+      if (!this.listening) return null;
+      return this._address;
+    }
+
+    getConnections(cb) {
+      if (typeof cb === 'function') {
+        queueMicrotask(() => cb(null, this._connections.size));
+      }
+      return this;
+    }
+
+    close(cb) {
+      if (typeof cb === 'function') {
+        if (!this.listening && !this._closing) {
+          queueMicrotask(() => cb(makeNodeError('ERR_SERVER_NOT_RUNNING', 'Server is not running.')));
+          return this;
+        }
+        this.once('close', () => cb());
+      }
+      if (!this.listening) return this;
+      this.listening = false;
+      const fd = this._fd;
+      this._fd = -1;
+      this._handle = null;
+      if (fd >= 0) {
+        unregisterFd(fd);
+        native.close(fd);
+      }
+      if (this._ipcPath) {
+        try { builtins.fs.unlinkSync(this._ipcPath); } catch {}
+        this._ipcPath = null;
+      }
+      if (this._connections.size === 0) {
+        queueMicrotask(() => this.emit('close'));
+      } else {
+        this._closing = true;
+      }
+      return this;
+    }
+
+    ref() {
+      this._refd = true;
+      syncTimerRef();
+      return this;
+    }
+
+    unref() {
+      this._refd = false;
+      syncTimerRef();
+      return this;
+    }
+  }
+
+  function CallableNetServer(options, connectionListener) {
+    if (!(this instanceof CallableNetServer)) return new NetServer(options, connectionListener);
+    return new NetServer(options, connectionListener);
+  }
+  CallableNetServer.prototype = NetServer.prototype;
+  Object.setPrototypeOf(CallableNetServer, NetServer);
+
+  function CallableNetSocket(options) {
+    if (!(this instanceof CallableNetSocket)) return new NetSocket(options);
+    return new NetSocket(options);
+  }
+  CallableNetSocket.prototype = NetSocket.prototype;
+  Object.setPrototypeOf(CallableNetSocket, NetSocket);
+
+  function createServer(options, connectionListener) {
+    return new NetServer(options, connectionListener);
+  }
+
+  function connect(...args) {
+    const sock = new NetSocket();
+    return sock.connect(...args);
+  }
+
+  const netApi = builtins.net || {};
+  netApi.Server = CallableNetServer;
+  netApi.Socket = CallableNetSocket;
+  netApi.Stream = CallableNetSocket;
+  netApi.createServer = createServer;
+  netApi.createConnection = connect;
+  netApi.connect = connect;
+  netApi._setSimultaneousAccepts = function() {};
+  netApi.getDefaultAutoSelectFamily = () => defaultAutoSelectFamily;
+  netApi.setDefaultAutoSelectFamily = (v) => {
+    if (typeof v !== 'boolean') throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type boolean.', TypeError);
+    defaultAutoSelectFamily = v;
+  };
+  netApi.getDefaultAutoSelectFamilyAttemptTimeout = () => defaultAutoSelectFamilyAttemptTimeout;
+  netApi.setDefaultAutoSelectFamilyAttemptTimeout = (v) => {
+    if (typeof v !== 'number' || v < 1) throw makeNodeError('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+    defaultAutoSelectFamilyAttemptTimeout = v < 10 ? 10 : v;
+  };
+  builtins.net = netApi;
+  builtins['node:net'] = netApi;
+
+  // ---- node:dgram ----
+  class DgramSocket extends EventEmitter {
+    constructor(typeOrOpts, listener) {
+      super();
+      let opts = {};
+      if (typeof typeOrOpts === 'string') {
+        opts = { type: typeOrOpts };
+      } else if (typeOrOpts && typeof typeOrOpts === 'object') {
+        opts = typeOrOpts;
+      } else {
+        throw makeNodeError('ERR_SOCKET_BAD_TYPE', 'Bad socket type specified. Valid types are: udp4, udp6', TypeError);
+      }
+      if (opts.type !== 'udp4' && opts.type !== 'udp6') {
+        throw makeNodeError('ERR_SOCKET_BAD_TYPE', 'Bad socket type specified. Valid types are: udp4, udp6', TypeError);
+      }
+      this._type = opts.type;
+      this._family = opts.type === 'udp6' ? 6 : 4;
+      this._reuseAddr = Boolean(opts.reuseAddr);
+      this._fd = native.udpCreate(this._family);
+      this._refd = true;
+      this._bound = false;
+      this._connected = false;
+      this._closed = false;
+      this._address = null;
+      this._remoteAddress = null;
+      this._recvBufSize = opts.recvBufferSize || 65536;
+      this._sendBufSize = opts.sendBufferSize || 65536;
+      if (this._fd >= 0) {
+        if (opts.recvBufferSize) native.setOpt(this._fd, 'recvBufSize', opts.recvBufferSize);
+        if (opts.sendBufferSize) native.setOpt(this._fd, 'sendBufSize', opts.sendBufferSize);
+      }
+      if (typeof listener === 'function') this.on('message', listener);
+      if (opts.signal && typeof opts.signal.addEventListener === 'function') {
+        const onAbort = () => this.close();
+        if (opts.signal.aborted) queueMicrotask(onAbort);
+        else opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    _ensureRegistered() {
+      if (this._fd < 0 || this._closed || registry.has(this._fd)) return;
+      const self = this;
+      registerFd({
+        fd: this._fd,
+        kind: 'udp',
+        get refd() { return self._refd; },
+        wantOut: () => false,
+        onPoll: () => self._drainRecv(),
+      });
+    }
+
+    _drainRecv() {
+      if (this._fd < 0 || this._closed) return;
+      for (let i = 0; i < 32; i++) {
+        if (this._fd < 0 || this._closed) break;
+        const res = native.udpRecvFrom(this._fd, 65536);
+        if (res === null) break;
+        if (typeof res === 'number') {
+          this.emit('error', makeSysError(res, 'recvfrom'));
+          break;
+        }
+        const [u8, address, port, family] = res;
+        const buf = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+        this.emit('message', buf, { address, family, port, size: buf.byteLength });
+      }
+    }
+
+    bind(port, address, cb) {
+      if (this._closed || this._fd < 0) {
+        throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      }
+      if (this._bound) {
+        throw makeNodeError('ERR_SOCKET_ALREADY_BOUND', 'Socket is already bound');
+      }
+      let opts = {};
+      if (typeof port === 'function') { cb = port; port = 0; address = undefined; }
+      else if (typeof port === 'object' && port !== null) {
+        opts = port;
+        if (typeof address === 'function') cb = address;
+        port = opts.port || 0;
+        address = opts.address;
+      } else if (typeof address === 'function') {
+        cb = address;
+        address = undefined;
+      }
+      if (typeof cb === 'function') this.once('listening', cb);
+      const p = port ? validatePort(port, 'port', true) : 0;
+      const host = address ? String(address) : (this._family === 6 ? '::' : '0.0.0.0');
+      const res = parseJson(native.udpBind(this._fd, host, p, this._family, this._reuseAddr));
+      if (!res || res.errno !== undefined) {
+        const err = makeSysError(res ? res.code : 'EADDRINUSE', 'bind', { address: host, port: p });
+        queueMicrotask(() => this.emit('error', err));
+        return this;
+      }
+      this._bound = true;
+      this._address = { address: res.address, family: res.family, port: res.port };
+      this._ensureRegistered();
+      queueMicrotask(() => {
+        if (!this._closed) this.emit('listening');
+      });
+      return this;
+    }
+
+    connect(port, address, cb) {
+      if (typeof address === 'function') { cb = address; address = undefined; }
+      if (this._closed || this._fd < 0) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      if (this._connected) throw makeNodeError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
+      const p = validatePort(port, 'port', false);
+      const host = address ? String(address) : (this._family === 6 ? '::1' : '127.0.0.1');
+      if (!this._bound) {
+        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._reuseAddr));
+        if (bres && !bres.errno) {
+          this._bound = true;
+          this._address = { address: bres.address, family: bres.family, port: bres.port };
+        }
+      }
+      const rc = native.udpConnect(this._fd, host, p, this._family);
+      if (rc < 0) {
+        const err = makeSysError(rc, 'connect', { address: host, port: p });
+        if (typeof cb === 'function') queueMicrotask(() => cb(err));
+        else queueMicrotask(() => this.emit('error', err));
+        return;
+      }
+      this._connected = true;
+      this._remoteAddress = { address: host === 'localhost' ? (this._family === 6 ? '::1' : '127.0.0.1') : host, family: this._family === 6 ? 'IPv6' : 'IPv4', port: p };
+      this._ensureRegistered();
+      queueMicrotask(() => {
+        if (typeof cb === 'function') cb(null);
+        this.emit('connect');
+      });
+    }
+
+    disconnect() {
+      if (!this._connected) throw makeNodeError('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
+      this._connected = false;
+      this._remoteAddress = null;
+    }
+
+    send(msg, offset, length, port, address, cb) {
+      if (this._closed || this._fd < 0) {
+        const err = makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+        const lastArg = arguments[arguments.length - 1];
+        if (typeof lastArg === 'function') { queueMicrotask(() => lastArg(err)); return; }
+        throw err;
+      }
+
+      let buf;
+      let off = 0;
+      let len = 0;
+      let targetPort = 0;
+      let targetAddr = '';
+      let callback;
+
+      if (Array.isArray(msg)) {
+        const parts = msg.map(m => toBytes(m));
+        buf = Buffer.concat(parts);
+        len = buf.byteLength;
+        // send(list, [port], [address], [cb])
+        const rest = Array.prototype.slice.call(arguments, 1);
+        if (rest.length > 0 && typeof rest[rest.length - 1] === 'function') callback = rest.pop();
+        if (rest.length >= 1 && rest[0] !== undefined) targetPort = validatePort(rest[0], 'port', false);
+        if (rest.length >= 2 && rest[1] !== undefined) targetAddr = String(rest[1]);
+      } else {
+        buf = toBytes(msg);
+        if (typeof offset === 'number' && typeof length === 'number') {
+          // Legacy 6-arg form: send(buf, offset, length, [port], [address], [cb])
+          off = offset;
+          len = length;
+          if (off < 0 || off > buf.byteLength) throw makeNodeError('ERR_OUT_OF_RANGE', 'Offset is out of range', RangeError);
+          if (len < 0 || off + len > buf.byteLength) throw makeNodeError('ERR_OUT_OF_RANGE', 'Length is out of range', RangeError);
+          const rest = Array.prototype.slice.call(arguments, 3);
+          if (rest.length > 0 && typeof rest[rest.length - 1] === 'function') callback = rest.pop();
+          if (rest.length >= 1 && rest[0] !== undefined) targetPort = validatePort(rest[0], 'port', false);
+          if (rest.length >= 2 && rest[1] !== undefined) targetAddr = String(rest[1]);
+        } else {
+          // Modern form: send(msg, [port], [address], [cb])
+          off = 0;
+          len = buf.byteLength;
+          const rest = Array.prototype.slice.call(arguments, 1);
+          if (rest.length > 0 && typeof rest[rest.length - 1] === 'function') callback = rest.pop();
+          if (rest.length >= 1 && rest[0] !== undefined) targetPort = validatePort(rest[0], 'port', false);
+          if (rest.length >= 2 && rest[1] !== undefined) targetAddr = String(rest[1]);
+        }
+      }
+
+      if (this._connected) {
+        if (targetPort || targetAddr) {
+          throw makeNodeError('ERR_SOCKET_DGRAM_IS_CONNECTED', 'Already connected');
+        }
+      } else {
+        if (!targetPort) throw makeNodeError('ERR_SOCKET_BAD_PORT', 'Port must be specified', RangeError);
+        if (!targetAddr) targetAddr = this._family === 6 ? '::1' : '127.0.0.1';
+      }
+
+      if (!this._bound) {
+        const bres = parseJson(native.udpBind(this._fd, this._family === 6 ? '::' : '0.0.0.0', 0, this._family, this._reuseAddr));
+        if (bres && !bres.errno) {
+          this._bound = true;
+          this._address = { address: bres.address, family: bres.family, port: bres.port };
+          this._ensureRegistered();
+          queueMicrotask(() => { if (!this._closed) this.emit('listening'); });
+        }
+      }
+
+      const n = native.udpSendTo(this._fd, buf, off, len, targetAddr, this._connected ? 0 : targetPort, this._family);
+      scheduleBurst();
+      if (typeof n === 'number' && n < 0) {
+        const err = makeSysError(n, 'send', { address: targetAddr, port: targetPort });
+        if (typeof callback === 'function') queueMicrotask(() => callback(err));
+        else queueMicrotask(() => this.emit('error', err));
+        return;
+      }
+      if (typeof callback === 'function') {
+        queueMicrotask(() => callback(null, typeof n === 'number' ? n : len));
+      }
+    }
+
+    address() {
+      if (this._closed || this._fd < 0 || !this._bound) {
+        throw makeSysError('EBADF', 'getsockname');
+      }
+      return this._address;
+    }
+
+    remoteAddress() {
+      if (!this._connected || !this._remoteAddress) {
+        throw makeNodeError('ERR_SOCKET_DGRAM_NOT_CONNECTED', 'Not connected');
+      }
+      return this._remoteAddress;
+    }
+
+    close(cb) {
+      if (this._closed || this._fd < 0) {
+        throw makeNodeError('ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
+      }
+      if (typeof cb === 'function') this.once('close', cb);
+      this._closed = true;
+      this._bound = false;
+      this._connected = false;
+      const fd = this._fd;
+      this._fd = -1;
+      unregisterFd(fd);
+      native.close(fd);
+      queueMicrotask(() => this.emit('close'));
+      return this;
+    }
+
+    setBroadcast(flag) {
+      if (this._fd >= 0) native.setOpt(this._fd, 'broadcast', flag ? 1 : 0);
+    }
+
+    setTTL(ttl) {
+      if (typeof ttl !== 'number' || ttl < 1 || ttl > 255) {
+        throw makeNodeError('ERR_OUT_OF_RANGE', 'The value of "ttl" is out of range. It must be >= 1 and <= 255.', RangeError);
+      }
+      if (this._fd >= 0) native.setOpt(this._fd, 'ttl', ttl);
+      return ttl;
+    }
+
+    setMulticastTTL(ttl) { return ttl; }
+    setMulticastLoopback(flag) { return Boolean(flag); }
+    setMulticastInterface() {}
+    addMembership() {}
+    dropMembership() {}
+    setRecvBufferSize(size) {
+      this._recvBufSize = size;
+      if (this._fd >= 0) native.setOpt(this._fd, 'recvBufSize', size);
+    }
+    setSendBufferSize(size) {
+      this._sendBufSize = size;
+      if (this._fd >= 0) native.setOpt(this._fd, 'sendBufSize', size);
+    }
+    getRecvBufferSize() { return this._recvBufSize; }
+    getSendBufferSize() { return this._sendBufSize; }
+
+    ref() { this._refd = true; syncTimerRef(); return this; }
+    unref() { this._refd = false; syncTimerRef(); return this; }
+  }
+
+  function CallableDgramSocket(typeOrOpts, listener) {
+    return new DgramSocket(typeOrOpts, listener);
+  }
+  CallableDgramSocket.prototype = DgramSocket.prototype;
+  Object.setPrototypeOf(CallableDgramSocket, DgramSocket);
+
+  const dgramApi = {
+    Socket: CallableDgramSocket,
+    createSocket(typeOrOpts, callback) {
+      return new DgramSocket(typeOrOpts, callback);
+    },
+  };
+  builtins.dgram = dgramApi;
+  builtins['node:dgram'] = dgramApi;
+
+  // Lightweight node:cluster primary-process surface
+  if (!builtins.cluster) {
+    const clusterMod = new EventEmitter();
+    clusterMod.isPrimary = true;
+    clusterMod.isMaster = true;
+    clusterMod.isWorker = false;
+    clusterMod.SCHED_NONE = 1;
+    clusterMod.SCHED_RR = 2;
+    clusterMod.schedulingPolicy = 2;
+    clusterMod.workers = {};
+    clusterMod.settings = {};
+    clusterMod.setupPrimary = function(settings) { Object.assign(clusterMod.settings, settings || {}); };
+    clusterMod.setupMaster = clusterMod.setupPrimary;
+    clusterMod.disconnect = function(cb) { if (typeof cb === 'function') queueMicrotask(cb); };
+    clusterMod.fork = function() {
+      const w = new EventEmitter();
+      w.id = Object.keys(clusterMod.workers).length + 1;
+      w.isDead = () => false;
+      w.isConnected = () => true;
+      w.kill = () => {};
+      w.disconnect = () => {};
+      w.send = () => false;
+      clusterMod.workers[w.id] = w;
+      return w;
+    };
+    builtins.cluster = clusterMod;
+    builtins['node:cluster'] = clusterMod;
+  }
+
+  // Augment node:dns with setServers/getServers
+  if (builtins.dns && typeof builtins.dns.setServers !== 'function') {
+    let dnsServers = ['127.0.0.1'];
+    builtins.dns.getServers = () => dnsServers.slice();
+    builtins.dns.setServers = (servers) => {
+      if (!Array.isArray(servers)) throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be an instance of Array.', TypeError);
+      dnsServers = servers.map(String);
+    };
+  }
+
+  // ---- Bun.listen / Bun.connect / Bun.udpSocket ----
+  if (globalThis.Bun) {
+    function wrapBunTcpSocket(netSock, handlers, userData) {
+      const wrapper = {
+        data: userData,
+        get localPort() { return netSock.localPort || 0; },
+        get remoteAddress() { return netSock.remoteAddress || ''; },
+        get readyState() { return netSock.destroyed ? 0 : (netSock.connecting ? 2 : 1); },
+        write(chunk, offset, length) {
+          let buf = toBytes(chunk);
+          if (typeof offset === 'number') {
+            buf = buf.subarray(offset, typeof length === 'number' ? offset + length : undefined);
+          }
+          netSock.write(buf);
+          return buf.byteLength;
+        },
+        flush() { netSock._flushWrites(); return 0; },
+        end(chunk) {
+          if (chunk !== undefined) netSock.end(chunk);
+          else netSock.end();
+        },
+        shutdown() { netSock.end(); },
+        ref() { netSock.ref(); },
+        unref() { netSock.unref(); },
+        terminate() { netSock.destroy(); },
+        reload(next) { if (next && next.socket) handlers = next.socket; },
+      };
+      netSock.on('data', (buf) => {
+        if (handlers && typeof handlers.data === 'function') handlers.data(wrapper, buf);
+      });
+      netSock.on('drain', () => {
+        if (handlers && typeof handlers.drain === 'function') handlers.drain(wrapper);
+      });
+      netSock.on('end', () => {
+        if (handlers && typeof handlers.end === 'function') handlers.end(wrapper);
+      });
+      netSock.on('close', () => {
+        if (handlers && typeof handlers.close === 'function') handlers.close(wrapper);
+      });
+      netSock.on('error', (err) => {
+        if (handlers && typeof handlers.error === 'function') handlers.error(wrapper, err);
+      });
+      return wrapper;
+    }
+
+    globalThis.Bun.listen = function bunListen(opts) {
+      if (!opts || typeof opts !== 'object') throw new TypeError('Bun.listen requires an options object');
+      let handlers = opts.socket || {};
+      const srv = new NetServer();
+      const listenOpts = opts.unix ? { path: opts.unix } : { host: opts.hostname || '0.0.0.0', port: opts.port ?? 0 };
+      srv.listen(listenOpts);
+      srv.on('connection', (sock) => {
+        const w = wrapBunTcpSocket(sock, handlers, opts.data);
+        if (typeof handlers.open === 'function') handlers.open(w);
+      });
+      const addr = srv.address();
+      return {
+        get hostname() { return typeof addr === 'object' && addr ? addr.address : (opts.hostname || '0.0.0.0'); },
+        get port() { return typeof addr === 'object' && addr ? addr.port : 0; },
+        get unix() { return typeof addr === 'string' ? addr : undefined; },
+        data: opts.data,
+        stop(closeActiveConnections) {
+          if (closeActiveConnections) {
+            for (const c of srv._connections) c.destroy();
+          }
+          srv.close();
+        },
+        ref() { srv.ref(); },
+        unref() { srv.unref(); },
+        reload(next) { if (next && next.socket) handlers = next.socket; },
+      };
+    };
+
+    globalThis.Bun.connect = function bunConnect(opts) {
+      return new Promise((resolve, reject) => {
+        if (!opts || typeof opts !== 'object') { reject(new TypeError('Bun.connect requires an options object')); return; }
+        const handlers = opts.socket || {};
+        const sock = new NetSocket();
+        const w = wrapBunTcpSocket(sock, handlers, opts.data);
+        let settled = false;
+        sock.once('connect', () => {
+          settled = true;
+          if (typeof handlers.open === 'function') handlers.open(w);
+          resolve(w);
+        });
+        sock.once('error', (err) => {
+          if (!settled) {
+            settled = true;
+            if (typeof handlers.connectError === 'function') handlers.connectError(w, err);
+            reject(err);
+          }
+        });
+        if (opts.unix) sock.connect({ path: opts.unix });
+        else sock.connect({ host: opts.hostname || 'localhost', port: opts.port });
+      });
+    };
+
+    globalThis.Bun.udpSocket = function bunUdpSocket(opts = {}) {
+      return new Promise((resolve, reject) => {
+        const host = opts.hostname || '0.0.0.0';
+        const isV6 = host.includes(':');
+        const sock = new DgramSocket({ type: isV6 ? 'udp6' : 'udp4', reuseAddr: true });
+        let handlers = opts.socket || {};
+        const wrapper = {
+          get address() { return sock.address(); },
+          get port() { return sock.address().port; },
+          get hostname() { return sock.address().address; },
+          get closed() { return sock._closed; },
+          send(data, port, address) {
+            const buf = toBytes(data);
+            sock.send(buf, port ?? opts.connect?.port, address ?? opts.connect?.hostname);
+            return true;
+          },
+          sendMany(packets) {
+            let count = 0;
+            for (let i = 0; i < packets.length; i += 3) {
+              sock.send(toBytes(packets[i]), packets[i + 1], packets[i + 2]);
+              count++;
+            }
+            return count;
+          },
+          close() { if (!sock._closed) sock.close(); },
+          ref() { sock.ref(); },
+          unref() { sock.unref(); },
+          reload(next) { if (next && next.socket) handlers = next.socket; },
+        };
+        sock.on('message', (buf, rinfo) => {
+          if (typeof handlers.data === 'function') handlers.data(wrapper, buf, rinfo.port, rinfo.address);
+        });
+        sock.on('error', (err) => {
+          if (typeof handlers.error === 'function') handlers.error(wrapper, err);
+        });
+        sock.once('listening', () => {
+          if (opts.connect) {
+            sock.connect(opts.connect.port, opts.connect.hostname, (err) => {
+              if (err) reject(err);
+              else resolve(wrapper);
+            });
+          } else {
+            resolve(wrapper);
+          }
+        });
+        sock.once('error', (err) => { if (!sock._bound) reject(err); });
+        sock.bind(opts.port ?? 0, host);
+      });
+    };
+  }
+};
