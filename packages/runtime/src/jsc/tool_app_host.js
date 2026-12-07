@@ -40,6 +40,8 @@
   const processPpid = globalThis.__home_app_process_ppid;
   const processExecPath = globalThis.__home_app_process_exec_path;
   const bufIndexOfNative = globalThis.__home_app_buf_index_of;
+  const bufToStringNative = globalThis.__home_app_buf_to_string;
+  const bufFromStringNative = globalThis.__home_app_buf_from_string;
   const gcRequestNative = globalThis.__home_app_gc;
   const setEventTick = globalThis.__home_app_set_event_tick;
   const fullAppMode = Boolean(globalThis.__home_app_full_mode);
@@ -56,6 +58,7 @@
     '__home_app_fs_fd_fstat', '__home_app_fs_fd_fsync', '__home_app_fs_fd_ftruncate',
     '__home_app_os_loadavg', '__home_app_os_sysinfo', '__home_app_os_network_interfaces',
     '__home_app_process_ppid', '__home_app_process_exec_path', '__home_app_buf_index_of',
+    '__home_app_buf_to_string', '__home_app_buf_from_string',
     '__home_app_gc', '__home_app_set_event_tick', '__home_app_full_mode',
   ];
   for (let i = 0; i < internalNames.length; i++) {
@@ -87,11 +90,16 @@
   const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
 
   function encodeUtf8(str) {
+    if (typeof bufFromStringNative === 'function') return bufFromStringNative(String(str), 0);
     if (encoder) return encoder.encode(str);
     return BufferCtor.from(str, 'utf8');
   }
   function decodeUtf8(bytes) {
     if (!bytes || bytes.byteLength === 0) return '';
+    if (typeof bufToStringNative === 'function') {
+      const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      return bufToStringNative(view, 0, view.byteLength, 0);
+    }
     if (decoder) return decoder.decode(bytes);
     return BufferCtor.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
   }
@@ -163,75 +171,68 @@
     const origToString = BufferCtor.prototype.toString;
     const origWrite = BufferCtor.prototype.write;
     const origIndexOf = BufferCtor.prototype.indexOf;
-    const origIncludes = BufferCtor.prototype.includes;
 
-    function normExtraEnc(enc) {
-      if (typeof enc !== 'string') return null;
-      const e = enc.toLowerCase();
-      if (e === 'ascii' || e === 'latin1' || e === 'binary') return e;
-      if (e === 'utf16le' || e === 'utf-16le' || e === 'ucs2' || e === 'ucs-2') return 'utf16le';
-      return null;
+    // enc_code: 0=utf8, 1=hex, 2=base64, 3=base64url, 4=ascii, 5=latin1/binary, 6=utf16le
+    function encToCode(enc, forgiving) {
+      if (enc === undefined || (forgiving && (typeof enc !== 'string' || enc === ''))) return 0;
+      if (typeof enc !== 'string') return -1;
+      switch (enc.toLowerCase()) {
+        case 'utf8': case 'utf-8': return 0;
+        case 'hex': return 1;
+        case 'base64': return 2;
+        case 'base64url': return 3;
+        case 'ascii': return 4;
+        case 'latin1': case 'binary': return 5;
+        case 'utf16le': case 'utf-16le': case 'ucs2': case 'ucs-2': return 6;
+        default: return -1;
+      }
     }
 
-    function encodeExtra(str, enc) {
-      if (enc === 'utf16le') {
-        const out = BufferCtor.allocUnsafe(str.length * 2);
-        for (let i = 0; i < str.length; i++) {
-          const code = str.charCodeAt(i);
-          out[i * 2] = code & 0xff;
-          out[i * 2 + 1] = (code >>> 8) & 0xff;
-        }
-        return out;
-      }
-      const out = BufferCtor.allocUnsafe(str.length);
-      for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i) & 0xff;
-      return out;
-    }
-
-    function decodeExtra(buf, enc, start, end) {
-      const s = Math.max(0, start || 0);
-      const e = Math.min(buf.byteLength, end === undefined ? buf.byteLength : end);
-      if (enc === 'utf16le') {
-        let out = '';
-        for (let i = s; i + 1 < e; i += 2) out += String.fromCharCode(buf[i] | (buf[i + 1] << 8));
-        return out;
-      }
-      const mask = enc === 'ascii' ? 0x7f : 0xff;
-      let out = '';
-      for (let i = s; i < e; i++) out += String.fromCharCode(buf[i] & mask);
-      return out;
+    function wrapAsBuffer(u8) {
+      Object.setPrototypeOf(u8, BufferCtor.prototype);
+      return u8;
     }
 
     BufferCtor.from = function from(value, encodingOrOffset, length) {
       if (typeof value === 'string') {
-        const extra = normExtraEnc(encodingOrOffset);
-        if (extra) return encodeExtra(value, extra);
+        const code = encToCode(encodingOrOffset, true);
+        if (code >= 0) return wrapAsBuffer(bufFromStringNative(value, code));
       }
       return origFrom(value, encodingOrOffset, length);
     };
 
     BufferCtor.byteLength = function byteLength(value, enc) {
       if (typeof value === 'string') {
-        const extra = normExtraEnc(enc);
-        if (extra) return extra === 'utf16le' ? value.length * 2 : value.length;
+        const code = encToCode(enc, true);
+        if (code === 4 || code === 5) return value.length;
+        if (code === 6) return value.length * 2;
+        if (code === 1) return Math.floor(value.length / 2);
+        if (code === 0) return bufFromStringNative(value, 0).byteLength;
       }
       return origByteLength(value, enc);
     };
 
     BufferCtor.prototype.toString = function toString(enc, start, end) {
-      const extra = normExtraEnc(enc);
-      if (extra) return decodeExtra(this, extra, start, end);
+      const code = encToCode(enc, false);
+      if (code >= 0) {
+        const s = start === undefined ? 0 : Math.max(0, Math.min(this.byteLength, Math.trunc(Number(start)) || 0));
+        const e = end === undefined ? this.byteLength : Math.max(0, Math.min(this.byteLength, Math.trunc(Number(end)) || 0));
+        if (e <= s) return '';
+        return bufToStringNative(this, s, e, code);
+      }
       return origToString.call(this, enc, start, end);
     };
+    BufferCtor.prototype.toLocaleString = BufferCtor.prototype.toString;
 
     BufferCtor.prototype.write = function write(str, offset, length, enc) {
       if (typeof offset === 'string') { enc = offset; offset = 0; length = this.byteLength; }
       else if (typeof length === 'string') { enc = length; length = this.byteLength - (offset || 0); }
-      const extra = normExtraEnc(enc);
-      if (extra) {
-        const off = Math.max(0, offset || 0);
-        const maxLen = Math.min(length === undefined ? this.byteLength - off : length, this.byteLength - off);
-        const bytes = encodeExtra(String(str), extra);
+      const code = encToCode(enc, true);
+      if (code >= 0) {
+        const off = Math.max(0, Math.trunc(Number(offset) || 0));
+        const maxLen = Math.min(length === undefined ? this.byteLength - off : Math.max(0, Math.trunc(Number(length) || 0)), Math.max(0, this.byteLength - off));
+        if (maxLen <= 0) return 0;
+        const bytes = bufFromStringNative(String(str), code);
         const n = Math.min(bytes.byteLength, maxLen);
         this.set(bytes.subarray(0, n), off);
         return n;

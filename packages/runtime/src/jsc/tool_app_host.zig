@@ -729,6 +729,8 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_process_ppid", processPpidNative);
         callback.registerCallback(self.ctx, global, "__home_app_process_exec_path", processExecPathNative);
         callback.registerCallback(self.ctx, global, "__home_app_buf_index_of", bufIndexOfNative);
+        callback.registerCallback(self.ctx, global, "__home_app_buf_to_string", bufToStringNative);
+        callback.registerCallback(self.ctx, global, "__home_app_buf_from_string", bufFromStringNative);
         callback.registerCallback(self.ctx, global, "__home_app_gc", gcRequestNative);
         callback.registerCallback(self.ctx, global, "__home_app_set_event_tick", setEventTickNative);
 
@@ -2265,6 +2267,216 @@ fn bufIndexOfNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
             return api.JSValueMakeNumber(cx, @floatFromInt(idx));
         }
         return api.JSValueMakeNumber(cx, -1);
+    }
+}
+
+fn hexVal(ch: u16) i32 {
+    const b = ch & 0xff;
+    if (b >= '0' and b <= '9') return @intCast(b - '0');
+    if (b >= 'A' and b <= 'F') return @intCast(b - 'A' + 10);
+    if (b >= 'a' and b <= 'f') return @intCast(b - 'a' + 10);
+    return -1;
+}
+
+/// Native O(N) Buffer.prototype.toString(enc, start, end).
+/// Avoids tool_buffer.js's O(N^2) hex-string concatenation loop which turned
+/// 100KB-500KB UTF-8/base64/hex conversions into multi-GB GC storms.
+/// enc_code: 0=utf8, 1=hex, 2=base64, 3=base64url, 4=ascii, 5=latin1/binary, 6=utf16le
+fn bufToStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 4) return makeJsString(cx, "");
+    const raw = getTypedArraySlice(cx, argv[0]) orelse return makeJsString(cx, "");
+    const start_f = api.JSValueToNumber(cx, argv[1], null);
+    const end_f = api.JSValueToNumber(cx, argv[2], null);
+    const enc_code: i32 = @intFromFloat(api.JSValueToNumber(cx, argv[3], null));
+
+    const start: usize = if (!std.math.isFinite(start_f) or start_f <= 0) 0 else @min(@as(usize, @intFromFloat(start_f)), raw.len);
+    const end: usize = if (!std.math.isFinite(end_f) or end_f <= 0) 0 else @min(@as(usize, @intFromFloat(end_f)), raw.len);
+    if (end <= start) return makeJsString(cx, "");
+    const sub = raw[start..end];
+    const allocator = std.heap.smp_allocator;
+
+    switch (enc_code) {
+        0 => {
+            // Fast path: valid UTF-8 with no embedded NUL -> direct C-string copy.
+            if (std.mem.indexOfScalar(u8, sub, 0) == null and std.unicode.utf8ValidateSlice(sub)) {
+                return makeJsString(cx, sub);
+            }
+            // Fallback: decode UTF-8 -> UTF-16 with U+FFFD replacement (handles NUL & invalid bytes).
+            var u16s: std.ArrayListUnmanaged(u16) = .empty;
+            defer u16s.deinit(allocator);
+            u16s.ensureTotalCapacity(allocator, sub.len) catch return makeJsString(cx, "");
+            var i: usize = 0;
+            while (i < sub.len) {
+                const b0 = sub[i];
+                if (b0 < 0x80) {
+                    u16s.append(allocator, b0) catch return makeJsString(cx, "");
+                    i += 1;
+                    continue;
+                }
+                const seq_len = std.unicode.utf8ByteSequenceLength(b0) catch {
+                    u16s.append(allocator, 0xFFFD) catch return makeJsString(cx, "");
+                    i += 1;
+                    continue;
+                };
+                if (i + seq_len > sub.len) {
+                    u16s.append(allocator, 0xFFFD) catch return makeJsString(cx, "");
+                    break;
+                }
+                const cp = std.unicode.utf8Decode(sub[i .. i + seq_len]) catch {
+                    u16s.append(allocator, 0xFFFD) catch return makeJsString(cx, "");
+                    i += 1;
+                    continue;
+                };
+                if (cp <= 0xFFFF) {
+                    u16s.append(allocator, @intCast(cp)) catch return makeJsString(cx, "");
+                } else {
+                    const adj = cp - 0x10000;
+                    u16s.append(allocator, @intCast(0xD800 + (adj >> 10))) catch return makeJsString(cx, "");
+                    u16s.append(allocator, @intCast(0xDC00 + (adj & 0x3FF))) catch return makeJsString(cx, "");
+                }
+                i += seq_len;
+            }
+            const js_s = api.JSStringCreateWithCharacters(u16s.items.ptr, u16s.items.len) orelse return makeJsString(cx, "");
+            defer api.JSStringRelease(js_s);
+            return api.JSValueMakeString(cx, js_s);
+        },
+        1 => {
+            const digits = "0123456789abcdef";
+            const out = allocator.allocSentinel(u8, sub.len * 2, 0) catch return makeJsString(cx, "");
+            defer allocator.free(out);
+            for (sub, 0..) |b, idx| {
+                out[idx * 2] = digits[b >> 4];
+                out[idx * 2 + 1] = digits[b & 0x0f];
+            }
+            const js_s = api.JSStringCreateWithUTF8CString(out.ptr) orelse return makeJsString(cx, "");
+            defer api.JSStringRelease(js_s);
+            return api.JSValueMakeString(cx, js_s);
+        },
+        2, 3 => {
+            const encoder = if (enc_code == 3) std.base64.url_safe_no_pad.Encoder else std.base64.standard.Encoder;
+            const enc_len = encoder.calcSize(sub.len);
+            const out = allocator.allocSentinel(u8, enc_len, 0) catch return makeJsString(cx, "");
+            defer allocator.free(out);
+            _ = encoder.encode(out[0..enc_len], sub);
+            const js_s = api.JSStringCreateWithUTF8CString(out.ptr) orelse return makeJsString(cx, "");
+            defer api.JSStringRelease(js_s);
+            return api.JSValueMakeString(cx, js_s);
+        },
+        4, 5 => {
+            const mask: u16 = if (enc_code == 4) 0x7f else 0xff;
+            const out = allocator.alloc(u16, sub.len) catch return makeJsString(cx, "");
+            defer allocator.free(out);
+            for (sub, 0..) |b, idx| out[idx] = @as(u16, b) & mask;
+            const js_s = api.JSStringCreateWithCharacters(out.ptr, out.len) orelse return makeJsString(cx, "");
+            defer api.JSStringRelease(js_s);
+            return api.JSValueMakeString(cx, js_s);
+        },
+        6 => {
+            const n_units = sub.len / 2;
+            if (n_units == 0) return makeJsString(cx, "");
+            const out = allocator.alloc(u16, n_units) catch return makeJsString(cx, "");
+            defer allocator.free(out);
+            for (0..n_units) |idx| {
+                out[idx] = @as(u16, sub[idx * 2]) | (@as(u16, sub[idx * 2 + 1]) << 8);
+            }
+            const js_s = api.JSStringCreateWithCharacters(out.ptr, out.len) orelse return makeJsString(cx, "");
+            defer api.JSStringRelease(js_s);
+            return api.JSValueMakeString(cx, js_s);
+        },
+        else => return makeJsString(cx, ""),
+    }
+}
+
+/// Native O(N) Buffer.from(str, enc).
+/// enc_code: 0=utf8, 1=hex, 2=base64, 3=base64url, 4=ascii, 5=latin1/binary, 6=utf16le
+fn bufFromStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 2) return makeJsUint8Array(cx, &.{});
+    const js_str = api.JSValueToStringCopy(cx, argv[0], null) orelse return makeJsUint8Array(cx, &.{});
+    defer api.JSStringRelease(js_str);
+    const enc_code: i32 = @intFromFloat(api.JSValueToNumber(cx, argv[1], null));
+    const len = api.JSStringGetLength(js_str);
+    if (len == 0) return makeJsUint8Array(cx, &.{});
+
+    const chars = api.JSStringGetCharactersPtr(js_str)[0..len];
+    const allocator = std.heap.smp_allocator;
+
+    switch (enc_code) {
+        0 => {
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            defer out.deinit(allocator);
+            out.ensureTotalCapacity(allocator, len) catch return makeJsUint8Array(cx, &.{});
+            var i: usize = 0;
+            while (i < len) : (i += 1) {
+                var cp: u21 = chars[i];
+                if (cp >= 0xD800 and cp <= 0xDBFF) {
+                    if (i + 1 < len and chars[i + 1] >= 0xDC00 and chars[i + 1] <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (chars[i + 1] - 0xDC00);
+                        i += 1;
+                    } else {
+                        cp = 0xFFFD;
+                    }
+                } else if (cp >= 0xDC00 and cp <= 0xDFFF) {
+                    cp = 0xFFFD;
+                }
+                var enc_buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &enc_buf) catch 0;
+                out.appendSlice(allocator, enc_buf[0..n]) catch return makeJsUint8Array(cx, &.{});
+            }
+            return makeJsUint8Array(cx, out.items);
+        },
+        1 => {
+            var out = allocator.alloc(u8, len / 2) catch return makeJsUint8Array(cx, &.{});
+            defer allocator.free(out);
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i + 1 < len) : (i += 2) {
+                const hi = hexVal(chars[i]);
+                const lo = hexVal(chars[i + 1]);
+                if (hi < 0 or lo < 0) break;
+                out[n] = @intCast((hi << 4) | lo);
+                n += 1;
+            }
+            return makeJsUint8Array(cx, out[0..n]);
+        },
+        2, 3 => {
+            var out = allocator.alloc(u8, (len * 3) / 4 + 4) catch return makeJsUint8Array(cx, &.{});
+            defer allocator.free(out);
+            var n: usize = 0;
+            var pending: u32 = 0;
+            var bits: u5 = 0;
+            for (chars) |ch| {
+                const b = ch & 0xff;
+                if (b == '=') break;
+                const digit: i32 = if (b >= 'A' and b <= 'Z') @intCast(b - 'A') else if (b >= 'a' and b <= 'z') @intCast(b - 'a' + 26) else if (b >= '0' and b <= '9') @intCast(b - '0' + 52) else if (b == '+' or b == '-') 62 else if (b == '/' or b == '_') 63 else -1;
+                if (digit < 0) continue;
+                pending = (pending << 6) | @as(u32, @intCast(digit));
+                bits += 6;
+                if (bits >= 8) {
+                    bits -= 8;
+                    out[n] = @intCast((pending >> bits) & 0xff);
+                    n += 1;
+                }
+            }
+            return makeJsUint8Array(cx, out[0..n]);
+        },
+        4, 5 => {
+            const out = allocator.alloc(u8, len) catch return makeJsUint8Array(cx, &.{});
+            defer allocator.free(out);
+            for (chars, 0..) |ch, idx| out[idx] = @intCast(ch & 0xff);
+            return makeJsUint8Array(cx, out);
+        },
+        6 => {
+            const out = allocator.alloc(u8, len * 2) catch return makeJsUint8Array(cx, &.{});
+            defer allocator.free(out);
+            for (chars, 0..) |ch, idx| {
+                out[idx * 2] = @intCast(ch & 0xff);
+                out[idx * 2 + 1] = @intCast((ch >> 8) & 0xff);
+            }
+            return makeJsUint8Array(cx, out);
+        },
+        else => return makeJsUint8Array(cx, &.{}),
     }
 }
 
