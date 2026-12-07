@@ -631,6 +631,7 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_os_network_interfaces", osNetworkInterfacesNative);
         callback.registerCallback(self.ctx, global, "__home_app_process_ppid", processPpidNative);
         callback.registerCallback(self.ctx, global, "__home_app_process_exec_path", processExecPathNative);
+        callback.registerCallback(self.ctx, global, "__home_app_buf_index_of", bufIndexOfNative);
         callback.registerCallback(self.ctx, global, "__home_app_set_event_tick", setEventTickNative);
 
         // Flag controlling whether Bun.file / Bun.spawn keep home-tool's
@@ -2010,6 +2011,38 @@ fn processExecPathNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: u
         if (n > 0) return makeJsString(cx, buf[0..@intCast(n)]);
     }
     return makeJsString(cx, "");
+}
+
+fn bufIndexOfNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 4) return api.JSValueMakeNumber(cx, -1);
+    const haystack = getTypedArraySlice(cx, argv[0]) orelse return api.JSValueMakeNumber(cx, -1);
+    const needle = getTypedArraySlice(cx, argv[1]) orelse return api.JSValueMakeNumber(cx, -1);
+    const pos_f = api.JSValueToNumber(cx, argv[2], null);
+    const reverse = api.JSValueToBoolean(cx, argv[3]);
+
+    if (needle.len == 0) {
+        const clamped: usize = if (!std.math.isFinite(pos_f) or pos_f < 0) 0 else @min(@as(usize, @intFromFloat(pos_f)), haystack.len);
+        return api.JSValueMakeNumber(cx, @floatFromInt(clamped));
+    }
+    if (needle.len > haystack.len) return api.JSValueMakeNumber(cx, -1);
+
+    if (reverse) {
+        const max_start = haystack.len - needle.len;
+        const limit: usize = if (!std.math.isFinite(pos_f)) max_start else if (pos_f < 0) return api.JSValueMakeNumber(cx, -1) else @min(@as(usize, @intFromFloat(pos_f)), max_start);
+        const end = limit + needle.len;
+        if (std.mem.lastIndexOf(u8, haystack[0..end], needle)) |idx| {
+            return api.JSValueMakeNumber(cx, @floatFromInt(idx));
+        }
+        return api.JSValueMakeNumber(cx, -1);
+    } else {
+        const start: usize = if (!std.math.isFinite(pos_f) or pos_f <= 0) 0 else @intFromFloat(pos_f);
+        if (start + needle.len > haystack.len) return api.JSValueMakeNumber(cx, -1);
+        if (std.mem.indexOfPos(u8, haystack, start, needle)) |idx| {
+            return api.JSValueMakeNumber(cx, @floatFromInt(idx));
+        }
+        return api.JSValueMakeNumber(cx, -1);
+    }
 }
 
 fn setEventTickNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {

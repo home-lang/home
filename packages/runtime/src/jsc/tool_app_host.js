@@ -35,6 +35,7 @@
   const osNetIfaces = globalThis.__home_app_os_network_interfaces;
   const processPpid = globalThis.__home_app_process_ppid;
   const processExecPath = globalThis.__home_app_process_exec_path;
+  const bufIndexOfNative = globalThis.__home_app_buf_index_of;
   const setEventTick = globalThis.__home_app_set_event_tick;
   const fullAppMode = Boolean(globalThis.__home_app_full_mode);
 
@@ -48,7 +49,7 @@
     '__home_app_fs_fd_open', '__home_app_fs_fd_pread', '__home_app_fs_fd_pwrite',
     '__home_app_fs_fd_fstat', '__home_app_fs_fd_fsync', '__home_app_fs_fd_ftruncate',
     '__home_app_os_loadavg', '__home_app_os_sysinfo', '__home_app_os_network_interfaces',
-    '__home_app_process_ppid', '__home_app_process_exec_path',
+    '__home_app_process_ppid', '__home_app_process_exec_path', '__home_app_buf_index_of',
     '__home_app_set_event_tick', '__home_app_full_mode',
   ];
   for (let i = 0; i < internalNames.length; i++) {
@@ -232,18 +233,36 @@
       return origWrite.call(this, str, offset, length, enc);
     };
 
+    function fastBufSearch(haystack, value, byteOffset, enc, reverse) {
+      if (typeof byteOffset === 'string') { enc = byteOffset; byteOffset = undefined; }
+      let needle;
+      if (typeof value === 'number') {
+        needle = new Uint8Array([value & 0xff]);
+      } else if (typeof value === 'string') {
+        needle = BufferCtor.from(value, enc || 'utf8');
+      } else if (ArrayBuffer.isView(value)) {
+        needle = value instanceof Uint8Array ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      } else {
+        return origIndexOf.call(haystack, value, byteOffset, enc);
+      }
+      let pos = byteOffset === undefined ? (reverse ? haystack.byteLength : 0) : +byteOffset;
+      if (Number.isNaN(pos)) pos = reverse ? haystack.byteLength : 0;
+      pos = Math.trunc(pos);
+      if (pos < 0) pos += haystack.byteLength;
+      if (pos < 0 && !reverse) pos = 0;
+      return bufIndexOfNative(haystack, needle, pos, reverse);
+    }
+
     BufferCtor.prototype.indexOf = function indexOf(value, byteOffset, enc) {
-      if (typeof byteOffset === 'string') { enc = byteOffset; byteOffset = 0; }
-      const extra = normExtraEnc(enc);
-      if (typeof value === 'string' && extra) return origIndexOf.call(this, encodeExtra(value, extra), byteOffset);
-      return origIndexOf.call(this, value, byteOffset, enc);
+      return fastBufSearch(this, value, byteOffset, enc, false);
+    };
+
+    BufferCtor.prototype.lastIndexOf = function lastIndexOf(value, byteOffset, enc) {
+      return fastBufSearch(this, value, byteOffset, enc, true);
     };
 
     BufferCtor.prototype.includes = function includes(value, byteOffset, enc) {
-      if (typeof byteOffset === 'string') { enc = byteOffset; byteOffset = 0; }
-      const extra = normExtraEnc(enc);
-      if (typeof value === 'string' && extra) return origIncludes.call(this, encodeExtra(value, extra), byteOffset);
-      return origIncludes.call(this, value, byteOffset, enc);
+      return fastBufSearch(this, value, byteOffset, enc, false) !== -1;
     };
   }
 
