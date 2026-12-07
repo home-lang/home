@@ -410,10 +410,14 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Parse request headers JSON: [[name, value], ...]
+    // Parse request headers JSON: [[name, value], ...].
+    // Route standard headers into `std.http.Client.Request.Headers` so Zig's
+    // HTTP client never emits duplicate `User-Agent` / `Accept-Encoding` /
+    // `Content-Type` / `Authorization` headers (which Azure/S3 reject with 400).
+    var std_headers: std.http.Client.Request.Headers = .{
+        .user_agent = .{ .override = "Home/1.0" },
+    };
     var extra_headers: std.ArrayListUnmanaged(std.http.Header) = .empty;
-    var has_user_agent = false;
-    var has_accept_encoding = false;
     if (slot.req_headers_json.len > 2) {
         if (std.json.parseFromSlice(std.json.Value, arena, slot.req_headers_json, .{})) |parsed| {
             if (parsed.value == .array) {
@@ -421,19 +425,27 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
                     if (pair != .array or pair.array.items.len < 2) continue;
                     const k = if (pair.array.items[0] == .string) pair.array.items[0].string else continue;
                     const v = if (pair.array.items[1] == .string) pair.array.items[1].string else continue;
-                    if (std.ascii.eqlIgnoreCase(k, "user-agent")) has_user_agent = true;
-                    if (std.ascii.eqlIgnoreCase(k, "accept-encoding")) has_accept_encoding = true;
-                    if (std.ascii.eqlIgnoreCase(k, "host") or std.ascii.eqlIgnoreCase(k, "content-length")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "host") or std.ascii.eqlIgnoreCase(k, "content-length") or std.ascii.eqlIgnoreCase(k, "connection")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "user-agent")) {
+                        std_headers.user_agent = .{ .override = v };
+                        continue;
+                    }
+                    if (std.ascii.eqlIgnoreCase(k, "accept-encoding")) {
+                        std_headers.accept_encoding = .{ .override = v };
+                        continue;
+                    }
+                    if (std.ascii.eqlIgnoreCase(k, "content-type")) {
+                        std_headers.content_type = .{ .override = v };
+                        continue;
+                    }
+                    if (std.ascii.eqlIgnoreCase(k, "authorization")) {
+                        std_headers.authorization = .{ .override = v };
+                        continue;
+                    }
                     try extra_headers.append(arena, .{ .name = k, .value = v });
                 }
             }
         } else |_| {}
-    }
-    if (!has_user_agent) {
-        try extra_headers.append(arena, .{ .name = "User-Agent", .value = "Home/1.0" });
-    }
-    if (!has_accept_encoding) {
-        try extra_headers.append(arena, .{ .name = "Accept-Encoding", .value = "gzip, deflate" });
     }
 
     const method = std.meta.stringToEnum(std.http.Method, slot.req_method) orelse .GET;
@@ -449,6 +461,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
 
     var req = try client.request(method, uri, .{
         .redirect_behavior = redirect_behavior,
+        .headers = std_headers,
         .extra_headers = extra_headers.items,
         .keep_alive = false,
     });
