@@ -382,15 +382,21 @@ fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
 }
 
 fn linkZigJs(b: *std.Build, m: *std.Build.Module, root: []const u8) void {
-    const archive = b.pathJoin(&.{ root, "zig-out", "lib", "libzig-js.a" });
     const io = std.Io.Threaded.global_single_threaded.io();
-    std.Io.Dir.cwd().access(io, archive, .{}) catch {
-        std.debug.panic(
-            "zig-js engine selected but {s} is missing; run `zig build` in {s} or pass -Dzig-js-root=/path/to/zig-js",
-            .{ archive, root },
-        );
+    const candidates = [_][]const u8{
+        b.pathJoin(&.{ root, "zig-out", "lib", "libzig-js.a" }),
+        b.pathJoin(&.{ root, "zig-out", "lib", "zig-js.lib" }),
     };
-    m.addObjectFile(.{ .cwd_relative = archive });
+    for (candidates) |archive| {
+        if (std.Io.Dir.cwd().access(io, archive, .{})) |_| {
+            m.addObjectFile(.{ .cwd_relative = archive });
+            return;
+        } else |_| {}
+    }
+    std.debug.panic(
+        "zig-js engine selected but libzig-js.a / zig-js.lib is missing under {s}/zig-out/lib; run `zig build` in {s} or pass -Dzig-js-root=/path/to/zig-js",
+        .{ root, root },
+    );
 }
 
 pub fn build(b: *std.Build) void {
@@ -854,9 +860,16 @@ pub fn build(b: *std.Build) void {
         // Slim standalone application runtime (`home-app`): omits Home's TS
         // compiler (`ts_driver`/`hir`/`ts_checker`) so shipped desktop and CLI
         // binaries stay compact (~4.5-5 MB) while providing concurrent HTTP/1.1,
-        // native TLS 1.3 fetch, streaming async pipes, SQLite, and POSIX I/O.
+        // native TLS 1.3 fetch, streaming async pipes, SQLite, and OS I/O.
         const tool_app_runtime_pkg = createPackage(b, "packages/runtime/src/jsc/tool_app_runtime.zig", target, optimize, zig_test_framework);
-        tool_app_runtime_pkg.addImport("tool_errno_native", tool_errno_c.createModule());
+        if (target.result.os.tag != .windows) {
+            tool_app_runtime_pkg.addImport("tool_errno_native", tool_errno_c.createModule());
+        } else {
+            tool_app_runtime_pkg.linkSystemLibrary("ws2_32", .{});
+            tool_app_runtime_pkg.linkSystemLibrary("crypt32", .{});
+            tool_app_runtime_pkg.linkSystemLibrary("bcrypt", .{});
+            tool_app_runtime_pkg.linkSystemLibrary("advapi32", .{});
+        }
         tool_app_runtime_pkg.addImport("bun", tool_compat_pkg);
         tool_app_runtime_pkg.addImport("tool_glob_matcher", tool_glob_matcher_pkg);
         tool_app_runtime_pkg.addImport("tool_markdown_parser", tool_markdown_parser_pkg);
@@ -875,9 +888,16 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("packages/runtime/src/jsc/app_main.zig"),
                 .target = target,
                 .optimize = optimize,
+                .strip = strip_executables,
                 .link_libc = true,
             }),
         });
+        if (target.result.os.tag == .windows) {
+            home_app_exe.root_module.linkSystemLibrary("ws2_32", .{});
+            home_app_exe.root_module.linkSystemLibrary("crypt32", .{});
+            home_app_exe.root_module.linkSystemLibrary("bcrypt", .{});
+            home_app_exe.root_module.linkSystemLibrary("advapi32", .{});
+        }
         home_app_exe.root_module.addImport("tool_app_runtime", tool_app_runtime_pkg);
         home_app_exe.root_module.addImport("build_options", tool_build_options_module);
         const home_app_step = b.step("home-app", "Build Home's slim standalone application runtime");

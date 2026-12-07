@@ -59,8 +59,11 @@
     assert(rd.bytesRead === 29 && head.toString('utf8') === 'Home standalone app runtime! ', 'promises.open');
 
     // 4. child_process.spawn + stdout.setEncoding('utf8')
+    const isWin = process.platform === 'win32';
+    const echoCmd = isWin ? 'cmd.exe' : '/bin/echo';
+    const echoArgs = isWin ? ['/d', '/s', '/c', 'echo home-pipe-ok'] : ['home-pipe-ok'];
     const cpOut = await new Promise((resolve, reject) => {
-      const child = cp.spawn('/bin/echo', ['home-pipe-ok']);
+      const child = cp.spawn(echoCmd, echoArgs);
       let text = '';
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', chunk => {
@@ -76,7 +79,8 @@
     assert(cpOut === 'home-pipe-ok', 'child_process.spawn');
 
     // 5. Bun.spawn streaming stdout + Response(stream)
-    const proc = Bun.spawn(['/bin/echo', 'bun-stream-ok'], { stdout: 'pipe' });
+    const bunEchoCmd = isWin ? ['cmd.exe', '/d', '/s', '/c', 'echo bun-stream-ok'] : ['/bin/echo', 'bun-stream-ok'];
+    const proc = Bun.spawn(bunEchoCmd, { stdout: 'pipe' });
     const bunOut = (await new Response(proc.stdout).text()).trim();
     assert(bunOut === 'bun-stream-ok' && (await proc.exited) === 0, 'Bun.spawn');
 
@@ -109,7 +113,8 @@
     }
 
     // 7. Pipe stream cancel() + Bun.gc() quiescent hook
-    const sleeper = Bun.spawn(['/bin/sleep', '30'], { stdout: 'pipe', stderr: 'pipe', stdin: 'pipe' });
+    const sleepCmd = isWin ? ['cmd.exe', '/d', '/s', '/c', 'ping -n 30 127.0.0.1'] : ['/bin/sleep', '30'];
+    const sleeper = Bun.spawn(sleepCmd, { stdout: 'pipe', stderr: 'pipe', stdin: 'pipe' });
     sleeper.kill('SIGKILL');
     await sleeper.stdout.cancel();
     await sleeper.stderr.cancel();
@@ -121,10 +126,12 @@
     // 8. OS & process primitives + fs.promises.lstat + symlink/readlink
     const ls = await fsp.lstat(tmpFile);
     assert(ls.isFile() && ls.size === payload.byteLength, 'fs.promises.lstat');
-    const linkPath = tmpFile + '.lnk';
-    fs.symlinkSync(tmpFile, linkPath);
-    assert(fs.readlinkSync(linkPath) === tmpFile, 'symlinkSync/readlinkSync');
-    fs.unlinkSync(linkPath);
+    if (!isWin) {
+      const linkPath = tmpFile + '.lnk';
+      fs.symlinkSync(tmpFile, linkPath);
+      assert(fs.readlinkSync(linkPath) === tmpFile, 'symlinkSync/readlinkSync');
+      fs.unlinkSync(linkPath);
+    }
     assert(os.totalmem() > 0 && os.freemem() > 0 && os.freemem() <= os.totalmem(), 'os.freemem <= os.totalmem');
     assert(os.loadavg().length === 3, 'os.loadavg');
     assert(Object.keys(os.networkInterfaces()).length > 0, 'os.networkInterfaces');

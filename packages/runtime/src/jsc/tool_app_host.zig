@@ -1198,9 +1198,16 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     if (file_path_z) |fp| {
         file_fd = c.open(fp.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
         if (file_fd >= 0) {
-            var st: c.Stat = undefined;
-            if (c.fstat(file_fd, &st) == 0 and st.size >= 0) {
-                body_len = @intCast(st.size);
+            if (comptime builtin.os.tag == .linux) {
+                var stx: std.os.linux.Statx = undefined;
+                if (c.statx(file_fd, "", c.AT.EMPTY_PATH, .{ .SIZE = true }, &stx) == 0) {
+                    body_len = stx.size;
+                }
+            } else {
+                var st: c.Stat = undefined;
+                if (c.fstat(file_fd, &st) == 0 and st.size >= 0) {
+                    body_len = @intCast(st.size);
+                }
             }
         } else {
             _ = writeAllFd(conn.fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
@@ -2075,23 +2082,42 @@ fn fsFdFstatNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
     const cx = ctx orelse return null;
     if (argc < 1) return api.JSValueMakeNull(cx);
     const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
-    var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) != 0) return api.JSValueMakeNull(cx);
     const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
-    setObjProp(cx, obj, "size", api.JSValueMakeNumber(cx, @floatFromInt(@max(0, st.size))));
-    setObjProp(cx, obj, "mode", api.JSValueMakeNumber(cx, @floatFromInt(st.mode)));
-    setObjProp(cx, obj, "ino", api.JSValueMakeNumber(cx, @floatFromInt(st.ino)));
-    setObjProp(cx, obj, "uid", api.JSValueMakeNumber(cx, @floatFromInt(st.uid)));
-    setObjProp(cx, obj, "gid", api.JSValueMakeNumber(cx, @floatFromInt(st.gid)));
-    const mtime_ts = st.mtime();
-    const mtime_ms = @as(f64, @floatFromInt(mtime_ts.sec)) * 1000.0 + @as(f64, @floatFromInt(mtime_ts.nsec)) / 1_000_000.0;
-    setObjProp(cx, obj, "mtimeMs", api.JSValueMakeNumber(cx, mtime_ms));
-    const is_file = (st.mode & c.S.IFMT) == c.S.IFREG;
-    const is_dir = (st.mode & c.S.IFMT) == c.S.IFDIR;
-    const is_link = (st.mode & c.S.IFMT) == c.S.IFLNK;
-    setObjProp(cx, obj, "isFile", api.JSValueMakeBoolean(cx, is_file));
-    setObjProp(cx, obj, "isDir", api.JSValueMakeBoolean(cx, is_dir));
-    setObjProp(cx, obj, "isLink", api.JSValueMakeBoolean(cx, is_link));
+    if (comptime builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const fields: std.os.linux.STATX = .{ .TYPE = true, .MODE = true, .INO = true, .UID = true, .GID = true, .SIZE = true, .MTIME = true };
+        if (c.statx(fd, "", c.AT.EMPTY_PATH, fields, &stx) != 0) return api.JSValueMakeNull(cx);
+        setObjProp(cx, obj, "size", api.JSValueMakeNumber(cx, @floatFromInt(stx.size)));
+        setObjProp(cx, obj, "mode", api.JSValueMakeNumber(cx, @floatFromInt(stx.mode)));
+        setObjProp(cx, obj, "ino", api.JSValueMakeNumber(cx, @floatFromInt(stx.ino)));
+        setObjProp(cx, obj, "uid", api.JSValueMakeNumber(cx, @floatFromInt(stx.uid)));
+        setObjProp(cx, obj, "gid", api.JSValueMakeNumber(cx, @floatFromInt(stx.gid)));
+        const mtime_ms = @as(f64, @floatFromInt(stx.mtime.sec)) * 1000.0 + @as(f64, @floatFromInt(stx.mtime.nsec)) / 1_000_000.0;
+        setObjProp(cx, obj, "mtimeMs", api.JSValueMakeNumber(cx, mtime_ms));
+        const is_file = (stx.mode & c.S.IFMT) == c.S.IFREG;
+        const is_dir = (stx.mode & c.S.IFMT) == c.S.IFDIR;
+        const is_link = (stx.mode & c.S.IFMT) == c.S.IFLNK;
+        setObjProp(cx, obj, "isFile", api.JSValueMakeBoolean(cx, is_file));
+        setObjProp(cx, obj, "isDir", api.JSValueMakeBoolean(cx, is_dir));
+        setObjProp(cx, obj, "isLink", api.JSValueMakeBoolean(cx, is_link));
+    } else {
+        var st: c.Stat = undefined;
+        if (c.fstat(fd, &st) != 0) return api.JSValueMakeNull(cx);
+        setObjProp(cx, obj, "size", api.JSValueMakeNumber(cx, @floatFromInt(@max(0, st.size))));
+        setObjProp(cx, obj, "mode", api.JSValueMakeNumber(cx, @floatFromInt(st.mode)));
+        setObjProp(cx, obj, "ino", api.JSValueMakeNumber(cx, @floatFromInt(st.ino)));
+        setObjProp(cx, obj, "uid", api.JSValueMakeNumber(cx, @floatFromInt(st.uid)));
+        setObjProp(cx, obj, "gid", api.JSValueMakeNumber(cx, @floatFromInt(st.gid)));
+        const mtime_ts = st.mtime();
+        const mtime_ms = @as(f64, @floatFromInt(mtime_ts.sec)) * 1000.0 + @as(f64, @floatFromInt(mtime_ts.nsec)) / 1_000_000.0;
+        setObjProp(cx, obj, "mtimeMs", api.JSValueMakeNumber(cx, mtime_ms));
+        const is_file = (st.mode & c.S.IFMT) == c.S.IFREG;
+        const is_dir = (st.mode & c.S.IFMT) == c.S.IFDIR;
+        const is_link = (st.mode & c.S.IFMT) == c.S.IFLNK;
+        setObjProp(cx, obj, "isFile", api.JSValueMakeBoolean(cx, is_file));
+        setObjProp(cx, obj, "isDir", api.JSValueMakeBoolean(cx, is_dir));
+        setObjProp(cx, obj, "isLink", api.JSValueMakeBoolean(cx, is_link));
+    }
     return @ptrCast(obj);
 }
 
@@ -2157,6 +2183,53 @@ fn osSysinfoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, 
         if (_darwin_ns.sysctlbyname("kern.version", &ver_buf, &vlen, null, 0) == 0) {
             const full = std.mem.sliceTo(&ver_buf, 0);
             version_str = if (std.mem.indexOfScalar(u8, full, '\n')) |nl| full[0..nl] else full;
+        }
+    } else if (comptime builtin.os.tag == .linux) {
+        // Parse /proc/meminfo for MemTotal and MemAvailable (fallback MemFree).
+        const mfd = c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
+        if (mfd >= 0) {
+            defer _ = c.close(mfd);
+            var mbuf: [4096]u8 = undefined;
+            const mn = c.read(mfd, &mbuf, mbuf.len);
+            if (mn > 0) {
+                var mem_free_kb: u64 = 0;
+                var mem_avail_kb: u64 = 0;
+                var lines = std.mem.splitScalar(u8, mbuf[0..@intCast(mn)], '\n');
+                while (lines.next()) |line| {
+                    if (std.mem.startsWith(u8, line, "MemTotal:")) {
+                        var it = std.mem.tokenizeAny(u8, line["MemTotal:".len..], " \t");
+                        if (it.next()) |tok| totalmem = (std.fmt.parseInt(u64, tok, 10) catch 0) * 1024;
+                    } else if (std.mem.startsWith(u8, line, "MemAvailable:")) {
+                        var it = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
+                        if (it.next()) |tok| mem_avail_kb = std.fmt.parseInt(u64, tok, 10) catch 0;
+                    } else if (std.mem.startsWith(u8, line, "MemFree:")) {
+                        var it = std.mem.tokenizeAny(u8, line["MemFree:".len..], " \t");
+                        if (it.next()) |tok| mem_free_kb = std.fmt.parseInt(u64, tok, 10) catch 0;
+                    }
+                }
+                freemem = (if (mem_avail_kb > 0) mem_avail_kb else mem_free_kb) * 1024;
+            }
+        }
+        // Parse /proc/uptime ("<seconds>.<centis> <idle>\n").
+        const ufd = c.open("/proc/uptime", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
+        if (ufd >= 0) {
+            defer _ = c.close(ufd);
+            var ubuf: [128]u8 = undefined;
+            const un = c.read(ufd, &ubuf, ubuf.len);
+            if (un > 0) {
+                var it = std.mem.tokenizeAny(u8, ubuf[0..@intCast(un)], " \t\r\n");
+                if (it.next()) |tok| uptime = std.fmt.parseFloat(f64, tok) catch 0;
+            }
+        }
+        // Read /proc/version first line.
+        const vfd = c.open("/proc/version", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
+        if (vfd >= 0) {
+            defer _ = c.close(vfd);
+            const vn = c.read(vfd, &ver_buf, ver_buf.len - 1);
+            if (vn > 0) {
+                const raw = ver_buf[0..@intCast(vn)];
+                version_str = std.mem.trimEnd(u8, raw, "\r\n");
+            }
         }
     }
 

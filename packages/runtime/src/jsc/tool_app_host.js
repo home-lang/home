@@ -66,6 +66,11 @@
   }
 
   const builtins = globalThis.__home_tool_builtins || {};
+  const urlBuilt = builtins['node:url'] || builtins.url;
+  if (urlBuilt) {
+    if (typeof globalThis.URL !== 'function' && typeof urlBuilt.URL === 'function') globalThis.URL = urlBuilt.URL;
+    if (typeof globalThis.URLSearchParams !== 'function' && typeof urlBuilt.URLSearchParams === 'function') globalThis.URLSearchParams = urlBuilt.URLSearchParams;
+  }
   const fs = builtins['node:fs'] || builtins.fs;
   const fsPromises = builtins['node:fs/promises'] || builtins['fs/promises'];
   const pathMod = builtins['node:path'] || builtins.path;
