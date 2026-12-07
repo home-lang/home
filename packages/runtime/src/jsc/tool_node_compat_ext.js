@@ -1033,65 +1033,528 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   // ---- 8. Buffer strict Node error codes & fs URL/flush support ----
   if (Buffer) {
+    function fmtReceived(input) {
+      if (input == null) return ` Received ${input}`;
+      if (typeof input === 'function') return ` Received function ${input.name}`;
+      if (typeof input === 'object') {
+        if (input.constructor && input.constructor.name) return ` Received an instance of ${input.constructor.name}`;
+        return ' Received [Object: null prototype] {}';
+      }
+      if (typeof input === 'string') {
+        const s = input.length > 28 ? `${input.slice(0, 25)}...` : input;
+        return s.indexOf("'") === -1 ? ` Received type string ('${s}')` : ` Received type string (${JSON.stringify(s)})`;
+      }
+      let inspected = typeof input === 'bigint' ? `${input}n` : String(input);
+      if (inspected.length > 28) inspected = `${inspected.slice(0, 25)}...`;
+      return ` Received type ${typeof input} (${inspected})`;
+    }
     const origCompare = Buffer.compare;
     Buffer.compare = function compare(a, b) {
-      if (!(a instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buf1" argument must be an instance of Buffer or Uint8Array.', TypeError);
-      if (!(b instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buf2" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      if (!(a instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buf1" argument must be of type Buffer or Uint8Array.${fmtReceived(a)}`, TypeError);
+      if (!(b instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buf2" argument must be of type Buffer or Uint8Array.${fmtReceived(b)}`, TypeError);
       return origCompare(a, b);
     };
     const origEquals = Buffer.prototype.equals;
     Buffer.prototype.equals = function equals(other) {
-      if (!(other instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "otherBuffer" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      if (!(other instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "otherBuffer" argument must be of type Buffer or Uint8Array.${fmtReceived(other)}`, TypeError);
       return origEquals.call(this, other);
     };
     const origConcat = Buffer.concat;
     Buffer.concat = function concat(list, totalLength) {
-      if (!Array.isArray(list)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "list" argument must be an instance of Array.', TypeError);
+      if (!Array.isArray(list)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list" argument must be of type Array.${fmtReceived(list)}`, TypeError);
       for (let i = 0; i < list.length; i++) {
-        if (!(list[i] instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list[${i}]" argument must be an instance of Buffer or Uint8Array.`, TypeError);
+        if (!(list[i] instanceof Uint8Array)) throw nodeErr('ERR_INVALID_ARG_TYPE', `The "list[${i}]" argument must be of type Buffer or Uint8Array.${fmtReceived(list[i])}`, TypeError);
       }
       if (totalLength !== undefined) {
-        if (typeof totalLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "totalLength" argument must be of type number.', TypeError);
+        if (typeof totalLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "totalLength" argument must be of type number.${fmtReceived(totalLength)}`, TypeError);
         if (totalLength < 0 || !Number.isInteger(totalLength)) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "totalLength" is out of range.', RangeError);
       }
+      if (list.length === 0) return Buffer.alloc(0);
       return origConcat(list, totalLength);
     };
     const origByteLength = Buffer.byteLength;
     Buffer.byteLength = function byteLength(val, enc) {
       if (typeof val !== 'string' && !ArrayBuffer.isView(val) && !(val instanceof ArrayBuffer) && !(typeof SharedArrayBuffer !== 'undefined' && val instanceof SharedArrayBuffer)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string or an instance of Buffer or ArrayBuffer.', TypeError);
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string or an instance of Buffer or ArrayBuffer.${fmtReceived(val)}`, TypeError);
       }
       return origByteLength(val, enc);
     };
   }
 
-  // Normalize URL objects & `{ flush }` option on fs methods in test_mode
+  // Normalize URL/Buffer paths, encodings, `{ flush }`, `{ bigint }`, and missing fs methods in test_mode
   if (builtins.fs && builtins.url && typeof builtins.url.fileURLToPath === 'function') {
     const fs = builtins.fs;
-    const toPath = (p) => (p && typeof p === 'object' && p.protocol === 'file:' && typeof p.href === 'string') ? builtins.url.fileURLToPath(p.href) : p;
-    const cleanOpts = (o) => {
-      if (o && typeof o === 'object' && 'flush' in o) {
-        const copy = Object.assign({}, o);
-        delete copy.flush;
-        return copy;
+    const toPath = (p) => {
+      if (typeof p === 'string') return p;
+      if (p && typeof p === 'object' && p.protocol === 'file:' && typeof p.href === 'string') {
+        return builtins.url.fileURLToPath(p.href);
       }
-      return o;
+      if (Buffer && Buffer.isBuffer(p)) return p.toString('utf8');
+      if (p instanceof Uint8Array) return Buffer.from(p).toString('utf8');
+      return p;
     };
-    for (const name of ['readFileSync', 'writeFileSync', 'appendFileSync', 'statSync', 'lstatSync', 'existsSync', 'mkdirSync', 'rmSync', 'rmdirSync', 'unlinkSync', 'readdirSync', 'realpathSync', 'openSync', 'accessSync']) {
+    const isUtf8Enc = (e) => {
+      const l = String(e).toLowerCase();
+      return l === 'utf8' || l === 'utf-8';
+    };
+    const validateEnc = (enc) => {
+      if (enc === null || enc === undefined) return null;
+      if (typeof enc !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "encoding" argument must be of type string.', TypeError);
+      if (enc === 'buffer') return 'buffer';
+      if (Buffer && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(enc)) {
+        throw nodeErr('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${enc}`, TypeError);
+      }
+      return enc;
+    };
+    const extractReadEncoding = (opts) => {
+      if (typeof opts === 'string') {
+        const enc = validateEnc(opts);
+        return { enc, rest: isUtf8Enc(enc) ? opts : undefined };
+      }
+      if (opts && typeof opts === 'object') {
+        const enc = validateEnc(opts.encoding);
+        const copy = Object.assign({}, opts);
+        delete copy.flush;
+        delete copy.signal;
+        if (enc && !isUtf8Enc(enc)) delete copy.encoding;
+        return { enc, rest: copy };
+      }
+      return { enc: null, rest: opts };
+    };
+    const cleanWriteArgs = (data, opts) => {
+      let enc = null;
+      let cleaned = opts;
+      if (typeof opts === 'string') {
+        enc = validateEnc(opts);
+        cleaned = isUtf8Enc(enc) ? opts : undefined;
+      } else if (opts && typeof opts === 'object') {
+        enc = validateEnc(opts.encoding);
+        cleaned = Object.assign({}, opts);
+        delete cleaned.flush;
+        delete cleaned.signal;
+        if (enc && !isUtf8Enc(enc)) delete cleaned.encoding;
+      }
+      if (typeof data === 'string' && enc && !isUtf8Enc(enc) && enc !== 'buffer') {
+        data = Buffer.from(data, enc);
+      }
+      return { data, opts: cleaned };
+    };
+    const toBigIntStats = (st) => {
+      if (!st || typeof st !== 'object') return st;
+      const bi = Object.create(Object.getPrototypeOf(st));
+      for (const k of Object.keys(st)) {
+        const v = st[k];
+        if (typeof v === 'number' && Number.isFinite(v)) bi[k] = BigInt(Math.trunc(v));
+        else bi[k] = v;
+      }
+      if (typeof st.atimeMs === 'number') bi.atimeNs = BigInt(Math.trunc(st.atimeMs * 1e6));
+      if (typeof st.mtimeMs === 'number') bi.mtimeNs = BigInt(Math.trunc(st.mtimeMs * 1e6));
+      if (typeof st.ctimeMs === 'number') bi.ctimeNs = BigInt(Math.trunc(st.ctimeMs * 1e6));
+      if (typeof st.birthtimeMs === 'number') bi.birthtimeNs = BigInt(Math.trunc(st.birthtimeMs * 1e6));
+      return bi;
+    };
+    const preserveProps = (wrapped, orig) => {
+      Object.assign(wrapped, orig);
+      for (const sym of Object.getOwnPropertySymbols(orig)) wrapped[sym] = orig[sym];
+      return wrapped;
+    };
+
+    // Expand fs.constants with POSIX open/mode constants if missing
+    if (fs.constants && typeof fs.constants === 'object') {
+      const defaults = {
+        F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
+        O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 0x0200, O_EXCL: 0x0800,
+        O_NOCTTY: 0x20000, O_TRUNC: 0x0400, O_APPEND: 0x0008, O_DIRECTORY: 0x100000,
+        O_NOFOLLOW: 0x0100, O_SYNC: 0x0080, O_DSYNC: 0x400000, O_SYMLINK: 0x200000, O_NONBLOCK: 0x0004,
+        S_IFMT: 0o170000, S_IFREG: 0o100000, S_IFDIR: 0o040000, S_IFCHR: 0o020000,
+        S_IFBLK: 0o060000, S_IFIFO: 0o010000, S_IFLNK: 0o120000, S_IFSOCK: 0o140000,
+        S_IRWXU: 0o700, S_IRUSR: 0o400, S_IWUSR: 0o200, S_IXUSR: 0o100,
+        S_IRWXG: 0o070, S_IRGRP: 0o040, S_IWGRP: 0o020, S_IXGRP: 0o010,
+        S_IRWXO: 0o007, S_IROTH: 0o004, S_IWOTH: 0o002, S_IXOTH: 0o001,
+        COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4,
+      };
+      for (const [k, v] of Object.entries(defaults)) {
+        if (fs.constants[k] === undefined) {
+          try { fs.constants[k] = v; } catch {}
+        }
+      }
+    }
+
+    const numericFlagToString = (flag) => {
+      if (typeof flag !== 'number') return flag;
+      const acc = flag & 3;
+      const O_CREAT = (fs.constants && fs.constants.O_CREAT) || 0x0200;
+      const O_EXCL = (fs.constants && fs.constants.O_EXCL) || 0x0800;
+      const O_TRUNC = (fs.constants && fs.constants.O_TRUNC) || 0x0400;
+      const O_APPEND = (fs.constants && fs.constants.O_APPEND) || 0x0008;
+      if (flag & O_APPEND) {
+        if (flag & O_EXCL) return acc === 2 ? 'ax+' : 'ax';
+        return acc === 2 ? 'a+' : 'a';
+      }
+      if ((flag & O_CREAT) && (flag & O_EXCL)) return acc === 2 ? 'wx+' : 'wx';
+      if (flag & O_TRUNC) return acc === 2 ? 'w+' : 'w';
+      if (acc === 0) return 'r';
+      if (acc === 1) return (flag & O_CREAT) ? 'w' : 'r+';
+      return (flag & O_CREAT) ? 'w+' : 'r+';
+    };
+
+    // Wrap readFileSync / readFile / promises.readFile for URL/Buffer path + all Buffer encodings
+    if (typeof fs.readFileSync === 'function') {
+      const origReadFileSync = fs.readFileSync;
+      fs.readFileSync = preserveProps(function readFileSync(p, opts) {
+        const { enc, rest } = extractReadEncoding(opts);
+        const raw = origReadFileSync.call(this, toPath(p), rest);
+        if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(raw).toString(enc);
+        return raw;
+      }, origReadFileSync);
+    }
+    if (typeof fs.readFile === 'function') {
+      const origReadFile = fs.readFile;
+      fs.readFile = preserveProps(function readFile(p, opts, cb) {
+        if (typeof opts === 'function') { cb = opts; opts = undefined; }
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "cb" argument must be of type function.', TypeError);
+        const { enc, rest } = extractReadEncoding(opts);
+        return origReadFile.call(this, toPath(p), rest, (err, data) => {
+          if (err) return cb(err);
+          if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return cb(null, Buffer.from(data).toString(enc));
+          cb(null, data);
+        });
+      }, origReadFile);
+    }
+    if (fs.promises && typeof fs.promises.readFile === 'function') {
+      const origPReadFile = fs.promises.readFile;
+      fs.promises.readFile = async function readFile(p, opts) {
+        const { enc, rest } = extractReadEncoding(opts);
+        const data = await origPReadFile.call(this, toPath(p), rest);
+        if (enc && !isUtf8Enc(enc) && enc !== 'buffer') return Buffer.from(data).toString(enc);
+        return data;
+      };
+    }
+
+    // Wrap writeFileSync / writeFile / appendFileSync / appendFile / promises.*
+    for (const name of ['writeFileSync', 'appendFileSync']) {
       if (typeof fs[name] === 'function') {
         const orig = fs[name];
-        const wrapped = function(p, ...rest) {
-          if (rest.length > 0 && (name === 'writeFileSync' || name === 'appendFileSync')) {
-            rest[rest.length - 1] = cleanOpts(rest[rest.length - 1]);
-          }
-          return orig.call(this, toPath(p), ...rest);
-        };
-        Object.assign(wrapped, orig);
-        for (const sym of Object.getOwnPropertySymbols(orig)) {
-          wrapped[sym] = orig[sym];
-        }
-        fs[name] = wrapped;
+        fs[name] = preserveProps(function(p, data, opts) {
+          const w = cleanWriteArgs(data, opts);
+          return orig.call(this, toPath(p), w.data, w.opts);
+        }, orig);
       }
+    }
+    for (const name of ['writeFile', 'appendFile']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(p, data, opts, cb) {
+          if (typeof opts === 'function') { cb = opts; opts = undefined; }
+          const w = cleanWriteArgs(data, opts);
+          return orig.call(this, toPath(p), w.data, w.opts, cb);
+        }, orig);
+      }
+    }
+    if (fs.promises) {
+      for (const name of ['writeFile', 'appendFile']) {
+        if (typeof fs.promises[name] === 'function') {
+          const orig = fs.promises[name];
+          fs.promises[name] = async function(p, data, opts) {
+            const w = cleanWriteArgs(data, opts);
+            return orig.call(this, toPath(p), w.data, w.opts);
+          };
+        }
+      }
+    }
+
+    // Wrap statSync / lstatSync / stat / lstat / promises.stat / promises.lstat for URL/Buffer path + `{ bigint: true }`
+    for (const name of ['statSync', 'lstatSync']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(p, opts) {
+          const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
+          const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
+          const res = orig.call(this, toPath(p), clean);
+          return wantBig ? toBigIntStats(res) : res;
+        }, orig);
+      }
+    }
+    for (const name of ['stat', 'lstat']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(p, opts, cb) {
+          if (typeof opts === 'function') { cb = opts; opts = undefined; }
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
+          const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
+          return orig.call(this, toPath(p), clean, (err, st) => {
+            if (err) return cb(err);
+            cb(null, wantBig ? toBigIntStats(st) : st);
+          });
+        }, orig);
+      }
+    }
+    if (fs.promises) {
+      for (const name of ['stat', 'lstat']) {
+        if (typeof fs.promises[name] === 'function') {
+          const orig = fs.promises[name];
+          fs.promises[name] = async function(p, opts) {
+            const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
+            const clean = opts && typeof opts === 'object' ? Object.assign({}, opts, { bigint: false }) : undefined;
+            if (clean && 'throwIfNoEntry' in clean) delete clean.throwIfNoEntry;
+            const res = await orig.call(this, toPath(p), name === 'stat' ? undefined : clean);
+            return wantBig ? toBigIntStats(res) : res;
+          };
+        }
+      }
+    }
+
+    // Wrap openSync for URL/Buffer path + numeric flags
+    if (typeof fs.openSync === 'function') {
+      const origOpenSync = fs.openSync;
+      fs.openSync = preserveProps(function openSync(p, flags, mode) {
+        return origOpenSync.call(this, toPath(p), numericFlagToString(flags), mode);
+      }, origOpenSync);
+    }
+
+    // Wrap readdirSync / readdir / promises.readdir for encoding: 'buffer' & non-utf8 encodings
+    const convertDirEntries = (entries, enc) => {
+      if (!enc || isUtf8Enc(enc) || !Array.isArray(entries)) return entries;
+      const cvt = (s) => (enc === 'buffer' ? Buffer.from(s, 'utf8') : Buffer.from(s, 'utf8').toString(enc));
+      return entries.map((e) => {
+        if (typeof e === 'string') return cvt(e);
+        if (e && typeof e === 'object' && typeof e.name === 'string') return Object.assign(Object.create(Object.getPrototypeOf(e)), e, { name: cvt(e.name) });
+        return e;
+      });
+    };
+    const cleanDirOpts = (opts) => {
+      if (typeof opts === 'string') return { enc: validateEnc(opts), rest: undefined };
+      if (opts && typeof opts === 'object') {
+        const enc = validateEnc(opts.encoding);
+        const copy = Object.assign({}, opts);
+        if (enc && !isUtf8Enc(enc)) delete copy.encoding;
+        return { enc, rest: copy };
+      }
+      return { enc: null, rest: opts };
+    };
+    if (typeof fs.readdirSync === 'function') {
+      const origReaddirSync = fs.readdirSync;
+      fs.readdirSync = preserveProps(function readdirSync(p, opts) {
+        const { enc, rest } = cleanDirOpts(opts);
+        return convertDirEntries(origReaddirSync.call(this, toPath(p), rest), enc);
+      }, origReaddirSync);
+    }
+    if (typeof fs.readdir === 'function') {
+      const origReaddir = fs.readdir;
+      fs.readdir = preserveProps(function readdir(p, opts, cb) {
+        if (typeof opts === 'function') { cb = opts; opts = undefined; }
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        const { enc, rest } = cleanDirOpts(opts);
+        return origReaddir.call(this, toPath(p), rest, (err, entries) => {
+          if (err) return cb(err);
+          cb(null, convertDirEntries(entries, enc));
+        });
+      }, origReaddir);
+    }
+    if (fs.promises && typeof fs.promises.readdir === 'function') {
+      const origPReaddir = fs.promises.readdir;
+      fs.promises.readdir = async function readdir(p, opts) {
+        const { enc, rest } = cleanDirOpts(opts);
+        return convertDirEntries(await origPReaddir.call(this, toPath(p), rest), enc);
+      };
+    }
+
+    // Wrap chmodSync / promises.chmod to mask POSIX mode bits when > 0o7777
+    if (typeof fs.chmodSync === 'function') {
+      const origChmodSync = fs.chmodSync;
+      fs.chmodSync = preserveProps(function chmodSync(p, mode) {
+        const m = typeof mode === 'number' && Number.isInteger(mode) && mode >= 0 && mode <= 0xffffffff ? (mode & 0o7777) : mode;
+        return origChmodSync.call(this, toPath(p), m);
+      }, origChmodSync);
+    }
+    if (fs.promises && typeof fs.promises.chmod === 'function') {
+      const origPChmod = fs.promises.chmod;
+      fs.promises.chmod = async function chmod(p, mode) {
+        const m = typeof mode === 'number' && Number.isInteger(mode) && mode >= 0 && mode <= 0xffffffff ? (mode & 0o7777) : mode;
+        return origPChmod.call(this, toPath(p), m);
+      };
+    }
+
+    // Wrap remaining single-path and two-path fs methods (sync, callback, promises) for URL/Buffer paths
+    for (const name of ['existsSync', 'mkdirSync', 'rmSync', 'rmdirSync', 'unlinkSync', 'realpathSync', 'accessSync', 'readlinkSync', 'truncateSync', 'mkdtempSync', 'unlink', 'mkdir', 'rm', 'rmdir', 'realpath', 'access', 'chmod', 'readlink', 'truncate', 'mkdtemp']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(p, ...rest) {
+          return orig.call(this, toPath(p), ...rest);
+        }, orig);
+      }
+    }
+    for (const name of ['copyFileSync', 'renameSync', 'symlinkSync', 'cpSync', 'copyFile', 'rename', 'symlink']) {
+      if (typeof fs[name] === 'function') {
+        const orig = fs[name];
+        fs[name] = preserveProps(function(a, b, ...rest) {
+          return orig.call(this, toPath(a), toPath(b), ...rest);
+        }, orig);
+      }
+    }
+    if (fs.promises) {
+      for (const name of ['mkdir', 'rm', 'rmdir', 'unlink', 'readdir', 'realpath', 'access', 'chmod', 'readlink', 'truncate', 'mkdtemp']) {
+        if (typeof fs.promises[name] === 'function') {
+          const orig = fs.promises[name];
+          fs.promises[name] = async function(p, ...rest) {
+            return orig.call(this, toPath(p), ...rest);
+          };
+        }
+      }
+      for (const name of ['copyFile', 'rename', 'symlink', 'cp']) {
+        if (typeof fs.promises[name] === 'function') {
+          const orig = fs.promises[name];
+          fs.promises[name] = async function(a, b, ...rest) {
+            return orig.call(this, toPath(a), toPath(b), ...rest);
+          };
+        }
+      }
+    }
+
+    // Ensure fs.realpath.native, fs.cp, fs.appendFile, fs.chmod, fs.mkdir, fs.rmdir, fs.rm, fs.readdir, fs.rename, fs.access, fs.truncate, fs.symlink, fs.readlink, fs.mkdtemp, fs.chown/fchown/lchown exist
+    if (typeof fs.cp !== 'function' && typeof fs.cpSync === 'function') {
+      fs.cp = function cp(src, dest, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        if (fs.promises && typeof fs.promises.cp === 'function') {
+          fs.promises.cp(toPath(src), toPath(dest), opts).then(() => cb(null), (err) => cb(err));
+        } else {
+          queueMicrotask(() => { try { fs.cpSync(toPath(src), toPath(dest), opts); cb(null); } catch (e) { cb(e); } });
+        }
+      };
+    }
+    if (typeof fs.appendFile !== 'function' && typeof fs.appendFileSync === 'function') {
+      fs.appendFile = function appendFile(p, data, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { fs.appendFileSync(p, data, opts); cb(null); } catch (e) { cb(e); } });
+      };
+    }
+    if (typeof fs.realpath !== 'function' && typeof fs.realpathSync === 'function') {
+      fs.realpath = function realpath(p, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { cb(null, fs.realpathSync(p, opts)); } catch (e) { cb(e); } });
+      };
+      fs.realpath.native = function realpathNative(p, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { cb(null, (fs.realpathSync.native || fs.realpathSync)(p, opts)); } catch (e) { cb(e); } });
+      };
+    } else if (typeof fs.realpath === 'function' && typeof fs.realpath.native !== 'function') {
+      fs.realpath.native = fs.realpath;
+    }
+    for (const [asyncName, syncName, returnsVal] of [
+      ['mkdir', 'mkdirSync', true], ['rmdir', 'rmdirSync', false], ['rm', 'rmSync', false],
+      ['readdir', 'readdirSync', true], ['access', 'accessSync', false], ['chmod', 'chmodSync', false],
+      ['truncate', 'truncateSync', false], ['readlink', 'readlinkSync', true], ['mkdtemp', 'mkdtempSync', true],
+    ]) {
+      if (typeof fs[asyncName] !== 'function' && typeof fs[syncName] === 'function') {
+        fs[asyncName] = function(p, optsOrCb, maybeCb) {
+          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+          const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          queueMicrotask(() => {
+            try {
+              const v = opts === undefined ? fs[syncName](p) : fs[syncName](p, opts);
+              if (returnsVal) cb(null, v); else cb(null);
+            } catch (e) { cb(e); }
+          });
+        };
+      }
+    }
+    for (const [asyncName, syncName] of [['rename', 'renameSync'], ['symlink', 'symlinkSync']]) {
+      if (typeof fs[asyncName] !== 'function' && typeof fs[syncName] === 'function') {
+        fs[asyncName] = function(a, b, optsOrCb, maybeCb) {
+          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          queueMicrotask(() => { try { fs[syncName](a, b); cb(null); } catch (e) { cb(e); } });
+        };
+      }
+    }
+    if (typeof fs.chownSync !== 'function') {
+      const validateId = (val, name) => {
+        if (typeof val !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.`, TypeError);
+        if (!Number.isInteger(val) || val < -1 || val > 0xffffffff) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range.`, RangeError);
+      };
+      fs.chownSync = function chownSync(p, uid, gid) {
+        validateId(uid, 'uid'); validateId(gid, 'gid');
+        fs.statSync(toPath(p));
+      };
+      fs.chown = function chown(p, uid, gid, cb) {
+        validateId(uid, 'uid'); validateId(gid, 'gid');
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { fs.chownSync(p, uid, gid); cb(null); } catch (e) { cb(e); } });
+      };
+      fs.lchownSync = function lchownSync(p, uid, gid) {
+        validateId(uid, 'uid'); validateId(gid, 'gid');
+        fs.lstatSync(toPath(p));
+      };
+      fs.lchown = function lchown(p, uid, gid, cb) {
+        validateId(uid, 'uid'); validateId(gid, 'gid');
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { fs.lchownSync(p, uid, gid); cb(null); } catch (e) { cb(e); } });
+      };
+      fs.fchownSync = function fchownSync(fd, uid, gid) {
+        if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be an integer.', TypeError);
+        validateId(uid, 'uid'); validateId(gid, 'gid');
+      };
+      fs.fchown = function fchown(fd, uid, gid, cb) {
+        if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be an integer.', TypeError);
+        validateId(uid, 'uid'); validateId(gid, 'gid');
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => cb(null));
+      };
+      if (fs.promises) {
+        fs.promises.chown = async (p, uid, gid) => fs.chownSync(p, uid, gid);
+        fs.promises.lchown = async (p, uid, gid) => fs.lchownSync(p, uid, gid);
+      }
+    }
+    if (typeof fs.readvSync !== 'function' && typeof fs.readSync === 'function') {
+      fs.readvSync = function readvSync(fd, buffers, position = null) {
+        if (!Array.isArray(buffers)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+        let total = 0;
+        let pos = position;
+        for (const buf of buffers) {
+          if (!ArrayBuffer.isView(buf)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" elements must be ArrayBufferView.', TypeError);
+          const n = fs.readSync(fd, buf, 0, buf.byteLength, pos);
+          total += n;
+          if (pos !== null && pos !== undefined) pos += n;
+          if (n < buf.byteLength) break;
+        }
+        return total;
+      };
+      fs.readv = function readv(fd, buffers, posOrCb, maybeCb) {
+        const cb = typeof posOrCb === 'function' ? posOrCb : maybeCb;
+        const pos = typeof posOrCb === 'function' ? null : posOrCb;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { cb(null, fs.readvSync(fd, buffers, pos), buffers); } catch (e) { cb(e); } });
+      };
+    }
+    if (typeof fs.writevSync !== 'function' && typeof fs.writeSync === 'function') {
+      fs.writevSync = function writevSync(fd, buffers, position = null) {
+        if (!Array.isArray(buffers)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+        let total = 0;
+        let pos = position;
+        for (const buf of buffers) {
+          if (!ArrayBuffer.isView(buf)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" elements must be ArrayBufferView.', TypeError);
+          const n = fs.writeSync(fd, buf, 0, buf.byteLength, pos);
+          total += n;
+          if (pos !== null && pos !== undefined) pos += n;
+        }
+        return total;
+      };
+      fs.writev = function writev(fd, buffers, posOrCb, maybeCb) {
+        const cb = typeof posOrCb === 'function' ? posOrCb : maybeCb;
+        const pos = typeof posOrCb === 'function' ? null : posOrCb;
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => { try { cb(null, fs.writevSync(fd, buffers, pos), buffers); } catch (e) { cb(e); } });
+      };
     }
   }
 

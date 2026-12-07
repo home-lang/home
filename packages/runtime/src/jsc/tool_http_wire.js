@@ -1094,11 +1094,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
         this._attachResponseParser(s);
         const onErr = (err) => {
-          if (!this.destroyed) this.emit('error', err);
+          if (!this._errorEmitted && !this.destroyed) {
+            this._errorEmitted = true;
+            this.emit('error', err);
+          }
         };
         const onClose = () => {
           if (this._agent && this._agentKey) this._agent.removeSocket(s, this._connOpts);
-          if (!this._responseEmitted && !this.destroyed) {
+          if (!this._responseEmitted && !this._errorEmitted && !this.destroyed) {
+            this._errorEmitted = true;
             this.emit('error', makeErr('ECONNRESET', 'socket hang up'));
           }
           this.emit('close');

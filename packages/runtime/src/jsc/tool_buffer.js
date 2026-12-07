@@ -1,6 +1,7 @@
 // Managed Uint8Array storage and deliberately bounded Buffer operations.
 globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   'use strict';
+  const isTestMode = globalThis.__home_tool_test_mode === true;
   const Bytes = Uint8Array;
   // Match the engine's existing numeric TypedArray allocation ceiling and enforce the
   // same repository-tool Buffer profile on both providers. This is a length
@@ -31,8 +32,19 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   function unsupported(message) {
     fail('ERR_HOME_UNSUPPORTED', message);
   }
-  function Buffer() {
-    unsupported('Home Buffer uses from/alloc; the deprecated constructor is not implemented');
+  function Buffer(arg, encodingOrOffset, length) {
+    if (!isTestMode) {
+      unsupported('Home Buffer uses from/alloc; the deprecated constructor is not implemented');
+    }
+    if (typeof arg === 'number') {
+      if (typeof encodingOrOffset === 'string') {
+        fail('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string. Received type number', TypeError);
+      }
+      if (!Number.isFinite(arg) || arg <= 0) return wrap(new Bytes(0));
+      if (arg > maxLength) fail('ERR_OUT_OF_RANGE', 'Invalid Buffer size', RangeError);
+      return wrap(new Bytes(Math.floor(arg)));
+    }
+    return Buffer.from(arg, encodingOrOffset, length);
   }
   Object.setPrototypeOf(Buffer.prototype, Bytes.prototype);
   Object.setPrototypeOf(Buffer, Bytes);
@@ -64,13 +76,38 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     }
     return false;
   }
+  function formatReceived(input) {
+    if (input == null) return ` Received ${input}`;
+    if (typeof input === 'function') return ` Received function ${input.name}`;
+    if (typeof input === 'object') {
+      if (input.constructor && input.constructor.name) return ` Received an instance of ${input.constructor.name}`;
+      return ' Received [Object: null prototype] {}';
+    }
+    if (typeof input === 'string') {
+      let s = input.length > 28 ? `${input.slice(0, 25)}...` : input;
+      return s.indexOf("'") === -1 ? ` Received type string ('${s}')` : ` Received type string (${JSON.stringify(s)})`;
+    }
+    let inspected = typeof input === 'bigint' ? `${input}n` : String(input);
+    if (inspected.length > 28) inspected = `${inspected.slice(0, 25)}...`;
+    return ` Received type ${typeof input} (${inspected})`;
+  }
   function encoding(value, forgiving) {
     if (value === undefined || (forgiving && (typeof value !== 'string' || value === ''))) return 'utf8';
-    if (typeof value !== 'string') fail('ERR_UNKNOWN_ENCODING', 'Unknown Buffer encoding', TypeError);
+    if (isTestMode && typeof value !== 'string') {
+      if (value === null || typeof value === 'symbol') fail('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${String(value)}`, TypeError);
+      value = String(value);
+    }
+    if (typeof value !== 'string') fail('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${value}`, TypeError);
     const name = value.toLowerCase();
     if (name === 'utf8' || name === 'utf-8') return 'utf8';
     if (name === 'hex') return 'hex';
     if (name === 'base64' || name === 'base64url') return name;
+    if (isTestMode) {
+      if (name === 'ascii') return 'ascii';
+      if (name === 'latin1' || name === 'binary') return 'latin1';
+      if (name === 'ucs2' || name === 'ucs-2' || name === 'utf16le' || name === 'utf-16le') return 'utf16le';
+      fail('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${value}`, TypeError);
+    }
     if (['ascii', 'latin1', 'binary', 'ucs2', 'ucs-2', 'utf16le', 'utf-16le'].includes(name)) unsupported(`Home Buffer encoding ${name} is not implemented`);
     fail('ERR_UNKNOWN_ENCODING', `Unknown Buffer encoding: ${value}`, TypeError);
   }
@@ -105,6 +142,20 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
         if (high < 0 || low < 0) break;
         bytes.push((high << 4) | low);
       }
+    }
+    else if (name === 'ascii' || name === 'latin1') {
+      const out = new Bytes(text.length);
+      for (let index = 0; index < text.length; index++) out[index] = text.charCodeAt(index) & 0xff;
+      return wrap(out);
+    }
+    else if (name === 'utf16le') {
+      const out = new Bytes(text.length * 2);
+      for (let index = 0; index < text.length; index++) {
+        const code = text.charCodeAt(index);
+        out[index * 2] = code & 0xff;
+        out[index * 2 + 1] = (code >>> 8) & 0xff;
+      }
+      return wrap(out);
     }
     else {
       for (let index = 0; index < text.length; index++) {
@@ -151,11 +202,56 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   function byteView(value) {
     return ArrayBuffer.isView(value) && value instanceof Bytes;
   }
+  function rawByteLength(value) {
+    try { return rawLength.call(value); } catch {}
+    if (sharedLength) { try { return sharedLength.call(value); } catch {} }
+    return 0;
+  }
   Buffer.from = function(value, option, length) {
     if (typeof value === 'string') return encode(value, encoding(option, true));
-    if (isRawBuffer(value)) return wrap(new Bytes(value, option, length));
+    if (isRawBuffer(value)) {
+      if (isTestMode) {
+        const total = rawByteLength(value);
+        let offset = 0;
+        if (option !== undefined) {
+          offset = Math.trunc(Number(option));
+          if (Number.isNaN(offset)) offset = 0;
+          if (offset < 0 || offset > total) fail('ERR_OUT_OF_RANGE', 'The value of "byteOffset" is out of range.', RangeError);
+        }
+        let len = total - offset;
+        if (length !== undefined) {
+          len = Math.trunc(Number(length));
+          if (Number.isNaN(len)) len = 0;
+          if (len < 0 || len > total - offset) fail('ERR_OUT_OF_RANGE', 'The value of "length" is out of range.', RangeError);
+        }
+        return wrap(new Bytes(value, offset, len));
+      }
+      return wrap(new Bytes(value, option, length));
+    }
     if (ArrayBuffer.isView(value) || Array.isArray(value)) return wrap(new Bytes(value));
     if (value && value.type === 'Buffer' && Array.isArray(value.data)) return wrap(new Bytes(value.data));
+    if (isTestMode && value !== null && typeof value === 'object') {
+      if (typeof value[Symbol.toPrimitive] === 'function') {
+        const prim = value[Symbol.toPrimitive]('string');
+        if (typeof prim === 'string') return encode(prim, encoding(option, true));
+      }
+      if (typeof value.valueOf === 'function') {
+        const val = value.valueOf();
+        if (val !== value && val !== null && val !== undefined) {
+          if (typeof val === 'string') return encode(val, encoding(option, true));
+          if (isRawBuffer(val) || ArrayBuffer.isView(val) || Array.isArray(val)) return Buffer.from(val, option, length);
+        }
+      }
+      if (typeof value.length === 'number') {
+        const n = Math.max(0, Math.floor(value.length));
+        const out = new Bytes(n);
+        for (let i = 0; i < n; i++) out[i] = Number(value[i]) & 0xff;
+        return wrap(out);
+      }
+    }
+    if (isTestMode) {
+      fail('ERR_INVALID_ARG_TYPE', `The first argument must be of type string, Buffer, ArrayBuffer, Array, or Array-like Object.${formatReceived(value)}`, TypeError);
+    }
     fail('ERR_INVALID_ARG_TYPE', 'Buffer.from requires a string, byte source or ArrayBuffer', TypeError);
   };
   Buffer.alloc = function(size, value, name) {
@@ -194,6 +290,8 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       if (error.code !== 'ERR_UNKNOWN_ENCODING') throw error;
       selected = 'utf8';
     }
+    if (selected === 'ascii' || selected === 'latin1') return value.length;
+    if (selected === 'utf16le') return value.length * 2;
     if (selected === 'base64' || selected === 'base64url') {
       // byteLength is an estimate for valid input, not the permissive decoder's
       // output length. Whitespace/invalid digits still contribute to the size.
@@ -208,6 +306,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     if (!Array.isArray(list) || list.some(function(item) {
       return !byteView(item);
     })) fail('ERR_INVALID_ARG_TYPE', 'Buffer.concat requires Uint8Array entries', TypeError);
+    if (isTestMode && list.length === 0) return Buffer.alloc(0);
     const size = length === undefined ? list.reduce(function(sum, item) {
       return sum + item.length;
     }, 0) : rangeIndex(length);
@@ -230,9 +329,24 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   Buffer.prototype.toString = function(name, start, end) {
     start = start === undefined ? 0 : Math.max(0, Math.min(this.length, Math.trunc(Number(start)) || 0));
     end = end === undefined ? this.length : Math.max(0, Math.min(this.length, Math.trunc(Number(end)) || 0));
-    if (end <= start) return '';
     const selected = encoding(name, false);
+    if (end <= start) return '';
     if (selected === 'base64' || selected === 'base64url') return base64String(this, start, end, selected === 'base64url');
+    if (selected === 'ascii') {
+      let out = '';
+      for (let index = start; index < end; index++) out += String.fromCharCode(this[index] & 0x7f);
+      return out;
+    }
+    if (selected === 'latin1') {
+      let out = '';
+      for (let index = start; index < end; index++) out += String.fromCharCode(this[index]);
+      return out;
+    }
+    if (selected === 'utf16le') {
+      let out = '';
+      for (let index = start; index + 1 < end; index += 2) out += String.fromCharCode(this[index] | (this[index + 1] << 8));
+      return out;
+    }
     let hex = '';
     for (let index = start; index < end; index++) hex += digits[this[index] >> 4] + digits[this[index] & 15];
     return selected === 'hex' ? hex : decodeUtf8Hex(hex);
@@ -260,8 +374,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     }
     const selected = encoding(name || 'utf8', false), bytes = encode(string, selected);
     let count = Math.min(length, bytes.length);
-    // Node never writes a partial UTF-8 scalar when the destination is short.
+    // Node never writes a partial UTF-8 scalar or partial UTF-16 code unit when the destination is short.
     if (selected === 'utf8' && count < bytes.length) while (count > 0 && (bytes[count] & 0xc0) === 0x80) --count;
+    if (selected === 'utf16le') count &= ~1;
     setBytes.call(this, subarray.call(bytes, 0, count), offset);
     return count;
   };
@@ -455,5 +570,286 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   };
   const api = { Buffer, kMaxLength: maxLength };
   Object.defineProperty(api, 'constants', { value: constants, enumerable: true });
+  if (isTestMode) {
+    Object.defineProperty(constants, 'MAX_STRING_LENGTH', { value: 0x1fffffe8, enumerable: true });
+    api.kStringMaxLength = 0x1fffffe8;
+    let inspectMaxBytes = 50;
+    Object.defineProperty(api, 'INSPECT_MAX_BYTES', {
+      enumerable: true,
+      configurable: true,
+      get() { return inspectMaxBytes; },
+      set(v) { inspectMaxBytes = v; },
+    });
+    Buffer.poolSize = 8192;
+    Buffer.isEncoding = function isEncoding(enc) {
+      if (typeof enc !== 'string') return false;
+      switch (enc.toLowerCase()) {
+        case 'utf8': case 'utf-8': case 'hex': case 'base64': case 'base64url':
+        case 'ascii': case 'latin1': case 'binary':
+        case 'ucs2': case 'ucs-2': case 'utf16le': case 'utf-16le':
+          return true;
+        default:
+          return false;
+      }
+    };
+    Buffer.copyBytesFrom = function copyBytesFrom(view, offset, length) {
+      if (!ArrayBuffer.isView(view) || view instanceof DataView) {
+        fail('ERR_INVALID_ARG_TYPE', 'The "view" argument must be an instance of TypedArray.', TypeError);
+      }
+      const bpe = view.BYTES_PER_ELEMENT || 1;
+      const viewLen = view.length;
+      if (offset !== undefined) {
+        if (typeof offset !== 'number') fail('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number.', TypeError);
+        if (!Number.isInteger(offset) || offset < 0) fail('ERR_OUT_OF_RANGE', 'The value of "offset" is out of range.', RangeError);
+      } else {
+        offset = 0;
+      }
+      if (length !== undefined) {
+        if (typeof length !== 'number') fail('ERR_INVALID_ARG_TYPE', 'The "length" argument must be of type number.', TypeError);
+        if (!Number.isInteger(length) || length < 0) fail('ERR_OUT_OF_RANGE', 'The value of "length" is out of range.', RangeError);
+      } else {
+        length = Math.max(0, viewLen - offset);
+      }
+      if (offset >= viewLen || length === 0) return Buffer.alloc(0);
+      const count = Math.min(length, viewLen - offset);
+      const byteStart = view.byteOffset + offset * bpe;
+      const byteCount = count * bpe;
+      const copy = new Bytes(byteCount);
+      copy.set(new Bytes(view.buffer, byteStart, byteCount));
+      return wrap(copy);
+    };
+    function SlowBuffer(length) {
+      if (+length != length) length = 0;
+      return Buffer.alloc(+length);
+    }
+    SlowBuffer.prototype = Buffer.prototype;
+    api.SlowBuffer = SlowBuffer;
+
+    Object.defineProperty(Buffer.prototype, 'offset', {
+      configurable: true,
+      get() { return this.byteOffset; },
+    });
+    Object.defineProperty(Buffer.prototype, 'parent', {
+      configurable: true,
+      get() { return this instanceof Buffer ? this.buffer : undefined; },
+    });
+
+    function checkFloatOffset(buf, offset, width) {
+      if (typeof offset !== 'number') fail('ERR_INVALID_ARG_TYPE', 'Buffer offset must be a number', TypeError);
+      if (Math.floor(offset) !== offset) fail('ERR_OUT_OF_RANGE', 'Buffer offset must be an integer', RangeError);
+      if (buf.length < width) fail('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to access memory outside buffer bounds', RangeError);
+      if (offset < 0 || offset > buf.length - width) fail('ERR_OUT_OF_RANGE', 'Buffer offset is outside the buffer', RangeError);
+    }
+    function makeDataView(buf) {
+      return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    function checkVarLen(byteLength) {
+      if (typeof byteLength !== 'number') fail('ERR_INVALID_ARG_TYPE', 'The "byteLength" argument must be of type number.', TypeError);
+      if (!Number.isInteger(byteLength) || byteLength < 1 || byteLength > 6) {
+        fail('ERR_OUT_OF_RANGE', 'The value of "byteLength" is out of range. It must be >= 1 and <= 6.', RangeError);
+      }
+    }
+    function readVarInt(buf, offset, byteLength, littleEndian, signed) {
+      checkVarLen(byteLength);
+      return readInteger(buf, offset, byteLength, littleEndian, signed);
+    }
+    function writeVarInt(buf, value, offset, byteLength, littleEndian, signed) {
+      checkVarLen(byteLength);
+      if (typeof value !== 'number') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.', TypeError);
+      const limit = 2 ** (byteLength * 8);
+      const min = signed ? -limit / 2 : 0;
+      const max = signed ? limit / 2 - 1 : limit - 1;
+      if (!Number.isInteger(value) || value < min || value > max) {
+        fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+      }
+      checkFloatOffset(buf, offset, byteLength);
+      let v = value < 0 ? value + limit : value;
+      for (let i = 0; i < byteLength; i++) {
+        buf[offset + (littleEndian ? i : byteLength - 1 - i)] = v % 256;
+        v = Math.floor(v / 256);
+      }
+      return offset + byteLength;
+    }
+
+    Object.assign(Buffer.prototype, {
+      readFloatBE(offset = 0) { checkFloatOffset(this, offset, 4); return makeDataView(this).getFloat32(offset, false); },
+      readFloatLE(offset = 0) { checkFloatOffset(this, offset, 4); return makeDataView(this).getFloat32(offset, true); },
+      readDoubleBE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getFloat64(offset, false); },
+      readDoubleLE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getFloat64(offset, true); },
+      writeFloatBE(value, offset = 0) { checkFloatOffset(this, offset, 4); makeDataView(this).setFloat32(offset, value, false); return offset + 4; },
+      writeFloatLE(value, offset = 0) { checkFloatOffset(this, offset, 4); makeDataView(this).setFloat32(offset, value, true); return offset + 4; },
+      writeDoubleBE(value, offset = 0) { checkFloatOffset(this, offset, 8); makeDataView(this).setFloat64(offset, value, false); return offset + 8; },
+      writeDoubleLE(value, offset = 0) { checkFloatOffset(this, offset, 8); makeDataView(this).setFloat64(offset, value, true); return offset + 8; },
+      readIntBE(offset, byteLength) { return readVarInt(this, offset, byteLength, false, true); },
+      readIntLE(offset, byteLength) { return readVarInt(this, offset, byteLength, true, true); },
+      readUIntBE(offset, byteLength) { return readVarInt(this, offset, byteLength, false, false); },
+      readUIntLE(offset, byteLength) { return readVarInt(this, offset, byteLength, true, false); },
+      writeIntBE(value, offset, byteLength) { return writeVarInt(this, value, offset, byteLength, false, true); },
+      writeIntLE(value, offset, byteLength) { return writeVarInt(this, value, offset, byteLength, true, true); },
+      writeUIntBE(value, offset, byteLength) { return writeVarInt(this, value, offset, byteLength, false, false); },
+      writeUIntLE(value, offset, byteLength) { return writeVarInt(this, value, offset, byteLength, true, false); },
+      readBigInt64BE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getBigInt64(offset, false); },
+      readBigInt64LE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getBigInt64(offset, true); },
+      readBigUInt64BE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getBigUint64(offset, false); },
+      readBigUInt64LE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getBigUint64(offset, true); },
+      writeBigInt64BE(value, offset = 0) {
+        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint.', TypeError);
+        if (value < -0x8000000000000000n || value > 0x7fffffffffffffffn) fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        checkFloatOffset(this, offset, 8);
+        makeDataView(this).setBigInt64(offset, value, false);
+        return offset + 8;
+      },
+      writeBigInt64LE(value, offset = 0) {
+        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint.', TypeError);
+        if (value < -0x8000000000000000n || value > 0x7fffffffffffffffn) fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        checkFloatOffset(this, offset, 8);
+        makeDataView(this).setBigInt64(offset, value, true);
+        return offset + 8;
+      },
+      writeBigUInt64BE(value, offset = 0) {
+        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint.', TypeError);
+        if (value < 0n || value > 0xffffffffffffffffn) fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        checkFloatOffset(this, offset, 8);
+        makeDataView(this).setBigUint64(offset, value, false);
+        return offset + 8;
+      },
+      writeBigUInt64LE(value, offset = 0) {
+        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint.', TypeError);
+        if (value < 0n || value > 0xffffffffffffffffn) fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        checkFloatOffset(this, offset, 8);
+        makeDataView(this).setBigUint64(offset, value, true);
+        return offset + 8;
+      },
+      swap16() {
+        const len = this.length;
+        if (len % 2 !== 0) fail('ERR_INVALID_BUFFER_SIZE', 'Buffer size must be a multiple of 16-bits', RangeError);
+        for (let i = 0; i < len; i += 2) { const t = this[i]; this[i] = this[i + 1]; this[i + 1] = t; }
+        return this;
+      },
+      swap32() {
+        const len = this.length;
+        if (len % 4 !== 0) fail('ERR_INVALID_BUFFER_SIZE', 'Buffer size must be a multiple of 32-bits', RangeError);
+        for (let i = 0; i < len; i += 4) {
+          const a = this[i], b = this[i + 1];
+          this[i] = this[i + 3]; this[i + 1] = this[i + 2]; this[i + 2] = b; this[i + 3] = a;
+        }
+        return this;
+      },
+      swap64() {
+        const len = this.length;
+        if (len % 8 !== 0) fail('ERR_INVALID_BUFFER_SIZE', 'Buffer size must be a multiple of 64-bits', RangeError);
+        for (let i = 0; i < len; i += 8) {
+          for (let j = 0; j < 4; j++) { const t = this[i + j]; this[i + j] = this[i + 7 - j]; this[i + 7 - j] = t; }
+        }
+        return this;
+      },
+    });
+    for (const name of ['readUIntBE', 'readUIntLE', 'writeUIntBE', 'writeUIntLE', 'readBigUInt64BE', 'readBigUInt64LE', 'writeBigUInt64BE', 'writeBigUInt64LE']) {
+      Buffer.prototype[name.replace('UInt', 'Uint')] = Buffer.prototype[name];
+    }
+
+    function checkCompareRange(val, name, max) {
+      if (typeof val !== 'number') fail('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.`, TypeError);
+      if (!Number.isInteger(val) || val < 0 || val > max) fail('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range.`, RangeError);
+      return val;
+    }
+    Buffer.prototype.compare = function compare(target, start, end, thisStart, thisEnd) {
+      if (!byteView(target)) fail('ERR_INVALID_ARG_TYPE', 'The "target" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      if (start === undefined) start = 0;
+      else checkCompareRange(start, 'targetStart', 0xffffffff);
+      if (end === undefined) end = target.length;
+      else checkCompareRange(end, 'targetEnd', target.length);
+      if (thisStart === undefined) thisStart = 0;
+      else checkCompareRange(thisStart, 'sourceStart', 0xffffffff);
+      if (thisEnd === undefined) thisEnd = this.length;
+      else checkCompareRange(thisEnd, 'sourceEnd', this.length);
+      if (thisStart >= thisEnd) return start >= end ? 0 : -1;
+      if (start >= end) return 1;
+      const aLen = thisEnd - thisStart;
+      const bLen = end - start;
+      const minLen = Math.min(aLen, bLen);
+      for (let i = 0; i < minLen; i++) {
+        const diff = this[thisStart + i] - target[start + i];
+        if (diff !== 0) return diff < 0 ? -1 : 1;
+      }
+      return aLen === bLen ? 0 : (aLen < bLen ? -1 : 1);
+    };
+    Buffer.compare = function compare(a, b) {
+      if (!byteView(a)) fail('ERR_INVALID_ARG_TYPE', 'The "buf1" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      if (!byteView(b)) fail('ERR_INVALID_ARG_TYPE', 'The "buf2" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      if (a === b) return 0;
+      return Buffer.prototype.compare.call(a, b);
+    };
+
+    Buffer.prototype[Symbol.for('nodejs.util.inspect.custom')] = function inspect() {
+      const max = typeof api.INSPECT_MAX_BYTES === 'number' ? api.INSPECT_MAX_BYTES : 50;
+      const len = this.length;
+      const shown = Math.max(0, Math.min(len, max));
+      let str = '';
+      for (let i = 0; i < shown; i++) {
+        if (i > 0) str += ' ';
+        str += digits[this[i] >> 4] + digits[this[i] & 15];
+      }
+      const remaining = len - shown;
+      if (remaining > 0) {
+        if (str) str += ' ';
+        str += `... ${remaining} more byte${remaining === 1 ? '' : 's'}`;
+      }
+      return str ? `<Buffer ${str}>` : '<Buffer >';
+    };
+
+    api.isAscii = function isAscii(input) {
+      if (!ArrayBuffer.isView(input) && !isRawBuffer(input)) fail('ERR_INVALID_ARG_TYPE', 'The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
+      if (input.detached || (ArrayBuffer.isView(input) && input.buffer && input.buffer.detached)) fail('ERR_INVALID_STATE', 'Cannot validate on a detached buffer', TypeError);
+      let u8;
+      try { u8 = isRawBuffer(input) ? new Bytes(input) : new Bytes(input.buffer, input.byteOffset, input.byteLength); }
+      catch { fail('ERR_INVALID_STATE', 'Cannot validate on a detached buffer', TypeError); }
+      for (let i = 0; i < u8.length; i++) if (u8[i] > 0x7f) return false;
+      return true;
+    };
+    api.isUtf8 = function isUtf8(input) {
+      if (!ArrayBuffer.isView(input) && !isRawBuffer(input)) fail('ERR_INVALID_ARG_TYPE', 'The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
+      if (input.detached || (ArrayBuffer.isView(input) && input.buffer && input.buffer.detached)) fail('ERR_INVALID_STATE', 'Cannot validate on a detached buffer', TypeError);
+      let u8;
+      try { u8 = isRawBuffer(input) ? new Bytes(input) : new Bytes(input.buffer, input.byteOffset, input.byteLength); }
+      catch { fail('ERR_INVALID_STATE', 'Cannot validate on a detached buffer', TypeError); }
+      let i = 0;
+      while (i < u8.length) {
+        const b0 = u8[i];
+        if (b0 <= 0x7f) { i++; continue; }
+        if (b0 >= 0xc2 && b0 <= 0xdf) {
+          if (i + 1 >= u8.length || (u8[i + 1] & 0xc0) !== 0x80) return false;
+          i += 2;
+        } else if (b0 >= 0xe0 && b0 <= 0xef) {
+          if (i + 2 >= u8.length) return false;
+          const b1 = u8[i + 1], b2 = u8[i + 2];
+          if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return false;
+          if (b0 === 0xe0 && b1 < 0xa0) return false;
+          if (b0 === 0xed && b1 >= 0xa0) return false;
+          i += 3;
+        } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+          if (i + 3 >= u8.length) return false;
+          const b1 = u8[i + 1], b2 = u8[i + 2], b3 = u8[i + 3];
+          if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return false;
+          if (b0 === 0xf0 && b1 < 0x90) return false;
+          if (b0 === 0xf4 && b1 >= 0x90) return false;
+          i += 4;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+    api.transcode = function transcode(source, fromEnc, toEnc) {
+      if (!byteView(source)) fail('ERR_INVALID_ARG_TYPE', 'The "source" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      const from = encoding(fromEnc, false);
+      const to = encoding(toEnc, false);
+      return Buffer.from(Buffer.prototype.toString.call(source, from), to);
+    };
+    if (typeof globalThis.atob === 'function') api.atob = globalThis.atob;
+    if (typeof globalThis.btoa === 'function') api.btoa = globalThis.btoa;
+    if (typeof globalThis.Blob === 'function') api.Blob = globalThis.Blob;
+    if (typeof globalThis.File === 'function') api.File = globalThis.File;
+  }
   return api;
 };

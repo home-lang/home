@@ -181,6 +181,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
     if (val instanceof RegExp) return val.toString();
     if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
+    const customInspectSym = Symbol.for('nodejs.util.inspect.custom');
+    if (val && typeof val === 'object' && (!opts || opts.customInspect !== false) && typeof val[customInspectSym] === 'function') {
+      const customRes = val[customInspectSym](maxDepth - depth, opts || {}, inspectValue);
+      if (typeof customRes === 'string') return customRes;
+      if (customRes !== val) return inspectValue(customRes, opts, depth + 1, seen);
+    }
     if (Buffer && Buffer.isBuffer && Buffer.isBuffer(val)) {
       const hex = Array.from(val.subarray(0, 50)).map(b => b.toString(16).padStart(2, '0')).join(' ');
       return `<Buffer ${hex}${val.length > 50 ? ' ...' : ''}>`;
