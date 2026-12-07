@@ -138938,8 +138938,27 @@ pub const Checker = struct {
                 return self.interner.signatureReturn(effective_sig) orelse types.Primitive.any;
             }
         }
+        const uses_mixin_merge = try self.constructorIntersectionUsesMixinMerge(callee_t);
+        var has_non_mixin_construct = false;
+        if (uses_mixin_merge) {
+            for (construct_sigs.items) |sig| {
+                if (!try self.signatureIsMixinConstructorType(sig)) {
+                    has_non_mixin_construct = true;
+                    break;
+                }
+            }
+        }
         var selected_sig: TypeId = construct_sigs.items[0];
         var selected_decl_sig: TypeId = construct_sigs.items[0];
+        if (uses_mixin_merge and has_non_mixin_construct) {
+            for (construct_sigs.items) |sig| {
+                if (!try self.signatureIsMixinConstructorType(sig)) {
+                    selected_sig = sig;
+                    selected_decl_sig = sig;
+                    break;
+                }
+            }
+        }
         var found_applicable = false;
         var saw_generic_record = false;
         var considered_candidate_count: usize = 0;
@@ -138947,6 +138966,7 @@ pub const Checker = struct {
         var arity_candidate_sig: TypeId = types.Primitive.none;
 
         for (construct_sigs.items) |sig| {
+            if (uses_mixin_merge and has_non_mixin_construct and try self.signatureIsMixinConstructorType(sig)) continue;
             var effective_sig = sig;
             const sig_is_generic = self.generic_signature_params.get(sig) != null;
             if (type_arg_nodes.len > 0 and !has_generic_class_record) {
@@ -139153,6 +139173,11 @@ pub const Checker = struct {
         }
 
         var cns_ret = self.interner.signatureReturn(selected_sig) orelse types.Primitive.any;
+        if (uses_mixin_merge) {
+            if (try self.constructReturnType(callee_t)) |merged_ret| {
+                cns_ret = merged_ret;
+            }
+        }
         if (type_arg_nodes.len == 0 and
             callee_node != hir_mod.none_node_id and
             self.hir.kindOf(callee_node) == .identifier)
@@ -141403,9 +141428,12 @@ pub const Checker = struct {
             const constraint = self.substituteType(raw_constraint, &subs) catch raw_constraint;
             const array_literal_satisfies = self.hir.kindOf(args[arg_i]) == .array_literal and
                 try self.arrayLiteralAssignableToTarget(args[arg_i], constraint);
+            const object_literal_satisfies = self.hir.kindOf(args[arg_i]) == .object_literal and
+                (self.objectLiteralAssignableToTarget(args[arg_i], arg_types[arg_i], constraint) catch false);
             const satisfies = !self.strictNullishInferenceExcludedByConstraint(candidate, constraint) and
                 ((try self.literalSatisfiesRecursiveTemplatePathConstraint(raw_constraint, candidate, &subs)) or
                     array_literal_satisfies or
+                    object_literal_satisfies or
                     self.functionObjectTargetAcceptsArgument(candidate, constraint, 0) or
                     (!self.builtinFunctionSourceCannotSatisfyCallTarget(candidate, constraint) and
                         (try self.genericConstraintAssignable(candidate, constraint))));
@@ -146759,7 +146787,11 @@ pub const Checker = struct {
         var segments: [32]hir_mod.StringId = undefined;
         var segment_count: usize = 0;
         var current = node;
-        while (self.hir.kindOf(current) == .member_access) {
+        while (true) {
+            while (self.hir.kindOf(current) == .non_null_expr) {
+                current = hir_mod.asExpressionOf(self.hir, current).expr;
+            }
+            if (self.hir.kindOf(current) != .member_access) break;
             if (segment_count == segments.len) return null;
             const member = hir_mod.memberOf(self.hir, current);
             segments[segment_count] = member.name;
@@ -166802,6 +166834,12 @@ pub const Checker = struct {
     fn contextualObjectLiteralMemberTarget(self: *Checker, obj_t: TypeId, name: hir_mod.StringId) CheckError!?TypeId {
         if (obj_t < types.Primitive.first_dynamic or obj_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(obj_t);
+        if (flags.is_type_parameter) {
+            if (self.typeParameterConstraint(obj_t)) |constraint| {
+                if (constraint != obj_t) return try self.contextualObjectLiteralMemberTarget(constraint, name);
+            }
+            return null;
+        }
         if (flags.is_union) {
             for (self.interner.unionMembers(obj_t)) |member| {
                 if (try self.contextualObjectLiteralMemberTarget(member, name)) |target_t| return target_t;
@@ -166822,7 +166860,10 @@ pub const Checker = struct {
             return target;
         }
         const target = (try self.lookupObjectMember(obj_t, name)) orelse
-            (try self.patternIndexValueForStringKey(obj_t, name)) orelse return null;
+            (try self.patternIndexValueForStringKey(obj_t, name)) orelse blk: {
+                const str_idx = self.interner.objectStringIndex(obj_t);
+                break :blk if (str_idx != types.Primitive.none) str_idx else null;
+            } orelse return null;
         if (try self.contextualCallableFromDeferredConditional(target, 0)) |signature| return signature;
         return target;
     }
@@ -173984,6 +174025,52 @@ pub const Checker = struct {
         );
     }
 
+    fn typeContainsLiteralUnit(self: *Checker, t: TypeId, depth: u8) bool {
+        if (depth >= 16 or t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_literal or flags.is_template_literal or flags.is_string_mapping) return true;
+        if (flags.is_union) {
+            for (self.interner.unionMembers(t)) |m| {
+                if (self.typeContainsLiteralUnit(m, depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn contextualLiteralizedObjectForConstraint(
+        self: *Checker,
+        arg_node: NodeId,
+        arg_t: TypeId,
+        constraint_t: TypeId,
+    ) CheckError!?TypeId {
+        if (!self.objectTypeMembersUsableForRelation(arg_t)) return null;
+        const src_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(arg_t));
+        defer self.gpa.free(src_members);
+        if (src_members.len == 0) return null;
+        var changed = false;
+        var out_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer out_members.deinit(self.gpa);
+        for (src_members) |am| {
+            var next = am;
+            if (self.findObjectLiteralPropValue(arg_node, am.name)) |val_node| {
+                if (try self.contextualObjectLiteralMemberTarget(constraint_t, am.name)) |member_target| {
+                    if (self.typeContainsLiteralUnit(member_target, 0) and
+                        try self.literalExpressionAssignableToTarget(val_node, member_target))
+                    {
+                        const lit_t = self.literalizeForAsConst(val_node, am.type) catch am.type;
+                        if (lit_t != am.type) {
+                            next.type = lit_t;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            try out_members.append(self.gpa, next);
+        }
+        if (!changed) return null;
+        return self.interner.internObjectType(out_members.items) catch return error.OutOfMemory;
+    }
+
     fn typeParameterConstraintPrefersLiteralInference(
         self: *Checker,
         param_t: TypeId,
@@ -175232,6 +175319,18 @@ pub const Checker = struct {
                     }
                     try subs.put(self.gpa, param_t, inferred);
                     return;
+                }
+                if (arg_node != hir_mod.none_node_id and self.hir.kindOf(arg_node) == .object_literal) {
+                    if (self.typeParameterConstraint(param_t)) |raw_obj_constraint_t| {
+                        const substituted_obj_constraint_t = self.substituteType(raw_obj_constraint_t, subs) catch raw_obj_constraint_t;
+                        const obj_constraint_t = (try self.reduceDisplayedAliasInstance(substituted_obj_constraint_t)) orelse substituted_obj_constraint_t;
+                        if (try self.contextualLiteralizedObjectForConstraint(arg_node, arg_t, obj_constraint_t)) |lit_obj_t| {
+                            if (self.engine.isAssignableTo(lit_obj_t, obj_constraint_t) catch false) {
+                                try subs.put(self.gpa, param_t, lit_obj_t);
+                                return;
+                            }
+                        }
+                    }
                 }
                 if (try self.inferNullishArrayLiteralFromAnyIndexedConstraint(param_t, arg_t, arg_node, subs)) return;
                 if (self.scalarTypeParameterConstraint(param_t) orelse self.primitiveTypeParameterConstraint(param_t)) |raw_constraint_t| {
@@ -310000,4 +310099,49 @@ test "checker: loop initializer bindings shadow earlier evolving variables in ca
     try b.base.checker.checkSourceFile(b.base.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(b.base, TsCodes.object_possibly_undefined_18048));
     try T.expectEqual(@as(usize, 0), checkerCountCode(b.base, TsCodes.cannot_find_name));
+}
+
+test "checker: non-null assertion on receiver preserves property assignment narrowing" {
+    const s = try newSetup(
+        \\function f(this: { n: number }) {}
+        \\const o: { n: number, test?: (this: { n: number }) => void } = { n: 1 };
+        \\o.test = f;
+        \\o.test();
+        \\o!.test();
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.cannot_invoke_possibly_undefined));
+}
+
+test "checker: new on mixin constructor intersection merges instance return types" {
+    const s = try newSetup(
+        \\type Constructor<T> = new (...args: any[]) => T;
+        \\class Base { constructor(public x: number) {} }
+        \\interface Tagged { _tag: string; }
+        \\declare function Tagged<T extends Constructor<{}>>(superClass: T): Constructor<Tagged> & T;
+        \\const Thing = Tagged(Base);
+        \\const thing = new Thing(1);
+        \\const a: number = thing.x;
+        \\const b: string = thing._tag;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.property_does_not_exist));
+}
+
+test "checker: object literal preserves literal properties for constrained index signature inference" {
+    const s = try newSetup(
+        \\type Types = 'boolean' | 'unknown' | 'string';
+        \\declare function make<T extends { [key: string]: Types }>(props: T): T;
+        \\const res = make({ get x() { return 'boolean' as const; }, y: 'string' });
+        \\const yVal: 'string' = res.y;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
 }
