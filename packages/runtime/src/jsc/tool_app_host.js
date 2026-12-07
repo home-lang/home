@@ -40,6 +40,7 @@
   const processPpid = globalThis.__home_app_process_ppid;
   const processExecPath = globalThis.__home_app_process_exec_path;
   const bufIndexOfNative = globalThis.__home_app_buf_index_of;
+  const gcRequestNative = globalThis.__home_app_gc;
   const setEventTick = globalThis.__home_app_set_event_tick;
   const fullAppMode = Boolean(globalThis.__home_app_full_mode);
 
@@ -55,7 +56,7 @@
     '__home_app_fs_fd_fstat', '__home_app_fs_fd_fsync', '__home_app_fs_fd_ftruncate',
     '__home_app_os_loadavg', '__home_app_os_sysinfo', '__home_app_os_network_interfaces',
     '__home_app_process_ppid', '__home_app_process_exec_path', '__home_app_buf_index_of',
-    '__home_app_set_event_tick', '__home_app_full_mode',
+    '__home_app_gc', '__home_app_set_event_tick', '__home_app_full_mode',
   ];
   for (let i = 0; i < internalNames.length; i++) {
     try { delete globalThis[internalNames[i]]; } catch {}
@@ -808,6 +809,9 @@
         fdClose(ee._fd);
         ee._fd = -1;
       }
+      ee._queue.length = 0;
+      const idx = activePipes.indexOf(ee);
+      if (idx >= 0) activePipes.splice(idx, 1);
       if (!ee._ended) {
         ee._ended = true;
         ee.readable = false;
@@ -816,6 +820,10 @@
         ee.emit('close');
       }
       return ee;
+    };
+    ee.cancel = function () {
+      ee.destroy();
+      return Promise.resolve();
     };
     ee.pipe = function (dest) {
       ee.on('data', chunk => { if (dest && typeof dest.write === 'function') dest.write(chunk); });
@@ -1786,6 +1794,7 @@
       _onExit(code, sig) {
         ee.exitCode = code;
         ee.signalCode = sig;
+        if (ee.stdin && typeof ee.stdin.destroy === 'function') ee.stdin.destroy();
         ee.emit('exit', code, sig);
       },
       _onClose(code, sig) {
@@ -2088,6 +2097,9 @@
   if (typeof bunApi.sleep !== 'function') {
     bunApi.sleep = function sleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, Number(ms) || 0))); };
   }
+  if (typeof gcRequestNative === 'function') {
+    bunApi.gc = function gc(_sync) { gcRequestNative(); };
+  }
   if (!bunApi.version) bunApi.version = '1.2.0-home';
   if (!bunApi.main) bunApi.main = (process.argv && process.argv[1]) || '';
   if (typeof bunApi.CryptoHasher !== 'function' && cryptoMod && typeof cryptoMod.createHash === 'function') {
@@ -2241,6 +2253,7 @@
           _onExit(code, sig, sigNum) {
             exitCode = code;
             signalCode = sig;
+            if (stdinStream && typeof stdinStream.destroy === 'function') stdinStream.destroy();
             resolveExited(code !== null ? code : 128 + (sigNum || 0));
             if (typeof opts.onExit === 'function') opts.onExit(proc, code, sig, undefined);
           },

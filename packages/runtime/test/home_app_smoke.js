@@ -92,20 +92,33 @@
       },
     });
     try {
-      const [r1, r2] = await Promise.all([
+      const [r1, r2, r3] = await Promise.all([
         fetch(`http://127.0.0.1:${server.port}/echo`, { method: 'POST', body: 'hello-home' }),
         fetch(`http://127.0.0.1:${server.port}/static`),
+        fetch(`http://127.0.0.1:${server.port}/static`, { method: 'HEAD' }),
       ]);
-      assert(r1.ok && r2.ok, 'concurrent HTTP responses');
+      assert(r1.ok && r2.ok && r3.ok, 'concurrent HTTP responses');
       const j = await r1.json();
       assert(j.method === 'POST' && j.body === 'hello-home', 'POST echo');
       const bytes = await r2.bytes();
       assert(bytes.byteLength === payload.byteLength, 'zero-copy Bun.file length');
+      assert(Number(r3.headers.get('content-length')) === payload.byteLength, 'HEAD Content-Length');
+      assert((await r3.bytes()).byteLength === 0, 'HEAD empty body');
     } finally {
       server.stop();
     }
 
-    // 7. OS & process primitives + fs.promises.lstat + symlink/readlink
+    // 7. Pipe stream cancel() + Bun.gc() quiescent hook
+    const sleeper = Bun.spawn(['/bin/sleep', '30'], { stdout: 'pipe', stderr: 'pipe', stdin: 'pipe' });
+    sleeper.kill('SIGKILL');
+    await sleeper.stdout.cancel();
+    await sleeper.stderr.cancel();
+    await sleeper.exited;
+    assert(typeof Bun.gc === 'function', 'Bun.gc exists');
+    Bun.gc();
+    await Bun.sleep(20);
+
+    // 8. OS & process primitives + fs.promises.lstat + symlink/readlink
     const ls = await fsp.lstat(tmpFile);
     assert(ls.isFile() && ls.size === payload.byteLength, 'fs.promises.lstat');
     const linkPath = tmpFile + '.lnk';

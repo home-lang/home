@@ -103,19 +103,47 @@ extern "c" fn freeifaddrs(ifa: ?*IfAddrs) void;
 
 var g_pending_signals = std.atomic.Value(u32).init(0);
 var g_signals_installed = std.atomic.Value(bool).init(false);
+var g_wake_pipe = [2]c_int{ -1, -1 };
 
 const SIG_BIT_INT: u32 = 1 << 0;
 const SIG_BIT_TERM: u32 = 1 << 1;
 const SIG_BIT_HUP: u32 = 1 << 2;
+const SIG_BIT_CHLD: u32 = 1 << 3;
+const USER_SIG_MASK: u32 = SIG_BIT_INT | SIG_BIT_TERM | SIG_BIT_HUP;
+
+fn wakeEventLoop() void {
+    const wfd = g_wake_pipe[1];
+    if (wfd >= 0) {
+        var b: [1]u8 = .{1};
+        _ = c.write(wfd, &b, 1);
+    }
+}
+
+fn drainWakePipe() void {
+    const rfd = g_wake_pipe[0];
+    if (rfd < 0) return;
+    var buf: [64]u8 = undefined;
+    while (c.read(rfd, &buf, buf.len) > 0) {}
+}
+
+fn nowMs() i64 {
+    var ts: c.timespec = .{ .sec = 0, .nsec = 0 };
+    if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
 
 fn signalHandler(sig: c.SIG) callconv(.c) void {
     const bit: u32 = switch (sig) {
         .INT => SIG_BIT_INT,
         .TERM => SIG_BIT_TERM,
         .HUP => SIG_BIT_HUP,
+        .CHLD => SIG_BIT_CHLD,
         else => 0,
     };
-    if (bit != 0) _ = g_pending_signals.fetchOr(bit, .release);
+    if (bit != 0) {
+        _ = g_pending_signals.fetchOr(bit, .release);
+        wakeEventLoop();
+    }
 }
 
 fn emptySigset() c.sigset_t {
@@ -126,6 +154,10 @@ fn emptySigset() c.sigset_t {
 
 fn installPosixSignals() void {
     if (g_signals_installed.swap(true, .acq_rel)) return;
+    if (c.pipe(&g_wake_pipe) == 0) {
+        setNonBlocking(g_wake_pipe[0]);
+        setNonBlocking(g_wake_pipe[1]);
+    }
     // Ignore SIGPIPE so closed HTTP clients or child pipes never kill the process.
     var ign = c.Sigaction{
         .handler = .{ .handler = c.SIG.IGN },
@@ -137,11 +169,17 @@ fn installPosixSignals() void {
     var act = c.Sigaction{
         .handler = .{ .handler = signalHandler },
         .mask = emptySigset(),
-        .flags = 0,
+        .flags = c.SA.RESTART,
     };
     _ = c.sigaction(c.SIG.INT, &act, null);
     _ = c.sigaction(c.SIG.TERM, &act, null);
     _ = c.sigaction(c.SIG.HUP, &act, null);
+    var chld = c.Sigaction{
+        .handler = .{ .handler = signalHandler },
+        .mask = emptySigset(),
+        .flags = c.SA.RESTART | c.SA.NOCLDSTOP,
+    };
+    _ = c.sigaction(c.SIG.CHLD, &chld, null);
 }
 
 // ---------------------------------------------------------------------------
@@ -246,14 +284,18 @@ fn setNonBlocking(fd: c_int) void {
 
 fn writeAllFd(fd: c_int, data: []const u8) bool {
     var off: usize = 0;
+    const deadline_ms = nowMs() + 10_000;
     while (off < data.len) {
         const n = c.write(fd, data.ptr + off, data.len - off);
         if (n < 0) {
             const err = std.posix.errno(n);
             if (err == .INTR) continue;
             if (err == .AGAIN) {
+                const remaining = deadline_ms - nowMs();
+                if (remaining <= 0) return false;
                 var pfd = c.pollfd{ .fd = fd, .events = c.POLL.OUT, .revents = 0 };
-                _ = c.poll(@ptrCast(&pfd), 1, 5000);
+                const prc = c.poll(@ptrCast(&pfd), 1, @intCast(@min(remaining, 2000)));
+                if (prc <= 0 or (pfd.revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL)) != 0) return false;
                 continue;
             }
             return false;
@@ -269,8 +311,10 @@ fn writeAllFd(fd: c_int, data: []const u8) bool {
 // ---------------------------------------------------------------------------
 
 const MAX_HTTP_CONNS = 64;
+const MAX_PIPE_FDS = 128;
 const MAX_HEADER_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
+const HTTP_READ_IDLE_TIMEOUT_MS: i64 = 30_000;
 
 const HttpConnState = enum {
     free,
@@ -285,6 +329,8 @@ const HttpConn = struct {
     read_buf: std.ArrayListUnmanaged(u8) = .empty,
     header_end: ?usize = null,
     content_length: usize = 0,
+    last_activity_ms: i64 = 0,
+    is_head: bool = false,
 
     fn reset(self: *HttpConn, allocator: std.mem.Allocator) void {
         if (self.fd >= 0) {
@@ -300,6 +346,8 @@ const HttpConn = struct {
         self.req_id = 0;
         self.header_end = null;
         self.content_length = 0;
+        self.last_activity_ms = 0;
+        self.is_head = false;
     }
 
     fn deinit(self: *HttpConn, allocator: std.mem.Allocator) void {
@@ -398,6 +446,7 @@ fn fetchWorker(slot_idx: usize) void {
         slot.req_headers_json = &.{};
         slot.req_body = null;
         slot.state.store(2, .release);
+        wakeEventLoop();
     }
 
     runFetchJob(allocator, slot) catch |err| {
@@ -598,13 +647,40 @@ pub const Host = struct {
     next_req_id: u64 = 1,
     // Event-loop tick hook registered by tool_app_host.js
     event_tick_fn: ?*JSObject = null,
+    // Kernel-polled async child pipe read FDs (zero busy-wait)
+    pipe_fds: [MAX_PIPE_FDS]c_int = @splat(-1),
+    // Quiescent GC bookkeeping (safe to run between turns when no JS frame is active)
+    gc_work_ops: u32 = 0,
+    gc_requested: bool = false,
+    last_gc_ms: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, ctx: *JSContextRef) Host {
         installPosixSignals();
         return .{
             .allocator = allocator,
             .ctx = ctx,
+            .last_gc_ms = nowMs(),
         };
+    }
+
+    fn registerPipeFd(self: *Host, fd: c_int) void {
+        if (fd < 0) return;
+        for (&self.pipe_fds) |*slot| {
+            if (slot.* == fd) return;
+        }
+        for (&self.pipe_fds) |*slot| {
+            if (slot.* < 0) {
+                slot.* = fd;
+                return;
+            }
+        }
+    }
+
+    fn unregisterPipeFd(self: *Host, fd: c_int) void {
+        if (fd < 0) return;
+        for (&self.pipe_fds) |*slot| {
+            if (slot.* == fd) slot.* = -1;
+        }
     }
 
     pub fn install(self: *Host, global: *JSGlobalObject, full_app_mode: bool) void {
@@ -653,6 +729,7 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_process_ppid", processPpidNative);
         callback.registerCallback(self.ctx, global, "__home_app_process_exec_path", processExecPathNative);
         callback.registerCallback(self.ctx, global, "__home_app_buf_index_of", bufIndexOfNative);
+        callback.registerCallback(self.ctx, global, "__home_app_gc", gcRequestNative);
         callback.registerCallback(self.ctx, global, "__home_app_set_event_tick", setEventTickNative);
 
         // Flag controlling whether Bun.file / Bun.spawn keep home-tool's
@@ -729,6 +806,8 @@ pub const Host = struct {
                     conn.read_buf.clearRetainingCapacity();
                     conn.header_end = null;
                     conn.content_length = 0;
+                    conn.last_activity_ms = nowMs();
+                    conn.is_head = false;
                     placed = true;
                     accepted_any = true;
                     break;
@@ -744,12 +823,16 @@ pub const Host = struct {
 
     fn readConnections(self: *Host, uncaught_handler: *JSValue) !bool {
         var progressed = false;
+        const now = nowMs();
         var tmp: [16 * 1024]u8 = undefined;
         for (&self.conns) |*conn| {
             if (conn.state != .reading or conn.fd < 0) continue;
+            var got_bytes = false;
             while (true) {
                 const n = c.read(conn.fd, &tmp, tmp.len);
                 if (n > 0) {
+                    got_bytes = true;
+                    conn.last_activity_ms = now;
                     const count: usize = @intCast(n);
                     if (conn.read_buf.items.len + count > MAX_BODY_BYTES + MAX_HEADER_BYTES) {
                         _ = writeAllFd(conn.fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -792,6 +875,9 @@ pub const Host = struct {
                     conn.reset(self.allocator);
                     break;
                 }
+            }
+            if (!got_bytes and conn.state == .reading and conn.last_activity_ms > 0 and now - conn.last_activity_ms > HTTP_READ_IDLE_TIMEOUT_MS) {
+                conn.reset(self.allocator);
             }
         }
         return progressed;
@@ -847,6 +933,7 @@ pub const Host = struct {
             try std.fmt.allocPrint(self.allocator, "http://{s}{s}", .{ host_hdr, target });
         defer self.allocator.free(full_url);
 
+        conn.is_head = std.ascii.eqlIgnoreCase(method, "HEAD");
         conn.state = .waiting_js;
 
         const args = [_]?*JSValue{
@@ -916,9 +1003,24 @@ pub const Host = struct {
 
             // 4. Drain microtasks whenever anything happened
             if (did_work) {
+                self.gc_work_ops +|= 1;
                 if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
                 idle_iters = 0;
                 continue;
+            }
+
+            // 4b. Quiescent garbage collection: safe because no JS frame is on
+            //     the stack here. Reclaims per-request / per-scan allocations
+            //     so long-running desktop agents stay at a flat memory footprint.
+            if (self.gc_requested or self.gc_work_ops > 0) {
+                const now = nowMs();
+                const elapsed = now - self.last_gc_ms;
+                if (self.gc_requested or (self.gc_work_ops >= 8 and elapsed >= 500) or elapsed >= 2500) {
+                    self.gc_requested = false;
+                    self.gc_work_ops = 0;
+                    self.last_gc_ms = now;
+                    api.JSGarbageCollect(self.ctx);
+                }
             }
 
             // 5. Check exit condition
@@ -933,9 +1035,16 @@ pub const Host = struct {
                 continue;
             }
 
-            // 6. Sleep cleanly on poll() with exact timeout
-            var pfds: [1 + MAX_HTTP_CONNS]c.pollfd = undefined;
+            // 6. Sleep cleanly on poll() with exact timeout.
+            //    HTTP sockets, active child pipe read FDs, and the signal/fetch
+            //    wake self-pipe are all kernel-monitored so wakeups are instant
+            //    with ~0% idle CPU.
+            var pfds: [2 + MAX_HTTP_CONNS + MAX_PIPE_FDS]c.pollfd = undefined;
             var nfds: usize = 0;
+            if (g_wake_pipe[0] >= 0) {
+                pfds[nfds] = .{ .fd = g_wake_pipe[0], .events = c.POLL.IN, .revents = 0 };
+                nfds += 1;
+            }
             if (self.listen_fd >= 0) {
                 pfds[nfds] = .{ .fd = self.listen_fd, .events = c.POLL.IN, .revents = 0 };
                 nfds += 1;
@@ -946,20 +1055,25 @@ pub const Host = struct {
                     nfds += 1;
                 }
             }
+            for (self.pipe_fds) |pfd| {
+                if (pfd >= 0) {
+                    pfds[nfds] = .{ .fd = pfd, .events = c.POLL.IN, .revents = 0 };
+                    nfds += 1;
+                }
+            }
 
-            // Compute poll timeout:
-            // - If async pipes/children/fetches are active: 5ms responsive poll
-            // - Otherwise use exact next timer deadline (or 250ms max so signals wake cleanly)
             var timeout_ms: i32 = 250;
-            if (tick.active or hasActiveFetches()) {
-                timeout_ms = 5;
-            } else if (tstep.next_wait_ms) |wait_ms| {
+            if (tstep.next_wait_ms) |wait_ms| {
                 timeout_ms = @min(wait_ms, 250);
             }
             if (g_pending_signals.load(.acquire) != 0) timeout_ms = 0;
 
             if (nfds > 0) {
                 _ = c.poll(@ptrCast(&pfds), @intCast(nfds), timeout_ms);
+                drainWakePipe();
+                // Clear SIGCHLD-only wake bit after waking so we don't spin if
+                // a child exited and was already reaped (e.g. spawnSync).
+                _ = g_pending_signals.fetchAnd(~SIG_BIT_CHLD, .acq_rel);
             } else if (timeout_ms > 0) {
                 var dummy_pfd = c.pollfd{ .fd = -1, .events = 0, .revents = 0 };
                 _ = c.poll(@ptrCast(&dummy_pfd), 0, timeout_ms);
@@ -1136,21 +1250,24 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
 
     if (!writeAllFd(conn.fd, hdr_buf.items)) return api.JSValueMakeBoolean(cx, false);
 
-    if (file_fd >= 0) {
-        var fbuf: [64 * 1024]u8 = undefined;
-        while (true) {
-            const n = c.read(file_fd, &fbuf, fbuf.len);
-            if (n < 0) {
-                if (std.posix.errno(n) == .INTR) continue;
-                break;
+    if (!conn.is_head) {
+        if (file_fd >= 0) {
+            var fbuf: [64 * 1024]u8 = undefined;
+            while (true) {
+                const n = c.read(file_fd, &fbuf, fbuf.len);
+                if (n < 0) {
+                    if (std.posix.errno(n) == .INTR) continue;
+                    break;
+                }
+                if (n == 0) break;
+                if (!writeAllFd(conn.fd, fbuf[0..@intCast(n)])) break;
             }
-            if (n == 0) break;
-            if (!writeAllFd(conn.fd, fbuf[0..@intCast(n)])) break;
+        } else if (body_slice.len > 0) {
+            _ = writeAllFd(conn.fd, body_slice);
         }
-    } else if (body_slice.len > 0) {
-        _ = writeAllFd(conn.fd, body_slice);
     }
 
+    host.gc_work_ops +|= 1;
     return api.JSValueMakeBoolean(cx, true);
 }
 
@@ -1374,12 +1491,20 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     const pipe_stderr = std.mem.eql(u8, spec.stderr_mode, "pipe");
 
     if (pipe_stdin and c.pipe(&stdin_pipe) != 0) return api.JSValueMakeNull(cx);
+    if (pipe_stdin) {
+        _ = c.fcntl(stdin_pipe[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        _ = c.fcntl(stdin_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    }
     if (pipe_stdout and c.pipe(&stdout_pipe) != 0) {
         if (stdin_pipe[0] >= 0) {
             _ = c.close(stdin_pipe[0]);
             _ = c.close(stdin_pipe[1]);
         }
         return api.JSValueMakeNull(cx);
+    }
+    if (pipe_stdout) {
+        _ = c.fcntl(stdout_pipe[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        _ = c.fcntl(stdout_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
     }
     if (pipe_stderr and c.pipe(&stderr_pipe) != 0) {
         if (stdin_pipe[0] >= 0) {
@@ -1391,6 +1516,10 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
             _ = c.close(stdout_pipe[1]);
         }
         return api.JSValueMakeNull(cx);
+    }
+    if (pipe_stderr) {
+        _ = c.fcntl(stderr_pipe[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        _ = c.fcntl(stderr_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
     }
 
     // Build null-terminated argv array
@@ -1482,11 +1611,13 @@ fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         _ = c.close(stdout_pipe[1]);
         parent_stdout = stdout_pipe[0];
         setNonBlocking(parent_stdout);
+        if (currentHost(cx)) |host| host.registerPipeFd(parent_stdout);
     }
     if (pipe_stderr) {
         _ = c.close(stderr_pipe[1]);
         parent_stderr = stderr_pipe[0];
         setNonBlocking(parent_stderr);
+        if (currentHost(cx)) |host| host.registerPipeFd(parent_stderr);
     }
 
     const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
@@ -1640,14 +1771,23 @@ fn fdCloseNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize,
     const cx = ctx orelse return null;
     if (argc < 1) return api.JSValueMakeNumber(cx, -1);
     const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
-    if (fd >= 0) _ = c.close(fd);
+    if (fd >= 0) {
+        if (currentHost(cx)) |host| host.unregisterPipeFd(fd);
+        _ = c.close(fd);
+    }
     return api.JSValueMakeNumber(cx, 0);
 }
 
 fn takeSignalsNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    const bits = g_pending_signals.swap(0, .acq_rel);
+    const bits = g_pending_signals.fetchAnd(~USER_SIG_MASK, .acq_rel) & USER_SIG_MASK;
     return api.JSValueMakeNumber(cx, @floatFromInt(bits));
+}
+
+fn gcRequestNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (currentHost(cx)) |host| host.gc_requested = true;
+    return api.JSValueMakeUndefined(cx);
 }
 
 // ---------------------------------------------------------------------------
