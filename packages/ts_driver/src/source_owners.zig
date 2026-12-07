@@ -211,13 +211,20 @@ pub const Registry = struct {
         // only for new origins: reserving the complete source again can grow
         // both tables even when the payload transaction adds no types.
         var new_origins: u32 = 0;
+        var extra_target_types: u32 = 0;
         for (checker.Primitive.first_dynamic..source_count) |index| {
             if (selection) |*selected| if (!selected.payloads.selected[index]) continue;
-            const origin = self.typeOrigin(view.types, owner, @intCast(index));
-            if (!slot.value_ptr.canonical.contains(origin)) new_origins += 1;
+            const id: checker.TypeId = @intCast(index);
+            const origin = self.typeOrigin(view.types, owner, id);
+            if (!slot.value_ptr.canonical.contains(origin)) {
+                new_origins += 1;
+                // Materializing an aliased union interns both the underlying
+                // union and its distinct alias wrapper in target.pool.
+                if (view.types.union_alias_info.contains(id)) extra_target_types += 1;
+            }
         }
         try slot.value_ptr.canonical.ensureUnusedCapacity(self.allocator, new_origins);
-        try slot.value_ptr.origins.ensureTotalCapacity(self.allocator, target_count + new_origins);
+        try slot.value_ptr.origins.ensureTotalCapacity(self.allocator, target_count + new_origins + extra_target_types);
         const first = self.nodes.items.len;
         errdefer self.cancelDeclarations(first);
         var context = Context{ .registry = self, .owner = owner, .from = view.strings, .to = target_strings, .source_types = view.types, .target_types = target };
@@ -231,12 +238,19 @@ pub const Registry = struct {
             try checker.checked_transfer.appendSelection(target, view.types, view.checked, callbacks, selected)
         else
             try checker.checked_transfer.append(target, view.types, view.checked, callbacks);
-        // Capacity was reserved before the payload transaction. Publication of
-        // provenance cannot fail after checked_transfer commits the type graph.
+        // Capacity was reserved before the payload transaction. Still guard
+        // against any intermediate helper types interned during transfer so
+        // origins.items.len can never exceed origins.capacity.
         const state = self.target_types.getPtr(target).?;
+        const final_count = target.pool.typeCount();
+        if (final_count > state.origins.capacity) {
+            try state.origins.ensureTotalCapacity(self.allocator, final_count);
+        }
         const previous = state.origins.items.len;
-        state.origins.items.len = target.pool.typeCount();
-        @memset(state.origins.items[previous..], TypeOrigin{});
+        if (final_count > previous) {
+            state.origins.items.len = final_count;
+            @memset(state.origins.items[previous..], TypeOrigin{});
+        }
         for (checker.Primitive.first_dynamic..source_count) |index| {
             const id: checker.TypeId = @intCast(index);
             const mapped = imported.ids.ids[id];
@@ -669,4 +683,36 @@ test "source owners: selected imports publish only reachable provenance and comp
     defer complete.deinit();
     try T.expectEqual(mapped, try complete.types.ids.typeId(fixture.object));
     try T.expectEqual(count + 1, target.pool.typeCount());
+}
+
+test "source owners: importing aliased unions keeps origins capacity in bounds" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const a = try fixture.types.internStringLiteral(try fixture.names.intern("a"));
+    const b = try fixture.types.internStringLiteral(try fixture.names.intern("b"));
+    const base_union = try fixture.types.internUnion(&.{ a, b });
+    const alias_name = try fixture.names.intern("AB");
+    const aliased = try fixture.types.internAliasedUnion(base_union, .{
+        .name = alias_name,
+        .declaration = fixture.decl,
+        .origin = 0,
+    });
+    var registry = Registry.init(T.allocator);
+    defer registry.deinit();
+    const owner = try registry.register(fixture.view());
+    var target = try checker.Interner.initExclusive(T.allocator);
+    defer target.deinit();
+    var names = try strings.Interner.init(T.allocator);
+    defer names.deinit();
+    var first = try registry.importOwnerReachable(&target, &names, owner, .{ .types = &.{aliased} });
+    defer first.deinit();
+    const state = registry.target_types.get(&target).?;
+    try T.expect(state.origins.items.len <= state.origins.capacity);
+    try T.expectEqual(@as(usize, target.pool.typeCount()), state.origins.items.len);
+    // Trigger a subsequent growth/remap of origins to ensure allocator metadata stayed intact.
+    var second = try registry.importOwner(&target, &names, owner);
+    defer second.deinit();
+    const after = registry.target_types.get(&target).?;
+    try T.expect(after.origins.items.len <= after.origins.capacity);
+    try T.expectEqual(@as(usize, target.pool.typeCount()), after.origins.items.len);
 }
