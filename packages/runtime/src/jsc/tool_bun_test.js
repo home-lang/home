@@ -821,6 +821,17 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   nodeTest.test = nodeTest;
   nodeTest.default = nodeTest;
 
+  // Compile-time type assertion helper (runtime no-op chainable proxy)
+  const expectTypeOfProxy = new Proxy(function expectTypeOf() { return expectTypeOfProxy; }, {
+    get(_target, prop) {
+      if (prop === 'then') return undefined;
+      return expectTypeOfProxy;
+    },
+    apply() { return expectTypeOfProxy; },
+  });
+  function expectTypeOf() { return expectTypeOfProxy; }
+  if (typeof globalThis.expectTypeOf !== 'function') globalThis.expectTypeOf = expectTypeOf;
+
   return {
     mock: wrappedMock,
     spyOn: baseMocks.spyOn,
@@ -833,6 +844,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     it,
     xit,
     expect,
+    expectTypeOf,
     beforeAll,
     afterAll,
     beforeEach,

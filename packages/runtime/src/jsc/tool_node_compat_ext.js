@@ -1068,8 +1068,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (totalLength !== undefined) {
         if (typeof totalLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "totalLength" argument must be of type number.${fmtReceived(totalLength)}`, TypeError);
         if (totalLength < 0 || !Number.isInteger(totalLength)) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "totalLength" is out of range.', RangeError);
+        const maxLen = (builtins.buffer && builtins.buffer.kMaxLength) || (1 << 30);
+        if (totalLength > maxLen) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "totalLength" is out of range. It must be <= ${maxLen}.`, RangeError);
       }
       if (list.length === 0) return Buffer.alloc(0);
+      if (totalLength === undefined) {
+        const maxLen = (builtins.buffer && builtins.buffer.kMaxLength) || (1 << 30);
+        let sum = 0;
+        for (let i = 0; i < list.length; i++) {
+          sum += list[i].length;
+          if (sum > maxLen) throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${maxLen} bytes`, RangeError);
+        }
+      }
       return origConcat(list, totalLength);
     };
     const origByteLength = Buffer.byteLength;
@@ -3308,6 +3318,415 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         p.child = child;
         return p;
       };
+    }
+  }
+
+  // ---- 18. Batch 17: Bun.CSRF, Bun.concatArrayBuffers, Bun.isMainThread, DOMException options, AbortSignal reason, ObjectURL, Web Globals ----
+  if (globalThis.Bun) {
+    const bunTarget = globalThis.Bun;
+    const isMain = builtins.worker_threads ? Boolean(builtins.worker_threads.isMainThread) : true;
+    bunTarget.isMainThread = isMain;
+    if (builtins.bun && typeof builtins.bun === 'object') builtins.bun.isMainThread = isMain;
+
+    const concatArrayBuffers = function concatArrayBuffers(chunks, maxLength = Infinity, asUint8Array = false) {
+      if (!Array.isArray(chunks)) throw new TypeError('chunks must be an array');
+      let total = 0;
+      const views = [];
+      for (const chunk of chunks) {
+        let v;
+        if (chunk instanceof Uint8Array) v = chunk;
+        else if (ArrayBuffer.isView(chunk)) v = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        else if (chunk instanceof ArrayBuffer) v = new Uint8Array(chunk);
+        else throw new TypeError('chunk must be an ArrayBuffer or ArrayBufferView');
+        views.push(v);
+        total += v.byteLength;
+      }
+      const limit = Number.isFinite(maxLength) ? Math.max(0, Math.min(total, Math.floor(maxLength))) : total;
+      const out = new Uint8Array(limit);
+      let off = 0;
+      for (const v of views) {
+        if (off >= limit) break;
+        const take = Math.min(v.byteLength, limit - off);
+        out.set(take === v.byteLength ? v : v.subarray(0, take), off);
+        off += take;
+      }
+      return asUint8Array ? out : out.buffer;
+    };
+    bunTarget.concatArrayBuffers = concatArrayBuffers;
+    if (builtins.bun && typeof builtins.bun === 'object') builtins.bun.concatArrayBuffers = concatArrayBuffers;
+
+    // Bun.CSRF (HMAC-based signed tokens with expiresIn, maxAge, encoding, algorithm, sessionId)
+    if (!bunTarget.CSRF && builtins.crypto) {
+      const crypto = builtins.crypto;
+      const defaultSecret = crypto.randomBytes(32).toString('hex');
+      const ALG_TO_HMAC = {
+        'blake2b256': 'sha256',
+        'blake2b512': 'sha512',
+        'sha256': 'sha256',
+        'sha384': 'sha384',
+        'sha512': 'sha512',
+        'sha512-256': 'sha256',
+      };
+      const VALID_ENCODINGS = new Set(['base64url', 'base64', 'hex']);
+      function signPayload(secret, algName, payloadBuf) {
+        const hmacAlg = ALG_TO_HMAC[algName] || 'sha256';
+        return crypto.createHmac(hmacAlg, `${secret}\0${algName}`).update(payloadBuf).digest();
+      }
+      function encodeBuf(buf, enc) {
+        if (enc === 'hex') return buf.toString('hex');
+        if (enc === 'base64') return buf.toString('base64');
+        return buf.toString('base64url');
+      }
+      function decodeStrict(token, enc) {
+        if (enc === 'hex') {
+          if (token.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(token)) return null;
+          return Buffer.from(token, 'hex');
+        }
+        if (enc === 'base64') {
+          if (!/^[A-Za-z0-9+/]+={0,2}$/.test(token)) return null;
+          return Buffer.from(token, 'base64');
+        }
+        if (!/^[A-Za-z0-9_-]+$/.test(token)) return null;
+        return Buffer.from(token, 'base64url');
+      }
+      const CSRF = {
+        generate(secret, options) {
+          if (secret !== undefined && typeof secret === 'object' && secret !== null && options === undefined) {
+            options = secret;
+            secret = options.secret;
+          }
+          const opts = options && typeof options === 'object' ? options : {};
+          const effSecret = secret === undefined ? defaultSecret : secret;
+          if (typeof effSecret !== 'string' || effSecret.length === 0) {
+            throw new TypeError('CSRF secret must be a non-empty string');
+          }
+          const encoding = opts.encoding !== undefined ? String(opts.encoding) : 'base64url';
+          if (!VALID_ENCODINGS.has(encoding)) throw new TypeError(`Invalid CSRF encoding: ${encoding}`);
+          const algorithm = opts.algorithm !== undefined ? String(opts.algorithm) : 'blake2b256';
+          if (!(algorithm in ALG_TO_HMAC)) throw new TypeError(`Invalid CSRF algorithm: ${algorithm}`);
+          const expiresIn = opts.expiresIn !== undefined ? Number(opts.expiresIn) : 24 * 60 * 60 * 1000;
+          if (!Number.isFinite(expiresIn) || expiresIn < 0) throw new RangeError('Invalid expiresIn');
+          let sessionId = '';
+          let hasSession = 0;
+          if (opts.sessionId !== undefined) {
+            if (typeof opts.sessionId !== 'string' || opts.sessionId.length === 0) {
+              throw new TypeError('CSRF sessionId must be a non-empty string');
+            }
+            sessionId = opts.sessionId;
+            hasSession = 1;
+          }
+          const now = Date.now();
+          const exp = now + Math.floor(expiresIn);
+          const nonce = crypto.randomBytes(16);
+          const meta = Buffer.alloc(17);
+          meta[0] = hasSession;
+          meta.writeDoubleBE(now, 1);
+          meta.writeDoubleBE(exp, 9);
+          const payload = Buffer.concat([meta, nonce]);
+          const sigInput = hasSession ? Buffer.concat([payload, Buffer.from('\0' + sessionId, 'utf8')]) : payload;
+          const sig = signPayload(effSecret, algorithm, sigInput);
+          return encodeBuf(Buffer.concat([payload, sig]), encoding);
+        },
+        verify(token, options) {
+          if (typeof token !== 'string' || token.length === 0) {
+            throw new TypeError('CSRF token must be a non-empty string');
+          }
+          const opts = options && typeof options === 'object' ? options : {};
+          const effSecret = opts.secret === undefined ? defaultSecret : opts.secret;
+          if (typeof effSecret !== 'string' || effSecret.length === 0) {
+            throw new TypeError('CSRF secret must be a non-empty string');
+          }
+          const encoding = opts.encoding !== undefined ? String(opts.encoding) : 'base64url';
+          if (!VALID_ENCODINGS.has(encoding)) throw new TypeError(`Invalid CSRF encoding: ${encoding}`);
+          const algorithm = opts.algorithm !== undefined ? String(opts.algorithm) : 'blake2b256';
+          if (!(algorithm in ALG_TO_HMAC)) throw new TypeError(`Invalid CSRF algorithm: ${algorithm}`);
+          let sessionId = '';
+          let hasSession = 0;
+          if (opts.sessionId !== undefined) {
+            if (typeof opts.sessionId !== 'string' || opts.sessionId.length === 0) {
+              throw new TypeError('CSRF sessionId must be a non-empty string');
+            }
+            sessionId = opts.sessionId;
+            hasSession = 1;
+          }
+          const raw = decodeStrict(token, encoding);
+          if (!raw || raw.byteLength < 33 + 32) return false;
+          const payload = raw.subarray(0, 33);
+          const sig = raw.subarray(33);
+          const tokenHasSession = payload[0];
+          if (tokenHasSession !== hasSession) return false;
+          const sigInput = hasSession ? Buffer.concat([payload, Buffer.from('\0' + sessionId, 'utf8')]) : payload;
+          const expected = signPayload(effSecret, algorithm, sigInput);
+          if (sig.byteLength !== expected.byteLength) return false;
+          if (!crypto.timingSafeEqual(sig, expected)) return false;
+          const issuedAt = payload.readDoubleBE(1);
+          const expAt = payload.readDoubleBE(9);
+          const now = Date.now();
+          if (now > expAt) return false;
+          if (opts.maxAge !== undefined) {
+            const maxAge = Number(opts.maxAge);
+            if (!Number.isFinite(maxAge) || now - issuedAt > maxAge) return false;
+          }
+          return true;
+        },
+      };
+      bunTarget.CSRF = CSRF;
+      if (builtins.bun && typeof builtins.bun === 'object') builtins.bun.CSRF = CSRF;
+    }
+  }
+
+  // DOMException options object ({ name, cause }) & standard error constants
+  if (typeof globalThis.DOMException === 'function') {
+    const OrigDOMException = globalThis.DOMException;
+    const DOM_CODES = {
+      IndexSizeError: 1, DOMStringSizeError: 2, HierarchyRequestError: 3, WrongDocumentError: 4,
+      InvalidCharacterError: 5, NoDataAllowedError: 6, NoModificationAllowedError: 7, NotFoundError: 8,
+      NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11, SyntaxError: 12,
+      InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, ValidationError: 16,
+      TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21,
+      QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25,
+    };
+    const DOM_CONSTS = {
+      INDEX_SIZE_ERR: 1, DOMSTRING_SIZE_ERR: 2, HIERARCHY_REQUEST_ERR: 3, WRONG_DOCUMENT_ERR: 4,
+      INVALID_CHARACTER_ERR: 5, NO_DATA_ALLOWED_ERR: 6, NO_MODIFICATION_ALLOWED_ERR: 7, NOT_FOUND_ERR: 8,
+      NOT_SUPPORTED_ERR: 9, INUSE_ATTRIBUTE_ERR: 10, INVALID_STATE_ERR: 11, SYNTAX_ERR: 12,
+      INVALID_MODIFICATION_ERR: 13, NAMESPACE_ERR: 14, INVALID_ACCESS_ERR: 15, VALIDATION_ERR: 16,
+      TYPE_MISMATCH_ERR: 17, SECURITY_ERR: 18, NETWORK_ERR: 19, ABORT_ERR: 20, URL_MISMATCH_ERR: 21,
+      QUOTA_EXCEEDED_ERR: 22, TIMEOUT_ERR: 23, INVALID_NODE_TYPE_ERR: 24, DATA_CLONE_ERR: 25,
+    };
+    class CompatDOMException extends Error {
+      constructor(message = '', nameOrOptions = 'Error') {
+        const isObj = nameOrOptions !== null && typeof nameOrOptions === 'object';
+        const name = isObj ? (nameOrOptions.name !== undefined ? String(nameOrOptions.name) : 'Error') : (nameOrOptions !== undefined ? String(nameOrOptions) : 'Error');
+        super(message !== undefined ? String(message) : '');
+        this.name = name;
+        this.code = DOM_CODES[name] || 0;
+        if (isObj && 'cause' in nameOrOptions) this.cause = nameOrOptions.cause;
+      }
+    }
+    Object.assign(CompatDOMException, DOM_CONSTS);
+    Object.assign(CompatDOMException.prototype, DOM_CONSTS);
+    globalThis.DOMException = CompatDOMException;
+  }
+
+  // AbortController / AbortSignal default reason message ("The operation was aborted.")
+  if (typeof globalThis.AbortController === 'function' && globalThis.AbortController.prototype) {
+    const origAbort = globalThis.AbortController.prototype.abort;
+    globalThis.AbortController.prototype.abort = function abort(reason) {
+      if (arguments.length === 0 || reason === undefined) {
+        return origAbort.call(this, new globalThis.DOMException('The operation was aborted.', 'AbortError'));
+      }
+      return origAbort.call(this, reason);
+    };
+  }
+  if (typeof globalThis.AbortSignal === 'function') {
+    const origStaticAbort = globalThis.AbortSignal.abort;
+    if (typeof origStaticAbort === 'function') {
+      globalThis.AbortSignal.abort = function abort(reason) {
+        if (arguments.length === 0 || reason === undefined) {
+          return origStaticAbort.call(this, new globalThis.DOMException('The operation was aborted.', 'AbortError'));
+        }
+        return origStaticAbort.call(this, reason);
+      };
+    }
+    globalThis.AbortSignal.timeout = function timeout(ms) {
+      const delay = Number(ms);
+      if (!Number.isFinite(delay) || delay < 0) throw new TypeError('Invalid timeout');
+      const ac = new globalThis.AbortController();
+      const t = globalThis.setTimeout(() => {
+        ac.abort(new globalThis.DOMException('The operation timed out.', 'TimeoutError'));
+      }, delay);
+      if (t && typeof t.unref === 'function') t.unref();
+      return ac.signal;
+    };
+  }
+
+  // URL.createObjectURL / URL.revokeObjectURL / buffer.resolveObjectURL
+  if (typeof globalThis.URL === 'function' && builtins.crypto) {
+    const objectURLStore = new Map();
+    if (typeof globalThis.URL.createObjectURL !== 'function') {
+      globalThis.URL.createObjectURL = function createObjectURL(blob) {
+        if (!blob || typeof blob !== 'object' || typeof blob.arrayBuffer !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "obj" argument must be an instance of Blob.', TypeError);
+        }
+        const id = `blob:nodedata:${builtins.crypto.randomUUID()}`;
+        objectURLStore.set(id, blob);
+        return id;
+      };
+    }
+    if (typeof globalThis.URL.revokeObjectURL !== 'function') {
+      globalThis.URL.revokeObjectURL = function revokeObjectURL(url) {
+        objectURLStore.delete(String(url));
+      };
+    }
+    if (builtins.url && builtins.url.URL) {
+      builtins.url.URL.createObjectURL = globalThis.URL.createObjectURL;
+      builtins.url.URL.revokeObjectURL = globalThis.URL.revokeObjectURL;
+    }
+    if (builtins.buffer && typeof builtins.buffer.resolveObjectURL !== 'function') {
+      builtins.buffer.resolveObjectURL = function resolveObjectURL(id) {
+        if (typeof id !== 'string') return undefined;
+        return objectURLStore.get(id);
+      };
+    }
+  }
+
+  // Web Platform Globals (ErrorEvent, CloseEvent, CustomEvent, ProgressEvent, Performance*, Math.sumPrecise, global EventTarget)
+  if (typeof globalThis.Event === 'function') {
+    if (typeof globalThis.MessageEvent !== 'function') {
+      globalThis.MessageEvent = class MessageEvent extends globalThis.Event {
+        constructor(type, init = {}) {
+          super(type, init);
+          this.data = init && 'data' in init ? init.data : null;
+          this.origin = init && init.origin !== undefined ? String(init.origin) : '';
+          this.lastEventId = init && init.lastEventId !== undefined ? String(init.lastEventId) : '';
+          this.source = init && 'source' in init ? init.source : null;
+          this.ports = init && Array.isArray(init.ports) ? init.ports : [];
+        }
+      };
+    }
+    if (typeof globalThis.ErrorEvent !== 'function') {
+      globalThis.ErrorEvent = class ErrorEvent extends globalThis.Event {
+        constructor(type, init = {}) {
+          super(type, init);
+          this.message = init && init.message !== undefined ? String(init.message) : '';
+          this.filename = init && init.filename !== undefined ? String(init.filename) : '';
+          this.lineno = init && init.lineno !== undefined ? Number(init.lineno) : 0;
+          this.colno = init && init.colno !== undefined ? Number(init.colno) : 0;
+          this.error = init && 'error' in init ? init.error : null;
+        }
+      };
+    }
+    if (typeof globalThis.CloseEvent !== 'function') {
+      globalThis.CloseEvent = class CloseEvent extends globalThis.Event {
+        constructor(type, init = {}) {
+          super(type, init);
+          this.wasClean = Boolean(init && init.wasClean);
+          this.code = init && init.code !== undefined ? Number(init.code) : 0;
+          this.reason = init && init.reason !== undefined ? String(init.reason) : '';
+        }
+      };
+    }
+    if (typeof globalThis.CustomEvent !== 'function') {
+      globalThis.CustomEvent = class CustomEvent extends globalThis.Event {
+        constructor(type, init = {}) {
+          super(type, init);
+          this.detail = init && 'detail' in init ? init.detail : null;
+        }
+      };
+    }
+    if (typeof globalThis.ProgressEvent !== 'function') {
+      globalThis.ProgressEvent = class ProgressEvent extends globalThis.Event {
+        constructor(type, init = {}) {
+          super(type, init);
+          this.lengthComputable = Boolean(init && init.lengthComputable);
+          this.loaded = init && init.loaded !== undefined ? Number(init.loaded) : 0;
+          this.total = init && init.total !== undefined ? Number(init.total) : 0;
+        }
+      };
+    }
+  }
+  if (typeof globalThis.ReadableStreamBYOBReader !== 'function') {
+    globalThis.ReadableStreamBYOBReader = class ReadableStreamBYOBReader {
+      constructor(stream) {
+        if (!stream || typeof stream.getReader !== 'function') throw new TypeError('Invalid ReadableStream');
+        this._inner = stream.getReader();
+      }
+      get closed() { return this._inner.closed; }
+      async read(view) {
+        const r = await this._inner.read();
+        if (r.done) return { done: true, value: view ? new Uint8Array(view.buffer, view.byteOffset, 0) : undefined };
+        return r;
+      }
+      cancel(reason) { return this._inner.cancel(reason); }
+      releaseLock() { return this._inner.releaseLock(); }
+    };
+  }
+  if (typeof globalThis.PerformanceEntry !== 'function') {
+    globalThis.PerformanceEntry = class PerformanceEntry {
+      constructor(name = '', entryType = '', startTime = 0, duration = 0) {
+        this.name = name; this.entryType = entryType; this.startTime = startTime; this.duration = duration;
+      }
+      toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; }
+    };
+  }
+  if (typeof globalThis.PerformanceMark !== 'function') {
+    globalThis.PerformanceMark = class PerformanceMark extends globalThis.PerformanceEntry {
+      constructor(name, opts = {}) {
+        super(String(name), 'mark', opts && opts.startTime !== undefined ? Number(opts.startTime) : (globalThis.performance ? globalThis.performance.now() : 0), 0);
+        this.detail = opts && 'detail' in opts ? opts.detail : null;
+      }
+    };
+  }
+  if (typeof globalThis.PerformanceMeasure !== 'function') {
+    globalThis.PerformanceMeasure = class PerformanceMeasure extends globalThis.PerformanceEntry {
+      constructor(name, startTime = 0, duration = 0, detail = null) {
+        super(String(name), 'measure', startTime, duration);
+        this.detail = detail;
+      }
+    };
+  }
+  if (typeof globalThis.PerformanceObserverEntryList !== 'function') {
+    globalThis.PerformanceObserverEntryList = class PerformanceObserverEntryList {
+      constructor(entries = []) { this._entries = entries; }
+      getEntries() { return this._entries.slice(); }
+      getEntriesByType(t) { return this._entries.filter(e => e.entryType === t); }
+      getEntriesByName(n, t) { return this._entries.filter(e => e.name === n && (!t || e.entryType === t)); }
+    };
+  }
+  if (typeof globalThis.PerformanceObserver !== 'function') {
+    globalThis.PerformanceObserver = class PerformanceObserver {
+      constructor(cb) { if (typeof cb !== 'function') throw new TypeError('callback must be a function'); this._cb = cb; }
+      observe() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    };
+    globalThis.PerformanceObserver.supportedEntryTypes = ['mark', 'measure', 'resource'];
+  }
+  if (typeof globalThis.PerformanceResourceTiming !== 'function') globalThis.PerformanceResourceTiming = class PerformanceResourceTiming extends globalThis.PerformanceEntry {};
+  if (typeof globalThis.PerformanceServerTiming !== 'function') globalThis.PerformanceServerTiming = class PerformanceServerTiming { constructor(name = '', duration = 0, description = '') { this.name = name; this.duration = duration; this.description = description; } };
+  if (typeof globalThis.PerformanceTiming !== 'function') globalThis.PerformanceTiming = class PerformanceTiming {};
+  if (typeof globalThis.Performance !== 'function') globalThis.Performance = class Performance {};
+  if (typeof Math.sumPrecise !== 'function') {
+    Math.sumPrecise = function sumPrecise(items) {
+      if (items === null || items === undefined || typeof items[Symbol.iterator] !== 'function') {
+        throw new TypeError('Math.sumPrecise requires an iterable');
+      }
+      let sum = 0;
+      let c = 0;
+      let hasNegZero = true;
+      let count = 0;
+      for (const x of items) {
+        if (typeof x !== 'number') throw new TypeError('Math.sumPrecise elements must be numbers');
+        count++;
+        if (!Object.is(x, -0)) hasNegZero = false;
+        if (Number.isNaN(x)) return NaN;
+        const t = sum + x;
+        if (Math.abs(sum) >= Math.abs(x)) c += (sum - t) + x;
+        else c += (x - t) + sum;
+        sum = t;
+      }
+      if (count === 0 || hasNegZero) return -0;
+      return sum + c;
+    };
+  }
+  if (typeof globalThis.EventTarget === 'function' && typeof globalThis.dispatchEvent !== 'function') {
+    const globalTarget = new globalThis.EventTarget();
+    globalThis.addEventListener = (t, l, o) => globalTarget.addEventListener(t, l, o);
+    globalThis.removeEventListener = (t, l, o) => globalTarget.removeEventListener(t, l, o);
+    globalThis.dispatchEvent = (e) => globalTarget.dispatchEvent(e);
+    for (const [prop, evName] of [['onerror', 'error'], ['onmessage', 'message']]) {
+      let current = null;
+      Object.defineProperty(globalThis, prop, {
+        configurable: true,
+        enumerable: true,
+        get() { return current; },
+        set(fn) {
+          if (current) globalTarget.removeEventListener(evName, current);
+          current = typeof fn === 'function' ? fn : null;
+          if (current) globalTarget.addEventListener(evName, current);
+        },
+      });
     }
   }
 

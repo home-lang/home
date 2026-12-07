@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-07 21:23 UTC",
-  "git_sha": "4fb3fb9ff",
+  "generated_at": "2026-12-07 21:44 UTC",
+  "git_sha": "c20f2e98d",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -279,12 +279,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 63,
-      "skipped": 19,
-      "failed": 346,
-      "pass_rate_pct": 15.4,
-      "coverage_pct": 14.72,
-      "elapsed_sec": 159.6,
+      "passed": 67,
+      "skipped": 20,
+      "failed": 341,
+      "pass_rate_pct": 16.42,
+      "coverage_pct": 15.65,
+      "elapsed_sec": 161.7,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -599,12 +599,12 @@
           "coverage_pct": 0.0
         },
         "test": {
-          "passed": 17,
-          "skipped": 3,
-          "failed": 55,
+          "passed": 19,
+          "skipped": 4,
+          "failed": 52,
           "total": 75,
-          "pass_rate_pct": 23.6,
-          "coverage_pct": 22.7
+          "pass_rate_pct": 26.8,
+          "coverage_pct": 25.3
         },
         "transpiler": {
           "passed": 0,
@@ -631,12 +631,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 11,
+          "passed": 13,
           "skipped": 2,
-          "failed": 43,
+          "failed": 41,
           "total": 56,
-          "pass_rate_pct": 20.4,
-          "coverage_pct": 19.6
+          "pass_rate_pct": 24.1,
+          "coverage_pct": 23.2
         },
         "wasm": {
           "passed": 0,
@@ -759,12 +759,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 12,
+      "passed": 13,
       "skipped": 7,
-      "failed": 132,
-      "pass_rate_pct": 8.33,
-      "coverage_pct": 7.95,
-      "elapsed_sec": 95.5,
+      "failed": 131,
+      "pass_rate_pct": 9.03,
+      "coverage_pct": 8.61,
+      "elapsed_sec": 97.4,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -775,12 +775,12 @@
           "coverage_pct": 16.7
         },
         "abort": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "broadcastchannel": {
           "passed": 0,
@@ -914,7 +914,7 @@
         },
         {
           "error": "Error: Expected function to throw",
-          "count": 4
+          "count": 5
         },
         {
           "error": "RangeError: The encoding label provided is invalid.",
@@ -933,12 +933,16 @@
           "count": 2
         },
         {
+          "error": "Error: Expected false to be true",
+          "count": 2
+        },
+        {
           "error": "home-tool (zig-js): Error: cannot resolve module ws from <path>",
           "count": 2
         },
         {
-          "error": "Error: Expected { name: \"AbortError\", message: \"This operation was aborted\", code: 20, INDEX_SIZE_ERR: 1, DOMSTRING_SIZE",
-          "count": 1
+          "error": "ReferenceError: Can't find variable: Worker",
+          "count": 2
         },
         {
           "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
@@ -979,10 +983,6 @@
         {
           "error": "Error: Expected \"AAAA\" to be \"BBBB\"",
           "count": 1
-        },
-        {
-          "error": "Error: Expected \"none\" to be \"disposed\"",
-          "count": 1
         }
       ],
       "title": "Web Platform APIs (js/web)",
@@ -991,20 +991,20 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 36,
+      "passed": 38,
       "skipped": 17,
-      "failed": 212,
-      "pass_rate_pct": 14.52,
-      "coverage_pct": 13.58,
-      "elapsed_sec": 49.5,
+      "failed": 210,
+      "pass_rate_pct": 15.32,
+      "coverage_pct": 14.34,
+      "elapsed_sec": 52.2,
       "categories": {
         "(root)": {
-          "passed": 5,
+          "passed": 7,
           "skipped": 2,
-          "failed": 14,
+          "failed": 12,
           "total": 21,
-          "pass_rate_pct": 26.3,
-          "coverage_pct": 23.8
+          "pass_rate_pct": 36.8,
+          "coverage_pct": 33.3
         },
         "assert": {
           "passed": 1,
@@ -1285,11 +1285,11 @@
           "count": 13
         },
         {
-          "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
-          "count": 10
+          "error": "TIMEOUT (4.0s)",
+          "count": 11
         },
         {
-          "error": "TIMEOUT (4.0s)",
+          "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
           "count": 10
         },
         {
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 716,
+      "passed": 718,
       "skipped": 691,
-      "failed": 1411,
-      "pass_rate_pct": 33.66,
-      "coverage_pct": 25.41,
-      "elapsed_sec": 510.3,
+      "failed": 1409,
+      "pass_rate_pct": 33.76,
+      "coverage_pct": 25.48,
+      "elapsed_sec": 500.5,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1623,12 +1623,12 @@
           "coverage_pct": 25.0
         },
         "domexception": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "dsa": {
           "passed": 0,
@@ -2295,12 +2295,12 @@
           "coverage_pct": 0.0
         },
         "websocket": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "webstream": {
           "passed": 0,
@@ -2346,7 +2346,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 189
+          "count": 190
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
@@ -2354,19 +2354,19 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 130
+          "count": 127
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 114
+          "count": 112
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 101
+          "count": 103
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 48
+          "count": 49
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -2374,7 +2374,7 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 23
+          "count": 24
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
