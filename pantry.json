@@ -48,7 +48,7 @@
     "ziglang.org": "0.17.0-dev.2163+89ff10d56"
   },
   "zig": {
-    "zig-js": "0.2.3"
+    "zig-js": "0.2.4"
   },
   "workspaces": [
     "./packages/vscode-home",

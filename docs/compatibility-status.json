@@ -1,6 +1,7 @@
 {
-  "generated_at": "2026-12-07 02:26 UTC",
-  "git_sha": "c34ccf7bb",
+  "generated_at": "2026-12-07 02:43 UTC",
+  "git_sha": "686f9dd02",
+  "zig_js_version": "0.2.4",
   "suites": {
     "ts_cli": {
       "name": "ts_cli",
@@ -277,7 +278,7 @@
       "skipped": 0,
       "failed": 355,
       "pass_rate_pct": 17.06,
-      "elapsed_sec": 50.5,
+      "elapsed_sec": 50.2,
       "categories": {
         "(root)": {
           "passed": 4,
@@ -708,7 +709,7 @@
       "skipped": 0,
       "failed": 137,
       "pass_rate_pct": 9.27,
-      "elapsed_sec": 28.6,
+      "elapsed_sec": 30.6,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -833,7 +834,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (5.0s)",
-          "count": 40
+          "count": 39
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -860,6 +861,10 @@
           "count": 2
         },
         {
+          "error": "Uncaught uncaughtException: TypeError: timer.refresh is not a function. (In 'timer.refresh()', 'timer.refresh' is undefi",
+          "count": 2
+        },
+        {
           "error": "home-tool (zig-js): Error: cannot resolve module ws from <path>",
           "count": 2
         },
@@ -872,11 +877,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): TypeError: Bun.gc is not a function. (In 'Bun.gc(true)', 'Bun.gc' is undefined)\\n\" ",
+          "error": "Error: Expected { stdout: \"\", exitCode: 1, stderr: \"home-tool (zig-js): TypeError: Bun.gc is not a function. (In 'Bun.gc",
           "count": 1
         },
         {
-          "error": "Error: Expected { stdout: \"\", exitCode: 1, stderr: \"home-tool (zig-js): TypeError: Bun.gc is not a function. (In 'Bun.gc",
+          "error": "Error: Expected \"home-tool (zig-js): TypeError: Bun.gc is not a function. (In 'Bun.gc(true)', 'Bun.gc' is undefined)\\n\" ",
           "count": 1
         },
         {
@@ -892,15 +897,11 @@
           "count": 1
         },
         {
-          "error": "TypeError: crypto.subtle.generateKey is not a function. (In 'crypto.subtle.generateKey(\"Ed25519\", true, [\"sign\", \"verify",
-          "count": 1
-        },
-        {
           "error": "TypeError: readableStreamFromArray([input.value]).pipeThrough is not a function. (In 'readableStreamFromArray([input.val",
           "count": 1
         },
         {
-          "error": "TypeError: input.pipeThrough is not a function. (In 'input.pipeThrough(new TextDecoderStream())', 'input.pipeThrough' is",
+          "error": "TypeError: crypto.subtle.generateKey is not a function. (In 'crypto.subtle.generateKey(\"Ed25519\", true, [\"sign\", \"verify",
           "count": 1
         },
         {
@@ -908,7 +909,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected \"none\" to be \"disposed\"",
+          "error": "TypeError: input.pipeThrough is not a function. (In 'input.pipeThrough(new TextDecoderStream())', 'input.pipeThrough' is",
           "count": 1
         }
       ],
@@ -922,7 +923,7 @@
       "skipped": 0,
       "failed": 226,
       "pass_rate_pct": 14.72,
-      "elapsed_sec": 21.6,
+      "elapsed_sec": 22.3,
       "categories": {
         "(root)": {
           "passed": 5,
@@ -1220,11 +1221,11 @@
           "count": 2
         },
         {
-          "error": "Error: Home process.binding supports native fs/os.errno constants only",
+          "error": "Error: Expected NOT: Expected function not to throw",
           "count": 2
         },
         {
-          "error": "Error: Expected NOT: Expected function not to throw",
+          "error": "Error: Home process.binding supports native fs/os.errno constants only",
           "count": 2
         },
         {
@@ -1258,11 +1259,11 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 380,
+      "passed": 400,
       "skipped": 690,
-      "failed": 1748,
-      "pass_rate_pct": 17.86,
-      "elapsed_sec": 123.5,
+      "failed": 1728,
+      "pass_rate_pct": 18.8,
+      "elapsed_sec": 123.3,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1370,11 +1371,11 @@
           "pass_rate_pct": 0.0
         },
         "client": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 100.0
         },
         "cluster": {
           "passed": 0,
@@ -1580,11 +1581,11 @@
           "pass_rate_pct": 100.0
         },
         "fs": {
-          "passed": 52,
+          "passed": 53,
           "skipped": 8,
-          "failed": 268,
+          "failed": 267,
           "total": 328,
-          "pass_rate_pct": 16.2
+          "pass_rate_pct": 16.6
         },
         "global": {
           "passed": 2,
@@ -1601,11 +1602,11 @@
           "pass_rate_pct": 100.0
         },
         "http": {
-          "passed": 39,
+          "passed": 57,
           "skipped": 9,
-          "failed": 309,
+          "failed": 291,
           "total": 357,
-          "pass_rate_pct": 11.2
+          "pass_rate_pct": 16.4
         },
         "http2": {
           "passed": 0,
@@ -2115,15 +2116,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (5.0s)",
-          "count": 133
+          "count": 146
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 125
+          "count": 127
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 92
+          "count": 98
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module dgram from <path>",
@@ -2131,7 +2132,7 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 60
+          "count": 61
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module cluster from <path>",
@@ -2143,39 +2144,31 @@
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 37
+          "count": 38
+        },
+        {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
+          "count": 33
         },
         {
           "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer()', 'net.createServer' is undef",
           "count": 29
         },
         {
-          "error": "Uncaught unhandledRejection: TypeError: fetch failed: ConnectionRefused",
-          "count": 28
-        },
-        {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 26
-        },
-        {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
           "count": 22
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: Cannot call a class constructor HttpServer without |new|",
-          "count": 16
         },
         {
           "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(`",
           "count": 14
         },
         {
-          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(__filename)')",
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
           "count": 13
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 12
+          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(__filename)')",
+          "count": 13
         },
         {
           "error": "home-tool (zig-js): TypeError: require(\"util\").debuglog is not a function. (In 'require(\"util\").debuglog(\"test\")', 'requ",
@@ -2186,12 +2179,20 @@
           "count": 12
         },
         {
-          "error": "Uncaught unhandledRejection: TypeError: fetch failed: HttpConnectionClosing",
-          "count": 12
-        },
-        {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 11
+        },
+        {
+          "error": "at AssertionError (home:tool-builtins-install:<line>)",
+          "count": 10
+        },
+        {
+          "error": "home-tool (zig-js): Error: cannot resolve module stream/web from <path>",
+          "count": 10
+        },
+        {
+          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer(function(socket) {",
+          "count": 10
         }
       ],
       "title": "Official Node.js Test Suite (test/parallel)",
@@ -2200,11 +2201,11 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 6,
+      "passed": 7,
       "skipped": 16,
-      "failed": 28,
-      "pass_rate_pct": 17.65,
-      "elapsed_sec": 5.2,
+      "failed": 27,
+      "pass_rate_pct": 20.59,
+      "elapsed_sec": 0.9,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2249,11 +2250,11 @@
           "pass_rate_pct": 25.0
         },
         "http": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 4,
-          "pass_rate_pct": 25.0
+          "pass_rate_pct": 50.0
         },
         "http2": {
           "passed": 0,
@@ -2340,19 +2341,19 @@
           "count": 2
         },
         {
-          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer()', 'net.createServer' is undef",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
           "count": 2
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 1
+          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer()', 'net.createServer' is undef",
+          "count": 2
         },
         {
           "error": "home-tool (zig-js): RangeError: Invalid ArrayBuffer length",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: Home readdir recursive enumeration is not implemented",
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
           "count": 1
         },
         {
@@ -2360,11 +2361,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught unhandledRejection: TypeError: fetch failed: HttpConnectionClosing",
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: The input did not match /ECONNREFUSED/",
           "count": 1
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: The input did not match /ECONNREFUSED/",
+          "error": "home-tool (zig-js): Error: Home readdir recursive enumeration is not implemented",
           "count": 1
         },
         {
@@ -2372,11 +2373,11 @@
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module cluster from <path>",
+          "error": "Uncaught uncaughtException: Error: Command failed: /bin/sh -c \"${ESCAPED_0}\" \"${ESCAPED_1}\"",
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: Error: Command failed: /bin/sh -c \"${ESCAPED_0}\" \"${ESCAPED_1}\"",
+          "error": "home-tool (zig-js): Error: cannot resolve module cluster from <path>",
           "count": 1
         },
         {
@@ -2400,11 +2401,11 @@
           "count": 1
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
+          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(__filename)')",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(__filename)')",
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
           "count": 1
         }
       ],

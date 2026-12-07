@@ -1,6 +1,6 @@
 # Home Compatibility Status — TypeScript, Bun, and Node.js
 
-_Generated on 2026-12-07 02:26 UTC against commit `c34ccf7bb` using the real upstream TypeScript, Bun, Web, and Node.js test suites vendored in this repository._
+_Generated on 2026-12-07 02:43 UTC against commit `686f9dd02` using the real upstream TypeScript, Bun, Web, and Node.js test suites vendored in this repository._
 
 Pass rates are computed honestly over **runnable** tests (`passed / (total - skipped)`); platform/feature skips (`1..0 # Skipped:`) are reported separately and excluded from pass counts.
 
@@ -13,8 +13,8 @@ Pass rates are computed honestly over **runnable** tests (`passed / (total - ski
 | **Bun Official Test Suite (js/bun)** | `packages/runtime/test/test/js/bun/**` | 73 | 0 | 355 | 428 | **17.1%** |
 | **Web API Test Suite (js/web)** | `packages/runtime/test/test/js/web/**` | 14 | 0 | 137 | 151 | **9.3%** |
 | **Bun Node.js Compat Suite (js/node)** | `packages/runtime/test/test/js/node/**/*.test.*` | 39 | 0 | 226 | 265 | **14.7%** |
-| **Official Node.js Test Suite (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 380 | 690 | 1748 | 2818 | **17.9%** |
-| **Official Node.js Test Suite (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 6 | 16 | 28 | 50 | **17.6%** |
+| **Official Node.js Test Suite (test/parallel)** | `packages/runtime/test/test/js/node/test/parallel/test-*` | 400 | 690 | 1728 | 2818 | **18.8%** |
+| **Official Node.js Test Suite (test/sequential)** | `packages/runtime/test/test/js/node/test/sequential/test-*` | 7 | 16 | 27 | 50 | **20.6%** |
 
 ## Official TypeScript Conformance Suite (coarse) (`3778/3842` runnable passed, `354` skipped, 98.3%)
 
@@ -158,17 +158,17 @@ Pass rates are computed honestly over **runnable** tests (`passed / (total - ski
 
 | Count | Error |
 |---:|---|
-| 40 | `TIMEOUT (5.0s)` |
+| 39 | `TIMEOUT (5.0s)` |
 | 4 | `home-tool (zig-js): Error: Test runner did not settle before exit` |
 | 3 | `RangeError: The encoding label provided is invalid.` |
 | 3 | `SyntaxError: JSON Parse error: Unexpected EOF` |
 | 2 | `Error: Expected 1 to be 0` |
 | 2 | `home-tool (zig-js): Error: cannot resolve module node:tls from <path>` |
 | 2 | `TypeError: ReadableStream Request body requires duplex` |
+| 2 | `Uncaught uncaughtException: TypeError: timer.refresh is not a function. (In 'timer.refresh()', 'timer.refresh' is undefi` |
 | 2 | `home-tool (zig-js): Error: cannot resolve module ws from <path>` |
 | 2 | `TypeError: Bun.listen is not a function. (In 'Bun.listen({ socket: { data(socket, data) {` |
 | 1 | `Error: Expected "home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'" to be ""` |
-| 1 | `Error: Expected "home-tool (zig-js): TypeError: Bun.gc is not a function. (In 'Bun.gc(true)', 'Bun.gc' is undefined)\n" ` |
 | 1 | `Error: Expected { stdout: "", exitCode: 1, stderr: "home-tool (zig-js): TypeError: Bun.gc is not a function. (In 'Bun.gc` |
 
 ## Bun Node.js Compat Suite (js/node) (`39/265` runnable passed, `0` skipped, 14.7%)
@@ -228,13 +228,13 @@ Pass rates are computed honestly over **runnable** tests (`passed / (total - ski
 | 2 | `Error: Expected thrown error (The "string" argument must be of type string) to match "The \"string\" argument must be of` |
 | 2 | `home-tool (zig-js): Error: cannot resolve module node:inspector from <path>` |
 
-## Official Node.js Test Suite (test/parallel) (`380/2128` runnable passed, `690` skipped, 17.9%)
+## Official Node.js Test Suite (test/parallel) (`400/2128` runnable passed, `690` skipped, 18.8%)
 
 | Category | Passed | Skipped | Failed | Total | Runnable Pass Rate |
 |---|---:|---:|---:|---:|---:|
-| `fs` | 52 | 8 | 268 | 328 | 16.2% |
+| `http` | 57 | 9 | 291 | 357 | 16.4% |
+| `fs` | 53 | 8 | 267 | 328 | 16.6% |
 | `stream` | 42 | 2 | 216 | 260 | 16.3% |
-| `http` | 39 | 9 | 309 | 357 | 11.2% |
 | `timers` | 29 | 2 | 25 | 56 | 53.7% |
 | `process` | 23 | 1 | 60 | 84 | 27.7% |
 | `vm` | 20 | 0 | 77 | 97 | 20.6% |
@@ -281,6 +281,7 @@ Pass rates are computed honestly over **runnable** tests (`passed / (total - ski
 | `atomics` | 1 | 0 | 0 | 1 | 100.0% |
 | `bad` | 1 | 0 | 0 | 1 | 100.0% |
 | `beforeexit` | 1 | 0 | 0 | 1 | 100.0% |
+| `client` | 1 | 0 | 0 | 1 | 100.0% |
 | `eventsource` | 1 | 0 | 0 | 1 | 100.0% |
 | `finalization` | 1 | 0 | 0 | 1 | 100.0% |
 | `handle` | 1 | 0 | 0 | 1 | 100.0% |
@@ -322,7 +323,6 @@ Pass rates are computed honestly over **runnable** tests (`passed / (total - ski
 | `blob` | 0 | 1 | 0 | 1 | 0.0% |
 | `broadcastchannel` | 0 | 0 | 1 | 1 | 0.0% |
 | `c` | 0 | 0 | 1 | 1 | 0.0% |
-| `client` | 0 | 0 | 1 | 1 | 0.0% |
 | `config` | 0 | 1 | 0 | 1 | 0.0% |
 | `coverage` | 0 | 0 | 1 | 1 | 0.0% |
 | `datetime` | 0 | 0 | 1 | 1 | 0.0% |
@@ -358,27 +358,27 @@ Pass rates are computed honestly over **runnable** tests (`passed / (total - ski
 
 | Count | Error |
 |---:|---|
-| 133 | `TIMEOUT (5.0s)` |
-| 125 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification` |
-| 92 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)` |
+| 146 | `TIMEOUT (5.0s)` |
+| 127 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification` |
+| 98 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)` |
 | 75 | `home-tool (zig-js): Error: cannot resolve module dgram from <path>` |
-| 60 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception` |
+| 61 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception` |
 | 57 | `home-tool (zig-js): Error: cannot resolve module cluster from <path>` |
 | 43 | `home-tool (zig-js): Error: cannot resolve module stream/iter from <path>` |
-| 37 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)` |
+| 38 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)` |
+| 33 | `Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)` |
 | 29 | `home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer()', 'net.createServer' is undef` |
-| 28 | `Uncaught unhandledRejection: TypeError: fetch failed: ConnectionRefused` |
-| 26 | `Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)` |
 | 22 | `home-tool (zig-js): Error: Module evaluation is still pending: <path>` |
+| 14 | `home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker('` |
 
-## Official Node.js Test Suite (test/sequential) (`6/34` runnable passed, `16` skipped, 17.6%)
+## Official Node.js Test Suite (test/sequential) (`7/34` runnable passed, `16` skipped, 20.6%)
 
 | Category | Passed | Skipped | Failed | Total | Runnable Pass Rate |
 |---|---:|---:|---:|---:|---:|
+| `http` | 2 | 0 | 2 | 4 | 50.0% |
 | `timers` | 2 | 0 | 0 | 2 | 100.0% |
 | `net` | 1 | 0 | 9 | 10 | 10.0% |
 | `fs` | 1 | 0 | 3 | 4 | 25.0% |
-| `http` | 1 | 0 | 3 | 4 | 25.0% |
 | `child_process` | 1 | 0 | 2 | 3 | 33.3% |
 | `sea` | 0 | 9 | 0 | 9 | 0.0% |
 | `tls` | 0 | 4 | 0 | 4 | 0.0% |
@@ -400,13 +400,12 @@ Pass rates are computed honestly over **runnable** tests (`passed / (total - ski
 | 3 | `home-tool (zig-js): TypeError: net.createConnection is not a function. (In 'net.createConnection(common.PORT)', 'net.cre` |
 | 2 | `home-tool (zig-js): Error: cannot resolve module dgram from <path>` |
 | 2 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)` |
+| 2 | `Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)` |
 | 2 | `home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer()', 'net.createServer' is undef` |
-| 1 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification` |
 | 1 | `home-tool (zig-js): RangeError: Invalid ArrayBuffer length` |
-| 1 | `home-tool (zig-js): Error: Home readdir recursive enumeration is not implemented` |
+| 1 | `home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification` |
 | 1 | `home-tool (zig-js): TypeError: fs.watch is not a function. (In 'fs.watch(filepath)', 'fs.watch' is undefined)` |
-| 1 | `Uncaught unhandledRejection: TypeError: fetch failed: HttpConnectionClosing` |
 | 1 | `Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: The input did not match /ECONNREFUSED/` |
+| 1 | `home-tool (zig-js): Error: Home readdir recursive enumeration is not implemented` |
 | 1 | `SERVER 2>home-tool (zig-js): Error: cannot resolve module worker_threads from <path>` |
-| 1 | `home-tool (zig-js): Error: cannot resolve module cluster from <path>` |
-
+| 1 | `Uncaught uncaughtException: Error: Command failed: /bin/sh -c "${ESCAPED_0}" "${ESCAPED_1}"` |

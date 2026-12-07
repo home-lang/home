@@ -2232,145 +2232,263 @@
           flushHeaders() { this.headersSent = true; }
           destroy() { this.end(); return this; }
         }
-        class HttpServer extends EventEmitterCls {
-          constructor(optsOrListener, maybeListener) {
-            super();
-            const listener = typeof optsOrListener === 'function' ? optsOrListener : maybeListener;
-            if (typeof listener === 'function') this.on('request', listener);
-            this._srv = null;
-            this.listening = false;
-            this.timeout = 0;
-            this.keepAliveTimeout = 5000;
-            this.headersTimeout = 60000;
-          }
-          listen(portOrOpts, hostOrCb, backlogOrCb, maybeCb) {
-            let port = 0, hostname = '127.0.0.1', cb = null;
-            if (typeof portOrOpts === 'function') { cb = portOrOpts; }
-            else if (portOrOpts && typeof portOrOpts === 'object') {
-              port = Number(portOrOpts.port || 0);
-              hostname = portOrOpts.host || portOrOpts.hostname || '127.0.0.1';
-              cb = typeof hostOrCb === 'function' ? hostOrCb : null;
-            } else {
-              port = Number(portOrOpts || 0);
-              if (typeof hostOrCb === 'function') cb = hostOrCb;
-              else if (typeof hostOrCb === 'string') {
-                hostname = hostOrCb;
-                cb = typeof backlogOrCb === 'function' ? backlogOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
-              } else {
-                cb = typeof backlogOrCb === 'function' ? backlogOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
-              }
-            }
-            if (typeof cb === 'function') this.once('listening', cb);
-            const self = this;
-            try {
-              this._srv = bunApi.serve({
-                port,
-                hostname,
-                async fetch(webReq) {
-                  let bodyBytes = null;
-                  if (webReq.method !== 'GET' && webReq.method !== 'HEAD') {
-                    try { bodyBytes = new Uint8Array(await webReq.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
-                  }
-                  const parsedUrl = new URL(webReq.url);
-                  const req = new IncomingMessage({
-                    method: webReq.method,
-                    url: parsedUrl.pathname + parsedUrl.search,
-                    headers: Array.from(webReq.headers.entries()),
-                    bodyBytes,
-                  });
-                  return await new Promise(resolve => {
-                    const res = new ServerResponse(resolve);
-                    self.emit('request', req, res);
-                  });
-                },
-              });
-              this.listening = true;
-              queueMicrotask(() => this.emit('listening'));
-            } catch (err) {
-              queueMicrotask(() => this.emit('error', err));
-            }
-            return this;
-          }
-          address() {
-            if (!this._srv) return null;
-            return { address: this._srv.hostname || '127.0.0.1', family: 'IPv4', port: this._srv.port };
-          }
-          close(cb) {
-            if (this._srv) {
-              try { this._srv.stop(true); } catch {}
-              this._srv = null;
-            }
-            this.listening = false;
-            queueMicrotask(() => {
-              this.emit('close');
-              if (typeof cb === 'function') cb();
-            });
-            return this;
-          }
-          closeAllConnections() { return this.close(); }
-          closeIdleConnections() {}
-          ref() { return this; }
-          unref() { return this; }
-          setTimeout(ms, cb) { this.timeout = ms; if (typeof cb === 'function') this.on('timeout', cb); return this; }
+        function HttpServer(optsOrListener, maybeListener) {
+          if (!(this instanceof HttpServer)) return new HttpServer(optsOrListener, maybeListener);
+          EventEmitterCls.call(this);
+          const listener = typeof optsOrListener === 'function' ? optsOrListener : maybeListener;
+          if (typeof listener === 'function') this.on('request', listener);
+          this._srv = null;
+          this.listening = false;
+          this.timeout = 0;
+          this.keepAliveTimeout = 5000;
+          this.headersTimeout = 60000;
+          this.maxHeadersCount = null;
+          this._unrefed = false;
+          this._pendingResolves = new Set();
         }
-        function nodeHttpRequest(urlOrOpts, optsOrCb, maybeCb) {
-          let opts = {}, cb = null;
-          if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
-            const u = new URL(String(urlOrOpts));
-            opts = { protocol: u.protocol, hostname: u.hostname, port: u.port, path: u.pathname + u.search };
-            if (typeof optsOrCb === 'function') cb = optsOrCb;
-            else { Object.assign(opts, optsOrCb || {}); cb = maybeCb; }
+        Object.setPrototypeOf(HttpServer.prototype, EventEmitterCls.prototype);
+        Object.setPrototypeOf(HttpServer, EventEmitterCls);
+        HttpServer.prototype.listen = function listen(portOrOpts, hostOrCb, backlogOrCb, maybeCb) {
+          let port = 0, hostname = '127.0.0.1', cb = null;
+          if (typeof portOrOpts === 'function') { cb = portOrOpts; }
+          else if (portOrOpts && typeof portOrOpts === 'object') {
+            port = Number(portOrOpts.port || 0);
+            hostname = portOrOpts.host || portOrOpts.hostname || '127.0.0.1';
+            cb = typeof hostOrCb === 'function' ? hostOrCb : null;
           } else {
-            opts = Object.assign({}, urlOrOpts || {});
-            cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
-          }
-          const req = new EventEmitterCls();
-          const bodyChunks = [];
-          const reqHeaders = Object.assign({}, opts.headers || {});
-          req.setHeader = (k, v) => { reqHeaders[k] = v; };
-          req.getHeader = k => reqHeaders[k];
-          req.removeHeader = k => { delete reqHeaders[k]; };
-          req.write = chunk => { if (chunk !== undefined && chunk !== null) bodyChunks.push(bufferApi.Buffer.isBuffer(chunk) ? chunk : bufferApi.Buffer.from(String(chunk))); return true; };
-          req.abort = () => { req.destroyed = true; };
-          req.destroy = () => { req.destroyed = true; req.emit('close'); return req; };
-          req.setTimeout = () => req;
-          req.flushHeaders = () => {};
-          if (typeof cb === 'function') req.once('response', cb);
-          req.end = chunk => {
-            if (chunk !== undefined && chunk !== null) req.write(chunk);
-            const proto = opts.protocol || 'http:';
-            const host = opts.hostname || opts.host || '127.0.0.1';
-            const portPart = opts.port ? `:${opts.port}` : '';
-            const pathPart = opts.path || '/';
-            const fullUrl = `${proto}//${host}${portPart}${pathPart}`;
-            const method = (opts.method || 'GET').toUpperCase();
-            const fetchInit = { method, headers: reqHeaders };
-            if (bodyChunks.length > 0 && method !== 'GET' && method !== 'HEAD') {
-              fetchInit.body = bufferApi.Buffer.concat(bodyChunks);
+            port = Number(portOrOpts || 0);
+            if (typeof hostOrCb === 'function') cb = hostOrCb;
+            else if (typeof hostOrCb === 'string') {
+              hostname = hostOrCb;
+              cb = typeof backlogOrCb === 'function' ? backlogOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+            } else {
+              cb = typeof backlogOrCb === 'function' ? backlogOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
             }
+          }
+          if (hostname === '::' || hostname === '0.0.0.0') hostname = '127.0.0.1';
+          if (typeof cb === 'function') this.once('listening', cb);
+          const self = this;
+          try {
+            this._srv = bunApi.serve({
+              port,
+              hostname,
+              async fetch(webReq) {
+                let bodyBytes = null;
+                if (webReq.method !== 'GET' && webReq.method !== 'HEAD') {
+                  try { bodyBytes = new Uint8Array(await webReq.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
+                }
+                const parsedUrl = new URL(webReq.url);
+                const req = new IncomingMessage({
+                  method: webReq.method,
+                  url: parsedUrl.pathname + parsedUrl.search,
+                  headers: Array.from(webReq.headers.entries()),
+                  bodyBytes,
+                });
+                return await new Promise(resolve => {
+                  let done = false;
+                  const finish = response => {
+                    if (done) return;
+                    done = true;
+                    self._pendingResolves.delete(finish);
+                    resolve(response);
+                  };
+                  self._pendingResolves.add(finish);
+                  const res = new ServerResponse(finish);
+                  try {
+                    self.emit('request', req, res);
+                  } catch {
+                    finish(new Response('', { status: 500 }));
+                  }
+                });
+              },
+            });
+            this.listening = true;
+            queueMicrotask(() => this.emit('listening'));
+          } catch (err) {
+            queueMicrotask(() => this.emit('error', err));
+          }
+          return this;
+        };
+        HttpServer.prototype.address = function address() {
+          if (!this._srv) return null;
+          return { address: this._srv.hostname || '127.0.0.1', family: 'IPv4', port: this._srv.port };
+        };
+        HttpServer.prototype.close = function close(cb) {
+          for (const finish of Array.from(this._pendingResolves)) {
+            finish(new Response('', { status: 503 }));
+          }
+          this._pendingResolves.clear();
+          if (this._srv) {
+            try { this._srv.stop(true); } catch {}
+            this._srv = null;
+          }
+          this.listening = false;
+          queueMicrotask(() => {
+            this.emit('close');
+            if (typeof cb === 'function') cb();
+          });
+          return this;
+        };
+        HttpServer.prototype.closeAllConnections = function closeAllConnections() { return this.close(); };
+        HttpServer.prototype.closeIdleConnections = function closeIdleConnections() {};
+        HttpServer.prototype.ref = function ref() { this._unrefed = false; return this; };
+        HttpServer.prototype.unref = function unref() {
+          this._unrefed = true;
+          const self = this;
+          const t = timers.setTimeout(() => {
+            if (self._unrefed && self._pendingResolves.size === 0 && self._srv) {
+              try { self._srv.stop(true); } catch {}
+              self._srv = null;
+              self.listening = false;
+            }
+          }, 150);
+          if (t && typeof t.unref === 'function') t.unref();
+          return this;
+        };
+        HttpServer.prototype.setTimeout = function setTimeout(ms, cb) {
+          this.timeout = ms;
+          if (typeof cb === 'function') this.on('timeout', cb);
+          return this;
+        };
+
+        class ClientRequest extends EventEmitterCls {
+          constructor(urlOrOpts, optsOrCb, maybeCb) {
+            super();
+            let opts = {}, cb = null;
+            if (typeof urlOrOpts === 'string' || urlOrOpts instanceof URL) {
+              const u = new URL(String(urlOrOpts));
+              opts = { protocol: u.protocol, hostname: u.hostname, port: u.port, path: u.pathname + u.search };
+              if (typeof optsOrCb === 'function') cb = optsOrCb;
+              else { Object.assign(opts, optsOrCb || {}); cb = maybeCb; }
+            } else {
+              opts = Object.assign({}, urlOrOpts || {});
+              cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+            }
+            this._opts = opts;
+            this._bodyChunks = [];
+            this._reqHeaders = Object.assign({}, opts.headers || {});
+            this.method = (opts.method || 'GET').toUpperCase();
+            this.path = opts.path || '/';
+            this.destroyed = false;
+            this.aborted = false;
+            this.finished = false;
+            this.writableEnded = false;
+            this.socket = { destroy() {}, end() {}, setTimeout() {}, ref() {}, unref() {} };
+            if (typeof cb === 'function') this.once('response', cb);
+          }
+          setHeader(k, v) { this._reqHeaders[k] = v; return this; }
+          getHeader(k) { return this._reqHeaders[k]; }
+          removeHeader(k) { delete this._reqHeaders[k]; }
+          write(chunk) {
+            if (chunk !== undefined && chunk !== null) {
+              this._bodyChunks.push(bufferApi.Buffer.isBuffer(chunk) ? chunk : bufferApi.Buffer.from(String(chunk)));
+            }
+            return true;
+          }
+          abort() { this.aborted = true; this.destroyed = true; this.emit('abort'); this.emit('close'); }
+          destroy(err) {
+            if (this.destroyed) return this;
+            this.destroyed = true;
+            if (err && this.listenerCount('error') > 0) this.emit('error', err);
+            this.emit('close');
+            return this;
+          }
+          setTimeout(ms, cb) { if (typeof cb === 'function') this.on('timeout', cb); return this; }
+          flushHeaders() {}
+          end(chunk, encoding, cb) {
+            if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+            else if (typeof encoding === 'function') { cb = encoding; }
+            if (chunk !== undefined && chunk !== null) this.write(chunk);
+            if (this.writableEnded || this.destroyed) return this;
+            this.writableEnded = true;
+            this.finished = true;
+            const opts = this._opts;
+            const proto = opts.protocol || 'http:';
+            let rawHost = opts.hostname || opts.host || '127.0.0.1';
+            let port = opts.port;
+            if (typeof rawHost === 'string' && rawHost.includes(':') && !rawHost.startsWith('[')) {
+              const idx = rawHost.lastIndexOf(':');
+              if (!port) port = rawHost.slice(idx + 1);
+              rawHost = rawHost.slice(0, idx);
+            }
+            if (rawHost === 'localhost' || rawHost === '::1' || rawHost === '[::1]') rawHost = '127.0.0.1';
+            const portPart = port ? `:${port}` : '';
+            const fullUrl = `${proto}//${rawHost}${portPart}${this.path}`;
+            const fetchInit = { method: this.method, headers: this._reqHeaders };
+            if (this._bodyChunks.length > 0 && this.method !== 'GET' && this.method !== 'HEAD') {
+              fetchInit.body = bufferApi.Buffer.concat(this._bodyChunks);
+            }
+            if (typeof cb === 'function') queueMicrotask(cb);
             globalThis.fetch(fullUrl, fetchInit).then(async webRes => {
+              if (this.destroyed) return;
               const bytes = new Uint8Array(await webRes.arrayBuffer());
+              if (this.destroyed) return;
               const res = new IncomingMessage({
                 statusCode: webRes.status,
                 statusMessage: webRes.statusText || STATUS_CODES[webRes.status] || '',
                 headers: Array.from(webRes.headers.entries()),
                 bodyBytes: bytes,
               });
-              req.emit('response', res);
+              this.emit('response', res);
+              this.emit('finish');
             }, err => {
-              req.emit('error', err);
+              if (this.destroyed) return;
+              if (this.listenerCount('error') > 0) this.emit('error', err);
             });
-            return req;
-          };
-          return req;
+            return this;
+          }
         }
+        function nodeHttpRequest(urlOrOpts, optsOrCb, maybeCb) {
+          return new ClientRequest(urlOrOpts, optsOrCb, maybeCb);
+        }
+        function Agent(options) {
+          if (!(this instanceof Agent)) return new Agent(options);
+          EventEmitterCls.call(this);
+          this.options = Object.assign({}, options || {});
+          this.defaultPort = this.options.defaultPort || 80;
+          this.protocol = this.options.protocol || 'http:';
+          this.maxSockets = this.options.maxSockets !== undefined ? this.options.maxSockets : Infinity;
+          this.maxTotalSockets = this.options.maxTotalSockets !== undefined ? this.options.maxTotalSockets : Infinity;
+          this.maxFreeSockets = this.options.maxFreeSockets !== undefined ? this.options.maxFreeSockets : 256;
+          this.keepAlive = Boolean(this.options.keepAlive);
+          this.keepAliveMsecs = this.options.keepAliveMsecs || 1000;
+          this.sockets = Object.create(null);
+          this.freeSockets = Object.create(null);
+          this.requests = Object.create(null);
+          if (typeof this.maxTotalSockets === 'number' && (Number.isNaN(this.maxTotalSockets) || this.maxTotalSockets <= 0)) {
+            const e = new RangeError('maxTotalSockets must be > 0');
+            e.code = 'ERR_OUT_OF_RANGE';
+            throw e;
+          }
+        }
+        Object.setPrototypeOf(Agent.prototype, EventEmitterCls.prototype);
+        Object.setPrototypeOf(Agent, EventEmitterCls);
+        Agent.defaultMaxSockets = Infinity;
+        Agent.prototype.getName = function getName(options = {}) {
+          let name = (options.host || 'localhost') + ':';
+          if (options.port) name += options.port;
+          name += ':';
+          if (options.localAddress) name += options.localAddress;
+          if (options.family === 4 || options.family === 6) name += `:${options.family}`;
+          if (options.socketPath) name += `:${options.socketPath}`;
+          return name;
+        };
+        Agent.prototype.addRequest = function addRequest() {};
+        Agent.prototype.destroy = function destroy() {
+          this.sockets = Object.create(null);
+          this.freeSockets = Object.create(null);
+          this.requests = Object.create(null);
+        };
         httpMod.STATUS_CODES = STATUS_CODES;
         httpMod.METHODS = METHODS;
         httpMod.Server = HttpServer;
         httpMod.IncomingMessage = IncomingMessage;
         httpMod.ServerResponse = ServerResponse;
-        httpMod.Agent = class Agent { constructor(o) { this.options = o || {}; } destroy() {} };
-        httpMod.globalAgent = new httpMod.Agent();
+        httpMod.OutgoingMessage = ServerResponse;
+        httpMod.ClientRequest = ClientRequest;
+        httpMod.Agent = Agent;
+        httpMod.globalAgent = new Agent();
+        httpMod.maxHeaderSize = 16384;
         httpMod.createServer = function createServer(opts, listener) { return new HttpServer(opts, listener); };
         httpMod.request = nodeHttpRequest;
         httpMod.get = function get(urlOrOpts, optsOrCb, maybeCb) {
@@ -2399,6 +2517,12 @@
         };
         builtins.http = httpMod;
         builtins['node:http'] = httpMod;
+        builtins._http_agent = builtins['node:_http_agent'] = { Agent, globalAgent: httpMod.globalAgent };
+        builtins._http_common = builtins['node:_http_common'] = { methods: METHODS, CRLF: '\r\n', chunkExpression: /(?:^|\W)chunked(?:$|\W)/i };
+        builtins._http_client = builtins['node:_http_client'] = { ClientRequest };
+        builtins._http_incoming = builtins['node:_http_incoming'] = { IncomingMessage };
+        builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: ServerResponse, validateHeaderName: httpMod.validateHeaderName, validateHeaderValue: httpMod.validateHeaderValue };
+        builtins._http_server = builtins['node:_http_server'] = { Server: HttpServer, ServerResponse, STATUS_CODES };
       }
     };
     globalThis.__home_tool_run_bun_tests = runTestsFn;
