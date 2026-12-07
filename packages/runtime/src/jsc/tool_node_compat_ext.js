@@ -1342,5 +1342,649 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
+  // ---- 10. Web Streams: pipeTo, pipeThrough, tee, blob/bytes/text/json/arrayBuffer ----
+  if (typeof globalThis.ReadableStream === 'function') {
+    const RSProto = globalThis.ReadableStream.prototype;
+    if (typeof RSProto.pipeTo !== 'function') {
+      RSProto.pipeTo = async function pipeTo(dest, options = {}) {
+        if (!dest || typeof dest.getWriter !== 'function') {
+          throw new TypeError('pipeTo requires a WritableStream destination');
+        }
+        const reader = this.getReader();
+        const writer = dest.getWriter();
+        const { preventClose = false, preventAbort = false, preventCancel = false, signal } = options || {};
+        if (signal && signal.aborted) {
+          const reason = signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+          if (!preventCancel) try { await reader.cancel(reason); } catch {}
+          if (!preventAbort) try { await writer.abort(reason); } catch {}
+          reader.releaseLock();
+          writer.releaseLock();
+          throw reason;
+        }
+        let aborted = false;
+        let abortReason;
+        const onAbort = () => {
+          aborted = true;
+          abortReason = signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+        };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        try {
+          while (true) {
+            if (aborted) throw abortReason;
+            const { done, value } = await reader.read();
+            if (aborted) throw abortReason;
+            if (done) break;
+            await writer.write(value);
+          }
+          if (!preventClose) await writer.close();
+        } catch (err) {
+          if (!preventCancel) try { await reader.cancel(err); } catch {}
+          if (!preventAbort) try { await writer.abort(err); } catch {}
+          throw err;
+        } finally {
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onAbort);
+          }
+          try { reader.releaseLock(); } catch {}
+          try { writer.releaseLock(); } catch {}
+        }
+      };
+    }
+    if (typeof RSProto.pipeThrough !== 'function') {
+      RSProto.pipeThrough = function pipeThrough(transform, options) {
+        if (!transform || !transform.writable || !transform.readable) {
+          throw new TypeError('pipeThrough requires a TransformStream with readable and writable');
+        }
+        this.pipeTo(transform.writable, options).catch(() => {});
+        return transform.readable;
+      };
+    }
+    if (typeof RSProto.tee !== 'function') {
+      RSProto.tee = function tee() {
+        const reader = this.getReader();
+        let closed = false;
+        let reading = false;
+        let c1, c2;
+        let cancel1 = false, cancel2 = false;
+        async function pull() {
+          if (reading || closed) return;
+          reading = true;
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              closed = true;
+              if (!cancel1) try { c1.close(); } catch {}
+              if (!cancel2) try { c2.close(); } catch {}
+              return;
+            }
+            if (!cancel1) c1.enqueue(value);
+            if (!cancel2) c2.enqueue(value);
+          } catch (err) {
+            closed = true;
+            if (!cancel1) try { c1.error(err); } catch {}
+            if (!cancel2) try { c2.error(err); } catch {}
+          } finally {
+            reading = false;
+          }
+        }
+        const r1 = new globalThis.ReadableStream({
+          start(c) { c1 = c; },
+          pull,
+          cancel(reason) { cancel1 = true; if (cancel2) return reader.cancel(reason); },
+        });
+        const r2 = new globalThis.ReadableStream({
+          start(c) { c2 = c; },
+          pull,
+          cancel(reason) { cancel2 = true; if (cancel1) return reader.cancel(reason); },
+        });
+        return [r1, r2];
+      };
+    }
+    async function collectStreamBytes(rs) {
+      const reader = rs.getReader();
+      const chunks = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const u8 = value instanceof Uint8Array
+          ? value
+          : ArrayBuffer.isView(value)
+            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+            : typeof value === 'string'
+              ? new TextEncoder().encode(value)
+              : new Uint8Array(value);
+        chunks.push(u8);
+        total += u8.byteLength;
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+      return out;
+    }
+    if (typeof RSProto.bytes !== 'function') RSProto.bytes = function bytes() { return collectStreamBytes(this); };
+    if (typeof RSProto.arrayBuffer !== 'function') RSProto.arrayBuffer = async function arrayBuffer() { const b = await collectStreamBytes(this); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); };
+    if (typeof RSProto.text !== 'function') RSProto.text = async function text() { return new TextDecoder().decode(await collectStreamBytes(this)); };
+    if (typeof RSProto.json !== 'function') RSProto.json = async function json() { return JSON.parse(await this.text()); };
+    if (typeof RSProto.blob !== 'function') RSProto.blob = async function blob() { return new Blob([await collectStreamBytes(this)]); };
+  }
+
+  // ---- 11. WHATWG TextDecoder extended encodings (latin1/windows-1252/utf-16le/utf-16be) ----
+  if (typeof globalThis.TextDecoder === 'function') {
+    const NativeTextDecoder = globalThis.TextDecoder;
+    const nativeDecode = NativeTextDecoder.prototype.decode;
+    const CP1252_HIGH = [
+      0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+      0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+      0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+      0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    ];
+    const LABEL_MAP = {
+      'utf-8': 'utf-8', 'utf8': 'utf-8', 'unicode-1-1-utf-8': 'utf-8', 'unicode11utf8': 'utf-8', 'unicode20utf8': 'utf-8', 'x-unicode20utf8': 'utf-8',
+      'windows-1252': 'windows-1252', 'latin1': 'windows-1252', 'iso-8859-1': 'windows-1252', 'iso8859-1': 'windows-1252', 'iso88591': 'windows-1252',
+      'iso_8859-1': 'windows-1252', 'iso_8859-1:1987': 'windows-1252', 'l1': 'windows-1252', 'ascii': 'windows-1252', 'us-ascii': 'windows-1252',
+      'cp1252': 'windows-1252', 'x-cp1252': 'windows-1252', 'ansi_x3.4-1968': 'windows-1252', 'cp819': 'windows-1252', 'ibm819': 'windows-1252',
+      'utf-16le': 'utf-16le', 'utf-16': 'utf-16le', 'ucs-2': 'utf-16le', 'unicode': 'utf-16le', 'unicodefeff': 'utf-16le', 'iso-10646-ucs-2': 'utf-16le',
+      'utf-16be': 'utf-16be', 'unicodefffe': 'utf-16be',
+    };
+    globalThis.TextDecoder = class TextDecoder {
+      constructor(label = 'utf-8', options = {}) {
+        const key = String(label).trim().toLowerCase();
+        const canonical = LABEL_MAP[key];
+        if (!canonical) {
+          throw new RangeError('The encoding label provided is invalid.');
+        }
+        this.encoding = canonical;
+        this.fatal = Boolean(options && options.fatal);
+        this.ignoreBOM = Boolean(options && options.ignoreBOM);
+        this._bomSeen = false;
+        this._native = canonical === 'utf-8' ? new NativeTextDecoder('utf-8', options) : null;
+      }
+      decode(input, options) {
+        if (this._native) {
+          return options === undefined
+            ? nativeDecode.call(this._native, input)
+            : nativeDecode.call(this._native, input, options);
+        }
+        if (input === undefined || input === null) return '';
+        let u8;
+        if (input instanceof Uint8Array) u8 = input;
+        else if (ArrayBuffer.isView(input)) u8 = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        else if (input instanceof ArrayBuffer) u8 = new Uint8Array(input);
+        else throw new TypeError('The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.');
+        if (this.encoding === 'windows-1252') {
+          let out = '';
+          for (let i = 0; i < u8.byteLength; i++) {
+            const b = u8[i];
+            out += String.fromCharCode(b >= 0x80 && b <= 0x9F ? CP1252_HIGH[b - 0x80] : b);
+          }
+          return out;
+        }
+        // UTF-16LE / UTF-16BE
+        const le = this.encoding === 'utf-16le';
+        let start = 0;
+        if (!this.ignoreBOM && !this._bomSeen && u8.byteLength >= 2) {
+          const bom = le ? (u8[0] | (u8[1] << 8)) : ((u8[0] << 8) | u8[1]);
+          if (bom === 0xFEFF) { start = 2; this._bomSeen = true; }
+        }
+        let out = '';
+        for (let i = start; i + 1 < u8.byteLength; i += 2) {
+          const unit = le ? (u8[i] | (u8[i + 1] << 8)) : ((u8[i] << 8) | u8[i + 1]);
+          out += String.fromCharCode(unit);
+        }
+        return out;
+      }
+    };
+  }
+
+  // ---- 12. Request ReadableStream body without requiring explicit duplex ----
+  if (typeof globalThis.Request === 'function') {
+    const OrigRequest = globalThis.Request;
+    const WrappedRequest = function Request(input, init) {
+      if (init && typeof init === 'object' && init.body instanceof globalThis.ReadableStream && init.duplex === undefined) {
+        init = Object.assign({}, init, { duplex: 'half' });
+      }
+      return new OrigRequest(input, init);
+    };
+    WrappedRequest.prototype = OrigRequest.prototype;
+    Object.setPrototypeOf(WrappedRequest, OrigRequest);
+    globalThis.Request = WrappedRequest;
+  }
+
+  // ---- 13. Bun.file().slice/stream/stat/delete, Bun.Transpiler defaults, Bun.$.Shell ----
+  if (globalThis.Bun) {
+    if (typeof globalThis.Bun.file === 'function') {
+      const origBunFile = globalThis.Bun.file;
+      function makeSlicedBlob(fileObj, start, end, type) {
+        return {
+          get size() {
+            const total = fileObj.size || 0;
+            const s = start < 0 ? Math.max(total + start, 0) : Math.min(start || 0, total);
+            const e = end === undefined ? total : (end < 0 ? Math.max(total + end, 0) : Math.min(end, total));
+            return Math.max(0, e - s);
+          },
+          type: type || fileObj.type || '',
+          async bytes() {
+            const all = await fileObj.bytes();
+            return all.subarray(start, end);
+          },
+          async arrayBuffer() {
+            const b = await this.bytes();
+            return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+          },
+          async text() {
+            return new TextDecoder().decode(await this.bytes());
+          },
+          async json() {
+            return JSON.parse(await this.text());
+          },
+          slice(s2, e2, t2) {
+            const total = fileObj.size || 0;
+            const baseS = start < 0 ? Math.max(total + start, 0) : Math.min(start || 0, total);
+            const baseE = end === undefined ? total : (end < 0 ? Math.max(total + end, 0) : Math.min(end, total));
+            const subLen = Math.max(0, baseE - baseS);
+            const ns = baseS + (s2 < 0 ? Math.max(subLen + s2, 0) : Math.min(s2 || 0, subLen));
+            const ne = e2 === undefined ? baseE : baseS + (e2 < 0 ? Math.max(subLen + e2, 0) : Math.min(e2, subLen));
+            return makeSlicedBlob(fileObj, ns, ne, t2 || type);
+          },
+          stream() {
+            const self = this;
+            return new globalThis.ReadableStream({
+              async start(c) {
+                const b = await self.bytes();
+                if (b.byteLength > 0) c.enqueue(b);
+                c.close();
+              },
+            });
+          },
+        };
+      }
+      globalThis.Bun.file = function bunFileCompat(path, opts) {
+        const f = origBunFile(path, opts);
+        if (f && typeof f === 'object') {
+          if (typeof f.slice !== 'function') {
+            f.slice = function slice(start = 0, end = undefined, type = '') {
+              return makeSlicedBlob(f, start, end, type);
+            };
+          }
+          if (typeof f.stream !== 'function') {
+            f.stream = function streamFn() {
+              return new globalThis.ReadableStream({
+                async start(c) {
+                  const b = await f.bytes();
+                  if (b.byteLength > 0) c.enqueue(b);
+                  c.close();
+                },
+              });
+            };
+          }
+          if (typeof f.stat !== 'function' && builtins.fs) {
+            f.stat = async () => builtins.fs.statSync(String(path));
+          }
+          if (typeof f.unlink !== 'function' && builtins.fs) {
+            f.unlink = async () => builtins.fs.unlinkSync(String(path));
+            f.delete = f.unlink;
+          }
+        }
+        return f;
+      };
+    }
+
+    function makeCompatTranspiler(OrigTranspiler) {
+      return class Transpiler {
+        constructor(options = {}) {
+          if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+            throw new TypeError('Transpiler requires an options object');
+          }
+          this._loader = options.loader || 'ts';
+          this._inner = new OrigTranspiler({ loader: 'ts' });
+        }
+        transformSync(code, loader) {
+          if (typeof code !== 'string') throw new TypeError('Transpiler source must be a string');
+          return this._inner.transformSync(code, 'ts');
+        }
+        async transform(code, loader) {
+          return this.transformSync(code, loader);
+        }
+        scanImports(code) {
+          const s = String(code);
+          const out = [];
+          const re = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)|import\(\s*['"]([^'"]+)['"]\s*\)/g;
+          let m;
+          while ((m = re.exec(s)) !== null) {
+            if (m[1]) out.push({ path: m[1], kind: 'import-statement' });
+            else if (m[2]) out.push({ path: m[2], kind: 'require-call' });
+            else if (m[3]) out.push({ path: m[3], kind: 'dynamic-import' });
+          }
+          return out;
+        }
+        scan(code) {
+          const imports = this.scanImports(code);
+          const exports = [];
+          const expRe = /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g;
+          let m;
+          while ((m = expRe.exec(String(code))) !== null) exports.push(m[1]);
+          return { imports, exports };
+        }
+      };
+    }
+
+    if (typeof globalThis.Bun.Transpiler === 'function') {
+      globalThis.Bun.Transpiler = makeCompatTranspiler(globalThis.Bun.Transpiler);
+    } else {
+      let wrappedTranspiler;
+      Object.defineProperty(globalThis.Bun, 'Transpiler', {
+        configurable: true,
+        enumerable: true,
+        get() { return wrappedTranspiler; },
+        set(orig) {
+          wrappedTranspiler = typeof orig === 'function' ? makeCompatTranspiler(orig) : orig;
+        },
+      });
+    }
+
+    if (typeof globalThis.Bun.$ === 'function' && typeof globalThis.Bun.$.Shell !== 'function') {
+      globalThis.Bun.$.Shell = class Shell {
+        constructor() {
+          const fn = (...args) => globalThis.Bun.$(...args);
+          fn.cwd = () => fn;
+          fn.env = () => fn;
+          fn.nothrow = () => fn;
+          fn.throws = () => fn;
+          fn.quiet = () => fn;
+          return fn;
+        }
+      };
+    }
+  }
+
+  // ---- 14. fs.promises.open (FileHandle), fs.cpSync/cp, fs.globSync/glob ----
+  if (builtins.fs) {
+    const fs = builtins.fs;
+    if (fs.promises && typeof fs.promises.open !== 'function' && typeof fs.openSync === 'function') {
+      class FileHandle extends EventEmitter {
+        constructor(fd, path) {
+          super();
+          this.fd = fd;
+          this._path = path;
+          this._closed = false;
+        }
+        async stat(opts) { return fs.fstatSync ? fs.fstatSync(this.fd, opts) : fs.statSync(this._path, opts); }
+        async read(buffer, offset = 0, length, position = null) {
+          if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
+            const o = buffer;
+            buffer = o.buffer || Buffer.alloc(16384);
+            offset = o.offset ?? 0;
+            length = o.length ?? (buffer.byteLength - offset);
+            position = o.position ?? null;
+          }
+          if (!buffer) buffer = Buffer.alloc(16384);
+          if (length === undefined || length === null) length = buffer.byteLength - offset;
+          const bytesRead = fs.readSync(this.fd, buffer, offset, length, position);
+          return { bytesRead, buffer };
+        }
+        async write(buffer, offset, length, position) {
+          if (typeof buffer === 'string') {
+            const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
+            const bytesWritten = fs.writeSync(this.fd, buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
+            return { bytesWritten, buffer };
+          }
+          const bytesWritten = fs.writeSync(this.fd, buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
+          return { bytesWritten, buffer };
+        }
+        async readFile(opts) { return fs.readFileSync(this._path, opts); }
+        async writeFile(data, opts) { return fs.writeFileSync(this._path, data, opts); }
+        async truncate(len = 0) { if (typeof fs.ftruncateSync === 'function') fs.ftruncateSync(this.fd, len); else fs.truncateSync(this._path, len); }
+        async sync() { if (typeof fs.fsyncSync === 'function') fs.fsyncSync(this.fd); }
+        async datasync() { if (typeof fs.fdatasyncSync === 'function') fs.fdatasyncSync(this.fd); }
+        async chmod(mode) { if (typeof fs.chmodSync === 'function') fs.chmodSync(this._path, mode); }
+        async utimes(a, m) { if (typeof fs.utimesSync === 'function') fs.utimesSync(this._path, a, m); }
+        createReadStream(opts) { return fs.createReadStream(this._path, opts); }
+        createWriteStream(opts) { return fs.createWriteStream(this._path, opts); }
+        readableWebStream() {
+          const self = this;
+          return new globalThis.ReadableStream({
+            async start(c) {
+              const data = fs.readFileSync(self._path);
+              if (data.byteLength > 0) c.enqueue(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+              c.close();
+            },
+          });
+        }
+        async close() {
+          if (this._closed) return;
+          this._closed = true;
+          fs.closeSync(this.fd);
+          this.emit('close');
+        }
+        async [Symbol.asyncDispose]() { await this.close(); }
+      }
+      fs.promises.open = async function open(path, flags = 'r', mode = 0o666) {
+        const p = (path && typeof path === 'object' && path.protocol === 'file:') ? builtins.url.fileURLToPath(path.href) : String(path);
+        const fd = fs.openSync(p, flags, mode);
+        return new FileHandle(fd, p);
+      };
+    }
+
+    if (typeof fs.cpSync !== 'function') {
+      fs.cpSync = function cpSync(src, dest, opts = {}) {
+        const s = String(src), d = String(dest);
+        const st = opts.dereference ? fs.statSync(s) : fs.lstatSync(s);
+        if (st.isDirectory()) {
+          if (!opts.recursive) throw nodeErr('ERR_FS_EISDIR', `Path is a directory: ${s}`);
+          fs.mkdirSync(d, { recursive: true });
+          for (const entry of fs.readdirSync(s)) {
+            const sp = builtins.path.join(s, entry);
+            const dp = builtins.path.join(d, entry);
+            if (typeof opts.filter === 'function' && !opts.filter(sp, dp)) continue;
+            fs.cpSync(sp, dp, opts);
+          }
+        } else {
+          if (opts.errorOnExist && fs.existsSync(d)) throw nodeErr('ERR_FS_CP_EEXIST', `${d} already exists`);
+          if (opts.force === false && fs.existsSync(d)) return;
+          fs.copyFileSync(s, d);
+        }
+      };
+      fs.cp = function cp(src, dest, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? {} : optsOrCb;
+        queueMicrotask(() => { try { fs.cpSync(src, dest, opts); if (cb) cb(null); } catch (e) { if (cb) cb(e); } });
+      };
+      if (fs.promises) fs.promises.cp = async (src, dest, opts) => fs.cpSync(src, dest, opts);
+    }
+
+    if (typeof fs.globSync !== 'function' && globalThis.Bun && typeof globalThis.Bun.Glob === 'function') {
+      fs.globSync = function globSync(pattern, opts = {}) {
+        const patterns = Array.isArray(pattern) ? pattern : [pattern];
+        const cwd = (opts && opts.cwd) ? String(opts.cwd) : process.cwd();
+        const out = [];
+        for (const pat of patterns) {
+          const g = new globalThis.Bun.Glob(String(pat));
+          for (const m of g.scanSync({ cwd })) {
+            if (opts && typeof opts.exclude === 'function' && opts.exclude(m)) continue;
+            out.push(m);
+          }
+        }
+        return out;
+      };
+      fs.glob = function glob(pattern, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? {} : optsOrCb;
+        queueMicrotask(() => { try { cb(null, fs.globSync(pattern, opts)); } catch (e) { cb(e); } });
+      };
+      if (fs.promises) {
+        fs.promises.glob = async function*(pattern, opts) {
+          for (const item of fs.globSync(pattern, opts)) yield item;
+        };
+      }
+    }
+  }
+
+  // ---- 15. node:worker_threads (MessageChannel/Port, receiveMessageOnPort, envData, Worker) ----
+  if (!builtins.worker_threads || typeof builtins.worker_threads.Worker !== 'function') {
+    const envDataMap = new Map();
+    const untransferable = new WeakSet();
+    const SHARE_ENV = Symbol.for('nodejs.worker_threads.SHARE_ENV');
+    let nextThreadId = 1;
+
+    // Enhance MessagePort so receiveMessageOnPort works synchronously
+    const BaseMessageChannel = globalThis.MessageChannel;
+    const BaseMessagePort = globalThis.MessagePort;
+    const portQueues = new WeakMap();
+    function ensurePortQueue(port) {
+      let q = portQueues.get(port);
+      if (!q) { q = []; portQueues.set(port, q); }
+      return q;
+    }
+
+    class WorkerMessagePort extends EventEmitter {
+      constructor() {
+        super();
+        this._peer = null;
+        this._queue = [];
+        this._closed = false;
+        this._started = false;
+        this._refd = true;
+        this.onmessage = null;
+        this.onmessageerror = null;
+      }
+      postMessage(value, _transferList) {
+        if (this._closed || !this._peer || this._peer._closed) return;
+        const peer = this._peer;
+        const cloned = typeof globalThis.structuredClone === 'function' ? (() => { try { return globalThis.structuredClone(value); } catch { return value; } })() : value;
+        peer._queue.push(cloned);
+        if (peer._started || peer.listenerCount('message') > 0 || typeof peer.onmessage === 'function') {
+          queueMicrotask(() => peer._drain());
+        }
+      }
+      _drain() {
+        if (this._closed) return;
+        while (this._queue.length > 0 && (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function')) {
+          const msg = this._queue.shift();
+          if (typeof this.onmessage === 'function') this.onmessage({ data: msg });
+          this.emit('message', msg);
+        }
+      }
+      start() {
+        this._started = true;
+        queueMicrotask(() => this._drain());
+      }
+      close() {
+        if (this._closed) return;
+        this._closed = true;
+        queueMicrotask(() => this.emit('close'));
+      }
+      ref() { this._refd = true; return this; }
+      unref() { this._refd = false; return this; }
+      on(ev, fn) {
+        super.on(ev, fn);
+        if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
+        return this;
+      }
+    }
+
+    class WorkerMessageChannel {
+      constructor() {
+        this.port1 = new WorkerMessagePort();
+        this.port2 = new WorkerMessagePort();
+        this.port1._peer = this.port2;
+        this.port2._peer = this.port1;
+      }
+    }
+
+    function receiveMessageOnPort(port) {
+      if (!port || typeof port !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "port" argument must be an instance of MessagePort.', TypeError);
+      }
+      if (Array.isArray(port._queue)) {
+        if (port._queue.length === 0) return undefined;
+        return { message: port._queue.shift() };
+      }
+      return undefined;
+    }
+
+    class Worker extends EventEmitter {
+      constructor(filename, options = {}) {
+        super();
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        this.threadId = nextThreadId++;
+        this.resourceLimits = Object.assign({}, options.resourceLimits || {});
+        this.stdin = null;
+        this.stdout = null;
+        this.stderr = null;
+        this._terminated = false;
+        this._exitCode = null;
+        this._child = null;
+
+        const isEval = Boolean(options.eval);
+        const target = filename instanceof URL ? builtins.url.fileURLToPath(filename.href) : String(filename);
+        const childArgs = isEval ? ['-e', target] : [target];
+        const env = Object.assign({}, process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
+        env.HOME_WORKER_THREAD_ID = String(this.threadId);
+        if (options.workerData !== undefined) {
+          try { env.HOME_WORKER_DATA = JSON.stringify(options.workerData); } catch {}
+        }
+
+        const cp = builtins.child_process;
+        if (cp && typeof cp.spawn === 'function') {
+          const child = cp.spawn(process.execPath, childArgs, { env });
+          this._child = child;
+          queueMicrotask(() => { if (!this._terminated) this.emit('online'); });
+          child.on('exit', (code) => {
+            this._exitCode = code ?? 0;
+            this.emit('exit', this._exitCode);
+          });
+          child.on('error', (err) => this.emit('error', err));
+        } else {
+          queueMicrotask(() => { this.emit('online'); this.emit('exit', 0); });
+        }
+      }
+      postMessage(_value) {}
+      terminate() {
+        this._terminated = true;
+        if (this._child && typeof this._child.kill === 'function') {
+          try { this._child.kill(); } catch {}
+        }
+        return Promise.resolve(this._exitCode ?? 1);
+      }
+      ref() { return this; }
+      unref() { return this; }
+    }
+
+    const isSubWorker = Boolean(process.env && process.env.HOME_WORKER_THREAD_ID);
+    let parsedWorkerData = null;
+    if (isSubWorker && process.env.HOME_WORKER_DATA) {
+      try { parsedWorkerData = JSON.parse(process.env.HOME_WORKER_DATA); } catch {}
+    }
+
+    const workerThreadsMod = {
+      isMainThread: !isSubWorker,
+      threadId: isSubWorker ? Number(process.env.HOME_WORKER_THREAD_ID) : 0,
+      parentPort: isSubWorker ? new WorkerMessagePort() : null,
+      workerData: parsedWorkerData,
+      SHARE_ENV,
+      resourceLimits: {},
+      MessageChannel: WorkerMessageChannel,
+      MessagePort: WorkerMessagePort,
+      BroadcastChannel: globalThis.BroadcastChannel,
+      Worker,
+      receiveMessageOnPort,
+      markAsUntransferable(obj) { if (obj && (typeof obj === 'object' || typeof obj === 'function')) untransferable.add(obj); },
+      isMarkedAsUntransferable(obj) { return Boolean(obj && (typeof obj === 'object' || typeof obj === 'function') && untransferable.has(obj)); },
+      moveMessagePortToContext(port) { return port; },
+      getEnvironmentData(key) { return envDataMap.get(key); },
+      setEnvironmentData(key, value) {
+        if (value === undefined) envDataMap.delete(key);
+        else envDataMap.set(key, value);
+      },
+    };
+    builtins.worker_threads = workerThreadsMod;
+    builtins['node:worker_threads'] = workerThreadsMod;
+  }
+
   // Done.
 };

@@ -75,6 +75,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     fn.serial = fn;
     fn.if = function(cond) { return cond ? fn : skipFn; };
     fn.skipIf = function(cond) { return cond ? skipFn : fn; };
+    fn.todoIf = function(cond) { return cond ? todoFn : fn; };
+    fn.failingIf = function(cond) { return cond ? failingFn : fn; };
     fn.each = makeEach(fn);
     return fn;
   }
@@ -118,6 +120,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     desc.concurrent = desc;
     desc.if = function(cond) { return cond ? desc : skipDesc; };
     desc.skipIf = function(cond) { return cond ? skipDesc : desc; };
+    desc.todoIf = function(cond) { return cond ? desc.todo : desc; };
     desc.each = makeEach(desc);
     return desc;
   }
@@ -332,33 +335,51 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       },
       toThrowError(expected) { return m.toThrow(expected); },
       toHaveBeenCalled() { check(actual && actual.mock && actual.mock.calls.length > 0, 'Expected mock to have been called'); },
+      toBeCalled() { return m.toHaveBeenCalled(); },
       toHaveBeenCalledTimes(n) {
         const got = actual && actual.mock ? actual.mock.calls.length : -1;
         check(got === n, `Expected mock to be called ${n} times, got ${got}`);
       },
+      toBeCalledTimes(n) { return m.toHaveBeenCalledTimes(n); },
       toHaveBeenCalledWith(...expectedArgs) {
         const calls = actual && actual.mock ? actual.mock.calls : [];
         check(calls.some(args => matchEqual(args, expectedArgs, false)), `Expected mock to have been called with ${fmt(expectedArgs)}`);
       },
+      toBeCalledWith(...expectedArgs) { return m.toHaveBeenCalledWith(...expectedArgs); },
       toHaveBeenLastCalledWith(...expectedArgs) {
         const last = actual && actual.mock ? actual.mock.lastCall : undefined;
         check(last !== undefined && matchEqual(last, expectedArgs, false), `Expected last call to match ${fmt(expectedArgs)}, got ${fmt(last)}`);
       },
+      lastCalledWith(...expectedArgs) { return m.toHaveBeenLastCalledWith(...expectedArgs); },
       toHaveBeenNthCalledWith(n, ...expectedArgs) {
         const call = actual && actual.mock ? actual.mock.calls[n - 1] : undefined;
         check(call !== undefined && matchEqual(call, expectedArgs, false), `Expected call #${n} to match ${fmt(expectedArgs)}, got ${fmt(call)}`);
       },
+      nthCalledWith(n, ...expectedArgs) { return m.toHaveBeenNthCalledWith(n, ...expectedArgs); },
       toHaveReturned() {
         const res = actual && actual.mock ? actual.mock.results : [];
         check(res.some(r => r.type === 'return'), 'Expected mock to have returned');
       },
+      toReturn() { return m.toHaveReturned(); },
       toHaveReturnedTimes(n) {
         const res = actual && actual.mock ? actual.mock.results.filter(r => r.type === 'return').length : -1;
         check(res === n, `Expected mock to have returned ${n} times, got ${res}`);
       },
+      toReturnTimes(n) { return m.toHaveReturnedTimes(n); },
       toHaveReturnedWith(val) {
         const res = actual && actual.mock ? actual.mock.results : [];
         check(res.some(r => r.type === 'return' && matchEqual(r.value, val, false)), `Expected mock to have returned ${fmt(val)}`);
+      },
+      toReturnWith(val) { return m.toHaveReturnedWith(val); },
+      toHaveLastReturnedWith(val) {
+        const res = actual && actual.mock ? actual.mock.results : [];
+        const last = res.length > 0 ? res[res.length - 1] : undefined;
+        check(last && last.type === 'return' && matchEqual(last.value, val, false), `Expected last return to match ${fmt(val)}`);
+      },
+      toHaveNthReturnedWith(n, val) {
+        const res = actual && actual.mock ? actual.mock.results : [];
+        const item = res[n - 1];
+        check(item && item.type === 'return' && matchEqual(item.value, val, false), `Expected return #${n} to match ${fmt(val)}`);
       },
       toBeOneOf(list) {
         const arr = Array.isArray(list) ? list : Array.from(list || []);

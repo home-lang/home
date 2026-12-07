@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-07 16:56 UTC",
-  "git_sha": "5db355653",
+  "generated_at": "2026-12-07 18:25 UTC",
+  "git_sha": "700bd2795",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -279,12 +279,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 61,
+      "passed": 62,
       "skipped": 19,
-      "failed": 348,
-      "pass_rate_pct": 14.91,
-      "coverage_pct": 14.25,
-      "elapsed_sec": 148.1,
+      "failed": 347,
+      "pass_rate_pct": 15.16,
+      "coverage_pct": 14.49,
+      "elapsed_sec": 192.8,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -559,12 +559,12 @@
           "coverage_pct": 0.0
         },
         "spawn": {
-          "passed": 6,
+          "passed": 5,
           "skipped": 2,
-          "failed": 32,
+          "failed": 33,
           "total": 40,
-          "pass_rate_pct": 15.8,
-          "coverage_pct": 15.0
+          "pass_rate_pct": 13.2,
+          "coverage_pct": 12.5
         },
         "sqlite": {
           "passed": 1,
@@ -599,12 +599,12 @@
           "coverage_pct": 0.0
         },
         "test": {
-          "passed": 16,
+          "passed": 17,
           "skipped": 3,
-          "failed": 56,
+          "failed": 55,
           "total": 75,
-          "pass_rate_pct": 22.2,
-          "coverage_pct": 21.3
+          "pass_rate_pct": 23.6,
+          "coverage_pct": 22.7
         },
         "transpiler": {
           "passed": 0,
@@ -631,12 +631,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 10,
+          "passed": 11,
           "skipped": 2,
-          "failed": 44,
+          "failed": 43,
           "total": 56,
-          "pass_rate_pct": 18.5,
-          "coverage_pct": 17.9
+          "pass_rate_pct": 20.4,
+          "coverage_pct": 19.6
         },
         "wasm": {
           "passed": 0,
@@ -674,22 +674,26 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 53
+          "count": 63
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
           "count": 9
         },
         {
+          "error": "Error: Expected function to throw",
+          "count": 7
+        },
+        {
           "error": "Error: Expected 1 to be 0",
           "count": 7
         },
         {
-          "error": "Error: Expected function to throw",
+          "error": "home-tool (zig-js): TypeError: Cannot destructure property 'minifyTest' from null or undefined value",
           "count": 6
         },
         {
-          "error": "home-tool (zig-js): TypeError: Cannot destructure property 'minifyTest' from null or undefined value",
+          "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
           "count": 6
         },
         {
@@ -699,10 +703,6 @@
         {
           "error": "Error: Inline snapshot mismatch:",
           "count": 6
-        },
-        {
-          "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
-          "count": 4
         },
         {
           "error": "home-tool (zig-js): TypeError: Cannot destructure property 'parse' from null or undefined value",
@@ -725,15 +725,15 @@
           "count": 2
         },
         {
+          "error": "Error: Expected value to be defined, got undefined",
+          "count": 2
+        },
+        {
           "error": "Error: Expected 2 to be 0",
           "count": 2
         },
         {
           "error": "Error: Expected false to be true",
-          "count": 2
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: test.todoIf is not a function. (In 'test.todoIf(isWindows)', 'test.todoIf' is undefined)",
           "count": 2
         },
         {
@@ -749,7 +749,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'once'\" to be \"\"",
           "count": 2
         }
       ],
@@ -759,12 +759,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 11,
+      "passed": 12,
       "skipped": 7,
-      "failed": 133,
-      "pass_rate_pct": 7.64,
-      "coverage_pct": 7.28,
-      "elapsed_sec": 96.1,
+      "failed": 132,
+      "pass_rate_pct": 8.33,
+      "coverage_pct": 7.95,
+      "elapsed_sec": 105.1,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -815,12 +815,12 @@
           "coverage_pct": 0.0
         },
         "fetch": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 3,
-          "failed": 54,
+          "failed": 53,
           "total": 61,
-          "pass_rate_pct": 6.9,
-          "coverage_pct": 6.6
+          "pass_rate_pct": 8.6,
+          "coverage_pct": 8.2
         },
         "html": {
           "passed": 0,
@@ -906,11 +906,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 43
+          "count": 46
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
-          "count": 5
+          "count": 7
+        },
+        {
+          "error": "Error: Expected function to throw",
+          "count": 3
         },
         {
           "error": "RangeError: The encoding label provided is invalid.",
@@ -925,14 +929,6 @@
           "count": 2
         },
         {
-          "error": "TypeError: ReadableStream Request body requires duplex",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected function to throw",
-          "count": 2
-        },
-        {
           "error": "home-tool (zig-js): Error: cannot resolve module ws from <path>",
           "count": 2
         },
@@ -941,11 +937,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
           "count": 1
         },
         {
@@ -965,23 +961,27 @@
           "count": 1
         },
         {
-          "error": "TypeError: readableStreamFromArray([input.value]).pipeThrough is not a function. (In 'readableStreamFromArray([input.val",
-          "count": 1
-        },
-        {
           "error": "TypeError: crypto.subtle.generateKey is not a function. (In 'crypto.subtle.generateKey(\"Ed25519\", true, [\"sign\", \"verify",
           "count": 1
         },
         {
-          "error": "TypeError: input.pipeThrough is not a function. (In 'input.pipeThrough(new TextDecoderStream())', 'input.pipeThrough' is",
+          "error": "Error: Expected [ \"\\u0000\" ] to equal []",
           "count": 1
         },
         {
-          "error": "TypeError: inputStream.pipeThrough is not a function. (In 'inputStream.pipeThrough(new TextEncoderStream())', 'inputStre",
+          "error": "Error: Expected 2 to be 1",
           "count": 1
         },
         {
           "error": "Error: Expected \"none\" to be \"disposed\"",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"firstundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefine",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'bytesClone'\\n\" to be \"\"",
           "count": 1
         }
       ],
@@ -991,12 +991,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 29,
+      "passed": 30,
       "skipped": 17,
-      "failed": 219,
-      "pass_rate_pct": 11.69,
-      "coverage_pct": 10.94,
-      "elapsed_sec": 65.5,
+      "failed": 218,
+      "pass_rate_pct": 12.1,
+      "coverage_pct": 11.32,
+      "elapsed_sec": 71.1,
       "categories": {
         "(root)": {
           "passed": 3,
@@ -1263,12 +1263,12 @@
           "coverage_pct": 0.0
         },
         "worker_threads": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 5,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "zlib": {
           "passed": 0,
@@ -1282,11 +1282,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 19
+          "count": 18
         },
         {
           "error": "at AssertionError (home:tool-builtins-install:<line>)",
           "count": 14
+        },
+        {
+          "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
+          "count": 9
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module tls from <path>",
@@ -1295,10 +1299,6 @@
         {
           "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
           "count": 9
-        },
-        {
-          "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
-          "count": 7
         },
         {
           "error": "Error: Expected 1 to be 0",
@@ -1345,10 +1345,6 @@
           "count": 2
         },
         {
-          "error": "TypeError: undefined is not a constructor (evaluating 'new Worker(`",
-          "count": 2
-        },
-        {
           "error": "Error: Expected promise to reject, but it resolved",
           "count": 1
         },
@@ -1359,6 +1355,10 @@
         {
           "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
+        },
+        {
+          "error": "TypeError: undefined is not a constructor (evaluating 'new EventEmitterAsyncResource(\"test\")')",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 570,
+      "passed": 588,
       "skipped": 691,
-      "failed": 1557,
-      "pass_rate_pct": 26.8,
-      "coverage_pct": 20.23,
-      "elapsed_sec": 489.0,
+      "failed": 1539,
+      "pass_rate_pct": 27.64,
+      "coverage_pct": 20.87,
+      "elapsed_sec": 500.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1399,12 +1399,12 @@
           "coverage_pct": 20.0
         },
         "async_hooks": {
-          "passed": 6,
+          "passed": 10,
           "skipped": 0,
-          "failed": 12,
+          "failed": 8,
           "total": 18,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 55.6,
+          "coverage_pct": 55.6
         },
         "atomics": {
           "passed": 1,
@@ -1655,12 +1655,12 @@
           "coverage_pct": 25.0
         },
         "errors": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "eslint": {
           "passed": 0,
@@ -1743,12 +1743,12 @@
           "coverage_pct": 18.3
         },
         "global": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 1,
-          "failed": 1,
+          "failed": 2,
           "total": 4,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 25.0
         },
         "handle": {
           "passed": 1,
@@ -1999,12 +1999,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 27,
+          "passed": 28,
           "skipped": 1,
-          "failed": 56,
+          "failed": 55,
           "total": 84,
-          "pass_rate_pct": 32.5,
-          "coverage_pct": 32.1
+          "pass_rate_pct": 33.7,
+          "coverage_pct": 33.3
         },
         "promise": {
           "passed": 4,
@@ -2327,12 +2327,12 @@
           "coverage_pct": 0.0
         },
         "worker_threads": {
-          "passed": 0,
+          "passed": 13,
           "skipped": 2,
-          "failed": 53,
+          "failed": 40,
           "total": 55,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 24.5,
+          "coverage_pct": 23.6
         },
         "zlib": {
           "passed": 11,
@@ -2346,15 +2346,15 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 178
+          "count": 184
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 141
+          "count": 163
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 134
+          "count": 133
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
@@ -2362,15 +2362,15 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 80
+          "count": 85
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 42
+          "count": 44
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 38
+          "count": 41
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -2381,24 +2381,16 @@
           "count": 18
         },
         {
-          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(`",
-          "count": 14
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(__filename)')",
-          "count": 14
-        },
-        {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 12
+          "error": "at AssertionError (home:tool-builtins-install:<line>)",
+          "count": 11
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 11
         },
         {
-          "error": "at AssertionError (home:tool-builtins-install:<line>)",
-          "count": 10
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "count": 11
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
@@ -2423,6 +2415,14 @@
         {
           "error": "home-tool (zig-js): Error: Unsupported Home stream option: autoDestroy",
           "count": 7
+        },
+        {
+          "error": "home-tool (zig-js): Error: Home cp supports regular files and directories; source kind sym_link is not implemented",
+          "count": 6
+        },
+        {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
+          "count": 5
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2431,11 +2431,11 @@
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 11,
+      "passed": 12,
       "skipped": 17,
-      "failed": 22,
-      "pass_rate_pct": 33.33,
-      "coverage_pct": 22.0,
+      "failed": 21,
+      "pass_rate_pct": 36.36,
+      "coverage_pct": 24.0,
       "elapsed_sec": 15.6,
       "categories": {
         "buffer": {
@@ -2567,12 +2567,12 @@
           "coverage_pct": 0.0
         },
         "vm": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 3,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         }
       },
       "top_errors": [
@@ -2626,10 +2626,6 @@
         },
         {
           "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new FSReadable(file)')",
-          "count": 1
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(__filename)')",
           "count": 1
         },
         {
