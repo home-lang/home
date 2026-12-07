@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-07 21:44 UTC",
-  "git_sha": "c20f2e98d",
+  "generated_at": "2026-12-07 23:08 UTC",
+  "git_sha": "d2f05e220",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -284,7 +284,7 @@
       "failed": 341,
       "pass_rate_pct": 16.42,
       "coverage_pct": 15.65,
-      "elapsed_sec": 161.7,
+      "elapsed_sec": 161.3,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -674,7 +674,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 55
+          "count": 54
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -682,7 +682,7 @@
         },
         {
           "error": "Error: Expected function to throw",
-          "count": 7
+          "count": 8
         },
         {
           "error": "Error: Expected 1 to be 0",
@@ -745,11 +745,11 @@
           "count": 2
         },
         {
-          "error": "Error: Command <path> failed:",
+          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'once'\" to be \"\"",
           "count": 2
         }
       ],
@@ -764,7 +764,7 @@
       "failed": 131,
       "pass_rate_pct": 9.03,
       "coverage_pct": 8.61,
-      "elapsed_sec": 97.4,
+      "elapsed_sec": 97.1,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -906,7 +906,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 38
+          "count": 37
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -961,7 +961,7 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 1 to be 0",
+          "error": "Error: Expected \"\" to be \"label\\nlabel Hello World!\\nlabel a %s b c d\\nlabel 0 -0 123 -123 123.567 -123.567 Infinity -In",
           "count": 1
         },
         {
@@ -991,12 +991,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 38,
+      "passed": 37,
       "skipped": 17,
-      "failed": 210,
-      "pass_rate_pct": 15.32,
-      "coverage_pct": 14.34,
-      "elapsed_sec": 52.2,
+      "failed": 211,
+      "pass_rate_pct": 14.92,
+      "coverage_pct": 13.96,
+      "elapsed_sec": 54.7,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1087,12 +1087,12 @@
           "coverage_pct": 9.5
         },
         "http": {
-          "passed": 5,
+          "passed": 4,
           "skipped": 1,
-          "failed": 16,
+          "failed": 17,
           "total": 22,
-          "pass_rate_pct": 23.8,
-          "coverage_pct": 22.7
+          "pass_rate_pct": 19.0,
+          "coverage_pct": 18.2
         },
         "http2": {
           "passed": 0,
@@ -1305,6 +1305,10 @@
           "count": 4
         },
         {
+          "error": "Error: Expected function to throw",
+          "count": 3
+        },
+        {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
           "count": 3
         },
@@ -1322,10 +1326,6 @@
         },
         {
           "error": "Error: Expected thrown error (The \"string\" argument must be of type string) to match \"The \\\"string\\\" argument must be of",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected function to throw",
           "count": 2
         },
         {
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 718,
+      "passed": 728,
       "skipped": 691,
-      "failed": 1409,
-      "pass_rate_pct": 33.76,
-      "coverage_pct": 25.48,
-      "elapsed_sec": 500.5,
+      "failed": 1399,
+      "pass_rate_pct": 34.23,
+      "coverage_pct": 25.83,
+      "elapsed_sec": 507.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1527,12 +1527,12 @@
           "coverage_pct": 0.0
         },
         "console": {
-          "passed": 4,
+          "passed": 6,
           "skipped": 0,
-          "failed": 10,
+          "failed": 8,
           "total": 14,
-          "pass_rate_pct": 28.6,
-          "coverage_pct": 28.6
+          "pass_rate_pct": 42.9,
+          "coverage_pct": 42.9
         },
         "coverage": {
           "passed": 0,
@@ -1999,12 +1999,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 28,
+          "passed": 29,
           "skipped": 1,
-          "failed": 55,
+          "failed": 54,
           "total": 84,
-          "pass_rate_pct": 33.7,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 34.9,
+          "coverage_pct": 34.5
         },
         "promise": {
           "passed": 4,
@@ -2151,12 +2151,12 @@
           "coverage_pct": 50.0
         },
         "stream": {
-          "passed": 54,
+          "passed": 55,
           "skipped": 2,
-          "failed": 204,
+          "failed": 203,
           "total": 260,
-          "pass_rate_pct": 20.9,
-          "coverage_pct": 20.8
+          "pass_rate_pct": 21.3,
+          "coverage_pct": 21.2
         },
         "streams": {
           "passed": 0,
@@ -2207,12 +2207,12 @@
           "coverage_pct": 57.1
         },
         "timers": {
-          "passed": 31,
+          "passed": 36,
           "skipped": 2,
-          "failed": 23,
+          "failed": 18,
           "total": 56,
-          "pass_rate_pct": 57.4,
-          "coverage_pct": 55.4
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 64.3
         },
         "tls": {
           "passed": 2,
@@ -2271,12 +2271,12 @@
           "coverage_pct": 60.0
         },
         "vm": {
-          "passed": 21,
+          "passed": 22,
           "skipped": 0,
-          "failed": 76,
+          "failed": 75,
           "total": 97,
-          "pass_rate_pct": 21.6,
-          "coverage_pct": 21.6
+          "pass_rate_pct": 22.7,
+          "coverage_pct": 22.7
         },
         "warn": {
           "passed": 0,
@@ -2350,7 +2350,7 @@
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 142
+          "count": 139
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
@@ -2358,15 +2358,15 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 112
+          "count": 111
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 103
+          "count": 102
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 49
+          "count": 51
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -2379,6 +2379,10 @@
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
           "count": 22
+        },
+        {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
+          "count": 11
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
@@ -2394,10 +2398,6 @@
         },
         {
           "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
-          "count": 8
-        },
-        {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
           "count": 8
         },
         {

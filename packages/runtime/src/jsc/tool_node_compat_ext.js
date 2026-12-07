@@ -29,12 +29,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
       }
       const d = Number(delay);
-      const effDelay = Number.isFinite(d) && d > 0 ? Math.min(d, 2147483647) : 1;
+      if (kind !== 'immediate' && delay !== undefined) {
+        if (typeof globalThis.process === 'object' && typeof globalThis.process.emitWarning === 'function') {
+          if (Number.isNaN(d)) {
+            if (!globalThis.__home_warned_timeout_nan) {
+              globalThis.__home_warned_timeout_nan = true;
+              globalThis.process.emitWarning(`${delay} is not a number.\nTimeout duration was set to 1.`, 'TimeoutNaNWarning');
+            }
+          } else if (d < 0) {
+            globalThis.process.emitWarning(`${d} is a negative number.\nTimeout duration was set to 1.`, 'TimeoutNegativeWarning');
+          } else if (d > 2147483647) {
+            globalThis.process.emitWarning(`${d} does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.`, 'TimeoutOverflowWarning');
+          }
+        }
+      }
+      const effDelay = Number.isFinite(d) && d > 0 && d <= 2147483647 ? Math.trunc(d) : 1;
       const createInner = () => (kind === 'interval'
         ? origSetInterval(fn, effDelay, ...args)
         : kind === 'immediate'
           ? origSetImmediate(fn, ...args)
-          : origSetTimeout(fn, Number.isFinite(d) && d >= 0 ? Math.min(d, 2147483647) : 0, ...args));
+          : origSetTimeout(fn, Number.isFinite(d) && d >= 0 && d <= 2147483647 ? Math.trunc(d) : 1, ...args));
       let inner = createInner();
       let refd = true;
       const wrapper = {
@@ -102,6 +116,137 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       builtins.timers.setImmediate = globalThis.setImmediate;
       builtins.timers.clearImmediate = globalThis.clearImmediate;
     }
+
+    // node:timers/promises (setTimeout, setImmediate, setInterval, scheduler)
+    const promisifyCustomSym = Symbol.for('nodejs.util.promisify.custom');
+    function makeAbortErr(signal) {
+      const e = new Error('The operation was aborted');
+      e.name = 'AbortError';
+      e.code = 'ABORT_ERR';
+      if (signal && signal.reason !== undefined && signal.reason !== null) {
+        e.cause = signal.reason;
+      }
+      return e;
+    }
+    function timersPromiseSetTimeout(delay = 1, value, options) {
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError));
+      }
+      const signal = options && options.signal;
+      if (signal !== undefined && (typeof signal !== 'object' || signal === null || !('aborted' in signal))) {
+        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError));
+      }
+      if (signal && signal.aborted) return Promise.reject(makeAbortErr(signal));
+      return new Promise((resolve, reject) => {
+        let onAbort = null;
+        const t = globalThis.setTimeout(() => {
+          if (signal && onAbort && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        }, delay);
+        if (options && options.ref === false && t && typeof t.unref === 'function') t.unref();
+        if (signal && typeof signal.addEventListener === 'function') {
+          onAbort = () => {
+            globalThis.clearTimeout(t);
+            reject(makeAbortErr(signal));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+    }
+    function timersPromiseSetImmediate(value, options) {
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        return Promise.reject(nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError));
+      }
+      const signal = options && options.signal;
+      if (signal && signal.aborted) return Promise.reject(makeAbortErr(signal));
+      return new Promise((resolve, reject) => {
+        let onAbort = null;
+        const t = globalThis.setImmediate(() => {
+          if (signal && onAbort && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        });
+        if (options && options.ref === false && t && typeof t.unref === 'function') t.unref();
+        if (signal && typeof signal.addEventListener === 'function') {
+          onAbort = () => {
+            globalThis.clearImmediate(t);
+            reject(makeAbortErr(signal));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+    }
+    async function* timersPromiseSetInterval(delay = 1, value, options) {
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      const signal = options && options.signal;
+      if (signal !== undefined && (typeof signal !== 'object' || signal === null || !('aborted' in signal))) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.signal" property must be an instance of AbortSignal.', TypeError);
+      }
+      if (signal && signal.aborted) throw makeAbortErr(signal);
+      let notYielded = 0;
+      let waitingResolve = null;
+      let waitingReject = null;
+      let aborted = false;
+      let abortError = null;
+      const timer = globalThis.setInterval(() => {
+        notYielded++;
+        if (waitingResolve) {
+          const r = waitingResolve;
+          waitingResolve = null;
+          waitingReject = null;
+          notYielded--;
+          r();
+        }
+      }, delay);
+      if (options && options.ref === false && timer && typeof timer.unref === 'function') timer.unref();
+      const onAbort = () => {
+        aborted = true;
+        abortError = makeAbortErr(signal);
+        globalThis.clearInterval(timer);
+        if (waitingReject) {
+          const rj = waitingReject;
+          waitingResolve = null;
+          waitingReject = null;
+          rj(abortError);
+        }
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      try {
+        while (!aborted) {
+          if (notYielded > 0) {
+            notYielded--;
+            yield value;
+          } else {
+            await new Promise((res, rej) => { waitingResolve = res; waitingReject = rej; });
+            if (aborted) throw abortError;
+            yield value;
+          }
+        }
+        throw abortError;
+      } finally {
+        globalThis.clearInterval(timer);
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+      }
+    }
+    const timersPromisesMod = {
+      setTimeout: timersPromiseSetTimeout,
+      setImmediate: timersPromiseSetImmediate,
+      setInterval: timersPromiseSetInterval,
+      scheduler: {
+        wait: (delay = 0, options) => timersPromiseSetTimeout(delay, undefined, options),
+        yield: () => timersPromiseSetImmediate(undefined),
+      },
+    };
+    builtins['timers/promises'] = timersPromisesMod;
+    builtins['node:timers/promises'] = timersPromisesMod;
+    if (builtins.timers) builtins.timers.promises = timersPromisesMod;
+    globalThis.setTimeout[promisifyCustomSym] = timersPromiseSetTimeout;
+    globalThis.setImmediate[promisifyCustomSym] = timersPromiseSetImmediate;
   }
 
   // ---- 2. process POSIX identity & helpers ----
@@ -997,6 +1142,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return `${this.name} [${this.code}]: ${this.message}`;
       }
     }
+    Object.defineProperty(NodeAssertionError, Symbol.hasInstance, {
+      configurable: true,
+      value(inst) {
+        return Boolean(inst && typeof inst === 'object' && (inst.name === 'AssertionError' || inst.code === 'ERR_ASSERTION'));
+      },
+    });
     assertMod.AssertionError = NodeAssertionError;
     if (assertMod.strict) assertMod.strict.AssertionError = NodeAssertionError;
 
@@ -3610,9 +3761,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof globalThis.CustomEvent !== 'function') {
       globalThis.CustomEvent = class CustomEvent extends globalThis.Event {
         constructor(type, init = {}) {
-          super(type, init);
-          this.detail = init && 'detail' in init ? init.detail : null;
+          if (arguments.length < 1) throw new TypeError('The "type" argument is required.');
+          if (typeof type === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+          super(String(type), init);
+          const detailVal = init && typeof init === 'object' && 'detail' in init ? init.detail : null;
+          Object.defineProperty(this, 'detail', {
+            value: detailVal,
+            writable: false,
+            enumerable: true,
+            configurable: true,
+          });
         }
+        get [Symbol.toStringTag]() { return 'CustomEvent'; }
       };
     }
     if (typeof globalThis.ProgressEvent !== 'function') {
@@ -3727,6 +3887,186 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (current) globalTarget.addEventListener(evName, current);
         },
       });
+    }
+  }
+
+  // ---- 19. Batch 19: node:console Console class, Writable.cork/uncork, vm.createContext validation, process.config/abort ----
+  if (builtins.stream && builtins.stream.Writable && builtins.stream.Writable.prototype) {
+    const WP = builtins.stream.Writable.prototype;
+    if (typeof WP.cork !== 'function') {
+      WP.cork = function cork() {
+        this._corked = (this._corked || 0) + 1;
+      };
+    }
+    if (typeof WP.uncork !== 'function') {
+      WP.uncork = function uncork() {
+        if (this._corked > 0) this._corked--;
+      };
+    }
+    if (!('writableCorked' in WP)) {
+      Object.defineProperty(WP, 'writableCorked', {
+        configurable: true,
+        get() { return this._corked || 0; },
+      });
+    }
+  }
+
+  if (builtins.console && builtins.util) {
+    const utilMod = builtins.util;
+    class NodeConsole {
+      constructor(stdoutOrOpts, stderr, ignoreErrors = true) {
+        let stdout = stdoutOrOpts;
+        let groupIndentation = 2;
+        let inspectOptions = {};
+        if (stdoutOrOpts && typeof stdoutOrOpts === 'object' && 'stdout' in stdoutOrOpts && typeof stdoutOrOpts.write !== 'function') {
+          stdout = stdoutOrOpts.stdout;
+          stderr = stdoutOrOpts.stderr;
+          if (stdoutOrOpts.ignoreErrors !== undefined) ignoreErrors = Boolean(stdoutOrOpts.ignoreErrors);
+          if (stdoutOrOpts.groupIndentation !== undefined) {
+            if (typeof stdoutOrOpts.groupIndentation !== 'number') {
+              throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.groupIndentation" property must be of type number.', TypeError);
+            }
+            if (!Number.isInteger(stdoutOrOpts.groupIndentation) || stdoutOrOpts.groupIndentation < 0 || stdoutOrOpts.groupIndentation > 1000) {
+              throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.groupIndentation" is out of range.', RangeError);
+            }
+            groupIndentation = stdoutOrOpts.groupIndentation;
+          }
+          if (stdoutOrOpts.inspectOptions && typeof stdoutOrOpts.inspectOptions === 'object') {
+            inspectOptions = stdoutOrOpts.inspectOptions;
+          }
+        }
+        if (!stdout || typeof stdout.write !== 'function') {
+          throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stdout', TypeError);
+        }
+        if (stderr !== undefined && stderr !== null && typeof stderr.write !== 'function') {
+          throw nodeErr('ERR_CONSOLE_WRITABLE_STREAM', 'Console expects a writable stream instance for stderr', TypeError);
+        }
+        this._stdout = stdout;
+        this._stderr = stderr || stdout;
+        this._ignoreErrors = Boolean(ignoreErrors);
+        this._groupIndentation = groupIndentation;
+        this._groupIndent = '';
+        this._inspectOptions = inspectOptions;
+        this._times = new Map();
+        this._counts = new Map();
+        for (const fn of ['log', 'info', 'debug', 'warn', 'error', 'dir', 'dirxml', 'trace', 'assert', 'clear', 'count', 'countReset', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'table']) {
+          this[fn] = this[fn].bind(this);
+        }
+      }
+      _write(stream, text) {
+        let out = text;
+        if (this._groupIndent.length > 0) {
+          out = this._groupIndent + out.replace(/\n/g, '\n' + this._groupIndent);
+        }
+        out += '\n';
+        if (this._ignoreErrors) {
+          try { stream.write(out); } catch {}
+        } else {
+          stream.write(out);
+        }
+      }
+      _format(...args) {
+        return typeof utilMod.formatWithOptions === 'function'
+          ? utilMod.formatWithOptions(this._inspectOptions, ...args)
+          : (typeof utilMod.format === 'function' ? utilMod.format(...args) : args.map(String).join(' '));
+      }
+      log(...args) { this._write(this._stdout, this._format(...args)); }
+      info(...args) { this.log(...args); }
+      debug(...args) { this.log(...args); }
+      warn(...args) { this._write(this._stderr, this._format(...args)); }
+      error(...args) { this.warn(...args); }
+      dir(obj, opts) {
+        const str = typeof utilMod.inspect === 'function'
+          ? utilMod.inspect(obj, Object.assign({ customInspect: false }, this._inspectOptions, opts || {}))
+          : String(obj);
+        this._write(this._stdout, str);
+      }
+      dirxml(...args) { this.log(...args); }
+      trace(...args) {
+        const err = { name: 'Trace', message: this._format(...args) };
+        if (typeof Error.captureStackTrace === 'function') Error.captureStackTrace(err, this.trace);
+        this.error(err.stack || `Trace: ${err.message}`);
+      }
+      assert(value, ...args) {
+        if (!value) {
+          const msg = args.length > 0 ? `Assertion failed: ${this._format(...args)}` : 'Assertion failed';
+          this.warn(msg);
+        }
+      }
+      clear() {
+        if (this._stdout && this._stdout.isTTY) {
+          try { this._stdout.write('\x1b[2J\x1b[0;0H'); } catch {}
+        }
+      }
+      count(label = 'default') {
+        const k = String(label);
+        const n = (this._counts.get(k) || 0) + 1;
+        this._counts.set(k, n);
+        this.log(`${k}: ${n}`);
+      }
+      countReset(label = 'default') {
+        const k = String(label);
+        if (!this._counts.has(k)) this.warn(`Count for '${k}' does not exist`);
+        else this._counts.delete(k);
+      }
+      group(...data) {
+        if (data.length > 0) this.log(...data);
+        this._groupIndent += ' '.repeat(this._groupIndentation);
+      }
+      groupCollapsed(...data) { this.group(...data); }
+      groupEnd() {
+        if (this._groupIndent.length >= this._groupIndentation) {
+          this._groupIndent = this._groupIndent.slice(0, this._groupIndent.length - this._groupIndentation);
+        } else {
+          this._groupIndent = '';
+        }
+      }
+      time(label = 'default') {
+        const k = String(label);
+        if (this._times.has(k)) { this.warn(`Timer '${k}' already exists`); return; }
+        this._times.set(k, typeof performance !== 'undefined' ? performance.now() : Date.now());
+      }
+      timeLog(label = 'default', ...data) {
+        const k = String(label);
+        if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
+        const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
+        this.log(`${k}: ${ms.toFixed(3)}ms`, ...data);
+      }
+      timeEnd(label = 'default') {
+        const k = String(label);
+        if (!this._times.has(k)) { this.warn(`Timer '${k}' does not exist`); return; }
+        const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - this._times.get(k);
+        this._times.delete(k);
+        this.log(`${k}: ${ms.toFixed(3)}ms`);
+      }
+      table(data) { this.log(data); }
+    }
+    builtins.console.Console = NodeConsole;
+    const defaultConsole = new NodeConsole(globalThis.process.stdout, globalThis.process.stderr, true);
+    for (const m of ['clear', 'dirxml', 'group', 'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd', 'timeLog', 'count', 'countReset', 'dir', 'trace', 'assert']) {
+      if (typeof builtins.console[m] !== 'function') builtins.console[m] = defaultConsole[m];
+      if (globalThis.console && typeof globalThis.console[m] !== 'function') globalThis.console[m] = defaultConsole[m];
+    }
+  }
+
+  // vm.createContext strict argument validation
+  if (builtins.vm && typeof builtins.vm.createContext === 'function') {
+    const origCreateContext = builtins.vm.createContext;
+    builtins.vm.createContext = function createContext(contextObject, options) {
+      if (contextObject !== undefined && (typeof contextObject !== 'object' || contextObject === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
+      }
+      return origCreateContext.call(this, contextObject, options);
+    };
+  }
+
+  // process.config frozen object & process.abort
+  if (globalThis.process) {
+    if (!globalThis.process.config || typeof globalThis.process.config !== 'object') {
+      globalThis.process.config = Object.freeze({ target_defaults: Object.freeze({}), variables: Object.freeze({}) });
+    }
+    if (typeof globalThis.process.abort !== 'function') {
+      globalThis.process.abort = () => { globalThis.process.exit(134); };
     }
   }
 
