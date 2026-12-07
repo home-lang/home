@@ -1972,6 +1972,158 @@
         return builtins.vm.runInContext(code, ctx);
       };
     }
+    // Full path.win32 surface in test mode (keeps home-tool run win32_path_profile.mjs intact)
+    if (win32Path && typeof win32Path.join !== 'function') {
+      const checkStrPath = p => {
+        if (typeof p !== 'string') throw Object.assign(new TypeError('The "path" argument must be of type string'), { code: 'ERR_INVALID_ARG_TYPE' });
+      };
+      win32Path.join = function join(...parts) {
+        for (const p of parts) checkStrPath(p);
+        const filtered = parts.filter(p => p.length > 0);
+        if (filtered.length === 0) return '.';
+        let joined = filtered.join('\\');
+        if (!/^[\\\/]{2}[^\\\/]/.test(filtered[0])) {
+          joined = joined.replace(/^[\\\/]{2,}/, '\\');
+        }
+        return win32Path.normalize(joined);
+      };
+      win32Path.basename = function basename(p, suffix) {
+        checkStrPath(p);
+        if (suffix !== undefined) checkStrPath(suffix);
+        let end = p.length;
+        while (end > 0 && (p[end - 1] === '\\' || p[end - 1] === '/')) end--;
+        if (end === 0) return '';
+        let start = end - 1;
+        while (start >= 0 && p[start] !== '\\' && p[start] !== '/') start--;
+        if (start < 0 && end >= 2 && p[1] === ':') start = 1;
+        let base = p.slice(start + 1, end);
+        if (suffix && base.endsWith(suffix) && base.length >= suffix.length) {
+          base = base.slice(0, base.length - suffix.length);
+        }
+        return base;
+      };
+      win32Path.dirname = function dirname(p) {
+        checkStrPath(p);
+        if (p.length === 0) return '.';
+        let end = p.length;
+        while (end > 1 && (p[end - 1] === '\\' || p[end - 1] === '/')) end--;
+        const hasDrive = p.length >= 2 && p[1] === ':' && /[A-Za-z]/.test(p[0]);
+        const rootEnd = hasDrive ? (end > 2 && (p[2] === '\\' || p[2] === '/') ? 3 : 2) : (p[0] === '\\' || p[0] === '/' ? 1 : 0);
+        let idx = end - 1;
+        while (idx >= rootEnd && p[idx] !== '\\' && p[idx] !== '/') idx--;
+        if (idx < rootEnd) return rootEnd > 0 ? p.slice(0, rootEnd) : '.';
+        while (idx > rootEnd && (p[idx - 1] === '\\' || p[idx - 1] === '/')) idx--;
+        return p.slice(0, idx) || (rootEnd > 0 ? p.slice(0, rootEnd) : '.');
+      };
+      win32Path.extname = function extname(p) {
+        checkStrPath(p);
+        const base = win32Path.basename(p);
+        const dot = base.lastIndexOf('.');
+        if (dot <= 0) return '';
+        return base.slice(dot);
+      };
+      win32Path.resolve = function resolve(...args) {
+        let resolvedDevice = '';
+        let resolvedTail = '';
+        let resolvedAbsolute = false;
+        for (let i = args.length - 1; i >= -1; i--) {
+          const p = i >= 0 ? args[i] : process.cwd();
+          checkStrPath(p);
+          if (p.length === 0) continue;
+          const m = /^([A-Za-z]:)?([\\\/])?/.exec(p);
+          const dev = (m && m[1]) || '';
+          const isAbs = Boolean(m && m[2]);
+          if (dev && resolvedDevice && dev.toLowerCase() !== resolvedDevice.toLowerCase()) continue;
+          if (!resolvedDevice && dev) resolvedDevice = dev;
+          const tail = p.slice(dev.length);
+          resolvedTail = tail + (resolvedTail ? '\\' + resolvedTail : '');
+          resolvedAbsolute = isAbs || resolvedAbsolute;
+          if (resolvedAbsolute && resolvedDevice) break;
+        }
+        const norm = win32Path.normalize((resolvedDevice || '') + (resolvedAbsolute ? '\\' : '') + resolvedTail);
+        return norm;
+      };
+      win32Path.parse = function parse(p) {
+        checkStrPath(p);
+        const base = win32Path.basename(p);
+        const ext = win32Path.extname(p);
+        const dir = win32Path.dirname(p);
+        const name = ext ? base.slice(0, -ext.length) : base;
+        const m = /^([A-Za-z]:[\\\/]?|[\\\/]{2}[^\\\/]+[\\\/][^\\\/]+[\\\/]?|[\\\/])/.exec(p);
+        const root = m ? m[1] : '';
+        return { root, dir: p ? dir : '', base, ext, name };
+      };
+      win32Path.format = function format(obj) {
+        if (obj === null || typeof obj !== 'object') throw Object.assign(new TypeError('The "pathObject" argument must be of type object'), { code: 'ERR_INVALID_ARG_TYPE' });
+        const dir = obj.dir || obj.root || '';
+        const base = obj.base || `${obj.name || ''}${obj.ext ? (obj.ext.startsWith('.') ? obj.ext : '.' + obj.ext) : ''}`;
+        if (!dir) return base;
+        return dir === obj.root ? dir + base : `${dir}\\${base}`;
+      };
+      win32Path.toNamespacedPath = function toNamespacedPath(p) {
+        if (typeof p !== 'string' || p.length === 0) return p;
+        const resolved = win32Path.resolve(p);
+        if (resolved.length >= 3) {
+          if (resolved.startsWith('\\\\')) {
+            if (resolved[2] !== '?' && resolved[2] !== '.') return `\\\\?\\UNC\\${resolved.slice(2)}`;
+          } else if (/^[A-Za-z]:\\/.test(resolved)) {
+            return `\\\\?\\${resolved}`;
+          }
+        }
+        return p;
+      };
+      win32Path.matchesGlob = function matchesGlob(pathStr, pattern) {
+        checkStrPath(pathStr);
+        checkStrPath(pattern);
+        return posixPath.matchesGlob(pathStr.replace(/\\/g, '/'), pattern.replace(/\\/g, '/'));
+      };
+    }
+    // node:domain basic compatibility in test mode
+    if (!builtins.domain) {
+      class Domain extends eventsApi.EventEmitter {
+        constructor() { super(); this.members = []; }
+        add(emitter) { this.members.push(emitter); }
+        remove(emitter) { const i = this.members.indexOf(emitter); if (i >= 0) this.members.splice(i, 1); }
+        run(fn, ...args) {
+          try { return fn.apply(this, args); }
+          catch (err) { this.emit('error', err); }
+        }
+        bind(cb) {
+          const self = this;
+          return function(...args) { return self.run(cb, ...args); };
+        }
+        intercept(cb) {
+          const self = this;
+          return function(err, ...args) {
+            if (err) { self.emit('error', err); return; }
+            return self.run(cb, ...args);
+          };
+        }
+        enter() {}
+        exit() {}
+        dispose() { this.members.length = 0; }
+      }
+      const domainApi = { Domain, create: () => new Domain(), active: null };
+      builtins.domain = builtins['node:domain'] = domainApi;
+    }
+    // node:sqlite (Node 22+ DatabaseSync backed by native bun:sqlite)
+    if (!builtins['node:sqlite'] && builtins['bun:sqlite'] && builtins['bun:sqlite'].Database) {
+      const BunDb = builtins['bun:sqlite'].Database;
+      class DatabaseSync {
+        constructor(location) { this._db = new BunDb(location || ':memory:'); }
+        exec(sql) { return this._db.exec(sql); }
+        prepare(sql) {
+          const stmt = this._db.query(sql);
+          return {
+            run(...params) { return stmt.run(...params); },
+            get(...params) { return stmt.get(...params); },
+            all(...params) { return stmt.all(...params); },
+          };
+        }
+        close() { this._db.close(); }
+      }
+      builtins['node:sqlite'] = { DatabaseSync };
+    }
     if (!builtins.dns && builtins['node:dns/promises']) {
       const dnsP = builtins['node:dns/promises'];
       const dnsSyncMod = {

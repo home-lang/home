@@ -167,7 +167,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   // ---- util.inspect & util.format ----
   function inspectValue(val, opts, depth, seen) {
-    const maxDepth = opts && typeof opts.depth === 'number' ? opts.depth : 2;
+    const maxDepth = opts && typeof opts.depth === 'number' ? Math.min(opts.depth, 32) : 2;
+    if (depth > 64) return '[Object]';
     if (val === null) return 'null';
     if (val === undefined) return 'undefined';
     const t = typeof val;
@@ -869,6 +870,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (typeof pathStr !== 'string' || typeof pattern !== 'string') argError('ERR_INVALID_ARG_TYPE', 'path and pattern must be strings');
     return globToRegExp(pattern).test(pathStr);
   };
+  if (typeof posixPath.toNamespacedPath !== 'function') {
+    posixPath.toNamespacedPath = function toNamespacedPath(p) {
+      return p;
+    };
+  }
 
   if (typeof Error.captureStackTrace !== 'function') {
     Error.captureStackTrace = function captureStackTrace(targetObject, constructorOpt) {
@@ -941,9 +947,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     utilApi.getCallSites = function getCallSites() { return []; };
   }
   if (typeof utilApi.deprecate !== 'function') {
-    utilApi.deprecate = function deprecate(fn, _msg, _code) {
+    const warnedCodes = new Set();
+    utilApi.deprecate = function deprecate(fn, msg, code) {
       if (typeof fn !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function');
-      return fn;
+      if (code !== undefined && typeof code !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string');
+      let warned = false;
+      return function deprecated(...args) {
+        if (!warned && (!code || !warnedCodes.has(code))) {
+          warned = true;
+          if (code) warnedCodes.add(code);
+          if (globalThis.process && typeof globalThis.process.emitWarning === 'function') {
+            globalThis.process.emitWarning(String(msg || ''), 'DeprecationWarning', code);
+          }
+        }
+        return fn.apply(this, args);
+      };
     };
   }
   if (typeof utilApi.stripVTControlCharacters !== 'function') {
@@ -1248,6 +1266,91 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
       };
     }
+    if (typeof builtins.events.getMaxListeners !== 'function') {
+      builtins.events.getMaxListeners = function getMaxListeners(emitter) {
+        if (emitter && typeof emitter.getMaxListeners === 'function') return emitter.getMaxListeners();
+        if (emitter && typeof emitter.addEventListener === 'function') return (builtins.events.EventEmitter && builtins.events.EventEmitter.defaultMaxListeners) || 10;
+        argError('ERR_INVALID_ARG_TYPE', 'The "emitter" argument must be an instance of EventEmitter or EventTarget');
+      };
+    }
+    if (typeof builtins.events.on !== 'function') {
+      builtins.events.on = function on(emitter, event, options) {
+        if (!emitter || (typeof emitter.on !== 'function' && typeof emitter.addEventListener !== 'function')) {
+          argError('ERR_INVALID_ARG_TYPE', 'The "emitter" argument must be an instance of EventEmitter or EventTarget');
+        }
+        const signal = options && options.signal;
+        if (signal && signal.aborted) {
+          const err = signal.reason || Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+          return {
+            next() { return Promise.reject(err); },
+            return() { return Promise.resolve({ value: undefined, done: true }); },
+            throw(e) { return Promise.reject(e); },
+            [Symbol.asyncIterator]() { return this; },
+          };
+        }
+        const unconsumedEvents = [];
+        const unconsumedPromises = [];
+        let error = null;
+        let finished = false;
+        const onEvent = (...args) => {
+          if (unconsumedPromises.length > 0) {
+            unconsumedPromises.shift().resolve({ value: args, done: false });
+          } else {
+            unconsumedEvents.push(args);
+          }
+        };
+        const onError = err => {
+          error = err;
+          cleanup();
+          while (unconsumedPromises.length > 0) unconsumedPromises.shift().reject(err);
+        };
+        const onClose = () => {
+          finished = true;
+          cleanup();
+          while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
+        };
+        const onAbort = () => onError(signal.reason || Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+        const closeEvents = Array.isArray(options && options.close) ? options.close : [];
+        const cleanup = () => {
+          if (typeof emitter.removeListener === 'function') {
+            emitter.removeListener(event, onEvent);
+            if (event !== 'error') emitter.removeListener('error', onError);
+            for (const ce of closeEvents) emitter.removeListener(ce, onClose);
+          } else if (typeof emitter.removeEventListener === 'function') {
+            emitter.removeEventListener(event, onEvent);
+          }
+          if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+        };
+        if (typeof emitter.on === 'function') {
+          emitter.on(event, onEvent);
+          if (event !== 'error') emitter.on('error', onError);
+          for (const ce of closeEvents) emitter.once(ce, onClose);
+        } else {
+          emitter.addEventListener(event, onEvent);
+        }
+        if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
+        return {
+          next() {
+            if (unconsumedEvents.length > 0) return Promise.resolve({ value: unconsumedEvents.shift(), done: false });
+            if (error !== null) { const e = error; error = null; return Promise.reject(e); }
+            if (finished) return Promise.resolve({ value: undefined, done: true });
+            return new Promise((resolve, reject) => unconsumedPromises.push({ resolve, reject }));
+          },
+          return() {
+            finished = true;
+            cleanup();
+            while (unconsumedPromises.length > 0) unconsumedPromises.shift().resolve({ value: undefined, done: true });
+            return Promise.resolve({ value: undefined, done: true });
+          },
+          throw(err) {
+            finished = true;
+            cleanup();
+            return Promise.reject(err);
+          },
+          [Symbol.asyncIterator]() { return this; },
+        };
+      };
+    }
     if (typeof builtins.events.addAbortListener !== 'function') {
       builtins.events.addAbortListener = function addAbortListener(signal, listener) {
         if (!signal || typeof signal.addEventListener !== 'function') argError('ERR_INVALID_ARG_TYPE', 'signal must be an AbortSignal');
@@ -1279,12 +1382,158 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (!(target instanceof Uint8Array)) {
         argError('ERR_INVALID_ARG_TYPE', 'The "target" argument must be an instance of Buffer or Uint8Array');
       }
-      const ts = targetStart === undefined ? 0 : targetStart;
-      const te = targetEnd === undefined ? target.length : targetEnd;
-      const ss = sourceStart === undefined ? 0 : sourceStart;
-      const se = sourceEnd === undefined ? this.length : sourceEnd;
+      const checkOff = (val, name, max) => {
+        if (typeof val !== 'number') argError('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number`);
+        if (!Number.isInteger(val) || val < 0 || val > max) argError('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range`, true);
+        return val;
+      };
+      const ts = targetStart === undefined ? 0 : checkOff(targetStart, 'targetStart', target.length);
+      const te = targetEnd === undefined ? target.length : checkOff(targetEnd, 'targetEnd', target.length);
+      const ss = sourceStart === undefined ? 0 : checkOff(sourceStart, 'sourceStart', this.length);
+      const se = sourceEnd === undefined ? this.length : checkOff(sourceEnd, 'sourceEnd', this.length);
+      if (ss >= se) return ts >= te ? 0 : -1;
+      if (ts >= te) return 1;
       return Buffer.compare(this.subarray(ss, se), target.subarray(ts, te));
     };
+  }
+  function checkBufOffset(buf, offset, byteLength) {
+    if (typeof offset !== 'number') argError('ERR_INVALID_ARG_TYPE', 'The "offset" argument must be of type number');
+    if (!Number.isInteger(offset) || offset < 0 || offset + byteLength > buf.length) {
+      argError('ERR_OUT_OF_RANGE', 'The value of "offset" is out of range', true);
+    }
+  }
+  if (typeof Buffer.prototype.readBigInt64BE !== 'function') {
+    Buffer.prototype.readBigInt64BE = function(offset = 0) { checkBufOffset(this, offset, 8); return new DataView(this.buffer, this.byteOffset + offset, 8).getBigInt64(0, false); };
+    Buffer.prototype.readBigInt64LE = function(offset = 0) { checkBufOffset(this, offset, 8); return new DataView(this.buffer, this.byteOffset + offset, 8).getBigInt64(0, true); };
+    Buffer.prototype.readBigUInt64BE = function(offset = 0) { checkBufOffset(this, offset, 8); return new DataView(this.buffer, this.byteOffset + offset, 8).getBigUint64(0, false); };
+    Buffer.prototype.readBigUInt64LE = function(offset = 0) { checkBufOffset(this, offset, 8); return new DataView(this.buffer, this.byteOffset + offset, 8).getBigUint64(0, true); };
+    Buffer.prototype.readBigUint64BE = Buffer.prototype.readBigUInt64BE;
+    Buffer.prototype.readBigUint64LE = Buffer.prototype.readBigUInt64LE;
+  }
+  if (typeof Buffer.prototype.writeBigInt64BE !== 'function') {
+    const MIN_I64 = -(1n << 63n), MAX_I64 = (1n << 63n) - 1n, MAX_U64 = (1n << 64n) - 1n;
+    const checkBig = (v, min, max) => {
+      if (typeof v !== 'bigint') argError('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint');
+      if (v < min || v > max) argError('ERR_OUT_OF_RANGE', 'The value of "value" is out of range', true);
+    };
+    Buffer.prototype.writeBigInt64BE = function(value, offset = 0) { checkBig(value, MIN_I64, MAX_I64); checkBufOffset(this, offset, 8); new DataView(this.buffer, this.byteOffset + offset, 8).setBigInt64(0, value, false); return offset + 8; };
+    Buffer.prototype.writeBigInt64LE = function(value, offset = 0) { checkBig(value, MIN_I64, MAX_I64); checkBufOffset(this, offset, 8); new DataView(this.buffer, this.byteOffset + offset, 8).setBigInt64(0, value, true); return offset + 8; };
+    Buffer.prototype.writeBigUInt64BE = function(value, offset = 0) { checkBig(value, 0n, MAX_U64); checkBufOffset(this, offset, 8); new DataView(this.buffer, this.byteOffset + offset, 8).setBigUint64(0, value, false); return offset + 8; };
+    Buffer.prototype.writeBigUInt64LE = function(value, offset = 0) { checkBig(value, 0n, MAX_U64); checkBufOffset(this, offset, 8); new DataView(this.buffer, this.byteOffset + offset, 8).setBigUint64(0, value, true); return offset + 8; };
+    Buffer.prototype.writeBigUint64BE = Buffer.prototype.writeBigUInt64BE;
+    Buffer.prototype.writeBigUint64LE = Buffer.prototype.writeBigUInt64LE;
+  }
+
+  // ---- node:punycode (RFC 3492) ----
+  if (!builtins.punycode) {
+    const BASE = 36, TMIN = 1, TMAX = 26, SKEW = 38, DAMP = 700, INITIAL_BIAS = 72, INITIAL_N = 128;
+    const ucs2 = {
+      decode(str) {
+        const out = [];
+        for (const ch of String(str)) out.push(ch.codePointAt(0));
+        return out;
+      },
+      encode(arr) {
+        return String.fromCodePoint(...arr);
+      },
+    };
+    function adapt(delta, numPoints, firstTime) {
+      delta = firstTime ? Math.floor(delta / DAMP) : (delta >> 1);
+      delta += Math.floor(delta / numPoints);
+      let k = 0;
+      while (delta > ((BASE - TMIN) * TMAX) >> 1) {
+        delta = Math.floor(delta / (BASE - TMIN));
+        k += BASE;
+      }
+      return k + Math.floor(((BASE - TMIN + 1) * delta) / (delta + SKEW));
+    }
+    function digitToBasic(d) { return d + 22 + 75 * (d < 26 ? 1 : 0); }
+    function basicToDigit(cp) {
+      if (cp >= 0x30 && cp <= 0x39) return cp - 0x30 + 26;
+      if (cp >= 0x41 && cp <= 0x5a) return cp - 0x41;
+      if (cp >= 0x61 && cp <= 0x7a) return cp - 0x61;
+      return BASE;
+    }
+    function pEncode(input) {
+      const codePoints = ucs2.decode(input);
+      const output = [];
+      let n = INITIAL_N, delta = 0, bias = INITIAL_BIAS;
+      for (const cp of codePoints) if (cp < 0x80) output.push(String.fromCharCode(cp));
+      const basicLen = output.length;
+      let handled = basicLen;
+      if (basicLen > 0) output.push('-');
+      while (handled < codePoints.length) {
+        let m = 0x7fffffff;
+        for (const cp of codePoints) if (cp >= n && cp < m) m = cp;
+        delta += (m - n) * (handled + 1);
+        n = m;
+        for (const cp of codePoints) {
+          if (cp < n) delta++;
+          if (cp === n) {
+            let q = delta;
+            for (let k = BASE; ; k += BASE) {
+              const t = k <= bias ? TMIN : (k >= bias + TMAX ? TMAX : k - bias);
+              if (q < t) break;
+              output.push(String.fromCharCode(digitToBasic(t + ((q - t) % (BASE - t)))));
+              q = Math.floor((q - t) / (BASE - t));
+            }
+            output.push(String.fromCharCode(digitToBasic(q)));
+            bias = adapt(delta, handled + 1, handled === basicLen);
+            delta = 0;
+            handled++;
+          }
+        }
+        delta++;
+        n++;
+      }
+      return output.join('');
+    }
+    function pDecode(input) {
+      const str = String(input);
+      const output = [];
+      let basic = str.lastIndexOf('-');
+      if (basic < 0) basic = 0;
+      for (let j = 0; j < basic; j++) {
+        const cp = str.charCodeAt(j);
+        if (cp >= 0x80) throw new RangeError('Illegal input >= 0x80');
+        output.push(cp);
+      }
+      let n = INITIAL_N, i = 0, bias = INITIAL_BIAS;
+      for (let idx = basic > 0 ? basic + 1 : 0; idx < str.length;) {
+        const oldi = i;
+        for (let w = 1, k = BASE; ; k += BASE) {
+          if (idx >= str.length) throw new RangeError('Invalid punycode input');
+          const digit = basicToDigit(str.charCodeAt(idx++));
+          if (digit >= BASE) throw new RangeError('Invalid punycode digit');
+          i += digit * w;
+          const t = k <= bias ? TMIN : (k >= bias + TMAX ? TMAX : k - bias);
+          if (digit < t) break;
+          w *= (BASE - t);
+        }
+        const outLen = output.length + 1;
+        bias = adapt(i - oldi, outLen, oldi === 0);
+        n += Math.floor(i / outLen);
+        i %= outLen;
+        output.splice(i++, 0, n);
+      }
+      return ucs2.encode(output);
+    }
+    const punycodeApi = {
+      version: '2.3.1',
+      ucs2,
+      encode: pEncode,
+      decode: pDecode,
+      toASCII(domain) {
+        return String(domain).replace(/[^\x00-\x7f]+/g, () => '').length === String(domain).length
+          ? String(domain)
+          : String(domain).split(/[\.\u3002\uFF0E\uFF61]/).map(lbl => /[^\x00-\x7f]/.test(lbl) ? 'xn--' + pEncode(lbl.toLowerCase()) : lbl).join('.');
+      },
+      toUnicode(domain) {
+        return String(domain).split('.').map(lbl => lbl.toLowerCase().startsWith('xn--') ? pDecode(lbl.slice(4)) : lbl).join('.');
+      },
+    };
+    builtins.punycode = punycodeApi;
+    builtins['node:punycode'] = punycodeApi;
   }
   if (globalThis.process && globalThis.process.config === undefined) {
     globalThis.process.config = {
@@ -1727,7 +1976,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       childProcess.fork = function fork(modulePath, args, opts) {
         const a = Array.isArray(args) ? args : [];
         const o = Array.isArray(args) ? (opts || {}) : (args || {});
-        return childProcess.spawn(globalThis.process.execPath, ['run', String(modulePath), ...a], o);
+        return childProcess.spawn(globalThis.process.execPath, [String(modulePath), ...a], o);
       };
     }
   }

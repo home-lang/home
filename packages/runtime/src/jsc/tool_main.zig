@@ -190,14 +190,16 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "eval") or std.mem.eql(u8, command, "-e") or std.mem.eql(u8, command, "--eval") or std.mem.eql(u8, command, "-p") or std.mem.eql(u8, command, "--print")) {
+        const is_explicit_eval = std.mem.eql(u8, command, "eval");
         const print_flag_cmd = std.mem.eql(u8, command, "-p") or std.mem.eql(u8, command, "--print");
         const input = iterator.next() orelse usage();
         const flag = iterator.next();
-        if (std.mem.eql(u8, command, "eval") and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
+        if (is_explicit_eval and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
         const emitted = try emitTypeScript(allocator, input, false);
         defer allocator.free(emitted);
         const argv = [_][]const u8{ "home-tool", "eval" };
-        const code = try runSource(allocator, emitted, "home:tool-eval", &argv, print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print")), false, conditions.items, false);
+        // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
+        const code = try runSource(allocator, emitted, "home:tool-eval", &argv, print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print")), false, conditions.items, !is_explicit_eval);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -286,7 +288,7 @@ pub fn main(init: std.process.Init) !void {
         try argv.append(allocator, "home-tool");
         try argv.append(allocator, entry_path);
         while (iterator.next()) |arg| try argv.append(allocator, arg);
-        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, false);
+        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, true);
         if (code != 0) std.process.exit(code);
         return;
     }

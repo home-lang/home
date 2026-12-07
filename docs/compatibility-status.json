@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-07 03:37 UTC",
-  "git_sha": "ddb321133",
+  "generated_at": "2026-12-07 05:20 UTC",
+  "git_sha": "2fd4368e6",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -279,12 +279,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 54,
+      "passed": 60,
       "skipped": 19,
-      "failed": 355,
-      "pass_rate_pct": 13.2,
-      "coverage_pct": 12.62,
-      "elapsed_sec": 39.7,
+      "failed": 349,
+      "pass_rate_pct": 14.67,
+      "coverage_pct": 14.02,
+      "elapsed_sec": 81.2,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -391,12 +391,12 @@
           "coverage_pct": 33.3
         },
         "http": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 2,
-          "failed": 45,
+          "failed": 44,
           "total": 48,
-          "pass_rate_pct": 2.2,
-          "coverage_pct": 2.1
+          "pass_rate_pct": 4.3,
+          "coverage_pct": 4.2
         },
         "image": {
           "passed": 0,
@@ -471,12 +471,12 @@
           "coverage_pct": 0.0
         },
         "md": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 6,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "net": {
           "passed": 0,
@@ -527,12 +527,12 @@
           "coverage_pct": 0.0
         },
         "resolve": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 2,
-          "failed": 30,
+          "failed": 29,
           "total": 36,
-          "pass_rate_pct": 11.8,
-          "coverage_pct": 11.1
+          "pass_rate_pct": 14.7,
+          "coverage_pct": 13.9
         },
         "s3": {
           "passed": 0,
@@ -559,12 +559,12 @@
           "coverage_pct": 0.0
         },
         "spawn": {
-          "passed": 5,
+          "passed": 7,
           "skipped": 2,
-          "failed": 33,
+          "failed": 31,
           "total": 40,
-          "pass_rate_pct": 13.2,
-          "coverage_pct": 12.5
+          "pass_rate_pct": 18.4,
+          "coverage_pct": 17.5
         },
         "sqlite": {
           "passed": 1,
@@ -647,12 +647,12 @@
           "coverage_pct": 0.0
         },
         "websocket": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 4,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 25.0
         },
         "webview": {
           "passed": 0,
@@ -673,16 +673,20 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (3.5s)",
-          "count": 54
+          "error": "TIMEOUT (4.0s)",
+          "count": 43
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
-          "count": 8
+          "count": 9
         },
         {
           "error": "Error: Expected 1 to be 0",
           "count": 7
+        },
+        {
+          "error": "Error: Expected function to throw",
+          "count": 6
         },
         {
           "error": "home-tool (zig-js): TypeError: Cannot destructure property 'minifyTest' from null or undefined value",
@@ -693,20 +697,12 @@
           "count": 6
         },
         {
-          "error": "Error: Expected function to throw",
-          "count": 5
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 6
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
-          "count": 5
-        },
-        {
-          "error": "Error: Inline snapshot mismatch:",
-          "count": 5
-        },
-        {
-          "error": "Error: Command <path> failed:",
-          "count": 3
+          "count": 4
         },
         {
           "error": "home-tool (zig-js): TypeError: Cannot destructure property 'parse' from null or undefined value",
@@ -725,15 +721,15 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module bun:internal-for-testing from \\n\" to be \"\"",
-          "count": 2
-        },
-        {
           "error": "Error: Expected 2 to be 1",
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module bun:jsc from <path>\" to be \"\"",
+          "error": "TypeError: fetch failed: ConnectionRefused",
+          "count": 2
+        },
+        {
+          "error": "Error: Expected 2 to be 0",
           "count": 2
         },
         {
@@ -749,7 +745,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
+          "error": "Error: Failed with exit code 1",
+          "count": 2
+        },
+        {
+          "error": "Error: Command <path> failed:",
           "count": 2
         }
       ],
@@ -759,12 +759,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 7,
+      "passed": 10,
       "skipped": 7,
-      "failed": 137,
-      "pass_rate_pct": 4.86,
-      "coverage_pct": 4.64,
-      "elapsed_sec": 22.1,
+      "failed": 134,
+      "pass_rate_pct": 6.94,
+      "coverage_pct": 6.62,
+      "elapsed_sec": 58.5,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -775,12 +775,12 @@
           "coverage_pct": 16.7
         },
         "abort": {
-          "passed": 0,
+          "passed": 2,
           "skipped": 0,
-          "failed": 3,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "broadcastchannel": {
           "passed": 0,
@@ -855,12 +855,12 @@
           "coverage_pct": 0.0
         },
         "timers": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 7,
+          "failed": 6,
           "total": 8,
-          "pass_rate_pct": 12.5,
-          "coverage_pct": 12.5
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 25.0
         },
         "url": {
           "passed": 0,
@@ -905,8 +905,8 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (3.5s)",
-          "count": 41
+          "error": "TIMEOUT (4.0s)",
+          "count": 39
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -919,10 +919,6 @@
         {
           "error": "SyntaxError: JSON Parse error: Unexpected EOF",
           "count": 3
-        },
-        {
-          "error": "Error: Expected 1 to be 0",
-          "count": 2
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
@@ -941,27 +937,15 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected { stdout: \"\", exitCode: 1, stderr: \"home-tool (zig-js): TypeError: Bun.gc is not a function. (In 'Bun.gc",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected \"home-tool (zig-js): TypeError: Bun.gc is not a function. (In 'Bun.gc(true)', 'Bun.gc' is undefined)\\n\" ",
-          "count": 1
-        },
-        {
           "error": "Error: Expected { name: \"AbortError\", message: \"This operation was aborted\", code: 20, INDEX_SIZE_ERR: 1, DOMSTRING_SIZE",
           "count": 1
         },
         {
-          "error": "Error: Expected \"{}\" to be \"ArrayBuffer(0) []\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
           "count": 1
         },
         {
-          "error": "TypeError: readableStreamFromArray([input.value]).pipeThrough is not a function. (In 'readableStreamFromArray([input.val",
+          "error": "TypeError: null is not an object (evaluating 'proc.stderr.text')",
           "count": 1
         },
         {
@@ -969,7 +953,15 @@
           "count": 1
         },
         {
-          "error": "TypeError: input.pipeThrough is not a function. (In 'input.pipeThrough(new TextDecoderStream())', 'input.pipeThrough' is",
+          "error": "Error: Expected \"{}\" to be \"ArrayBuffer(0) []\"",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
+          "count": 1
+        },
+        {
+          "error": "TypeError: readableStreamFromArray([input.value]).pipeThrough is not a function. (In 'readableStreamFromArray([input.val",
           "count": 1
         },
         {
@@ -977,11 +969,19 @@
           "count": 1
         },
         {
+          "error": "TypeError: Invalid digest: sha3-256",
+          "count": 1
+        },
+        {
+          "error": "TypeError: input.pipeThrough is not a function. (In 'input.pipeThrough(new TextDecoderStream())', 'input.pipeThrough' is",
+          "count": 1
+        },
+        {
           "error": "TypeError: inputStream.pipeThrough is not a function. (In 'inputStream.pipeThrough(new TextEncoderStream())', 'inputStre",
           "count": 1
         },
         {
-          "error": "TypeError: Invalid digest: sha3-256",
+          "error": "Error: Expected \"none\" to be \"disposed\"",
           "count": 1
         }
       ],
@@ -991,12 +991,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 23,
+      "passed": 29,
       "skipped": 16,
-      "failed": 226,
-      "pass_rate_pct": 9.24,
-      "coverage_pct": 8.68,
-      "elapsed_sec": 18.8,
+      "failed": 220,
+      "pass_rate_pct": 11.65,
+      "coverage_pct": 10.94,
+      "elapsed_sec": 33.2,
       "categories": {
         "(root)": {
           "passed": 3,
@@ -1039,12 +1039,12 @@
           "coverage_pct": 50.0
         },
         "crypto": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 16,
+          "failed": 15,
           "total": 17,
-          "pass_rate_pct": 5.9,
-          "coverage_pct": 5.9
+          "pass_rate_pct": 11.8,
+          "coverage_pct": 11.8
         },
         "dgram": {
           "passed": 0,
@@ -1063,12 +1063,12 @@
           "coverage_pct": 0.0
         },
         "dns": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 3,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         },
         "events": {
           "passed": 0,
@@ -1079,12 +1079,12 @@
           "coverage_pct": 0.0
         },
         "fs": {
-          "passed": 0,
+          "passed": 2,
           "skipped": 4,
-          "failed": 17,
+          "failed": 15,
           "total": 21,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 11.8,
+          "coverage_pct": 9.5
         },
         "http": {
           "passed": 1,
@@ -1135,12 +1135,12 @@
           "coverage_pct": 0.0
         },
         "path": {
-          "passed": 7,
+          "passed": 8,
           "skipped": 1,
-          "failed": 11,
+          "failed": 10,
           "total": 19,
-          "pass_rate_pct": 38.9,
-          "coverage_pct": 36.8
+          "pass_rate_pct": 44.4,
+          "coverage_pct": 42.1
         },
         "perf_hooks": {
           "passed": 0,
@@ -1231,12 +1231,12 @@
           "coverage_pct": 23.5
         },
         "util": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 17,
+          "failed": 16,
           "total": 17,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 5.9,
+          "coverage_pct": 5.9
         },
         "v8": {
           "passed": 0,
@@ -1281,12 +1281,12 @@
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (3.5s)",
-          "count": 20
-        },
-        {
           "error": "at AssertionError (home:tool-builtins-install:<line>)",
           "count": 14
+        },
+        {
+          "error": "TIMEOUT (4.0s)",
+          "count": 13
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module tls from <path>",
@@ -1329,11 +1329,15 @@
           "count": 2
         },
         {
+          "error": "Error: Expected NOT: Expected function not to throw",
+          "count": 2
+        },
+        {
           "error": "Error: Home process.binding supports native fs/os.errno constants only",
           "count": 2
         },
         {
-          "error": "Error: Expected NOT: Expected function not to throw",
+          "error": "Error: Expected false to be true",
           "count": 2
         },
         {
@@ -1349,15 +1353,11 @@
           "count": 2
         },
         {
-          "error": "Uncaught uncaughtException: Error: Home AsyncLocalStorage disable and async resource lifecycle hooks are not implemented",
+          "error": "Error: Expected promise to reject, but it resolved",
           "count": 1
         },
         {
           "error": "home-tool (zig-js): Error: Glob: ERR_HOME_UNSUPPORTED_GLOB",
-          "count": 1
-        },
-        {
-          "error": "Error: Expected promise to reject, but it resolved",
           "count": 1
         }
       ],
@@ -1367,872 +1367,998 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 400,
+      "passed": 426,
       "skipped": 690,
-      "failed": 1728,
-      "pass_rate_pct": 18.8,
-      "elapsed_sec": 123.3,
+      "failed": 1702,
+      "pass_rate_pct": 20.02,
+      "coverage_pct": 15.12,
+      "elapsed_sec": 246.8,
       "categories": {
         "abortsignal": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "arm": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "assert": {
           "passed": 3,
           "skipped": 0,
           "failed": 12,
           "total": 15,
-          "pass_rate_pct": 20.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "async_hooks": {
-          "passed": 5,
+          "passed": 6,
           "skipped": 0,
-          "failed": 13,
+          "failed": 12,
           "total": 18,
-          "pass_rate_pct": 27.8
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         },
         "atomics": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "bad": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "beforeexit": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "binding": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "blob": {
           "passed": 0,
           "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "blocklist": {
           "passed": 1,
           "skipped": 0,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "broadcastchannel": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "buffer": {
           "passed": 11,
           "skipped": 7,
           "failed": 46,
           "total": 64,
-          "pass_rate_pct": 19.3
+          "pass_rate_pct": 19.3,
+          "coverage_pct": 17.2
         },
         "c": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "child_process": {
-          "passed": 8,
+          "passed": 15,
           "skipped": 4,
-          "failed": 77,
+          "failed": 70,
           "total": 89,
-          "pass_rate_pct": 9.4
+          "pass_rate_pct": 17.6,
+          "coverage_pct": 16.9
         },
         "cli": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "client": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "cluster": {
           "passed": 0,
           "skipped": 2,
           "failed": 52,
           "total": 54,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "common": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 4,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 25.0
         },
         "config": {
           "passed": 0,
           "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "console": {
           "passed": 4,
           "skipped": 0,
           "failed": 10,
           "total": 14,
-          "pass_rate_pct": 28.6
+          "pass_rate_pct": 28.6,
+          "coverage_pct": 28.6
         },
         "coverage": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "crypto": {
           "passed": 19,
           "skipped": 88,
           "failed": 0,
           "total": 107,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 17.8
         },
         "datetime": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "debug": {
           "passed": 0,
           "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "debugger": {
           "passed": 0,
           "skipped": 7,
           "failed": 0,
           "total": 7,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "delayed": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "destroy": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "dgram": {
           "passed": 0,
           "skipped": 3,
           "failed": 63,
           "total": 66,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "diagnostics_channel": {
           "passed": 8,
           "skipped": 18,
           "failed": 9,
           "total": 35,
-          "pass_rate_pct": 47.1
+          "pass_rate_pct": 47.1,
+          "coverage_pct": 22.9
         },
         "dns": {
           "passed": 3,
           "skipped": 0,
           "failed": 20,
           "total": 23,
-          "pass_rate_pct": 13.0
+          "pass_rate_pct": 13.0,
+          "coverage_pct": 13.0
         },
         "domain": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 1,
-          "failed": 3,
+          "failed": 2,
           "total": 4,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 25.0
         },
         "domexception": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "dsa": {
           "passed": 0,
           "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "emit": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "encoding": {
           "passed": 2,
           "skipped": 0,
           "failed": 6,
           "total": 8,
-          "pass_rate_pct": 25.0
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 25.0
         },
         "errors": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "eslint": {
           "passed": 0,
           "skipped": 24,
           "failed": 0,
           "total": 24,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "eval": {
           "passed": 2,
           "skipped": 0,
           "failed": 0,
           "total": 2,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "events": {
           "passed": 20,
           "skipped": 0,
           "failed": 19,
           "total": 39,
-          "pass_rate_pct": 51.3
+          "pass_rate_pct": 51.3,
+          "coverage_pct": 51.3
         },
         "eventsource": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "exception": {
           "passed": 1,
           "skipped": 0,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "fetch": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "file": {
           "passed": 1,
           "skipped": 0,
           "failed": 6,
           "total": 7,
-          "pass_rate_pct": 14.3
+          "pass_rate_pct": 14.3,
+          "coverage_pct": 14.3
         },
         "filehandle": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "finalization": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 53,
+          "passed": 58,
           "skipped": 8,
-          "failed": 267,
+          "failed": 262,
           "total": 328,
-          "pass_rate_pct": 16.6
+          "pass_rate_pct": 18.1,
+          "coverage_pct": 17.7
         },
         "global": {
           "passed": 2,
           "skipped": 1,
           "failed": 1,
           "total": 4,
-          "pass_rate_pct": 66.7
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 50.0
         },
         "handle": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "http": {
-          "passed": 57,
+          "passed": 58,
           "skipped": 9,
-          "failed": 291,
+          "failed": 290,
           "total": 357,
-          "pass_rate_pct": 16.4
+          "pass_rate_pct": 16.7,
+          "coverage_pct": 16.2
         },
         "http2": {
           "passed": 0,
           "skipped": 269,
           "failed": 3,
           "total": 272,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "https": {
           "passed": 0,
           "skipped": 62,
           "failed": 0,
           "total": 62,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "icu": {
           "passed": 0,
           "skipped": 1,
           "failed": 2,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "inspector": {
           "passed": 1,
           "skipped": 1,
           "failed": 1,
           "total": 3,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 33.3
         },
         "instanceof": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "internal": {
           "passed": 0,
           "skipped": 1,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "intl": {
           "passed": 1,
           "skipped": 0,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "kill": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "listen": {
           "passed": 2,
           "skipped": 0,
           "failed": 0,
           "total": 2,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "math": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "memory": {
           "passed": 1,
           "skipped": 0,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "messagechannel": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "messageevent": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "microtask": {
           "passed": 3,
           "skipped": 0,
           "failed": 0,
           "total": 3,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "mime": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "module": {
           "passed": 14,
           "skipped": 2,
           "failed": 29,
           "total": 45,
-          "pass_rate_pct": 32.6
+          "pass_rate_pct": 32.6,
+          "coverage_pct": 31.1
         },
         "net": {
           "passed": 4,
           "skipped": 4,
           "failed": 135,
           "total": 143,
-          "pass_rate_pct": 2.9
+          "pass_rate_pct": 2.9,
+          "coverage_pct": 2.8
         },
         "no": {
           "passed": 1,
           "skipped": 0,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "os": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 20.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "outgoing": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "parse": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "path": {
-          "passed": 6,
+          "passed": 7,
           "skipped": 0,
-          "failed": 10,
+          "failed": 9,
           "total": 16,
-          "pass_rate_pct": 37.5
+          "pass_rate_pct": 43.8,
+          "coverage_pct": 43.8
         },
         "perf": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "perf_hooks": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "performanceobserver": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "permission": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "pipe": {
           "passed": 1,
           "skipped": 1,
           "failed": 5,
           "total": 7,
-          "pass_rate_pct": 16.7
+          "pass_rate_pct": 16.7,
+          "coverage_pct": 14.3
         },
         "preload": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "primitive": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "process": {
-          "passed": 23,
+          "passed": 26,
           "skipped": 1,
-          "failed": 60,
+          "failed": 57,
           "total": 84,
-          "pass_rate_pct": 27.7
+          "pass_rate_pct": 31.3,
+          "coverage_pct": 31.0
         },
         "promise": {
           "passed": 4,
           "skipped": 0,
           "failed": 6,
           "total": 10,
-          "pass_rate_pct": 40.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "promises": {
           "passed": 0,
           "skipped": 0,
           "failed": 4,
           "total": 4,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "punycode": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "querystring": {
           "passed": 2,
           "skipped": 0,
           "failed": 2,
           "total": 4,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "queue": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "quic": {
           "passed": 0,
           "skipped": 4,
           "failed": 0,
           "total": 4,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "readline": {
           "passed": 0,
           "skipped": 5,
           "failed": 14,
           "total": 19,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "ref": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "regression": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "repl": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 5,
+          "failed": 4,
           "total": 5,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "resource": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
-        },
-        "runner": {
-          "passed": 4,
-          "skipped": 0,
-          "failed": 3,
-          "total": 7,
-          "pass_rate_pct": 57.1
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "set": {
           "passed": 0,
           "skipped": 1,
           "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "shadow": {
           "passed": 1,
           "skipped": 0,
           "failed": 4,
           "total": 5,
-          "pass_rate_pct": 20.0
+          "pass_rate_pct": 20.0,
+          "coverage_pct": 20.0
         },
         "sigint": {
-          "passed": 1,
+          "passed": 0,
           "skipped": 0,
-          "failed": 0,
+          "failed": 1,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "signal": {
           "passed": 2,
           "skipped": 0,
           "failed": 2,
           "total": 4,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "socket": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "socketaddress": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "stdio": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 4,
-          "pass_rate_pct": 25.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "stream": {
-          "passed": 42,
+          "passed": 43,
           "skipped": 2,
-          "failed": 216,
+          "failed": 215,
           "total": 260,
-          "pass_rate_pct": 16.3
+          "pass_rate_pct": 16.7,
+          "coverage_pct": 16.5
         },
         "streams": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "string_decoder": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "stringbytes": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "sync": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "sys": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
+        },
+        "test_runner": {
+          "passed": 4,
+          "skipped": 0,
+          "failed": 3,
+          "total": 7,
+          "pass_rate_pct": 57.1,
+          "coverage_pct": 57.1
         },
         "timers": {
           "passed": 29,
           "skipped": 2,
           "failed": 25,
           "total": 56,
-          "pass_rate_pct": 53.7
+          "pass_rate_pct": 53.7,
+          "coverage_pct": 51.8
         },
         "tls": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 149,
-          "failed": 1,
+          "failed": 0,
           "total": 151,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 1.3
         },
         "tty": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "tz": {
           "passed": 0,
           "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "url": {
           "passed": 6,
           "skipped": 0,
           "failed": 32,
           "total": 38,
-          "pass_rate_pct": 15.8
+          "pass_rate_pct": 15.8,
+          "coverage_pct": 15.8
         },
         "utf8": {
           "passed": 1,
           "skipped": 0,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "util": {
-          "passed": 4,
+          "passed": 5,
           "skipped": 3,
-          "failed": 15,
+          "failed": 14,
           "total": 22,
-          "pass_rate_pct": 21.1
+          "pass_rate_pct": 26.3,
+          "coverage_pct": 22.7
         },
         "v8": {
           "passed": 3,
           "skipped": 0,
           "failed": 2,
           "total": 5,
-          "pass_rate_pct": 60.0
+          "pass_rate_pct": 60.0,
+          "coverage_pct": 60.0
         },
         "vm": {
-          "passed": 20,
+          "passed": 21,
           "skipped": 0,
-          "failed": 77,
+          "failed": 76,
           "total": 97,
-          "pass_rate_pct": 20.6
+          "pass_rate_pct": 21.6,
+          "coverage_pct": 21.6
         },
         "warn": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "weakref": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "websocket": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "webstream": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "whatwg": {
           "passed": 4,
           "skipped": 0,
           "failed": 6,
           "total": 10,
-          "pass_rate_pct": 40.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "windows": {
           "passed": 0,
           "skipped": 2,
           "failed": 0,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "worker_threads": {
           "passed": 0,
           "skipped": 2,
           "failed": 53,
           "total": 55,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "zlib": {
           "passed": 1,
           "skipped": 1,
           "failed": 55,
           "total": 57,
-          "pass_rate_pct": 1.8
+          "pass_rate_pct": 1.8,
+          "coverage_pct": 1.8
         }
       },
       "top_errors": [
         {
-          "error": "TIMEOUT (5.0s)",
-          "count": 146
+          "error": "TIMEOUT (4.0s)",
+          "count": 139
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 127
+          "count": 129
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 98
+          "count": 97
+        },
+        {
+          "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
+          "count": 76
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module dgram from <path>",
@@ -2252,7 +2378,7 @@
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
-          "count": 38
+          "count": 33
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
@@ -2264,7 +2390,7 @@
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
-          "count": 22
+          "count": 24
         },
         {
           "error": "home-tool (zig-js): TypeError: undefined is not a constructor (evaluating 'new Worker(`",
@@ -2297,142 +2423,156 @@
         {
           "error": "home-tool (zig-js): Error: cannot resolve module stream/web from <path>",
           "count": 10
-        },
-        {
-          "error": "home-tool (zig-js): TypeError: net.createServer is not a function. (In 'net.createServer(function(socket) {",
-          "count": 10
         }
       ],
-      "title": "Official Node.js Test Suite (test/parallel)",
+      "title": "Official Node.js (test/parallel)",
       "source": "packages/runtime/test/test/js/node/test/parallel/test-*"
     },
     "node_sequential": {
       "name": "node_sequential",
       "total": 50,
-      "passed": 7,
+      "passed": 8,
       "skipped": 16,
-      "failed": 27,
-      "pass_rate_pct": 20.59,
-      "elapsed_sec": 0.9,
+      "failed": 26,
+      "pass_rate_pct": 23.53,
+      "coverage_pct": 16.0,
+      "elapsed_sec": 6.3,
       "categories": {
         "buffer": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "child_process": {
           "passed": 1,
           "skipped": 0,
           "failed": 2,
           "total": 3,
-          "pass_rate_pct": 33.3
+          "pass_rate_pct": 33.3,
+          "coverage_pct": 33.3
         },
         "crypto": {
           "passed": 0,
           "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "debug": {
           "passed": 0,
           "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "dgram": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "fs": {
           "passed": 1,
           "skipped": 0,
           "failed": 3,
           "total": 4,
-          "pass_rate_pct": 25.0
+          "pass_rate_pct": 25.0,
+          "coverage_pct": 25.0
         },
         "http": {
           "passed": 2,
           "skipped": 0,
           "failed": 2,
           "total": 4,
-          "pass_rate_pct": 50.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "http2": {
           "passed": 0,
           "skipped": 1,
           "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "init": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "module": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "net": {
           "passed": 1,
           "skipped": 0,
           "failed": 9,
           "total": 10,
-          "pass_rate_pct": 10.0
+          "pass_rate_pct": 10.0,
+          "coverage_pct": 10.0
         },
         "perf_hooks": {
           "passed": 0,
           "skipped": 0,
           "failed": 1,
           "total": 1,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "sea": {
           "passed": 0,
           "skipped": 9,
           "failed": 0,
           "total": 9,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "stream": {
           "passed": 0,
           "skipped": 0,
           "failed": 2,
           "total": 2,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "timers": {
           "passed": 2,
           "skipped": 0,
           "failed": 0,
           "total": 2,
-          "pass_rate_pct": 100.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "tls": {
           "passed": 0,
           "skipped": 4,
           "failed": 0,
           "total": 4,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "vm": {
           "passed": 0,
           "skipped": 0,
           "failed": 3,
           "total": 3,
-          "pass_rate_pct": 0.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         }
       },
       "top_errors": [
@@ -2441,11 +2581,11 @@
           "count": 3
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module dgram from <path>",
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
           "count": 2
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (strictEqual)",
+          "error": "home-tool (zig-js): Error: cannot resolve module dgram from <path>",
           "count": 2
         },
         {
@@ -2457,6 +2597,10 @@
           "count": 2
         },
         {
+          "error": "TIMEOUT (4.0s)",
+          "count": 2
+        },
+        {
           "error": "home-tool (zig-js): RangeError: Invalid ArrayBuffer length",
           "count": 1
         },
@@ -2465,23 +2609,15 @@
           "count": 1
         },
         {
+          "error": "home-tool (zig-js): Error: Home readdir recursive enumeration is not implemented",
+          "count": 1
+        },
+        {
           "error": "home-tool (zig-js): TypeError: fs.watch is not a function. (In 'fs.watch(filepath)', 'fs.watch' is undefined)",
           "count": 1
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: The input did not match /ECONNREFUSED/",
-          "count": 1
-        },
-        {
-          "error": "home-tool (zig-js): Error: Home readdir recursive enumeration is not implemented",
-          "count": 1
-        },
-        {
-          "error": "SERVER 2>home-tool (zig-js): Error: cannot resolve module worker_threads from <path>",
-          "count": 1
-        },
-        {
-          "error": "Uncaught uncaughtException: Error: Command failed: /bin/sh -c \"${ESCAPED_0}\" \"${ESCAPED_1}\"",
           "count": 1
         },
         {
@@ -2517,7 +2653,7 @@
           "count": 1
         }
       ],
-      "title": "Official Node.js Test Suite (test/sequential)",
+      "title": "Official Node.js (test/sequential)",
       "source": "packages/runtime/test/test/js/node/test/sequential/test-*"
     },
     "bun_regression": {
