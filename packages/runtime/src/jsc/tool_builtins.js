@@ -2681,10 +2681,16 @@
         delete globalThis.__home_tool_install_net_dgram;
         installNetDgram(builtins);
       }
+      if (typeof globalThis.__home_tool_install_compat_ext === 'function') {
+        const installCompatExt = globalThis.__home_tool_install_compat_ext;
+        delete globalThis.__home_tool_install_compat_ext;
+        installCompatExt(builtins);
+      }
     };
     globalThis.__home_tool_run_bun_tests = runTestsFn;
   } else {
     delete globalThis.__home_tool_install_net_dgram;
+    delete globalThis.__home_tool_install_compat_ext;
   }
   globalThis.Bun = bunApi;
   builtins.bun = bunApi;

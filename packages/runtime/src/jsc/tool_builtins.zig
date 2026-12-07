@@ -82,6 +82,9 @@ pub fn install(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef) void {
     const net_dgram = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_net_dgram.js"), "home:tool-net-dgram-install", 1) catch return;
     defer net_dgram.deinit(allocator);
     if (net_dgram.exception != null) return;
+    const compat_ext = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_node_compat_ext.js"), "home:tool-node-compat-ext-install", 1) catch return;
+    defer compat_ext.deinit(allocator);
+    if (compat_ext.exception != null) return;
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_builtins.js"), "home:tool-builtins-install", 1) catch return;
     result.deinit(allocator);
 }
