@@ -193,7 +193,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       for (const dest of this._pipes) {
         if (typeof dest.end === 'function') dest.end();
       }
-      this.emit('close');
+      if (!this._closeEmitted) {
+        this._closeEmitted = true;
+        this.emit('close');
+      }
     }
 
     on(ev, fn) {
@@ -249,7 +252,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (!this.complete) this.aborted = true;
       if (err) queueMicrotask(() => this.emit('error', err));
       if (this.socket && !this.socket.destroyed && !this.complete) this.socket.destroy();
-      queueMicrotask(() => this.emit('close'));
+      queueMicrotask(() => {
+        if (!this._closeEmitted) {
+          this._closeEmitted = true;
+          this.emit('close');
+        }
+      });
       return this;
     }
     async *[Symbol.asyncIterator]() {
@@ -444,15 +452,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         this._headers.set('connection', { name: 'Connection', value: this.shouldKeepAlive ? 'keep-alive' : 'close' });
       }
       const hasBody = this._hasBody();
+      const clientAcceptsChunked = Boolean(this.req && this.req.headers && /chunked/i.test(String(this.req.headers.te || '')));
       if (hasBody && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
         if (typeof knownLength === 'number') {
           this._headers.set('content-length', { name: 'Content-Length', value: String(knownLength) });
           this.chunkedEncoding = false;
-        } else if (this._httpVersionMinor >= 1) {
+        } else if (this._httpVersionMinor >= 1 || clientAcceptsChunked) {
           this._headers.set('transfer-encoding', { name: 'Transfer-Encoding', value: 'chunked' });
           this.chunkedEncoding = true;
         } else {
-          // HTTP/1.0 does not support chunked transfer encoding; close on EOF.
+          // HTTP/1.0 without Content-Length or TE: chunked must close on EOF.
           this.chunkedEncoding = false;
           this.shouldKeepAlive = false;
           this._headers.set('connection', { name: 'Connection', value: 'close' });
@@ -910,12 +919,46 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   Object.setPrototypeOf(HttpServer, HttpServerImpl);
 
   // ---- Agent ----
+  function validateAgentPositiveNumber(val, name) {
+    if (val === undefined) return;
+    if (typeof val !== 'number') {
+      const e = new TypeError(`The "${name}" argument must be of type number. Received type ${typeof val} (${typeof val === 'string' ? `'${val}'` : String(val)})`);
+      e.code = 'ERR_INVALID_ARG_TYPE';
+      throw e;
+    }
+    if (Number.isNaN(val) || val <= 0) {
+      const e = new RangeError(`The value of "${name}" is out of range. It must be > 0. Received ${val}`);
+      e.code = 'ERR_OUT_OF_RANGE';
+      throw e;
+    }
+  }
   class AgentImpl extends EventEmitter {
     constructor(options = {}) {
       super();
+      if (options === null || typeof options !== 'object') options = {};
+      validateAgentPositiveNumber(options.maxSockets, 'maxSockets');
+      validateAgentPositiveNumber(options.maxTotalSockets, 'maxTotalSockets');
+      if (options.maxFreeSockets !== undefined) {
+        if (typeof options.maxFreeSockets !== 'number') {
+          const e = new TypeError(`The "maxFreeSockets" argument must be of type number.`);
+          e.code = 'ERR_INVALID_ARG_TYPE';
+          throw e;
+        }
+        if (Number.isNaN(options.maxFreeSockets) || options.maxFreeSockets < 0) {
+          const e = new RangeError(`The value of "maxFreeSockets" is out of range.`);
+          e.code = 'ERR_OUT_OF_RANGE';
+          throw e;
+        }
+      }
+      if (options.scheduling !== undefined && options.scheduling !== 'fifo' && options.scheduling !== 'lifo') {
+        const e = new TypeError(`The argument 'scheduling' must be 'fifo' or 'lifo'. Received '${options.scheduling}'`);
+        e.code = 'ERR_INVALID_ARG_VALUE';
+        throw e;
+      }
       this.options = Object.assign({}, options);
       this.keepAlive = Boolean(options.keepAlive);
       this.keepAliveMsecs = options.keepAliveMsecs ?? 1000;
+      this.scheduling = options.scheduling || 'lifo';
       this.maxSockets = options.maxSockets ?? Infinity;
       this.maxTotalSockets = options.maxTotalSockets ?? Infinity;
       this.maxFreeSockets = options.maxFreeSockets ?? 256;
@@ -930,6 +973,65 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       for (const list of Object.values(this.sockets)) n += list.length;
       for (const list of Object.values(this.freeSockets)) n += list.length;
       return n;
+    }
+    _activeSocketCount() {
+      let n = 0;
+      for (const list of Object.values(this.sockets)) n += list.length;
+      return n;
+    }
+    _popFreeSocket(key) {
+      const list = this.freeSockets[key];
+      if (!list || list.length === 0) return null;
+      while (list.length > 0) {
+        const candidate = this.scheduling === 'fifo' ? list.shift() : list.pop();
+        if (list.length === 0) delete this.freeSockets[key];
+        if (candidate && !candidate.destroyed) return candidate;
+      }
+      return null;
+    }
+    _canOpenSocket(key) {
+      const perKey = this.sockets[key] ? this.sockets[key].length : 0;
+      if (perKey >= this.maxSockets) return false;
+      if (this._activeSocketCount() >= this.maxTotalSockets) return false;
+      return true;
+    }
+    _drainQueue(preferKey) {
+      const keys = Object.keys(this.requests);
+      if (keys.length === 0) return;
+      if (preferKey && this.requests[preferKey]) {
+        const idx = keys.indexOf(preferKey);
+        if (idx > 0) { keys.splice(idx, 1); keys.unshift(preferKey); }
+      }
+      for (const k of keys) {
+        const queue = this.requests[k];
+        while (queue && queue.length > 0) {
+          const nextReq = queue[0];
+          if (nextReq.destroyed) {
+            queue.shift();
+            if (queue.length === 0) delete this.requests[k];
+            continue;
+          }
+          const freeSock = this._popFreeSocket(k);
+          if (freeSock) {
+            queue.shift();
+            if (queue.length === 0) delete this.requests[k];
+            this.reuseSocket(freeSock, nextReq);
+            nextReq._attachQueuedSocket(freeSock);
+            continue;
+          }
+          if (!this._canOpenSocket(k)) break;
+          // Evict an idle free socket if totalSocketCount would exceed maxTotalSockets
+          if (this.totalSocketCount >= this.maxTotalSockets) {
+            for (const fk of Object.keys(this.freeSockets)) {
+              const evicted = this._popFreeSocket(fk);
+              if (evicted) { try { evicted.destroy(); } catch {} break; }
+            }
+          }
+          queue.shift();
+          if (queue.length === 0) delete this.requests[k];
+          nextReq._openNewSocket();
+        }
+      }
     }
     getName(options = {}) {
       let name = `${options.host || options.hostname || 'localhost'}:${options.port || this.defaultPort}:`;
@@ -959,9 +1061,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (map[name].length === 0) delete map[name];
         }
       }
+      queueMicrotask(() => this._drainQueue(name));
     }
     addRequest(req, options) {
       if (typeof options === 'string') options = { host: options, port: arguments[2] };
+      if (req && typeof req._startWithAgent === 'function') req._startWithAgent(this, options);
       return req;
     }
     destroy() {
@@ -1017,7 +1121,17 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
       this.method = String(opts.method || 'GET').toUpperCase();
       this.path = opts.path || '/';
+      if (typeof this.path === 'string' && /[^\t\x21-\x7e\x80-\xff]/.test(this.path)) {
+        const e = new TypeError('Request path contains unescaped characters');
+        e.code = 'ERR_UNESCAPED_CHARACTERS';
+        throw e;
+      }
       this.protocol = opts.protocol || 'http:';
+      if (this.protocol !== 'http:' && !opts.createConnection && !(opts.agent && opts.agent.protocol === this.protocol)) {
+        const e = new TypeError(`Protocol "${this.protocol}" not supported. Expected "http:"`);
+        e.code = 'ERR_INVALID_PROTOCOL';
+        throw e;
+      }
       this.host = opts.hostname || opts.host || 'localhost';
       this._port = opts.port || opts.defaultPort || 80;
       this._socketPath = opts.socketPath;
@@ -1029,6 +1143,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._pendingWrites = [];
       this._wantEnd = false;
       this._responseEmitted = false;
+
+      if (opts.headers && typeof opts.headers === 'object' && !Array.isArray(opts.headers)) {
+        for (const [k, v] of Object.entries(opts.headers)) {
+          if (k.toLowerCase() === 'host' && Array.isArray(v)) {
+            const e = new TypeError('The "headers.host" property must be of type string. Received an instance of Array');
+            e.code = 'ERR_INVALID_ARG_TYPE';
+            throw e;
+          }
+        }
+      }
 
       if (opts.setHost !== false && !opts.headers?.Host && !opts.headers?.host) {
         const hostHeader = (this._port && this._port !== 80 && this._port !== 443) ? `${this.host}:${this._port}` : this.host;
@@ -1069,19 +1193,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._connOpts = connOpts;
       this._agentKey = this._agent ? this._agent.getName(connOpts) : null;
       this._res = null;
-
-      let sock = null;
-      if (this._agent && this._agent.keepAlive && this._agentKey && this._agent.freeSockets[this._agentKey] && this._agent.freeSockets[this._agentKey].length > 0) {
-        while (this._agent.freeSockets[this._agentKey].length > 0) {
-          const candidate = this._agent.freeSockets[this._agentKey].shift();
-          if (this._agent.freeSockets[this._agentKey].length === 0) delete this._agent.freeSockets[this._agentKey];
-          if (candidate && !candidate.destroyed) {
-            sock = candidate;
-            this._agent.reuseSocket(sock, this);
-            break;
-          }
-        }
-      }
+      this._queuedBuffers = [];
 
       const attachSocket = (s) => {
         if (!s || this.socket) return;
@@ -1090,7 +1202,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (opts.timeout) this.setTimeout(opts.timeout);
         if (this._agent && this._agentKey) {
           if (!this._agent.sockets[this._agentKey]) this._agent.sockets[this._agentKey] = [];
-          this._agent.sockets[this._agentKey].push(s);
+          if (!this._agent.sockets[this._agentKey].includes(s)) this._agent.sockets[this._agentKey].push(s);
         }
         this._attachResponseParser(s);
         const onErr = (err) => {
@@ -1101,7 +1213,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         };
         const onClose = () => {
           if (this._agent && this._agentKey) this._agent.removeSocket(s, this._connOpts);
-          if (!this._responseEmitted && !this._errorEmitted && !this.destroyed) {
+          if (this._responseEmitted && this._res && !this._res.complete) {
+            const res = this._res;
+            if (!res.aborted) {
+              res.aborted = true;
+              res.emit('aborted');
+            }
+            const err = makeErr('ECONNRESET', 'aborted');
+            if (res.listenerCount('error') > 0) res.emit('error', err);
+            if (!res._closeEmitted) {
+              res._closeEmitted = true;
+              res.emit('close');
+            }
+          } else if (!this._responseEmitted && !this._errorEmitted && !this.destroyed) {
             this._errorEmitted = true;
             this.emit('error', makeErr('ECONNRESET', 'socket hang up'));
           }
@@ -1118,11 +1242,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (!this.destroyed) this.emit('socket', s);
         });
       };
-
-      if (sock) {
-        attachSocket(sock);
-      } else {
-        this._queuedBuffers = [];
+      this._attachQueuedSocket = attachSocket;
+      this._openNewSocket = () => {
+        if (this.destroyed || this.socket) return;
         const created = this._createConnection(connOpts, (err, asyncSock) => {
           if (err) { this.destroy(err); return; }
           if (asyncSock && !this.socket) attachSocket(asyncSock);
@@ -1130,6 +1252,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (created && typeof created.on === 'function') {
           attachSocket(created);
         }
+      };
+
+      let sock = null;
+      if (this._agent && this._agentKey) {
+        sock = this._agent._popFreeSocket(this._agentKey);
+        if (sock) this._agent.reuseSocket(sock, this);
+      }
+      if (sock) {
+        attachSocket(sock);
+      } else if (this._agent && this._agentKey && !this._agent._canOpenSocket(this._agentKey)) {
+        if (!this._agent.requests[this._agentKey]) this._agent.requests[this._agentKey] = [];
+        this._agent.requests[this._agentKey].push(this);
+      } else {
+        this._openNewSocket();
       }
     }
 
@@ -1151,11 +1287,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         const agent = this._agent;
         const key = this._agentKey;
         const moveToFree = () => {
-          if (sock.destroyed) return;
+          if (sock.destroyed) { agent._drainQueue(key); return; }
           if (agent.sockets[key]) {
             const idx = agent.sockets[key].indexOf(sock);
             if (idx >= 0) agent.sockets[key].splice(idx, 1);
             if (agent.sockets[key].length === 0) delete agent.sockets[key];
+          }
+          // Immediately hand off to a queued request on the same key if waiting!
+          if (agent.requests[key] && agent.requests[key].length > 0) {
+            while (agent.requests[key] && agent.requests[key].length > 0) {
+              const waiting = agent.requests[key].shift();
+              if (agent.requests[key].length === 0) delete agent.requests[key];
+              if (waiting && !waiting.destroyed) {
+                agent.reuseSocket(sock, waiting);
+                waiting._attachQueuedSocket(sock);
+                return;
+              }
+            }
           }
           if (!agent.freeSockets[key]) agent.freeSockets[key] = [];
           if (agent.freeSockets[key].length < agent.maxFreeSockets) {
@@ -1166,10 +1314,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           } else {
             sock.destroy();
           }
+          agent._drainQueue(key);
         };
         queueMicrotask(moveToFree);
-      } else if (!sock.destroyed) {
-        sock.destroy();
+      } else {
+        if (this._agent && this._agentKey) this._agent.removeSocket(sock, this._connOpts);
+        if (!sock.destroyed) sock.destroy();
       }
     }
 
@@ -1299,6 +1449,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       sock.on('end', onEnd);
     }
 
+    _writeRaw(data, cb) {
+      if (this.socket && !this.socket.destroyed) {
+        return this.socket.write(data, cb);
+      }
+      if (!this.socket && !this.destroyed) {
+        this._queuedBuffers.push(typeof data === 'string' ? Buffer.from(data, 'latin1') : data);
+        if (typeof cb === 'function') queueMicrotask(() => cb(null));
+        return true;
+      }
+      if (typeof cb === 'function') queueMicrotask(() => cb(null));
+      return false;
+    }
+
     _sendHead(knownLength) {
       if (this.headersSent) return;
       this.headersSent = true;
@@ -1325,9 +1488,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
       head += '\r\n';
-      if (this.socket && !this.socket.destroyed) {
-        this.socket.write(head);
-      }
+      this._writeRaw(head);
     }
 
     flushHeaders() { this._sendHead(undefined); }
@@ -1346,16 +1507,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         if (typeof cb === 'function') queueMicrotask(() => cb(null));
         return true;
       }
-      if (this.socket && !this.socket.destroyed) {
-        if (this.chunkedEncoding) {
-          this.socket.write(`${buf.byteLength.toString(16)}\r\n`);
-          this.socket.write(buf);
-          return this.socket.write('\r\n', cb);
-        }
-        return this.socket.write(buf, cb);
+      if (this.chunkedEncoding) {
+        this._writeRaw(`${buf.byteLength.toString(16)}\r\n`);
+        this._writeRaw(buf);
+        return this._writeRaw('\r\n', cb);
       }
-      if (typeof cb === 'function') queueMicrotask(() => cb(null));
-      return true;
+      return this._writeRaw(buf, cb);
     }
 
     end(chunk, encoding, cb) {
@@ -1366,22 +1523,20 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.writableEnded = true;
       const buf = (chunk !== undefined && chunk !== null) ? toBuf(chunk, encoding) : null;
       if (!this.headersSent) this._sendHead(buf ? buf.byteLength : 0);
-      if (this.socket && !this.socket.destroyed) {
-        if (buf && buf.byteLength > 0) {
-          if (this.chunkedEncoding) {
-            this.socket.write(`${buf.byteLength.toString(16)}\r\n`);
-            this.socket.write(buf);
-            this.socket.write('\r\n');
-          } else {
-            this.socket.write(buf);
-          }
-        }
+      if (buf && buf.byteLength > 0) {
         if (this.chunkedEncoding) {
-          let tail = '0\r\n';
-          for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
-          tail += '\r\n';
-          this.socket.write(tail);
+          this._writeRaw(`${buf.byteLength.toString(16)}\r\n`);
+          this._writeRaw(buf);
+          this._writeRaw('\r\n');
+        } else {
+          this._writeRaw(buf);
         }
+      }
+      if (this.chunkedEncoding) {
+        let tail = '0\r\n';
+        for (const [k, v] of this._trailers) tail += `${k}: ${v}\r\n`;
+        tail += '\r\n';
+        this._writeRaw(tail);
       }
       this.writableFinished = true;
       this.finished = true;

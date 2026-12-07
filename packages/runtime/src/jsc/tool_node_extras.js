@@ -1899,17 +1899,35 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         };
         cp.stdout = makeOutStream();
         cp.stderr = makeOutStream();
-        cp.stdin = { write() { return true; }, end() {}, destroy() {} };
+        const stdinChunks = [];
+        cp.stdin = {
+          write(chunk, enc) {
+            if (chunk !== undefined && chunk !== null) {
+              stdinChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8'));
+            }
+            return true;
+          },
+          end(chunk, enc, cb) {
+            if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+            else if (typeof enc === 'function') { cb = enc; enc = undefined; }
+            if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
+            if (typeof cb === 'function') queueMicrotask(cb);
+            return this;
+          },
+          destroy() {},
+        };
         queueMicrotask(() => {
           try {
             const spawnCmd = opts.shell ? (typeof opts.shell === 'string' ? opts.shell : '/bin/sh') : String(command);
             const spawnArgs = opts.shell ? ['-c', [command, ...args].join(' ')] : args.map(String);
-            const res = childProcess.spawnSync(spawnCmd, spawnArgs, {
-              cwd: opts.cwd,
-              env: opts.env,
-              input: opts.input,
+            const syncOpts = {
               stdio: 'pipe',
-            });
+              env: opts.env !== undefined ? opts.env : Object.assign({}, globalThis.process ? globalThis.process.env : {}),
+            };
+            if (opts.cwd !== undefined) syncOpts.cwd = opts.cwd;
+            if (opts.input !== undefined) syncOpts.input = opts.input;
+            else if (stdinChunks.length > 0) syncOpts.input = Buffer.concat(stdinChunks);
+            const res = childProcess.spawnSync(spawnCmd, spawnArgs, syncOpts);
             cp.pid = res.pid || 0;
             cp.exitCode = res.status;
             cp.signalCode = res.signal;
@@ -1945,22 +1963,52 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           opts = argsOrOptsOrCb || {};
           cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         }
+        const maxBuffer = opts.maxBuffer !== undefined ? opts.maxBuffer : 1024 * 1024;
+        const displayCmd = opts._execCommand || file;
         const cp = childProcess.spawn(file, args, opts);
         const outChunks = [], errChunks = [];
         cp.stdout.on('data', c => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         cp.stderr.on('data', c => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        cp.on('error', err => { if (typeof cb === 'function') cb(err, '', ''); });
+        let settled = false;
+        cp.on('error', err => {
+          if (settled) return;
+          settled = true;
+          err.stdout = '';
+          err.stderr = '';
+          if (typeof cb === 'function') cb(err, '', '');
+        });
         cp.on('close', (code, signal) => {
+          if (settled) return;
+          settled = true;
           const enc = opts.encoding === 'buffer' ? null : (opts.encoding || 'utf8');
           const stdoutBuf = Buffer.concat(outChunks);
           const stderrBuf = Buffer.concat(errChunks);
           const stdout = enc ? stdoutBuf.toString(enc) : stdoutBuf;
           const stderr = enc ? stderrBuf.toString(enc) : stderrBuf;
           if (typeof cb === 'function') {
+            if (stdoutBuf.byteLength > maxBuffer) {
+              const err = new RangeError('stdout maxBuffer length exceeded');
+              err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+              err.stdout = stdout;
+              err.stderr = stderr;
+              cb(err, stdout, stderr);
+              return;
+            }
+            if (stderrBuf.byteLength > maxBuffer) {
+              const err = new RangeError('stderr maxBuffer length exceeded');
+              err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+              err.stdout = stdout;
+              err.stderr = stderr;
+              cb(err, stdout, stderr);
+              return;
+            }
             if (code !== 0 || signal) {
-              const err = new Error(`Command failed: ${file}`);
+              const err = new Error(`Command failed: ${displayCmd}${stderr ? '\n' + stderr : ''}`);
               err.code = code;
               err.signal = signal;
+              err.cmd = displayCmd;
+              err.stdout = stdout;
+              err.stderr = stderr;
               cb(err, stdout, stderr);
             } else {
               cb(null, stdout, stderr);
@@ -1969,13 +2017,38 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         return cp;
       };
+      childProcess.execFile[Symbol.for('nodejs.util.promisify.custom')] = function execFilePromisified(file, argsOrOpts, maybeOpts) {
+        let child;
+        const p = new Promise((resolve, reject) => {
+          const cb = (err, stdout, stderr) => {
+            if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); }
+            else resolve({ stdout, stderr });
+          };
+          if (Array.isArray(argsOrOpts)) child = childProcess.execFile(file, argsOrOpts, maybeOpts || {}, cb);
+          else child = childProcess.execFile(file, argsOrOpts || {}, cb);
+        });
+        p.child = child;
+        return p;
+      };
     }
     if (typeof childProcess.exec !== 'function') {
       childProcess.exec = function exec(command, optsOrCb, maybeCb) {
         const opts = typeof optsOrCb === 'function' ? {} : Object.assign({}, optsOrCb || {});
         const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
         const shell = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
+        opts._execCommand = String(command);
         return childProcess.execFile(shell, ['-c', String(command)], opts, cb);
+      };
+      childProcess.exec[Symbol.for('nodejs.util.promisify.custom')] = function execPromisified(command, opts) {
+        let child;
+        const p = new Promise((resolve, reject) => {
+          child = childProcess.exec(command, opts || {}, (err, stdout, stderr) => {
+            if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); }
+            else resolve({ stdout, stderr });
+          });
+        });
+        p.child = child;
+        return p;
       };
     }
     if (typeof childProcess.fork !== 'function') {

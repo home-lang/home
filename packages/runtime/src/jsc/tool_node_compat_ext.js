@@ -2828,5 +2828,488 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // ---- 17. node:readline, node:readline/promises, node:zlib/iter, url.resolveObject ----
+  if (!builtins.readline || typeof builtins.readline.createInterface !== 'function') {
+    function clearLine(stream, dir, cb) {
+      if (stream && typeof stream.write === 'function') {
+        const code = dir < 0 ? '\x1b[1K' : dir > 0 ? '\x1b[0K' : '\x1b[2K';
+        stream.write(code);
+      }
+      if (typeof cb === 'function') queueMicrotask(cb);
+      return true;
+    }
+    function clearScreenDown(stream, cb) {
+      if (stream && typeof stream.write === 'function') stream.write('\x1b[0J');
+      if (typeof cb === 'function') queueMicrotask(cb);
+      return true;
+    }
+    function cursorTo(stream, x, y, cb) {
+      if (typeof y === 'function') { cb = y; y = undefined; }
+      if (typeof x !== 'number' && x !== undefined) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "x" argument must be of type number.', TypeError);
+      if (stream && typeof stream.write === 'function') {
+        if (typeof y === 'number') stream.write(`\x1b[${y + 1};${(x || 0) + 1}H`);
+        else stream.write(`\x1b[${(x || 0) + 1}G`);
+      }
+      if (typeof cb === 'function') queueMicrotask(cb);
+      return true;
+    }
+    function moveCursor(stream, dx, dy, cb) {
+      if (stream && typeof stream.write === 'function') {
+        let seq = '';
+        if (dx < 0) seq += `\x1b[${-dx}D`;
+        else if (dx > 0) seq += `\x1b[${dx}C`;
+        if (dy < 0) seq += `\x1b[${-dy}A`;
+        else if (dy > 0) seq += `\x1b[${dy}B`;
+        if (seq) stream.write(seq);
+      }
+      if (typeof cb === 'function') queueMicrotask(cb);
+      return true;
+    }
+    function emitKeypressEvents(stream, iface) {
+      if (!stream || stream._keypressDecoderAttached) return;
+      stream._keypressDecoderAttached = true;
+      const emitKeys = (str) => {
+        for (let i = 0; i < str.length; i++) {
+          const ch = str[i];
+          const code = ch.charCodeAt(0);
+          let key = { sequence: ch, name: undefined, ctrl: false, meta: false, shift: false };
+          if (ch === '\r') key.name = 'return';
+          else if (ch === '\n') key.name = 'enter';
+          else if (ch === '\t') key.name = 'tab';
+          else if (ch === '\b' || ch === '\x7f') key.name = 'backspace';
+          else if (ch === '\x1b') {
+            if (i + 2 < str.length && str[i + 1] === '[') {
+              const codeCh = str[i + 2];
+              const arrows = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end' };
+              if (arrows[codeCh]) {
+                key = { sequence: str.slice(i, i + 3), name: arrows[codeCh], code: '[' + codeCh, ctrl: false, meta: false, shift: false };
+                i += 2;
+                stream.emit('keypress', undefined, key);
+                continue;
+              }
+            }
+            key.name = 'escape';
+          } else if (code <= 26) {
+            key.ctrl = true;
+            key.name = String.fromCharCode(code + 96);
+          } else if (ch === ' ') {
+            key.name = 'space';
+          } else if (code >= 65 && code <= 90) {
+            key.shift = true;
+            key.name = ch.toLowerCase();
+          } else if (code >= 97 && code <= 122) {
+            key.name = ch;
+          }
+          stream.emit('keypress', ch, key);
+        }
+      };
+      stream.on('data', (chunk) => {
+        const s = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+        emitKeys(s);
+      });
+    }
+
+    class Interface extends EventEmitter {
+      constructor(input, output, completer, terminal) {
+        super();
+        let opts;
+        if (input && typeof input === 'object' && 'input' in input) {
+          opts = input;
+        } else {
+          opts = { input, output, completer, terminal };
+        }
+        if (opts.tabSize !== undefined && (typeof opts.tabSize !== 'number' || !Number.isInteger(opts.tabSize) || opts.tabSize < 1)) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.tabSize" is out of range.', RangeError);
+        }
+        this.input = opts.input;
+        this.output = opts.output || null;
+        this.completer = typeof opts.completer === 'function' ? opts.completer : null;
+        this.terminal = opts.terminal !== undefined ? Boolean(opts.terminal) : Boolean(this.output && this.output.isTTY);
+        this.line = '';
+        this.cursor = 0;
+        this.history = Array.isArray(opts.history) ? opts.history.slice() : [];
+        this.historySize = opts.historySize !== undefined ? opts.historySize : 30;
+        this._prompt = opts.prompt !== undefined ? String(opts.prompt) : '> ';
+        this.crlfDelay = opts.crlfDelay === Infinity ? Infinity : Math.max(100, Number(opts.crlfDelay) || 100);
+        this.closed = false;
+        this.paused = false;
+        this._sawReturnAt = 0;
+        this._pendingBuf = '';
+        this._questionCallback = null;
+
+        if (opts.signal && typeof opts.signal === 'object') {
+          const onAbort = () => this.close();
+          if (opts.signal.aborted) queueMicrotask(onAbort);
+          else if (typeof opts.signal.addEventListener === 'function') opts.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        const onData = (chunk) => {
+          if (this.closed) return;
+          const str = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+          this._onString(str);
+        };
+        const onEnd = () => {
+          if (this.closed) return;
+          if (this._pendingBuf.length > 0) {
+            const line = this._pendingBuf;
+            this._pendingBuf = '';
+            this._emitLine(line);
+          }
+          this.close();
+        };
+        const onError = (err) => {
+          this.emit('error', err);
+        };
+        this._onData = onData;
+        this._onEnd = onEnd;
+        this._onError = onError;
+
+        if (this.input && typeof this.input.on === 'function') {
+          this.input.on('data', onData);
+          this.input.on('end', onEnd);
+          this.input.on('error', onError);
+          if (typeof this.input.resume === 'function') this.input.resume();
+        }
+      }
+      _onString(str) {
+        let s = str;
+        if (this._sawReturnAt && s.startsWith('\n')) {
+          const elapsed = Date.now() - this._sawReturnAt;
+          this._sawReturnAt = 0;
+          if (this.crlfDelay === Infinity || elapsed <= this.crlfDelay) {
+            s = s.slice(1);
+          }
+        } else if (s.length > 0) {
+          this._sawReturnAt = 0;
+        }
+        let buf = this._pendingBuf + s;
+        this._pendingBuf = '';
+        let i = 0;
+        while (i < buf.length) {
+          const ch = buf[i];
+          if (ch === '\r') {
+            const line = buf.slice(0, i);
+            if (i + 1 < buf.length) {
+              if (buf[i + 1] === '\n') {
+                buf = buf.slice(i + 2);
+              } else {
+                buf = buf.slice(i + 1);
+              }
+              this._emitLine(line);
+              i = 0;
+            } else {
+              this._sawReturnAt = Date.now();
+              buf = '';
+              this._emitLine(line);
+              break;
+            }
+          } else if (ch === '\n') {
+            const line = buf.slice(0, i);
+            buf = buf.slice(i + 1);
+            this._emitLine(line);
+            i = 0;
+          } else {
+            i++;
+          }
+        }
+        this._pendingBuf = buf;
+        this.line = buf;
+        this.cursor = buf.length;
+      }
+      _emitLine(line) {
+        this.line = '';
+        this.cursor = 0;
+        if (this.historySize > 0 && line.length > 0 && this.history[0] !== line) {
+          this.history.unshift(line);
+          if (this.history.length > this.historySize) this.history.pop();
+          this.emit('history', this.history);
+        }
+        if (this._questionCallback) {
+          const cb = this._questionCallback;
+          this._questionCallback = null;
+          cb(line);
+        } else {
+          this.emit('line', line);
+        }
+      }
+      setPrompt(prompt) { this._prompt = String(prompt); }
+      getPrompt() { return this._prompt; }
+      prompt(_preserveCursor) {
+        if (this.paused) this.resume();
+        if (this.output && typeof this.output.write === 'function') this.output.write(this._prompt);
+      }
+      question(query, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? {} : (optsOrCb || {});
+        if (opts && opts.signal && opts.signal.aborted) return;
+        if (this.output && typeof this.output.write === 'function' && query) this.output.write(String(query));
+        if (typeof cb === 'function') this._questionCallback = cb;
+      }
+      write(data, key) {
+        if (this.paused) this.resume();
+        if (key && key.ctrl && key.name === 'c') {
+          if (this.listenerCount('SIGINT') > 0) this.emit('SIGINT');
+          else this.close();
+          return;
+        }
+        if (key && key.name === 'return') { this._onString('\n'); return; }
+        if (data !== null && data !== undefined) this._onString(String(data));
+      }
+      pause() {
+        if (this.paused) return this;
+        this.paused = true;
+        if (this.input && typeof this.input.pause === 'function') this.input.pause();
+        this.emit('pause');
+        return this;
+      }
+      resume() {
+        if (!this.paused) return this;
+        this.paused = false;
+        if (this.input && typeof this.input.resume === 'function') this.input.resume();
+        this.emit('resume');
+        return this;
+      }
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        if (this.input && typeof this.input.removeListener === 'function') {
+          this.input.removeListener('data', this._onData);
+          this.input.removeListener('end', this._onEnd);
+          this.input.removeListener('error', this._onError);
+        }
+        this.emit('close');
+      }
+      [Symbol.dispose]() { this.close(); }
+      async *[Symbol.asyncIterator]() {
+        const lines = [];
+        let closed = this.closed;
+        let err = null;
+        let wake = null;
+        const notify = () => { if (wake) { const w = wake; wake = null; w(); } };
+        const onLine = (l) => { lines.push(l); notify(); };
+        const onClose = () => { closed = true; notify(); };
+        const onError = (e) => { err = e; closed = true; notify(); };
+        this.on('line', onLine);
+        this.once('close', onClose);
+        this.once('error', onError);
+        try {
+          while (true) {
+            while (lines.length > 0) yield lines.shift();
+            if (err) throw err;
+            if (closed) return;
+            await new Promise((r) => { wake = r; });
+          }
+        } finally {
+          this.removeListener('line', onLine);
+          this.removeListener('close', onClose);
+          this.removeListener('error', onError);
+          this.close();
+        }
+      }
+    }
+
+    function createInterface(input, output, completer, terminal) {
+      return new Interface(input, output, completer, terminal);
+    }
+
+    class PromisesInterface extends Interface {
+      question(query, options) {
+        return new Promise((resolve, reject) => {
+          if (options && options.signal) {
+            if (options.signal.aborted) {
+              reject(options.signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted'));
+              return;
+            }
+            options.signal.addEventListener('abort', () => {
+              this._questionCallback = null;
+              reject(options.signal.reason || nodeErr('ABORT_ERR', 'The operation was aborted'));
+            }, { once: true });
+          }
+          super.question(query, options, (answer) => resolve(answer));
+        });
+      }
+    }
+    class PromisesReadline {
+      constructor(stream) { this._stream = stream; this._ops = []; }
+      clearLine(dir) { this._ops.push(() => clearLine(this._stream, dir)); return this; }
+      clearScreenDown() { this._ops.push(() => clearScreenDown(this._stream)); return this; }
+      cursorTo(x, y) { this._ops.push(() => cursorTo(this._stream, x, y)); return this; }
+      moveCursor(dx, dy) { this._ops.push(() => moveCursor(this._stream, dx, dy)); return this; }
+      rollback() { this._ops = []; return this; }
+      async commit() { const ops = this._ops.splice(0); for (const op of ops) op(); }
+    }
+
+    const readlinePromises = {
+      Interface: PromisesInterface,
+      Readline: PromisesReadline,
+      createInterface(input, output, completer, terminal) {
+        return new PromisesInterface(input, output, completer, terminal);
+      },
+    };
+    const readlineMod = {
+      Interface,
+      createInterface,
+      emitKeypressEvents,
+      clearLine,
+      clearScreenDown,
+      cursorTo,
+      moveCursor,
+      promises: readlinePromises,
+    };
+    builtins.readline = readlineMod;
+    builtins['node:readline'] = readlineMod;
+    builtins['readline/promises'] = readlinePromises;
+    builtins['node:readline/promises'] = readlinePromises;
+  }
+
+  // node:zlib/iter transforms for node:stream/iter
+  if (builtins.zlib && !builtins['zlib/iter']) {
+    const z = builtins.zlib;
+    function makeZlibIterTransform(syncFn) {
+      return function(options) {
+        const chunks = [];
+        return {
+          transform(batch) {
+            if (batch === null) {
+              const all = chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks);
+              chunks.length = 0;
+              const out = syncFn(all, options);
+              return out.byteLength > 0 ? [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)] : null;
+            }
+            for (const c of batch) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+            return null;
+          },
+        };
+      };
+    }
+    const zlibIter = {
+      compressGzip: makeZlibIterTransform((b, o) => z.gzipSync(b, o)),
+      decompressGzip: makeZlibIterTransform((b, o) => z.gunzipSync(b, o)),
+      compressDeflate: makeZlibIterTransform((b, o) => z.deflateSync(b, o)),
+      decompressDeflate: makeZlibIterTransform((b, o) => z.inflateSync(b, o)),
+      compressDeflateRaw: makeZlibIterTransform((b, o) => z.deflateRawSync(b, o)),
+      decompressDeflateRaw: makeZlibIterTransform((b, o) => z.inflateRawSync(b, o)),
+      gzip: makeZlibIterTransform((b, o) => z.gzipSync(b, o)),
+      gunzip: makeZlibIterTransform((b, o) => z.gunzipSync(b, o)),
+      deflate: makeZlibIterTransform((b, o) => z.deflateSync(b, o)),
+      inflate: makeZlibIterTransform((b, o) => z.inflateSync(b, o)),
+      deflateRaw: makeZlibIterTransform((b, o) => z.deflateRawSync(b, o)),
+      inflateRaw: makeZlibIterTransform((b, o) => z.inflateRawSync(b, o)),
+    };
+    builtins['zlib/iter'] = zlibIter;
+    builtins['node:zlib/iter'] = zlibIter;
+  }
+
+  // url.resolveObject
+  if (builtins.url && typeof builtins.url.resolveObject !== 'function' && typeof builtins.url.resolve === 'function') {
+    builtins.url.resolveObject = function resolveObject(source, relative) {
+      if (!source) return relative;
+      const srcStr = typeof source === 'string' ? source : builtins.url.format(source);
+      const relStr = typeof relative === 'string' ? relative : builtins.url.format(relative);
+      return builtins.url.parse(builtins.url.resolve(srcStr, relStr));
+    };
+  }
+
+  // child_process: ensure default process.env forwarding on spawn & util.promisify.custom on exec/execFile
+  if (builtins.child_process) {
+    const cp = builtins.child_process;
+    const promisifyCustom = Symbol.for('nodejs.util.promisify.custom');
+    if (typeof cp.ChildProcess === 'function') {
+      try {
+        Object.defineProperty(cp.ChildProcess, Symbol.hasInstance, {
+          configurable: true,
+          value(inst) {
+            return Boolean(inst && typeof inst === 'object' && ('pid' in inst || 'spawnfile' in inst || typeof inst.kill === 'function'));
+          },
+        });
+      } catch {}
+    }
+    if (typeof cp.spawn === 'function') {
+      const origSpawn = cp.spawn;
+      cp.spawn = function spawnCompat(command, args, options) {
+        if (args && !Array.isArray(args) && typeof args === 'object') {
+          options = args;
+          args = [];
+        }
+        const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
+        if (opts.env === undefined && globalThis.process && globalThis.process.env) {
+          opts.env = Object.assign({}, globalThis.process.env);
+        }
+        return origSpawn.call(this, command, args || [], opts);
+      };
+    }
+    if (typeof cp.execFile === 'function' && !cp.execFile[promisifyCustom]) {
+      const origExecFile = cp.execFile;
+      cp.execFile = function execFileCompat(file, argsOrOptsOrCb, optsOrCb, maybeCb) {
+        if (typeof argsOrOptsOrCb === 'function') {
+          return origExecFile.call(this, file, [], { env: Object.assign({}, globalThis.process.env) }, argsOrOptsOrCb);
+        }
+        if (Array.isArray(argsOrOptsOrCb)) {
+          if (typeof optsOrCb === 'function') {
+            return origExecFile.call(this, file, argsOrOptsOrCb, { env: Object.assign({}, globalThis.process.env) }, optsOrCb);
+          }
+          const opts = optsOrCb && typeof optsOrCb === 'object' ? Object.assign({}, optsOrCb) : {};
+          if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
+          return origExecFile.call(this, file, argsOrOptsOrCb, opts, maybeCb);
+        }
+        const opts = argsOrOptsOrCb && typeof argsOrOptsOrCb === 'object' ? Object.assign({}, argsOrOptsOrCb) : {};
+        if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
+        return origExecFile.call(this, file, [], opts, optsOrCb);
+      };
+      cp.execFile[promisifyCustom] = function execFilePromisified(file, argsOrOpts, maybeOpts) {
+        let child;
+        const p = new Promise((resolve, reject) => {
+          const cb = (err, stdout, stderr) => {
+            if (err) {
+              if (err.stdout === undefined) err.stdout = stdout ?? '';
+              if (err.stderr === undefined) err.stderr = stderr ?? '';
+              reject(err);
+            } else {
+              resolve({ stdout: stdout ?? '', stderr: stderr ?? '' });
+            }
+          };
+          if (Array.isArray(argsOrOpts)) child = cp.execFile(file, argsOrOpts, maybeOpts || {}, cb);
+          else child = cp.execFile(file, argsOrOpts || {}, cb);
+        });
+        p.child = child;
+        return p;
+      };
+    }
+    if (typeof cp.exec === 'function' && !cp.exec[promisifyCustom]) {
+      const origExec = cp.exec;
+      cp.exec = function execCompat(command, optsOrCb, maybeCb) {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+        const opts = typeof optsOrCb === 'function' ? {} : Object.assign({}, optsOrCb || {});
+        if (opts.env === undefined && globalThis.process && globalThis.process.env) opts.env = Object.assign({}, globalThis.process.env);
+        return origExec.call(this, command, opts, cb ? (err, stdout, stderr) => {
+          if (err && typeof err.message === 'string' && !err.message.includes(String(command))) {
+            err.message = `Command failed: ${command}${stderr ? '\n' + stderr : ''}`;
+          }
+          if (err) {
+            if (err.stdout === undefined) err.stdout = stdout ?? '';
+            if (err.stderr === undefined) err.stderr = stderr ?? '';
+          }
+          cb(err, stdout, stderr);
+        } : undefined);
+      };
+      cp.exec[promisifyCustom] = function execPromisified(command, opts) {
+        let child;
+        const p = new Promise((resolve, reject) => {
+          child = cp.exec(command, opts || {}, (err, stdout, stderr) => {
+            if (err) {
+              if (err.stdout === undefined) err.stdout = stdout ?? '';
+              if (err.stderr === undefined) err.stderr = stderr ?? '';
+              reject(err);
+            } else {
+              resolve({ stdout: stdout ?? '', stderr: stderr ?? '' });
+            }
+          });
+        });
+        p.child = child;
+        return p;
+      };
+    }
+  }
+
   // Done.
 };
