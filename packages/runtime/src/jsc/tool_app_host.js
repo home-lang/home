@@ -24,6 +24,10 @@
   const fsStatfs = globalThis.__home_app_fs_statfs;
   const fsRmdir = globalThis.__home_app_fs_rmdir;
   const fsTruncate = globalThis.__home_app_fs_truncate;
+  const fsSymlink = globalThis.__home_app_fs_symlink;
+  const fsReadlink = globalThis.__home_app_fs_readlink;
+  const fsLink = globalThis.__home_app_fs_link;
+  const fsUtimes = globalThis.__home_app_fs_utimes;
   const fsFdOpen = globalThis.__home_app_fs_fd_open;
   const fsFdPread = globalThis.__home_app_fs_fd_pread;
   const fsFdPwrite = globalThis.__home_app_fs_fd_pwrite;
@@ -46,6 +50,7 @@
     '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close', '__home_app_take_signals',
     '__home_app_fs_read_into', '__home_app_fs_write_from', '__home_app_fs_opendir_check',
     '__home_app_fs_statfs', '__home_app_fs_rmdir', '__home_app_fs_truncate',
+    '__home_app_fs_symlink', '__home_app_fs_readlink', '__home_app_fs_link', '__home_app_fs_utimes',
     '__home_app_fs_fd_open', '__home_app_fs_fd_pread', '__home_app_fs_fd_pwrite',
     '__home_app_fs_fd_fstat', '__home_app_fs_fd_fsync', '__home_app_fs_fd_ftruncate',
     '__home_app_os_loadavg', '__home_app_os_sysinfo', '__home_app_os_network_interfaces',
@@ -1286,6 +1291,71 @@
     if (fsPromises && (typeof fsPromises.rmdir !== 'function' || fullAppMode)) {
       fsPromises.rmdir = async function rmdir(targetPath, opts) { fs.rmdirSync(targetPath, opts); };
     }
+
+    if (fsPromises && (typeof fsPromises.lstat !== 'function' || fullAppMode)) {
+      fsPromises.lstat = async function lstat(targetPath, opts) { return fs.lstatSync(targetPath, opts); };
+    }
+
+    if (typeof fs.symlinkSync !== 'function' || fullAppMode) {
+      fs.symlinkSync = function symlinkSync(target, linkPath) {
+        const errCode = fsSymlink(String(target), String(linkPath));
+        if (errCode) throw makeErrnoError(errCode, 'symlink', String(linkPath));
+      };
+    }
+    if (fsPromises && (typeof fsPromises.symlink !== 'function' || fullAppMode)) {
+      fsPromises.symlink = async function symlink(target, linkPath) { fs.symlinkSync(target, linkPath); };
+    }
+
+    if (typeof fs.readlinkSync !== 'function' || fullAppMode) {
+      fs.readlinkSync = function readlinkSync(targetPath) {
+        const p = String(targetPath);
+        const res = fsReadlink(p);
+        if (!res || res.error) throw makeErrnoError((res && res.error) || 'EINVAL', 'readlink', p);
+        return res.target;
+      };
+    }
+    if (fsPromises && (typeof fsPromises.readlink !== 'function' || fullAppMode)) {
+      fsPromises.readlink = async function readlink(targetPath) { return fs.readlinkSync(targetPath); };
+    }
+
+    if (typeof fs.linkSync !== 'function' || fullAppMode) {
+      fs.linkSync = function linkSync(existingPath, newPath) {
+        const errCode = fsLink(String(existingPath), String(newPath));
+        if (errCode) throw makeErrnoError(errCode, 'link', String(newPath));
+      };
+    }
+    if (fsPromises && (typeof fsPromises.link !== 'function' || fullAppMode)) {
+      fsPromises.link = async function link(existingPath, newPath) { fs.linkSync(existingPath, newPath); };
+    }
+
+    if (typeof fs.utimesSync !== 'function' || fullAppMode) {
+      fs.utimesSync = function utimesSync(targetPath, atime, mtime) {
+        const toSec = (v) => v instanceof Date ? v.getTime() / 1000 : Number(v);
+        const errCode = fsUtimes(String(targetPath), toSec(atime), toSec(mtime));
+        if (errCode) throw makeErrnoError(errCode, 'utime', String(targetPath));
+      };
+    }
+    if (fsPromises && (typeof fsPromises.utimes !== 'function' || fullAppMode)) {
+      fsPromises.utimes = async function utimes(targetPath, atime, mtime) { fs.utimesSync(targetPath, atime, mtime); };
+    }
+
+    function wrapAsyncCallback(fn) {
+      return function (...args) {
+        const cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+        setImmediate(() => {
+          try {
+            const val = fn(...args);
+            if (cb) cb(null, val);
+          } catch (err) {
+            if (cb) cb(err);
+          }
+        });
+      };
+    }
+    if (typeof fs.rm !== 'function') fs.rm = wrapAsyncCallback((p, o) => fs.rmSync(p, o));
+    if (typeof fs.rename !== 'function') fs.rename = wrapAsyncCallback((a, b) => fs.renameSync(a, b));
+    if (typeof fs.chmod !== 'function') fs.chmod = wrapAsyncCallback((p, m) => fs.chmodSync(p, m));
+    if (typeof fs.mkdtemp !== 'function') fs.mkdtemp = wrapAsyncCallback((p, o) => fs.mkdtempSync(p, o));
 
     if (typeof fs.truncateSync !== 'function' || fullAppMode) {
       fs.truncateSync = function truncateSync(targetPath, len) {

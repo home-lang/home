@@ -105,7 +105,14 @@
       server.stop();
     }
 
-    // 7. OS & process primitives
+    // 7. OS & process primitives + fs.promises.lstat + symlink/readlink
+    const ls = await fsp.lstat(tmpFile);
+    assert(ls.isFile() && ls.size === payload.byteLength, 'fs.promises.lstat');
+    const linkPath = tmpFile + '.lnk';
+    fs.symlinkSync(tmpFile, linkPath);
+    assert(fs.readlinkSync(linkPath) === tmpFile, 'symlinkSync/readlinkSync');
+    fs.unlinkSync(linkPath);
+    assert(os.totalmem() > 0 && os.freemem() > 0 && os.freemem() <= os.totalmem(), 'os.freemem <= os.totalmem');
     assert(os.loadavg().length === 3, 'os.loadavg');
     assert(Object.keys(os.networkInterfaces()).length > 0, 'os.networkInterfaces');
     assert(process.ppid > 0 && process.execPath.length > 0, 'process.ppid/execPath');

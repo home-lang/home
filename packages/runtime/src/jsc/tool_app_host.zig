@@ -34,6 +34,10 @@ extern "c" fn socket(domain: c_uint, sock_type: c_uint, protocol: c_uint) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn getloadavg(loadavg: [*]f64, nelem: c_int) c_int;
 extern "c" fn gethostname(name: [*]u8, namelen: usize) c_int;
+extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
+extern "c" fn link(oldpath: [*:0]const u8, newpath: [*:0]const u8) c_int;
+const TimevalC = extern struct { tv_sec: c_long, tv_usec: c_int };
+extern "c" fn utimes(path: [*:0]const u8, times: ?*const [2]TimevalC) c_int;
 
 const DarwinStatfs = extern struct {
     f_bsize: u32,
@@ -633,6 +637,10 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_fs_statfs", fsStatfsNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_rmdir", fsRmdirNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_truncate", fsTruncateNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fs_symlink", fsSymlinkNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fs_readlink", fsReadlinkNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fs_link", fsLinkNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fs_utimes", fsUtimesNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_fd_open", fsFdOpenNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_fd_pread", fsFdPreadNative);
         callback.registerCallback(self.ctx, global, "__home_app_fs_fd_pwrite", fsFdPwriteNative);
@@ -1777,6 +1785,66 @@ fn fsTruncateNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     return makeJsString(cx, errnoName(std.posix.errno(rc)));
 }
 
+fn fsSymlinkNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 2) return makeJsString(cx, "EINVAL");
+    const allocator = std.heap.smp_allocator;
+    const target_z = valueToUtf8Z(allocator, cx, argv[0]) orelse return makeJsString(cx, "EINVAL");
+    defer allocator.free(target_z);
+    const path_z = valueToUtf8Z(allocator, cx, argv[1]) orelse return makeJsString(cx, "EINVAL");
+    defer allocator.free(path_z);
+    const rc = symlink(target_z.ptr, path_z.ptr);
+    if (rc == 0) return api.JSValueMakeNull(cx);
+    return makeJsString(cx, errnoName(std.posix.errno(rc)));
+}
+
+fn fsReadlinkNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeNull(cx);
+    const allocator = std.heap.smp_allocator;
+    const path_z = valueToUtf8Z(allocator, cx, argv[0]) orelse return api.JSValueMakeNull(cx);
+    defer allocator.free(path_z);
+    var buf: [4096]u8 = undefined;
+    const n = c.readlink(path_z.ptr, &buf, buf.len);
+    const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
+    if (n < 0) {
+        setObjProp(cx, obj, "error", makeJsString(cx, errnoName(std.posix.errno(n))));
+    } else {
+        setObjProp(cx, obj, "target", makeJsString(cx, buf[0..@intCast(n)]));
+    }
+    return @ptrCast(obj);
+}
+
+fn fsLinkNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 2) return makeJsString(cx, "EINVAL");
+    const allocator = std.heap.smp_allocator;
+    const old_z = valueToUtf8Z(allocator, cx, argv[0]) orelse return makeJsString(cx, "EINVAL");
+    defer allocator.free(old_z);
+    const new_z = valueToUtf8Z(allocator, cx, argv[1]) orelse return makeJsString(cx, "EINVAL");
+    defer allocator.free(new_z);
+    const rc = link(old_z.ptr, new_z.ptr);
+    if (rc == 0) return api.JSValueMakeNull(cx);
+    return makeJsString(cx, errnoName(std.posix.errno(rc)));
+}
+
+fn fsUtimesNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 3) return makeJsString(cx, "EINVAL");
+    const allocator = std.heap.smp_allocator;
+    const path_z = valueToUtf8Z(allocator, cx, argv[0]) orelse return makeJsString(cx, "EINVAL");
+    defer allocator.free(path_z);
+    const atime = api.JSValueToNumber(cx, argv[1], null);
+    const mtime = api.JSValueToNumber(cx, argv[2], null);
+    const times = [2]TimevalC{
+        .{ .tv_sec = @intFromFloat(@floor(atime)), .tv_usec = @intFromFloat((atime - @floor(atime)) * 1_000_000.0) },
+        .{ .tv_sec = @intFromFloat(@floor(mtime)), .tv_usec = @intFromFloat((mtime - @floor(mtime)) * 1_000_000.0) },
+    };
+    const rc = utimes(path_z.ptr, &times);
+    if (rc == 0) return api.JSValueMakeNull(cx);
+    return makeJsString(cx, errnoName(std.posix.errno(rc)));
+}
+
 fn fsFdOpenNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
     if (argc < 3) return api.JSValueMakeNull(cx);
@@ -1921,14 +1989,16 @@ fn osSysinfoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, 
         var mem_len: usize = @sizeOf(u64);
         _ = _darwin_ns.sysctlbyname("hw.memsize", &totalmem, &mem_len, null, 0);
 
-        // HOST_VM_INFO64 = 4, HOST_VM_INFO64_COUNT = 38 (in natural_t/u32 words)
+        // HOST_VM_INFO64 = 4, HOST_VM_INFO64_COUNT = 38 (in natural_t/u32 words).
+        // vm_statistics64 layout: [0]=free_count (already includes speculative),
+        // [1]=active_count, [2]=inactive_count, [3]=wire_count, [4..5]=zero_fill_count (u64!).
+        // Match libuv's uv_get_free_memory() on macOS: (free_count + inactive_count) * page_size.
         var vm_info: [40]u32 = @splat(0);
         var vm_count: u32 = 38;
         if (_darwin_ns.host_statistics64(_darwin_ns.mach_host_self(), 4, &vm_info, &vm_count) == 0) {
             const page_size: u64 = @intCast(@max(4096, _darwin_ns.getpagesize()));
-            const free_pages: u64 = vm_info[0];
-            const speculative_pages: u64 = vm_info[4];
-            freemem = (free_pages + speculative_pages) * page_size;
+            const free_pages: u64 = @as(u64, vm_info[0]) + @as(u64, vm_info[2]);
+            freemem = if (totalmem > 0) @min(free_pages * page_size, totalmem) else free_pages * page_size;
         }
 
         const Timeval = extern struct { tv_sec: i64, tv_usec: i32 };
