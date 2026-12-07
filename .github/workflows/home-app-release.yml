@@ -79,12 +79,17 @@ jobs:
         run: |
           set -euo pipefail
           zig version
+          EXTRA_ZIG_FLAGS=()
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            EXTRA_ZIG_FLAGS+=(--search-prefix "$(xcrun --show-sdk-path)/usr")
+          fi
           zig build home-app \
             -Dtarget=${{ matrix.target }} \
             -Doptimize=ReleaseSmall \
             -Dstrip=true \
             -Dtool-js-engine=zig-js \
-            -Dzig-js-root=deps/zig-js
+            -Dzig-js-root=deps/zig-js \
+            "${EXTRA_ZIG_FLAGS[@]}"
 
           BIN="zig-out/bin/home-app${{ matrix.ext }}"
           if [[ "${{ runner.os }}" == "macOS" ]]; then
@@ -114,6 +119,9 @@ jobs:
           console.log('COMPILED_OK:' + process.platform + ':' + process.argv.slice(2).join(','));
           EOF
           "$BIN" compile compile_smoke.js -o "dist/compiled_smoke${{ matrix.ext }}"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            codesign --force --sign - "dist/compiled_smoke${{ matrix.ext }}"
+          fi
           COUT="$("dist/compiled_smoke${{ matrix.ext }}" hello world)"
           echo "$COUT"
           if [[ "$COUT" != *"COMPILED_OK:"* || "$COUT" != *"hello,world"* ]]; then
