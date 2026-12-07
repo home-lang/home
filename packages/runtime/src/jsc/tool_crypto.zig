@@ -108,9 +108,203 @@ fn randomBytes(
     return api.JSValueMakeBoolean(c, true);
 }
 
+fn sliceFromUint8Array(ctx: *types.JSContextRef, val: ?*types.JSValue, exception: api.ExceptionRef) ?[]const u8 {
+    const v = val orelse return null;
+    if (api.JSValueGetTypedArrayType(ctx, v, exception) != .kJSTypedArrayTypeUint8Array) return null;
+    const obj = api.JSValueToObject(ctx, v, exception) orelse return null;
+    const length = api.JSObjectGetTypedArrayByteLength(ctx, obj, exception);
+    if (length == 0) return &.{};
+    const offset = api.JSObjectGetTypedArrayByteOffset(ctx, obj, exception);
+    const raw = api.JSObjectGetTypedArrayBytesPtr(ctx, obj, exception) orelse return null;
+    return @as([*]const u8, @ptrCast(raw))[offset..][0..length];
+}
+
+fn cryptoHash(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count != 2 or args[0] == null) return api.JSValueMakeBoolean(c, false);
+    const alg_num = api.JSValueToNumber(c, args[0], exception);
+    const data = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+    if (alg_num == 1) {
+        var out: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+        std.crypto.hash.Sha1.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 2) {
+        var out: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 3) {
+        var out: [std.crypto.hash.sha2.Sha384.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha384.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 4) {
+        var out: [std.crypto.hash.sha2.Sha512.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha512.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 5) {
+        var out: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+        std.crypto.hash.Md5.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    }
+    return api.JSValueMakeBoolean(c, false);
+}
+
+fn cryptoHmac(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count != 3 or args[0] == null) return api.JSValueMakeBoolean(c, false);
+    const alg_num = api.JSValueToNumber(c, args[0], exception);
+    const key = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const data = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
+    if (alg_num == 1) {
+        const Hmac = std.crypto.auth.hmac.HmacSha1;
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 2) {
+        const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 3) {
+        const Hmac = std.crypto.auth.hmac.sha2.HmacSha384;
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 4) {
+        const Hmac = std.crypto.auth.hmac.sha2.HmacSha512;
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 5) {
+        const Hmac = std.crypto.auth.hmac.HmacMd5;
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    }
+    return api.JSValueMakeBoolean(c, false);
+}
+
+fn cryptoPbkdf2(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count != 5 or args[0] == null or args[3] == null or args[4] == null) return api.JSValueMakeBoolean(c, false);
+    const alg_num = api.JSValueToNumber(c, args[0], exception);
+    const password = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const salt = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const rounds_f = api.JSValueToNumber(c, args[3], exception);
+    const keylen_f = api.JSValueToNumber(c, args[4], exception);
+    if (!std.math.isFinite(rounds_f) or rounds_f < 1 or rounds_f > 10_000_000) return api.JSValueMakeBoolean(c, false);
+    if (!std.math.isFinite(keylen_f) or keylen_f < 0 or keylen_f > 1024 * 1024) return api.JSValueMakeBoolean(c, false);
+    const rounds: u32 = @intFromFloat(rounds_f);
+    const keylen: usize = @intFromFloat(keylen_f);
+    const allocator = std.heap.smp_allocator;
+    const dk = allocator.alloc(u8, keylen) catch return api.JSValueMakeBoolean(c, false);
+    defer allocator.free(dk);
+    if (alg_num == 1) {
+        std.crypto.pwhash.pbkdf2(dk, password, salt, rounds, std.crypto.auth.hmac.HmacSha1) catch return api.JSValueMakeBoolean(c, false);
+    } else if (alg_num == 2) {
+        std.crypto.pwhash.pbkdf2(dk, password, salt, rounds, std.crypto.auth.hmac.sha2.HmacSha256) catch return api.JSValueMakeBoolean(c, false);
+    } else if (alg_num == 3) {
+        std.crypto.pwhash.pbkdf2(dk, password, salt, rounds, std.crypto.auth.hmac.sha2.HmacSha384) catch return api.JSValueMakeBoolean(c, false);
+    } else if (alg_num == 4) {
+        std.crypto.pwhash.pbkdf2(dk, password, salt, rounds, std.crypto.auth.hmac.sha2.HmacSha512) catch return api.JSValueMakeBoolean(c, false);
+    } else {
+        return api.JSValueMakeBoolean(c, false);
+    }
+    return managedBytes(c, dk, exception);
+}
+
+fn cryptoHkdf(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count != 5 or args[0] == null or args[4] == null) return api.JSValueMakeBoolean(c, false);
+    const alg_num = api.JSValueToNumber(c, args[0], exception);
+    const ikm = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const salt = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const info = sliceFromUint8Array(c, args[3], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const keylen_f = api.JSValueToNumber(c, args[4], exception);
+    if (!std.math.isFinite(keylen_f) or keylen_f < 0 or keylen_f > 255 * 64) return api.JSValueMakeBoolean(c, false);
+    const keylen: usize = @intFromFloat(keylen_f);
+    const allocator = std.heap.smp_allocator;
+    const out = allocator.alloc(u8, keylen) catch return api.JSValueMakeBoolean(c, false);
+    defer allocator.free(out);
+    if (alg_num == 2) {
+        const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+        if (keylen > 255 * Hkdf.prk_length) return api.JSValueMakeBoolean(c, false);
+        const prk = Hkdf.extract(salt, ikm);
+        Hkdf.expand(out, info, prk);
+    } else if (alg_num == 4) {
+        const Hkdf = std.crypto.kdf.hkdf.HkdfSha512;
+        if (keylen > 255 * Hkdf.prk_length) return api.JSValueMakeBoolean(c, false);
+        const prk = Hkdf.extract(salt, ikm);
+        Hkdf.expand(out, info, prk);
+    } else {
+        return api.JSValueMakeBoolean(c, false);
+    }
+    return managedBytes(c, out, exception);
+}
+
+fn cryptoTimingSafeEqual(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count != 2) return api.JSValueMakeBoolean(c, false);
+    const a = sliceFromUint8Array(c, args[0], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const b = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+    if (a.len != b.len) return api.JSValueMakeBoolean(c, false);
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return api.JSValueMakeBoolean(c, diff == 0);
+}
+
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_random_bytes", randomBytes);
     callback.registerCallback(ctx, global, "__home_tool_sha256", sha256);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_hash", cryptoHash);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_hmac", cryptoHmac);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_pbkdf2", cryptoPbkdf2);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_hkdf", cryptoHkdf);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_timing_safe_equal", cryptoTimingSafeEqual);
 }
 
 test "managed SHA256 state round trips all block boundaries and copies" {

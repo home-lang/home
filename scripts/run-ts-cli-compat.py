@@ -80,6 +80,28 @@ def run_suite(
         return (name, 124, f"TIMEOUT after {timeout}s", time.monotonic() - t0)
 
 
+def ensure_native_reference(native_path: Path) -> Path:
+    """Return an installed TypeScript 7.x CLI, bootstrapping via Pantry into a cache dir if needed."""
+    if native_path.is_file():
+        return native_path.resolve()
+    cache_root = Path.home() / ".cache/home-lang/ts-reference-7.0.2"
+    cached_tsc = cache_root / "node_modules/typescript/bin/tsc"
+    if cached_tsc.is_file():
+        return cached_tsc.resolve()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    pkg_json = cache_root / "package.json"
+    pkg_json.write_text('{"name":"home-ts-reference","private":true,"dependencies":{"typescript":"7.0.2"}}\n', encoding="utf-8")
+    pantry = shutil.which("pantry")
+    cmd = [pantry, "install"] if pantry else ["bun", "install", "--ignore-scripts"]
+    print(f"Bootstrapping TypeScript 7.0.2 reference compiler in {cache_root} via {cmd[0]}...", flush=True)
+    proc = subprocess.run(cmd, cwd=cache_root, capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0 or not cached_tsc.is_file():
+        raise SystemExit(
+            f"Failed to install TypeScript 7.0.2 reference compiler via {' '.join(cmd)}:\n{proc.stdout}\n{proc.stderr}"
+        )
+    return cached_tsc.resolve()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, default=Path("zig-out/bin/home-tsc"))
@@ -88,7 +110,7 @@ def main() -> None:
         "--reference",
         dest="native",
         type=Path,
-        default=Path("/tmp/home-ts-reference/node_modules/typescript/bin/tsc"),
+        default=Path.home() / ".cache/home-lang/ts-reference-7.0.2/node_modules/typescript/bin/tsc",
     )
     parser.add_argument(
         "--classic",
@@ -104,7 +126,7 @@ def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     home = args.home.resolve()
     ref_classic = args.classic.resolve()
-    ref_native = args.native.resolve() if args.native.exists() else ref_classic
+    ref_native = ensure_native_reference(args.native)
 
     if not home.is_file():
         raise SystemExit(f"home-tsc not found at {home}; build with: zig build home-tsc -Doptimize=ReleaseFast -Denable_jsc=false")

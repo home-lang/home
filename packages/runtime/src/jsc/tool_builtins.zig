@@ -70,6 +70,15 @@ pub fn install(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef) void {
     const parse_args = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_parse_args.js"), "home:tool-parse-args-factory-install", 1) catch return;
     defer parse_args.deinit(allocator);
     if (parse_args.exception != null) return;
+    const node_extras = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_node_extras.js"), "home:tool-node-extras-factory-install", 1) catch return;
+    defer node_extras.deinit(allocator);
+    if (node_extras.exception != null) return;
+    const bun_extras = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_bun_extras.js"), "home:tool-bun-extras-factory-install", 1) catch return;
+    defer bun_extras.deinit(allocator);
+    if (bun_extras.exception != null) return;
+    const bun_test = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_bun_test.js"), "home:tool-bun-test-factory-install", 1) catch return;
+    defer bun_test.deinit(allocator);
+    if (bun_test.exception != null) return;
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_builtins.js"), "home:tool-builtins-install", 1) catch return;
     result.deinit(allocator);
 }

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${HOME_SKIP_COMPAT_HOOK:-0}" = "1" ]; then
+  exit 0
+fi
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+echo "[pre-commit] Running TypeScript, Bun, and Node.js compatibility gate..."
+bash scripts/run-all-compat-tests.sh --fast

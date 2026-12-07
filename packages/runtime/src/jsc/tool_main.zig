@@ -9,7 +9,7 @@ const g_io = std.Io.Threaded.global_single_threaded.io();
 
 fn usage() noreturn {
     std.debug.print(
-        "usage: home-tool [--conditions <name>]... eval <typescript> [--print] | home-tool run <file> [args...]\n",
+        "usage: home-tool [--conditions <name>]... eval <typescript> [--print] | home-tool run <file> [args...] | home-tool test <file> [files...]\n",
         .{},
     );
     std.process.exit(2);
@@ -44,6 +44,7 @@ fn runSource(
     print_result: bool,
     module_completion: bool,
     conditions: []const []const u8,
+    test_mode: bool,
 ) !u8 {
     var engine = try tool_runtime.Engine.init(allocator);
     defer engine.deinit();
@@ -78,6 +79,10 @@ fn runSource(
     defer databases.deinit();
     databases.install(global);
     tool_runtime.util_types.install(ctx, global);
+    if (test_mode) {
+        const enable_test = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "globalThis.__home_tool_test_mode = true;", "home:tool-test-mode", 1);
+        enable_test.deinit(allocator);
+    }
     tool_runtime.builtins.install(allocator, ctx);
     tool_runtime.modules.installWithConditions(allocator, ctx, global, conditions);
 
@@ -160,7 +165,7 @@ pub fn main(init: std.process.Init) !void {
         const emitted = try emitTypeScript(allocator, input, false);
         defer allocator.free(emitted);
         const argv = [_][]const u8{ "home-tool", "eval" };
-        const code = try runSource(allocator, emitted, "home:tool-eval", &argv, flag != null, false, conditions.items);
+        const code = try runSource(allocator, emitted, "home:tool-eval", &argv, flag != null, false, conditions.items, false);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -179,8 +184,61 @@ pub fn main(init: std.process.Init) !void {
         try argv.append(allocator, entry_path);
         while (iterator.next()) |arg| try argv.append(allocator, arg);
 
-        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items);
+        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, false);
         if (code != 0) std.process.exit(code);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "test")) {
+        const cwd = try std.process.currentPathAlloc(g_io, allocator);
+        defer allocator.free(cwd);
+        var test_files: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer test_files.deinit(allocator);
+        while (iterator.next()) |arg| {
+            if (std.mem.startsWith(u8, arg, "-")) continue;
+            try test_files.append(allocator, arg);
+        }
+        if (test_files.items.len == 0) usage();
+
+        const test_driver_js =
+            \\(() => {
+            \\  let settled = false;
+            \\  let failure = undefined;
+            \\  let hasFailure = false;
+            \\  const check = Home.startModule(process.argv[1]);
+            \\  const runTests = globalThis.__home_tool_run_bun_tests;
+            \\  delete globalThis.__home_tool_run_bun_tests;
+            \\  Promise.resolve().then(() => {
+            \\    if (typeof check === 'function') check();
+            \\  }).then(() => runTests()).then(stats => {
+            \\    settled = true;
+            \\    if (stats.fail > 0) {
+            \\      console.error(`FAIL ${process.argv[1]} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)`);
+            \\      process.exitCode = 1;
+            \\    } else {
+            \\      console.log(`PASS ${process.argv[1]} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo)`);
+            \\    }
+            \\  }, err => {
+            \\    settled = true;
+            \\    hasFailure = true;
+            \\    failure = err;
+            \\  });
+            \\  return () => {
+            \\    if (!settled) throw new Error('Test runner did not settle before exit');
+            \\    if (hasFailure) throw failure;
+            \\  };
+            \\})();
+        ;
+
+        var any_failed = false;
+        for (test_files.items) |path| {
+            const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
+            defer allocator.free(entry_path);
+            const argv = [_][]const u8{ "home-tool", entry_path };
+            const code = try runSource(allocator, test_driver_js, entry_path, &argv, false, true, conditions.items, true);
+            if (code != 0) any_failed = true;
+        }
+        if (any_failed) std.process.exit(1);
         return;
     }
 

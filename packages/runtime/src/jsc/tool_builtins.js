@@ -105,6 +105,16 @@
   }
   const nativeSha256 = globalThis.__home_tool_sha256;
   delete globalThis.__home_tool_sha256;
+  const nativeCryptoHash = globalThis.__home_tool_crypto_hash;
+  const nativeCryptoHmac = globalThis.__home_tool_crypto_hmac;
+  const nativeCryptoPbkdf2 = globalThis.__home_tool_crypto_pbkdf2;
+  const nativeCryptoHkdf = globalThis.__home_tool_crypto_hkdf;
+  const nativeCryptoTimingSafeEqual = globalThis.__home_tool_crypto_timing_safe_equal;
+  delete globalThis.__home_tool_crypto_hash;
+  delete globalThis.__home_tool_crypto_hmac;
+  delete globalThis.__home_tool_crypto_pbkdf2;
+  delete globalThis.__home_tool_crypto_hkdf;
+  delete globalThis.__home_tool_crypto_timing_safe_equal;
   const hashStates = new WeakMap();
   function hashOptions(options) {
     if (options === undefined || options === null) return;
@@ -311,8 +321,20 @@
   }
   function removePath(path, options) {
     // https://nodejs.org/api/fs.html#fsrmsyncpath-options
-    options = fsOptions(options, ['recursive', 'force']);
-    fsOperation('rm', path, booleanFsOption(options, 'recursive'), booleanFsOption(options, 'force'));
+    options = fsOptions(options, ['recursive', 'force', 'maxRetries', 'retryDelay']);
+    const maxRetries = options.maxRetries === undefined ? 0 : Math.max(0, Math.min(20, Math.floor(Number(options.maxRetries) || 0)));
+    const recursive = booleanFsOption(options, 'recursive');
+    const force = booleanFsOption(options, 'force');
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fsOperation('rm', path, recursive, force);
+        return;
+      } catch (err) {
+        if (attempt >= maxRetries || !err || (err.code !== 'EBUSY' && err.code !== 'ENOTEMPTY' && err.code !== 'EPERM')) {
+          throw err;
+        }
+      }
+    }
   }
   fs.mkdirSync = makeDirectory;
   fs.mkdir = function(path, options, callback) {
@@ -1714,6 +1736,73 @@
   const bunApi = { write, spawn: spawnFactory(nativeChild, timers), markdown: markdownApi, Glob: globFactory(nativeGlob), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
   Object.defineProperty(bunApi, 'env', { value: process.env, enumerable: true });
   Object.defineProperty(bunApi, 'argv', { value: process.argv, writable: true, enumerable: true, configurable: false });
+  const nodeExtrasFactory = globalThis.__home_tool_node_extras_factory;
+  delete globalThis.__home_tool_node_extras_factory;
+  const nodeExtras = nodeExtrasFactory({
+    Buffer: bufferApi.Buffer,
+    assert,
+    strict,
+    AssertionError,
+    utilApi,
+    cryptoApi,
+    urlApi,
+    posixPath,
+    win32Path,
+    builtins,
+    nativeRandomBytes,
+    nativeHash: nativeCryptoHash,
+    nativeHmac: nativeCryptoHmac,
+    nativePbkdf2: nativeCryptoPbkdf2,
+    nativeHkdf: nativeCryptoHkdf,
+    nativeTimingSafeEqual: nativeCryptoTimingSafeEqual,
+  });
+  const bunExtrasFactory = globalThis.__home_tool_bun_extras_factory;
+  delete globalThis.__home_tool_bun_extras_factory;
+  bunExtrasFactory({
+    bunApi,
+    Buffer: bufferApi.Buffer,
+    cryptoApi,
+    zlibApi,
+    urlApi,
+    posixPath,
+    childProcess,
+    timers,
+    isDeepStrictEqual: nodeExtras.isDeepStrictEqual,
+    isDeepEqual: nodeExtras.isDeepEqual,
+    inspectValue: nodeExtras.inspectValue,
+    fs,
+  });
+  const bunTestFactory = globalThis.__home_tool_bun_test_factory;
+  delete globalThis.__home_tool_bun_test_factory;
+  if (globalThis.__home_tool_test_mode === true) {
+    delete globalThis.__home_tool_test_mode;
+    const fullBunTest = bunTestFactory(builtins['bun:test'], nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
+    const runTestsFn = fullBunTest.__runAllTests;
+    const nodeTestApi = fullBunTest.__nodeTest;
+    delete fullBunTest.__runAllTests;
+    delete fullBunTest.__nodeTest;
+    builtins['bun:test'] = fullBunTest;
+    builtins['node:test'] = nodeTestApi;
+    builtins.test = nodeTestApi;
+    if (builtins['node:worker_threads'] === undefined) {
+      const wt = { isMainThread: true, threadId: 0, workerData: null, resourceLimits: {}, parentPort: null };
+      builtins['node:worker_threads'] = wt;
+      builtins.worker_threads = wt;
+    }
+    if (builtins.net && typeof builtins.net.getDefaultAutoSelectFamilyAttemptTimeout !== 'function') {
+      let autoSelectFamily = true;
+      let autoSelectTimeout = 250;
+      builtins.net.getDefaultAutoSelectFamily = () => autoSelectFamily;
+      builtins.net.setDefaultAutoSelectFamily = v => { autoSelectFamily = Boolean(v); };
+      builtins.net.getDefaultAutoSelectFamilyAttemptTimeout = () => autoSelectTimeout;
+      builtins.net.setDefaultAutoSelectFamilyAttemptTimeout = v => { autoSelectTimeout = Number(v); };
+    }
+    bunApi.jest = function jest(_path) { return fullBunTest; };
+    for (const k of ['describe', 'xdescribe', 'test', 'xtest', 'it', 'xit', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'jest', 'vi', 'setDefaultTimeout']) {
+      if (globalThis[k] === undefined) globalThis[k] = fullBunTest[k];
+    }
+    globalThis.__home_tool_run_bun_tests = runTestsFn;
+  }
   globalThis.Bun = bunApi;
   builtins.bun = bunApi;
   globalThis.__home_tool_builtins = builtins;

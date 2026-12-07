@@ -128,6 +128,38 @@ fn inflateBounded(allocator: std.mem.Allocator, input: []const u8, output_limit:
     return bytes;
 }
 
+pub fn inflateRaw(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    return inflateRawBounded(allocator, input, max_bytes);
+}
+
+fn inflateRawBounded(allocator: std.mem.Allocator, input: []const u8, output_limit: usize) ![]u8 {
+    if (input.len > max_bytes + max_bytes / 8 + 1024) return error.LimitExceeded;
+    var source: std.Io.Reader = .fixed(input);
+    const history = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(history);
+    var decoder: std.compress.flate.Decompress = .init(&source, .raw, history);
+    const bytes = decoder.reader.allocRemaining(allocator, .limited(@min(max_bytes, output_limit))) catch |err| {
+        if (err == error.StreamTooLong) return error.LimitExceeded;
+        if (decoder.err) |reason| {
+            if (reason == error.EndOfStream) return error.TruncatedInput;
+            return reason;
+        }
+        return err;
+    };
+    return bytes;
+}
+
+pub fn deflate(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const raw = try deflateRaw(allocator, input);
+    defer allocator.free(raw);
+    const out = try allocator.alloc(u8, 2 + raw.len + 4);
+    out[0] = 0x78;
+    out[1] = 0x9c;
+    @memcpy(out[2 .. 2 + raw.len], raw);
+    std.mem.writeInt(u32, out[2 + raw.len ..][0..4], std.hash.Adler32.hash(input), .big);
+    return out;
+}
+
 fn failure(ctx: *types.JSContextRef, err: anyerror) ?*types.JSValue {
     const code: [:0]const u8 = switch (err) {
         error.LimitExceeded => "ERR_BUFFER_TOO_LARGE",
@@ -155,10 +187,10 @@ fn operation(
     if ((count != 2 and count != 3) or args[0] == null or args[1] == null or api.JSValueGetTypedArrayType(c, args[1], exception) != .kJSTypedArrayTypeUint8Array)
         return failure(c, error.BadInput);
     const mode = api.JSValueToNumber(c, args[0], exception);
-    if (mode != 0 and mode != 1 and mode != 2 and mode != 3) return failure(c, error.BadInput);
+    if (mode != 0 and mode != 1 and mode != 2 and mode != 3 and mode != 4 and mode != 5) return failure(c, error.BadInput);
     var output_limit: usize = max_bytes;
     if (count == 3) {
-        if (mode != 2 or args[2] == null or !api.JSValueIsNumber(c, args[2])) return failure(c, error.BadInput);
+        if ((mode != 2 and mode != 4) or args[2] == null or !api.JSValueIsNumber(c, args[2])) return failure(c, error.BadInput);
         const limit = api.JSValueToNumber(c, args[2], exception);
         if (!std.math.isFinite(limit) or limit < 1 or limit > max_bytes or @floor(limit) != limit)
             return failure(c, error.BadInput);
@@ -174,7 +206,18 @@ fn operation(
     // before any further JS allocation and never retain a borrowed pointer.
     const input = allocator.dupe(u8, borrowed) catch return failure(c, error.OutOfMemory);
     defer allocator.free(input);
-    const output = (if (mode == 0) compress(allocator, input) else if (mode == 1) decompress(allocator, input) else if (mode == 2) inflateBounded(allocator, input, output_limit) else deflateRaw(allocator, input)) catch |err| return failure(c, err);
+    const output = (if (mode == 0)
+        compress(allocator, input)
+    else if (mode == 1)
+        decompress(allocator, input)
+    else if (mode == 2)
+        inflateBounded(allocator, input, output_limit)
+    else if (mode == 3)
+        deflateRaw(allocator, input)
+    else if (mode == 4)
+        inflateRawBounded(allocator, input, output_limit)
+    else
+        deflate(allocator, input)) catch |err| return failure(c, err);
     defer allocator.free(output);
     const result = api.JSObjectMakeTypedArray(c, .kJSTypedArrayTypeUint8Array, output.len, exception) orelse return null;
     if (output.len != 0) {

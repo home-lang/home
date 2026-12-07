@@ -28,15 +28,15 @@ globalThis.__home_tool_zlib_factory = function(nativeGzip, Buffer, Transform, sc
   }
   function operation(mode, input, options, outputLimit) {
     optionsFor(options, false);
-    const limit = mode === 0 || mode === 3 ? maxBytes : maxBytes + maxBytes / 8 + 1024;
+    const limit = mode === 0 || mode === 3 || mode === 5 ? maxBytes : maxBytes + maxBytes / 8 + 1024;
     if ((typeof input === 'string' || input instanceof Uint8Array) && input.length > limit)
-      fail('ERR_BUFFER_TOO_LARGE', `Home ${mode === 2 ? 'inflate' : mode === 3 ? 'deflateRaw' : 'gzip'} input exceeds its bounded profile`, RangeError);
-    const value = bytes(input, mode === 2 ? 'Inflate' : 'Gzip');
-    const result = mode === 2 ? nativeGzip(mode, value, outputLimit) : nativeGzip(mode, value);
+      fail('ERR_BUFFER_TOO_LARGE', `Home ${mode === 2 || mode === 4 ? 'inflate' : mode === 3 || mode === 5 ? 'deflateRaw' : 'gzip'} input exceeds its bounded profile`, RangeError);
+    const value = bytes(input, mode === 2 || mode === 4 ? 'Inflate' : 'Gzip');
+    const result = mode === 2 || mode === 4 ? nativeGzip(mode, value, outputLimit) : nativeGzip(mode, value);
     if (typeof result === 'string')
-      fail(result, `Home ${mode === 2 ? 'inflate' : mode === 3 ? 'deflateRaw' : 'gzip'} operation failed`, result === 'ERR_BUFFER_TOO_LARGE' ? RangeError : undefined);
+      fail(result, `Home ${mode === 2 || mode === 4 ? 'inflate' : mode === 3 || mode === 5 ? 'deflateRaw' : 'gzip'} operation failed`, result === 'ERR_BUFFER_TOO_LARGE' ? RangeError : undefined);
     if (!(result instanceof Uint8Array))
-      fail('ERR_HOME_COMPRESSION', `Native ${mode === 2 ? 'inflate' : mode === 3 ? 'deflateRaw' : 'gzip'} did not return bytes`);
+      fail('ERR_HOME_COMPRESSION', `Native ${mode === 2 || mode === 4 ? 'inflate' : mode === 3 || mode === 5 ? 'deflateRaw' : 'gzip'} did not return bytes`);
     return Buffer.from(result);
   }
   function gzipSync(input, options) {
@@ -81,6 +81,15 @@ globalThis.__home_tool_zlib_factory = function(nativeGzip, Buffer, Transform, sc
   }
   function deflateRawSync(input, options) {
     return operation(3, rawInput(input, options));
+  }
+  function inflateRawSync(input, options) {
+    if (input instanceof ArrayBuffer) input = new Uint8Array(input);
+    else if (ArrayBuffer.isView(input) && !(input instanceof Uint8Array))
+      input = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    return operation(4, input, options, maxBytes);
+  }
+  function deflateSync(input, options) {
+    return operation(5, rawInput(input, options));
   }
   function deflateRaw(input, options, callback) {
     if (typeof options === 'function') { callback = options; options = undefined; }
@@ -144,5 +153,5 @@ globalThis.__home_tool_zlib_factory = function(nativeGzip, Buffer, Transform, sc
   function createGzip(options) {
     return new Gzip(options);
   }
-  return { gzipSync, gunzipSync, inflateSync, deflateRawSync, deflateRaw, Gzip, createGzip };
+  return { gzipSync, gunzipSync, deflateSync, inflateSync, deflateRawSync, inflateRawSync, deflateRaw, Gzip, createGzip };
 };

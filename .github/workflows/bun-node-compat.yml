@@ -1,0 +1,60 @@
+name: Bun & Node.js runtime compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  bun-node-compat:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Use cached pantry toolchain and zig-js
+        uses: actions/cache@v5
+        with:
+          path: |
+            pantry
+            .pantry-zig-018
+          key: pantry-runtime-${{ runner.os }}-${{ hashFiles('pantry.lock', 'pantry.json') }}
+          restore-keys: |
+            pantry-runtime-${{ runner.os }}-
+
+      - name: Install toolchain and zig-js via Pantry
+        run: ./scripts/setup-toolchain.sh
+
+      - name: Build zig-js static library from Pantry package
+        run: ./scripts/build-zig-js.sh
+
+      - name: Build home-tool against Pantry zig-js
+        env:
+          HOME_RUN_MAX_MB: '3840'
+        run: perl scripts/run-bounded.pl 1200 ./pantry/.bin/zig build home-tool -Doptimize=ReleaseSafe -j2 --summary all
+
+      - name: Run home-tool Zig smoke suites
+        env:
+          HOME_RUN_MAX_MB: '3840'
+        run: |
+          perl scripts/run-bounded.pl 600 ./pantry/.bin/zig build \
+            home-tool-smoke \
+            home-tool-rejections-smoke \
+            home-tool-async-context-smoke \
+            home-tool-file-url-smoke \
+            -Doptimize=ReleaseSafe -j2 --summary all
+
+      - name: Run Bun & Node.js compatibility suites (first-party + curated upstream)
+        env:
+          HOME_RUN_MAX_MB: '3840'
+        run: perl scripts/run-bounded.pl 600 python3 scripts/run-bun-node-compat.py --home-tool zig-out/bin/home-tool
