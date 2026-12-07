@@ -107,7 +107,7 @@ jobs:
         run: bun install
 
       - name: Unit Test
-        run: bun test
+        run: bun run test
 
   build-and-test-home:
     runs-on: ${{ matrix.os }}

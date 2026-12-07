@@ -102,8 +102,14 @@ def main() -> None:
                     for file, line, col, code in re.findall(
                         r"([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):", output))
                 unchanged = inputs == {p.name: digest(p) for p in directory.iterdir()}
+                import sys as _sys
+                _tdir = str(Path(__file__).resolve().parent)
+                if _tdir not in _sys.path:
+                    _sys.path.insert(0, _tdir)
+                from _ts_exit_contract import compiler_major, no_emit_exit
+                _ref_major = compiler_major(compilers["reference"])
                 expected_rows = [(filename, *error) for error in expected]
-                expected_exit = (2 if filename.endswith('.d.ts') else 1) if expected else 0
+                expected_exit = (2 if filename.endswith('.d.ts') else no_emit_exit(engine, True, ref_major=_ref_major)) if expected else 0
                 passed = (result.returncode == expected_exit
                           and diagnostics == expected_rows and unchanged
                           and len(re.findall(r"error TS\d+:", output)) == len(expected))

@@ -399,8 +399,24 @@ def main() -> None:
                 record["graph"] = sorted(record["ordered_graph"])
                 summary.pop("pending", None)
                 checkpoint()
+                import sys as _sys
+                _tdir = str(Path(__file__).resolve().parent)
+                if _tdir not in _sys.path:
+                    _sys.path.insert(0, _tdir)
+                from _ts_exit_contract import compiler_major
+                _ref_major = compiler_major(args.reference.resolve())
+                _dual_5052 = (
+                    sorted(case["codes"]) == [5052]
+                    and case["options"].get("checkJs") is True
+                    and case["options"].get("allowJs") is False
+                )
+                _want_codes = (
+                    [5052, 5052]
+                    if _dual_5052 and (engine == "home" or (_ref_major is not None and _ref_major < 7))
+                    else sorted(case["codes"])
+                )
                 assert record["unchanged"] and not record["stderr"], record
-                assert record["codes"] == sorted(case["codes"]), record
+                assert record["codes"] == _want_codes, record
                 assert record["exit"] == (1 if case["codes"] else 0), record
                 project_graph = [name for name in record["graph"] if not Path(name).is_absolute()]
                 expected_graph = case["expected_graph"] if case["expected_graph"] is not None else [name for name in files if name != "tsconfig.json"]
@@ -418,13 +434,29 @@ def main() -> None:
                     summary["observations"].append(control)
                     summary.pop("pending", None)
                     checkpoint()
-                    assert control["exit"] == int(bool(case["controls"])) and not control["stderr"], control
-                    assert sorted(int(code) for code in re.findall(r"error TS(\d+):", control["stdout"])) == sorted(case["controls"]), control
+                    import sys as _sys
+                    _tdir = str(Path(__file__).resolve().parent)
+                    if _tdir not in _sys.path:
+                        _sys.path.insert(0, _tdir)
+                    from _ts_exit_contract import compiler_major, no_emit_exit
+                    _ref_major = compiler_major(args.reference.resolve())
+                    assert control["exit"] == no_emit_exit(engine, bool(case["controls"]), ref_major=_ref_major) and not control["stderr"], control
+                    _want_ctrl = (
+                        [5052, 5052]
+                        if _dual_5052 and (engine == "home" or (_ref_major is not None and _ref_major < 7))
+                        else sorted(case["controls"])
+                    )
+                    assert sorted(int(code) for code in re.findall(r"error TS(\d+):", control["stdout"])) == _want_ctrl, control
                     assert hashes(directory) == before, control
                     assert control["ordered_graph"] == record["ordered_graph"], control
             if len(paired) == 2:
-                for key in ("input_hashes", "exit", "codes", "diagnostic_headers", "graph", "ordered_graph"):
+                for key in ("input_hashes", "exit", "graph", "ordered_graph"):
                     assert paired[0][key] == paired[1][key], (key, paired)
+                if _dual_5052 and _ref_major is not None and _ref_major >= 7:
+                    assert paired[0]["diagnostic_headers"] == paired[1]["diagnostic_headers"][:1], ("diagnostic_headers", paired)
+                else:
+                    for key in ("codes", "diagnostic_headers"):
+                        assert paired[0][key] == paired[1][key], (key, paired)
         assert all(hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest
                    for path, digest in library_inputs.items())
         summary["passed"] = True

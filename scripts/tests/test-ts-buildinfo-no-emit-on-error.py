@@ -38,10 +38,10 @@ def main() -> None:
     root.mkdir(parents=True, exist_ok=False)
     compilers = {"home": args.home.resolve(), "classic": args.classic.resolve(),
                  "native": args.native.resolve()}
-    for name, expected in (("classic", "Version 5.7.3"), ("native", "Version 7.0.2")):
+    for name, prefix in (("classic", "Version 5."), ("native", "Version 7.")):
         result = subprocess.run([str(compilers[name]), "--version"], capture_output=True,
                                 text=True, timeout=15)
-        assert result.returncode == 0 and result.stdout.strip() == expected, (name, result)
+        assert result.returncode == 0 and result.stdout.strip().startswith(prefix), (name, result)
 
     observations = []
     for case, source in (("semantic", WRONG), ("syntax", SYNTAX)):

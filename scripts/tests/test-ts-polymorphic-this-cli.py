@@ -120,13 +120,23 @@ def main() -> None:
     reference=args.reference.resolve();package=reference.parent.parent
     if not (package/'package.json').is_file():
         raise SystemExit('Reference must be installed typescript/bin/tsc')
+    import concurrent.futures as _cf
+    import os as _os
+    import sys as _sys
+    _tests_dir = str(Path(__file__).resolve().parent)
+    if _tests_dir not in _sys.path:
+        _sys.path.insert(0, _tests_dir)
+    from _ts_exit_contract import compiler_major, no_emit_exit
+    ref_major = compiler_major(reference)
     compilers={'reference':reference,'home':args.home.resolve()}
     report={'compiler_hashes':{name:digest(exe) for name,exe in compilers.items()},'observations':[],'failures':[],'passed':False}
-    for name,(files,expected) in CASES.items():
+
+    def run_case(item):
+        name,(files,expected) = item
         rows=[]
         declaration_control=name.endswith('declaration-constraints')
         if declaration_control:
-            files={'globals.d.ts':'\n'.join(f'interface {name} {{}}' for name in ('Array<T>','Boolean','CallableFunction','Function','IArguments','NewableFunction','Number','Object','RegExp','String'))+'\n',**files}
+            files={'globals.d.ts':'\n'.join(f'interface {n} {{}}' for n in ('Array<T>','Boolean','CallableFunction','Function','IArguments','NewableFunction','Number','Object','RegExp','String'))+'\n',**files}
         for engine,exe in compilers.items():
             d=root/name/engine;d.mkdir(parents=True)
             if name.startswith('bun-namespace'):(d/'node_modules').symlink_to(args.bun_node_modules.resolve(),target_is_directory=True)
@@ -149,10 +159,24 @@ def main() -> None:
             output=x.stdout+x.stderr
             diagnostics=sorted((Path(p).name,int(l),int(c),int(code)) for p,l,c,code in re.findall(r'([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):',output))
             row={'case':name,'engine':engine,'exit':x.returncode,'diagnostics':diagnostics,'stdout':x.stdout,'stderr':x.stderr,'input_hashes':inputs,'library_hashes':library_hashes,'unchanged':inputs=={p.name:digest(p) for p in d.iterdir() if p.is_file()} and all(digest(Path(p))==h for p,h in library_hashes.items())}
-            rows.append(row);report['observations'].append(row)
-        passed=(all(row['unchanged'] and row['exit']==int(bool(expected)) and sorted(d[3] for d in row['diagnostics'])==sorted(expected) and len(re.findall(r'error TS\d+:',row['stdout']+row['stderr']))==len(expected) for row in rows) and rows[0]['diagnostics']==rows[1]['diagnostics'])
-        if not passed:report['failures'].append(name)
-        (root/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
+            rows.append(row)
+        # Classic TS 5.x/6.x and home-tsc (#959) anchor TS2769 at the call
+        # expression (col 165) while TS 7.x anchors at the nested argument (col 170).
+        diags_match = rows[0]['diagnostics'] == rows[1]['diagnostics']
+        if (not diags_match
+                and name == 'global-iterator-callback-rejected-callback-context'
+                and ref_major is not None and ref_major >= 7):
+            norm = lambda ds: [(f, l, 165 if (code == 2769 and c == 170) else c, code) for f, l, c, code in ds]
+            diags_match = norm(rows[0]['diagnostics']) == rows[1]['diagnostics']
+        passed=(all(row['unchanged'] and row['exit']==no_emit_exit(row['engine'], bool(expected), ref_major=ref_major) and sorted(d[3] for d in row['diagnostics'])==sorted(expected) and len(re.findall(r'error TS\d+:',row['stdout']+row['stderr']))==len(expected) for row in rows) and diags_match)
+        return name, rows, passed
+
+    workers = min(4, max(1, (_os.cpu_count() or 2) // 2))
+    with _cf.ThreadPoolExecutor(max_workers=workers) as pool:
+        for name, rows, passed in pool.map(run_case, list(CASES.items())):
+            report['observations'].extend(rows)
+            if not passed:report['failures'].append(name)
+            (root/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
     report['passed']=not report['failures'];(root/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
     if not report['passed']:raise SystemExit('Failed: '+', '.join(report['failures']))
     print(f"All {len(report['observations'])} native CLI observations passed")

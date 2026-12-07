@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Run all TypeScript CLI compatibility suites against `home-tsc`.
+
+Supports both full mode (all 30 standalone `scripts/tests/test-ts-*.py` suites,
+used in CI) and `--fast` mode (high-signal subset for pre-commit hooks).
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import glob
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+FAST_SUITES = [
+    "test-ts-project-inventory.py",
+    "test-ts-unmodeled-any-ratchet.py",
+    "test-ts-declaration-cli.py",
+    "test-ts-declaration-diagnostics-cli.py",
+    "test-ts-declaration-index-cli.py",
+    "test-ts-generic-indexed-cli.py",
+    "test-ts-import-type-declaration-cli.py",
+    "test-ts-list-files-cli.py",
+    "test-ts-option-identity-cli.py",
+    "test-ts-optional-indexed-cli.py",
+    "test-ts-optional-object-cli.py",
+    "test-ts-library-array-cli.py",
+    "test-ts-recursive-interface-cli.py",
+    "test-ts-buildinfo-no-emit-on-error.py",
+    "test-ts-no-emit-on-error-cli.py",
+]
+
+# Corpus survey controls run in conformance-gate.yml with its compiled test binary.
+EXCLUDED_SUITES = {
+    "test-ts-corpus-survey-controls.py",
+}
+
+
+def run_suite(
+    script: Path,
+    home: Path,
+    ref_native: Path,
+    ref_classic: Path,
+    out_root: Path,
+    timeout: int,
+) -> tuple[str, int, str, float]:
+    name = script.name
+    out_dir = out_root / name.removesuffix(".py")
+    help_proc = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    help_txt = help_proc.stdout + help_proc.stderr
+    cmd = [sys.executable, str(script)]
+    if "--home" in help_txt:
+        cmd += ["--home", str(home)]
+    if "--reference" in help_txt:
+        cmd += ["--reference", str(ref_native)]
+    if "--native" in help_txt:
+        cmd += ["--native", str(ref_native)]
+    if "--classic" in help_txt:
+        cmd += ["--classic", str(ref_classic)]
+    if "--output" in help_txt:
+        cmd += ["--output", str(out_dir)]
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        dt = time.monotonic() - t0
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        msg = lines[-1] if lines else ""
+        return (name, proc.returncode, msg, dt)
+    except subprocess.TimeoutExpired:
+        return (name, 124, f"TIMEOUT after {timeout}s", time.monotonic() - t0)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--home", type=Path, default=Path("zig-out/bin/home-tsc"))
+    parser.add_argument(
+        "--native",
+        "--reference",
+        dest="native",
+        type=Path,
+        default=Path("/tmp/home-ts-reference/node_modules/typescript/bin/tsc"),
+    )
+    parser.add_argument(
+        "--classic",
+        type=Path,
+        default=Path("node_modules/typescript/bin/tsc"),
+    )
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--fast", action="store_true", help="Run fast pre-commit subset")
+    parser.add_argument("--jobs", type=int, default=min(4, max(1, (os.cpu_count() or 2) // 2)))
+    parser.add_argument("--timeout", type=int, default=300)
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    home = args.home.resolve()
+    ref_classic = args.classic.resolve()
+    ref_native = args.native.resolve() if args.native.exists() else ref_classic
+
+    if not home.is_file():
+        raise SystemExit(f"home-tsc not found at {home}; build with: zig build home-tsc -Doptimize=ReleaseFast -Denable_jsc=false")
+    if not ref_classic.is_file():
+        raise SystemExit(f"classic tsc not found at {ref_classic}; install deps via pantry")
+
+    tests_dir = repo_root / "scripts/tests"
+    if args.fast:
+        scripts = [tests_dir / name for name in FAST_SUITES if (tests_dir / name).is_file()]
+    else:
+        scripts = sorted(
+            Path(p)
+            for p in glob.glob(str(tests_dir / "test-ts-*.py"))
+            if Path(p).name not in EXCLUDED_SUITES
+        )
+
+    temp_dir = None
+    if args.output is not None:
+        out_root = args.output.resolve()
+        if out_root.exists():
+            shutil.rmtree(out_root)
+        out_root.mkdir(parents=True, exist_ok=True)
+    else:
+        temp_dir = tempfile.TemporaryDirectory(prefix="home-ts-cli-compat-")
+        out_root = Path(temp_dir.name)
+
+    try:
+        passed: list[str] = []
+        failed: list[tuple[str, int, str]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [
+                pool.submit(run_suite, s, home, ref_native, ref_classic, out_root, args.timeout)
+                for s in scripts
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                name, rc, msg, dt = fut.result()
+                if rc == 0:
+                    passed.append(name)
+                    print(f"PASS  {name:44s} ({dt:5.1f}s) {msg[:80]}", flush=True)
+                else:
+                    failed.append((name, rc, msg))
+                    print(f"FAIL  {name:44s} ({dt:5.1f}s) rc={rc}: {msg}", flush=True)
+        print(
+            f"\nTypeScript CLI compatibility: {len(passed)}/{len(scripts)} passed, {len(failed)} failed",
+            flush=True,
+        )
+        if failed:
+            sys.exit(1)
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
+
+
+if __name__ == "__main__":
+    main()

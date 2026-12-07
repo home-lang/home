@@ -82,7 +82,13 @@ def main() -> None:
                         for file, line, column, code in re.findall(
                             r"([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):", output))
                     unchanged = inputs == {str(p.relative_to(directory)): digest(p) for p in directory.rglob('*') if p.is_file()}
-                    passed = (result.returncode == (1 if expected else 0) and diagnostics == expected
+                    import sys as _sys
+                    _tdir = str(Path(__file__).resolve().parent)
+                    if _tdir not in _sys.path:
+                        _sys.path.insert(0, _tdir)
+                    from _ts_exit_contract import compiler_major, no_emit_exit
+                    _ref_major = compiler_major(compilers["reference"])
+                    passed = (result.returncode == no_emit_exit(engine, bool(expected), ref_major=_ref_major) and diagnostics == expected
                               and unchanged and len(re.findall(r"error TS\d+:", output)) == len(expected))
                     summary["observations"].append({
                         "case": name, "exactOptionalPropertyTypes": exact, "variant": "negative" if planted else "valid",

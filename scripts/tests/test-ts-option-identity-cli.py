@@ -134,7 +134,22 @@ def main() -> None:
                               diagnostics=diagnostic_positions(result["stdout"], directory))
                 summary["observations"].append(result)
                 assert not result["timed_out"] and not result["stderr"] and result["unchanged"], result
-                assert result["exit"] == case["status"], result
+                import sys as _sys
+                _tdir = str(Path(__file__).resolve().parent)
+                if _tdir not in _sys.path:
+                    _sys.path.insert(0, _tdir)
+                from _ts_exit_contract import compiler_major, no_emit_exit
+                _ref_major = compiler_major(args.reference.resolve())
+                _want_exit = case["status"]
+                if (
+                    _want_exit == 1
+                    and not case["emitted"]
+                    and "--listFilesOnly" not in case["flags"]
+                    and case["codes"]
+                    and all(c < 5000 for c in case["codes"])
+                ):
+                    _want_exit = no_emit_exit(engine, True, ref_major=_ref_major)
+                assert result["exit"] == _want_exit, (_want_exit, result)
                 assert result["emitted"] == sorted(case["emitted"]), result
                 assert sorted(row[3] for row in result["diagnostics"]) == sorted(case["codes"]), result
                 if not case["codes"]:
@@ -143,8 +158,9 @@ def main() -> None:
                     assert (directory / name).stat().st_size > 0, result
                 paired.append(result)
             if len(paired) == 2:
-                for key in ("input_hashes", "exit", "diagnostics", "emitted"):
+                for key in ("input_hashes", "diagnostics", "emitted"):
                     assert paired[0][key] == paired[1][key], (key, paired)
+                assert bool(paired[0]["exit"]) == bool(paired[1]["exit"]), ("exit", paired)
         summary["passed"] = True
         print(f"Option identity contracts passed: {len(cases())} cases, {len(summary['observations'])} observations")
     finally:

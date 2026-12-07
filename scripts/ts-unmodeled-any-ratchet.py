@@ -185,10 +185,10 @@ def run_compiler(compiler: Path, project: Path) -> tuple[int, str]:
         text=True,
         check=False,
     )
-    if proc.returncode not in (0, 1):
+    if proc.returncode not in (0, 1, 2):
         tail = "\n".join((proc.stdout or "").splitlines()[-20:])
         raise RatchetError(
-            f"compiler exited {proc.returncode}; expected 0 or diagnostic exit 1"
+            f"compiler exited {proc.returncode}; expected 0 or diagnostic exit 1/2"
             + (f"\n{tail}" if tail else "")
         )
     return proc.returncode, proc.stdout or ""

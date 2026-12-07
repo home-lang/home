@@ -30029,13 +30029,39 @@ pub const Checker = struct {
     }
 
     fn noLibGlobalArrayLacksNumberIndex(self: *Checker, anchor: NodeId) CheckError!bool {
-        if (!self.sourceHasNoLibTrueDirective()) return false;
+        if (!self.sourceHasNoLibTrueDirective() and !self.configured_no_lib) return false;
         const root = self.rootBlockFor(anchor);
-        if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        const global = self.topLevelGlobalTypeDecl(hir_mod.blockStmts(self.hir, root), "Array") orelse return false;
-        const decl = global.node;
-        if (self.hir.kindOf(decl) != .interface_decl) return false;
-        return !self.interfaceDeclHasNumberIndex(decl, 0);
+        if (root != hir_mod.none_node_id and self.hir.kindOf(root) == .block_stmt) {
+            if (self.topLevelGlobalTypeDecl(hir_mod.blockStmts(self.hir, root), "Array")) |global| {
+                const decl = global.node;
+                if (self.hir.kindOf(decl) == .interface_decl) {
+                    return !self.interfaceDeclHasNumberIndex(decl, 0);
+                }
+            }
+        }
+        var found_global_array = false;
+        for (self.program_global_types) |binding| {
+            if (!std.mem.eql(u8, self.string_interner.get(binding.name), "Array")) continue;
+            found_global_array = true;
+            if (binding.type != types.Primitive.none and
+                self.interner.objectNumberIndex(binding.type) != types.Primitive.none)
+            {
+                return false;
+            }
+            if (binding.own_interface_type != types.Primitive.none and
+                self.interner.objectNumberIndex(binding.own_interface_type) != types.Primitive.none)
+            {
+                return false;
+            }
+            for (binding.generic_declarations) |gd| {
+                if (gd.body != types.Primitive.none and
+                    self.interner.objectNumberIndex(gd.body) != types.Primitive.none)
+                {
+                    return false;
+                }
+            }
+        }
+        return found_global_array;
     }
 
     fn interfaceDeclHasNumberIndex(self: *Checker, decl: NodeId, depth: usize) bool {
@@ -115461,8 +115487,25 @@ pub const Checker = struct {
                 if (args.len == 0) return null;
                 const element = try self.arrayStaticSourceElementType(arg_types[0]);
                 // With a mapper the result is the callback's own return type.
+                // When the mapper has context-sensitive parameters (e.g.
+                // `Array.from(bytes, (v, k) => v.toString(k))`), recheck it
+                // with `(v: element, k: number) => any` before reading its
+                // return type so `v` is not still provisional `any`.
                 const result_element = if (args.len > 1) mapped: {
-                    const sig = self.firstCallableSignatureForContextualReturn(arg_types[1]) orelse
+                    var mapper_t = arg_types[1];
+                    if (self.functionExpressionHasContextSensitiveParameters(args[1]) and
+                        !self.typeIsAnyLike(element))
+                    {
+                        const map_ctx = self.interner.internSignature(
+                            &.{ element, types.Primitive.number_t },
+                            types.Primitive.any,
+                            false,
+                        ) catch return error.OutOfMemory;
+                        try self.checkFunctionWithContextualSignatureMode(args[1], map_ctx, true, null);
+                        const rechecked = self.hir.typeOf(args[1]);
+                        if (rechecked != types.Primitive.none) mapper_t = rechecked;
+                    }
+                    const sig = self.firstCallableSignatureForContextualReturn(mapper_t) orelse
                         break :mapped element;
                     const mapped_t = self.interner.signatureReturn(sig) orelse break :mapped element;
                     if (mapped_t == types.Primitive.none) break :mapped element;
@@ -138242,9 +138285,11 @@ pub const Checker = struct {
         const arena = self.diag_arena.allocator();
         const entries = try arena.alloc(DiagnosticChainEntry, overloads.len);
         var count: usize = 0;
+        var arity_compatible_count: usize = 0;
         var common_error_node: ?NodeId = null;
         var same_error_span = true;
         for (overloads, 0..) |sig, i| {
+            if (self.callArityFitsSignature(call_node, sig, args)) arity_compatible_count += 1;
             const effective_sig = self.instantiateSignatureFromArgs(sig, args, arg_types) catch sig;
             // First decide applicability with the actual inference result.
             // Replacing unbound parameters is solely a rendering step and
@@ -138277,12 +138322,12 @@ pub const Checker = struct {
             };
             count += 1;
         }
-        // TypeScript retains the argument location only when all candidate
-        // applicability errors agree on its span. Otherwise the overload set
-        // belongs to the call expression itself.
+        // TypeScript retains the argument location when every arity-compatible
+        // candidate applicability error agrees on its span. Otherwise the
+        // overload set belongs to the call expression itself.
         return .{
             .chain = entries[0..count],
-            .common_error_node = if (same_error_span and count == overloads.len) common_error_node else null,
+            .common_error_node = if (same_error_span and count > 0 and (count == overloads.len or count == arity_compatible_count)) common_error_node else null,
         };
     }
 
@@ -140063,6 +140108,7 @@ pub const Checker = struct {
             return null;
         }
         var selected_applicable: TypeId = types.Primitive.none;
+        var selected_raw_sig: TypeId = types.Primitive.none;
         for (sigs.items) |sig| {
             if (try self.signatureDefinitelyRejectsLiteralArguments(sig, args, arg_types)) continue;
             if (!try self.inferredCallSatisfiesGenericConstraints(sig, args, arg_types)) continue;
@@ -140070,21 +140116,50 @@ pub const Checker = struct {
             if (!try self.signatureAccepts(call_node, effective_sig, args, arg_types)) continue;
             if (preserve_intersection_order or preserve_interface_order) {
                 selected_applicable = effective_sig;
+                selected_raw_sig = sig;
                 break;
             }
             if (selected_applicable == types.Primitive.none or
                 self.signatureMoreSpecificForArgs(effective_sig, selected_applicable, args, arg_types))
             {
                 selected_applicable = effective_sig;
+                selected_raw_sig = sig;
             }
         }
         if (selected_applicable != types.Primitive.none) {
             if (self.resolved_method_predicate_signatures.contains(call_node))
                 try self.resolved_method_predicate_signatures.put(self.gpa, call_node, selected_applicable);
             try self.checkArgsAgainstSignature(call_node, args, arg_types, selected_applicable);
-            const ret = self.interner.signatureReturn(selected_applicable) orelse types.Primitive.any;
-            const param_ts = self.interner.signatureParams(selected_applicable);
-            const instantiated = self.instantiateReturn(selected_applicable, callee, args, param_ts, arg_types, ret) catch ret;
+            var final_sig = selected_applicable;
+            var final_arg_types: []const TypeId = arg_types;
+            var refreshed_arg_types: ?[]TypeId = null;
+            defer if (refreshed_arg_types) |buf| self.gpa.free(buf);
+            if (selected_raw_sig != types.Primitive.none and selected_raw_sig != selected_applicable) {
+                var callback_refined = false;
+                for (args, 0..) |arg, idx| {
+                    if (idx >= arg_types.len) break;
+                    if (!self.functionExpressionHasContextSensitiveParameters(arg)) continue;
+                    const updated = self.hir.typeOf(arg);
+                    if (updated != types.Primitive.none and updated != arg_types[idx]) {
+                        callback_refined = true;
+                        break;
+                    }
+                }
+                if (callback_refined) {
+                    const buf = try self.gpa.dupe(TypeId, arg_types);
+                    refreshed_arg_types = buf;
+                    for (args, 0..) |arg, idx| {
+                        if (idx >= buf.len) break;
+                        const updated = self.hir.typeOf(arg);
+                        if (updated != types.Primitive.none) buf[idx] = updated;
+                    }
+                    final_arg_types = buf;
+                    final_sig = try self.instantiateSignatureFromArgs(selected_raw_sig, args, buf);
+                }
+            }
+            const ret = self.interner.signatureReturn(final_sig) orelse types.Primitive.any;
+            const param_ts = self.interner.signatureParams(final_sig);
+            const instantiated = self.instantiateReturn(final_sig, callee, args, param_ts, final_arg_types, ret) catch ret;
             return try self.optionalChainResult(instantiated, call_is_optional_chain);
         }
         var sole_arity_sig: TypeId = types.Primitive.none;
@@ -198128,6 +198203,11 @@ pub const Checker = struct {
         if (self.hir.kindOf(init_node) != .array_literal) return false;
         const resolved_target = self.arrayTypeFromMaybeOptional(target_t) orelse return false;
         if (self.isTupleShapedTarget(resolved_target)) return false;
+        // TypeScript only elaborates array literal elements when the target
+        // `Array<T>` surface exposes a numeric index signature. Under `--noLib`
+        // with a bare `interface Array<T> {}`, the whole array assignment owns
+        // the diagnostic at the binding/argument instead.
+        if (try self.noLibGlobalArrayLacksNumberIndex(init_node)) return false;
         // An array literal made only of spreads of non-tuple arrays has the
         // spread's own array type rather than a fresh element-wise literal,
         // so the whole value is reported against the target. This replaced a
@@ -198238,6 +198318,11 @@ pub const Checker = struct {
                 // and TypeScript keeps only that innermost diagnostic.
                 if (self.hir.kindOf(elem_node) == .array_literal and
                     self.argumentHasInnerTypeMismatchDiagnostic(elem_node)) continue;
+            }
+            if (try self.formatExactOptionalObjectNotAssignable(report_elem_t, elem_target_t)) |message| {
+                try self.report(elem_node, TsCodes.exact_optional_property, message);
+                emitted = true;
+                continue;
             }
             try self.reportTypeNotAssignable(
                 elem_node,

@@ -72,8 +72,14 @@ def main() -> None:
                            'input_hashes': inputs}
                     observations.append(row)
                     summary['observations'].append(row)
+                import sys as _sys
+                _tdir = str(Path(__file__).resolve().parent)
+                if _tdir not in _sys.path:
+                    _sys.path.insert(0, _tdir)
+                from _ts_exit_contract import compiler_major, no_emit_exit
+                _ref_major = compiler_major(compilers['reference'])
                 expected = int(variant != 'valid')
-                passed = (all(row['exit'] == expected for row in observations)
+                passed = (all(row['exit'] == no_emit_exit(row['engine'], bool(expected), ref_major=_ref_major) for row in observations)
                           and observations[0]['diagnostics'] == observations[1]['diagnostics']
                           and len(observations[0]['diagnostics']) == expected
                           and all(d[3] == '2322' for d in observations[0]['diagnostics'])

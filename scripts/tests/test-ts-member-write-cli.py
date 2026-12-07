@@ -53,7 +53,13 @@ def main() -> None:
             diagnostics=[(Path(p).name,int(l),int(c),int(code)) for p,l,c,code in re.findall(r'([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):',output)]
             row={'case':name,'engine':engine,'exit':x.returncode,'diagnostics':diagnostics,'stdout':x.stdout,'stderr':x.stderr,'input_hashes':inputs,'unchanged':inputs=={p.name:digest(p) for p in d.iterdir() if p.is_file()}}
             observations.append(row);report['observations'].append(row)
-        passed=(all(row['unchanged'] and row['exit']==int(count>0) and len(row['diagnostics'])==count and all(d[3]==2322 for d in row['diagnostics']) for row in observations) and observations[0]['diagnostics']==observations[1]['diagnostics'])
+        import sys as _sys
+        _tdir = str(Path(__file__).resolve().parent)
+        if _tdir not in _sys.path:
+            _sys.path.insert(0, _tdir)
+        from _ts_exit_contract import compiler_major, no_emit_exit
+        _ref_major = compiler_major(reference)
+        passed=(all(row['unchanged'] and row['exit']==no_emit_exit(row['engine'], count>0, ref_major=_ref_major) and len(row['diagnostics'])==count and all(d[3]==2322 for d in row['diagnostics']) for row in observations) and observations[0]['diagnostics']==observations[1]['diagnostics'])
         if not passed:report['failures'].append(name)
         (root/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
     report['passed']=not report['failures'];(root/'summary.json').write_text(json.dumps(report,indent=2)+'\n')

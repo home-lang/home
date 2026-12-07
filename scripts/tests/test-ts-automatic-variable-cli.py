@@ -14,7 +14,11 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _ts_exit_contract import compiler_major, no_emit_exit
 
 CASES = {
     "unused-let": "let x;",
@@ -129,6 +133,7 @@ def main() -> None:
     args = parser.parse_args()
     root = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="home-automatic-variable-"))
     root.mkdir(parents=True, exist_ok=True)
+    ref_major = compiler_major(args.reference.resolve())
     compilers = {
         "reference": ([args.runtime] if args.reference.suffix == ".js" else []) + [str(args.reference.resolve())],
         "home": [str(args.home.resolve())],
@@ -181,7 +186,8 @@ def main() -> None:
                                      if line and not line[0].isspace()
                                      and not re.match(r".+\(\d+,\d+\): error TS\d+:", line)]
                 after = {p.name: digest(p) for p in directory.iterdir() if p.is_file()}
-                valid = (not timed_out and status in (0, 1) and before == after and not unexpected_output
+                expected_exit = no_emit_exit(engine, bool(diagnostics), ref_major=ref_major)
+                valid = (not timed_out and status == expected_exit and before == after and not unexpected_output
                          and len(re.findall(r"error TS\d+:", output)) == len(diagnostics))
                 record = {"case": name, "mode": mode, "engine": engine, "command": command,
                           "cwd": str(directory), "inputs": before, "exit": status,
@@ -193,7 +199,7 @@ def main() -> None:
                 save()
             reference, home = pair
             passed = (all(r["observation_valid"] for r in pair)
-                      and reference["exit"] == home["exit"]
+                      and bool(reference["exit"]) == bool(home["exit"])
                       and reference["diagnostics"] == home["diagnostics"])
             comparisons.append({"case": name, "mode": mode, "passed": passed})
             save()

@@ -162,7 +162,13 @@ def main():
                 checked = run(reference, consumer, engine, mode)
                 checked['unchanged'] = checked['inputs'] == checked['files_after']
                 report['observations'].append(checked)
-                if (checked['exit'] != int(bool(codes))
+                import sys as _sys
+                _tdir = str(Path(__file__).resolve().parent)
+                if _tdir not in _sys.path:
+                    _sys.path.insert(0, _tdir)
+                from _ts_exit_contract import compiler_major, no_emit_exit
+                _ref_major = compiler_major(reference)
+                if (checked['exit'] != no_emit_exit('reference', bool(codes), ref_major=_ref_major)
                         or sorted(item[3] for item in checked['diagnostics']) != sorted(codes)
                         or checked['diagnostic_count'] != len(codes)
                         or not checked['unchanged']):

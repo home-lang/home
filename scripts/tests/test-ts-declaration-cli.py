@@ -88,11 +88,33 @@ def main() -> None:
     def compare(name: str, overrides: dict, flags: list[str], expected: list[str], codes: list[int] | None = None,
                 source: str = SOURCE, javascript: bool = False, expected_exit: int | None = None) -> None:
         expected_codes = codes or []
+        import sys as _sys
+        _tdir = str(Path(__file__).resolve().parent)
+        if _tdir not in _sys.path:
+            _sys.path.insert(0, _tdir)
+        from _ts_exit_contract import compiler_major, no_emit_exit
+        _ref_major = compiler_major(reference[-1])
+        is_no_emit = bool(overrides.get("noEmit")) or ("--noEmit" in flags)
+        is_list_only = "--listFilesOnly" in flags
+        # Classic TypeScript 5.x and home-tsc (#956) anchor TS5052/TS5069 at
+        # both conflicting config keys; TypeScript 7.x anchors only the first.
+        dual_anchor = (
+            expected_codes in ([5069], [5052])
+            and (
+                (expected_codes == [5069] and overrides.get("declaration") is False)
+                or (expected_codes == [5052] and overrides.get("checkJs") is True and overrides.get("allowJs") is False)
+            )
+        )
         observations = []
         for engine, compiler in (("reference", reference), ("home", home)):
             directory = setup(name, engine, overrides, source, javascript)
             result = invoke(compiler, directory, ["-p", "tsconfig.json", "--pretty", "false"] + flags)
-            assert diagnostics(result["stdout"]) == expected_codes, result
+            want_codes = (
+                expected_codes * 2
+                if dual_anchor and (engine == "home" or (_ref_major is not None and _ref_major < 7))
+                else expected_codes
+            )
+            assert diagnostics(result["stdout"]) == want_codes, (engine, want_codes, result)
             assert result["artifacts"] == sorted(expected), result
             assert result["stderr"] == "", result
             result["diagnostic_headers"] = [
@@ -105,10 +127,25 @@ def main() -> None:
                 assert "answer: number" in dts.read_text(), dts.read_text()
             if javascript:
                 assert (directory / "index.js").read_text() == source
-        assert observations[0]["diagnostic_headers"] == observations[1]["diagnostic_headers"], observations
-        assert observations[0]["exit"] == observations[1]["exit"], observations
-        expected_status = expected_exit if expected_exit is not None else (2 if expected_codes and expected else 1 if expected_codes else 0)
-        assert observations[0]["exit"] == expected_status, observations
+        if dual_anchor and _ref_major is not None and _ref_major >= 7:
+            assert observations[0]["diagnostic_headers"] == observations[1]["diagnostic_headers"][:1], observations
+        else:
+            assert observations[0]["diagnostic_headers"] == observations[1]["diagnostic_headers"], observations
+        for eng, obs in (("reference", observations[0]), ("home", observations[1])):
+            if expected_exit is not None:
+                if is_no_emit and not is_list_only and expected_codes and expected_exit == 1:
+                    want = no_emit_exit(eng, True, ref_major=_ref_major)
+                else:
+                    want = expected_exit
+            elif expected_codes and expected:
+                want = 2
+            elif expected_codes and is_no_emit and not is_list_only:
+                want = no_emit_exit(eng, True, ref_major=_ref_major)
+            elif expected_codes:
+                want = 1
+            else:
+                want = 0
+            assert obs["exit"] == want, (eng, want, observations)
 
     try:
         compare("config-only", {}, [], ["types/index.d.ts"])

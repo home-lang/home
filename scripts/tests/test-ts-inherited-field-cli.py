@@ -71,8 +71,14 @@ def main() -> None:
                          'unchanged':inputs=={p.name:digest(p) for p in d.iterdir() if p.is_file()}}
                     observations.append(row)
                     report['observations'].append(row)
+                import sys as _sys
+                _tdir = str(Path(__file__).resolve().parent)
+                if _tdir not in _sys.path:
+                    _sys.path.insert(0, _tdir)
+                from _ts_exit_contract import compiler_major, no_emit_exit
+                _ref_major = compiler_major(compilers['reference'])
                 code={'valid':None,'wrong-type':2322,'outside-protected':2445}[variant]
-                passed=(all(row['unchanged'] and row['exit']==int(code is not None) and
+                passed=(all(row['unchanged'] and row['exit']==no_emit_exit(row['engine'], code is not None, ref_major=_ref_major) and
                             len(row['diagnostics'])==int(code is not None) and
                             all(diag[3]==code for diag in row['diagnostics']) for row in observations)
                         and observations[0]['diagnostics']==observations[1]['diagnostics'])

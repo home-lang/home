@@ -56,7 +56,14 @@ def main() -> None:
                     reference_graphs[graph_key] = library_hashes
                 same_libraries = library_hashes == reference_graphs[graph_key]
                 unchanged_libraries = all(digest(Path(p)) == h for p, h in library_hashes.items())
-                passed = (run.returncode == int(negative) and codes == (['2322'] if negative else [])
+                import sys as _sys
+                _tdir = str(Path(__file__).resolve().parent)
+                if _tdir not in _sys.path:
+                    _sys.path.insert(0, _tdir)
+                from _ts_exit_contract import compiler_major, no_emit_exit
+                _ref_major = compiler_major(reference)
+                _eng = 'reference' if engine == 'native' else engine
+                passed = (run.returncode == no_emit_exit(_eng, bool(negative), ref_major=_ref_major) and codes == (['2322'] if negative else [])
                           and graph.returncode == 0 and len(dom) == 1 and same_libraries and unchanged_libraries
                           and hashes == {str(p.relative_to(directory)): digest(p) for p in paths})
                 summary['observations'].append(dict(case=case, passed=passed, exit=run.returncode, stdout=run.stdout, stderr=run.stderr, graph=graph_files, graph_stderr=graph.stderr, input_hashes=hashes, library_hashes=library_hashes, same_libraries=same_libraries))

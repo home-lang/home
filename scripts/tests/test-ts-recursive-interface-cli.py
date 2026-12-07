@@ -242,7 +242,13 @@ def main() -> None:
                     )
                 )
                 outputs = {p.name: digest(p) for p in directory.iterdir() if p.is_file()}
-                passed = (status == (1 if planted else 0)
+                import sys as _sys
+                _tdir = str(Path(__file__).resolve().parent)
+                if _tdir not in _sys.path:
+                    _sys.path.insert(0, _tdir)
+                from _ts_exit_contract import compiler_major, no_emit_exit
+                _ref_major = compiler_major(args.reference.resolve())
+                passed = (status == no_emit_exit(engine, bool(planted), ref_major=_ref_major)
                           and diagnostics == expected and inputs == outputs
                           and len(re.findall(r"error TS\d+:", output)) == len(expected))
                 observations.append({
