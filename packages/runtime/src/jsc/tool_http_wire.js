@@ -287,6 +287,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._headers = new Map(); // lower -> { name, value }
       this._trailers = [];
       this.headersSent = false;
+      this._headSentToSocket = false;
+      this._corked = 0;
       this.sendDate = true;
       this.chunkedEncoding = false;
       this.shouldKeepAlive = true;
@@ -298,12 +300,44 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     get writable() { return !this.destroyed && !this.writableEnded; }
+    get writableCorked() { return this._corked; }
+
+    cork() {
+      this._corked++;
+      if (this.socket && typeof this.socket.cork === 'function') this.socket.cork();
+    }
+
+    uncork() {
+      if (this._corked > 0) this._corked--;
+      if (this.socket && typeof this.socket.uncork === 'function') this.socket.uncork();
+    }
 
     setHeader(name, value) {
       if (this.headersSent) throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot set headers after they are sent to the client');
       validateHeaderName(name);
       validateHeaderValue(name, value);
-      this._headers.set(name.toLowerCase(), { name, value: Array.isArray(value) ? value.map(String) : String(value) });
+      const lower = name.toLowerCase();
+      this._headers.set(lower, { name, value: Array.isArray(value) ? value.map(String) : String(value) });
+      return this;
+    }
+
+    setHeaders(headers) {
+      if (this.headersSent) throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot set headers after they are sent to the client');
+      const isHeaders = typeof globalThis.Headers === 'function' && headers instanceof globalThis.Headers;
+      const isMap = headers instanceof Map;
+      if (!isHeaders && !isMap) {
+        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "headers" argument must be an instance of Headers or Map.', TypeError);
+      }
+      if (isHeaders && typeof headers.getSetCookie === 'function') {
+        const cookies = headers.getSetCookie();
+        if (cookies && cookies.length > 0) {
+          this.setHeader('set-cookie', cookies.length === 1 ? cookies[0] : cookies);
+        }
+      }
+      for (const [k, v] of headers.entries()) {
+        if (isHeaders && String(k).toLowerCase() === 'set-cookie') continue;
+        this.setHeader(k, v);
+      }
       return this;
     }
 
@@ -409,14 +443,30 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     writeHead(statusCode, statusMessage, headers) {
       if (this.headersSent) throw makeErr('ERR_HTTP_HEADERS_SENT', 'Cannot write headers after they are sent to the client');
-      const code = Number(statusCode);
+      let code = NaN;
+      if (typeof statusCode === 'number') {
+        code = statusCode;
+      } else if (typeof statusCode === 'string' && /^\d+$/.test(statusCode.trim())) {
+        code = Number(statusCode.trim());
+      }
       if (!Number.isInteger(code) || code < 100 || code > 999) {
-        throw makeErr('ERR_HTTP_INVALID_STATUS_CODE', `Invalid status code: ${statusCode}`, RangeError);
+        const disp = typeof statusCode === 'string'
+          ? statusCode
+          : (typeof statusCode === 'object' && statusCode !== null
+            ? (Array.isArray(statusCode) ? '[]' : (typeof globalThis.__home_util_inspect === 'function' ? globalThis.__home_util_inspect(statusCode) : String(statusCode)))
+            : String(statusCode));
+        throw makeErr('ERR_HTTP_INVALID_STATUS_CODE', `Invalid status code: ${disp}`, RangeError);
       }
       this.statusCode = code;
       if (typeof statusMessage === 'string') {
+        if (/[^\t\x20-\x7e\x80-\xff]/.test(statusMessage)) {
+          throw makeErr('ERR_INVALID_CHAR', 'Invalid character in statusMessage', TypeError);
+        }
         this.statusMessage = statusMessage;
       } else {
+        if (typeof this.statusMessage === 'string' && /[^\t\x20-\x7e\x80-\xff]/.test(this.statusMessage)) {
+          throw makeErr('ERR_INVALID_CHAR', 'Invalid character in statusMessage', TypeError);
+        }
         headers = statusMessage;
       }
       if (Array.isArray(headers)) {
@@ -428,6 +478,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           if (v !== undefined) this.setHeader(k, v);
         }
       }
+      this.headersSent = true;
       return this;
     }
 
@@ -439,9 +490,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     _sendHead(knownLength) {
-      if (this.headersSent) return;
-      this.headersSent = true;
+      if (this._headSentToSocket) return;
       const msg = this.statusMessage !== undefined ? this.statusMessage : (STATUS_CODES[this.statusCode] || 'unknown');
+      if (typeof msg === 'string' && /[^\t\x20-\x7e\x80-\xff]/.test(msg)) {
+        throw makeErr('ERR_INVALID_CHAR', 'Invalid character in statusMessage', TypeError);
+      }
+      this._headSentToSocket = true;
+      this.headersSent = true;
       if (this.sendDate && !this.hasHeader('date')) {
         this._headers.set('date', { name: 'Date', value: new Date().toUTCString() });
       }
@@ -490,13 +545,19 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
     write(chunk, encoding, cb) {
       if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (chunk === null) {
+        throw makeErr('ERR_STREAM_NULL_VALUES', 'May not write null values to stream', TypeError);
+      }
+      if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
+        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
+      }
       if (this.writableEnded) {
         const err = makeErr('ERR_STREAM_WRITE_AFTER_END', 'write after end');
         if (typeof cb === 'function') queueMicrotask(() => cb(err));
         else queueMicrotask(() => this.emit('error', err));
         return false;
       }
-      if (!this.headersSent) this._sendHead(undefined);
+      if (!this._headSentToSocket) this._sendHead(undefined);
       if (!this._hasBody()) {
         if (typeof cb === 'function') queueMicrotask(() => cb(null));
         return true;
@@ -521,12 +582,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     end(chunk, encoding, cb) {
       if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (chunk !== undefined && chunk !== null && typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
+        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
+      }
       if (typeof cb === 'function') this.once('finish', cb);
       if (this.writableEnded) return this;
       this.writableEnded = true;
 
       const buf = (chunk !== undefined && chunk !== null) ? toBuf(chunk, encoding) : null;
-      if (!this.headersSent) {
+      if (!this._headSentToSocket) {
         this._sendHead(buf ? buf.byteLength : 0);
       }
       if (this._hasBody() && this.socket && !this.socket.destroyed) {
@@ -668,6 +732,8 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     };
   }
 
+  const kConnectionsCheckingInterval = Symbol.for('http.server.connectionsCheckingInterval');
+
   // ---- HttpServer extends net.Server ----
   class HttpServerImpl extends net.Server {
     constructor(options, requestListener) {
@@ -679,12 +745,18 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         opts = options;
       }
       super(opts);
+      if (opts.captureRejections !== undefined) this._captureRejections = Boolean(opts.captureRejections);
       this.maxHeadersCount = null;
       this.timeout = 0;
       this.keepAliveTimeout = 5000;
       this.headersTimeout = 60000;
       this.requestTimeout = 300000;
       this.maxRequestsPerSocket = 0;
+      this[kConnectionsCheckingInterval] = { _destroyed: false };
+      this.on('listening', () => {
+        if (this[kConnectionsCheckingInterval]) this[kConnectionsCheckingInterval]._destroyed = true;
+        this[kConnectionsCheckingInterval] = { _destroyed: false };
+      });
       this._idleSockets = new Set();
       this._allSockets = new Set();
       this._IncomingMessage = opts.IncomingMessage || IncomingMessage;
@@ -711,8 +783,24 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
     }
 
     close(cb) {
+      if (this[kConnectionsCheckingInterval]) this[kConnectionsCheckingInterval]._destroyed = true;
       this.closeIdleConnections();
       return super.close(cb);
+    }
+
+    [Symbol.for('nodejs.rejection')](err, event, req, res) {
+      if (event === 'request' && res) {
+        if (!res.headersSent && !res.writableEnded) {
+          for (const k of res.getHeaderNames()) res.removeHeader(k);
+          res.statusCode = 500;
+          res.statusMessage = undefined;
+          res.end('Internal Server Error');
+        } else if (res.socket && !res.socket.destroyed) {
+          res.socket.destroy();
+        }
+        return;
+      }
+      this.emit('error', err);
     }
 
     _handleConnection(socket) {
@@ -1362,6 +1450,10 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           const parsed = parseHeaderLines(lines.slice(1));
           if (!parsed) {
             this.destroy(makeErr('HPE_INVALID_HEADER_TOKEN', 'Parse Error: Invalid header'));
+            return;
+          }
+          if (parsed.headersDistinct['content-length'] && parsed.headersDistinct['content-length'].length > 1) {
+            this.destroy(makeErr('HPE_UNEXPECTED_CONTENT_LENGTH', 'Parse Error: Unexpected Content-Length'));
             return;
           }
 

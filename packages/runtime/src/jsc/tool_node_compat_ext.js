@@ -7641,5 +7641,224 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // ---- 25. Batch 25: HttpServer asyncDispose, diagnostics_channel bindStore/runStores, v8.getHeapSnapshot, timers Symbol.dispose, PerformanceObserver ----
+  // 25a. http.Server [Symbol.asyncDispose] & _http_server.kConnectionsCheckingInterval
+  if (builtins.http && builtins.http.Server) {
+    const kConnInterval = Symbol.for('http.server.connectionsCheckingInterval');
+    if (typeof Symbol.asyncDispose === 'symbol' && typeof builtins.http.Server.prototype[Symbol.asyncDispose] !== 'function') {
+      builtins.http.Server.prototype[Symbol.asyncDispose] = function asyncDispose() {
+        return new Promise((resolve, reject) => {
+          this.close((err) => err ? reject(err) : resolve());
+        });
+      };
+    }
+    const httpServerInternal = Object.assign(builtins._http_server || {}, {
+      Server: builtins.http.Server,
+      ServerResponse: builtins.http.ServerResponse,
+      STATUS_CODES: builtins.http.STATUS_CODES,
+      kConnectionsCheckingInterval: kConnInterval,
+    });
+    builtins._http_server = builtins['node:_http_server'] = httpServerInternal;
+  }
+
+  // 25b. diagnostics_channel Channel.prototype.bindStore / unbindStore / runStores
+  if (builtins.diagnostics_channel && builtins.diagnostics_channel.Channel) {
+    const dcMod = builtins.diagnostics_channel;
+    const ChannelProto = dcMod.Channel.prototype;
+    if (typeof ChannelProto.bindStore !== 'function') {
+      ChannelProto.bindStore = function bindStore(store, transform) {
+        if (!this._stores) this._stores = new Map();
+        this._stores.set(store, typeof transform === 'function' ? transform : (ctx) => ctx);
+      };
+    }
+    if (typeof ChannelProto.unbindStore !== 'function') {
+      ChannelProto.unbindStore = function unbindStore(store) {
+        if (!this._stores) return false;
+        return this._stores.delete(store);
+      };
+    }
+    if (typeof ChannelProto.runStores !== 'function') {
+      ChannelProto.runStores = function runStores(context, fn, thisArg, ...args) {
+        const dispatchError = (err) => {
+          const proc = globalThis.process;
+          const emitErr = () => {
+            if (proc && typeof proc.listenerCount === 'function' && proc.listenerCount('uncaughtException') > 0) {
+              proc.emit('uncaughtException', err);
+            } else {
+              throw err;
+            }
+          };
+          if (proc && typeof proc.nextTick === 'function') proc.nextTick(emitErr);
+          else queueMicrotask(emitErr);
+        };
+        if (!this._stores || this._stores.size === 0) {
+          if (typeof this.publish === 'function') this.publish(context);
+          return fn.apply(thisArg, args);
+        }
+        const entries = Array.from(this._stores.entries());
+        const runAt = (idx) => {
+          if (idx >= entries.length) {
+            if (typeof this.publish === 'function') this.publish(context);
+            return fn.apply(thisArg, args);
+          }
+          const [store, transform] = entries[idx];
+          let val;
+          try {
+            val = transform(context);
+          } catch (err) {
+            dispatchError(err);
+            return runAt(idx + 1);
+          }
+          return store.run(val, () => runAt(idx + 1));
+        };
+        return runAt(0);
+      };
+    }
+    const origHasSubscribersDesc = Object.getOwnPropertyDescriptor(ChannelProto, 'hasSubscribers');
+    if (origHasSubscribersDesc && typeof origHasSubscribersDesc.get === 'function') {
+      Object.defineProperty(ChannelProto, 'hasSubscribers', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          if (this._stores && this._stores.size > 0) return true;
+          return origHasSubscribersDesc.get.call(this);
+        },
+      });
+    }
+  }
+
+  // 25c. v8.getHeapSnapshot & v8.writeHeapSnapshot
+  if (builtins.v8) {
+    const v8Mod = builtins.v8;
+    const minimalHeapSnapshot = () => JSON.stringify({
+      snapshot: {
+        meta: {
+          node_fields: ['type', 'name', 'id', 'self_size', 'edge_count', 'trace_node_id', 'detachedness'],
+          node_types: [['hidden', 'array', 'string', 'object', 'code', 'closure', 'regexp', 'number', 'native', 'synthetic', 'concatenated string', 'sliced string', 'symbol', 'bigint'], 'string', 'number', 'number', 'number', 'number', 'number'],
+          edge_fields: ['type', 'name_or_index', 'to_node'],
+          edge_types: [['context', 'element', 'property', 'internal', 'hidden', 'shortcut', 'weak'], 'string_or_number', 'node'],
+          trace_function_info_fields: ['function_id', 'name', 'script_name', 'script_id', 'line', 'column'],
+          trace_node_fields: ['id', 'function_info_index', 'count', 'size', 'children'],
+          sample_fields: ['timestamp_us', 'last_assigned_id'],
+          location_fields: ['object_index', 'script_id', 'line', 'column'],
+        },
+        node_count: 1,
+        edge_count: 0,
+        trace_function_count: 0,
+      },
+      nodes: [9, 0, 1, 0, 0, 0, 0],
+      edges: [],
+      trace_function_infos: [],
+      trace_tree: [],
+      samples: [],
+      locations: [],
+      strings: [''],
+    });
+    if (typeof v8Mod.getHeapSnapshot !== 'function') {
+      v8Mod.getHeapSnapshot = function getHeapSnapshot(_options) {
+        const data = Buffer.from(minimalHeapSnapshot(), 'utf8');
+        let sent = false;
+        return new Readable({
+          read() {
+            if (!sent) {
+              sent = true;
+              this.push(data);
+            }
+            this.push(null);
+          },
+        });
+      };
+    }
+    if (typeof v8Mod.writeHeapSnapshot !== 'function') {
+      v8Mod.writeHeapSnapshot = function writeHeapSnapshot(filename) {
+        const target = filename || `Heap.${Date.now()}.${globalThis.process ? globalThis.process.pid : 0}.heapsnapshot`;
+        if (builtins.fs && typeof builtins.fs.writeFileSync === 'function') {
+          builtins.fs.writeFileSync(target, minimalHeapSnapshot(), 'utf8');
+        }
+        return target;
+      };
+    }
+  }
+
+  // 25d. Timers [Symbol.dispose] on setTimeout / setInterval / setImmediate handles
+  if (typeof Symbol.dispose === 'symbol' && typeof globalThis.setTimeout === 'function') {
+    const attachDispose = (handle, clearFn) => {
+      if (handle && typeof handle === 'object') {
+        if (handle._destroyed === undefined) handle._destroyed = false;
+        const origDisp = handle[Symbol.dispose];
+        handle[Symbol.dispose] = function() {
+          this._destroyed = true;
+          if (typeof origDisp === 'function') origDisp.call(this);
+          else clearFn(this);
+        };
+      }
+      return handle;
+    };
+    const origCT = globalThis.clearTimeout;
+    const origCI = globalThis.clearInterval;
+    const origCIm = globalThis.clearImmediate;
+    if (typeof origCT === 'function') {
+      const wrappedCT = function clearTimeout(h) { if (h && typeof h === 'object') h._destroyed = true; return origCT.apply(this, arguments); };
+      globalThis.clearTimeout = wrappedCT;
+      if (builtins.timers) builtins.timers.clearTimeout = wrappedCT;
+    }
+    if (typeof origCI === 'function') {
+      const wrappedCI = function clearInterval(h) { if (h && typeof h === 'object') h._destroyed = true; return origCI.apply(this, arguments); };
+      globalThis.clearInterval = wrappedCI;
+      if (builtins.timers) builtins.timers.clearInterval = wrappedCI;
+    }
+    if (typeof origCIm === 'function') {
+      const wrappedCIm = function clearImmediate(h) { if (h && typeof h === 'object') h._destroyed = true; return origCIm.apply(this, arguments); };
+      globalThis.clearImmediate = wrappedCIm;
+      if (builtins.timers) builtins.timers.clearImmediate = wrappedCIm;
+    }
+    const origST = globalThis.setTimeout;
+    const origSI = globalThis.setInterval;
+    const origSIm = globalThis.setImmediate;
+    const wrappedST = function setTimeout(...args) { return attachDispose(origST.apply(this, args), globalThis.clearTimeout); };
+    const wrappedSI = function setInterval(...args) { return attachDispose(origSI.apply(this, args), globalThis.clearInterval); };
+    const wrappedSIm = function setImmediate(...args) { return attachDispose(origSIm.apply(this, args), globalThis.clearImmediate); };
+    if (origST[Symbol.for('nodejs.util.promisify.custom')]) {
+      wrappedST[Symbol.for('nodejs.util.promisify.custom')] = origST[Symbol.for('nodejs.util.promisify.custom')];
+    }
+    if (origSIm && origSIm[Symbol.for('nodejs.util.promisify.custom')]) {
+      wrappedSIm[Symbol.for('nodejs.util.promisify.custom')] = origSIm[Symbol.for('nodejs.util.promisify.custom')];
+    }
+    globalThis.setTimeout = wrappedST;
+    globalThis.setInterval = wrappedSI;
+    if (typeof origSIm === 'function') globalThis.setImmediate = wrappedSIm;
+    if (builtins.timers) {
+      builtins.timers.setTimeout = wrappedST;
+      builtins.timers.setInterval = wrappedSI;
+      if (typeof origSIm === 'function') builtins.timers.setImmediate = wrappedSIm;
+    }
+  }
+
+  // 25e. PerformanceObserver on globalThis and perf_hooks
+  if (typeof globalThis.PerformanceObserver !== 'function') {
+    class PerformanceObserver {
+      constructor(callback) {
+        if (typeof callback !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        this._cb = callback;
+        this._connected = false;
+      }
+      observe(options) {
+        if (!options || typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        this._connected = true;
+      }
+      disconnect() { this._connected = false; }
+      takeRecords() { return []; }
+      static get supportedEntryTypes() { return Object.freeze(['dns', 'function', 'gc', 'http', 'http2', 'mark', 'measure', 'net', 'node', 'resource']); }
+    }
+    globalThis.PerformanceObserver = PerformanceObserver;
+    if (builtins.perf_hooks) builtins.perf_hooks.PerformanceObserver = PerformanceObserver;
+  } else if (builtins.perf_hooks && typeof builtins.perf_hooks.PerformanceObserver !== 'function') {
+    builtins.perf_hooks.PerformanceObserver = globalThis.PerformanceObserver;
+  }
+
   // Done.
 };

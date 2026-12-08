@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-08 01:10 UTC",
-  "git_sha": "a42cebb31",
+  "generated_at": "2026-12-08 01:37 UTC",
+  "git_sha": "b1df039c1",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -284,7 +284,7 @@
       "failed": 339,
       "pass_rate_pct": 16.91,
       "coverage_pct": 16.12,
-      "elapsed_sec": 166.2,
+      "elapsed_sec": 331.7,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -764,7 +764,7 @@
       "failed": 131,
       "pass_rate_pct": 9.03,
       "coverage_pct": 8.61,
-      "elapsed_sec": 98.2,
+      "elapsed_sec": 198.2,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -949,11 +949,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
           "count": 1
         },
         {
@@ -996,7 +996,7 @@
       "failed": 200,
       "pass_rate_pct": 19.35,
       "coverage_pct": 18.11,
-      "elapsed_sec": 55.6,
+      "elapsed_sec": 112.4,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 846,
+      "passed": 865,
       "skipped": 693,
-      "failed": 1279,
-      "pass_rate_pct": 39.81,
-      "coverage_pct": 30.02,
-      "elapsed_sec": 513.9,
+      "failed": 1260,
+      "pass_rate_pct": 40.7,
+      "coverage_pct": 30.7,
+      "elapsed_sec": 1005.3,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1599,12 +1599,12 @@
           "coverage_pct": 63.6
         },
         "diagnostics_channel": {
-          "passed": 8,
+          "passed": 9,
           "skipped": 18,
-          "failed": 9,
+          "failed": 8,
           "total": 35,
-          "pass_rate_pct": 47.1,
-          "coverage_pct": 22.9
+          "pass_rate_pct": 52.9,
+          "coverage_pct": 25.7
         },
         "dns": {
           "passed": 7,
@@ -1735,12 +1735,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 116,
+          "passed": 119,
           "skipped": 9,
-          "failed": 203,
+          "failed": 200,
           "total": 328,
-          "pass_rate_pct": 36.4,
-          "coverage_pct": 35.4
+          "pass_rate_pct": 37.3,
+          "coverage_pct": 36.3
         },
         "global": {
           "passed": 1,
@@ -1759,12 +1759,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 144,
+          "passed": 155,
           "skipped": 9,
-          "failed": 204,
+          "failed": 193,
           "total": 357,
-          "pass_rate_pct": 41.4,
-          "coverage_pct": 40.3
+          "pass_rate_pct": 44.5,
+          "coverage_pct": 43.4
         },
         "http2": {
           "passed": 0,
@@ -1943,12 +1943,12 @@
           "coverage_pct": 100.0
         },
         "perf": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "perf_hooks": {
           "passed": 0,
@@ -1959,12 +1959,12 @@
           "coverage_pct": 0.0
         },
         "performanceobserver": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "permission": {
           "passed": 1,
@@ -2207,12 +2207,12 @@
           "coverage_pct": 57.1
         },
         "timers": {
-          "passed": 36,
+          "passed": 37,
           "skipped": 2,
-          "failed": 18,
+          "failed": 17,
           "total": 56,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 64.3
+          "pass_rate_pct": 68.5,
+          "coverage_pct": 66.1
         },
         "tls": {
           "passed": 2,
@@ -2263,12 +2263,12 @@
           "coverage_pct": 22.7
         },
         "v8": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 5,
-          "pass_rate_pct": 60.0,
-          "coverage_pct": 60.0
+          "pass_rate_pct": 80.0,
+          "coverage_pct": 80.0
         },
         "vm": {
           "passed": 24,
@@ -2346,11 +2346,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 187
+          "count": 178
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 139
+          "count": 140
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
@@ -2362,7 +2362,7 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 102
+          "count": 101
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
@@ -2370,7 +2370,7 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 25
+          "count": 26
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -2409,15 +2409,15 @@
           "count": 6
         },
         {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
+          "count": 6
+        },
+        {
           "error": "home-tool (zig-js): Error: Home cp supports regular files and directories; source kind sym_link is not implemented",
           "count": 6
         },
         {
           "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
-          "count": 5
-        },
-        {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
           "count": 5
         },
         {
@@ -2436,7 +2436,7 @@
       "failed": 18,
       "pass_rate_pct": 45.45,
       "coverage_pct": 30.0,
-      "elapsed_sec": 14.7,
+      "elapsed_sec": 25.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2589,11 +2589,11 @@
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "error": "home-tool (zig-js): Error: Failed to spawn process: <path>",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: Failed to spawn process: <path>",
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
           "count": 1
         },
         {
@@ -2609,15 +2609,15 @@
           "count": 1
         },
         {
+          "error": "SERVER 2>home-tool (zig-js): RangeError: evaluation step budget exceeded",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: TypeError: process.getActiveResourcesInfo is not a function. (In 'process.getActiveResources",
           "count": 1
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 1
-        },
-        {
-          "error": "SERVER 2>home-tool (zig-js): RangeError: evaluation step budget exceeded",
           "count": 1
         },
         {
