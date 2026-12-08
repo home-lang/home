@@ -2308,8 +2308,70 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         };
       }
       globalThis.Bun.file = function bunFileCompat(path, opts) {
+        if (typeof path === 'number' && builtins.fs) {
+          const fd = path;
+          const fsApi = builtins.fs;
+          const customType = (opts && typeof opts === 'object' && typeof opts.type === 'string') ? opts.type : 'application/octet-stream';
+          const readAllFd = () => {
+            const chunks = [];
+            let total = 0;
+            const bufSize = 16384;
+            while (true) {
+              const chunk = Buffer.alloc(bufSize);
+              const n = fsApi.readSync(fd, chunk, 0, bufSize, null);
+              if (!n || n <= 0) break;
+              chunks.push(n === bufSize ? chunk : Buffer.from(chunk.subarray(0, n)));
+              total += n;
+            }
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+            return out;
+          };
+          const fdFile = {
+            get size() {
+              try { return Number(fsApi.fstatSync(fd).size) || 0; } catch { return 0; }
+            },
+            type: customType,
+            name: '',
+            async exists() {
+              try { fsApi.fstatSync(fd); return true; } catch { return false; }
+            },
+            async bytes() { return readAllFd(); },
+            async arrayBuffer() {
+              const b = readAllFd();
+              return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+            },
+            async text() {
+              return Buffer.from(readAllFd()).toString('utf8');
+            },
+            async json() {
+              return JSON.parse(await this.text());
+            },
+            slice(start = 0, end = undefined, type = '') {
+              return makeSlicedBlob(fdFile, start, end, type);
+            },
+            stream() {
+              return new globalThis.ReadableStream({
+                async start(c) {
+                  const b = readAllFd();
+                  if (b.byteLength > 0) c.enqueue(b);
+                  c.close();
+                },
+              });
+            },
+            async stat() { return fsApi.fstatSync(fd); },
+          };
+          return fdFile;
+        }
         const f = origBunFile(path, opts);
         if (f && typeof f === 'object') {
+          if (opts && typeof opts === 'object' && typeof opts.type === 'string') {
+            try { Object.defineProperty(f, 'type', { value: opts.type, configurable: true, enumerable: true, writable: true }); } catch {}
+          } else if (typeof f.type === 'string' && f.type.includes('; charset=')) {
+            const normalized = f.type.replace('; charset=', ';charset=');
+            try { Object.defineProperty(f, 'type', { value: normalized, configurable: true, enumerable: true, writable: true }); } catch {}
+          }
           if (typeof f.slice !== 'function') {
             f.slice = function slice(start = 0, end = undefined, type = '') {
               return makeSlicedBlob(f, start, end, type);
@@ -5428,6 +5490,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (typeof handle.close === 'function' && !handle.__home_close_wrapped) {
             const origClose = handle.close.bind(handle);
             handle.__home_close_wrapped = true;
+            const resolvedOpenPath = (filePath && typeof filePath === 'object' && filePath.protocol === 'file:')
+              ? (builtins.url && typeof builtins.url.fileURLToPath === 'function' ? builtins.url.fileURLToPath(filePath) : filePath.pathname)
+              : (Buffer.isBuffer(filePath) ? filePath.toString('utf8') : String(filePath));
+            const assertOpenHandle = (sc) => {
+              if (handle._homeClosed || handle.fd < 0) {
+                const e = new Error(`EBADF: bad file descriptor, ${sc}`);
+                e.code = 'EBADF';
+                e.syscall = sc;
+                e.errno = -9;
+                throw e;
+              }
+            };
             handle.close = async function close() {
               if (handle._homeClosed) return;
               handle._homeClosed = true;
@@ -5438,17 +5512,127 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (typeof handle.emit === 'function') handle.emit('close');
               return r;
             };
-            for (const [mName, sc] of [['stat', 'fstat'], ['read', 'read'], ['write', 'write'], ['readFile', 'read'], ['writeFile', 'write'], ['truncate', 'ftruncate'], ['sync', 'fsync'], ['datasync', 'fdatasync'], ['chmod', 'fchmod'], ['chown', 'fchown'], ['utimes', 'futime']]) {
+            if (typeof Symbol.asyncDispose === 'symbol' && typeof handle[Symbol.asyncDispose] !== 'function') {
+              handle[Symbol.asyncDispose] = async function() { await handle.close(); };
+            }
+            if (typeof handle.chmod !== 'function') {
+              handle.chmod = async function chmod(m) {
+                assertOpenHandle('fchmod');
+                if (typeof fsMod.chmodSync === 'function') fsMod.chmodSync(resolvedOpenPath, m);
+                else if (typeof fsMod.fchmodSync === 'function') fsMod.fchmodSync(handle.fd, m);
+              };
+            }
+            handle.readFile = async function readFile(options) {
+              assertOpenHandle('read');
+              const enc = typeof options === 'string' ? options : (options && typeof options === 'object' ? options.encoding : null);
+              const chunks = [];
+              let total = 0;
+              const bufSize = 16384;
+              while (true) {
+                const chunk = Buffer.alloc(bufSize);
+                const n = fsMod.readSync(handle.fd, chunk, 0, bufSize, null);
+                if (!n || n <= 0) break;
+                chunks.push(n === bufSize ? chunk : Buffer.from(chunk.subarray(0, n)));
+                total += n;
+              }
+              const out = Buffer.concat(chunks, total);
+              return enc ? out.toString(enc) : out;
+            };
+            if (typeof handle.writeFile !== 'function') {
+              handle.writeFile = async function writeFile(data, options) {
+                assertOpenHandle('write');
+                const signal = options && typeof options === 'object' ? options.signal : null;
+                const checkAbort = () => {
+                  if (signal && signal.aborted) {
+                    const err = new Error('The operation was aborted');
+                    err.name = 'AbortError';
+                    err.code = 'ABORT_ERR';
+                    throw err;
+                  }
+                };
+                checkAbort();
+                const enc = typeof options === 'string' ? options : (options && typeof options === 'object' && options.encoding ? options.encoding : 'utf8');
+                const writeBuf = (chunk) => {
+                  checkAbort();
+                  const b = typeof chunk === 'string'
+                    ? Buffer.from(chunk, enc)
+                    : (Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : null));
+                  if (!b) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+                  let written = 0;
+                  while (written < b.byteLength) {
+                    checkAbort();
+                    const n = fsMod.writeSync(handle.fd, b, written, b.byteLength - written, null);
+                    if (!n || n <= 0) break;
+                    written += n;
+                  }
+                };
+                if (typeof data === 'string' || ArrayBuffer.isView(data)) {
+                  // Yield a tick for large buffers so nextTick aborts can trigger
+                  if (data.length > 65536 && signal) {
+                    await new Promise(r => queueMicrotask(r));
+                    checkAbort();
+                  }
+                  writeBuf(data);
+                } else if (data && typeof data[Symbol.asyncIterator] === 'function') {
+                  for await (const part of data) writeBuf(part);
+                } else if (data && typeof data[Symbol.iterator] === 'function') {
+                  for (const part of data) writeBuf(part);
+                } else {
+                  throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+                }
+              };
+            }
+            if (typeof handle.appendFile !== 'function') {
+              handle.appendFile = async function appendFile(data, options) {
+                return handle.writeFile(data, options);
+              };
+            }
+            if (typeof handle.readv !== 'function') {
+              handle.readv = async function readv(buffers, position = null) {
+                assertOpenHandle('readv');
+                if (!Array.isArray(buffers)) {
+                  throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+                }
+                let totalRead = 0;
+                let pos = (typeof position === 'number') ? position : null;
+                for (const buf of buffers) {
+                  if (!ArrayBuffer.isView(buf)) {
+                    throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must contain ArrayBufferView instances.', TypeError);
+                  }
+                  if (buf.byteLength === 0) continue;
+                  const n = fsMod.readSync(handle.fd, buf, 0, buf.byteLength, pos);
+                  totalRead += n;
+                  if (pos !== null) pos += n;
+                  if (n < buf.byteLength) break;
+                }
+                return { bytesRead: totalRead, buffers };
+              };
+            }
+            if (typeof handle.writev !== 'function') {
+              handle.writev = async function writev(buffers, position = null) {
+                assertOpenHandle('writev');
+                if (!Array.isArray(buffers)) {
+                  throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+                }
+                let totalWritten = 0;
+                let pos = (typeof position === 'number') ? position : null;
+                for (const buf of buffers) {
+                  if (!ArrayBuffer.isView(buf)) {
+                    throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must contain ArrayBufferView instances.', TypeError);
+                  }
+                  if (buf.byteLength === 0) continue;
+                  const n = fsMod.writeSync(handle.fd, buf, 0, buf.byteLength, pos);
+                  totalWritten += n;
+                  if (pos !== null) pos += n;
+                }
+                return { bytesWritten: totalWritten, buffers };
+              };
+            }
+            for (const [mName, sc] of [['stat', 'fstat'], ['read', 'read'], ['write', 'write'], ['truncate', 'ftruncate'], ['sync', 'fsync'], ['datasync', 'fdatasync'], ['chown', 'fchown'], ['utimes', 'futime']]) {
               if (typeof handle[mName] === 'function') {
                 const origFn = handle[mName].bind(handle);
                 handle[mName] = async function(...args) {
-                  if (handle._homeClosed || handle.fd < 0) {
-                    const e = new Error(`EBADF: bad file descriptor, ${sc}`);
-                    e.code = 'EBADF';
-                    e.syscall = sc;
-                    e.errno = -9;
-                    throw e;
-                  }
+                  assertOpenHandle(sc);
                   return origFn(...args);
                 };
               }
@@ -8637,6 +8821,259 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
   if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
     attachBodyConsumers(globalThis.ReadableStream.prototype);
+  }
+
+  // ---- 28. Batch 28: fs.promises.mkdtempDisposable, fs.read/write/exists promisify.custom, Bun.indexOfLine ----
+  if (builtins.fs) {
+    const fs28 = builtins.fs;
+    const customPromSym = Symbol.for('nodejs.util.promisify.custom');
+    if (typeof fs28.read === 'function' && !fs28.read[customPromSym]) {
+      fs28.read[customPromSym] = function readPromisified(fd, bufferOrOpts, offset, length, position) {
+        return new Promise((resolve, reject) => {
+          const cb = (err, bytesRead, buffer) => err ? reject(err) : resolve({ bytesRead, buffer });
+          if (arguments.length === 2) fs28.read(fd, bufferOrOpts, cb);
+          else fs28.read(fd, bufferOrOpts, offset, length, position, cb);
+        });
+      };
+    }
+    if (typeof fs28.write === 'function' && !fs28.write[customPromSym]) {
+      fs28.write[customPromSym] = function writePromisified(fd, buffer, offset, length, position) {
+        return new Promise((resolve, reject) => {
+          const cb = (err, bytesWritten, buf) => err ? reject(err) : resolve({ bytesWritten, buffer: buf });
+          if (arguments.length === 2) fs28.write(fd, buffer, cb);
+          else if (arguments.length === 3) fs28.write(fd, buffer, offset, cb);
+          else if (arguments.length === 4) fs28.write(fd, buffer, offset, length, cb);
+          else fs28.write(fd, buffer, offset, length, position, cb);
+        });
+      };
+    }
+    if (typeof fs28.exists === 'function' && !fs28.exists[customPromSym]) {
+      fs28.exists[customPromSym] = function existsPromisified(p) {
+        return new Promise((resolve) => fs28.exists(p, (res) => resolve(Boolean(res))));
+      };
+    }
+    if (fs28.promises && typeof fs28.promises.mkdtempDisposable !== 'function' && typeof fs28.mkdtempSync === 'function') {
+      const mkdtempDisposable = async function mkdtempDisposable(prefix, options) {
+        const created = fs28.mkdtempSync(prefix, options);
+        const absPath = builtins.path ? builtins.path.resolve(created) : created;
+        let removed = false;
+        const remove = async function remove() {
+          if (removed) return;
+          if (typeof fs28.rmSync === 'function') {
+            fs28.rmSync(absPath, { recursive: true, force: true });
+          } else if (typeof fs28.rmdirSync === 'function') {
+            fs28.rmdirSync(absPath);
+          }
+          removed = true;
+        };
+        const obj = { path: created, remove };
+        if (typeof Symbol.asyncDispose === 'symbol') {
+          obj[Symbol.asyncDispose] = async function() { await remove(); };
+        }
+        return obj;
+      };
+      fs28.promises.mkdtempDisposable = mkdtempDisposable;
+      if (builtins['fs/promises']) builtins['fs/promises'].mkdtempDisposable = mkdtempDisposable;
+      if (builtins['node:fs/promises']) builtins['node:fs/promises'].mkdtempDisposable = mkdtempDisposable;
+    }
+    // readv / readvSync / writev / writevSync + promisify.custom
+    const checkBuffersArr = (buffers) => {
+      if (!Array.isArray(buffers)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must be an instance of Array.', TypeError);
+      }
+      for (const b of buffers) {
+        if (!ArrayBuffer.isView(b)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffers" argument must contain ArrayBufferView instances.', TypeError);
+        }
+      }
+    };
+    const checkFd28 = (fd) => {
+      if (typeof fd !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+      if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. Received ${fd}`, RangeError);
+    };
+    fs28.readvSync = function readvSync(fd, buffers, position = null) {
+      checkFd28(fd);
+      checkBuffersArr(buffers);
+      let total = 0;
+      let pos = typeof position === 'number' ? position : null;
+      for (const buf of buffers) {
+        if (buf.byteLength === 0) continue;
+        const n = fs28.readSync(fd, buf, 0, buf.byteLength, pos);
+        total += n;
+        if (pos !== null) pos += n;
+        if (n < buf.byteLength) break;
+      }
+      return total;
+    };
+    fs28.readv = function readv(fd, buffers, position, cb) {
+      if (typeof position === 'function') { cb = position; position = null; }
+      checkFd28(fd);
+      checkBuffersArr(buffers);
+      if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      queueMicrotask(() => {
+        try {
+          const bytesRead = fs28.readvSync(fd, buffers, position);
+          cb(null, bytesRead, buffers);
+        } catch (err) {
+          cb(err);
+        }
+      });
+    };
+    fs28.readv[customPromSym] = function readvPromisified(fd, buffers, position = null) {
+      return new Promise((resolve, reject) => {
+        fs28.readv(fd, buffers, position, (err, bytesRead, bufs) => err ? reject(err) : resolve({ bytesRead, buffers: bufs }));
+      });
+    };
+    fs28.writevSync = function writevSync(fd, buffers, position = null) {
+      checkFd28(fd);
+      checkBuffersArr(buffers);
+      let total = 0;
+      let pos = typeof position === 'number' ? position : null;
+      for (const buf of buffers) {
+        if (buf.byteLength === 0) continue;
+        const n = fs28.writeSync(fd, buf, 0, buf.byteLength, pos);
+        total += n;
+        if (pos !== null) pos += n;
+      }
+      return total;
+    };
+    fs28.writev = function writev(fd, buffers, position, cb) {
+      if (typeof position === 'function') { cb = position; position = null; }
+      checkFd28(fd);
+      checkBuffersArr(buffers);
+      if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      queueMicrotask(() => {
+        try {
+          const bytesWritten = fs28.writevSync(fd, buffers, position);
+          cb(null, bytesWritten, buffers);
+        } catch (err) {
+          cb(err);
+        }
+      });
+    };
+    fs28.writev[customPromSym] = function writevPromisified(fd, buffers, position = null) {
+      return new Promise((resolve, reject) => {
+        fs28.writev(fd, buffers, position, (err, bytesWritten, bufs) => err ? reject(err) : resolve({ bytesWritten, buffers: bufs }));
+      });
+    };
+
+    // Strict path type checks for readlink, rename, rmdir
+    const fmtPathRecv = (v) => {
+      if (v === null) return ' Received null';
+      if (v === undefined) return ' Received undefined';
+      if (typeof v === 'object') return v.constructor && v.constructor.name ? ` Received an instance of ${v.constructor.name}` : ' Received [Object: null prototype] {}';
+      if (typeof v === 'function') return ` Received function ${v.name}`;
+      return ` Received type ${typeof v} (${typeof v === 'string' ? `'${v}'` : String(v)})`;
+    };
+    const assertPathArg = (p, name) => {
+      if (typeof p !== 'string' && !Buffer.isBuffer(p) && !(p instanceof URL)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of Buffer or URL.${fmtPathRecv(p)}`, TypeError);
+      }
+    };
+    if (typeof fs28.readlinkSync === 'function') {
+      const origRLS = fs28.readlinkSync;
+      fs28.readlinkSync = function readlinkSync(p, opts) { assertPathArg(p, 'path'); return origRLS.apply(this, arguments); };
+    }
+    if (typeof fs28.readlink === 'function') {
+      const origRL = fs28.readlink;
+      fs28.readlink = function readlink(p, opts, cb) { assertPathArg(p, 'path'); return origRL.apply(this, arguments); };
+    }
+    if (typeof fs28.renameSync === 'function') {
+      const origRenS = fs28.renameSync;
+      fs28.renameSync = function renameSync(oldPath, newPath) { assertPathArg(oldPath, 'oldPath'); assertPathArg(newPath, 'newPath'); return origRenS.apply(this, arguments); };
+    }
+    if (typeof fs28.rename === 'function') {
+      const origRen = fs28.rename;
+      fs28.rename = function rename(oldPath, newPath, cb) { assertPathArg(oldPath, 'oldPath'); assertPathArg(newPath, 'newPath'); return origRen.apply(this, arguments); };
+    }
+    if (typeof fs28.rmdirSync === 'function') {
+      const origRmdS = fs28.rmdirSync;
+      fs28.rmdirSync = function rmdirSync(p, opts) { assertPathArg(p, 'path'); return origRmdS.apply(this, arguments); };
+    }
+    if (typeof fs28.rmdir === 'function') {
+      const origRmd = fs28.rmdir;
+      fs28.rmdir = function rmdir(p, opts, cb) { assertPathArg(p, 'path'); return origRmd.apply(this, arguments); };
+    }
+
+    // realpath buffer encoding support
+    if (typeof fs28.realpathSync === 'function') {
+      const origRealpathSync = fs28.realpathSync;
+      const wrappedRealpathSync = function realpathSync(p, opts) {
+        assertPathArg(p, 'path');
+        const enc = typeof opts === 'string' ? opts : (opts && typeof opts === 'object' ? opts.encoding : undefined);
+        const res = origRealpathSync.call(this, Buffer.isBuffer(p) ? p.toString('utf8') : p);
+        if (enc === 'buffer') return Buffer.from(res, 'utf8');
+        if (enc && enc !== 'utf8' && enc !== 'utf-8') return Buffer.from(res, 'utf8').toString(enc);
+        return res;
+      };
+      wrappedRealpathSync.native = wrappedRealpathSync;
+      fs28.realpathSync = wrappedRealpathSync;
+      const wrappedRealpath = function realpath(p, opts, cb) {
+        if (typeof opts === 'function') { cb = opts; opts = undefined; }
+        assertPathArg(p, 'path');
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => {
+          try { cb(null, wrappedRealpathSync(p, opts)); } catch (err) { cb(err); }
+        });
+      };
+      wrappedRealpath.native = wrappedRealpath;
+      fs28.realpath = wrappedRealpath;
+      if (fs28.promises) {
+        fs28.promises.realpath = async function realpath(p, opts) { return wrappedRealpathSync(p, opts); };
+        if (builtins['fs/promises']) builtins['fs/promises'].realpath = fs28.promises.realpath;
+        if (builtins['node:fs/promises']) builtins['node:fs/promises'].realpath = fs28.promises.realpath;
+      }
+    }
+
+    // truncate(fd, len) delegation to ftruncate when first arg is numeric fd
+    if (typeof fs28.truncateSync === 'function' && typeof fs28.ftruncateSync === 'function') {
+      const origTruncS = fs28.truncateSync;
+      fs28.truncateSync = function truncateSync(p, len) {
+        if (typeof p === 'number') return fs28.ftruncateSync(p, len);
+        return origTruncS.apply(this, arguments);
+      };
+    }
+    if (typeof fs28.truncate === 'function' && typeof fs28.ftruncate === 'function') {
+      const origTrunc = fs28.truncate;
+      fs28.truncate = function truncate(p, len, cb) {
+        if (typeof p === 'number') return fs28.ftruncate(p, len, cb);
+        return origTrunc.apply(this, arguments);
+      };
+    }
+
+    // Also support fs.promises.writeFile(fileHandle, data, options)
+    if (fs28.promises && typeof fs28.promises.writeFile === 'function') {
+      const origPWriteFile = fs28.promises.writeFile;
+      const wrappedPWriteFile = async function writeFile(file, data, options) {
+        if (file && typeof file === 'object' && typeof file.writeFile === 'function' && typeof file.fd === 'number') {
+          return file.writeFile(data, options);
+        }
+        return origPWriteFile.call(this, file, data, options);
+      };
+      fs28.promises.writeFile = wrappedPWriteFile;
+      if (builtins['fs/promises']) builtins['fs/promises'].writeFile = wrappedPWriteFile;
+      if (builtins['node:fs/promises']) builtins['node:fs/promises'].writeFile = wrappedPWriteFile;
+    }
+  }
+
+  if (globalThis.Bun && typeof globalThis.Bun.indexOfLine !== 'function') {
+    const indexOfLine = function indexOfLine(buffer, offset = 0) {
+      if (!buffer || (!ArrayBuffer.isView(buffer) && !(buffer instanceof ArrayBuffer))) {
+        throw new TypeError('Expected a TypedArray or ArrayBuffer');
+      }
+      const bytes = buffer instanceof ArrayBuffer
+        ? new Uint8Array(buffer)
+        : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      let start = Number(offset);
+      if (!Number.isFinite(start) || start < 0) start = 0;
+      else start = Math.trunc(start);
+      for (let i = start; i < bytes.length; i++) {
+        if (bytes[i] === 10) return i;
+      }
+      return -1;
+    };
+    globalThis.Bun.indexOfLine = indexOfLine;
+    if (builtins.bun) builtins.bun.indexOfLine = indexOfLine;
   }
 
   // Done.

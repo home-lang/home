@@ -645,7 +645,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       this.httpOnly = Boolean(opts.httpOnly);
       this.partitioned = Boolean(opts.partitioned);
       const ss = opts.sameSite != null ? String(opts.sameSite).toLowerCase() : 'lax';
-      if (ss !== 'strict' && ss !== 'lax' && ss !== 'none') throw new TypeError(`Invalid sameSite: ${opts.sameSite}`);
+      if (ss !== 'strict' && ss !== 'lax' && ss !== 'none') throw new TypeError("Invalid sameSite value. Must be 'strict', 'lax', or 'none'");
       this.sameSite = ss;
     }
     isExpired() {

@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-08 02:47 UTC",
-  "git_sha": "2aec86bb6",
+  "generated_at": "2026-12-08 03:24 UTC",
+  "git_sha": "760030bc7",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -279,12 +279,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 71,
+      "passed": 74,
       "skipped": 20,
-      "failed": 337,
-      "pass_rate_pct": 17.4,
-      "coverage_pct": 16.59,
-      "elapsed_sec": 329.0,
+      "failed": 334,
+      "pass_rate_pct": 18.14,
+      "coverage_pct": 17.29,
+      "elapsed_sec": 334.4,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -631,12 +631,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 14,
+          "passed": 17,
           "skipped": 2,
-          "failed": 40,
+          "failed": 37,
           "total": 56,
-          "pass_rate_pct": 25.9,
-          "coverage_pct": 25.0
+          "pass_rate_pct": 31.5,
+          "coverage_pct": 30.4
         },
         "wasm": {
           "passed": 0,
@@ -764,7 +764,7 @@
       "failed": 125,
       "pass_rate_pct": 13.19,
       "coverage_pct": 12.58,
-      "elapsed_sec": 202.9,
+      "elapsed_sec": 201.9,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -906,7 +906,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 39
+          "count": 40
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -996,7 +996,7 @@
       "failed": 197,
       "pass_rate_pct": 20.56,
       "coverage_pct": 19.25,
-      "elapsed_sec": 110.8,
+      "elapsed_sec": 112.5,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 896,
+      "passed": 911,
       "skipped": 693,
-      "failed": 1229,
-      "pass_rate_pct": 42.16,
-      "coverage_pct": 31.8,
-      "elapsed_sec": 996.9,
+      "failed": 1214,
+      "pass_rate_pct": 42.87,
+      "coverage_pct": 32.33,
+      "elapsed_sec": 999.6,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1735,12 +1735,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 125,
+          "passed": 141,
           "skipped": 9,
-          "failed": 194,
+          "failed": 178,
           "total": 328,
-          "pass_rate_pct": 39.2,
-          "coverage_pct": 38.1
+          "pass_rate_pct": 44.2,
+          "coverage_pct": 43.0
         },
         "global": {
           "passed": 1,
@@ -1895,12 +1895,12 @@
           "coverage_pct": 40.0
         },
         "net": {
-          "passed": 65,
+          "passed": 64,
           "skipped": 3,
-          "failed": 75,
+          "failed": 76,
           "total": 143,
-          "pass_rate_pct": 46.4,
-          "coverage_pct": 45.5
+          "pass_rate_pct": 45.7,
+          "coverage_pct": 44.8
         },
         "no": {
           "passed": 1,
@@ -2346,7 +2346,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 177
+          "count": 178
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
@@ -2354,7 +2354,7 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 107
+          "count": 108
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
@@ -2362,7 +2362,7 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 96
+          "count": 92
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
@@ -2378,7 +2378,7 @@
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 22
+          "count": 20
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
@@ -2393,20 +2393,16 @@
           "count": 11
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 8
-        },
-        {
           "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
           "count": 8
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 7
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 6
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "count": 7
         },
         {
           "error": "home-tool (zig-js): Error: Home cp supports regular files and directories; source kind sym_link is not implemented",
@@ -2418,6 +2414,10 @@
         },
         {
           "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
+          "count": 5
+        },
+        {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
           "count": 5
         },
         {
@@ -2436,7 +2436,7 @@
       "failed": 18,
       "pass_rate_pct": 45.45,
       "coverage_pct": 30.0,
-      "elapsed_sec": 25.2,
+      "elapsed_sec": 25.0,
       "categories": {
         "buffer": {
           "passed": 0,
