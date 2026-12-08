@@ -334,6 +334,22 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         check(ok, `Expected thrown error (${msg}) to match ${fmt(expected)}`);
       },
       toThrowError(expected) { return m.toThrow(expected); },
+      toThrowErrorMatchingInlineSnapshot(expected) {
+        let threw = false, err;
+        try { actual(); } catch (e) { threw = true; err = e; }
+        if (!threw) { check(false, 'Expected function to throw'); return; }
+        if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
+        const msg = err && err.message !== undefined ? String(err.message) : String(err);
+        const normExp = String(expected).trim();
+        const quoted = JSON.stringify(msg);
+        check(msg === normExp || quoted === normExp || `\`${msg}\`` === normExp, `Expected thrown error (${quoted}) to match inline snapshot (${normExp})`);
+      },
+      toMatchInlineSnapshot(expected) {
+        if (expected === undefined) { check(true, 'Expected value not to match snapshot'); return; }
+        const normExp = String(expected).trim();
+        const strVal = typeof actual === 'string' ? JSON.stringify(actual) : fmt(actual);
+        check(String(actual) === normExp || strVal === normExp, `Expected ${strVal} to match inline snapshot ${normExp}`);
+      },
       toHaveBeenCalled() { check(actual && actual.mock && actual.mock.calls.length > 0, 'Expected mock to have been called'); },
       toBeCalled() { return m.toHaveBeenCalled(); },
       toHaveBeenCalledTimes(n) {

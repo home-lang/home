@@ -619,10 +619,24 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       this.value = val;
       this.domain = opts.domain != null ? String(opts.domain) : null;
       this.path = opts.path != null ? String(opts.path) : '/';
-      if (opts.expires != null) {
-        const d = opts.expires instanceof Date ? opts.expires : new Date(opts.expires);
-        if (Number.isNaN(d.getTime())) throw new TypeError('Invalid cookie expires date');
-        this.expires = d;
+      if (opts.expires !== undefined && opts.expires !== null) {
+        const exp = opts.expires;
+        if (exp instanceof Date) {
+          if (Number.isNaN(exp.getTime())) throw new TypeError('expires must be a valid Date (or Number)');
+          this.expires = new Date(exp.getTime());
+        } else if (typeof exp === 'number') {
+          if (!Number.isFinite(exp)) throw new TypeError('expires must be a valid Number');
+          this.expires = new Date(exp * 1000);
+        } else if (typeof exp === 'string') {
+          const d = new Date(exp);
+          if (Number.isNaN(d.getTime())) throw new TypeError('Invalid cookie expiration date');
+          this.expires = d;
+        } else {
+          const repr = Array.isArray(exp)
+            ? `[ ${exp.join(', ')} ]`
+            : (typeof exp === 'boolean' ? String(exp) : String(exp));
+          throw new TypeError(`The argument 'expires' Invalid expires value. Must be a Date or a number. Received ${repr}`);
+        }
       } else {
         this.expires = undefined;
       }

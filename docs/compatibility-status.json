@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-07 23:56 UTC",
-  "git_sha": "db21fd4d2",
+  "generated_at": "2026-12-08 00:25 UTC",
+  "git_sha": "2b07d4a31",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -279,12 +279,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 66,
+      "passed": 68,
       "skipped": 20,
-      "failed": 342,
-      "pass_rate_pct": 16.18,
-      "coverage_pct": 15.42,
-      "elapsed_sec": 170.7,
+      "failed": 340,
+      "pass_rate_pct": 16.67,
+      "coverage_pct": 15.89,
+      "elapsed_sec": 170.2,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -327,12 +327,12 @@
           "coverage_pct": 0.0
         },
         "cookie": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 4,
+          "failed": 3,
           "total": 5,
-          "pass_rate_pct": 20.0,
-          "coverage_pct": 20.0
+          "pass_rate_pct": 40.0,
+          "coverage_pct": 40.0
         },
         "cron": {
           "passed": 0,
@@ -631,12 +631,12 @@
           "coverage_pct": 0.0
         },
         "util": {
-          "passed": 13,
+          "passed": 14,
           "skipped": 2,
-          "failed": 41,
+          "failed": 40,
           "total": 56,
-          "pass_rate_pct": 24.1,
-          "coverage_pct": 23.2
+          "pass_rate_pct": 25.9,
+          "coverage_pct": 25.0
         },
         "wasm": {
           "passed": 0,
@@ -682,7 +682,7 @@
         },
         {
           "error": "Error: Expected function to throw",
-          "count": 7
+          "count": 8
         },
         {
           "error": "Error: Expected 1 to be 0",
@@ -745,11 +745,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'once'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
           "count": 2
         },
         {
-          "error": "Error: Failed with exit code 2",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'once'\" to be \"\"",
           "count": 2
         }
       ],
@@ -759,12 +759,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 12,
+      "passed": 13,
       "skipped": 7,
-      "failed": 132,
-      "pass_rate_pct": 8.33,
-      "coverage_pct": 7.95,
-      "elapsed_sec": 101.7,
+      "failed": 131,
+      "pass_rate_pct": 9.03,
+      "coverage_pct": 8.61,
+      "elapsed_sec": 98.8,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -775,12 +775,12 @@
           "coverage_pct": 16.7
         },
         "abort": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 3,
-          "pass_rate_pct": 66.7,
-          "coverage_pct": 66.7
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "broadcastchannel": {
           "passed": 0,
@@ -906,7 +906,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 40
+          "count": 39
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -945,11 +945,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
           "count": 1
         },
         {
@@ -991,12 +991,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 39,
+      "passed": 47,
       "skipped": 17,
-      "failed": 209,
-      "pass_rate_pct": 15.73,
-      "coverage_pct": 14.72,
-      "elapsed_sec": 56.1,
+      "failed": 201,
+      "pass_rate_pct": 18.95,
+      "coverage_pct": 17.74,
+      "elapsed_sec": 55.4,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1135,12 +1135,12 @@
           "coverage_pct": 0.0
         },
         "path": {
-          "passed": 8,
+          "passed": 15,
           "skipped": 1,
-          "failed": 10,
+          "failed": 3,
           "total": 19,
-          "pass_rate_pct": 44.4,
-          "coverage_pct": 42.1
+          "pass_rate_pct": 83.3,
+          "coverage_pct": 78.9
         },
         "perf_hooks": {
           "passed": 0,
@@ -1231,12 +1231,12 @@
           "coverage_pct": 23.5
         },
         "util": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 16,
+          "failed": 15,
           "total": 17,
-          "pass_rate_pct": 5.9,
-          "coverage_pct": 5.9
+          "pass_rate_pct": 11.8,
+          "coverage_pct": 11.8
         },
         "v8": {
           "passed": 0,
@@ -1281,12 +1281,12 @@
       },
       "top_errors": [
         {
-          "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
-          "count": 13
+          "error": "TIMEOUT (4.0s)",
+          "count": 10
         },
         {
-          "error": "TIMEOUT (4.0s)",
-          "count": 11
+          "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
+          "count": 9
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module tls from <path>",
@@ -1301,19 +1301,19 @@
           "count": 8
         },
         {
-          "error": "Error: Expected 1 to be 0",
-          "count": 4
-        },
-        {
           "error": "home-tool (zig-js): Error: cannot resolve module node:http2 from <path>",
           "count": 4
         },
         {
-          "error": "Error: Expected function to throw",
+          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
           "count": 3
         },
         {
-          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
+          "error": "non-zero exit (no output)",
+          "count": 3
+        },
+        {
+          "error": "Error: Expected 1 to be 0",
           "count": 3
         },
         {
@@ -1329,15 +1329,19 @@
           "count": 2
         },
         {
+          "error": "Error: Expected function to throw",
+          "count": 2
+        },
+        {
+          "error": "Error: Inline snapshot mismatch:",
+          "count": 2
+        },
+        {
           "error": "home-tool (zig-js): Error: cannot resolve module node:inspector from <path>",
           "count": 2
         },
         {
           "error": "Error: Home process.binding supports native fs/os.errno constants only",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected false to be true",
           "count": 2
         },
         {
@@ -1355,10 +1359,6 @@
         {
           "error": "home-tool (zig-js): Error: Glob: ERR_HOME_UNSUPPORTED_GLOB",
           "count": 1
-        },
-        {
-          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
-          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 813,
+      "passed": 826,
       "skipped": 691,
-      "failed": 1314,
-      "pass_rate_pct": 38.22,
-      "coverage_pct": 28.85,
-      "elapsed_sec": 558.6,
+      "failed": 1301,
+      "pass_rate_pct": 38.83,
+      "coverage_pct": 29.31,
+      "elapsed_sec": 517.3,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1679,12 +1679,12 @@
           "coverage_pct": 100.0
         },
         "events": {
-          "passed": 30,
+          "passed": 31,
           "skipped": 0,
-          "failed": 9,
+          "failed": 8,
           "total": 39,
-          "pass_rate_pct": 76.9,
-          "coverage_pct": 76.9
+          "pass_rate_pct": 79.5,
+          "coverage_pct": 79.5
         },
         "eventsource": {
           "passed": 1,
@@ -1735,12 +1735,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 115,
+          "passed": 116,
           "skipped": 8,
-          "failed": 205,
+          "failed": 204,
           "total": 328,
-          "pass_rate_pct": 35.9,
-          "coverage_pct": 35.1
+          "pass_rate_pct": 36.2,
+          "coverage_pct": 35.4
         },
         "global": {
           "passed": 1,
@@ -1879,12 +1879,12 @@
           "coverage_pct": 100.0
         },
         "mime": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "module": {
           "passed": 15,
@@ -1935,12 +1935,12 @@
           "coverage_pct": 0.0
         },
         "path": {
-          "passed": 7,
+          "passed": 16,
           "skipped": 0,
-          "failed": 9,
+          "failed": 0,
           "total": 16,
-          "pass_rate_pct": 43.8,
-          "coverage_pct": 43.8
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "perf": {
           "passed": 0,
@@ -2143,12 +2143,12 @@
           "coverage_pct": 0.0
         },
         "stdio": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 3,
+          "failed": 2,
           "total": 4,
-          "pass_rate_pct": 25.0,
-          "coverage_pct": 25.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "stream": {
           "passed": 85,
@@ -2354,15 +2354,15 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 124
+          "count": 122
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 103
+          "count": 102
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 103
+          "count": 100
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
@@ -2393,12 +2393,12 @@
           "count": 11
         },
         {
-          "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
+          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 8
         },
         {
-          "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 7
+          "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
+          "count": 8
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
@@ -2436,7 +2436,7 @@
       "failed": 18,
       "pass_rate_pct": 45.45,
       "coverage_pct": 30.0,
-      "elapsed_sec": 15.9,
+      "elapsed_sec": 14.8,
       "categories": {
         "buffer": {
           "passed": 0,

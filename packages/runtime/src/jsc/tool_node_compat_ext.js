@@ -5675,5 +5675,981 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
+  // ---- 22. Batch 22: Full Node path.win32/posix, util.MIMEType/MIMEParams, util.aborted/promisify, bun:internal-for-testing ----
+  if (builtins.path) {
+    const pathMod = builtins.path;
+    const isPosixSep = (c) => c === 47;
+    const isWinSep = (c) => c === 47 || c === 92;
+    const isWinDeviceRoot = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    const validatePathString = (v, name) => {
+      if (typeof v !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string.`, TypeError);
+      }
+    };
+
+    function normalizeString(pathStr, allowAboveRoot, separator, isPathSep) {
+      let res = '';
+      let lastSegmentLength = 0;
+      let lastSlash = -1;
+      let dots = 0;
+      let code = 0;
+      for (let i = 0; i <= pathStr.length; ++i) {
+        if (i < pathStr.length) code = pathStr.charCodeAt(i);
+        else if (isPathSep(code)) break;
+        else code = 47;
+        if (isPathSep(code)) {
+          if (lastSlash === i - 1 || dots === 1) {
+            // NOOP
+          } else if (dots === 2) {
+            if (res.length < 2 || lastSegmentLength !== 2 ||
+                res.charCodeAt(res.length - 1) !== 46 || res.charCodeAt(res.length - 2) !== 46) {
+              if (res.length > 2) {
+                const lastSlashIndex = res.lastIndexOf(separator);
+                if (lastSlashIndex === -1) {
+                  res = '';
+                  lastSegmentLength = 0;
+                } else {
+                  res = res.slice(0, lastSlashIndex);
+                  lastSegmentLength = res.length - 1 - res.lastIndexOf(separator);
+                }
+                lastSlash = i;
+                dots = 0;
+                continue;
+              } else if (res.length !== 0) {
+                res = '';
+                lastSegmentLength = 0;
+                lastSlash = i;
+                dots = 0;
+                continue;
+              }
+            }
+            if (allowAboveRoot) {
+              res += res.length > 0 ? `${separator}..` : '..';
+              lastSegmentLength = 2;
+            }
+          } else {
+            if (res.length > 0) res += `${separator}${pathStr.slice(lastSlash + 1, i)}`;
+            else res = pathStr.slice(lastSlash + 1, i);
+            lastSegmentLength = i - lastSlash - 1;
+          }
+          lastSlash = i;
+          dots = 0;
+        } else if (code === 46 && dots !== -1) {
+          ++dots;
+        } else {
+          dots = -1;
+        }
+      }
+      return res;
+    }
+
+    function formatPathObj(sep, pathObject) {
+      if (pathObject === null || typeof pathObject !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pathObject" argument must be of type object.', TypeError);
+      }
+      const dir = pathObject.dir || pathObject.root;
+      const base = pathObject.base || `${pathObject.name || ''}${pathObject.ext && !String(pathObject.ext).startsWith('.') ? '.' + pathObject.ext : (pathObject.ext || '')}`;
+      if (!dir) return base;
+      return dir === pathObject.root ? `${dir}${base}` : `${dir}${sep}${base}`;
+    }
+
+    // Spec-exact Win32 path implementation
+    const win32Impl = {
+      sep: '\\',
+      delimiter: ';',
+      resolve(...args) {
+        let resolvedDevice = '';
+        let resolvedTail = '';
+        let resolvedAbsolute = false;
+        for (let i = args.length - 1; i >= -1; i--) {
+          let p;
+          if (i >= 0) {
+            p = args[i];
+            validatePathString(p, `paths[${i}]`);
+            if (p.length === 0) continue;
+          } else if (resolvedDevice.length === 0) {
+            p = globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/';
+          } else {
+            const envKey = `=${resolvedDevice}`;
+            p = (globalThis.process && globalThis.process.env && globalThis.process.env[envKey]) ||
+                (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/');
+            if (p === undefined || (p.slice(0, 2).toLowerCase() !== resolvedDevice.toLowerCase() && p.charCodeAt(2) === 92)) {
+              p = `${resolvedDevice}\\`;
+            }
+          }
+          const len = p.length;
+          let rootEnd = 0;
+          let device = '';
+          let isAbsolute = false;
+          const code = p.charCodeAt(0);
+          if (len === 1) {
+            if (isWinSep(code)) { rootEnd = 1; isAbsolute = true; }
+          } else if (isWinSep(code)) {
+            isAbsolute = true;
+            if (isWinSep(p.charCodeAt(1))) {
+              let j = 2;
+              let last = j;
+              while (j < len && !isWinSep(p.charCodeAt(j))) j++;
+              if (j < len && j !== last) {
+                const firstPart = p.slice(last, j);
+                last = j;
+                while (j < len && isWinSep(p.charCodeAt(j))) j++;
+                if (j < len && j !== last) {
+                  last = j;
+                  while (j < len && !isWinSep(p.charCodeAt(j))) j++;
+                  if (j === len || j !== last) {
+                    device = `\\\\${firstPart}\\${p.slice(last, j)}`;
+                    rootEnd = j;
+                  }
+                }
+              }
+            } else {
+              rootEnd = 1;
+            }
+          } else if (isWinDeviceRoot(code) && p.charCodeAt(1) === 58) {
+            device = p.slice(0, 2);
+            rootEnd = 2;
+            if (len > 2 && isWinSep(p.charCodeAt(2))) {
+              isAbsolute = true;
+              rootEnd = 3;
+            }
+          }
+          if (device.length > 0) {
+            if (resolvedDevice.length > 0) {
+              if (device.toLowerCase() !== resolvedDevice.toLowerCase()) continue;
+            } else {
+              resolvedDevice = device;
+            }
+          }
+          if (resolvedAbsolute) {
+            if (resolvedDevice.length > 0) break;
+          } else {
+            resolvedTail = `${p.slice(rootEnd)}\\${resolvedTail}`;
+            resolvedAbsolute = isAbsolute;
+            if (isAbsolute && resolvedDevice.length > 0) break;
+          }
+        }
+        resolvedTail = normalizeString(resolvedTail, !resolvedAbsolute, '\\', isWinSep);
+        return resolvedAbsolute ? `${resolvedDevice}\\${resolvedTail}` : `${resolvedDevice}${resolvedTail}` || '.';
+      },
+      normalize(p) {
+        validatePathString(p, 'path');
+        const len = p.length;
+        if (len === 0) return '.';
+        let rootEnd = 0;
+        let device;
+        let isAbsolute = false;
+        const code = p.charCodeAt(0);
+        if (len === 1) return isPosixSep(code) ? '\\' : p;
+        if (isWinSep(code)) {
+          isAbsolute = true;
+          if (isWinSep(p.charCodeAt(1))) {
+            let j = 2;
+            let last = j;
+            while (j < len && !isWinSep(p.charCodeAt(j))) j++;
+            if (j < len && j !== last) {
+              const firstPart = p.slice(last, j);
+              last = j;
+              while (j < len && isWinSep(p.charCodeAt(j))) j++;
+              if (j < len && j !== last) {
+                last = j;
+                while (j < len && !isWinSep(p.charCodeAt(j))) j++;
+                if (j === len) return `\\\\${firstPart}\\${p.slice(last)}\\`;
+                if (j !== last) {
+                  device = `\\\\${firstPart}\\${p.slice(last, j)}`;
+                  rootEnd = j;
+                }
+              }
+            }
+          } else {
+            rootEnd = 1;
+          }
+        } else if (isWinDeviceRoot(code) && p.charCodeAt(1) === 58) {
+          device = p.slice(0, 2);
+          rootEnd = 2;
+          if (len > 2 && isWinSep(p.charCodeAt(2))) {
+            isAbsolute = true;
+            rootEnd = 3;
+          }
+        }
+        let tail = rootEnd < len ? normalizeString(p.slice(rootEnd), !isAbsolute, '\\', isWinSep) : '';
+        if (tail.length === 0 && !isAbsolute) tail = '.';
+        if (tail.length > 0 && isWinSep(p.charCodeAt(len - 1))) tail += '\\';
+        if (device === undefined) return isAbsolute ? `\\${tail}` : tail;
+        return isAbsolute ? `${device}\\${tail}` : `${device}${tail}`;
+      },
+      isAbsolute(p) {
+        validatePathString(p, 'path');
+        const len = p.length;
+        if (len === 0) return false;
+        const code = p.charCodeAt(0);
+        return isWinSep(code) || (len > 2 && isWinDeviceRoot(code) && p.charCodeAt(1) === 58 && isWinSep(p.charCodeAt(2)));
+      },
+      join(...args) {
+        if (args.length === 0) return '.';
+        let joined;
+        let firstPart;
+        for (let i = 0; i < args.length; ++i) {
+          const arg = args[i];
+          validatePathString(arg, 'path');
+          if (arg.length > 0) {
+            if (joined === undefined) joined = firstPart = arg;
+            else joined += `\\${arg}`;
+          }
+        }
+        if (joined === undefined) return '.';
+        let needsReplace = true;
+        let slashCount = 0;
+        if (isWinSep(firstPart.charCodeAt(0))) {
+          ++slashCount;
+          const firstLen = firstPart.length;
+          if (firstLen > 1 && isWinSep(firstPart.charCodeAt(1))) {
+            ++slashCount;
+            if (firstLen > 2) {
+              if (isWinSep(firstPart.charCodeAt(2))) ++slashCount;
+              else needsReplace = false;
+            }
+          }
+        }
+        if (needsReplace) {
+          while (slashCount < joined.length && isWinSep(joined.charCodeAt(slashCount))) slashCount++;
+          if (slashCount >= 2) joined = `\\${joined.slice(slashCount)}`;
+        }
+        return win32Impl.normalize(joined);
+      },
+      relative(from, to) {
+        validatePathString(from, 'from');
+        validatePathString(to, 'to');
+        if (from === to) return '';
+        const fromOrig = win32Impl.resolve(from);
+        const toOrig = win32Impl.resolve(to);
+        if (fromOrig === toOrig) return '';
+        from = fromOrig.toLowerCase();
+        to = toOrig.toLowerCase();
+        if (from === to) return '';
+        let fromStart = 0;
+        while (fromStart < from.length && from.charCodeAt(fromStart) === 92) fromStart++;
+        let fromEnd = from.length;
+        while (fromEnd - 1 > fromStart && from.charCodeAt(fromEnd - 1) === 92) fromEnd--;
+        const fromLen = fromEnd - fromStart;
+        let toStart = 0;
+        while (toStart < to.length && to.charCodeAt(toStart) === 92) toStart++;
+        let toEnd = to.length;
+        while (toEnd - 1 > toStart && to.charCodeAt(toEnd - 1) === 92) toEnd--;
+        const toLen = toEnd - toStart;
+        const length = fromLen < toLen ? fromLen : toLen;
+        let lastCommonSep = -1;
+        let i = 0;
+        for (; i < length; i++) {
+          const fromCode = from.charCodeAt(fromStart + i);
+          if (fromCode !== to.charCodeAt(toStart + i)) break;
+          else if (fromCode === 92) lastCommonSep = i;
+        }
+        if (i !== length) {
+          if (lastCommonSep === -1) return toOrig;
+        } else {
+          if (toLen > length) {
+            if (to.charCodeAt(toStart + i) === 92) return toOrig.slice(toStart + i + 1);
+            if (i === 2) return toOrig.slice(toStart + i);
+          }
+          if (fromLen > length) {
+            if (from.charCodeAt(fromStart + i) === 92) lastCommonSep = i;
+            else if (i === 2) lastCommonSep = 3;
+          }
+          if (lastCommonSep === -1) lastCommonSep = 0;
+        }
+        let out = '';
+        for (i = fromStart + lastCommonSep + 1; i <= fromEnd; ++i) {
+          if (i === fromEnd || from.charCodeAt(i) === 92) {
+            out += out.length === 0 ? '..' : '\\..';
+          }
+        }
+        toStart += lastCommonSep;
+        if (out.length > 0) return `${out}${toOrig.slice(toStart, toEnd)}`;
+        if (toOrig.charCodeAt(toStart) === 92) ++toStart;
+        return toOrig.slice(toStart, toEnd);
+      },
+      toNamespacedPath(p) {
+        if (typeof p !== 'string' || p.length === 0) return p;
+        const resolvedPath = win32Impl.resolve(p);
+        if (resolvedPath.length <= 2) return p;
+        if (resolvedPath.charCodeAt(0) === 92) {
+          if (resolvedPath.charCodeAt(1) === 92) {
+            const code = resolvedPath.charCodeAt(2);
+            if (code !== 63 && code !== 46) return `\\\\?\\UNC\\${resolvedPath.slice(2)}`;
+          }
+        } else if (isWinDeviceRoot(resolvedPath.charCodeAt(0)) && resolvedPath.charCodeAt(1) === 58 && resolvedPath.charCodeAt(2) === 92) {
+          return `\\\\?\\${resolvedPath}`;
+        }
+        return resolvedPath;
+      },
+      dirname(p) {
+        validatePathString(p, 'path');
+        const len = p.length;
+        if (len === 0) return '.';
+        let rootEnd = -1;
+        let offset = 0;
+        const code = p.charCodeAt(0);
+        if (len === 1) return isWinSep(code) ? p : '.';
+        if (isWinSep(code)) {
+          rootEnd = offset = 1;
+          if (isWinSep(p.charCodeAt(1))) {
+            let j = 2;
+            let last = j;
+            while (j < len && !isWinSep(p.charCodeAt(j))) j++;
+            if (j < len && j !== last) {
+              last = j;
+              while (j < len && isWinSep(p.charCodeAt(j))) j++;
+              if (j < len && j !== last) {
+                last = j;
+                while (j < len && !isWinSep(p.charCodeAt(j))) j++;
+                if (j === len) return p;
+                if (j !== last) rootEnd = offset = j + 1;
+              }
+            }
+          }
+        } else if (isWinDeviceRoot(code) && p.charCodeAt(1) === 58) {
+          rootEnd = len > 2 && isWinSep(p.charCodeAt(2)) ? 3 : 2;
+          offset = rootEnd;
+        }
+        let end = -1;
+        let matchedSlash = true;
+        for (let i = len - 1; i >= offset; --i) {
+          if (isWinSep(p.charCodeAt(i))) {
+            if (!matchedSlash) { end = i; break; }
+          } else {
+            matchedSlash = false;
+          }
+        }
+        if (end === -1) {
+          if (rootEnd === -1) return '.';
+          end = rootEnd;
+        }
+        return p.slice(0, end);
+      },
+      basename(p, suffix) {
+        if (suffix !== undefined) validatePathString(suffix, 'suffix');
+        validatePathString(p, 'path');
+        let start = 0;
+        let end = -1;
+        let matchedSlash = true;
+        if (p.length >= 2 && isWinDeviceRoot(p.charCodeAt(0)) && p.charCodeAt(1) === 58) start = 2;
+        if (suffix !== undefined && suffix.length > 0 && suffix.length <= p.length) {
+          if (suffix === p) return '';
+          let extIdx = suffix.length - 1;
+          let firstNonSlashEnd = -1;
+          for (let i = p.length - 1; i >= start; --i) {
+            const code = p.charCodeAt(i);
+            if (isWinSep(code)) {
+              if (!matchedSlash) { start = i + 1; break; }
+            } else {
+              if (firstNonSlashEnd === -1) { matchedSlash = false; firstNonSlashEnd = i + 1; }
+              if (extIdx >= 0) {
+                if (code === suffix.charCodeAt(extIdx)) {
+                  if (--extIdx === -1) end = i;
+                } else {
+                  extIdx = -1;
+                  end = firstNonSlashEnd;
+                }
+              }
+            }
+          }
+          if (start === end) end = firstNonSlashEnd;
+          else if (end === -1) end = p.length;
+          return p.slice(start, end);
+        }
+        for (let i = p.length - 1; i >= start; --i) {
+          if (isWinSep(p.charCodeAt(i))) {
+            if (!matchedSlash) { start = i + 1; break; }
+          } else if (end === -1) {
+            matchedSlash = false;
+            end = i + 1;
+          }
+        }
+        if (end === -1) return '';
+        return p.slice(start, end);
+      },
+      extname(p) {
+        validatePathString(p, 'path');
+        let start = 0;
+        let startDot = -1;
+        let startPart = 0;
+        let end = -1;
+        let matchedSlash = true;
+        let preDotState = 0;
+        if (p.length >= 2 && p.charCodeAt(1) === 58 && isWinDeviceRoot(p.charCodeAt(0))) start = startPart = 2;
+        for (let i = p.length - 1; i >= start; --i) {
+          const code = p.charCodeAt(i);
+          if (isWinSep(code)) {
+            if (!matchedSlash) { startPart = i + 1; break; }
+            continue;
+          }
+          if (end === -1) { matchedSlash = false; end = i + 1; }
+          if (code === 46) {
+            if (startDot === -1) startDot = i;
+            else if (preDotState !== 1) preDotState = 1;
+          } else if (startDot !== -1) {
+            preDotState = -1;
+          }
+        }
+        if (startDot === -1 || end === -1 || preDotState === 0 || (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)) {
+          return '';
+        }
+        return p.slice(startDot, end);
+      },
+      format(pathObject) { return formatPathObj('\\', pathObject); },
+      parse(p) {
+        validatePathString(p, 'path');
+        const ret = { root: '', dir: '', base: '', ext: '', name: '' };
+        if (p.length === 0) return ret;
+        const len = p.length;
+        let rootEnd = 0;
+        let code = p.charCodeAt(0);
+        if (len === 1) {
+          if (isWinSep(code)) { ret.root = ret.dir = p; return ret; }
+          ret.base = ret.name = p;
+          return ret;
+        }
+        if (isWinSep(code)) {
+          rootEnd = 1;
+          if (isWinSep(p.charCodeAt(1))) {
+            let j = 2;
+            let last = j;
+            while (j < len && !isWinSep(p.charCodeAt(j))) j++;
+            if (j < len && j !== last) {
+              last = j;
+              while (j < len && isWinSep(p.charCodeAt(j))) j++;
+              if (j < len && j !== last) {
+                last = j;
+                while (j < len && !isWinSep(p.charCodeAt(j))) j++;
+                if (j === len) rootEnd = j;
+                else if (j !== last) rootEnd = j + 1;
+              }
+            }
+          }
+        } else if (isWinDeviceRoot(code) && p.charCodeAt(1) === 58) {
+          if (len <= 2) { ret.root = ret.dir = p; return ret; }
+          rootEnd = 2;
+          if (isWinSep(p.charCodeAt(2))) {
+            if (len === 3) { ret.root = ret.dir = p; return ret; }
+            rootEnd = 3;
+          }
+        }
+        if (rootEnd > 0) ret.root = p.slice(0, rootEnd);
+        let startDot = -1;
+        let startPart = rootEnd;
+        let end = -1;
+        let matchedSlash = true;
+        let i = p.length - 1;
+        let preDotState = 0;
+        for (; i >= rootEnd; --i) {
+          code = p.charCodeAt(i);
+          if (isWinSep(code)) {
+            if (!matchedSlash) { startPart = i + 1; break; }
+            continue;
+          }
+          if (end === -1) { matchedSlash = false; end = i + 1; }
+          if (code === 46) {
+            if (startDot === -1) startDot = i;
+            else if (preDotState !== 1) preDotState = 1;
+          } else if (startDot !== -1) {
+            preDotState = -1;
+          }
+        }
+        if (end !== -1) {
+          if (startDot === -1 || preDotState === 0 || (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)) {
+            ret.base = ret.name = p.slice(startPart, end);
+          } else {
+            ret.name = p.slice(startPart, startDot);
+            ret.base = p.slice(startPart, end);
+            ret.ext = p.slice(startDot, end);
+          }
+        }
+        if (startPart > 0 && startPart !== rootEnd) ret.dir = p.slice(0, startPart - 1);
+        else ret.dir = ret.root;
+        return ret;
+      },
+    };
+    win32Impl._makeLong = win32Impl.toNamespacedPath;
+
+    // Spec-exact POSIX path implementation
+    const posixImpl = {
+      sep: '/',
+      delimiter: ':',
+      resolve(...args) {
+        let resolvedPath = '';
+        let resolvedAbsolute = false;
+        for (let i = args.length - 1; i >= -1 && !resolvedAbsolute; i--) {
+          const p = i >= 0 ? args[i] : (globalThis.process && typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '/');
+          validatePathString(p, i >= 0 ? `paths[${i}]` : 'cwd');
+          if (p.length === 0) continue;
+          resolvedPath = `${p}/${resolvedPath}`;
+          resolvedAbsolute = p.charCodeAt(0) === 47;
+        }
+        resolvedPath = normalizeString(resolvedPath, !resolvedAbsolute, '/', isPosixSep);
+        if (resolvedAbsolute) return `/${resolvedPath}`;
+        return resolvedPath.length > 0 ? resolvedPath : '.';
+      },
+      normalize(p) {
+        validatePathString(p, 'path');
+        if (p.length === 0) return '.';
+        const isAbsolute = p.charCodeAt(0) === 47;
+        const trailingSeparator = p.charCodeAt(p.length - 1) === 47;
+        p = normalizeString(p, !isAbsolute, '/', isPosixSep);
+        if (p.length === 0) {
+          if (isAbsolute) return '/';
+          return trailingSeparator ? './' : '.';
+        }
+        if (trailingSeparator) p += '/';
+        return isAbsolute ? `/${p}` : p;
+      },
+      isAbsolute(p) {
+        validatePathString(p, 'path');
+        return p.length > 0 && p.charCodeAt(0) === 47;
+      },
+      join(...args) {
+        if (args.length === 0) return '.';
+        let joined;
+        for (let i = 0; i < args.length; ++i) {
+          const arg = args[i];
+          validatePathString(arg, 'path');
+          if (arg.length > 0) {
+            if (joined === undefined) joined = arg;
+            else joined += `/${arg}`;
+          }
+        }
+        if (joined === undefined) return '.';
+        return posixImpl.normalize(joined);
+      },
+      relative(from, to) {
+        validatePathString(from, 'from');
+        validatePathString(to, 'to');
+        if (from === to) return '';
+        from = posixImpl.resolve(from);
+        to = posixImpl.resolve(to);
+        if (from === to) return '';
+        const fromStart = 1;
+        const fromEnd = from.length;
+        const fromLen = fromEnd - fromStart;
+        const toStart = 1;
+        const toLen = to.length - toStart;
+        const length = fromLen < toLen ? fromLen : toLen;
+        let lastCommonSep = -1;
+        let i = 0;
+        for (; i < length; i++) {
+          const fromCode = from.charCodeAt(fromStart + i);
+          if (fromCode !== to.charCodeAt(toStart + i)) break;
+          else if (fromCode === 47) lastCommonSep = i;
+        }
+        if (i === length) {
+          if (toLen > length) {
+            if (to.charCodeAt(toStart + i) === 47) return to.slice(toStart + i + 1);
+            if (i === 0) return to.slice(toStart + i);
+          } else if (fromLen > length) {
+            if (from.charCodeAt(fromStart + i) === 47) lastCommonSep = i;
+            else if (i === 0) lastCommonSep = 0;
+          }
+        }
+        let out = '';
+        for (i = fromStart + lastCommonSep + 1; i <= fromEnd; ++i) {
+          if (i === fromEnd || from.charCodeAt(i) === 47) {
+            out += out.length === 0 ? '..' : '/..';
+          }
+        }
+        return `${out}${to.slice(toStart + lastCommonSep)}`;
+      },
+      toNamespacedPath(p) { return p; },
+      dirname(p) {
+        validatePathString(p, 'path');
+        if (p.length === 0) return '.';
+        const hasRoot = p.charCodeAt(0) === 47;
+        let end = -1;
+        let matchedSlash = true;
+        for (let i = p.length - 1; i >= 1; --i) {
+          if (p.charCodeAt(i) === 47) {
+            if (!matchedSlash) { end = i; break; }
+          } else {
+            matchedSlash = false;
+          }
+        }
+        if (end === -1) return hasRoot ? '/' : '.';
+        if (hasRoot && end === 1) return '//';
+        return p.slice(0, end);
+      },
+      basename(p, suffix) {
+        if (suffix !== undefined) validatePathString(suffix, 'suffix');
+        validatePathString(p, 'path');
+        let start = 0;
+        let end = -1;
+        let matchedSlash = true;
+        if (suffix !== undefined && suffix.length > 0 && suffix.length <= p.length) {
+          if (suffix === p) return '';
+          let extIdx = suffix.length - 1;
+          let firstNonSlashEnd = -1;
+          for (let i = p.length - 1; i >= 0; --i) {
+            const code = p.charCodeAt(i);
+            if (code === 47) {
+              if (!matchedSlash) { start = i + 1; break; }
+            } else {
+              if (firstNonSlashEnd === -1) { matchedSlash = false; firstNonSlashEnd = i + 1; }
+              if (extIdx >= 0) {
+                if (code === suffix.charCodeAt(extIdx)) {
+                  if (--extIdx === -1) end = i;
+                } else {
+                  extIdx = -1;
+                  end = firstNonSlashEnd;
+                }
+              }
+            }
+          }
+          if (start === end) end = firstNonSlashEnd;
+          else if (end === -1) end = p.length;
+          return p.slice(start, end);
+        }
+        for (let i = p.length - 1; i >= 0; --i) {
+          if (p.charCodeAt(i) === 47) {
+            if (!matchedSlash) { start = i + 1; break; }
+          } else if (end === -1) {
+            matchedSlash = false;
+            end = i + 1;
+          }
+        }
+        if (end === -1) return '';
+        return p.slice(start, end);
+      },
+      extname(p) {
+        validatePathString(p, 'path');
+        let startDot = -1;
+        let startPart = 0;
+        let end = -1;
+        let matchedSlash = true;
+        let preDotState = 0;
+        for (let i = p.length - 1; i >= 0; --i) {
+          const code = p.charCodeAt(i);
+          if (code === 47) {
+            if (!matchedSlash) { startPart = i + 1; break; }
+            continue;
+          }
+          if (end === -1) { matchedSlash = false; end = i + 1; }
+          if (code === 46) {
+            if (startDot === -1) startDot = i;
+            else if (preDotState !== 1) preDotState = 1;
+          } else if (startDot !== -1) {
+            preDotState = -1;
+          }
+        }
+        if (startDot === -1 || end === -1 || preDotState === 0 || (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)) {
+          return '';
+        }
+        return p.slice(startDot, end);
+      },
+      format(pathObject) { return formatPathObj('/', pathObject); },
+      parse(p) {
+        validatePathString(p, 'path');
+        const ret = { root: '', dir: '', base: '', ext: '', name: '' };
+        if (p.length === 0) return ret;
+        const isAbsolute = p.charCodeAt(0) === 47;
+        let start;
+        if (isAbsolute) { ret.root = '/'; start = 1; }
+        else start = 0;
+        let startDot = -1;
+        let startPart = 0;
+        let end = -1;
+        let matchedSlash = true;
+        let i = p.length - 1;
+        let preDotState = 0;
+        for (; i >= start; --i) {
+          const code = p.charCodeAt(i);
+          if (code === 47) {
+            if (!matchedSlash) { startPart = i + 1; break; }
+            continue;
+          }
+          if (end === -1) { matchedSlash = false; end = i + 1; }
+          if (code === 46) {
+            if (startDot === -1) startDot = i;
+            else if (preDotState !== 1) preDotState = 1;
+          } else if (startDot !== -1) {
+            preDotState = -1;
+          }
+        }
+        if (end !== -1) {
+          const s = startPart === 0 && isAbsolute ? 1 : startPart;
+          if (startDot === -1 || preDotState === 0 || (preDotState === 1 && startDot === end - 1 && startDot === startPart + 1)) {
+            ret.base = ret.name = p.slice(s, end);
+          } else {
+            ret.name = p.slice(s, startDot);
+            ret.base = p.slice(s, end);
+            ret.ext = p.slice(startDot, end);
+          }
+        }
+        if (startPart > 0) ret.dir = p.slice(0, startPart - 1);
+        else if (isAbsolute) ret.dir = '/';
+        return ret;
+      },
+    };
+    posixImpl._makeLong = posixImpl.toNamespacedPath;
+
+    const targetWin32 = pathMod.win32 || {};
+    Object.assign(targetWin32, win32Impl);
+    const targetPosix = pathMod.posix || pathMod;
+    Object.assign(targetPosix, posixImpl);
+    Object.assign(pathMod, posixImpl);
+    targetWin32.win32 = targetWin32;
+    targetWin32.posix = targetPosix;
+    targetPosix.posix = targetPosix;
+    targetPosix.win32 = targetWin32;
+    pathMod.posix = targetPosix;
+    pathMod.win32 = targetWin32;
+    builtins['path/posix'] = builtins['node:path/posix'] = targetPosix;
+    builtins['path/win32'] = builtins['node:path/win32'] = targetWin32;
+  }
+
+  // util.promisify validation, util.aborted(signal, resource), util.MIMEType & util.MIMEParams
+  if (builtins.util) {
+    const utilMod = builtins.util;
+    const kCustomPromisified = Symbol.for('nodejs.util.promisify.custom');
+    const kCustomPromisifyArgs = Symbol.for('nodejs.util.promisify.customArgs');
+    const origPromisify = utilMod.promisify;
+    function fmtPromisifyReceived(val) {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      if (typeof val === 'string') return ` Received type string ('${val}')`;
+      if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return ` Received type ${typeof val} (${String(val)})`;
+      if (typeof val === 'symbol') return ` Received type symbol (${val.toString()})`;
+      return ` Received an instance of ${val && val.constructor && val.constructor.name || 'Object'}`;
+    }
+    utilMod.promisify = function promisify(original) {
+      if (typeof original !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "original" argument must be of type function.${fmtPromisifyReceived(original)}`, TypeError);
+      }
+      if (original[kCustomPromisified] !== undefined) {
+        const fn = original[kCustomPromisified];
+        if (typeof fn !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "util.promisify.custom" property must be of type function.', TypeError);
+        }
+        return Object.defineProperty(fn, kCustomPromisified, { value: fn, enumerable: false, writable: false, configurable: true });
+      }
+      if (typeof origPromisify === 'function') return origPromisify(original);
+      const customArgNames = original[kCustomPromisifyArgs];
+      function fn(...args) {
+        return new Promise((resolve, reject) => {
+          original.call(this, ...args, (err, ...values) => {
+            if (err) { reject(err); return; }
+            if (customArgNames && values.length > 1) {
+              const obj = {};
+              for (let i = 0; i < customArgNames.length; i++) obj[customArgNames[i]] = values[i];
+              resolve(obj);
+            } else {
+              resolve(values[0]);
+            }
+          });
+        });
+      }
+      Object.setPrototypeOf(fn, Object.getPrototypeOf(original));
+      Object.defineProperty(fn, kCustomPromisified, { value: fn, enumerable: false, writable: false, configurable: true });
+      return fn;
+    };
+    utilMod.promisify.custom = kCustomPromisified;
+
+    // util.aborted(signal, resource) with resource validation & listener cleanup
+    utilMod.aborted = function aborted(signal, resource) {
+      if (!signal || typeof signal !== 'object' || typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "signal" argument must be an instance of AbortSignal.', TypeError);
+      }
+      if (resource === null || (typeof resource !== 'object' && typeof resource !== 'function')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "resource" argument must be of type object.', TypeError);
+      }
+      if (signal.aborted) return Promise.resolve();
+      return new Promise((resolve) => {
+        const onAbort = () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (typeof FinalizationRegistry === 'function') {
+          const reg = new FinalizationRegistry(() => {
+            signal.removeEventListener('abort', onAbort);
+          });
+          reg.register(resource, undefined);
+        }
+      });
+    };
+
+    // WHATWG MIMEType & MIMEParams
+    if (typeof utilMod.MIMEType !== 'function') {
+      const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+      const HTTP_QUOTED_VALUE_RE = /^[\t \x21-\x7e\x80-\xff]*$/;
+      const mimeParamMap = new WeakMap();
+      const mimeTypeMap = new WeakMap();
+      function checkMimeParamRecv(self) {
+        const st = mimeParamMap.get(self);
+        if (!st) throw nodeErr('ERR_INVALID_THIS', 'Invalid receiver for MIMEParams', TypeError);
+        return st;
+      }
+      function checkMimeTypeRecv(self) {
+        const st = mimeTypeMap.get(self);
+        if (!st) throw nodeErr('ERR_INVALID_THIS', 'Invalid receiver for MIMEType', TypeError);
+        return st;
+      }
+      class MIMEParams {
+        constructor() {
+          mimeParamMap.set(this, new Map());
+        }
+        get(name) {
+          const m = checkMimeParamRecv(this);
+          const k = String(name).toLowerCase();
+          return m.has(k) ? m.get(k) : null;
+        }
+        has(name) {
+          const m = checkMimeParamRecv(this);
+          return m.has(String(name).toLowerCase());
+        }
+        set(name, value) {
+          const m = checkMimeParamRecv(this);
+          const n = String(name).toLowerCase();
+          const v = String(value);
+          if (!n || !HTTP_TOKEN_RE.test(n)) {
+            throw nodeErr('ERR_INVALID_MIME_SYNTAX', `The MIME syntax for a parameter name in "${name}" is not valid`, TypeError);
+          }
+          if (!HTTP_QUOTED_VALUE_RE.test(v)) {
+            throw nodeErr('ERR_INVALID_MIME_SYNTAX', `The MIME syntax for a parameter value in "${value}" is not valid`, TypeError);
+          }
+          m.set(n, v);
+        }
+        delete(name) {
+          const m = checkMimeParamRecv(this);
+          m.delete(String(name).toLowerCase());
+        }
+        *entries() {
+          const m = checkMimeParamRecv(this);
+          for (const pair of m.entries()) yield pair;
+        }
+        *keys() {
+          const m = checkMimeParamRecv(this);
+          for (const k of m.keys()) yield k;
+        }
+        *values() {
+          const m = checkMimeParamRecv(this);
+          for (const v of m.values()) yield v;
+        }
+        [Symbol.iterator]() { return this.entries(); }
+        toString() {
+          const m = checkMimeParamRecv(this);
+          let out = '';
+          for (const [k, v] of m.entries()) {
+            if (out.length > 0) out += ';';
+            const encoded = (!v || !HTTP_TOKEN_RE.test(v))
+              ? '"' + v.replace(/["\\]/g, '\\$&') + '"'
+              : v;
+            out += `${k}=${encoded}`;
+          }
+          return out;
+        }
+        toJSON() { return this.toString(); }
+      }
+      class MIMEType {
+        constructor(input) {
+          const raw = String(input).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+          const slashIdx = raw.indexOf('/');
+          if (slashIdx <= 0) {
+            throw nodeErr('ERR_INVALID_MIME_SYNTAX', `The MIME syntax for a type in "${input}" is not valid`, TypeError);
+          }
+          const type = raw.slice(0, slashIdx).toLowerCase();
+          if (!HTTP_TOKEN_RE.test(type)) {
+            throw nodeErr('ERR_INVALID_MIME_SYNTAX', `The MIME syntax for a type in "${input}" is not valid`, TypeError);
+          }
+          const rest = raw.slice(slashIdx + 1);
+          const semiIdx = rest.indexOf(';');
+          const rawSub = (semiIdx === -1 ? rest : rest.slice(0, semiIdx)).replace(/[\t\n\r ]+$/, '');
+          const subtype = rawSub.toLowerCase();
+          if (!subtype || !HTTP_TOKEN_RE.test(subtype)) {
+            throw nodeErr('ERR_INVALID_MIME_SYNTAX', `The MIME syntax for a subtype in "${input}" is not valid`, TypeError);
+          }
+          const params = new MIMEParams();
+          const pm = mimeParamMap.get(params);
+          if (semiIdx !== -1) {
+            let pos = semiIdx + 1;
+            const pstr = rest;
+            while (pos < pstr.length) {
+              while (pos < pstr.length && (pstr[pos] === ' ' || pstr[pos] === '\t' || pstr[pos] === '\n' || pstr[pos] === '\r')) pos++;
+              let nameStart = pos;
+              while (pos < pstr.length && pstr[pos] !== ';' && pstr[pos] !== '=') pos++;
+              const pName = pstr.slice(nameStart, pos).toLowerCase();
+              if (pos >= pstr.length) break;
+              if (pstr[pos] === ';') { pos++; continue; }
+              pos++; // skip '='
+              let pVal = '';
+              if (pos < pstr.length && pstr[pos] === '"') {
+                pos++;
+                while (pos < pstr.length) {
+                  const ch = pstr[pos++];
+                  if (ch === '"') break;
+                  if (ch === '\\' && pos < pstr.length) pVal += pstr[pos++];
+                  else pVal += ch;
+                }
+                while (pos < pstr.length && pstr[pos] !== ';') pos++;
+              } else {
+                const vStart = pos;
+                while (pos < pstr.length && pstr[pos] !== ';') pos++;
+                pVal = pstr.slice(vStart, pos).replace(/[\t\n\r ]+$/, '');
+              }
+              if (pos < pstr.length && pstr[pos] === ';') pos++;
+              if (pName && HTTP_TOKEN_RE.test(pName) && HTTP_QUOTED_VALUE_RE.test(pVal) && !pm.has(pName)) {
+                pm.set(pName, pVal);
+              }
+            }
+          }
+          mimeTypeMap.set(this, { type, subtype, params });
+        }
+        get type() { return checkMimeTypeRecv(this).type; }
+        set type(v) {
+          const st = checkMimeTypeRecv(this);
+          const s = String(v).toLowerCase();
+          if (!s || !HTTP_TOKEN_RE.test(s)) {
+            throw nodeErr('ERR_INVALID_MIME_SYNTAX', `The MIME syntax for a type in "${v}" is not valid`, TypeError);
+          }
+          st.type = s;
+        }
+        get subtype() { return checkMimeTypeRecv(this).subtype; }
+        set subtype(v) {
+          const st = checkMimeTypeRecv(this);
+          const s = String(v).toLowerCase();
+          if (!s || !HTTP_TOKEN_RE.test(s)) {
+            throw nodeErr('ERR_INVALID_MIME_SYNTAX', `The MIME syntax for a subtype in "${v}" is not valid`, TypeError);
+          }
+          st.subtype = s;
+        }
+        get essence() {
+          const st = checkMimeTypeRecv(this);
+          return `${st.type}/${st.subtype}`;
+        }
+        get params() { return checkMimeTypeRecv(this).params; }
+        toString() {
+          const st = checkMimeTypeRecv(this);
+          const ps = st.params.toString();
+          return ps ? `${st.type}/${st.subtype};${ps}` : `${st.type}/${st.subtype}`;
+        }
+        toJSON() { return this.toString(); }
+      }
+      utilMod.MIMEType = MIMEType;
+      utilMod.MIMEParams = MIMEParams;
+    }
+  }
+
+  // bun:internal-for-testing helpers (escapeRegExp, escapeRegExpForPackageNameMatching)
+  {
+    const target = builtins['bun:internal-for-testing'] || (builtins['bun:internal-for-testing'] = {});
+    if (typeof target.escapeRegExp !== 'function') {
+      target.escapeRegExp = function escapeRegExp(str) {
+        return String(str).replace(/[\\^$*+?.()|[\]{}]/g, '\\$&').replace(/-/g, '\\x2d');
+      };
+    }
+    if (typeof target.escapeRegExpForPackageNameMatching !== 'function') {
+      target.escapeRegExpForPackageNameMatching = function escapeRegExpForPackageNameMatching(str) {
+        return String(str).replace(/[\\^$+?.()|[\]{}]/g, '\\$&').replace(/\*/g, '.*').replace(/-/g, '\\x2d');
+      };
+    }
+  }
+
   // Done.
 };

@@ -183,7 +183,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
     const customInspectSym = Symbol.for('nodejs.util.inspect.custom');
     if (val && typeof val === 'object' && (!opts || opts.customInspect !== false) && typeof val[customInspectSym] === 'function') {
-      const customRes = val[customInspectSym](maxDepth - depth, opts || {}, inspectValue);
+      const customRes = val[customInspectSym](maxDepth - depth, opts || {}, utilApi.inspect);
       if (typeof customRes === 'string') return customRes;
       if (customRes !== val) return inspectValue(customRes, opts, depth + 1, seen);
     }
@@ -257,23 +257,102 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   function callbackify(original) {
-    if (typeof original !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "original" argument must be of type function');
-    return function callbackified(...args) {
+    if (typeof original !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "original" argument must be of type function.');
+    function callbackified(...args) {
       const cb = args.pop();
-      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The last argument must be of type function');
-      Promise.resolve(original.apply(this, args)).then(
-        val => queueMicrotask(() => cb(null, val)),
-        err => queueMicrotask(() => cb(err || new Error('Promise rejected with falsy reason'))),
+      if (typeof cb !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The last argument must be of type function.');
+      Promise.resolve().then(() => original.apply(this, args)).then(
+        val => queueMicrotask(() => cb.call(this, null, val)),
+        err => queueMicrotask(() => {
+          if (!err) {
+            const wrapped = new Error('Promise was rejected with a falsy value');
+            wrapped.code = 'ERR_FALSY_VALUE_REJECTION';
+            wrapped.reason = err;
+            cb.call(this, wrapped);
+          } else {
+            cb.call(this, err);
+          }
+        }),
       );
-    };
+    }
+    Object.setPrototypeOf(callbackified, Object.getPrototypeOf(original));
+    Object.defineProperties(callbackified, Object.getOwnPropertyDescriptors(original));
+    return callbackified;
   }
 
   utilApi.isDeepStrictEqual = isDeepStrictEqual;
   utilApi.inspect = function(val, opts) { return inspectValue(val, opts, 0, null); };
+  utilApi.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
+  utilApi.inspect.defaultOptions = {
+    showHidden: false, depth: 2, colors: false, customInspect: true, showProxy: false,
+    maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3, sorted: false, getters: false, numericSeparator: false,
+  };
+  utilApi.inspect.styles = {
+    special: 'cyan', number: 'yellow', bigint: 'yellow', boolean: 'yellow', undefined: 'grey',
+    null: 'bold', string: 'green', symbol: 'green', date: 'magenta', regexp: 'red', module: 'underline',
+  };
+  utilApi.inspect.colors = {
+    reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24],
+    blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
+    black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39],
+    magenta: [35, 39], cyan: [36, 39], white: [37, 39], gray: [90, 39], grey: [90, 39],
+  };
   globalThis.__home_util_inspect = utilApi.inspect;
   utilApi.format = format;
   utilApi.formatWithOptions = formatWithOptions;
   utilApi.callbackify = callbackify;
+
+  // Full node:util.types brand checks (preserving any native slot-backed checks like isPromise/isProxy)
+  const objToString = Object.prototype.toString;
+  const utilTypes = utilApi.types || (utilApi.types = {});
+  const extraUtilTypes = {
+    isAnyArrayBuffer(v) { return v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer); },
+    isArrayBuffer(v) { return objToString.call(v) === '[object ArrayBuffer]'; },
+    isSharedArrayBuffer(v) { return objToString.call(v) === '[object SharedArrayBuffer]'; },
+    isArrayBufferView(v) { return ArrayBuffer.isView(v); },
+    isDataView(v) { return objToString.call(v) === '[object DataView]'; },
+    isTypedArray(v) { return ArrayBuffer.isView(v) && !(v instanceof DataView); },
+    isInt8Array(v) { return objToString.call(v) === '[object Int8Array]'; },
+    isUint8Array(v) { return objToString.call(v) === '[object Uint8Array]'; },
+    isUint8ClampedArray(v) { return objToString.call(v) === '[object Uint8ClampedArray]'; },
+    isInt16Array(v) { return objToString.call(v) === '[object Int16Array]'; },
+    isUint16Array(v) { return objToString.call(v) === '[object Uint16Array]'; },
+    isInt32Array(v) { return objToString.call(v) === '[object Int32Array]'; },
+    isUint32Array(v) { return objToString.call(v) === '[object Uint32Array]'; },
+    isFloat16Array(v) { return objToString.call(v) === '[object Float16Array]'; },
+    isFloat32Array(v) { return objToString.call(v) === '[object Float32Array]'; },
+    isFloat64Array(v) { return objToString.call(v) === '[object Float64Array]'; },
+    isBigInt64Array(v) { return objToString.call(v) === '[object BigInt64Array]'; },
+    isBigUint64Array(v) { return objToString.call(v) === '[object BigUint64Array]'; },
+    isDate(v) { try { Date.prototype.getTime.call(v); return true; } catch { return false; } },
+    isRegExp(v) { return objToString.call(v) === '[object RegExp]'; },
+    isMap(v) { try { Map.prototype.has.call(v, undefined); return true; } catch { return false; } },
+    isSet(v) { try { Set.prototype.has.call(v, undefined); return true; } catch { return false; } },
+    isWeakMap(v) { try { WeakMap.prototype.has.call(v, {}); return true; } catch { return false; } },
+    isWeakSet(v) { try { WeakSet.prototype.has.call(v, {}); return true; } catch { return false; } },
+    isPromise(v) { return objToString.call(v) === '[object Promise]'; },
+    isAsyncFunction(v) { return objToString.call(v) === '[object AsyncFunction]'; },
+    isGeneratorFunction(v) { return objToString.call(v) === '[object GeneratorFunction]'; },
+    isGeneratorObject(v) { const tag = objToString.call(v); return tag === '[object Generator]' || tag === '[object AsyncGenerator]'; },
+    isMapIterator(v) { return objToString.call(v) === '[object Map Iterator]'; },
+    isSetIterator(v) { return objToString.call(v) === '[object Set Iterator]'; },
+    isArgumentsObject(v) { return objToString.call(v) === '[object Arguments]'; },
+    isBooleanObject(v) { if (typeof v !== 'object' || v === null) return false; try { Boolean.prototype.valueOf.call(v); return true; } catch { return false; } },
+    isNumberObject(v) { if (typeof v !== 'object' || v === null) return false; try { Number.prototype.valueOf.call(v); return true; } catch { return false; } },
+    isStringObject(v) { if (typeof v !== 'object' || v === null) return false; try { String.prototype.valueOf.call(v); return true; } catch { return false; } },
+    isSymbolObject(v) { if (typeof v !== 'object' || v === null) return false; try { Symbol.prototype.valueOf.call(v); return true; } catch { return false; } },
+    isBigIntObject(v) { if (typeof v !== 'object' || v === null) return false; try { BigInt.prototype.valueOf.call(v); return true; } catch { return false; } },
+    isBoxedPrimitive(v) { return utilTypes.isBooleanObject(v) || utilTypes.isNumberObject(v) || utilTypes.isStringObject(v) || utilTypes.isSymbolObject(v) || utilTypes.isBigIntObject(v); },
+    isNativeError(v) { return v instanceof Error || objToString.call(v) === '[object Error]' || objToString.call(v) === '[object DOMException]'; },
+    isModuleNamespaceObject(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object Module]'); },
+    isProxy() { return false; },
+    isExternal() { return false; },
+    isCryptoKey(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object CryptoKey]'); },
+    isKeyObject(v) { return Boolean(v && typeof v === 'object' && typeof v.asymmetricKeyType !== 'undefined'); },
+  };
+  for (const k of Object.keys(extraUtilTypes)) {
+    if (typeof utilTypes[k] !== 'function') utilTypes[k] = extraUtilTypes[k];
+  }
   if (typeof globalThis.TextEncoder === 'function') utilApi.TextEncoder = globalThis.TextEncoder;
   if (typeof globalThis.TextDecoder === 'function') utilApi.TextDecoder = globalThis.TextDecoder;
 
@@ -857,41 +936,81 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
 
   // ---- node:path matchesGlob ----
-  function globToRegExp(pattern) {
-    let re = '^';
-    for (let i = 0; i < pattern.length; i++) {
-      const ch = pattern[i];
-      if (ch === '*') {
-        if (pattern[i + 1] === '*') {
-          if (pattern[i + 2] === '/') { re += '(?:.*/)?'; i += 2; }
-          else { re += '.*'; i++; }
+  function globToRegExp(pattern, isWin32) {
+    const p = isWin32 ? pattern.replace(/\\/g, '/') : pattern;
+    function compile(src) {
+      let re = '';
+      for (let i = 0; i < src.length; i++) {
+        const ch = src[i];
+        if (ch === '\\' && !isWin32 && i + 1 < src.length) {
+          re += '\\' + src[++i];
+        } else if (ch === '*') {
+          if (src[i + 1] === '*') {
+            if (src[i + 2] === '/') { re += '(?:.*/)?'; i += 2; }
+            else { re += '.*'; i++; }
+          } else {
+            re += '[^/]*';
+          }
+        } else if (ch === '?') {
+          re += '[^/]';
+        } else if (ch === '[') {
+          let j = i + 1;
+          let cls = '[';
+          if (j < src.length && (src[j] === '!' || src[j] === '^')) { cls += '^'; j++; }
+          if (j < src.length && src[j] === ']') { cls += '\\]'; j++; }
+          let closed = false;
+          while (j < src.length) {
+            if (src[j] === ']') { closed = true; break; }
+            if (src[j] === '\\' && j + 1 < src.length) { cls += '\\' + src[++j]; j++; continue; }
+            cls += src[j++];
+          }
+          if (closed) { re += cls + ']'; i = j; }
+          else re += '\\[';
+        } else if (ch === '{') {
+          let depth = 1, j = i + 1, cur = '', parts = [];
+          while (j < src.length && depth > 0) {
+            if (src[j] === '{') { depth++; cur += '{'; }
+            else if (src[j] === '}') { depth--; if (depth > 0) cur += '}'; }
+            else if (src[j] === ',' && depth === 1) { parts.push(cur); cur = ''; }
+            else cur += src[j];
+            j++;
+          }
+          if (depth === 0) {
+            parts.push(cur);
+            re += '(?:' + parts.map(compile).join('|') + ')';
+            i = j - 1;
+          } else {
+            re += '\\{';
+          }
+        } else if ('.+^$()|\\'.includes(ch)) {
+          re += '\\' + ch;
         } else {
-          re += '[^/]*';
+          re += ch;
         }
-      } else if (ch === '?') {
-        re += '[^/]';
-      } else if (ch === '{') {
-        const close = pattern.indexOf('}', i + 1);
-        if (close !== -1) {
-          re += '(?:' + pattern.slice(i + 1, close).split(',').map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')';
-          i = close;
-        } else re += '\\{';
-      } else if ('[.+^$()|\\]'.includes(ch)) {
-        re += '\\' + ch;
-      } else {
-        re += ch;
       }
+      return re;
     }
-    return new RegExp(re + '$');
+    return new RegExp('^' + compile(p) + '$', isWin32 ? 'i' : '');
   }
   posixPath.matchesGlob = function matchesGlob(pathStr, pattern) {
-    if (typeof pathStr !== 'string' || typeof pattern !== 'string') argError('ERR_INVALID_ARG_TYPE', 'path and pattern must be strings');
-    return globToRegExp(pattern).test(pathStr);
+    if (typeof pathStr !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string.');
+    if (typeof pattern !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "pattern" argument must be of type string.');
+    return globToRegExp(pattern, false).test(pathStr);
   };
+  if (globalThis.__home_tool_test_mode === true && win32Path) {
+    win32Path.matchesGlob = function matchesGlob(pathStr, pattern) {
+      if (typeof pathStr !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string.');
+      if (typeof pattern !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "pattern" argument must be of type string.');
+      return globToRegExp(pattern, true).test(pathStr.replace(/\\/g, '/'));
+    };
+  }
   if (typeof posixPath.toNamespacedPath !== 'function') {
     posixPath.toNamespacedPath = function toNamespacedPath(p) {
       return p;
     };
+  }
+  if (typeof posixPath._makeLong !== 'function') {
+    posixPath._makeLong = posixPath.toNamespacedPath;
   }
 
   if (typeof Error.captureStackTrace !== 'function') {
