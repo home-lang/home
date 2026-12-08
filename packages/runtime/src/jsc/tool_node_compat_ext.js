@@ -509,32 +509,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     const origDeflateRawSync = zlib.deflateRawSync;
     const origInflateRawSync = zlib.inflateRawSync;
 
-    function validateZlibOpts(opts) {
-      if (opts === undefined || opts === null) return {};
-      if (typeof opts !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+    function fmtZlibReceived(val) {
+      if (val === null) return 'null';
+      if (val === undefined) return 'undefined';
+      if (typeof val === 'string') return `type string ('${val}')`;
+      if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return `type ${typeof val} (${String(val)})`;
+      if (typeof val === 'symbol') return `type symbol (${val.toString()})`;
+      if (typeof val === 'function') return `function ${val.name || ''}`;
+      return `an instance of ${val && val.constructor && val.constructor.name || 'Object'}`;
+    }
+
+    function validateZlibOpts(opts, isInflate) {
+      if (opts === undefined || opts === null || typeof opts !== 'object') return {};
       if (opts.chunkSize !== undefined) {
-        if (typeof opts.chunkSize !== 'number' || Number.isNaN(opts.chunkSize)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.chunkSize" property must be of type number.', TypeError);
-        if (opts.chunkSize < 64) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.chunkSize" is out of range. It must be >= 64.', RangeError);
+        if (typeof opts.chunkSize !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.chunkSize" property must be of type number. Received ${fmtZlibReceived(opts.chunkSize)}`, TypeError);
+        if (!Number.isFinite(opts.chunkSize)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.chunkSize" is out of range. It must be a finite number. Received ${opts.chunkSize}`, RangeError);
+        if (opts.chunkSize < 64) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.chunkSize" is out of range. It must be >= 64. Received ${opts.chunkSize}`, RangeError);
       }
       if (opts.windowBits !== undefined) {
-        if (typeof opts.windowBits !== 'number' || Number.isNaN(opts.windowBits)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.windowBits" property must be of type number.', TypeError);
-        if (opts.windowBits < 8 || opts.windowBits > 15) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.windowBits" is out of range.', RangeError);
+        if (typeof opts.windowBits !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.windowBits" property must be of type number. Received ${fmtZlibReceived(opts.windowBits)}`, TypeError);
+        if (!Number.isFinite(opts.windowBits)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.windowBits" is out of range. It must be a finite number. Received ${opts.windowBits}`, RangeError);
+        const minW = isInflate ? 0 : 8;
+        if ((isInflate ? (opts.windowBits !== 0 && (opts.windowBits < 8 || opts.windowBits > 15)) : (opts.windowBits < minW || opts.windowBits > 15))) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.windowBits" is out of range. It must be >= ${minW} and <= 15. Received ${opts.windowBits}`, RangeError);
+        }
       }
       if (opts.level !== undefined) {
-        if (typeof opts.level !== 'number' || Number.isNaN(opts.level)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.level" property must be of type number.', TypeError);
-        if (opts.level < -1 || opts.level > 9) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.level" is out of range. It must be >= -1 and <= 9.', RangeError);
+        if (typeof opts.level !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.level" property must be of type number. Received ${fmtZlibReceived(opts.level)}`, TypeError);
+        if (!Number.isFinite(opts.level) || opts.level < -1 || opts.level > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be >= -1 and <= 9. Received ${opts.level}`, RangeError);
       }
       if (opts.memLevel !== undefined) {
-        if (typeof opts.memLevel !== 'number' || Number.isNaN(opts.memLevel)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.memLevel" property must be of type number.', TypeError);
-        if (opts.memLevel < 1 || opts.memLevel > 9) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.memLevel" is out of range. It must be >= 1 and <= 9.', RangeError);
+        if (typeof opts.memLevel !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.memLevel" property must be of type number. Received ${fmtZlibReceived(opts.memLevel)}`, TypeError);
+        if (!Number.isFinite(opts.memLevel) || opts.memLevel < 1 || opts.memLevel > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.memLevel" is out of range. It must be >= 1 and <= 9. Received ${opts.memLevel}`, RangeError);
       }
       if (opts.strategy !== undefined) {
-        if (typeof opts.strategy !== 'number' || Number.isNaN(opts.strategy)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.strategy" property must be of type number.', TypeError);
-        if (opts.strategy < 0 || opts.strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.strategy" is out of range.', RangeError);
+        if (typeof opts.strategy !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.strategy" property must be of type number. Received ${fmtZlibReceived(opts.strategy)}`, TypeError);
+        if (!Number.isFinite(opts.strategy) || opts.strategy < 0 || opts.strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. Received ${opts.strategy}`, RangeError);
+      }
+      if (opts.flush !== undefined) {
+        if (typeof opts.flush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type number. Received ${fmtZlibReceived(opts.flush)}`, TypeError);
+        if (!Number.isFinite(opts.flush) || opts.flush < 0 || opts.flush > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.flush" is out of range. Received ${opts.flush}`, RangeError);
+      }
+      if (opts.finishFlush !== undefined) {
+        if (typeof opts.finishFlush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.finishFlush" property must be of type number. Received ${fmtZlibReceived(opts.finishFlush)}`, TypeError);
+        if (!Number.isFinite(opts.finishFlush) || opts.finishFlush < 0 || opts.finishFlush > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.finishFlush" is out of range. Received ${opts.finishFlush}`, RangeError);
+      }
+      if (opts.dictionary !== undefined && !ArrayBuffer.isView(opts.dictionary) && !(opts.dictionary instanceof ArrayBuffer)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.dictionary" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received ${fmtZlibReceived(opts.dictionary)}`, TypeError);
       }
       if (opts.maxOutputLength !== undefined) {
-        if (typeof opts.maxOutputLength !== 'number' || Number.isNaN(opts.maxOutputLength)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.maxOutputLength" property must be of type number.', TypeError);
-        if (opts.maxOutputLength < 0) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.maxOutputLength" is out of range.', RangeError);
+        if (typeof opts.maxOutputLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.maxOutputLength" property must be of type number. Received ${fmtZlibReceived(opts.maxOutputLength)}`, TypeError);
+        if (!Number.isFinite(opts.maxOutputLength) || opts.maxOutputLength < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.maxOutputLength" is out of range. Received ${opts.maxOutputLength}`, RangeError);
       }
       return opts;
     }
@@ -595,63 +620,90 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.inflateRaw = wrapAsync(zlib.inflateRawSync);
     zlib.unzip = wrapAsync(zlib.unzipSync);
 
-    class ZlibBase extends Transform {
-      constructor(syncFn, opts) {
-        const o = validateZlibOpts(opts);
-        super(o.highWaterMark !== undefined ? { highWaterMark: o.highWaterMark } : undefined);
-        this._zlibSyncFn = syncFn;
-        this._zlibOpts = o;
+    function ZlibBase(syncFn, opts, isInflate) {
+      if (!(this instanceof ZlibBase)) return new ZlibBase(syncFn, opts, isInflate);
+      const o = validateZlibOpts(opts, isInflate);
+      Transform.call(this, o.highWaterMark !== undefined ? { highWaterMark: o.highWaterMark } : undefined);
+      this._zlibSyncFn = syncFn;
+      this._zlibOpts = o;
+      this._zlibChunks = [];
+      this._handle = {};
+      this.bytesWritten = 0;
+      this.bytesRead = 0;
+    }
+    Object.setPrototypeOf(ZlibBase.prototype, Transform.prototype);
+    Object.setPrototypeOf(ZlibBase, Transform);
+    ZlibBase.prototype._destroy = function _destroy(err, cb) {
+      this._handle = null;
+      this._zlibChunks = [];
+      cb(err);
+    };
+    ZlibBase.prototype._transform = function _transform(chunk, _enc, cb) {
+      if (this.destroyed) { cb(); return; }
+      try {
+        const b = toZlibInput(chunk);
+        this.bytesWritten += b.byteLength;
+        this._zlibChunks.push(b);
+        cb();
+      } catch (err) {
+        cb(err);
+      }
+    };
+    ZlibBase.prototype._flush = function _flush(cb) {
+      if (this.destroyed) { cb(); return; }
+      try {
+        const all = this._zlibChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._zlibChunks);
         this._zlibChunks = [];
-        this.bytesWritten = 0;
-        this.bytesRead = 0;
+        const out = this._zlibSyncFn(all, { ...this._zlibOpts, info: false });
+        this.bytesRead = out.byteLength;
+        if (out.byteLength > 0) this.push(out);
+        cb();
+      } catch (err) {
+        cb(err);
       }
-      _transform(chunk, _enc, cb) {
-        try {
-          const b = toZlibInput(chunk);
-          this.bytesWritten += b.byteLength;
-          this._zlibChunks.push(b);
-          cb();
-        } catch (err) {
-          cb(err);
-        }
+    };
+    ZlibBase.prototype.flush = function flush(kind, cb) {
+      if (typeof kind === 'function') { cb = kind; kind = 3; }
+      if (kind !== undefined) {
+        if (typeof kind !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "kind" argument must be of type number. Received ${fmtZlibReceived(kind)}`, TypeError);
+        if (!Number.isFinite(kind) || kind < 0 || kind > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "kind" is out of range. Received ${kind}`, RangeError);
       }
-      _flush(cb) {
-        try {
-          const all = this._zlibChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._zlibChunks);
-          this._zlibChunks = [];
-          const out = this._zlibSyncFn(all, { ...this._zlibOpts, info: false });
-          this.bytesRead = out.byteLength;
-          if (out.byteLength > 0) this.push(out);
-          cb();
-        } catch (err) {
-          cb(err);
-        }
+      if (typeof cb === 'function') queueMicrotask(() => cb());
+    };
+    ZlibBase.prototype.params = function params(level, strategy, cb) {
+      if (typeof level !== 'number' || level < -1 || level > 9) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "level" is out of range.', RangeError);
+      if (typeof strategy !== 'number' || strategy < 0 || strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "strategy" is out of range.', RangeError);
+      if (typeof cb === 'function') queueMicrotask(() => cb());
+    };
+    ZlibBase.prototype.reset = function reset() {
+      this._zlibChunks = [];
+    };
+    ZlibBase.prototype.close = function close(cb) {
+      this.destroy();
+      if (typeof cb === 'function') queueMicrotask(() => cb());
+    };
+
+    function makeZlibCtor(name, syncFn, isInflate) {
+      function Ctor(o) {
+        if (!(this instanceof Ctor)) return new Ctor(o);
+        ZlibBase.call(this, syncFn, o, isInflate);
       }
-      flush(_kind, cb) {
-        if (typeof _kind === 'function') cb = _kind;
-        if (typeof cb === 'function') queueMicrotask(() => cb());
-      }
-      params(_level, _strategy, cb) {
-        if (typeof cb === 'function') queueMicrotask(() => cb());
-      }
-      reset() {
-        this._zlibChunks = [];
-      }
-      close(cb) {
-        this.destroy();
-        if (typeof cb === 'function') queueMicrotask(() => cb());
-      }
+      Object.defineProperty(Ctor, 'name', { value: name });
+      Object.setPrototypeOf(Ctor.prototype, ZlibBase.prototype);
+      Object.setPrototypeOf(Ctor, ZlibBase);
+      return Ctor;
     }
 
-    class Gzip extends ZlibBase { constructor(o) { super(zlib.gzipSync, o); } }
-    class Gunzip extends ZlibBase { constructor(o) { super(zlib.gunzipSync, o); } }
-    class Deflate extends ZlibBase { constructor(o) { super(zlib.deflateSync, o); } }
-    class Inflate extends ZlibBase { constructor(o) { super(zlib.inflateSync, o); } }
-    class DeflateRaw extends ZlibBase { constructor(o) { super(zlib.deflateRawSync, o); } }
-    class InflateRaw extends ZlibBase { constructor(o) { super(zlib.inflateRawSync, o); } }
-    class Unzip extends ZlibBase { constructor(o) { super(zlib.unzipSync, o); } }
+    const Gzip = makeZlibCtor('Gzip', zlib.gzipSync, false);
+    const Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, true);
+    const Deflate = makeZlibCtor('Deflate', zlib.deflateSync, false);
+    const Inflate = makeZlibCtor('Inflate', zlib.inflateSync, true);
+    const DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, false);
+    const InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, true);
+    const Unzip = makeZlibCtor('Unzip', zlib.unzipSync, true);
 
     zlib.ZlibBase = ZlibBase;
+    zlib.Zlib = ZlibBase;
     zlib.Gzip = Gzip;
     zlib.Gunzip = Gunzip;
     zlib.Deflate = Deflate;
@@ -666,6 +718,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     zlib.createDeflateRaw = (o) => new DeflateRaw(o);
     zlib.createInflateRaw = (o) => new InflateRaw(o);
     zlib.createUnzip = (o) => new Unzip(o);
+
+    const zlibConstants = Object.freeze(Object.assign({
+      Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5,
+      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3,
+      Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
+      Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
+      Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
+      Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
+      Z_MIN_CHUNK: 64, Z_MAX_CHUNK: Infinity, Z_DEFAULT_CHUNK: 16384,
+      Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
+      Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
+      DEFLATE: 1, INFLATE: 2, GZIP: 3, GUNZIP: 4, DEFLATERAW: 5, INFLATERAW: 6, UNZIP: 7,
+      BROTLI_DECODE: 8, BROTLI_ENCODE: 9,
+      BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2, BROTLI_OPERATION_EMIT_METADATA: 3,
+      BROTLI_PARAM_MODE: 0, BROTLI_PARAM_QUALITY: 1, BROTLI_PARAM_LGWIN: 2, BROTLI_PARAM_LGBLOCK: 3,
+      BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: 4, BROTLI_PARAM_SIZE_HINT: 5,
+      BROTLI_PARAM_LARGE_WINDOW: 6, BROTLI_PARAM_NPOSTFIX: 7, BROTLI_PARAM_NDIRECT: 8,
+      BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION: 0, BROTLI_DECODER_PARAM_LARGE_WINDOW: 1,
+      BROTLI_DEFAULT_QUALITY: 11, BROTLI_MIN_QUALITY: 0, BROTLI_MAX_QUALITY: 11,
+      BROTLI_DEFAULT_WINDOW: 22, BROTLI_MIN_WINDOW_BITS: 10, BROTLI_MAX_WINDOW_BITS: 24,
+      BROTLI_MODE_GENERIC: 0, BROTLI_MODE_TEXT: 1, BROTLI_MODE_FONT: 2,
+    }, zlib.constants || {}));
+    Object.defineProperty(zlib, 'constants', { value: zlibConstants, writable: false, configurable: false, enumerable: true });
+    const zlibCodes = Object.freeze({
+      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3,
+      Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
+      '0': 'Z_OK', '1': 'Z_STREAM_END', '2': 'Z_NEED_DICT', '-1': 'Z_ERRNO', '-2': 'Z_STREAM_ERROR',
+      '-3': 'Z_DATA_ERROR', '-4': 'Z_MEM_ERROR', '-5': 'Z_BUF_ERROR', '-6': 'Z_VERSION_ERROR',
+    });
+    Object.defineProperty(zlib, 'codes', { value: zlibCodes, writable: false, configurable: false, enumerable: true });
 
     // IEEE 802.3 CRC-32 (Node 22+ zlib.crc32)
     const crcTable = new Uint32Array(256);
@@ -3707,6 +3789,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
     if (typeof globalThis.URL.revokeObjectURL !== 'function') {
       globalThis.URL.revokeObjectURL = function revokeObjectURL(url) {
+        if (arguments.length < 1) {
+          throw nodeErr('ERR_MISSING_ARGS', 'The "id" argument must be specified', TypeError);
+        }
         objectURLStore.delete(String(url));
       };
     }
@@ -4947,6 +5032,647 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     stream.pipeline = enhancedPipeline;
     stream.promises.finished = enhancedFinishedPromise;
     stream.promises.pipeline = enhancedPipelinePromise;
+  }
+
+  // ---- 21. Batch 21: StringDecoder hook, fs.ReadStream/WriteStream, fs.Dir/opendir, fs.statfs, url.format validation ----
+  if (builtins.string_decoder && typeof builtins.string_decoder.StringDecoder === 'function') {
+    globalThis.__home_string_decoder = builtins.string_decoder.StringDecoder;
+  }
+
+  if (builtins.url && typeof builtins.url.format === 'function') {
+    const origUrlFormat = builtins.url.format;
+    builtins.url.format = function format(urlObject, options) {
+      if (typeof urlObject !== 'string' && (typeof urlObject !== 'object' || urlObject === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "urlObject" argument must be one of type Object or string.', TypeError);
+      }
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      return origUrlFormat.call(this, urlObject, options);
+    };
+  }
+
+  if (builtins.fs && Readable && Writable) {
+    const fsMod = builtins.fs;
+    function normalizeFsPath(p) {
+      if (typeof p === 'string') return p;
+      if (Buffer.isBuffer(p)) return p.toString('utf8');
+      if (p && typeof p === 'object' && p.href && p.protocol === 'file:') {
+        return builtins.url && typeof builtins.url.fileURLToPath === 'function' ? builtins.url.fileURLToPath(p) : decodeURIComponent(p.pathname);
+      }
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of Buffer or URL.', TypeError);
+    }
+
+    function copyFsStreamOpts(options) {
+      if (options === undefined || options === null) return {};
+      if (typeof options === 'string') return { encoding: options };
+      if (typeof options !== 'object' || Array.isArray(options)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type string or an instance of Object.', TypeError);
+      }
+      return Object.create(options);
+    }
+
+    function validateFsStartEnd(start, end) {
+      if (start !== undefined) {
+        if (typeof start !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "start" argument must be of type number.', TypeError);
+        if (!Number.isInteger(start) || start < 0 || start > Number.MAX_SAFE_INTEGER) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "start" is out of range. It must be >= 0 and <= 9007199254740991.', RangeError);
+        }
+      }
+      if (end !== undefined && end !== Infinity) {
+        if (typeof end !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "end" argument must be of type number.', TypeError);
+        if (!Number.isInteger(end) || end < 0 || end > Number.MAX_SAFE_INTEGER) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "end" is out of range. It must be >= 0 and <= 9007199254740991.', RangeError);
+        }
+        if (start !== undefined && start > end) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "start" is out of range. It must be <= "end".', RangeError);
+        }
+      }
+    }
+
+    function ReadStream(filePath, options) {
+      if (!(this instanceof ReadStream)) return new ReadStream(filePath, options);
+      const opts = copyFsStreamOpts(options);
+      if (opts.highWaterMark === undefined) opts.highWaterMark = 64 * 1024;
+      validateFsStartEnd(opts.start, opts.end);
+      if (opts.autoClose === undefined) opts.autoClose = true;
+      if (opts.emitClose === undefined) opts.emitClose = true;
+      const customFs = opts.fs || null;
+      const rawFd = opts.fd;
+      let handleObj = null;
+      let fdNum = null;
+      if (rawFd !== undefined && rawFd !== null) {
+        if (typeof rawFd === 'number') {
+          fdNum = rawFd;
+        } else if (typeof rawFd === 'object' && typeof rawFd.fd === 'number') {
+          handleObj = rawFd;
+          fdNum = rawFd.fd;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number or FileHandle.', TypeError);
+        }
+      }
+      this.path = fdNum !== null && (filePath === null || filePath === undefined) ? undefined : normalizeFsPath(filePath);
+      this.fd = fdNum;
+      this._handle = handleObj;
+      this.flags = opts.flags === undefined ? 'r' : opts.flags;
+      this.mode = opts.mode === undefined ? 0o666 : opts.mode;
+      this.start = opts.start;
+      this.end = opts.end === undefined ? Infinity : opts.end;
+      this.autoClose = Boolean(opts.autoClose);
+      this.pos = this.start;
+      this.bytesRead = 0;
+      this._fs = customFs;
+      this._closing = false;
+      this._constructCb = null;
+      Readable.call(this, {
+        highWaterMark: opts.highWaterMark,
+        encoding: opts.encoding,
+        autoDestroy: this.autoClose,
+        emitClose: opts.emitClose,
+        signal: opts.signal,
+      });
+    }
+    Object.setPrototypeOf(ReadStream.prototype, Readable.prototype);
+    Object.setPrototypeOf(ReadStream, Readable);
+    Object.defineProperty(ReadStream.prototype, 'pending', {
+      configurable: true,
+      get() { return this.fd === null; },
+    });
+    ReadStream.prototype.open = function open() {
+      const openFn = (this._fs && this._fs.open) || fsMod.open;
+      openFn(this.path, this.flags, this.mode, (err, fd) => {
+        if (err) {
+          if (this._constructCb) {
+            const cb = this._constructCb;
+            this._constructCb = null;
+            cb(err);
+          } else {
+            this.destroy(err);
+          }
+          return;
+        }
+        this.fd = fd;
+        this.emit('open', fd);
+        this.emit('ready');
+        if (this._constructCb) {
+          const cb = this._constructCb;
+          this._constructCb = null;
+          cb();
+        }
+      });
+    };
+    ReadStream.prototype._construct = function _construct(cb) {
+      if (typeof this.fd === 'number') {
+        cb();
+        return;
+      }
+      this._constructCb = cb;
+      this.open();
+    };
+    ReadStream.prototype._read = function _read(n) {
+      if (typeof this.fd !== 'number') {
+        this.once('open', () => this._read(n));
+        return;
+      }
+      if (this.destroyed) return;
+      let toRead = Math.min(this.readableHighWaterMark || 65536, n || 65536);
+      if (this.end !== Infinity) {
+        const curPos = this.pos === undefined ? 0 : this.pos;
+        toRead = Math.min(this.end - curPos + 1, toRead);
+      }
+      if (toRead <= 0) {
+        this.push(null);
+        return;
+      }
+      const ab = new ArrayBuffer(toRead);
+      const buf = Buffer.from(ab, 0, toRead);
+      const readFn = (this._fs && this._fs.read) || fsMod.read;
+      const posArg = this.pos === undefined ? null : this.pos;
+      readFn(this.fd, buf, 0, toRead, posArg, (err, bytesRead, outBuf) => {
+        if (err) {
+          this.destroy(err);
+          return;
+        }
+        if (bytesRead > 0) {
+          this.bytesRead += bytesRead;
+          if (this.pos !== undefined) this.pos += bytesRead;
+          const b = outBuf || buf;
+          const slice = bytesRead === b.length ? b : Buffer.from(b.subarray(0, bytesRead));
+          this.push(slice);
+        } else {
+          this.push(null);
+        }
+      });
+    };
+    ReadStream.prototype._destroy = function _destroy(err, cb) {
+      if (this.autoClose && typeof this.fd === 'number' && !this._closing) {
+        this._closing = true;
+        const fd = this.fd;
+        this.fd = null;
+        if (this._handle && typeof this._handle.close === 'function') {
+          this._handle.close().then(() => cb(err), (closeErr) => cb(err || closeErr));
+          return;
+        }
+        const closeFn = (this._fs && this._fs.close) || fsMod.close;
+        closeFn(fd, (closeErr) => cb(err || closeErr));
+      } else {
+        this.fd = null;
+        cb(err);
+      }
+    };
+    ReadStream.prototype.close = function close(cb) {
+      if (typeof cb === 'function') {
+        if (this.closed) process.nextTick(cb);
+        else this.once('close', () => cb());
+      }
+      this.destroy();
+    };
+
+    function WriteStream(filePath, options) {
+      if (!(this instanceof WriteStream)) return new WriteStream(filePath, options);
+      const opts = copyFsStreamOpts(options);
+      if (opts.highWaterMark === undefined) opts.highWaterMark = 16 * 1024;
+      validateFsStartEnd(opts.start, undefined);
+      if (opts.autoClose === undefined) opts.autoClose = true;
+      if (opts.emitClose === undefined) opts.emitClose = true;
+      const customFs = opts.fs || null;
+      const rawFd = opts.fd;
+      let handleObj = null;
+      let fdNum = null;
+      if (rawFd !== undefined && rawFd !== null) {
+        if (typeof rawFd === 'number') {
+          fdNum = rawFd;
+        } else if (typeof rawFd === 'object' && typeof rawFd.fd === 'number') {
+          handleObj = rawFd;
+          fdNum = rawFd.fd;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number or FileHandle.', TypeError);
+        }
+      }
+      this.path = fdNum !== null && (filePath === null || filePath === undefined) ? undefined : normalizeFsPath(filePath);
+      this.fd = fdNum;
+      this._handle = handleObj;
+      this.flags = opts.flags === undefined ? 'w' : opts.flags;
+      this.mode = opts.mode === undefined ? 0o666 : opts.mode;
+      this.start = opts.start;
+      this.autoClose = Boolean(opts.autoClose);
+      this.pos = this.start;
+      this.bytesWritten = 0;
+      if (opts.flush !== undefined && opts.flush !== null && typeof opts.flush !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.flush" property must be of type boolean.', TypeError);
+      }
+      this._flush = Boolean(opts.flush);
+      this._fs = customFs;
+      this._closing = false;
+      this._constructCb = null;
+      Writable.call(this, {
+        highWaterMark: opts.highWaterMark,
+        defaultEncoding: opts.encoding || 'utf8',
+        autoDestroy: this.autoClose,
+        emitClose: opts.emitClose,
+        signal: opts.signal,
+      });
+    }
+    Object.setPrototypeOf(WriteStream.prototype, Writable.prototype);
+    Object.setPrototypeOf(WriteStream, Writable);
+    Object.defineProperty(WriteStream.prototype, 'pending', {
+      configurable: true,
+      get() { return this.fd === null; },
+    });
+    WriteStream.prototype.open = function open() {
+      const openFn = (this._fs && this._fs.open) || fsMod.open;
+      openFn(this.path, this.flags, this.mode, (err, fd) => {
+        if (err) {
+          if (this._constructCb) {
+            const cb = this._constructCb;
+            this._constructCb = null;
+            cb(err);
+          } else {
+            this.destroy(err);
+          }
+          return;
+        }
+        this.fd = fd;
+        this.emit('open', fd);
+        this.emit('ready');
+        if (this._constructCb) {
+          const cb = this._constructCb;
+          this._constructCb = null;
+          cb();
+        }
+      });
+    };
+    WriteStream.prototype._construct = function _construct(cb) {
+      if (typeof this.fd === 'number') {
+        cb();
+        return;
+      }
+      this._constructCb = cb;
+      this.open();
+    };
+    WriteStream.prototype._write = function _write(data, _encoding, cb) {
+      if (typeof this.fd !== 'number') {
+        this.once('open', () => this._write(data, _encoding, cb));
+        return;
+      }
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const writeFn = (this._fs && this._fs.write) || fsMod.write;
+      const posArg = this.pos === undefined ? null : this.pos;
+      writeFn(this.fd, buf, 0, buf.length, posArg, (err, bytesWritten) => {
+        if (err) {
+          cb(err);
+          return;
+        }
+        this.bytesWritten += bytesWritten;
+        if (this.pos !== undefined) this.pos += bytesWritten;
+        cb();
+      });
+    };
+    WriteStream.prototype._writev = function _writev(chunks, cb) {
+      if (typeof this.fd !== 'number') {
+        this.once('open', () => this._writev(chunks, cb));
+        return;
+      }
+      const bufs = chunks.map(c => Buffer.isBuffer(c.chunk) ? c.chunk : Buffer.from(c.chunk, c.encoding));
+      if (this._fs && typeof this._fs.writev === 'function') {
+        const posArg = this.pos === undefined ? null : this.pos;
+        this._fs.writev(this.fd, bufs, posArg, (err, bytesWritten) => {
+          if (err) { cb(err); return; }
+          this.bytesWritten += bytesWritten;
+          if (this.pos !== undefined) this.pos += bytesWritten;
+          cb();
+        });
+        return;
+      }
+      const merged = Buffer.concat(bufs);
+      this._write(merged, 'buffer', cb);
+    };
+    WriteStream.prototype._destroy = function _destroy(err, cb) {
+      const doClose = (flushErr) => {
+        const finalErr = err || flushErr;
+        if (this.autoClose && typeof this.fd === 'number' && !this._closing) {
+          this._closing = true;
+          const fd = this.fd;
+          this.fd = null;
+          if (this._handle && typeof this._handle.close === 'function') {
+            this._handle.close().then(() => cb(finalErr), (closeErr) => cb(finalErr || closeErr));
+            return;
+          }
+          const closeFn = (this._fs && this._fs.close) || fsMod.close;
+          closeFn(fd, (closeErr) => cb(finalErr || closeErr));
+        } else {
+          this.fd = null;
+          cb(finalErr);
+        }
+      };
+      if (this._flush && !this._flushed && typeof this.fd === 'number' && !err) {
+        this._flushed = true;
+        const fsyncFn = (this._fs && this._fs.fsync) || fsMod.fsync;
+        if (typeof fsyncFn === 'function') {
+          fsyncFn(this.fd, (fsyncErr) => doClose(fsyncErr));
+          return;
+        }
+      }
+      doClose(null);
+    };
+    WriteStream.prototype._final = function _final(cb) {
+      if (this._flush && !this._flushed && typeof this.fd === 'number') {
+        this._flushed = true;
+        const fsyncFn = (this._fs && this._fs.fsync) || fsMod.fsync;
+        if (typeof fsyncFn === 'function') {
+          fsyncFn(this.fd, cb);
+          return;
+        }
+      }
+      cb();
+    };
+    WriteStream.prototype.close = function close(cb) {
+      if (typeof cb === 'function') {
+        if (this.closed) process.nextTick(cb);
+        else this.once('close', () => cb());
+      }
+      this.destroy();
+    };
+
+    fsMod.ReadStream = ReadStream;
+    fsMod.FileReadStream = ReadStream;
+    fsMod.WriteStream = WriteStream;
+    fsMod.FileWriteStream = WriteStream;
+    fsMod.createReadStream = function createReadStream(p, opts) { return new ReadStream(p, opts); };
+    fsMod.createWriteStream = function createWriteStream(p, opts) { return new WriteStream(p, opts); };
+
+    if (fsMod.promises && typeof fsMod.promises.open === 'function') {
+      const origPromisesOpen = fsMod.promises.open;
+      fsMod.promises.open = async function open(filePath, flags, mode) {
+        const handle = await origPromisesOpen.call(this, filePath, flags, mode);
+        if (handle && typeof handle === 'object') {
+          if (typeof handle.on !== 'function') {
+            const ee = new EventEmitter();
+            for (const m of ['on', 'once', 'off', 'addListener', 'removeListener', 'removeAllListeners', 'emit', 'listeners', 'listenerCount', 'prependListener', 'prependOnceListener']) {
+              handle[m] = ee[m].bind(ee);
+            }
+          }
+          if (typeof handle.close === 'function' && !handle.__home_close_wrapped) {
+            const origClose = handle.close.bind(handle);
+            handle.__home_close_wrapped = true;
+            handle.close = async function close() {
+              const r = await origClose();
+              if (typeof handle.emit === 'function') handle.emit('close');
+              return r;
+            };
+          }
+          handle.createReadStream = function createReadStream(opts) {
+            const o = copyFsStreamOpts(opts);
+            o.fd = handle;
+            return new ReadStream(null, o);
+          };
+          handle.createWriteStream = function createWriteStream(opts) {
+            const o = copyFsStreamOpts(opts);
+            o.fd = handle;
+            return new WriteStream(null, o);
+          };
+        }
+        return handle;
+      };
+    }
+
+    // 21b. fs.Dir, fs.Dirent, fs.opendir, fs.opendirSync, fs.promises.opendir
+    const DirentCtor = fsMod.Dirent || class Dirent {
+      constructor(name, parentPath, type) {
+        this.name = name;
+        this.parentPath = parentPath;
+        this.path = parentPath;
+        this._type = type;
+      }
+      isFile() { return this._type === 'file'; }
+      isDirectory() { return this._type === 'dir'; }
+      isSymbolicLink() { return this._type === 'symlink'; }
+      isBlockDevice() { return this._type === 'block'; }
+      isCharacterDevice() { return this._type === 'char'; }
+      isFIFO() { return this._type === 'fifo'; }
+      isSocket() { return this._type === 'socket'; }
+    };
+    if (!fsMod.Dirent) fsMod.Dirent = DirentCtor;
+
+    const dirStateMap = new WeakMap();
+    class Dir {
+      constructor(dirPath, entries) {
+        dirStateMap.set(this, { path: dirPath, entries, index: 0, closed: false, busy: false });
+      }
+      get path() {
+        const st = dirStateMap.get(this);
+        if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
+        return st.path;
+      }
+      readSync() {
+        const st = dirStateMap.get(this);
+        if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
+        if (st.closed) throw nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed');
+        if (st.busy) throw nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot do synchronous work on directory with async operation in flight');
+        if (st.index >= st.entries.length) return null;
+        return st.entries[st.index++];
+      }
+      read(cb) {
+        const st = dirStateMap.get(this);
+        if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
+        const exec = (resolve, reject) => {
+          if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
+          if (st.busy) { reject(nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot do concurrent read on directory')); return; }
+          st.busy = true;
+          setImmediate(() => {
+            st.busy = false;
+            if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
+            const entry = st.index >= st.entries.length ? null : st.entries[st.index++];
+            resolve(entry);
+          });
+        };
+        if (cb !== undefined) {
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          exec((val) => cb(null, val), (err) => cb(err));
+          return;
+        }
+        return new Promise(exec);
+      }
+      closeSync() {
+        const st = dirStateMap.get(this);
+        if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
+        if (st.closed) throw nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed');
+        if (st.busy) throw nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot close directory with async operation in flight');
+        st.closed = true;
+      }
+      close(cb) {
+        const st = dirStateMap.get(this);
+        if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
+        const exec = (resolve, reject) => {
+          if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
+          if (st.busy) { reject(nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot close directory with async operation in flight')); return; }
+          st.closed = true;
+          setImmediate(() => resolve());
+        };
+        if (cb !== undefined) {
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          exec(() => cb(null), (err) => cb(err));
+          return;
+        }
+        return new Promise(exec);
+      }
+      async *[Symbol.asyncIterator]() {
+        try {
+          while (true) {
+            const entry = await this.read();
+            if (entry === null) break;
+            yield entry;
+          }
+        } finally {
+          const st = dirStateMap.get(this);
+          if (st && !st.closed) await this.close();
+        }
+      }
+    }
+    if (typeof Symbol.dispose === 'symbol') Dir.prototype[Symbol.dispose] = function() { const st = dirStateMap.get(this); if (st && !st.closed) this.closeSync(); };
+    if (typeof Symbol.asyncDispose === 'symbol') Dir.prototype[Symbol.asyncDispose] = async function() { const st = dirStateMap.get(this); if (st && !st.closed) await this.close(); };
+
+    function openDirSyncImpl(dirPath, options) {
+      const p = normalizeFsPath(dirPath);
+      const opts = options && typeof options === 'object' ? options : (typeof options === 'string' ? { encoding: options } : {});
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type string or an instance of Object.', TypeError);
+      }
+      let stat;
+      try { stat = fsMod.statSync(p); } catch (e) { throw e; }
+      if (!stat.isDirectory()) {
+        const err = new Error(`ENOTDIR: not a directory, opendir '${p}'`);
+        err.code = 'ENOTDIR';
+        err.syscall = 'opendir';
+        err.path = p;
+        throw err;
+      }
+      const rawEntries = fsMod.readdirSync(p, { withFileTypes: true, encoding: opts.encoding || 'utf8' });
+      const entries = rawEntries.map((ent) => {
+        if (ent instanceof DirentCtor) {
+          if (ent.parentPath === undefined) ent.parentPath = p;
+          if (ent.path === undefined) ent.path = p;
+          return ent;
+        }
+        const name = ent && typeof ent === 'object' ? ent.name : ent;
+        const type = ent && typeof ent.isDirectory === 'function'
+          ? (ent.isDirectory() ? 'dir' : ent.isSymbolicLink && ent.isSymbolicLink() ? 'symlink' : ent.isFIFO && ent.isFIFO() ? 'fifo' : ent.isSocket && ent.isSocket() ? 'socket' : ent.isBlockDevice && ent.isBlockDevice() ? 'block' : ent.isCharacterDevice && ent.isCharacterDevice() ? 'char' : 'file')
+          : 'file';
+        return new DirentCtor(name, p, type);
+      });
+      return new Dir(p, entries);
+    }
+
+    fsMod.Dir = Dir;
+    fsMod.opendirSync = openDirSyncImpl;
+    fsMod.opendir = function opendir(dirPath, options, cb) {
+      if (typeof options === 'function') { cb = options; options = undefined; }
+      if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      const p = normalizeFsPath(dirPath);
+      setImmediate(() => {
+        try { cb(null, openDirSyncImpl(p, options)); } catch (err) { cb(err); }
+      });
+    };
+    if (fsMod.promises) {
+      fsMod.promises.opendir = async function opendirPromise(dirPath, options) {
+        return openDirSyncImpl(dirPath, options);
+      };
+    }
+
+    // 21c. fs.statfs, fs.statfsSync, fs.promises.statfs
+    function makeStatFsObj(bigint) {
+      const conv = bigint ? (n) => BigInt(n) : (n) => n;
+      return {
+        type: conv(0x61706673),
+        bsize: conv(4096),
+        blocks: conv(100000000),
+        bfree: conv(10000000),
+        bavail: conv(10000000),
+        files: conv(100000000),
+        ffree: conv(50000000),
+      };
+    }
+    fsMod.statfsSync = function statfsSync(targetPath, options) {
+      const p = normalizeFsPath(targetPath);
+      fsMod.statSync(p);
+      return makeStatFsObj(Boolean(options && options.bigint));
+    };
+    fsMod.statfs = function statfs(targetPath, options, cb) {
+      if (typeof options === 'function') { cb = options; options = undefined; }
+      if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      const p = normalizeFsPath(targetPath);
+      const isBigint = Boolean(options && options.bigint);
+      setImmediate(() => {
+        try {
+          fsMod.statSync(p);
+          cb.call(undefined, null, makeStatFsObj(isBigint));
+        } catch (err) {
+          cb.call(undefined, err);
+        }
+      });
+    };
+    if (fsMod.promises) {
+      fsMod.promises.statfs = async function statfsPromise(targetPath, options) {
+        return fsMod.statfsSync(targetPath, options);
+      };
+    }
+  }
+
+  // Support Writable stream / fd descriptors in child_process.spawnSync stdio
+  if (builtins.child_process && typeof builtins.child_process.spawnSync === 'function') {
+    const origSpawnSync = builtins.child_process.spawnSync;
+    builtins.child_process.spawnSync = function spawnSync(command, args, options) {
+      let effArgs = args;
+      let effOpts = options;
+      if (effArgs !== undefined && effArgs !== null && !Array.isArray(effArgs) && typeof effArgs === 'object') {
+        effOpts = effArgs;
+        effArgs = undefined;
+      }
+      if (effOpts && typeof effOpts === 'object') {
+        const isExecStdin = command === globalThis.process.execPath && (!effArgs || effArgs.length === 0) && typeof effOpts.input === 'string';
+        const hasStreamStdio = Array.isArray(effOpts.stdio) && (
+          (effOpts.stdio[1] && typeof effOpts.stdio[1] === 'object' && typeof effOpts.stdio[1].write === 'function') ||
+          (effOpts.stdio[2] && typeof effOpts.stdio[2] === 'object' && typeof effOpts.stdio[2].write === 'function')
+        );
+        if (isExecStdin || hasStreamStdio) {
+          const callArgs = isExecStdin ? ['eval', effOpts.input] : (effArgs || []);
+          let callOpts = effOpts;
+          let stdoutTarget = null;
+          let stderrTarget = null;
+          if (hasStreamStdio) {
+            const patchedStdio = effOpts.stdio.slice();
+            if (effOpts.stdio[1] && typeof effOpts.stdio[1] === 'object' && typeof effOpts.stdio[1].write === 'function') {
+              stdoutTarget = effOpts.stdio[1];
+              patchedStdio[1] = 'pipe';
+            }
+            if (effOpts.stdio[2] && typeof effOpts.stdio[2] === 'object' && typeof effOpts.stdio[2].write === 'function') {
+              stderrTarget = effOpts.stdio[2];
+              patchedStdio[2] = 'pipe';
+            }
+            callOpts = Object.assign({}, effOpts, { stdio: patchedStdio });
+          }
+          const res = origSpawnSync.call(this, command, callArgs, callOpts);
+          if (stdoutTarget && res && res.stdout && res.stdout.length > 0) {
+            if (typeof stdoutTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
+              builtins.fs.writeSync(stdoutTarget.fd, res.stdout);
+            } else {
+              stdoutTarget.write(res.stdout);
+            }
+            res.stdout = null;
+          }
+          if (stderrTarget && res && res.stderr && res.stderr.length > 0) {
+            if (typeof stderrTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
+              builtins.fs.writeSync(stderrTarget.fd, res.stderr);
+            } else {
+              stderrTarget.write(res.stderr);
+            }
+            res.stderr = null;
+          }
+          return res;
+        }
+      }
+      return origSpawnSync.apply(this, arguments);
+    };
   }
 
   // Done.

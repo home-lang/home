@@ -1310,18 +1310,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (globalThis.__home_tool_test_mode === true && typeof globalThis.EventTarget === 'function' && !globalThis.EventTarget.prototype.__home_et_tracked) {
       const origAdd = globalThis.EventTarget.prototype.addEventListener;
       const origRem = globalThis.EventTarget.prototype.removeEventListener;
+      const origDisp = globalThis.EventTarget.prototype.dispatchEvent;
       globalThis.EventTarget.prototype.addEventListener = function addEventListener(type, listener, options) {
         const ret = origAdd.call(this, type, listener, options);
         if (listener && (typeof listener === 'function' || typeof listener === 'object')) {
           const k = String(type);
           const cap = Boolean(typeof options === 'boolean' ? options : (options && options.capture));
+          const once = Boolean(typeof options === 'object' && options && options.once);
           let byType = etListeners.get(this);
           if (!byType) { byType = new Map(); etListeners.set(this, byType); }
-          let list = byType.get(k);
-          if (!list) { list = []; byType.set(k, list); }
-          if (!list.some(e => e.listener === listener && e.capture === cap)) {
-            list.push({ listener, capture: cap });
-          }
+          let map = byType.get(k);
+          if (!map) { map = new Map(); byType.set(k, map); }
+          const key = cap ? 1 : 0;
+          let set = map.get(listener);
+          if (!set) { set = new Map(); map.set(listener, set); }
+          if (!set.has(key)) set.set(key, once);
         }
         return ret;
       };
@@ -1329,16 +1332,38 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const ret = origRem.call(this, type, listener, options);
         const byType = etListeners.get(this);
         if (byType) {
-          const k = String(type);
-          const list = byType.get(k);
-          if (list) {
-            const cap = Boolean(typeof options === 'boolean' ? options : (options && options.capture));
-            const idx = list.findIndex(e => e.listener === listener && e.capture === cap);
-            if (idx !== -1) list.splice(idx, 1);
+          const map = byType.get(String(type));
+          if (map) {
+            const set = map.get(listener);
+            if (set) {
+              const key = (typeof options === 'boolean' ? options : Boolean(options && options.capture)) ? 1 : 0;
+              set.delete(key);
+              if (set.size === 0) map.delete(listener);
+            }
+            if (map.size === 0) byType.delete(String(type));
           }
         }
         return ret;
       };
+      if (typeof origDisp === 'function') {
+        globalThis.EventTarget.prototype.dispatchEvent = function dispatchEvent(ev) {
+          const ret = origDisp.call(this, ev);
+          const byType = etListeners.get(this);
+          if (byType && ev && ev.type !== undefined) {
+            const map = byType.get(String(ev.type));
+            if (map) {
+              for (const [listener, set] of map) {
+                for (const [capKey, isOnce] of set) {
+                  if (isOnce) set.delete(capKey);
+                }
+                if (set.size === 0) map.delete(listener);
+              }
+              if (map.size === 0) byType.delete(String(ev.type));
+            }
+          }
+          return ret;
+        };
+      }
       Object.defineProperty(globalThis.EventTarget.prototype, '__home_et_tracked', { value: true });
     }
     if (typeof builtins.events.getEventListeners !== 'function') {
@@ -1346,8 +1371,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (emitter && typeof emitter.listeners === 'function') return emitter.listeners(name);
         if (emitter && typeof emitter.addEventListener === 'function') {
           const byType = etListeners.get(emitter);
-          const list = byType ? byType.get(String(name)) : null;
-          return list ? list.map(e => e.listener) : [];
+          const map = byType ? byType.get(String(name)) : null;
+          if (!map) return [];
+          const out = [];
+          for (const [listener, set] of map) {
+            for (let i = 0; i < set.size; i++) out.push(listener);
+          }
+          return out;
         }
         argError('ERR_INVALID_ARG_TYPE', 'The "emitter" argument must be an instance of EventEmitter or EventTarget');
       };

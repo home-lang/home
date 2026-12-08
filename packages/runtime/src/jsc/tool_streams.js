@@ -15,6 +15,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     const Type = ['ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE', 'ERR_STREAM_NULL_VALUES', 'ERR_MISSING_ARGS', 'ERR_UNKNOWN_ENCODING'].includes(code) ? TypeError : Error;
     const failure = new Type(message);
     failure.code = code;
+    if (code === 'ABORT_ERR') failure.name = 'AbortError';
     return failure;
   }
   function unsupported(message) {
@@ -291,8 +292,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     options = optionsFor(options);
     Stream.call(this, options);
     const objectMode = options.objectMode === true || options.readableObjectMode === true;
+    const initEnc = (isTestMode && typeof options.encoding === 'string') ? normalizeStreamEnc(options.encoding) : null;
+    const SD = isTestMode ? globalThis.__home_string_decoder : null;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: (isTestMode && typeof options.encoding === 'string') ? normalizeStreamEnc(options.encoding) : null
+      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
     if (options.read)
       this._read = options.read;
@@ -311,6 +314,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       if (state) {
         if (enc === null || enc === undefined) {
           state.encoding = null;
+          state.decoder = null;
           return this;
         }
         const norm = normalizeStreamEnc(enc);
@@ -318,12 +322,14 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${enc}`);
         }
         state.encoding = norm;
+        const SD = globalThis.__home_string_decoder;
+        state.decoder = typeof SD === 'function' ? new SD(norm) : null;
         if (!state.objectMode && state.queue.length > 0) {
           let newLen = 0;
           for (let i = 0; i < state.queue.length; i++) {
             const c = state.queue[i];
             if (Buffer.isBuffer(c)) {
-              const s = c.toString(norm);
+              const s = state.decoder ? state.decoder.write(c) : c.toString(norm);
               state.queue[i] = s;
               newLen += s.length;
             } else if (typeof c === 'string') {
@@ -409,6 +415,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       return false;
     if (chunk === null) {
       state.reading = false;
+      if (isTestMode && state.decoder && !state.eof) {
+        const rem = state.decoder.end();
+        if (rem && rem.length > 0) {
+          state.queue.push(rem);
+          state.length += rem.length;
+        }
+      }
       state.eof = true;
       notifyReadable(this);
       scheduleRead(this);
@@ -434,8 +447,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.reading = false;
     if (!state.objectMode && (typeof value === 'string' ? value.length === 0 : value.byteLength === 0))
       return state.length < state.highWaterMark;
-    if (isTestMode && !state.objectMode && state.encoding && Buffer.isBuffer(value))
-      value = value.toString(state.encoding);
+    if (isTestMode && !state.objectMode && state.encoding && Buffer.isBuffer(value)) {
+      value = state.decoder ? state.decoder.write(value) : value.toString(state.encoding);
+      if (value.length === 0) return state.length < state.highWaterMark;
+    }
     state.queue.push(value);
     state.length += state.objectMode ? 1 : (typeof value === 'string' ? value.length : value.byteLength);
     notifyReadable(this);
