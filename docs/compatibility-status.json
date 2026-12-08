@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-08 00:25 UTC",
-  "git_sha": "2b07d4a31",
+  "generated_at": "2026-12-08 00:50 UTC",
+  "git_sha": "5d3780259",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -279,12 +279,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 68,
+      "passed": 69,
       "skipped": 20,
-      "failed": 340,
-      "pass_rate_pct": 16.67,
-      "coverage_pct": 15.89,
-      "elapsed_sec": 170.2,
+      "failed": 339,
+      "pass_rate_pct": 16.91,
+      "coverage_pct": 16.12,
+      "elapsed_sec": 167.1,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -351,12 +351,12 @@
           "coverage_pct": 0.0
         },
         "css": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 16,
+          "failed": 15,
           "total": 16,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 6.2,
+          "coverage_pct": 6.2
         },
         "dns": {
           "passed": 0,
@@ -674,7 +674,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 58
+          "count": 55
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -764,7 +764,7 @@
       "failed": 131,
       "pass_rate_pct": 9.03,
       "coverage_pct": 8.61,
-      "elapsed_sec": 98.8,
+      "elapsed_sec": 98.9,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -925,6 +925,10 @@
           "count": 3
         },
         {
+          "error": "Error: Expected 2 to be 1",
+          "count": 2
+        },
+        {
           "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
           "count": 2
         },
@@ -977,10 +981,6 @@
           "count": 1
         },
         {
-          "error": "Error: Expected 2 to be 1",
-          "count": 1
-        },
-        {
           "error": "Error: Expected \"AAAA\" to be \"BBBB\"",
           "count": 1
         }
@@ -991,12 +991,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 47,
+      "passed": 48,
       "skipped": 17,
-      "failed": 201,
-      "pass_rate_pct": 18.95,
-      "coverage_pct": 17.74,
-      "elapsed_sec": 55.4,
+      "failed": 200,
+      "pass_rate_pct": 19.35,
+      "coverage_pct": 18.11,
+      "elapsed_sec": 54.7,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1247,12 +1247,12 @@
           "coverage_pct": 0.0
         },
         "vm": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 7,
+          "failed": 6,
           "total": 7,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 14.3,
+          "coverage_pct": 14.3
         },
         "watch": {
           "passed": 0,
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 826,
-      "skipped": 691,
-      "failed": 1301,
-      "pass_rate_pct": 38.83,
-      "coverage_pct": 29.31,
-      "elapsed_sec": 517.3,
+      "passed": 838,
+      "skipped": 710,
+      "failed": 1270,
+      "pass_rate_pct": 39.75,
+      "coverage_pct": 29.74,
+      "elapsed_sec": 508.9,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1552,8 +1552,8 @@
         },
         "datetime": {
           "passed": 0,
-          "skipped": 0,
-          "failed": 1,
+          "skipped": 1,
+          "failed": 0,
           "total": 1,
           "pass_rate_pct": 0.0,
           "coverage_pct": 0.0
@@ -1607,12 +1607,12 @@
           "coverage_pct": 22.9
         },
         "dns": {
-          "passed": 3,
+          "passed": 7,
           "skipped": 0,
-          "failed": 20,
+          "failed": 16,
           "total": 23,
-          "pass_rate_pct": 13.0,
-          "coverage_pct": 13.0
+          "pass_rate_pct": 30.4,
+          "coverage_pct": 30.4
         },
         "domain": {
           "passed": 1,
@@ -1648,10 +1648,10 @@
         },
         "encoding": {
           "passed": 2,
-          "skipped": 0,
-          "failed": 6,
+          "skipped": 3,
+          "failed": 3,
           "total": 8,
-          "pass_rate_pct": 25.0,
+          "pass_rate_pct": 40.0,
           "coverage_pct": 25.0
         },
         "errors": {
@@ -1736,10 +1736,10 @@
         },
         "fs": {
           "passed": 116,
-          "skipped": 8,
-          "failed": 204,
+          "skipped": 9,
+          "failed": 203,
           "total": 328,
-          "pass_rate_pct": 36.2,
+          "pass_rate_pct": 36.4,
           "coverage_pct": 35.4
         },
         "global": {
@@ -1784,8 +1784,8 @@
         },
         "icu": {
           "passed": 0,
-          "skipped": 1,
-          "failed": 2,
+          "skipped": 3,
+          "failed": 0,
           "total": 3,
           "pass_rate_pct": 0.0,
           "coverage_pct": 0.0
@@ -1815,12 +1815,12 @@
           "coverage_pct": 0.0
         },
         "intl": {
-          "passed": 1,
-          "skipped": 0,
-          "failed": 1,
+          "passed": 0,
+          "skipped": 2,
+          "failed": 0,
           "total": 2,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 0.0,
+          "coverage_pct": 0.0
         },
         "kill": {
           "passed": 1,
@@ -1999,12 +1999,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 29,
-          "skipped": 1,
-          "failed": 54,
+          "passed": 33,
+          "skipped": 2,
+          "failed": 49,
           "total": 84,
-          "pass_rate_pct": 34.9,
-          "coverage_pct": 34.5
+          "pass_rate_pct": 40.2,
+          "coverage_pct": 39.3
         },
         "promise": {
           "passed": 4,
@@ -2031,12 +2031,12 @@
           "coverage_pct": 0.0
         },
         "querystring": {
-          "passed": 2,
+          "passed": 3,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 4,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 75.0,
+          "coverage_pct": 75.0
         },
         "queue": {
           "passed": 0,
@@ -2239,12 +2239,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 10,
-          "skipped": 0,
-          "failed": 28,
+          "passed": 11,
+          "skipped": 9,
+          "failed": 18,
           "total": 38,
-          "pass_rate_pct": 26.3,
-          "coverage_pct": 26.3
+          "pass_rate_pct": 37.9,
+          "coverage_pct": 28.9
         },
         "utf8": {
           "passed": 1,
@@ -2271,12 +2271,12 @@
           "coverage_pct": 60.0
         },
         "vm": {
-          "passed": 22,
+          "passed": 24,
           "skipped": 0,
-          "failed": 75,
+          "failed": 73,
           "total": 97,
-          "pass_rate_pct": 22.7,
-          "coverage_pct": 22.7
+          "pass_rate_pct": 24.7,
+          "coverage_pct": 24.7
         },
         "warn": {
           "passed": 0,
@@ -2327,12 +2327,12 @@
           "coverage_pct": 0.0
         },
         "worker_threads": {
-          "passed": 13,
+          "passed": 14,
           "skipped": 2,
-          "failed": 40,
+          "failed": 39,
           "total": 55,
-          "pass_rate_pct": 24.5,
-          "coverage_pct": 23.6
+          "pass_rate_pct": 26.4,
+          "coverage_pct": 25.5
         },
         "zlib": {
           "passed": 16,
@@ -2346,50 +2346,50 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 188
+          "count": 187
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 138
+          "count": 139
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 122
+          "count": 118
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 102
+          "count": 101
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 100
+          "count": 101
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 55
+          "count": 56
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
-          "count": 26
-        },
-        {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
           "count": 25
         },
         {
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
+          "count": 24
+        },
+        {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 21
+          "count": 23
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
+          "count": 14
+        },
+        {
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 13
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
-          "count": 11
-        },
-        {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 11
         },
         {
@@ -2436,7 +2436,7 @@
       "failed": 18,
       "pass_rate_pct": 45.45,
       "coverage_pct": 30.0,
-      "elapsed_sec": 14.8,
+      "elapsed_sec": 14.3,
       "categories": {
         "buffer": {
           "passed": 0,

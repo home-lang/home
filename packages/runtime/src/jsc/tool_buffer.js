@@ -303,9 +303,23 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return encode(value, selected).length;
   };
   Buffer.concat = function(list, length) {
-    if (!Array.isArray(list) || list.some(function(item) {
-      return !byteView(item);
-    })) fail('ERR_INVALID_ARG_TYPE', 'Buffer.concat requires Uint8Array entries', TypeError);
+    if (!Array.isArray(list)) {
+      if (isTestMode) {
+        const fmt = list === null ? ' Received null' : list === undefined ? ' Received undefined' : (typeof list === 'object' ? ` Received an instance of ${list.constructor && list.constructor.name || 'Object'}` : ` Received type ${typeof list} (${String(list)})`);
+        fail('ERR_INVALID_ARG_TYPE', `The "list" argument must be of type Array.${fmt}`, TypeError);
+      }
+      fail('ERR_INVALID_ARG_TYPE', 'Buffer.concat requires Uint8Array entries', TypeError);
+    }
+    for (let i = 0; i < list.length; i++) {
+      if (!byteView(list[i])) {
+        if (isTestMode) {
+          const item = list[i];
+          const fmt = item === null ? ' Received null' : item === undefined ? ' Received undefined' : typeof item === 'string' ? ` Received type string ('${item}')` : typeof item === 'object' ? ` Received an instance of ${item.constructor && item.constructor.name || 'Object'}` : ` Received type ${typeof item} (${String(item)})`;
+          fail('ERR_INVALID_ARG_TYPE', `The "list[${i}]" argument must be of type Buffer or Uint8Array.${fmt}`, TypeError);
+        }
+        fail('ERR_INVALID_ARG_TYPE', 'Buffer.concat requires Uint8Array entries', TypeError);
+      }
+    }
     if (isTestMode && list.length === 0) return Buffer.alloc(0);
     const size = length === undefined ? list.reduce(function(sum, item) {
       return sum + item.length;

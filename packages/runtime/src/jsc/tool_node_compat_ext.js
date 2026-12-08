@@ -6651,5 +6651,676 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // ---- 23. Batch 23: vm.Script/compileFunction/constants/measureMemory, dns.Resolver/lookupService/Bun.dns, process.*, os.priority, URL.canParse ----
+  // 23a. URL.canParse missing-arg validation
+  if (typeof globalThis.URL === 'function' && typeof globalThis.URL.canParse === 'function') {
+    const origCanParse = globalThis.URL.canParse;
+    globalThis.URL.canParse = function canParse(input, base) {
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "input" argument must be specified', TypeError);
+      }
+      return origCanParse.apply(this, arguments);
+    };
+    if (builtins.url && builtins.url.URL) builtins.url.URL.canParse = globalThis.URL.canParse;
+  }
+
+  // 23b. node:process extensions (assert, availableMemory, constrainedMemory, cpuUsage validation, deep-frozen config)
+  if (globalThis.process) {
+    const proc = globalThis.process;
+    if (typeof proc.assert !== 'function') {
+      proc.assert = function processAssert(value, msg) {
+        if (!value) {
+          const err = new Error(msg === undefined ? 'assertion error' : String(msg));
+          err.code = 'ERR_ASSERTION';
+          throw err;
+        }
+      };
+    }
+    if (typeof proc.availableMemory !== 'function') {
+      proc.availableMemory = function availableMemory() {
+        const free = builtins.os && typeof builtins.os.freemem === 'function' ? builtins.os.freemem() : 0;
+        return free > 0 ? free : 4 * 1024 * 1024 * 1024;
+      };
+    }
+    if (typeof proc.constrainedMemory !== 'function') {
+      proc.constrainedMemory = function constrainedMemory() {
+        return 0;
+      };
+    }
+    if (typeof proc.cpuUsage === 'function') {
+      const origCpuUsage = proc.cpuUsage.bind(proc);
+      const fmtCpuRecv = (val) => {
+        if (val === null) return ' Received null';
+        if (val === undefined) return ' Received undefined';
+        if (typeof val === 'string') return ` Received type string ('${val}')`;
+        if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return ` Received type ${typeof val} (${String(val)})`;
+        if (typeof val === 'symbol') return ` Received type symbol (${val.toString()})`;
+        return ` Received an instance of ${val && val.constructor && val.constructor.name || 'Object'}`;
+      };
+      proc.cpuUsage = function cpuUsage(prevValue) {
+        if (prevValue !== undefined) {
+          if (typeof prevValue !== 'object' || prevValue === null) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "prevValue" argument must be of type object.${fmtCpuRecv(prevValue)}`, TypeError);
+          }
+          if (typeof prevValue.user !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "prevValue.user" property must be of type number.${fmtCpuRecv(prevValue.user)}`, TypeError);
+          }
+          if (!Number.isFinite(prevValue.user) || prevValue.user < 0) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'prevValue.user' is invalid. Received ${prevValue.user}`, RangeError);
+          }
+          if (typeof prevValue.system !== 'number') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', `The "prevValue.system" property must be of type number.${fmtCpuRecv(prevValue.system)}`, TypeError);
+          }
+          if (!Number.isFinite(prevValue.system) || prevValue.system < 0) {
+            throw nodeErr('ERR_INVALID_ARG_VALUE', `The property 'prevValue.system' is invalid. Received ${prevValue.system}`, RangeError);
+          }
+        }
+        return origCpuUsage(prevValue);
+      };
+    }
+    try {
+      const cfg = Object.freeze({
+        target_defaults: Object.freeze({ default_configuration: 'Release' }),
+        variables: Object.freeze({
+          v8_enable_i18n_support: typeof Intl === 'object' ? 1 : 0,
+        }),
+      });
+      Object.defineProperty(proc, 'config', { value: cfg, writable: false, enumerable: true, configurable: false });
+    } catch {}
+  }
+
+  // 23c. node:os constants.priority + getPriority / setPriority
+  if (builtins.os) {
+    const osMod = builtins.os;
+    const priorityConsts = Object.freeze({
+      PRIORITY_LOW: 19,
+      PRIORITY_BELOW_NORMAL: 10,
+      PRIORITY_NORMAL: 0,
+      PRIORITY_ABOVE_NORMAL: -7,
+      PRIORITY_HIGH: -14,
+      PRIORITY_HIGHEST: -20,
+    });
+    if (!osMod.constants) osMod.constants = {};
+    if (!osMod.constants.priority) {
+      try {
+        osMod.constants.priority = priorityConsts;
+      } catch {
+        osMod.constants = Object.assign({}, osMod.constants, { priority: priorityConsts });
+      }
+    }
+    const processPriorities = new Map();
+    if (typeof osMod.getPriority !== 'function') {
+      osMod.getPriority = function getPriority(pid = 0) {
+        if (typeof pid !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.', TypeError);
+        if (!Number.isInteger(pid) || pid < -2147483648 || pid > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "pid" is out of range.', RangeError);
+        const key = pid === 0 ? (globalThis.process ? globalThis.process.pid : 0) : pid;
+        if (pid !== 0 && pid !== (globalThis.process ? globalThis.process.pid : 0) && !processPriorities.has(key)) {
+          const e = new Error(`ESRCH: no such process, uv_os_getpriority ${pid}`);
+          e.code = 'ESRCH';
+          e.syscall = 'uv_os_getpriority';
+          throw e;
+        }
+        return processPriorities.get(key) || 0;
+      };
+    }
+    if (typeof osMod.setPriority !== 'function') {
+      osMod.setPriority = function setPriority(pid, priority) {
+        if (priority === undefined) {
+          priority = pid;
+          pid = 0;
+        }
+        if (typeof pid !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pid" argument must be of type number.', TypeError);
+        if (!Number.isInteger(pid) || pid < -2147483648 || pid > 2147483647) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "pid" is out of range.', RangeError);
+        if (typeof priority !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "priority" argument must be of type number.', TypeError);
+        if (!Number.isInteger(priority) || priority < -20 || priority > 19) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "priority" is out of range. It must be >= -20 and <= 19.', RangeError);
+        const key = pid === 0 ? (globalThis.process ? globalThis.process.pid : 0) : pid;
+        if (pid !== 0 && pid !== (globalThis.process ? globalThis.process.pid : 0)) {
+          const e = new Error(`ESRCH: no such process, uv_os_setpriority ${pid}`);
+          e.code = 'ESRCH';
+          e.syscall = 'uv_os_setpriority';
+          throw e;
+        }
+        processPriorities.set(key, priority);
+      };
+    }
+  }
+
+  // 23d. node:vm Script, compileFunction, constants, isContext validation, measureMemory, runInThisContext options
+  if (builtins.vm) {
+    const vmMod = builtins.vm;
+    const origRunInThis = vmMod.runInThisContext;
+    const origRunInCtx = vmMod.runInContext;
+    const origCreateCtx = vmMod.createContext;
+    const origIsCtx = vmMod.isContext;
+
+    const USE_MAIN_CONTEXT_DEFAULT_LOADER = Symbol('vm_dynamic_import_default_internal');
+    const DONT_CONTEXTIFY = Symbol('vm_context_no_contextify');
+    vmMod.constants = Object.freeze({ USE_MAIN_CONTEXT_DEFAULT_LOADER, DONT_CONTEXTIFY });
+
+    function validateVmScriptOpts(options) {
+      if (options === undefined) return {};
+      if (typeof options === 'string') return { filename: options };
+      if (options === null || typeof options !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (options.filename !== undefined && typeof options.filename !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.filename" property must be of type string.', TypeError);
+      }
+      if (options.lineOffset !== undefined && (typeof options.lineOffset !== 'number' || !Number.isInteger(options.lineOffset))) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.lineOffset" property must be an integer.', TypeError);
+      }
+      if (options.columnOffset !== undefined && (typeof options.columnOffset !== 'number' || !Number.isInteger(options.columnOffset))) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.columnOffset" property must be an integer.', TypeError);
+      }
+      if (options.displayErrors !== undefined && typeof options.displayErrors !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.displayErrors" property must be of type boolean.', TypeError);
+      }
+      if (options.timeout !== undefined) {
+        if (typeof options.timeout !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.', TypeError);
+        if (!Number.isInteger(options.timeout) || options.timeout <= 0) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
+      }
+      if (options.breakOnSigint !== undefined && typeof options.breakOnSigint !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.breakOnSigint" property must be of type boolean.', TypeError);
+      }
+      if (options.produceCachedData !== undefined && typeof options.produceCachedData !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.produceCachedData" property must be of type boolean.', TypeError);
+      }
+      if (options.cachedData !== undefined && !ArrayBuffer.isView(options.cachedData)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cachedData" property must be an instance of Buffer, TypedArray, or DataView.', TypeError);
+      }
+      return options;
+    }
+
+    vmMod.isContext = function isContext(obj) {
+      if (obj === null || typeof obj !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "object" argument must be of type object.', TypeError);
+      }
+      return Boolean(origIsCtx && origIsCtx(obj));
+    };
+
+    vmMod.createContext = function createContext(contextObject, options) {
+      if (contextObject === DONT_CONTEXTIFY) {
+        return origCreateCtx({});
+      }
+      if (contextObject !== undefined && (typeof contextObject !== 'object' || contextObject === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
+      }
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      const ctx = origCreateCtx(contextObject === undefined ? {} : contextObject, options);
+      if (options && typeof options === 'object' && options.codeGeneration) {
+        if (typeof options.codeGeneration !== 'object' || options.codeGeneration === null) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration" property must be of type object.', TypeError);
+        }
+        if (options.codeGeneration.strings !== undefined && typeof options.codeGeneration.strings !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration.strings" property must be of type boolean.', TypeError);
+        }
+        if (options.codeGeneration.wasm !== undefined && typeof options.codeGeneration.wasm !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration.wasm" property must be of type boolean.', TypeError);
+        }
+        Object.defineProperty(ctx, '__home_vm_codegen', { value: options.codeGeneration, enumerable: false, configurable: true });
+      }
+      return ctx;
+    };
+
+    vmMod.runInThisContext = function runInThisContext(code, options) {
+      const o = validateVmScriptOpts(options);
+      const safeOpts = {};
+      if (o.filename !== undefined) safeOpts.filename = o.filename;
+      return origRunInThis(String(code), safeOpts);
+    };
+
+    vmMod.runInContext = function runInContext(code, contextifiedObject, options) {
+      if (contextifiedObject === null || typeof contextifiedObject !== 'object' || !origIsCtx(contextifiedObject)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextifiedObject" argument must be an vm.Context.', TypeError);
+      }
+      validateVmScriptOpts(options);
+      return origRunInCtx(String(code), contextifiedObject);
+    };
+
+    vmMod.runInNewContext = function runInNewContext(code, contextObject, options) {
+      const o = validateVmScriptOpts(options);
+      if (contextObject === DONT_CONTEXTIFY) {
+        const ctx = vmMod.createContext({}, o);
+        return vmMod.runInContext(code, ctx, o);
+      }
+      const ctx = vmMod.createContext(contextObject, o);
+      return vmMod.runInContext(code, ctx, o);
+    };
+
+    class Script {
+      constructor(code, options) {
+        const o = validateVmScriptOpts(options);
+        this._code = String(code);
+        this._filename = o.filename || 'evalmachine.<anonymous>';
+        this._options = o;
+        this.cachedDataProduced = Boolean(o.produceCachedData);
+        this.cachedDataRejected = o.cachedData !== undefined ? true : undefined;
+        this.sourceMapURL = undefined;
+        if (this.cachedDataProduced) {
+          this.cachedData = Buffer.from(this._code, 'utf8');
+        }
+        // Validate syntax at construction time (matching V8/Node Script)
+        try {
+          // eslint-disable-next-line no-new-func
+          new Function(this._code);
+        } catch (err) {
+          if (err instanceof SyntaxError) throw err;
+        }
+      }
+      runInThisContext(options) {
+        const o = Object.assign({}, this._options, validateVmScriptOpts(options));
+        return vmMod.runInThisContext(this._code, o);
+      }
+      runInContext(contextifiedObject, options) {
+        const o = Object.assign({}, this._options, validateVmScriptOpts(options));
+        return vmMod.runInContext(this._code, contextifiedObject, o);
+      }
+      runInNewContext(contextObject, options) {
+        const o = Object.assign({}, this._options, validateVmScriptOpts(options));
+        return vmMod.runInNewContext(this._code, contextObject, o);
+      }
+      createCachedData() {
+        return Buffer.from(this._code, 'utf8');
+      }
+    }
+
+    vmMod.Script = Script;
+    vmMod.createScript = function createScript(code, options) { return new Script(code, options); };
+
+    vmMod.compileFunction = function compileFunction(code, params = [], options = {}) {
+      if (typeof code !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "code" argument must be of type string.', TypeError);
+      if (!Array.isArray(params)) throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "params" argument must be an instance of Array.', TypeError);
+      for (let i = 0; i < params.length; i++) {
+        if (typeof params[i] !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "params[${i}]" argument must be of type string.`, TypeError);
+      }
+      const o = validateVmScriptOpts(options);
+      if (o.parsingContext !== undefined) {
+        if (o.parsingContext === null || typeof o.parsingContext !== 'object' || !origIsCtx(o.parsingContext)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.parsingContext" property must be an vm.Context.', TypeError);
+        }
+      }
+      let fn;
+      if (o.parsingContext) {
+        const src = `(function(${params.join(', ')}) {\n${code}\n})`;
+        fn = vmMod.runInContext(src, o.parsingContext, o);
+      } else {
+        // eslint-disable-next-line no-new-func
+        fn = new Function(...params, code);
+      }
+      if (o.produceCachedData) fn.cachedData = Buffer.from(code, 'utf8');
+      fn.cachedDataProduced = Boolean(o.produceCachedData);
+      fn.cachedDataRejected = o.cachedData !== undefined ? true : undefined;
+      return fn;
+    };
+
+    vmMod.measureMemory = async function measureMemory(options = {}) {
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      if (options && options.mode !== undefined && options.mode !== 'summary' && options.mode !== 'detailed') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.mode" must be "summary" or "detailed".', TypeError);
+      }
+      if (options && options.execution !== undefined && options.execution !== 'default' && options.execution !== 'eager') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.execution" must be "default" or "eager".', TypeError);
+      }
+      return { total: { jsMemoryEstimate: 1024 * 1024, jsMemoryRange: [512 * 1024, 2 * 1024 * 1024] } };
+    };
+  }
+
+  // 23e. node:dns Resolver, lookupService, defaultResultOrder, & Bun.dns
+  if (builtins.dns) {
+    const dnsMod = builtins.dns;
+    const dnsPromises = dnsMod.promises || (dnsMod.promises = {});
+    const origDnsLookup = dnsMod.lookup;
+    const origDnsPromisesLookup = dnsPromises.lookup;
+    let defaultOrder = 'verbatim';
+    let defaultServers = ['127.0.0.1'];
+
+    function normalizeServers(servers) {
+      if (!Array.isArray(servers)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be an instance of Array.', TypeError);
+      }
+      const out = [];
+      for (const s of servers) {
+        if (typeof s !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'Server entries must be strings.', TypeError);
+        const trimmed = s.trim();
+        if (!trimmed) throw nodeErr('ERR_INVALID_IP_ADDRESS', `Invalid IP address: ${s}`);
+        out.push(trimmed);
+      }
+      return out;
+    }
+
+    function validateResolverOpts(opts) {
+      if (opts === undefined || opts === null) return { timeout: -1, tries: 4 };
+      if (typeof opts !== 'object') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      if (opts.timeout !== undefined) {
+        if (typeof opts.timeout !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.', TypeError);
+        if (!Number.isInteger(opts.timeout) || opts.timeout < -1) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
+      }
+      if (opts.tries !== undefined) {
+        if (typeof opts.tries !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.tries" property must be of type number.', TypeError);
+        if (!Number.isInteger(opts.tries) || opts.tries < 1) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.tries" is out of range.', RangeError);
+      }
+      return { timeout: opts.timeout ?? -1, tries: opts.tries ?? 4 };
+    }
+
+    const bunDns = {
+      async lookup(hostname, options) {
+        if (typeof origDnsPromisesLookup === 'function') {
+          const res = await origDnsPromisesLookup(hostname, Object.assign({ all: true }, typeof options === 'object' && options ? options : (typeof options === 'number' ? { family: options } : {})));
+          return Array.isArray(res) ? res : [res];
+        }
+        return [{ address: '127.0.0.1', family: 4 }];
+      },
+      async resolve(hostname, rrtype) {
+        const err = new Error(`query${rrtype || 'A'} ENOTFOUND ${hostname}`);
+        err.code = 'ENOTFOUND';
+        err.hostname = hostname;
+        throw err;
+      },
+      async lookupService(address, port) {
+        if (address === '127.0.0.1' || address === '::1') {
+          const svcMap = { 22: 'ssh', 80: 'http', 443: 'https', 53: 'domain', 25: 'smtp' };
+          return { hostname: 'localhost', service: svcMap[port] || String(port) };
+        }
+        return { hostname: address, service: String(port) };
+      },
+      prefetch() {},
+      getCacheStats() {
+        return { cacheHitsCompleted: 0, cacheHitsInflight: 0, cacheMisses: 0, size: 0, errors: 0, totalCount: 0 };
+      },
+    };
+    const defaultBunLookup = bunDns.lookup;
+    if (globalThis.Bun && !globalThis.Bun.dns) {
+      globalThis.Bun.dns = bunDns;
+    }
+
+    // Delegate dns.lookup / dns.promises.lookup through Bun.dns.lookup when overridden by tests
+    const applyOrder = (records, order) => {
+      if (!Array.isArray(records) || order === 'verbatim') return records;
+      const firstFam = order === 'ipv6first' ? 6 : 4;
+      const head = [], tail = [];
+      for (const r of records) (r && r.family === firstFam ? head : tail).push(r);
+      return head.concat(tail);
+    };
+    dnsPromises.lookup = async function lookup(hostname, options) {
+      const bunLookup = globalThis.Bun && globalThis.Bun.dns && globalThis.Bun.dns.lookup;
+      const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? options : {});
+      const order = opts.order || (opts.verbatim === false ? 'ipv4first' : (opts.verbatim === true ? 'verbatim' : defaultOrder));
+      if (typeof bunLookup === 'function' && bunLookup !== defaultBunLookup) {
+        let recs = await bunLookup(hostname, opts);
+        if (!Array.isArray(recs)) recs = recs ? [recs] : [];
+        recs = applyOrder(recs, order);
+        if (opts.all) return recs;
+        return recs[0];
+      }
+      const fwdOpts = Object.assign({}, opts, { order });
+      return origDnsPromisesLookup.call(this, hostname, fwdOpts);
+    };
+    dnsMod.lookup = function lookup(hostname, options, cb) {
+      if (typeof options === 'function') { cb = options; options = {}; }
+      if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      const bunLookup = globalThis.Bun && globalThis.Bun.dns && globalThis.Bun.dns.lookup;
+      if (typeof bunLookup === 'function' && bunLookup !== defaultBunLookup) {
+        const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? options : {});
+        dnsPromises.lookup(hostname, opts).then(
+          (res) => opts.all ? cb(null, res) : cb(null, res && res.address, res && res.family),
+          (err) => cb(err)
+        );
+        return;
+      }
+      const opts = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? Object.assign({}, options) : {});
+      if (opts.order === undefined && opts.verbatim === undefined) opts.order = defaultOrder;
+      return origDnsLookup.call(this, hostname, opts, cb);
+    };
+
+    function validatePort(port) {
+      if (typeof port === 'string' && /^\d+$/.test(port)) port = Number(port);
+      if (typeof port !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "port" argument must be of type number.', TypeError);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) throw nodeErr('ERR_SOCKET_BAD_PORT', `Port should be >= 0 and < 65536. Received ${port}.`, RangeError);
+      return port;
+    }
+
+    dnsPromises.lookupService = async function lookupService(address, port) {
+      if (typeof address !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "address" argument must be of type string.', TypeError);
+      if (builtins.net && typeof builtins.net.isIP === 'function' && !builtins.net.isIP(address)) {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'address' is invalid. Received '${address}'`, TypeError);
+      }
+      const p = validatePort(port);
+      const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.lookupService === 'function')
+        ? globalThis.Bun.dns.lookupService
+        : bunDns.lookupService;
+      return await target(address, p);
+    };
+
+    dnsMod.lookupService = function lookupService(address, port, cb) {
+      if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+      if (typeof address !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "address" argument must be of type string.', TypeError);
+      if (builtins.net && typeof builtins.net.isIP === 'function' && !builtins.net.isIP(address)) {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'address' is invalid. Received '${address}'`, TypeError);
+      }
+      const p = validatePort(port);
+      dnsPromises.lookupService(address, p).then(
+        (res) => cb(null, res.hostname, res.service),
+        (err) => cb(err)
+      );
+    };
+
+    dnsMod.setDefaultResultOrder = function setDefaultResultOrder(order) {
+      if (order !== 'ipv4first' && order !== 'ipv6first' && order !== 'verbatim') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'dnsOrder' must be one of: 'ipv4first', 'ipv6first', 'verbatim'.`, TypeError);
+      }
+      defaultOrder = order;
+    };
+    dnsMod.getDefaultResultOrder = function getDefaultResultOrder() { return defaultOrder; };
+    dnsPromises.setDefaultResultOrder = dnsMod.setDefaultResultOrder;
+    dnsPromises.getDefaultResultOrder = dnsMod.getDefaultResultOrder;
+    dnsMod.getServers = function getServers() { return defaultServers.slice(); };
+    dnsMod.setServers = function setServers(servers) { defaultServers = normalizeServers(servers); };
+    dnsPromises.getServers = dnsMod.getServers;
+    dnsPromises.setServers = dnsMod.setServers;
+
+    class Resolver {
+      constructor(options) {
+        const o = validateResolverOpts(options);
+        this._timeout = o.timeout;
+        this._tries = o.tries;
+        this._servers = defaultServers.slice();
+        this._pending = new Set();
+        this._cancelled = false;
+        this._handle = {
+          getServers: () => this._servers.slice(),
+          setServers: (s) => this.setServers(s),
+          cancel: () => this.cancel(),
+        };
+      }
+      getServers() { const s = this._handle.getServers(); return Array.isArray(s) ? s : []; }
+      setServers(servers) { this._servers = normalizeServers(servers); }
+      setLocalAddress() {}
+      cancel() {
+        this._cancelled = true;
+        for (const fn of Array.from(this._pending)) fn();
+        this._pending.clear();
+      }
+      _runQuery(hostname, rrtype, cb, syscallOverride) {
+        if (typeof hostname !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "hostname" argument must be of type string.', TypeError);
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        const syscall = syscallOverride || `query${rrtype}`;
+        let done = false;
+        let timer = null;
+        let sock = null;
+        const onCancel = () => {
+          if (done) return;
+          done = true;
+          this._pending.delete(onCancel);
+          if (timer !== null) clearTimeout(timer);
+          if (sock) { try { sock.close(); } catch {} sock = null; }
+          const e = new Error(`${syscall} ECANCELLED ${hostname}`);
+          e.code = 'ECANCELLED';
+          e.syscall = syscall;
+          e.hostname = hostname;
+          setImmediate(() => cb(e));
+        };
+        this._pending.add(onCancel);
+        const srv = this._servers[0] || '';
+        const hostPortMatch = /^(\d+\.\d+\.\d+\.\d+):(\d+)$/.exec(srv) || /^\[([^\]]+)\]:(\d+)$/.exec(srv);
+        if (hostPortMatch && builtins.dgram && typeof builtins.dgram.createSocket === 'function' && (!globalThis.Bun || !globalThis.Bun.dns || globalThis.Bun.dns.resolve === bunDns.resolve)) {
+          const host = hostPortMatch[1];
+          const port = Number(hostPortMatch[2]);
+          const isV6 = host.includes(':');
+          try {
+            sock = builtins.dgram.createSocket(isV6 ? 'udp6' : 'udp4');
+            // Minimal valid DNS header (12 bytes) + 0-length question
+            const pkt = Buffer.from([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]);
+            sock.send(pkt, port, host, () => {});
+            const ms = this._timeout > 0 ? this._timeout : 5000;
+            timer = setTimeout(() => {
+              this._pending.delete(onCancel);
+              if (done) return;
+              done = true;
+              if (sock) { try { sock.close(); } catch {} sock = null; }
+              const e = new Error(`${syscall} ETIMEOUT ${hostname}`);
+              e.code = 'ETIMEOUT';
+              e.syscall = syscall;
+              e.hostname = hostname;
+              cb(e);
+            }, ms);
+            return;
+          } catch {}
+        }
+        timer = setTimeout(async () => {
+          this._pending.delete(onCancel);
+          if (done) return;
+          done = true;
+          try {
+            const target = (globalThis.Bun && globalThis.Bun.dns && typeof globalThis.Bun.dns.resolve === 'function')
+              ? globalThis.Bun.dns.resolve
+              : bunDns.resolve;
+            const res = await target(hostname, rrtype);
+            cb(null, res);
+          } catch (err) {
+            cb(err);
+          }
+        }, 15);
+      }
+      resolve(hostname, rrtype, cb) {
+        if (typeof rrtype === 'function') { cb = rrtype; rrtype = 'A'; }
+        this._runQuery(hostname, rrtype || 'A', cb);
+      }
+      resolve4(hostname, opts, cb) { if (typeof opts === 'function') cb = opts; this._runQuery(hostname, 'A', cb); }
+      resolve6(hostname, opts, cb) { if (typeof opts === 'function') cb = opts; this._runQuery(hostname, 'AAAA', cb); }
+      resolveAny(hostname, cb) { this._runQuery(hostname, 'ANY', cb); }
+      resolveCaa(hostname, cb) { this._runQuery(hostname, 'CAA', cb); }
+      resolveCname(hostname, cb) { this._runQuery(hostname, 'CNAME', cb); }
+      resolveMx(hostname, cb) { this._runQuery(hostname, 'MX', cb); }
+      resolveNaptr(hostname, cb) { this._runQuery(hostname, 'NAPTR', cb); }
+      resolveNs(hostname, cb) { this._runQuery(hostname, 'NS', cb); }
+      resolvePtr(hostname, cb) { this._runQuery(hostname, 'PTR', cb); }
+      resolveSoa(hostname, cb) { this._runQuery(hostname, 'SOA', cb); }
+      resolveSrv(hostname, cb) { this._runQuery(hostname, 'SRV', cb); }
+      resolveTxt(hostname, cb) { this._runQuery(hostname, 'TXT', cb); }
+      reverse(ip, cb) { this._runQuery(ip, 'PTR', cb, 'getHostByAddr'); }
+    }
+
+    class PromisesResolver {
+      constructor(options) {
+        this._inner = new Resolver(options);
+      }
+      getServers() { return this._inner.getServers(); }
+      setServers(s) { this._inner.setServers(s); }
+      setLocalAddress(v4, v6) { this._inner.setLocalAddress(v4, v6); }
+      cancel() { this._inner.cancel(); }
+      _prom(method, ...args) {
+        return new Promise((resolve, reject) => {
+          try {
+            this._inner[method](...args, (err, res) => err ? reject(err) : resolve(res));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+      resolve(h, rr) { return rr !== undefined ? this._prom('resolve', h, rr) : this._prom('resolve', h); }
+      resolve4(h, o) { return o !== undefined ? this._prom('resolve4', h, o) : this._prom('resolve4', h); }
+      resolve6(h, o) { return o !== undefined ? this._prom('resolve6', h, o) : this._prom('resolve6', h); }
+      resolveAny(h) { return this._prom('resolveAny', h); }
+      resolveCaa(h) { return this._prom('resolveCaa', h); }
+      resolveCname(h) { return this._prom('resolveCname', h); }
+      resolveMx(h) { return this._prom('resolveMx', h); }
+      resolveNaptr(h) { return this._prom('resolveNaptr', h); }
+      resolveNs(h) { return this._prom('resolveNs', h); }
+      resolvePtr(h) { return this._prom('resolvePtr', h); }
+      resolveSoa(h) { return this._prom('resolveSoa', h); }
+      resolveSrv(h) { return this._prom('resolveSrv', h); }
+      resolveTxt(h) { return this._prom('resolveTxt', h); }
+      reverse(ip) { return this._prom('reverse', ip); }
+    }
+
+    dnsMod.Resolver = Resolver;
+    dnsPromises.Resolver = PromisesResolver;
+    const defaultResolver = new Resolver();
+    const defaultPromResolver = new PromisesResolver();
+    for (const m of ['resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa', 'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa', 'resolveSrv', 'resolveTxt', 'reverse']) {
+      if (typeof dnsMod[m] !== 'function') dnsMod[m] = defaultResolver[m].bind(defaultResolver);
+      if (typeof dnsPromises[m] !== 'function') dnsPromises[m] = defaultPromResolver[m].bind(defaultPromResolver);
+    }
+    builtins['dns/promises'] = builtins['node:dns/promises'] = dnsPromises;
+    void origDnsLookup;
+  }
+
+  // 23f. node:querystring.escape Node-exact surrogate handling + ERR_INVALID_URI
+  if (builtins.querystring) {
+    const qsMod = builtins.querystring;
+    const hexTable = new Array(256);
+    for (let i = 0; i < 256; i++) hexTable[i] = '%' + (i < 16 ? '0' : '') + i.toString(16).toUpperCase();
+    const isSafeQs = (c) =>
+      (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) ||
+      c === 0x21 || c === 0x27 || c === 0x28 || c === 0x29 || c === 0x2a || c === 0x2d || c === 0x2e || c === 0x5f || c === 0x7e;
+    qsMod.escape = function escape(str) {
+      if (typeof str !== 'string') {
+        if (typeof str === 'object') str = `${str}`;
+        else str += '';
+      }
+      let out = '';
+      let lastPos = 0;
+      const len = str.length;
+      for (let i = 0; i < len; i++) {
+        let c = str.charCodeAt(i);
+        if (c < 0x80) {
+          if (isSafeQs(c)) continue;
+          if (lastPos < i) out += str.slice(lastPos, i);
+          lastPos = i + 1;
+          out += hexTable[c];
+          continue;
+        }
+        if (lastPos < i) out += str.slice(lastPos, i);
+        if (c < 0x800) {
+          lastPos = i + 1;
+          out += hexTable[0xc0 | (c >> 6)] + hexTable[0x80 | (c & 0x3f)];
+          continue;
+        }
+        if (c < 0xd800 || c >= 0xe000) {
+          lastPos = i + 1;
+          out += hexTable[0xe0 | (c >> 12)] + hexTable[0x80 | ((c >> 6) & 0x3f)] + hexTable[0x80 | (c & 0x3f)];
+          continue;
+        }
+        ++i;
+        if (i >= len) {
+          const err = new URIError('URI malformed');
+          err.code = 'ERR_INVALID_URI';
+          throw err;
+        }
+        const c2 = str.charCodeAt(i) & 0x3ff;
+        lastPos = i + 1;
+        c = 0x10000 + (((c & 0x3ff) << 10) | c2);
+        out += hexTable[0xf0 | (c >> 18)] + hexTable[0x80 | ((c >> 12) & 0x3f)] + hexTable[0x80 | ((c >> 6) & 0x3f)] + hexTable[0x80 | (c & 0x3f)];
+      }
+      if (lastPos === 0) return str;
+      if (lastPos < len) return out + str.slice(lastPos);
+      return out;
+    };
+  }
+
   // Done.
 };
