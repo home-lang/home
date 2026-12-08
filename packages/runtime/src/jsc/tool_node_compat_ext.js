@@ -4265,10 +4265,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         readable.removeListener('error', onError);
         readable.removeListener('close', onClose);
       };
-      readable.on('data', onData);
-      readable.once('end', onEnd);
-      readable.once('error', onError);
-      readable.once('close', onClose);
+      if (!ended && !closed) {
+        readable.on('data', onData);
+        readable.once('end', onEnd);
+        readable.once('error', onError);
+        readable.once('close', onClose);
+      } else {
+        cleaned = true;
+      }
 
       return {
         async next() {
@@ -4319,11 +4323,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return makeReadableAsyncIterator(this, options);
       };
     }
-    if (typeof Readable.prototype[Symbol.asyncIterator] !== 'function') {
-      Readable.prototype[Symbol.asyncIterator] = function asyncIterator() {
-        return makeReadableAsyncIterator(this);
-      };
-    }
+    Readable.prototype[Symbol.asyncIterator] = function asyncIterator() {
+      return makeReadableAsyncIterator(this);
+    };
     if (typeof Symbol.asyncDispose === 'symbol') {
       if (typeof Readable.prototype[Symbol.asyncDispose] !== 'function') {
         Readable.prototype[Symbol.asyncDispose] = function asyncDispose() {
@@ -7559,13 +7561,74 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (name === 'uv') {
         const errMap = builtins.util && typeof builtins.util.getSystemErrorMap === 'function'
-          ? builtins.util.getSystemErrorMap() : new Map();
+          ? new Map(builtins.util.getSystemErrorMap()) : new Map();
+        const extraUv = [
+          [-1, 'EPERM', 'operation not permitted'],
+          [-2, 'ENOENT', 'no such file or directory'],
+          [-4, 'EINTR', 'interrupted system call'],
+          [-5, 'EIO', 'i/o error'],
+          [-9, 'EBADF', 'bad file descriptor'],
+          [-12, 'ENOMEM', 'not enough memory'],
+          [-13, 'EACCES', 'permission denied'],
+          [-17, 'EEXIST', 'file already exists'],
+          [-20, 'ENOTDIR', 'not a directory'],
+          [-21, 'EISDIR', 'illegal operation on a directory'],
+          [-22, 'EINVAL', 'invalid argument'],
+          [-24, 'EMFILE', 'too many open files'],
+          [-32, 'EPIPE', 'broken pipe'],
+          [-35, 'EAGAIN', 'resource temporarily unavailable'],
+          [-48, 'EADDRINUSE', 'address already in use'],
+          [-54, 'ECONNRESET', 'connection reset by peer'],
+          [-56, 'EISCONN', 'socket is already connected'],
+          [-57, 'ENOTCONN', 'socket is not connected'],
+          [-60, 'ETIMEDOUT', 'connection timed out'],
+          [-61, 'ECONNREFUSED', 'connection refused'],
+        ];
+        for (const [num, code, desc] of extraUv) {
+          if (!errMap.has(num)) errMap.set(num, [code, desc]);
+        }
         const uvObj = {
-          errname(code) { return builtins.util && typeof builtins.util.getSystemErrorName === 'function' ? builtins.util.getSystemErrorName(code) : `Unknown system error ${code}`; },
+          errname(code) {
+            const n = Number(code);
+            const entry = errMap.get(n);
+            if (entry) return entry[0];
+            if (n >= 0) return `Unknown system error: ${n}`;
+            return `Unknown system error ${n}`;
+          },
           getErrorMap() { return new Map(errMap); },
         };
         for (const [num, [code]] of errMap.entries()) uvObj[`UV_${code}`] = num;
         return uvObj;
+      }
+      if (name === 'tty_wrap') {
+        const isTTY = (fd) => {
+          if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0) return false;
+          return builtins.tty && typeof builtins.tty.isatty === 'function' ? Boolean(builtins.tty.isatty(fd)) : false;
+        };
+        class TTY {
+          constructor(fd) {
+            if (!isTTY(fd)) {
+              const e = new Error('EINVAL: invalid argument, uv_tty_init');
+              e.code = 'EINVAL';
+              throw e;
+            }
+            this._fd = fd;
+          }
+          getWindowSize(out) {
+            if (!(this instanceof TTY)) throw new TypeError('Invalid receiver for TTY.prototype.getWindowSize');
+            if (Array.isArray(out)) {
+              out[0] = (globalThis.process && globalThis.process.stdout && globalThis.process.stdout.columns) || 80;
+              out[1] = (globalThis.process && globalThis.process.stdout && globalThis.process.stdout.rows) || 24;
+            }
+            return true;
+          }
+          setRawMode(flag) {
+            if (!(this instanceof TTY)) throw new TypeError('Invalid receiver for TTY.prototype.setRawMode');
+            this._raw = Boolean(flag);
+            return 0;
+          }
+        }
+        return { TTY, isTTY };
       }
       if (name === 'buffer') {
         return { kMaxLength: 0x7fffffff, kStringMaxLength: 0x1fffffe8 };
@@ -9074,6 +9137,186 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     globalThis.Bun.indexOfLine = indexOfLine;
     if (builtins.bun) builtins.bun.indexOfLine = indexOfLine;
+  }
+
+  // ---- 29. Batch 29: v8.getHeapStatistics / startupSnapshot, process.getBuiltinModule / chdir / dlopen, internal stream/http/tls stubs ----
+  if (builtins.v8) {
+    const v8_29 = builtins.v8;
+    if (typeof v8_29.getHeapStatistics !== 'function') {
+      v8_29.getHeapStatistics = function getHeapStatistics() {
+        const mem = (globalThis.process && typeof globalThis.process.memoryUsage === 'function') ? globalThis.process.memoryUsage() : {};
+        const total = Math.max(mem.heapTotal || 8 * 1024 * 1024, 1024 * 1024);
+        const used = Math.max(mem.heapUsed || 4 * 1024 * 1024, 512 * 1024);
+        return {
+          total_heap_size: total,
+          total_heap_size_executable: 512 * 1024,
+          total_physical_size: total,
+          total_available_size: 256 * 1024 * 1024,
+          used_heap_size: used,
+          heap_size_limit: 512 * 1024 * 1024,
+          malloced_memory: 256 * 1024,
+          peak_malloced_memory: 512 * 1024,
+          does_zap_garbage: 0,
+          number_of_native_contexts: 1,
+          number_of_detached_contexts: 0,
+          total_global_handles_size: 8192,
+          used_global_handles_size: 4096,
+          external_memory: Math.max(mem.external || 1024 * 1024, 1024),
+        };
+      };
+    }
+    if (typeof v8_29.getHeapSpaceStatistics !== 'function') {
+      v8_29.getHeapSpaceStatistics = function getHeapSpaceStatistics() {
+        return [
+          { space_name: 'new_space', space_size: 1024 * 1024, space_used_size: 512 * 1024, space_available_size: 512 * 1024, physical_space_size: 1024 * 1024 },
+          { space_name: 'old_space', space_size: 4 * 1024 * 1024, space_used_size: 2 * 1024 * 1024, space_available_size: 2 * 1024 * 1024, physical_space_size: 4 * 1024 * 1024 },
+        ];
+      };
+    }
+    if (!v8_29.startupSnapshot) {
+      v8_29.startupSnapshot = {
+        isBuildingSnapshot() { return false; },
+        addSerializeCallback() {},
+        addDeserializeCallback() {},
+        setDeserializeMainFunction() {},
+      };
+    }
+  }
+
+  // Ensure internal _stream_* / _http_* / _tls_* aliases exist in builtins
+  if (builtins.stream) {
+    if (!builtins._stream_readable) builtins._stream_readable = builtins['node:_stream_readable'] = builtins.stream.Readable;
+    if (!builtins._stream_writable) builtins._stream_writable = builtins['node:_stream_writable'] = builtins.stream.Writable;
+    if (!builtins._stream_duplex) builtins._stream_duplex = builtins['node:_stream_duplex'] = builtins.stream.Duplex;
+    if (!builtins._stream_transform) builtins._stream_transform = builtins['node:_stream_transform'] = builtins.stream.Transform;
+    if (!builtins._stream_passthrough) builtins._stream_passthrough = builtins['node:_stream_passthrough'] = builtins.stream.PassThrough;
+    if (!builtins._stream_wrap) builtins._stream_wrap = builtins['node:_stream_wrap'] = builtins.stream.Duplex;
+  }
+  if (builtins.http) {
+    if (!builtins._http_agent) builtins._http_agent = builtins['node:_http_agent'] = { Agent: builtins.http.Agent, globalAgent: builtins.http.globalAgent };
+    if (!builtins._http_client) builtins._http_client = builtins['node:_http_client'] = { ClientRequest: builtins.http.ClientRequest };
+    if (!builtins._http_common) builtins._http_common = builtins['node:_http_common'] = { CRLF: '\r\n', chunkExpression: /(?:^|\W)chunked(?:$|\W)/i, continueExpression: /(?:^|\W)100-continue(?:$|\W)/i };
+    if (!builtins._http_incoming) builtins._http_incoming = builtins['node:_http_incoming'] = { IncomingMessage: builtins.http.IncomingMessage };
+    if (!builtins._http_outgoing) builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: builtins.http.OutgoingMessage };
+  }
+  if (!builtins.tls) {
+    const netBase = builtins.net || {};
+    class TLSSocket extends (netBase.Socket || EventEmitter) {}
+    class TLSServer extends (netBase.Server || EventEmitter) {}
+    const tlsMod = {
+      TLSSocket,
+      Server: TLSServer,
+      createSecureContext(opts = {}) { return { context: opts }; },
+      connect(...args) { return typeof netBase.connect === 'function' ? netBase.connect(...args) : new TLSSocket(); },
+      createServer(...args) { return new TLSServer(...args); },
+      getCiphers() { return ['tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256', 'tls_aes_128_gcm_sha256']; },
+      rootCertificates: Object.freeze([]),
+      DEFAULT_MIN_VERSION: 'TLSv1.2',
+      DEFAULT_MAX_VERSION: 'TLSv1.3',
+    };
+    builtins.tls = builtins['node:tls'] = tlsMod;
+  }
+  if (builtins.tls) {
+    if (!builtins._tls_common) builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext: builtins.tls.createSecureContext };
+    if (!builtins._tls_wrap) builtins._tls_wrap = builtins['node:_tls_wrap'] = { TLSSocket: builtins.tls.TLSSocket, Server: builtins.tls.Server, connect: builtins.tls.connect, createServer: builtins.tls.createServer };
+  }
+  if (!builtins.http2) {
+    builtins.http2 = builtins['node:http2'] = {
+      constants: {
+        HTTP2_HEADER_STATUS: ':status',
+        HTTP2_HEADER_METHOD: ':method',
+        HTTP2_HEADER_AUTHORITY: ':authority',
+        HTTP2_HEADER_SCHEME: ':scheme',
+        HTTP2_HEADER_PATH: ':path',
+        NGHTTP2_NO_ERROR: 0,
+      },
+      getDefaultSettings() { return { headerTableSize: 4096, enablePush: true, initialWindowSize: 65535, maxFrameSize: 16384, maxConcurrentStreams: 4294967295, maxHeaderListSize: 65535 }; },
+      getPackedSettings() { return Buffer.alloc(0); },
+      getUnpackedSettings() { return {}; },
+      createServer() { throw nodeErr('ERR_NOT_IMPLEMENTED', 'http2.createServer is not implemented'); },
+      createSecureServer() { throw nodeErr('ERR_NOT_IMPLEMENTED', 'http2.createSecureServer is not implemented'); },
+      connect() { throw nodeErr('ERR_NOT_IMPLEMENTED', 'http2.connect is not implemented'); },
+    };
+  }
+  if (!builtins.inspector) {
+    class Session extends EventEmitter {
+      connect() {}
+      disconnect() {}
+      post(method, params, cb) {
+        if (typeof params === 'function') cb = params;
+        if (typeof cb === 'function') queueMicrotask(() => cb(null, {}));
+      }
+    }
+    const inspectorMod = {
+      Session,
+      open() {},
+      close() {},
+      url() { return undefined; },
+      waitForDebugger() {},
+      console: globalThis.console,
+    };
+    builtins.inspector = builtins['node:inspector'] = inspectorMod;
+  }
+  if (!builtins['inspector/promises']) {
+    builtins['inspector/promises'] = builtins['node:inspector/promises'] = builtins.inspector;
+  }
+  if (!builtins.repl) {
+    class REPLServer extends EventEmitter {}
+    builtins.repl = builtins['node:repl'] = {
+      REPLServer,
+      start() { return new REPLServer(); },
+      writer(val) { return String(val); },
+      REPL_MODE_SLOPPY: Symbol('repl-sloppy'),
+      REPL_MODE_STRICT: Symbol('repl-strict'),
+    };
+  }
+  if (!builtins.trace_events) {
+    builtins.trace_events = builtins['node:trace_events'] = {
+      createTracing(opts = {}) {
+        const categories = Array.isArray(opts.categories) ? opts.categories.join(',') : '';
+        return { enabled: false, categories, enable() { this.enabled = true; }, disable() { this.enabled = false; } };
+      },
+      getEnabledCategories() { return undefined; },
+    };
+  }
+
+  // process.getBuiltinModule, process.chdir validation, process.dlopen ERR_DLOPEN_FAILED
+  if (globalThis.process) {
+    if (typeof globalThis.process.getBuiltinModule !== 'function') {
+      globalThis.process.getBuiltinModule = function getBuiltinModule(id) {
+        const key = String(id);
+        return builtins[key] || builtins[key.replace(/^node:/, '')] || undefined;
+      };
+    }
+    if (typeof globalThis.process.chdir === 'function') {
+      const origChdir = globalThis.process.chdir.bind(globalThis.process);
+      globalThis.process.chdir = function chdir(directory) {
+        if (typeof directory !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "directory" argument must be of type string.', TypeError);
+        }
+        try {
+          return origChdir(directory);
+        } catch (err) {
+          if (err && (err.code === 'ENOENT' || /ENOENT|no such file/i.test(String(err.message || '')))) {
+            const cwd = typeof globalThis.process.cwd === 'function' ? globalThis.process.cwd() : '';
+            const e = new Error(`ENOENT: no such file or directory, chdir '${cwd}' -> '${directory}'`);
+            e.code = 'ENOENT';
+            e.path = cwd;
+            e.dest = directory;
+            e.syscall = 'chdir';
+            e.errno = -2;
+            throw e;
+          }
+          throw err;
+        }
+      };
+    }
+    globalThis.process.dlopen = function dlopen(mod, filename) {
+      const name = String(filename);
+      const err = new Error(`dlopen(${name}): native addons are not supported in this runtime`);
+      err.code = 'ERR_DLOPEN_FAILED';
+      throw err;
+    };
   }
 
   // Done.

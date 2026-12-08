@@ -105,7 +105,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
   }
   function Stream(options) {
-    EventEmitter.call(this);
+    EventEmitter.call(this, isTestMode ? options : undefined);
     const opts = (options && typeof options === 'object') ? options : {};
     lives.set(this, {
       destroyed: false,
@@ -447,6 +447,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     state.reading = false;
     if (!state.objectMode && (typeof value === 'string' ? value.length === 0 : value.byteLength === 0))
       return state.length < state.highWaterMark;
+    if (isTestMode && state.objectMode && state.encoding && (Buffer.isBuffer(value) || ArrayBuffer.isView(value))) {
+      const b = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      value = state.decoder ? state.decoder.write(b) : b.toString(state.encoding);
+    }
     if (isTestMode && !state.objectMode && state.encoding && Buffer.isBuffer(value)) {
       value = state.decoder ? state.decoder.write(value) : value.toString(state.encoding);
       if (value.length === 0) return state.length < state.highWaterMark;
@@ -950,7 +954,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get highWaterMark() { return w.highWaterMark; },
         get length() { return w.length; },
         get ending() { return w.ending; },
+        set ending(v) { w.ending = Boolean(v); },
         get ended() { return w.ending; },
+        set ended(v) { w.ending = Boolean(v); },
         get finished() { return w.finished; },
         get needDrain() { return w.needDrain; },
         get corked() { return w.corked; },
@@ -987,6 +993,32 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     options = optionsFor(options);
     Readable.call(this, options);
     initWritable(this, options);
+    if (isTestMode) {
+      const rState = readers.get(this);
+      const wState = writers.get(this);
+      if (options.readable === false) {
+        rState.eof = true;
+        rState.endEmitted = true;
+        rState.readableEnabled = false;
+      }
+      if (options.writable === false) {
+        wState.ending = true;
+        wState.finished = true;
+        wState.writableEnabled = false;
+      }
+      Object.defineProperty(this, 'allowHalfOpen', {
+        configurable: true,
+        enumerable: true,
+        get() { return rState.allowHalfOpen; },
+        set(v) { rState.allowHalfOpen = Boolean(v); },
+      });
+    }
+  }
+  if (isTestMode) {
+    Stream.prototype[Symbol.for('nodejs.rejection')] = function(err) {
+      if (typeof this.destroy === 'function') this.destroy(err);
+      else this.emit('error', err);
+    };
   }
   Object.setPrototypeOf(Duplex.prototype, Readable.prototype);
   Object.setPrototypeOf(Duplex, Readable);

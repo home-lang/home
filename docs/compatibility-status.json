@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-08 03:24 UTC",
-  "git_sha": "760030bc7",
+  "generated_at": "2026-12-08 04:01 UTC",
+  "git_sha": "ea6c4e734",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -284,7 +284,7 @@
       "failed": 334,
       "pass_rate_pct": 18.14,
       "coverage_pct": 17.29,
-      "elapsed_sec": 334.4,
+      "elapsed_sec": 328.5,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -674,7 +674,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 56
+          "count": 54
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -764,7 +764,7 @@
       "failed": 125,
       "pass_rate_pct": 13.19,
       "coverage_pct": 12.58,
-      "elapsed_sec": 201.9,
+      "elapsed_sec": 210.2,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -906,7 +906,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 40
+          "count": 42
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -923,10 +923,6 @@
         {
           "error": "Error: Expected function to throw",
           "count": 3
-        },
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
-          "count": 2
         },
         {
           "error": "non-zero exit (no output)",
@@ -983,6 +979,10 @@
         {
           "error": "Error: Expected 'firstundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefine",
           "count": 1
+        },
+        {
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'bytesClone'\\n\" to be ''",
+          "count": 1
         }
       ],
       "title": "Web Platform APIs (js/web)",
@@ -991,20 +991,20 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 51,
-      "skipped": 17,
-      "failed": 197,
-      "pass_rate_pct": 20.56,
-      "coverage_pct": 19.25,
-      "elapsed_sec": 112.5,
+      "passed": 54,
+      "skipped": 18,
+      "failed": 193,
+      "pass_rate_pct": 21.86,
+      "coverage_pct": 20.38,
+      "elapsed_sec": 157.1,
       "categories": {
         "(root)": {
-          "passed": 7,
+          "passed": 10,
           "skipped": 2,
-          "failed": 12,
+          "failed": 9,
           "total": 21,
-          "pass_rate_pct": 36.8,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 52.6,
+          "coverage_pct": 47.6
         },
         "assert": {
           "passed": 1,
@@ -1216,8 +1216,8 @@
         },
         "tls": {
           "passed": 0,
-          "skipped": 2,
-          "failed": 20,
+          "skipped": 3,
+          "failed": 19,
           "total": 22,
           "pass_rate_pct": 0.0,
           "coverage_pct": 0.0
@@ -1282,18 +1282,10 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 10
+          "count": 21
         },
         {
           "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
-          "count": 9
-        },
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module tls from <path>",
-          "count": 9
-        },
-        {
-          "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
           "count": 9
         },
         {
@@ -1301,16 +1293,12 @@
           "count": 8
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module node:http2 from <path>",
-          "count": 4
-        },
-        {
           "error": "Error: Expected function to throw",
-          "count": 3
+          "count": 6
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
-          "count": 3
+          "count": 4
         },
         {
           "error": "non-zero exit (no output)",
@@ -1333,11 +1321,11 @@
           "count": 2
         },
         {
-          "error": "home-tool (zig-js): Error: cannot resolve module node:inspector from <path>",
+          "error": "home-tool (zig-js): Error: Failed to build native addon",
           "count": 2
         },
         {
-          "error": "home-tool (zig-js): Error: Failed to build native addon",
+          "error": "Error: Expected 0 > 0",
           "count": 2
         },
         {
@@ -1359,6 +1347,18 @@
         {
           "error": "TypeError: undefined is not a constructor (evaluating 'new EventEmitterAsyncResource(\"test\")')",
           "count": 1
+        },
+        {
+          "error": "Uncaught uncaughtException: Error: Home AsyncLocalStorage disable and async resource lifecycle hooks are not implemented",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 65536 to be 16",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected { code: 'ERR_OUT_OF_RANGE' } to equal { code: 'ERR_UNKNOWN_ENCODING' }",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 911,
+      "passed": 918,
       "skipped": 693,
-      "failed": 1214,
-      "pass_rate_pct": 42.87,
-      "coverage_pct": 32.33,
-      "elapsed_sec": 999.6,
+      "failed": 1207,
+      "pass_rate_pct": 43.2,
+      "coverage_pct": 32.6,
+      "elapsed_sec": 980.1,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1999,12 +1999,12 @@
           "coverage_pct": 0.0
         },
         "process": {
-          "passed": 33,
+          "passed": 36,
           "skipped": 2,
-          "failed": 49,
+          "failed": 46,
           "total": 84,
-          "pass_rate_pct": 40.2,
-          "coverage_pct": 39.3
+          "pass_rate_pct": 43.9,
+          "coverage_pct": 42.9
         },
         "promise": {
           "passed": 4,
@@ -2151,12 +2151,12 @@
           "coverage_pct": 50.0
         },
         "stream": {
-          "passed": 85,
+          "passed": 89,
           "skipped": 2,
-          "failed": 173,
+          "failed": 169,
           "total": 260,
-          "pass_rate_pct": 32.9,
-          "coverage_pct": 32.7
+          "pass_rate_pct": 34.5,
+          "coverage_pct": 34.2
         },
         "streams": {
           "passed": 0,
@@ -2346,11 +2346,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 178
+          "count": 174
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 142
+          "count": 144
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
@@ -2358,7 +2358,7 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 98
+          "count": 94
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
@@ -2385,20 +2385,20 @@
           "count": 13
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 12
-        },
-        {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
           "count": 11
         },
         {
-          "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
-          "count": 8
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "count": 11
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 7
+          "count": 8
+        },
+        {
+          "error": "home-tool (zig-js): Error: Home cp does not implement dereference",
+          "count": 8
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
@@ -2436,7 +2436,7 @@
       "failed": 18,
       "pass_rate_pct": 45.45,
       "coverage_pct": 30.0,
-      "elapsed_sec": 25.0,
+      "elapsed_sec": 25.5,
       "categories": {
         "buffer": {
           "passed": 0,
