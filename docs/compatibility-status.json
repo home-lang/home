@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-08 00:50 UTC",
-  "git_sha": "5d3780259",
+  "generated_at": "2026-12-08 01:10 UTC",
+  "git_sha": "a42cebb31",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -284,7 +284,7 @@
       "failed": 339,
       "pass_rate_pct": 16.91,
       "coverage_pct": 16.12,
-      "elapsed_sec": 167.1,
+      "elapsed_sec": 166.2,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -764,7 +764,7 @@
       "failed": 131,
       "pass_rate_pct": 9.03,
       "coverage_pct": 8.61,
-      "elapsed_sec": 98.9,
+      "elapsed_sec": 98.2,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -996,7 +996,7 @@
       "failed": 200,
       "pass_rate_pct": 19.35,
       "coverage_pct": 18.11,
-      "elapsed_sec": 54.7,
+      "elapsed_sec": 55.6,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1341,10 +1341,6 @@
           "count": 2
         },
         {
-          "error": "Error: Home process.binding supports native fs/os.errno constants only",
-          "count": 2
-        },
-        {
           "error": "home-tool (zig-js): Error: Failed to build native addon",
           "count": 2
         },
@@ -1359,6 +1355,10 @@
         {
           "error": "home-tool (zig-js): Error: Glob: ERR_HOME_UNSUPPORTED_GLOB",
           "count": 1
+        },
+        {
+          "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 838,
-      "skipped": 710,
-      "failed": 1270,
-      "pass_rate_pct": 39.75,
-      "coverage_pct": 29.74,
-      "elapsed_sec": 508.9,
+      "passed": 846,
+      "skipped": 693,
+      "failed": 1279,
+      "pass_rate_pct": 39.81,
+      "coverage_pct": 30.02,
+      "elapsed_sec": 513.9,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1552,8 +1552,8 @@
         },
         "datetime": {
           "passed": 0,
-          "skipped": 1,
-          "failed": 0,
+          "skipped": 0,
+          "failed": 1,
           "total": 1,
           "pass_rate_pct": 0.0,
           "coverage_pct": 0.0
@@ -1648,10 +1648,10 @@
         },
         "encoding": {
           "passed": 2,
-          "skipped": 3,
-          "failed": 3,
+          "skipped": 0,
+          "failed": 6,
           "total": 8,
-          "pass_rate_pct": 40.0,
+          "pass_rate_pct": 25.0,
           "coverage_pct": 25.0
         },
         "errors": {
@@ -1759,12 +1759,12 @@
           "coverage_pct": 100.0
         },
         "http": {
-          "passed": 142,
+          "passed": 144,
           "skipped": 9,
-          "failed": 206,
+          "failed": 204,
           "total": 357,
-          "pass_rate_pct": 40.8,
-          "coverage_pct": 39.8
+          "pass_rate_pct": 41.4,
+          "coverage_pct": 40.3
         },
         "http2": {
           "passed": 0,
@@ -1784,8 +1784,8 @@
         },
         "icu": {
           "passed": 0,
-          "skipped": 3,
-          "failed": 0,
+          "skipped": 1,
+          "failed": 2,
           "total": 3,
           "pass_rate_pct": 0.0,
           "coverage_pct": 0.0
@@ -1815,12 +1815,12 @@
           "coverage_pct": 0.0
         },
         "intl": {
-          "passed": 0,
-          "skipped": 2,
-          "failed": 0,
+          "passed": 1,
+          "skipped": 0,
+          "failed": 1,
           "total": 2,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "kill": {
           "passed": 1,
@@ -1887,12 +1887,12 @@
           "coverage_pct": 50.0
         },
         "module": {
-          "passed": 15,
+          "passed": 18,
           "skipped": 2,
-          "failed": 28,
+          "failed": 25,
           "total": 45,
-          "pass_rate_pct": 34.9,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 41.9,
+          "coverage_pct": 40.0
         },
         "net": {
           "passed": 65,
@@ -2191,12 +2191,12 @@
           "coverage_pct": 100.0
         },
         "sys": {
-          "passed": 0,
+          "passed": 1,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 1,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "test_runner": {
           "passed": 4,
@@ -2239,12 +2239,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 11,
-          "skipped": 9,
-          "failed": 18,
+          "passed": 12,
+          "skipped": 0,
+          "failed": 26,
           "total": 38,
-          "pass_rate_pct": 37.9,
-          "coverage_pct": 28.9
+          "pass_rate_pct": 31.6,
+          "coverage_pct": 31.6
         },
         "utf8": {
           "passed": 1,
@@ -2354,27 +2354,27 @@
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 118
+          "count": 123
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 101
+          "count": 102
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 101
+          "count": 102
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
           "count": 56
         },
         {
-          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
           "count": 25
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
-          "count": 24
+          "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
+          "count": 25
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
@@ -2382,11 +2382,11 @@
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
-          "count": 14
+          "count": 13
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 13
+          "count": 12
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Rejected error did not match expected specification",
@@ -2436,7 +2436,7 @@
       "failed": 18,
       "pass_rate_pct": 45.45,
       "coverage_pct": 30.0,
-      "elapsed_sec": 14.3,
+      "elapsed_sec": 14.7,
       "categories": {
         "buffer": {
           "passed": 0,

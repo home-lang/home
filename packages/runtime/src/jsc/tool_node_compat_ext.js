@@ -7322,5 +7322,324 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
+  // ---- 24. Batch 24: process.binding, node:module/sys, fs validation/masks, net autoSelectFamily ----
+  // 24a. process.binding('constants' | 'uv' | 'buffer' | 'util')
+  if (globalThis.process && typeof globalThis.process.binding === 'function') {
+    const origBinding = globalThis.process.binding.bind(globalThis.process);
+    globalThis.process.binding = function binding(name) {
+      if (name === 'constants') {
+        let baseConsts = {};
+        try { baseConsts = origBinding('constants') || {}; } catch {}
+        return Object.assign({}, baseConsts, {
+          fs: (builtins.fs && builtins.fs.constants) || baseConsts.fs || {},
+          os: Object.assign({}, baseConsts.os || {}, (builtins.os && builtins.os.constants) || {}),
+          crypto: (builtins.crypto && builtins.crypto.constants) || {},
+          zlib: (builtins.zlib && builtins.zlib.constants) || {},
+          trace: {},
+        });
+      }
+      if (name === 'uv') {
+        const errMap = builtins.util && typeof builtins.util.getSystemErrorMap === 'function'
+          ? builtins.util.getSystemErrorMap() : new Map();
+        const uvObj = {
+          errname(code) { return builtins.util && typeof builtins.util.getSystemErrorName === 'function' ? builtins.util.getSystemErrorName(code) : `Unknown system error ${code}`; },
+          getErrorMap() { return new Map(errMap); },
+        };
+        for (const [num, [code]] of errMap.entries()) uvObj[`UV_${code}`] = num;
+        return uvObj;
+      }
+      if (name === 'buffer') {
+        return { kMaxLength: 0x7fffffff, kStringMaxLength: 0x1fffffe8 };
+      }
+      if (name === 'util') {
+        return {
+          kPending: 0,
+          kFulfilled: 1,
+          kRejected: 2,
+          safeGetenv(key) { return globalThis.process.env ? globalThis.process.env[key] : undefined; },
+          getPromiseDetails() { return []; },
+          getProxyDetails() { return undefined; },
+          previewEntries() { return [[], false]; },
+        };
+      }
+      return origBinding(name);
+    };
+  }
+
+  // 24b. node:module (builtinModules, isBuiltin, _nodeModulePaths, _initPaths, globalPaths) + sys alias
+  if (builtins.util && !builtins.sys) {
+    builtins.sys = builtins['node:sys'] = builtins.util;
+  }
+  if (builtins.module) {
+    const modMod = builtins.module;
+    const prefixOnlyBuiltins = new Set(['test', 'test/reporters', 'sqlite', 'sea']);
+    const standardBuiltins = [
+      '_http_agent', '_http_client', '_http_common', '_http_incoming', '_http_outgoing', '_http_server',
+      '_stream_duplex', '_stream_passthrough', '_stream_readable', '_stream_transform', '_stream_wrap', '_stream_writable',
+      '_tls_common', '_tls_wrap', 'assert', 'assert/strict', 'async_hooks', 'buffer', 'child_process', 'cluster',
+      'console', 'constants', 'crypto', 'dgram', 'diagnostics_channel', 'dns', 'dns/promises', 'domain', 'events',
+      'fs', 'fs/promises', 'http', 'http2', 'https', 'inspector', 'inspector/promises', 'module', 'net', 'os',
+      'path', 'path/posix', 'path/win32', 'perf_hooks', 'process', 'punycode', 'querystring', 'readline',
+      'readline/promises', 'repl', 'stream', 'stream/consumers', 'stream/iter', 'stream/promises', 'stream/web',
+      'string_decoder', 'sys', 'timers', 'timers/promises', 'tls', 'trace_events', 'tty', 'url', 'util',
+      'util/types', 'v8', 'vm', 'wasi', 'worker_threads', 'zlib',
+    ];
+    const builtinSet = new Set(standardBuiltins);
+    if (Array.isArray(modMod.builtinModules)) {
+      for (const m of standardBuiltins) {
+        if (!modMod.builtinModules.includes(m)) modMod.builtinModules.push(m);
+      }
+      modMod.builtinModules.sort();
+    } else {
+      modMod.builtinModules = standardBuiltins.slice().sort();
+    }
+    modMod.isBuiltin = function isBuiltin(id) {
+      if (typeof id !== 'string' || id.length === 0) return false;
+      if (id.startsWith('node:')) {
+        const bare = id.slice(5);
+        return builtinSet.has(bare) || prefixOnlyBuiltins.has(bare);
+      }
+      return builtinSet.has(id);
+    };
+    if (typeof modMod._nodeModulePaths !== 'function') {
+      modMod._nodeModulePaths = function _nodeModulePaths(from) {
+        if (typeof from !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "from" argument must be of type string.', TypeError);
+        const pathApi = builtins.path;
+        const resolved = pathApi ? pathApi.resolve(from) : from;
+        if (resolved === '/') return ['/node_modules'];
+        const paths = [];
+        let p = 0;
+        let last = resolved.length;
+        for (let i = resolved.length - 1; i >= 0; i--) {
+          const code = resolved.charCodeAt(i);
+          if (code === 47) {
+            if (p !== 12) paths.push(resolved.slice(0, last) + '/node_modules');
+            last = i;
+            p = 0;
+          } else if (p !== -1) {
+            const nm = 'node_modules';
+            if (code === nm.charCodeAt(11 - p)) p++;
+            else p = -1;
+          }
+        }
+        paths.push('/node_modules');
+        return paths;
+      };
+    }
+    if (!Array.isArray(modMod.globalPaths)) modMod.globalPaths = [];
+    if (typeof modMod._initPaths !== 'function') {
+      modMod._initPaths = function _initPaths() {
+        const delim = (builtins.path && builtins.path.delimiter) || ':';
+        const nodePath = globalThis.process && globalThis.process.env && globalThis.process.env.NODE_PATH;
+        const paths = [];
+        if (nodePath) {
+          for (const entry of nodePath.split(delim)) {
+            if (entry) paths.push(entry);
+          }
+        }
+        const home = globalThis.process && globalThis.process.env && globalThis.process.env.HOME;
+        if (home) {
+          paths.push(`${home}/.node_modules`, `${home}/.node_libraries`);
+        }
+        modMod.globalPaths = paths;
+      };
+      modMod._initPaths();
+    }
+    if (modMod.Module) {
+      modMod.Module.builtinModules = modMod.builtinModules;
+      modMod.Module.isBuiltin = modMod.isBuiltin;
+      modMod.Module._nodeModulePaths = modMod._nodeModulePaths;
+      modMod.Module._initPaths = modMod._initPaths;
+      modMod.Module.globalPaths = modMod.globalPaths;
+    }
+    if (builtins['node:module'] && builtins['node:module'] !== modMod) {
+      builtins['node:module'].builtinModules = modMod.builtinModules;
+      builtins['node:module'].isBuiltin = modMod.isBuiltin;
+      builtins['node:module']._nodeModulePaths = modMod._nodeModulePaths;
+      builtins['node:module']._initPaths = modMod._initPaths;
+      builtins['node:module'].globalPaths = modMod.globalPaths;
+    }
+  }
+
+  // 24c. node:fs full POSIX constants + strict argument validation (close/closeSync, chown/fchown/lchown, chmod/fchmod mask, appendFile flush, writeSync buffer)
+  if (builtins.fs) {
+    const fsV = builtins.fs;
+    const extraFsConsts = {
+      F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
+      COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4,
+      UV_FS_COPYFILE_EXCL: 1, UV_FS_COPYFILE_FICLONE: 2, UV_FS_COPYFILE_FICLONE_FORCE: 4,
+      S_IFMT: 0o170000, S_IFREG: 0o100000, S_IFDIR: 0o040000, S_IFCHR: 0o020000,
+      S_IFBLK: 0o060000, S_IFIFO: 0o010000, S_IFLNK: 0o120000, S_IFSOCK: 0o140000,
+      S_IRWXU: 0o700, S_IRUSR: 0o400, S_IWUSR: 0o200, S_IXUSR: 0o100,
+      S_IRWXG: 0o70, S_IRGRP: 0o40, S_IWGRP: 0o20, S_IXGRP: 0o10,
+      S_IRWXO: 0o7, S_IROTH: 0o4, S_IWOTH: 0o2, S_IXOTH: 0o1,
+      O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 512, O_EXCL: 2048,
+      O_NOCTTY: 131072, O_TRUNC: 1024, O_APPEND: 8, O_DIRECTORY: 1048576,
+      O_NOFOLLOW: 256, O_SYNC: 128, O_DSYNC: 4194304, O_SYMLINK: 2097152, O_NONBLOCK: 4,
+    };
+    if (!fsV.constants || Object.isFrozen(fsV.constants)) {
+      fsV.constants = Object.freeze(Object.assign({}, extraFsConsts, fsV.constants || {}));
+    } else {
+      for (const [k, v] of Object.entries(extraFsConsts)) {
+        if (fsV.constants[k] === undefined) fsV.constants[k] = v;
+      }
+    }
+    if (fsV.promises) fsV.promises.constants = fsV.constants;
+    const fmtFsRecv = (val) => {
+      if (val === null) return ' Received null';
+      if (val === undefined) return ' Received undefined';
+      if (typeof val === 'string') return ` Received type string ('${val}')`;
+      if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return ` Received type ${typeof val} (${String(val)})`;
+      if (typeof val === 'symbol') return ` Received type symbol (${val.toString()})`;
+      return ` Received an instance of ${val && val.constructor && val.constructor.name || 'Object'}`;
+    };
+    const validateFdArg = (fd) => {
+      if (typeof fd !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "fd" argument must be of type number.${fmtFsRecv(fd)}`, TypeError);
+      }
+      if (!Number.isInteger(fd) || fd < 0 || fd > 2147483647) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. It must be >= 0 and <= 2147483647. Received ${fd}`, RangeError);
+      }
+    };
+    const validateUint32Arg = (val, name) => {
+      if (typeof val !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.${fmtFsRecv(val)}`, TypeError);
+      }
+      if (!Number.isInteger(val) || val < -1 || val > 0xffffffff) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be >= -1 and <= 4294967295. Received ${val}`, RangeError);
+      }
+    };
+    const parseModeArg = (mode) => {
+      if (typeof mode === 'number') {
+        if (!Number.isInteger(mode) || mode < 0 || mode > 0xffffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. Received ${mode}`, RangeError);
+        }
+        return mode & 0o7777;
+      }
+      if (typeof mode === 'string') {
+        const parsed = parseInt(mode, 8);
+        if (Number.isNaN(parsed) || parsed < 0 || parsed > 0xffffffff) {
+          throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mode' is invalid. Received '${mode}'`, TypeError);
+        }
+        return parsed & 0o7777;
+      }
+      throw nodeErr('ERR_INVALID_ARG_TYPE', `The "mode" argument must be of type number or string.${fmtFsRecv(mode)}`, TypeError);
+    };
+
+    if (typeof fsV.closeSync === 'function') {
+      const origCloseSync = fsV.closeSync;
+      fsV.closeSync = function closeSync(fd) {
+        validateFdArg(fd);
+        return origCloseSync.call(this, fd);
+      };
+    }
+    if (typeof fsV.close === 'function') {
+      const origClose = fsV.close;
+      fsV.close = function close(fd, cb) {
+        validateFdArg(fd);
+        if (cb !== undefined && typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fmtFsRecv(cb)}`, TypeError);
+        }
+        return origClose.call(this, fd, cb || (() => {}));
+      };
+    }
+    for (const [syncName, asyncName, firstIsFd] of [['chownSync', 'chown', false], ['lchownSync', 'lchown', false], ['fchownSync', 'fchown', true]]) {
+      if (typeof fsV[syncName] === 'function') {
+        const origS = fsV[syncName];
+        fsV[syncName] = function(target, uid, gid) {
+          if (firstIsFd) validateFdArg(target);
+          validateUint32Arg(uid, 'uid');
+          validateUint32Arg(gid, 'gid');
+          return origS.call(this, target, uid, gid);
+        };
+      }
+      if (typeof fsV[asyncName] === 'function') {
+        const origA = fsV[asyncName];
+        fsV[asyncName] = function(target, uid, gid, cb) {
+          if (firstIsFd) validateFdArg(target);
+          validateUint32Arg(uid, 'uid');
+          validateUint32Arg(gid, 'gid');
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fmtFsRecv(cb)}`, TypeError);
+          return origA.call(this, target, uid, gid, cb);
+        };
+      }
+    }
+    for (const [syncName, asyncName, firstIsFd] of [['chmodSync', 'chmod', false], ['fchmodSync', 'fchmod', true]]) {
+      if (typeof fsV[syncName] === 'function') {
+        const origS = fsV[syncName];
+        fsV[syncName] = function(target, mode) {
+          if (firstIsFd) validateFdArg(target);
+          const m = parseModeArg(mode);
+          return origS.call(this, target, m);
+        };
+      }
+      if (typeof fsV[asyncName] === 'function') {
+        const origA = fsV[asyncName];
+        fsV[asyncName] = function(target, mode, cb) {
+          if (firstIsFd) validateFdArg(target);
+          const m = parseModeArg(mode);
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fmtFsRecv(cb)}`, TypeError);
+          return origA.call(this, target, m, cb);
+        };
+      }
+    }
+    if (typeof fsV.writeSync === 'function') {
+      const origWriteSync = fsV.writeSync;
+      fsV.writeSync = function writeSync(fd, buffer, ...rest) {
+        validateFdArg(fd);
+        if (typeof buffer !== 'string' && !ArrayBuffer.isView(buffer)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "buffer" argument must be an instance of Buffer, TypedArray, DataView, or string.${fmtFsRecv(buffer)}`, TypeError);
+        }
+        return origWriteSync.call(this, fd, buffer, ...rest);
+      };
+    }
+    if (typeof fsV.appendFileSync === 'function') {
+      const origAppendSync = fsV.appendFileSync;
+      fsV.appendFileSync = function appendFileSync(file, data, options) {
+        if (options && typeof options === 'object' && options.flush !== undefined && typeof options.flush !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type boolean.${fmtFsRecv(options.flush)}`, TypeError);
+        }
+        return origAppendSync.call(this, file, data, options);
+      };
+    }
+    if (typeof fsV.appendFile === 'function') {
+      const origAppend = fsV.appendFile;
+      fsV.appendFile = function appendFile(file, data, options, cb) {
+        if (typeof options === 'function') { cb = options; options = undefined; }
+        if (options && typeof options === 'object' && options.flush !== undefined && typeof options.flush !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type boolean.${fmtFsRecv(options.flush)}`, TypeError);
+        }
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fmtFsRecv(cb)}`, TypeError);
+        return origAppend.call(this, file, data, options, cb);
+      };
+    }
+  }
+
+  // 24d. node:net autoSelectFamily defaults
+  if (builtins.net) {
+    const netMod = builtins.net;
+    let defaultAutoSelectFamily = true;
+    let defaultAutoSelectFamilyAttemptTimeout = 250;
+    if (typeof netMod.getDefaultAutoSelectFamily !== 'function') {
+      netMod.getDefaultAutoSelectFamily = () => defaultAutoSelectFamily;
+    }
+    if (typeof netMod.setDefaultAutoSelectFamily !== 'function') {
+      netMod.setDefaultAutoSelectFamily = (val) => {
+        if (typeof val !== 'boolean') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type boolean.', TypeError);
+        defaultAutoSelectFamily = val;
+      };
+    }
+    if (typeof netMod.getDefaultAutoSelectFamilyAttemptTimeout !== 'function') {
+      netMod.getDefaultAutoSelectFamilyAttemptTimeout = () => defaultAutoSelectFamilyAttemptTimeout;
+    }
+    if (typeof netMod.setDefaultAutoSelectFamilyAttemptTimeout !== 'function') {
+      netMod.setDefaultAutoSelectFamilyAttemptTimeout = (val) => {
+        if (typeof val !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.', TypeError);
+        if (!Number.isInteger(val) || val < 1) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        defaultAutoSelectFamilyAttemptTimeout = Math.max(10, val);
+      };
+    }
+  }
+
   // Done.
 };

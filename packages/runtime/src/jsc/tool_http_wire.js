@@ -958,6 +958,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.options = Object.assign({}, options);
       this.keepAlive = Boolean(options.keepAlive);
       this.keepAliveMsecs = options.keepAliveMsecs ?? 1000;
+      this.agentKeepAliveTimeoutBuffer = (typeof options.agentKeepAliveTimeoutBuffer === 'number' && Number.isFinite(options.agentKeepAliveTimeoutBuffer) && options.agentKeepAliveTimeoutBuffer >= 0) ? options.agentKeepAliveTimeoutBuffer : 1000;
       this.scheduling = options.scheduling || 'lifo';
       this.maxSockets = options.maxSockets ?? Infinity;
       this.maxTotalSockets = options.maxTotalSockets ?? Infinity;
@@ -1034,7 +1035,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
     }
     getName(options = {}) {
-      let name = `${options.host || options.hostname || 'localhost'}:${options.port || this.defaultPort}:`;
+      let name = `${options.host || options.hostname || 'localhost'}:${options.port ? options.port : ''}:`;
       if (options.localAddress) name += options.localAddress;
       if (options.family === 4 || options.family === 6) name += `:${options.family}`;
       if (options.socketPath) name += `:${options.socketPath}`;
