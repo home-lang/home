@@ -796,6 +796,12 @@
   fs.truncateSync = function truncateSync(path, len = 0) {
     fsOperation('truncate', filePath(path), Number(len) || 0, false);
   };
+  fs.renameSync = function renameSync(source, destination) {
+    source = filePath(source);
+    destination = filePath(destination);
+    try { fsOperation('rename', source, destination, false); }
+    catch (error) { error.dest = destination; throw error; }
+  };
   const fsPromises = {
     constants: fsConstants,
     symlink: async function(target, path) { fs.symlinkSync(target, path); },

@@ -135,7 +135,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   // ---- Asymmetric matchers ----
   const ASYM = Symbol('home.asymmetricMatcher');
   function asymmetric(check, label) {
-    return { [ASYM]: true, match: check, label };
+    return { [ASYM]: true, match: check, asymmetricMatch: check, label };
   }
 
   function matchEqual(actual, expected, strict) {
@@ -388,7 +388,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       },
       toReturnTimes(n) { return m.toHaveReturnedTimes(n); },
       toHaveReturnedWith(val) {
-        const res = actual && actual.mock ? actual.mock.results : [];
+        if (!actual || !actual.mock) throw new Error('Expected value must be a mock function');
+        if (arguments.length === 0) throw new Error('toHaveReturnedWith requires an expected value');
+        const res = actual.mock.results || [];
         check(res.some(r => r.type === 'return' && matchEqual(r.value, val, false)), `Expected mock to have returned ${fmt(val)}`);
       },
       toReturnWith(val) { return m.toHaveReturnedWith(val); },
@@ -444,7 +446,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       },
     };
     for (const [k, fn] of Object.entries(customMatchers)) {
-      m[k] = function(...args) {
+      m[k] = (...args) => {
         const res = fn.call({ isNot: negated, equals: isDeepStrictEqual, utils: {} }, actual, ...args);
         if (res && typeof res === 'object') {
           check(Boolean(res.pass), typeof res.message === 'function' ? res.message() : `Custom matcher ${k} failed`);
@@ -485,7 +487,18 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   expect.extend = function extend(matchers) {
     if (matchers && typeof matchers === 'object') {
       for (const [k, v] of Object.entries(matchers)) {
-        if (typeof v === 'function') customMatchers[k] = v;
+        if (typeof v === 'function') {
+          customMatchers[k] = v;
+          if (!(k in expect)) {
+            expect[k] = (...expectedArgs) => asymmetric(
+              actual => {
+                const res = v.call({ isNot: false, equals: isDeepStrictEqual, utils: {} }, actual, ...expectedArgs);
+                return Boolean(res && res.pass);
+              },
+              k,
+            );
+          }
+        }
       }
     }
   };
@@ -514,7 +527,10 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     stringContaining: s => asymmetric(v => !(typeof v === 'string' && v.includes(s)), `NotStringContaining(${s})`),
     stringMatching: p => asymmetric(v => !(typeof v === 'string' && (p instanceof RegExp ? p.test(v) : v.includes(p))), 'NotStringMatching'),
   };
-  expect.unreachable = msg => { throw new Error(msg || 'Reached unreachable code'); };
+  expect.unreachable = msg => {
+    if (msg instanceof Error) throw msg;
+    throw new Error(msg !== undefined ? String(msg) : 'reached unreachable code');
+  };
 
   async function invokeHookOrTest(fn) {
     if (fn.length >= 1) {

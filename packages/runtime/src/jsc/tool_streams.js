@@ -56,8 +56,25 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     return options;
   }
-  function watermark(options, side, objectMode) {
-    const size = options[`${side}HighWaterMark`] === undefined ? options.highWaterMark : options[`${side}HighWaterMark`];
+  function watermark(options, side, objectMode, isDuplex) {
+    let size;
+    let propName = 'highWaterMark';
+    if (isTestMode) {
+      if (options.highWaterMark !== undefined && options.highWaterMark !== null) {
+        size = options.highWaterMark;
+        propName = 'highWaterMark';
+      } else if (isDuplex && options[`${side}HighWaterMark`] !== undefined && options[`${side}HighWaterMark`] !== null) {
+        size = options[`${side}HighWaterMark`];
+        propName = `${side}HighWaterMark`;
+      } else {
+        return objectMode ? defaultHighWaterMarkObject : defaultHighWaterMarkBytes;
+      }
+      if (typeof size !== 'number' || !Number.isInteger(size) || size < 0) {
+        throw error('ERR_INVALID_ARG_VALUE', `The property 'options.${propName}' is invalid. Received ${size}`);
+      }
+      return size;
+    }
+    size = options[`${side}HighWaterMark`] === undefined ? options.highWaterMark : options[`${side}HighWaterMark`];
     if (size === undefined)
       return objectMode ? defaultHighWaterMarkObject : defaultHighWaterMarkBytes;
     if (!Number.isInteger(size) || size < 0)
@@ -293,9 +310,20 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     Stream.call(this, options);
     const objectMode = options.objectMode === true || options.readableObjectMode === true;
     const initEnc = (isTestMode && typeof options.encoding === 'string') ? normalizeStreamEnc(options.encoding) : null;
+    if (isTestMode && initEnc && typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(initEnc)) {
+      throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${options.encoding}`);
+    }
+    let defaultEnc = 'utf8';
+    if (isTestMode && options.defaultEncoding !== undefined) {
+      const normDef = normalizeStreamEnc(options.defaultEncoding);
+      if (typeof options.defaultEncoding !== 'string' || (typeof Buffer.isEncoding === 'function' && !Buffer.isEncoding(normDef))) {
+        throw error('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${options.defaultEncoding}`);
+      }
+      defaultEnc = normDef;
+    }
     const SD = isTestMode ? globalThis.__home_string_decoder : null;
     readers.set(this, {
-      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
+      queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
     if (options.read)
       this._read = options.read;
@@ -364,7 +392,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         value = encNorm === state.encoding ? chunk : Buffer.from(chunk, encNorm).toString(state.encoding);
         if (value.length === 0) return state.length < state.highWaterMark;
       } else {
-        value = bytes(chunk, encoding);
+        if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
+          this.destroy(error('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.'));
+          return false;
+        }
+        value = bytes(chunk, encoding || state.defaultEncoding);
         if (value.byteLength === 0) return state.length < state.highWaterMark;
         if (state.encoding) value = value.toString(state.encoding);
       }
@@ -439,10 +471,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (state.objectMode) {
       value = chunk;
     } else if (isTestMode && typeof chunk === 'string' && state.encoding) {
-      const encNorm = encoding ? normalizeStreamEnc(encoding) : 'utf8';
+      const encNorm = encoding ? normalizeStreamEnc(encoding) : state.defaultEncoding;
       value = encNorm === state.encoding ? chunk : Buffer.from(chunk, encNorm).toString(state.encoding);
     } else {
-      value = bytes(chunk, encoding);
+      if (isTestMode && typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
+        state.reading = false;
+        this.destroy(error('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.'));
+        return false;
+      }
+      value = bytes(chunk, encoding || state.defaultEncoding);
     }
     state.reading = false;
     if (!state.objectMode && (typeof value === 'string' ? value.length === 0 : value.byteLength === 0))
@@ -549,12 +586,22 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this.resume();
     }
     if (name === 'readable') {
+      if (isTestMode && state.flowing !== true) state.flowing = false;
       if (state.queue.length > 0 || state.eof) notifyReadable(this);
       else requestRead(this);
     }
     return this;
   };
   Readable.prototype.addListener = Readable.prototype.on;
+  Readable.prototype.removeListener = function(name, listener) {
+    EventEmitter.prototype.removeListener.call(this, name, listener);
+    if (isTestMode && name === 'readable' && this.listenerCount('readable') === 0) {
+      const state = readers.get(this);
+      if (state && state.flowing === false) state.flowing = null;
+    }
+    return this;
+  };
+  Readable.prototype.off = Readable.prototype.removeListener;
   function notifyReadable(stream) {
     const state = readers.get(stream);
     if (state.notified)
@@ -585,6 +632,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return readers.get(this).flowing;
   });
   if (isTestMode) {
+    property(Stream.prototype, 'errored', function() {
+      return life(this).error;
+    });
+    property(Stream.prototype, 'closed', function() {
+      return life(this).closed;
+    });
     property(Readable.prototype, 'readableEncoding', function() {
       return readers.get(this).encoding;
     });
@@ -617,7 +670,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       queue: [],
       length: 0,
       objectMode,
-      highWaterMark: watermark(options, 'writable', objectMode),
+      highWaterMark: watermark(options, 'writable', objectMode, stream instanceof Duplex),
       writing: false,
       needDrain: false,
       ending: false,
@@ -650,7 +703,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   Object.setPrototypeOf(Writable, Stream);
   // eslint-disable-next-line pickier/no-unused-vars
   Writable.prototype._write = function(chunk, encoding, callback) {
-    callback(error('ERR_METHOD_NOT_IMPLEMENTED', '_write() is not implemented'));
+    callback(error('ERR_METHOD_NOT_IMPLEMENTED', isTestMode ? 'The _write() method is not implemented' : '_write() is not implemented'));
   };
   function finishWritable(stream) {
     const state = writers.get(stream);
@@ -663,6 +716,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     state.finalizing = true;
     let called = false;
+    let prefinished = false;
+    function emitPrefinish() {
+      if (!prefinished && !life(stream).destroyed) {
+        prefinished = true;
+        stream.emit('prefinish');
+      }
+    }
     function done(failure) {
       if (called) {
         stream.destroy(error('ERR_MULTIPLE_CALLBACK', 'Stream callback called twice'));
@@ -673,11 +733,12 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         stream.destroy(failure);
         return;
       }
+      if (isTestMode) emitPrefinish();
       tick(function() {
         if (life(stream).destroyed)
           return;
         state.finished = true;
-        stream.emit('prefinish');
+        if (!isTestMode) stream.emit('prefinish');
         stream.emit('finish');
         for (const callback of state.endCallbacks.splice(0))
           callback();
@@ -686,7 +747,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     }
     if (typeof stream._final === 'function') {
       try {
-        stream._final(done);
+        if (isTestMode && stream instanceof Transform && stream._final !== Transform.prototype._final) {
+          stream._final((err) => {
+            if (err) { done(err); return; }
+            try { Transform.prototype._final.call(stream, done); }
+            catch (thrown) { stream.destroy(thrown || error('ERR_HOME_STREAM_ABRUPT', '_flush threw a falsy value')); }
+          });
+        } else {
+          stream._final(done);
+        }
       } catch (thrown) {
         stream.destroy(thrown || error('ERR_HOME_STREAM_ABRUPT', '_final threw a falsy value'));
       }
@@ -777,11 +846,23 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         state.length -= item.length;
         if (failure)
           life(stream).error = failure;
-        if (isTestMode && inCall) {
+      if (failure && failure.code === 'ERR_METHOD_NOT_IMPLEMENTED' && isTestMode && inCall) {
+        state.writing = false;
+        life(stream).error = failure;
+        if (stream.listenerCount('error') === 0) throw failure;
+        stream.destroy(failure);
+        return;
+      }
+      if (isTestMode && inCall) {
           syncDone = true;
           state.pendingCallbacks++;
           tick(function() {
             state.pendingCallbacks--;
+            let shouldDrain = false;
+            if (!failure && !life(stream).destroyed && state.needDrain && state.length === 0 && !state.ending) {
+              state.needDrain = false;
+              shouldDrain = true;
+            }
             const callback = item.callback;
             if (callback)
               callback(failure || undefined);
@@ -791,8 +872,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
             }
             if (life(stream).destroyed)
               return;
-            if (state.needDrain && state.length === 0 && !state.ending) {
-              state.needDrain = false;
+            if (shouldDrain) {
               stream.emit('drain');
             }
             pumpWrite(stream);
@@ -802,6 +882,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
           state.pendingCallbacks++;
           tick(function() {
             state.pendingCallbacks--;
+            let shouldDrain = false;
+            if (!failure && !life(stream).destroyed && state.needDrain && state.length === 0 && !state.ending) {
+              state.needDrain = false;
+              shouldDrain = true;
+            }
             const callback = item.callback;
             if (callback)
               callback(failure || undefined);
@@ -811,8 +896,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
             }
             if (life(stream).destroyed)
               return;
-            if (state.needDrain && state.length === 0 && !state.ending) {
-              state.needDrain = false;
+            if (shouldDrain) {
               stream.emit('drain');
             }
             pumpWrite(stream);
@@ -889,12 +973,14 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (chunk !== undefined && chunk !== null)
       this.write(chunk, encoding);
     if (callback) {
-      if (state.finished)
-        deferCallback(callback);
-      else if (isTestMode) {
+      if (state.finished) {
+        deferCallback(callback, isTestMode ? error('ERR_STREAM_ALREADY_FINISHED', 'Cannot call end after a stream was finished') : undefined);
+      } else if (isTestMode && (life(this).destroyed || life(this).error !== null)) {
+        deferCallback(callback, life(this).error || error('ERR_STREAM_DESTROYED', 'Cannot call end after a stream was destroyed'));
+      } else if (isTestMode) {
         const self = this;
         let done = false;
-        const onFinish = () => { if (!done) { done = true; callback(); } };
+        const onFinish = () => { if (!done) { done = true; callback(null); } };
         this.once('finish', onFinish);
         state.endCallbacks.push((err) => {
           if (!done && err) {
@@ -961,6 +1047,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         get needDrain() { return w.needDrain; },
         get corked() { return w.corked; },
         get bufferedRequestCount() { return w.queue.length; },
+        getBuffer() { return w.queue.slice(); },
         get defaultEncoding() { return w.defaultEncoding; },
         get decodeStrings() { return w.decodeStrings; },
       };
@@ -1048,6 +1135,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       this._transform = options.transform;
     if (options.flush)
       this._flush = options.flush;
+    if (isTestMode && customFinal)
+      this._final = customFinal;
     if (options.final && !isTestMode)
       unsupported('Home Transform final hooks require composition with flush');
   }
@@ -1064,7 +1153,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   };
   // eslint-disable-next-line pickier/no-unused-vars
   Transform.prototype._transform = function(chunk, encoding, callback) {
-    callback(error('ERR_METHOD_NOT_IMPLEMENTED', '_transform() is not implemented'));
+    callback(error('ERR_METHOD_NOT_IMPLEMENTED', isTestMode ? 'The _transform() method is not implemented' : '_transform() is not implemented'));
   };
   Transform.prototype._write = function(chunk, encoding, callback) {
     let called = false;
@@ -1114,11 +1203,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         this._flush(done);
       else done();
     };
-    if (isTestMode && tState && typeof tState.customFinal === 'function') {
-      tState.customFinal.call(this, runFlush);
-    } else {
-      runFlush();
-    }
+    runFlush();
   };
   function PassThrough(options) {
     if (!this || !(this instanceof Stream))

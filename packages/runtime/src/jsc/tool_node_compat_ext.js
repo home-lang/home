@@ -9319,5 +9319,144 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
+  // ---- 30. Batch 30: process.versions.bun / process.revision / Bun.jest / Event & CustomEvent compliance ----
+  if (globalThis.Bun && globalThis.process) {
+    if (globalThis.process.versions && !globalThis.process.versions.bun && globalThis.Bun.version) {
+      try { globalThis.process.versions.bun = globalThis.Bun.version; } catch {}
+    }
+    if (globalThis.process.revision === undefined && globalThis.Bun.revision !== undefined) {
+      try { globalThis.process.revision = globalThis.Bun.revision; } catch {}
+    }
+    if (typeof globalThis.Bun.jest !== 'function' && builtins['bun:test']) {
+      globalThis.Bun.jest = function jestFactory() {
+        return builtins['bun:test'];
+      };
+    }
+  }
+  if (typeof globalThis.Event === 'function') {
+    const BaseEvent = globalThis.Event;
+    const EP = BaseEvent.prototype;
+    if (BaseEvent.NONE === undefined) {
+      Object.defineProperties(BaseEvent, {
+        NONE: { value: 0, enumerable: true, configurable: true },
+        CAPTURING_PHASE: { value: 1, enumerable: true, configurable: true },
+        AT_TARGET: { value: 2, enumerable: true, configurable: true },
+        BUBBLING_PHASE: { value: 3, enumerable: true, configurable: true },
+      });
+    }
+    if (typeof EP.composedPath !== 'function') {
+      EP.composedPath = function composedPath() {
+        return this.currentTarget ? [this.currentTarget] : [];
+      };
+    }
+    if (!Object.getOwnPropertyDescriptor(EP, 'returnValue')) {
+      Object.defineProperty(EP, 'returnValue', {
+        get() { return !this.defaultPrevented; },
+        set(v) { if (!v) this.preventDefault(); },
+        enumerable: true, configurable: true,
+      });
+    }
+    if (!Object.getOwnPropertyDescriptor(EP, 'cancelBubble')) {
+      Object.defineProperty(EP, 'cancelBubble', {
+        get() { return Boolean(this._stopPropagation); },
+        set(v) { if (v) { this._stopPropagation = true; if (typeof this.stopPropagation === 'function') this.stopPropagation(); } },
+        enumerable: true, configurable: true,
+      });
+    }
+    if (typeof EP.stopPropagation === 'function' && !EP.__home_stop_wrapped) {
+      const origStop = EP.stopPropagation;
+      EP.stopPropagation = function stopPropagation() {
+        this._stopPropagation = true;
+        return origStop.call(this);
+      };
+      if (typeof EP.stopImmediatePropagation === 'function') {
+        const origStopImm = EP.stopImmediatePropagation;
+        EP.stopImmediatePropagation = function stopImmediatePropagation() {
+          this._stopPropagation = true;
+          return origStopImm.call(this);
+        };
+      }
+      Object.defineProperty(EP, '__home_stop_wrapped', { value: true });
+    }
+    if (!Object.getOwnPropertyDescriptor(EP, 'srcElement')) {
+      Object.defineProperty(EP, 'srcElement', {
+        get() { return this.target; },
+        enumerable: true, configurable: true,
+      });
+    }
+    if (!Object.getOwnPropertyDescriptor(EP, 'composed')) {
+      Object.defineProperty(EP, 'composed', {
+        get() { return Boolean(this._composed); },
+        enumerable: true, configurable: true,
+      });
+    }
+    if (!Object.getOwnPropertyDescriptor(EP, 'isTrusted')) {
+      Object.defineProperty(EP, 'isTrusted', {
+        get() { return Boolean(this._isTrusted); },
+        enumerable: true, configurable: true,
+      });
+    }
+    if (!Object.getOwnPropertyDescriptor(EP, 'eventPhase')) {
+      Object.defineProperty(EP, 'eventPhase', {
+        get() { return typeof this._eventPhase === 'number' ? this._eventPhase : 0; },
+        enumerable: true, configurable: true,
+      });
+    }
+    if (!Object.getOwnPropertyDescriptor(EP, Symbol.toStringTag)) {
+      Object.defineProperty(EP, Symbol.toStringTag, { value: 'Event', configurable: true });
+    }
+    if (typeof globalThis.EventTarget === 'function' && !globalThis.EventTarget.prototype.__home_et_phase) {
+      const origDispatch = globalThis.EventTarget.prototype.dispatchEvent;
+      globalThis.EventTarget.prototype.dispatchEvent = function dispatchEvent(ev) {
+        if (ev && typeof ev === 'object') ev._eventPhase = 2;
+        try { return origDispatch.call(this, ev); }
+        finally { if (ev && typeof ev === 'object') ev._eventPhase = 0; }
+      };
+      Object.defineProperty(globalThis.EventTarget.prototype, '__home_et_phase', { value: true });
+    }
+    function CustomEvent(type, init = {}) {
+      if (!new.target) {
+        throw new TypeError("Class constructor CustomEvent cannot be invoked without 'new'");
+      }
+      if (arguments.length < 1) {
+        throw nodeErr('ERR_MISSING_ARGS', 'The "type" argument must be specified', TypeError);
+      }
+      if (typeof type === 'symbol') {
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      }
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      const self = Reflect.construct(BaseEvent, [String(type), init || {}], new.target);
+      Object.setPrototypeOf(self, new.target.prototype);
+      if (init && init.composed) self._composed = true;
+      const detailVal = init && 'detail' in init ? init.detail : null;
+      Object.defineProperty(self, 'detail', {
+        value: detailVal,
+        writable: false,
+        enumerable: true,
+        configurable: true,
+      });
+      return self;
+    }
+    CustomEvent.prototype = Object.create(BaseEvent.prototype);
+    CustomEvent.prototype.constructor = CustomEvent;
+    Object.defineProperty(CustomEvent.prototype, Symbol.toStringTag, { value: 'CustomEvent', configurable: true });
+    CustomEvent.prototype[Symbol.for('nodejs.util.inspect.custom')] = function customEventInspect(depth, opts, inspectFn) {
+      const ctorName = (this && this.constructor && this.constructor.name) || 'CustomEvent';
+      if (depth < 0) return ctorName;
+      const fmt = typeof inspectFn === 'function' ? inspectFn : (v => String(v));
+      return `${ctorName} { type: ${fmt(this.type)}, defaultPrevented: ${Boolean(this.defaultPrevented)}, cancelable: ${Boolean(this.cancelable)}, timeStamp: ${this.timeStamp}, detail: ${fmt(this.detail)} }`;
+    };
+    Object.setPrototypeOf(CustomEvent, BaseEvent);
+    Object.defineProperties(CustomEvent, {
+      NONE: { value: 0, enumerable: true, configurable: true },
+      CAPTURING_PHASE: { value: 1, enumerable: true, configurable: true },
+      AT_TARGET: { value: 2, enumerable: true, configurable: true },
+      BUBBLING_PHASE: { value: 3, enumerable: true, configurable: true },
+    });
+    globalThis.CustomEvent = CustomEvent;
+  }
+
   // Done.
 };

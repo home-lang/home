@@ -90,7 +90,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   }
 
   function parseHeaderLines(lines) {
-    const headers = Object.create(null);
+    const headers = {};
     const headersDistinct = Object.create(null);
     const rawHeaders = [];
     for (const line of lines) {
@@ -407,6 +407,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._method = (req && req.method) || 'GET';
       this._httpVersionMinor = (req && typeof req.httpVersionMinor === 'number') ? req.httpVersionMinor : 1;
       this._onFinished = null;
+      this.strictContentLength = false;
+      this._rejectNonStandardBodyWrites = false;
+      this._bytesWritten = 0;
       const reqConn = req && req.headers ? String(req.headers.connection || '').toLowerCase() : '';
       this.shouldKeepAlive = req
         ? (this._httpVersionMinor >= 1 ? reqConn !== 'close' : reqConn === 'keep-alive')
@@ -557,16 +560,27 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         else queueMicrotask(() => this.emit('error', err));
         return false;
       }
-      if (!this._headSentToSocket) this._sendHead(undefined);
+      const buf = toBuf(chunk, encoding);
       if (!this._hasBody()) {
+        if (this._rejectNonStandardBodyWrites && buf.byteLength > 0) {
+          throw makeErr('ERR_HTTP_BODY_NOT_ALLOWED', 'Adding content for this request method or response status is not allowed.');
+        }
+        if (!this._headSentToSocket) this._sendHead(undefined);
         if (typeof cb === 'function') queueMicrotask(() => cb(null));
         return true;
       }
-      const buf = toBuf(chunk, encoding);
+      if (this.strictContentLength && this.hasHeader('content-length')) {
+        const expected = Number(this.getHeader('content-length'));
+        if (Number.isFinite(expected) && this._bytesWritten + buf.byteLength > expected) {
+          throw makeErr('ERR_HTTP_CONTENT_LENGTH_MISMATCH', `Response body's content-length of ${this._bytesWritten + buf.byteLength} byte(s) does not match the content-length of ${expected} byte(s) set in header`);
+        }
+      }
+      if (!this._headSentToSocket) this._sendHead(undefined);
       if (buf.byteLength === 0) {
         if (typeof cb === 'function') queueMicrotask(() => cb(null));
         return true;
       }
+      this._bytesWritten += buf.byteLength;
       if (this.socket && !this.socket.destroyed) {
         if (this.chunkedEncoding) {
           this.socket.write(`${buf.byteLength.toString(16)}\r\n`);
@@ -585,11 +599,24 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       if (chunk !== undefined && chunk !== null && typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
         throw makeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
       }
-      if (typeof cb === 'function') this.once('finish', cb);
-      if (this.writableEnded) return this;
-      this.writableEnded = true;
-
+      if (this.writableEnded) {
+        if (typeof cb === 'function') this.once('finish', cb);
+        return this;
+      }
       const buf = (chunk !== undefined && chunk !== null) ? toBuf(chunk, encoding) : null;
+      if (!this._hasBody() && this._rejectNonStandardBodyWrites && buf && buf.byteLength > 0) {
+        throw makeErr('ERR_HTTP_BODY_NOT_ALLOWED', 'Adding content for this request method or response status is not allowed.');
+      }
+      if (this._hasBody() && this.strictContentLength && this.hasHeader('content-length')) {
+        const expected = Number(this.getHeader('content-length'));
+        const total = this._bytesWritten + (buf ? buf.byteLength : 0);
+        if (Number.isFinite(expected) && total !== expected) {
+          throw makeErr('ERR_HTTP_CONTENT_LENGTH_MISMATCH', `Response body's content-length of ${total} byte(s) does not match the content-length of ${expected} byte(s) set in header`);
+        }
+      }
+      if (typeof cb === 'function') this.once('finish', cb);
+      this.writableEnded = true;
+      if (buf && this._hasBody()) this._bytesWritten += buf.byteLength;
       if (!this._headSentToSocket) {
         this._sendHead(buf ? buf.byteLength : 0);
       }
@@ -759,10 +786,28 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       });
       this._idleSockets = new Set();
       this._allSockets = new Set();
+      this._unrefed = false;
+      this._rejectNonStandardBodyWrites = Boolean(opts.rejectNonStandardBodyWrites);
       this._IncomingMessage = opts.IncomingMessage || IncomingMessage;
       this._ServerResponse = opts.ServerResponse || ServerResponse;
       if (typeof listener === 'function') this.on('request', listener);
       this.on('connection', (sock) => this._handleConnection(sock));
+    }
+
+    unref() {
+      this._unrefed = true;
+      for (const s of this._idleSockets) {
+        if (s && typeof s.unref === 'function') s.unref();
+      }
+      return super.unref();
+    }
+
+    ref() {
+      this._unrefed = false;
+      for (const s of this._idleSockets) {
+        if (s && typeof s.ref === 'function') s.ref();
+      }
+      return super.ref();
     }
 
     setTimeout(msecs, cb) {
@@ -889,6 +934,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           this._idleSockets.delete(socket);
+          if (typeof socket.ref === 'function') socket.ref();
           const req = new this._IncomingMessage(socket);
           req.method = method;
           req.url = url;
@@ -920,6 +966,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           }
 
           const res = new this._ServerResponse(req);
+          res._rejectNonStandardBodyWrites = this._rejectNonStandardBodyWrites;
           activeReq = req;
           activeRes = res;
           responsePending = true;
@@ -952,6 +999,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
               }
             } else {
               this._idleSockets.add(socket);
+              if (this._unrefed && typeof socket.unref === 'function') socket.unref();
               if (rawBuf.byteLength > 0) queueMicrotask(processBuffer);
             }
           };
@@ -1175,7 +1223,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
   Agent.prototype = AgentImpl.prototype;
   Object.setPrototypeOf(Agent, AgentImpl);
 
-  const globalAgent = new Agent();
+  const globalAgent = new Agent({ keepAlive: true, scheduling: 'lifo', timeout: 5000 });
 
   // ---- ClientRequest ----
   class ClientRequest extends OutgoingMessage {
@@ -1224,7 +1272,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this.host = opts.hostname || opts.host || 'localhost';
       this._port = opts.port || opts.defaultPort || 80;
       this._socketPath = opts.socketPath;
-      this._agent = opts.agent === false ? null : (opts.agent || globalAgent);
+      this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || globalAgent);
       this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
       this.reusedSocket = false;
       this.aborted = false;
@@ -1233,6 +1281,9 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       this._wantEnd = false;
       this._responseEmitted = false;
 
+      if (opts.insecureHTTPParser !== undefined && typeof opts.insecureHTTPParser !== 'boolean') {
+        throw makeErr('ERR_INVALID_ARG_TYPE', 'The "options.insecureHTTPParser" property must be of type boolean.', TypeError);
+      }
       if (opts.headers && typeof opts.headers === 'object' && !Array.isArray(opts.headers)) {
         for (const [k, v] of Object.entries(opts.headers)) {
           if (k.toLowerCase() === 'host' && Array.isArray(v)) {
@@ -1243,16 +1294,23 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         }
       }
 
-      if (opts.setHost !== false && !opts.headers?.Host && !opts.headers?.host) {
+      const headersIsArray = Array.isArray(opts.headers);
+      if (!headersIsArray && opts.setHost !== false && !opts.headers?.Host && !opts.headers?.host) {
         const hostHeader = (this._port && this._port !== 80 && this._port !== 443) ? `${this.host}:${this._port}` : this.host;
         this._headers.set('host', { name: 'Host', value: hostHeader });
       }
-      if (opts.auth && !opts.headers?.Authorization && !opts.headers?.authorization) {
+      if (!headersIsArray && opts.auth && !opts.headers?.Authorization && !opts.headers?.authorization) {
         this._headers.set('authorization', { name: 'Authorization', value: 'Basic ' + Buffer.from(opts.auth).toString('base64') });
       }
       if (opts.headers && typeof opts.headers === 'object') {
-        if (Array.isArray(opts.headers)) {
-          for (let i = 0; i + 1 < opts.headers.length; i += 2) this.setHeader(String(opts.headers[i]), opts.headers[i + 1]);
+        if (headersIsArray) {
+          if (opts.headers.length > 0 && Array.isArray(opts.headers[0])) {
+            for (const pair of opts.headers) {
+              if (Array.isArray(pair) && pair.length >= 2) this.appendHeader(String(pair[0]), pair[1]);
+            }
+          } else {
+            for (let i = 0; i + 1 < opts.headers.length; i += 2) this.appendHeader(String(opts.headers[i]), opts.headers[i + 1]);
+          }
         } else {
           for (const [k, v] of Object.entries(opts.headers)) {
             if (v !== undefined) this.setHeader(k, v);
@@ -1431,7 +1489,6 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             rawBuf = rem;
             if (!activeDecoder.isDone()) break;
             activeDecoder = null;
-            if (!sock.destroyed) sock.destroy();
             return;
           }
 

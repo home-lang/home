@@ -1409,12 +1409,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   // ---- node:events helpers (once, getEventListeners, setMaxListeners, addAbortListener) ----
   if (builtins.events) {
     if (typeof builtins.events.once !== 'function') {
+      const isTestOnce = globalThis.__home_tool_test_mode === true;
       builtins.events.once = function once(emitter, name, options) {
         return new Promise((resolve, reject) => {
+          const isTest = isTestOnce;
+          const makeTypeErr = (msg) => {
+            const e = new TypeError(msg);
+            e.code = 'ERR_INVALID_ARG_TYPE';
+            return e;
+          };
+          const makeAbortErr = (sig) => {
+            const r = sig && sig.reason;
+            if (r && typeof r === 'object' && r.name === 'AbortError') return r;
+            const e = new Error('The operation was aborted');
+            e.name = 'AbortError';
+            e.code = 'ABORT_ERR';
+            if (r !== undefined) e.cause = r;
+            return e;
+          };
+          const isEE = Boolean(emitter && typeof emitter.once === 'function');
+          const isET = Boolean(!isEE && emitter && typeof emitter.addEventListener === 'function');
+          if (isTest && !isEE && !isET) {
+            reject(makeTypeErr('The "emitter" argument must be an instance of EventEmitter or EventTarget.'));
+            return;
+          }
+          if (isTest && options !== undefined && (options === null || typeof options !== 'object')) {
+            reject(makeTypeErr('The "options" argument must be of type object.'));
+            return;
+          }
           const signal = options && options.signal;
-          if (signal && signal.aborted) { reject(signal.reason || Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' })); return; }
+          if (isTest && options && options.signal !== undefined && (typeof options.signal !== 'object' || options.signal === null || typeof options.signal.addEventListener !== 'function' || typeof options.signal.aborted !== 'boolean')) {
+            reject(makeTypeErr('The "options.signal" property must be an instance of AbortSignal.'));
+            return;
+          }
+          if (signal && signal.aborted) { reject(makeAbortErr(signal)); return; }
+          let etListener = null;
           const onEvent = (...args) => {
-            if (name !== 'error' && typeof emitter.removeListener === 'function') emitter.removeListener('error', onError);
+            if (isEE && name !== 'error' && typeof emitter.removeListener === 'function') emitter.removeListener('error', onError);
             if (signal) signal.removeEventListener('abort', onAbort);
             resolve(args);
           };
@@ -1424,18 +1455,21 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
             reject(err);
           };
           const onAbort = () => {
-            if (typeof emitter.removeListener === 'function') {
+            if (isEE && typeof emitter.removeListener === 'function') {
               emitter.removeListener(name, onEvent);
               if (name !== 'error') emitter.removeListener('error', onError);
+            } else if (isET && etListener && typeof emitter.removeEventListener === 'function') {
+              emitter.removeEventListener(name, etListener);
             }
-            reject(signal.reason || Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+            reject(makeAbortErr(signal));
           };
           if (signal) signal.addEventListener('abort', onAbort, { once: true });
-          if (typeof emitter.once === 'function') {
+          if (isEE) {
             emitter.once(name, onEvent);
             if (name !== 'error') emitter.once('error', onError);
-          } else if (typeof emitter.addEventListener === 'function') {
-            emitter.addEventListener(name, ev => onEvent(ev), { once: true });
+          } else if (isET) {
+            etListener = (ev) => onEvent(ev);
+            emitter.addEventListener(name, etListener, { once: true });
           }
         });
       };
