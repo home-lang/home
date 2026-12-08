@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-08 01:37 UTC",
-  "git_sha": "b1df039c1",
+  "generated_at": "2026-12-08 02:20 UTC",
+  "git_sha": "3c057ff15",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -279,12 +279,12 @@
     "bun": {
       "name": "bun",
       "total": 428,
-      "passed": 69,
+      "passed": 71,
       "skipped": 20,
-      "failed": 339,
-      "pass_rate_pct": 16.91,
-      "coverage_pct": 16.12,
-      "elapsed_sec": 331.7,
+      "failed": 337,
+      "pass_rate_pct": 17.4,
+      "coverage_pct": 16.6,
+      "elapsed_sec": 171.9,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -543,12 +543,12 @@
           "coverage_pct": 0.0
         },
         "shell": {
-          "passed": 5,
+          "passed": 7,
           "skipped": 0,
-          "failed": 33,
+          "failed": 31,
           "total": 38,
-          "pass_rate_pct": 13.2,
-          "coverage_pct": 13.2
+          "pass_rate_pct": 18.4,
+          "coverage_pct": 18.4
         },
         "sourcemap": {
           "passed": 0,
@@ -674,7 +674,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 55
+          "count": 56
         },
         {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
@@ -682,7 +682,7 @@
         },
         {
           "error": "Error: Expected function to throw",
-          "count": 8
+          "count": 7
         },
         {
           "error": "Error: Expected 1 to be 0",
@@ -717,6 +717,10 @@
           "count": 2
         },
         {
+          "error": "non-zero exit (no output)",
+          "count": 2
+        },
+        {
           "error": "Error: Expected 2 to be 1",
           "count": 2
         },
@@ -737,7 +741,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"yes: standard output: Broken pipe\\n\" to equal \"\"",
+          "error": "Error: Expected 'yes: standard output: Broken pipe\\n' to equal ''",
           "count": 2
         },
         {
@@ -745,11 +749,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'once'\" to be \"\"",
+          "error": "Error: Expected 'home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
           "count": 2
         }
       ],
@@ -759,12 +759,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 13,
+      "passed": 16,
       "skipped": 7,
-      "failed": 131,
-      "pass_rate_pct": 9.03,
-      "coverage_pct": 8.61,
-      "elapsed_sec": 198.2,
+      "failed": 128,
+      "pass_rate_pct": 11.11,
+      "coverage_pct": 10.6,
+      "elapsed_sec": 102.3,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -807,12 +807,12 @@
           "coverage_pct": 0.0
         },
         "encoding": {
-          "passed": 0,
+          "passed": 3,
           "skipped": 0,
-          "failed": 8,
+          "failed": 5,
           "total": 8,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
+          "pass_rate_pct": 37.5,
+          "coverage_pct": 37.5
         },
         "fetch": {
           "passed": 5,
@@ -906,15 +906,11 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 39
+          "count": 41
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
-          "count": 7
-        },
-        {
-          "error": "Error: Expected function to throw",
-          "count": 5
+          "count": 6
         },
         {
           "error": "RangeError: The encoding label provided is invalid.",
@@ -925,8 +921,8 @@
           "count": 3
         },
         {
-          "error": "Error: Expected 2 to be 1",
-          "count": 2
+          "error": "Error: Expected function to throw",
+          "count": 3
         },
         {
           "error": "home-tool (zig-js): Error: cannot resolve module node:tls from <path>",
@@ -949,11 +945,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be ''",
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be \"\"",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be ''",
           "count": 1
         },
         {
@@ -961,11 +957,11 @@
           "count": 1
         },
         {
-          "error": "Error: Expected \"{}\" to be \"ArrayBuffer(0) []\"",
+          "error": "Error: Expected '{}' to be 'ArrayBuffer(0) []'",
           "count": 1
         },
         {
-          "error": "Error: Expected \"\" to be \"label\\nlabel Hello World!\\nlabel a %s b c d\\nlabel 0 -0 123 -123 123.567 -123.567 Infinity -In",
+          "error": "Error: Expected '' to be 'label\\nlabel Hello World!\\nlabel a %s b c d\\nlabel 0 -0 123 -123 123.567 -123.567 Infinity -In",
           "count": 1
         },
         {
@@ -977,11 +973,15 @@
           "count": 1
         },
         {
-          "error": "Error: Expected [ \"\\u0000\" ] to equal []",
+          "error": "Error: Expected 'AAAA' to be 'BBBB'",
           "count": 1
         },
         {
-          "error": "Error: Expected \"AAAA\" to be \"BBBB\"",
+          "error": "Error: Expected 'none' to be 'disposed'",
+          "count": 1
+        },
+        {
+          "error": "Error: Expected 'firstundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefine",
           "count": 1
         }
       ],
@@ -991,12 +991,12 @@
     "bun_node": {
       "name": "bun_node",
       "total": 265,
-      "passed": 48,
+      "passed": 51,
       "skipped": 17,
-      "failed": 200,
-      "pass_rate_pct": 19.35,
-      "coverage_pct": 18.11,
-      "elapsed_sec": 112.4,
+      "failed": 197,
+      "pass_rate_pct": 20.6,
+      "coverage_pct": 19.2,
+      "elapsed_sec": 58.3,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1079,12 +1079,12 @@
           "coverage_pct": 0.0
         },
         "fs": {
-          "passed": 3,
+          "passed": 4,
           "skipped": 4,
-          "failed": 14,
+          "failed": 13,
           "total": 21,
-          "pass_rate_pct": 17.6,
-          "coverage_pct": 14.3
+          "pass_rate_pct": 23.5,
+          "coverage_pct": 19.0
         },
         "http": {
           "passed": 5,
@@ -1231,12 +1231,12 @@
           "coverage_pct": 23.5
         },
         "util": {
-          "passed": 2,
+          "passed": 4,
           "skipped": 0,
-          "failed": 15,
+          "failed": 13,
           "total": 17,
-          "pass_rate_pct": 11.8,
-          "coverage_pct": 11.8
+          "pass_rate_pct": 23.5,
+          "coverage_pct": 23.5
         },
         "v8": {
           "passed": 0,
@@ -1282,7 +1282,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 10
+          "count": 11
         },
         {
           "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
@@ -1305,6 +1305,10 @@
           "count": 4
         },
         {
+          "error": "Error: Expected function to throw",
+          "count": 3
+        },
+        {
           "error": "home-tool (zig-js): Error: Module evaluation is still pending: <path>",
           "count": 3
         },
@@ -1325,15 +1329,7 @@
           "count": 3
         },
         {
-          "error": "Error: Expected thrown error (The \"string\" argument must be of type string) to match \"The \\\"string\\\" argument must be of",
-          "count": 2
-        },
-        {
-          "error": "Error: Expected function to throw",
-          "count": 2
-        },
-        {
-          "error": "Error: Inline snapshot mismatch:",
+          "error": "Error: Expected thrown error (The \"string\" argument must be of type string) to match 'The \"string\" argument must be of t",
           "count": 2
         },
         {
@@ -1345,7 +1341,7 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"\" to start with \"OK\"",
+          "error": "Error: Expected '' to start with 'OK'",
           "count": 2
         },
         {
@@ -1359,6 +1355,10 @@
         {
           "error": "Uncaught unhandledRejection: RangeError: Readable byte streams are not implemented",
           "count": 1
+        },
+        {
+          "error": "TypeError: undefined is not a constructor (evaluating 'new EventEmitterAsyncResource(\"test\")')",
+          "count": 1
         }
       ],
       "title": "Bun Node.js Compat (js/node)",
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 865,
+      "passed": 879,
       "skipped": 693,
-      "failed": 1260,
-      "pass_rate_pct": 40.7,
-      "coverage_pct": 30.7,
-      "elapsed_sec": 1005.3,
+      "failed": 1246,
+      "pass_rate_pct": 41.4,
+      "coverage_pct": 31.2,
+      "elapsed_sec": 555.1,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1463,12 +1463,12 @@
           "coverage_pct": 0.0
         },
         "buffer": {
-          "passed": 25,
+          "passed": 37,
           "skipped": 7,
-          "failed": 32,
+          "failed": 20,
           "total": 64,
-          "pass_rate_pct": 43.9,
-          "coverage_pct": 39.1
+          "pass_rate_pct": 64.9,
+          "coverage_pct": 57.8
         },
         "c": {
           "passed": 0,
@@ -1879,12 +1879,12 @@
           "coverage_pct": 100.0
         },
         "mime": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 1,
+          "failed": 0,
           "total": 2,
-          "pass_rate_pct": 50.0,
-          "coverage_pct": 50.0
+          "pass_rate_pct": 100.0,
+          "coverage_pct": 100.0
         },
         "module": {
           "passed": 18,
@@ -2167,12 +2167,12 @@
           "coverage_pct": 0.0
         },
         "string_decoder": {
-          "passed": 1,
+          "passed": 2,
           "skipped": 0,
-          "failed": 2,
+          "failed": 1,
           "total": 3,
-          "pass_rate_pct": 33.3,
-          "coverage_pct": 33.3
+          "pass_rate_pct": 66.7,
+          "coverage_pct": 66.7
         },
         "stringbytes": {
           "passed": 0,
@@ -2346,27 +2346,27 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 178
+          "count": 167
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 140
+          "count": 151
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 123
+          "count": 114
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 102
+          "count": 100
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 101
+          "count": 100
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 56
+          "count": 55
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
@@ -2381,11 +2381,15 @@
           "count": 23
         },
         {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
-          "count": 13
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "count": 12
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
+          "count": 12
+        },
+        {
+          "error": "non-zero exit (no output)",
           "count": 12
         },
         {
@@ -2419,10 +2423,6 @@
         {
           "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
           "count": 5
-        },
-        {
-          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 5
         }
       ],
       "title": "Official Node.js (test/parallel)",
@@ -2436,7 +2436,7 @@
       "failed": 18,
       "pass_rate_pct": 45.45,
       "coverage_pct": 30.0,
-      "elapsed_sec": 25.2,
+      "elapsed_sec": 11.4,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2577,8 +2577,12 @@
       },
       "top_errors": [
         {
+          "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
+          "count": 3
+        },
+        {
           "error": "TIMEOUT (4.0s)",
-          "count": 4
+          "count": 2
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
@@ -2589,11 +2593,11 @@
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: Failed to spawn process: <path>",
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "error": "home-tool (zig-js): Error: Failed to spawn process: <path>",
           "count": 1
         },
         {
@@ -2609,15 +2613,11 @@
           "count": 1
         },
         {
-          "error": "SERVER 2>home-tool (zig-js): RangeError: evaluation step budget exceeded",
-          "count": 1
-        },
-        {
           "error": "Uncaught uncaughtException: TypeError: process.getActiveResourcesInfo is not a function. (In 'process.getActiveResources",
           "count": 1
         },
         {
-          "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
+          "error": "SERVER 2>home-tool (zig-js): RangeError: evaluation step budget exceeded",
           "count": 1
         },
         {

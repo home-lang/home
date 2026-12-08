@@ -321,17 +321,28 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       },
       toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
       toThrow(expected) {
-        let threw = false, err;
-        try { actual(); } catch (e) { threw = true; err = e; }
+        const matchThrown = (err) => {
+          if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
+          let ok = false;
+          const msg = err && err.message !== undefined ? String(err.message) : String(err);
+          if (typeof expected === 'string') ok = msg.includes(expected);
+          else if (expected instanceof RegExp) ok = expected.test(msg);
+          else if (typeof expected === 'function') ok = err instanceof expected;
+          else if (expected instanceof Error) ok = err === expected || (err instanceof expected.constructor && msg === expected.message);
+          check(ok, `Expected thrown error (${msg}) to match ${fmt(expected)}`);
+        };
+        let threw = false, err, ret;
+        try { ret = actual(); } catch (e) { threw = true; err = e; }
+        if (!threw && ret && typeof ret.then === 'function') {
+          const p = ret.then(
+            () => { check(false, 'Expected function to throw'); },
+            (e) => { matchThrown(e); },
+          );
+          pendingExpectations.push(p);
+          return p;
+        }
         if (!threw) { check(false, 'Expected function to throw'); return; }
-        if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
-        let ok = false;
-        const msg = err && err.message !== undefined ? String(err.message) : String(err);
-        if (typeof expected === 'string') ok = msg.includes(expected);
-        else if (expected instanceof RegExp) ok = expected.test(msg);
-        else if (typeof expected === 'function') ok = err instanceof expected;
-        else if (expected instanceof Error) ok = err instanceof expected.constructor && msg === expected.message;
-        check(ok, `Expected thrown error (${msg}) to match ${fmt(expected)}`);
+        matchThrown(err);
       },
       toThrowError(expected) { return m.toThrow(expected); },
       toThrowErrorMatchingInlineSnapshot(expected) {
@@ -340,15 +351,9 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         if (!threw) { check(false, 'Expected function to throw'); return; }
         if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
         const msg = err && err.message !== undefined ? String(err.message) : String(err);
-        const normExp = String(expected).trim();
+        const normExp = normalizeInlineSnapshot(expected);
         const quoted = JSON.stringify(msg);
-        check(msg === normExp || quoted === normExp || `\`${msg}\`` === normExp, `Expected thrown error (${quoted}) to match inline snapshot (${normExp})`);
-      },
-      toMatchInlineSnapshot(expected) {
-        if (expected === undefined) { check(true, 'Expected value not to match snapshot'); return; }
-        const normExp = String(expected).trim();
-        const strVal = typeof actual === 'string' ? JSON.stringify(actual) : fmt(actual);
-        check(String(actual) === normExp || strVal === normExp, `Expected ${strVal} to match inline snapshot ${normExp}`);
+        check(msg === normExp || quoted === normExp || `\`${msg}\`` === normExp || `"${msg}"` === normExp, `Expected thrown error (${quoted}) to match inline snapshot (${normExp})`);
       },
       toHaveBeenCalled() { check(actual && actual.mock && actual.mock.calls.length > 0, 'Expected mock to have been called'); },
       toBeCalled() { return m.toHaveBeenCalled(); },
@@ -431,10 +436,11 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
       toMatchInlineSnapshot(expected) {
         if (expected === undefined) return;
+        const normExp = normalizeInlineSnapshot(expected);
         const serialized = typeof actual === 'string' ? JSON.stringify(actual) : fmt(actual);
-        const norm = s => String(s).trim();
-        const ok = norm(serialized) === norm(expected) || (typeof actual === 'string' && norm(actual) === norm(expected));
-        check(ok, `Inline snapshot mismatch:\n  Expected: ${expected}\n  Received: ${serialized}`);
+        const rawQuoted = typeof actual === 'string' ? `"${actual}"` : serialized;
+        const ok = serialized === normExp || rawQuoted === normExp || (typeof actual === 'string' && actual === normExp);
+        check(ok, `Inline snapshot mismatch:\n  Expected: ${normExp}\n  Received: ${rawQuoted}`);
       },
     };
     for (const [k, fn] of Object.entries(customMatchers)) {
@@ -452,6 +458,25 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   let assertionCount = 0;
   let expectedAssertionCount = null;
   let requireAtLeastOneAssertion = false;
+  let pendingExpectations = [];
+
+  function normalizeInlineSnapshot(expected) {
+    let s = String(expected);
+    if (!s.includes('\n')) return s.trim();
+    const lines = s.split('\n');
+    if (lines.length > 0 && lines[0].trim() === '') lines.shift();
+    if (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+    let minIndent = Infinity;
+    for (const line of lines) {
+      if (line.trim() === '') continue;
+      const m = /^(\s*)/.exec(line);
+      if (m && m[1].length < minIndent) minIndent = m[1].length;
+    }
+    if (minIndent > 0 && Number.isFinite(minIndent)) {
+      return lines.map(l => l.slice(minIndent)).join('\n');
+    }
+    return lines.join('\n');
+  }
 
   function expect(actual) {
     assertionCount++;
@@ -540,8 +565,13 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
             assertionCount = 0;
             expectedAssertionCount = null;
             requireAtLeastOneAssertion = false;
+            pendingExpectations = [];
             try {
               await invokeHookOrTest(t.fn);
+              if (pendingExpectations.length > 0) {
+                const pending = pendingExpectations.splice(0);
+                await Promise.all(pending);
+              }
               if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
                 throw new Error(`Expected ${expectedAssertionCount} assertions, got ${assertionCount}`);
               }

@@ -659,10 +659,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (this.path) s += `; Path=${this.path}`;
       if (this.expires) s += `; Expires=${this.expires.toUTCString()}`;
       if (this.maxAge !== undefined && Number.isFinite(this.maxAge)) s += `; Max-Age=${Math.floor(this.maxAge)}`;
-      if (this.httpOnly) s += '; HttpOnly';
       if (this.secure) s += '; Secure';
-      if (this.sameSite) s += `; SameSite=${this.sameSite[0].toUpperCase()}${this.sameSite.slice(1)}`;
+      if (this.httpOnly) s += '; HttpOnly';
       if (this.partitioned) s += '; Partitioned';
+      if (this.sameSite) s += `; SameSite=${this.sameSite[0].toUpperCase()}${this.sameSite.slice(1)}`;
       return s;
     }
     toString() { return this.serialize(); }

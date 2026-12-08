@@ -176,14 +176,30 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (t === 'number') return Object.is(val, -0) ? '-0' : String(val);
     if (t === 'bigint') return val.toString() + 'n';
     if (t === 'symbol') return val.toString();
-    if (t === 'string') return JSON.stringify(val);
+    if (t === 'string') {
+      if (!val.includes("'")) return "'" + JSON.stringify(val).slice(1, -1).replace(/\\"/g, '"') + "'";
+      if (!val.includes('"')) return JSON.stringify(val);
+      return "'" + JSON.stringify(val).slice(1, -1).replace(/\\"/g, '"').replace(/'/g, "\\'") + "'";
+    }
     if (t === 'function') return val.name ? `[Function: ${val.name}]` : '[Function (anonymous)]';
     if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
     if (val instanceof RegExp) return val.toString();
     if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
     const customInspectSym = Symbol.for('nodejs.util.inspect.custom');
     if (val && typeof val === 'object' && (!opts || opts.customInspect !== false) && typeof val[customInspectSym] === 'function') {
-      const customRes = val[customInspectSym](maxDepth - depth, opts || {}, utilApi.inspect);
+      const inspectOpts = Object.assign({
+        depth: maxDepth,
+        colors: false,
+        stylize(text, styleType) {
+          if (inspectOpts.colors && utilApi.inspect.styles && utilApi.inspect.colors) {
+            const style = utilApi.inspect.styles[styleType];
+            const codes = style && utilApi.inspect.colors[style];
+            if (codes) return `\x1b[${codes[0]}m${text}\x1b[${codes[1]}m`;
+          }
+          return String(text);
+        },
+      }, opts || {});
+      const customRes = val[customInspectSym](maxDepth - depth, inspectOpts, utilApi.inspect);
       if (typeof customRes === 'string') return customRes;
       if (customRes !== val) return inspectValue(customRes, opts, depth + 1, seen);
     }
@@ -1825,31 +1841,67 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         this._locked = false;
         this._closed = false;
         this._aborted = false;
-        if (typeof underlyingSink.start === 'function') underlyingSink.start({ error() {} });
+        this._errored = false;
+        this._storedError = undefined;
+        this._controller = { error: (e) => this._error(e) };
+        if (typeof underlyingSink.start === 'function') underlyingSink.start(this._controller);
+      }
+      _error(e) {
+        if (this._errored || this._closed) return;
+        this._errored = true;
+        this._storedError = e;
+        if (this._rejectClosed) {
+          const rej = this._rejectClosed;
+          this._rejectClosed = null;
+          rej(e);
+        }
       }
       get locked() { return this._locked; }
       getWriter() {
         if (this._locked) throw new TypeError('WritableStream is locked');
         this._locked = true;
         const self = this;
+        const closedPromise = new Promise((resolve, reject) => {
+          if (self._closed) { resolve(undefined); return; }
+          if (self._errored) { reject(self._storedError); return; }
+          self._resolveClosed = resolve;
+          self._rejectClosed = reject;
+        });
+        closedPromise.catch(() => {});
         const writer = {
-          ready: Promise.resolve(undefined),
-          closed: new Promise(resolve => { self._resolveClosed = resolve; }),
+          get ready() { return self._errored ? Promise.reject(self._storedError) : Promise.resolve(undefined); },
+          closed: closedPromise,
           async write(chunk) {
+            if (self._errored) throw self._storedError;
             if (self._closed) throw new TypeError('Stream is closed');
-            if (typeof self._sink.write === 'function') await self._sink.write(chunk, { error() {} });
+            if (typeof self._sink.write === 'function') {
+              try {
+                await self._sink.write(chunk, self._controller);
+              } catch (e) {
+                self._error(e);
+                throw e;
+              }
+            }
           },
           async close() {
+            if (self._errored) throw self._storedError;
             if (self._closed) return;
             self._closed = true;
-            if (typeof self._sink.close === 'function') await self._sink.close();
+            if (typeof self._sink.close === 'function') {
+              try {
+                await self._sink.close();
+              } catch (e) {
+                self._closed = false;
+                self._error(e);
+                throw e;
+              }
+            }
             if (self._resolveClosed) self._resolveClosed(undefined);
           },
           async abort(reason) {
             self._aborted = true;
-            self._closed = true;
             if (typeof self._sink.abort === 'function') await self._sink.abort(reason);
-            if (self._resolveClosed) self._resolveClosed(undefined);
+            self._error(reason);
           },
           releaseLock() { self._locked = false; },
         };
@@ -1869,12 +1921,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         });
         this.writable = new globalThis.WritableStream({
           async write(chunk) {
-            if (typeof transformer.transform === 'function') await transformer.transform(chunk, ctrl);
-            else ctrl.enqueue(chunk);
+            try {
+              if (typeof transformer.transform === 'function') await transformer.transform(chunk, ctrl);
+              else ctrl.enqueue(chunk);
+            } catch (e) {
+              try { ctrl.error(e); } catch {}
+              throw e;
+            }
           },
           async close() {
-            if (typeof transformer.flush === 'function') await transformer.flush(ctrl);
-            ctrl.close();
+            try {
+              if (typeof transformer.flush === 'function') await transformer.flush(ctrl);
+              ctrl.close();
+            } catch (e) {
+              try { ctrl.error(e); } catch {}
+              throw e;
+            }
           },
           abort(reason) {
             ctrl.error(reason);

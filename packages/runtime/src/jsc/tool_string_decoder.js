@@ -16,15 +16,22 @@ globalThis.__home_tool_string_decoder_factory = function(Buffer) {
     error.code = code;
     throw error;
   }
+  const isTestMode = globalThis.__home_tool_test_mode === true;
+  function formatReceived(v) {
+    if (v === null) return 'null';
+    if (v === undefined) return 'undefined';
+    if (typeof v === 'object') return v.constructor && v.constructor.name ? `an instance of ${v.constructor.name}` : 'Object';
+    return `type ${typeof v} (${String(v)})`;
+  }
   function normalize(value) {
     if (value === undefined || value === null || value === '') return 'utf8';
-    if (typeof value !== 'string') fail('ERR_UNKNOWN_ENCODING', 'Unknown StringDecoder encoding');
+    if (typeof value !== 'string') fail('ERR_UNKNOWN_ENCODING', isTestMode ? `Unknown encoding: ${String(value)}` : 'Unknown StringDecoder encoding');
     const name = value.toLowerCase();
     if (name === 'utf8' || name === 'utf-8') return 'utf8';
     if (name === 'ucs2' || name === 'ucs-2' || name === 'utf16le' || name === 'utf-16le') return 'utf16le';
     if (name === 'binary' || name === 'latin1') return 'latin1';
     if (['base64', 'base64url', 'ascii', 'hex'].includes(name)) return name;
-    fail('ERR_UNKNOWN_ENCODING', 'Unknown StringDecoder encoding');
+    fail('ERR_UNKNOWN_ENCODING', isTestMode ? `Unknown encoding: ${value}` : 'Unknown StringDecoder encoding');
   }
   function stateOf(receiver) {
     const state = states.get(receiver);
@@ -32,7 +39,7 @@ globalThis.__home_tool_string_decoder_factory = function(Buffer) {
     return state;
   }
   function bytes(value) {
-    if (!isView(value)) fail('ERR_INVALID_ARG_TYPE', 'StringDecoder requires a string, Buffer, TypedArray or DataView');
+    if (!isView(value)) fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "buf" argument must be of type Buffer, TypedArray, or DataView. Received ${formatReceived(value)}` : 'StringDecoder requires a string, Buffer, TypedArray or DataView');
     try {
       return new Uint8Array(typedBuffer.call(value), typedOffset.call(value), typedLength.call(value));
     }

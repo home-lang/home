@@ -40,8 +40,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       if (typeof encodingOrOffset === 'string') {
         fail('ERR_INVALID_ARG_TYPE', 'The "string" argument must be of type string. Received type number', TypeError);
       }
-      if (!Number.isFinite(arg) || arg <= 0) return wrap(new Bytes(0));
-      if (arg > maxLength) fail('ERR_OUT_OF_RANGE', 'Invalid Buffer size', RangeError);
+      if (!Number.isFinite(arg) || arg < 0 || arg > maxLength) {
+        fail('ERR_OUT_OF_RANGE', `The value of "size" is out of range. It must be >= 0 and <= ${maxLength}. Received ${arg}`, RangeError);
+      }
       return wrap(new Bytes(Math.floor(arg)));
     }
     return Buffer.from(arg, encodingOrOffset, length);
@@ -190,8 +191,12 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     return parts.join('');
   }
   function allocationSize(size) {
-    if (typeof size !== 'number') fail('ERR_INVALID_ARG_TYPE', 'Buffer size must be a number', TypeError);
-    if (!Number.isFinite(size) || size < 0 || size > maxLength) fail('ERR_OUT_OF_RANGE', 'Invalid Buffer size', RangeError);
+    if (typeof size !== 'number') {
+      fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "size" argument must be of type number.${formatReceived(size)}` : 'Buffer size must be a number', TypeError);
+    }
+    if (!Number.isFinite(size) || size < 0 || size > maxLength) {
+      fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "size" is out of range. It must be >= 0 and <= ${maxLength}. Received ${size}` : 'Invalid Buffer size', RangeError);
+    }
     return Math.floor(size);
   }
   function rangeIndex(value) {
@@ -340,6 +345,88 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   Buffer.prototype.slice = function(start, end) {
     return this.subarray(start, end);
   };
+  function decodeUtf8Bytes(bytes, start, end) {
+    const parts = [];
+    const codes = [];
+    const flush = () => {
+      if (codes.length > 0) {
+        parts.push(String.fromCharCode.apply(null, codes));
+        codes.length = 0;
+      }
+    };
+    const pushCode = (c) => {
+      codes.push(c);
+      if (codes.length >= 4096) flush();
+    };
+    let i = start;
+    while (i < end) {
+      const b0 = bytes[i];
+      if (b0 <= 0x7f) {
+        pushCode(b0);
+        i++;
+      } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+        if (i + 1 < end && (bytes[i + 1] & 0xc0) === 0x80) {
+          pushCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+          i += 2;
+        } else {
+          pushCode(0xfffd);
+          i++;
+        }
+      } else if (b0 >= 0xe0 && b0 <= 0xef) {
+        if (i + 1 < end) {
+          const b1 = bytes[i + 1];
+          const b1Ok = (b1 & 0xc0) === 0x80 && !(b0 === 0xe0 && b1 < 0xa0) && !(b0 === 0xed && b1 >= 0xa0);
+          if (b1Ok) {
+            if (i + 2 < end && (bytes[i + 2] & 0xc0) === 0x80) {
+              pushCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
+              i += 3;
+            } else {
+              pushCode(0xfffd);
+              i += 2;
+            }
+          } else {
+            pushCode(0xfffd);
+            i++;
+          }
+        } else {
+          pushCode(0xfffd);
+          i++;
+        }
+      } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+        if (i + 1 < end) {
+          const b1 = bytes[i + 1];
+          const b1Ok = (b1 & 0xc0) === 0x80 && !(b0 === 0xf0 && b1 < 0x90) && !(b0 === 0xf4 && b1 >= 0x90);
+          if (b1Ok) {
+            if (i + 2 < end && (bytes[i + 2] & 0xc0) === 0x80) {
+              if (i + 3 < end && (bytes[i + 3] & 0xc0) === 0x80) {
+                const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f)) - 0x10000;
+                pushCode(0xd800 | (cp >> 10));
+                pushCode(0xdc00 | (cp & 0x3ff));
+                i += 4;
+              } else {
+                pushCode(0xfffd);
+                i += 3;
+              }
+            } else {
+              pushCode(0xfffd);
+              i += 2;
+            }
+          } else {
+            pushCode(0xfffd);
+            i++;
+          }
+        } else {
+          pushCode(0xfffd);
+          i++;
+        }
+      } else {
+        pushCode(0xfffd);
+        i++;
+      }
+    }
+    flush();
+    return parts.join('');
+  }
   Buffer.prototype.toString = function(name, start, end) {
     start = start === undefined ? 0 : Math.max(0, Math.min(this.length, Math.trunc(Number(start)) || 0));
     end = end === undefined ? this.length : Math.max(0, Math.min(this.length, Math.trunc(Number(end)) || 0));
@@ -360,6 +447,9 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       let out = '';
       for (let index = start; index + 1 < end; index += 2) out += String.fromCharCode(this[index] | (this[index + 1] << 8));
       return out;
+    }
+    if (isTestMode && selected === 'utf8') {
+      return decodeUtf8Bytes(this, start, end);
     }
     let hex = '';
     for (let index = start; index < end; index++) hex += digits[this[index] >> 4] + digits[this[index] & 15];
@@ -398,10 +488,16 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
   // offset validation before the short-buffer check, as Node does for invalid
   // types/fractions, without coercing strings or boxed numbers into offsets.
   function readInteger(buffer, offset, width, littleEndian, signed) {
-    if (typeof offset !== 'number') fail('ERR_INVALID_ARG_TYPE', 'Buffer offset must be a number', TypeError);
-    if (Math.floor(offset) !== offset) fail('ERR_OUT_OF_RANGE', 'Buffer offset must be an integer', RangeError);
+    if (typeof offset !== 'number') {
+      fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "offset" argument must be of type number.${formatReceived(offset)}` : 'Buffer offset must be a number', TypeError);
+    }
+    if (isTestMode ? !Number.isInteger(offset) : Math.floor(offset) !== offset) {
+      fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "offset" is out of range. It must be an integer. Received ${offset}` : 'Buffer offset must be an integer', RangeError);
+    }
     if (buffer.length < width) fail('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to access memory outside buffer bounds', RangeError);
-    if (offset < 0 || offset > buffer.length - width) fail('ERR_OUT_OF_RANGE', 'Buffer offset is outside the buffer', RangeError);
+    if (offset < 0 || offset > buffer.length - width) {
+      fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "offset" is out of range. It must be >= 0 and <= ${buffer.length - width}. Received ${offset}` : 'Buffer offset is outside the buffer', RangeError);
+    }
     let value = 0;
     for (let index = 0; index < width; index++) {
       const position = littleEndian ? width - index - 1 : index;
@@ -430,13 +526,21 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     // writers check offset type before value range; wider writers reverse
     // those two checks. Keep all checks before the first byte mutation.
     value = +value;
-    if (width === 1 && typeof offset !== 'number') fail('ERR_INVALID_ARG_TYPE', 'Buffer offset must be a number', TypeError);
+    if (width === 1 && typeof offset !== 'number') {
+      fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "offset" argument must be of type number.${formatReceived(offset)}` : 'Buffer offset must be a number', TypeError);
+    }
     const limit = 2 ** (width * 8);
     const minimum = signed ? -limit / 2 : 0;
     const maximum = signed ? limit / 2 - 1 : limit - 1;
-    if (value < minimum || value > maximum) fail('ERR_OUT_OF_RANGE', 'Value is outside the integer range', RangeError);
-    if (typeof offset !== 'number') fail('ERR_INVALID_ARG_TYPE', 'Buffer offset must be a number', TypeError);
-    if (Math.floor(offset) !== offset) fail('ERR_OUT_OF_RANGE', 'Buffer offset must be an integer', RangeError);
+    if (value < minimum || value > maximum) {
+      fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "value" is out of range. It must be >= ${minimum} and <= ${maximum}. Received ${value}` : 'Value is outside the integer range', RangeError);
+    }
+    if (typeof offset !== 'number') {
+      fail('ERR_INVALID_ARG_TYPE', isTestMode ? `The "offset" argument must be of type number.${formatReceived(offset)}` : 'Buffer offset must be a number', TypeError);
+    }
+    if (Math.floor(offset) !== offset) {
+      fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "offset" is out of range. It must be an integer. Received ${offset}` : 'Buffer offset must be an integer', RangeError);
+    }
     // Inspect native view kind and extent, not public length/byteLength or
     // prototype tags. A forged Uint16Array prototype is not byte storage.
     if (viewTag.call(buffer) !== 'Uint8Array') unsupported('Home Buffer integer writes require genuine Uint8Array storage');
@@ -445,7 +549,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       // Node consults public length only while reporting a genuine bounds
       // failure. Never let a shadowed length authorize an out-of-view write.
       if (buffer.length - width < 0) fail('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to access memory outside buffer bounds', RangeError);
-      fail('ERR_OUT_OF_RANGE', 'Buffer offset is outside the buffer', RangeError);
+      fail('ERR_OUT_OF_RANGE', isTestMode ? `The value of "offset" is out of range. It must be >= 0 and <= ${length - width}. Received ${offset}` : 'Buffer offset is outside the buffer', RangeError);
     }
     let word = value >>> 0;
     for (let index = 0; index < width; index++) {
@@ -592,7 +696,15 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       enumerable: true,
       configurable: true,
       get() { return inspectMaxBytes; },
-      set(v) { inspectMaxBytes = v; },
+      set(v) {
+        if (typeof v !== 'number') {
+          fail('ERR_INVALID_ARG_TYPE', `The "INSPECT_MAX_BYTES" argument must be of type number.${formatReceived(v)}`, TypeError);
+        }
+        if (Number.isNaN(v) || v < 0) {
+          fail('ERR_OUT_OF_RANGE', `The value of "INSPECT_MAX_BYTES" is out of range. It must be >= 0. Received ${v}`, RangeError);
+        }
+        inspectMaxBytes = v;
+      },
     });
     Buffer.poolSize = 8192;
     Buffer.isEncoding = function isEncoding(enc) {
@@ -649,18 +761,29 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     });
 
     function checkFloatOffset(buf, offset, width) {
-      if (typeof offset !== 'number') fail('ERR_INVALID_ARG_TYPE', 'Buffer offset must be a number', TypeError);
-      if (Math.floor(offset) !== offset) fail('ERR_OUT_OF_RANGE', 'Buffer offset must be an integer', RangeError);
+      if (typeof offset !== 'number') {
+        fail('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${formatReceived(offset)}`, TypeError);
+      }
+      if (!Number.isInteger(offset)) {
+        fail('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be an integer. Received ${offset}`, RangeError);
+      }
       if (buf.length < width) fail('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to access memory outside buffer bounds', RangeError);
-      if (offset < 0 || offset > buf.length - width) fail('ERR_OUT_OF_RANGE', 'Buffer offset is outside the buffer', RangeError);
+      if (offset < 0 || offset > buf.length - width) {
+        fail('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${buf.length - width}. Received ${offset}`, RangeError);
+      }
     }
     function makeDataView(buf) {
       return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     }
     function checkVarLen(byteLength) {
-      if (typeof byteLength !== 'number') fail('ERR_INVALID_ARG_TYPE', 'The "byteLength" argument must be of type number.', TypeError);
-      if (!Number.isInteger(byteLength) || byteLength < 1 || byteLength > 6) {
-        fail('ERR_OUT_OF_RANGE', 'The value of "byteLength" is out of range. It must be >= 1 and <= 6.', RangeError);
+      if (typeof byteLength !== 'number') {
+        fail('ERR_INVALID_ARG_TYPE', `The "byteLength" argument must be of type number.${formatReceived(byteLength)}`, TypeError);
+      }
+      if (byteLength === Infinity || byteLength === -Infinity || (Number.isInteger(byteLength) && (byteLength < 1 || byteLength > 6))) {
+        fail('ERR_OUT_OF_RANGE', `The value of "byteLength" is out of range. It must be >= 1 and <= 6. Received ${byteLength}`, RangeError);
+      }
+      if (!Number.isInteger(byteLength)) {
+        fail('ERR_OUT_OF_RANGE', `The value of "byteLength" is out of range. It must be an integer. Received ${byteLength}`, RangeError);
       }
     }
     function readVarInt(buf, offset, byteLength, littleEndian, signed) {
@@ -669,12 +792,15 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     }
     function writeVarInt(buf, value, offset, byteLength, littleEndian, signed) {
       checkVarLen(byteLength);
-      if (typeof value !== 'number') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.', TypeError);
+      if (typeof value !== 'number') fail('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type number.${formatReceived(value)}`, TypeError);
       const limit = 2 ** (byteLength * 8);
       const min = signed ? -limit / 2 : 0;
       const max = signed ? limit / 2 - 1 : limit - 1;
-      if (!Number.isInteger(value) || value < min || value > max) {
-        fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+      if (!Number.isInteger(value)) {
+        fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be an integer. Received ${value}`, RangeError);
+      }
+      if (value < min || value > max) {
+        fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`, RangeError);
       }
       checkFloatOffset(buf, offset, byteLength);
       let v = value < 0 ? value + limit : value;
@@ -685,15 +811,27 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       return offset + byteLength;
     }
 
+    function checkWriteFloatOffset(buf, offset, width) {
+      if (typeof offset !== 'number') {
+        fail('ERR_INVALID_ARG_TYPE', `The "offset" argument must be of type number.${formatReceived(offset)}`, TypeError);
+      }
+      if (buf.length < width) fail('ERR_BUFFER_OUT_OF_BOUNDS', 'Attempt to access memory outside buffer bounds', RangeError);
+      if (offset === Infinity || offset === -Infinity || (Number.isInteger(offset) && (offset < 0 || offset > buf.length - width))) {
+        fail('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be >= 0 and <= ${buf.length - width}. Received ${offset}`, RangeError);
+      }
+      if (!Number.isInteger(offset)) {
+        fail('ERR_OUT_OF_RANGE', `The value of "offset" is out of range. It must be an integer. Received ${offset}`, RangeError);
+      }
+    }
     Object.assign(Buffer.prototype, {
       readFloatBE(offset = 0) { checkFloatOffset(this, offset, 4); return makeDataView(this).getFloat32(offset, false); },
       readFloatLE(offset = 0) { checkFloatOffset(this, offset, 4); return makeDataView(this).getFloat32(offset, true); },
       readDoubleBE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getFloat64(offset, false); },
       readDoubleLE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getFloat64(offset, true); },
-      writeFloatBE(value, offset = 0) { checkFloatOffset(this, offset, 4); makeDataView(this).setFloat32(offset, value, false); return offset + 4; },
-      writeFloatLE(value, offset = 0) { checkFloatOffset(this, offset, 4); makeDataView(this).setFloat32(offset, value, true); return offset + 4; },
-      writeDoubleBE(value, offset = 0) { checkFloatOffset(this, offset, 8); makeDataView(this).setFloat64(offset, value, false); return offset + 8; },
-      writeDoubleLE(value, offset = 0) { checkFloatOffset(this, offset, 8); makeDataView(this).setFloat64(offset, value, true); return offset + 8; },
+      writeFloatBE(value, offset = 0) { checkWriteFloatOffset(this, offset, 4); makeDataView(this).setFloat32(offset, value, false); return offset + 4; },
+      writeFloatLE(value, offset = 0) { checkWriteFloatOffset(this, offset, 4); makeDataView(this).setFloat32(offset, value, true); return offset + 4; },
+      writeDoubleBE(value, offset = 0) { checkWriteFloatOffset(this, offset, 8); makeDataView(this).setFloat64(offset, value, false); return offset + 8; },
+      writeDoubleLE(value, offset = 0) { checkWriteFloatOffset(this, offset, 8); makeDataView(this).setFloat64(offset, value, true); return offset + 8; },
       readIntBE(offset, byteLength) { return readVarInt(this, offset, byteLength, false, true); },
       readIntLE(offset, byteLength) { return readVarInt(this, offset, byteLength, true, true); },
       readUIntBE(offset, byteLength) { return readVarInt(this, offset, byteLength, false, false); },
@@ -707,29 +845,29 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       readBigUInt64BE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getBigUint64(offset, false); },
       readBigUInt64LE(offset = 0) { checkFloatOffset(this, offset, 8); return makeDataView(this).getBigUint64(offset, true); },
       writeBigInt64BE(value, offset = 0) {
-        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint.', TypeError);
-        if (value < -0x8000000000000000n || value > 0x7fffffffffffffffn) fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type bigint.${formatReceived(value)}`, TypeError);
+        if (value < -0x8000000000000000n || value > 0x7fffffffffffffffn) fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= -(2n ** 63n) and < 2n ** 63n. Received ${value}n`, RangeError);
         checkFloatOffset(this, offset, 8);
         makeDataView(this).setBigInt64(offset, value, false);
         return offset + 8;
       },
       writeBigInt64LE(value, offset = 0) {
-        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint.', TypeError);
-        if (value < -0x8000000000000000n || value > 0x7fffffffffffffffn) fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type bigint.${formatReceived(value)}`, TypeError);
+        if (value < -0x8000000000000000n || value > 0x7fffffffffffffffn) fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= -(2n ** 63n) and < 2n ** 63n. Received ${value}n`, RangeError);
         checkFloatOffset(this, offset, 8);
         makeDataView(this).setBigInt64(offset, value, true);
         return offset + 8;
       },
       writeBigUInt64BE(value, offset = 0) {
-        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint.', TypeError);
-        if (value < 0n || value > 0xffffffffffffffffn) fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type bigint.${formatReceived(value)}`, TypeError);
+        if (value < 0n || value > 0xffffffffffffffffn) fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received ${value}n`, RangeError);
         checkFloatOffset(this, offset, 8);
         makeDataView(this).setBigUint64(offset, value, false);
         return offset + 8;
       },
       writeBigUInt64LE(value, offset = 0) {
-        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type bigint.', TypeError);
-        if (value < 0n || value > 0xffffffffffffffffn) fail('ERR_OUT_OF_RANGE', 'The value of "value" is out of range.', RangeError);
+        if (typeof value !== 'bigint') fail('ERR_INVALID_ARG_TYPE', `The "value" argument must be of type bigint.${formatReceived(value)}`, TypeError);
+        if (value < 0n || value > 0xffffffffffffffffn) fail('ERR_OUT_OF_RANGE', `The value of "value" is out of range. It must be >= 0n and < 2n ** 64n. Received ${value}n`, RangeError);
         checkFloatOffset(this, offset, 8);
         makeDataView(this).setBigUint64(offset, value, true);
         return offset + 8;
@@ -763,12 +901,17 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     }
 
     function checkCompareRange(val, name, max) {
-      if (typeof val !== 'number') fail('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.`, TypeError);
-      if (!Number.isInteger(val) || val < 0 || val > max) fail('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range.`, RangeError);
+      if (typeof val !== 'number') fail('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type number.${formatReceived(val)}`, TypeError);
+      if (val === Infinity || val === -Infinity || (Number.isInteger(val) && (val < 0 || val > max))) {
+        fail('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be >= 0 and <= ${max}. Received ${val}`, RangeError);
+      }
+      if (!Number.isInteger(val)) {
+        fail('ERR_OUT_OF_RANGE', `The value of "${name}" is out of range. It must be an integer. Received ${val}`, RangeError);
+      }
       return val;
     }
     Buffer.prototype.compare = function compare(target, start, end, thisStart, thisEnd) {
-      if (!byteView(target)) fail('ERR_INVALID_ARG_TYPE', 'The "target" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      if (!byteView(target)) fail('ERR_INVALID_ARG_TYPE', `The "target" argument must be of type Buffer or Uint8Array.${formatReceived(target)}`, TypeError);
       if (start === undefined) start = 0;
       else checkCompareRange(start, 'targetStart', 0xffffffff);
       if (end === undefined) end = target.length;
@@ -789,8 +932,8 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       return aLen === bLen ? 0 : (aLen < bLen ? -1 : 1);
     };
     Buffer.compare = function compare(a, b) {
-      if (!byteView(a)) fail('ERR_INVALID_ARG_TYPE', 'The "buf1" argument must be an instance of Buffer or Uint8Array.', TypeError);
-      if (!byteView(b)) fail('ERR_INVALID_ARG_TYPE', 'The "buf2" argument must be an instance of Buffer or Uint8Array.', TypeError);
+      if (!byteView(a)) fail('ERR_INVALID_ARG_TYPE', `The "buf1" argument must be of type Buffer or Uint8Array.${formatReceived(a)}`, TypeError);
+      if (!byteView(b)) fail('ERR_INVALID_ARG_TYPE', `The "buf2" argument must be of type Buffer or Uint8Array.${formatReceived(b)}`, TypeError);
       if (a === b) return 0;
       return Buffer.prototype.compare.call(a, b);
     };

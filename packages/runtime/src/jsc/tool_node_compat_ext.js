@@ -6497,16 +6497,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         get(name) {
           const m = checkMimeParamRecv(this);
-          const k = String(name).toLowerCase();
+          const k = String(name);
           return m.has(k) ? m.get(k) : null;
         }
         has(name) {
           const m = checkMimeParamRecv(this);
-          return m.has(String(name).toLowerCase());
+          return m.has(String(name));
         }
         set(name, value) {
           const m = checkMimeParamRecv(this);
-          const n = String(name).toLowerCase();
+          const n = String(name);
           const v = String(value);
           if (!n || !HTTP_TOKEN_RE.test(n)) {
             throw nodeErr('ERR_INVALID_MIME_SYNTAX', `The MIME syntax for a parameter name in "${name}" is not valid`, TypeError);
@@ -6518,7 +6518,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         delete(name) {
           const m = checkMimeParamRecv(this);
-          m.delete(String(name).toLowerCase());
+          m.delete(String(name));
         }
         *entries() {
           const m = checkMimeParamRecv(this);
@@ -6579,7 +6579,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               if (pstr[pos] === ';') { pos++; continue; }
               pos++; // skip '='
               let pVal = '';
+              let wasQuoted = false;
               if (pos < pstr.length && pstr[pos] === '"') {
+                wasQuoted = true;
                 pos++;
                 while (pos < pstr.length) {
                   const ch = pstr[pos++];
@@ -6594,7 +6596,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 pVal = pstr.slice(vStart, pos).replace(/[\t\n\r ]+$/, '');
               }
               if (pos < pstr.length && pstr[pos] === ';') pos++;
-              if (pName && HTTP_TOKEN_RE.test(pName) && HTTP_QUOTED_VALUE_RE.test(pVal) && !pm.has(pName)) {
+              if (pName && (wasQuoted || pVal.length > 0) && HTTP_TOKEN_RE.test(pName) && HTTP_QUOTED_VALUE_RE.test(pVal) && !pm.has(pName)) {
                 pm.set(pName, pVal);
               }
             }
@@ -7858,6 +7860,265 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (builtins.perf_hooks) builtins.perf_hooks.PerformanceObserver = PerformanceObserver;
   } else if (builtins.perf_hooks && typeof builtins.perf_hooks.PerformanceObserver !== 'function') {
     builtins.perf_hooks.PerformanceObserver = globalThis.PerformanceObserver;
+  }
+
+  // 26. WHATWG-exact TextEncoderStream & TextDecoderStream (surrogate pair buffering, maximal-subpart UTF-8, detached/subview handling)
+  if (typeof globalThis.TransformStream === 'function') {
+    const encodeUtf8Chunk = (str) => {
+      const out = [];
+      for (let i = 0; i < str.length; i++) {
+        let cp = str.charCodeAt(i);
+        if (cp >= 0xd800 && cp <= 0xdbff) {
+          if (i + 1 < str.length) {
+            const lo = str.charCodeAt(i + 1);
+            if (lo >= 0xdc00 && lo <= 0xdfff) {
+              cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+              i++;
+            } else {
+              cp = 0xfffd;
+            }
+          } else {
+            cp = 0xfffd;
+          }
+        } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+          cp = 0xfffd;
+        }
+        if (cp <= 0x7f) out.push(cp);
+        else if (cp <= 0x7ff) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+        else if (cp <= 0xffff) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      }
+      return new Uint8Array(out);
+    };
+
+    class SpecTextEncoderStream {
+      constructor() {
+        let pendingHigh = null;
+        this._ts = new globalThis.TransformStream({
+          transform(chunk, controller) {
+            try {
+              const s = `${chunk}`;
+              if (s.length === 0) return;
+              let work = s;
+              if (pendingHigh !== null) {
+                work = pendingHigh + work;
+                pendingHigh = null;
+              }
+              const lastCode = work.charCodeAt(work.length - 1);
+              if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+                pendingHigh = work[work.length - 1];
+                work = work.slice(0, -1);
+              }
+              if (work.length > 0) {
+                const bytes = encodeUtf8Chunk(work);
+                if (bytes.byteLength > 0) controller.enqueue(bytes);
+              }
+            } catch (e) {
+              controller.error(e);
+              throw e;
+            }
+          },
+          flush(controller) {
+            if (pendingHigh !== null) {
+              pendingHigh = null;
+              controller.enqueue(new Uint8Array([0xef, 0xbf, 0xbd]));
+            }
+          },
+        });
+      }
+      get encoding() { return 'utf-8'; }
+      get readable() { return this._ts.readable; }
+      get writable() { return this._ts.writable; }
+    }
+    globalThis.TextEncoderStream = SpecTextEncoderStream;
+    if (builtins.util) builtins.util.TextEncoderStream = SpecTextEncoderStream;
+
+    const decodeUtf8Stream = (bytes, state, isFinal, fatal, ignoreBOM) => {
+      const parts = [];
+      const codes = [];
+      const flush = () => {
+        if (codes.length > 0) {
+          parts.push(String.fromCharCode.apply(null, codes));
+          codes.length = 0;
+        }
+      };
+      const pushCode = (c) => {
+        codes.push(c);
+        if (codes.length >= 4096) flush();
+      };
+      let i = 0;
+      const n = bytes.length;
+      while (i < n) {
+        const b = bytes[i++];
+        if (state.needed === 0) {
+          if (b <= 0x7f) {
+            if (!state.bomSeen) state.bomSeen = true;
+            pushCode(b);
+          } else if (b >= 0xc2 && b <= 0xdf) {
+            state.needed = 1;
+            state.cp = b & 0x1f;
+            state.lower = 0x80;
+            state.upper = 0xbf;
+          } else if (b >= 0xe0 && b <= 0xef) {
+            state.needed = 2;
+            state.cp = b & 0x0f;
+            state.lower = b === 0xe0 ? 0xa0 : 0x80;
+            state.upper = b === 0xed ? 0x9f : 0xbf;
+          } else if (b >= 0xf0 && b <= 0xf4) {
+            state.needed = 3;
+            state.cp = b & 0x07;
+            state.lower = b === 0xf0 ? 0x90 : 0x80;
+            state.upper = b === 0xf4 ? 0x8f : 0xbf;
+          } else {
+            if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+            if (!state.bomSeen) state.bomSeen = true;
+            pushCode(0xfffd);
+          }
+        } else {
+          if (b < state.lower || b > state.upper) {
+            state.needed = 0;
+            state.cp = 0;
+            state.lower = 0x80;
+            state.upper = 0xbf;
+            i--; // reprocess byte
+            if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+            if (!state.bomSeen) state.bomSeen = true;
+            pushCode(0xfffd);
+          } else {
+            state.lower = 0x80;
+            state.upper = 0xbf;
+            state.cp = (state.cp << 6) | (b & 0x3f);
+            state.needed--;
+            if (state.needed === 0) {
+              const cp = state.cp;
+              state.cp = 0;
+              if (!state.bomSeen) {
+                state.bomSeen = true;
+                if (!ignoreBOM && cp === 0xfeff) continue;
+              }
+              if (cp <= 0xffff) pushCode(cp);
+              else {
+                const u = cp - 0x10000;
+                pushCode(0xd800 | (u >> 10));
+                pushCode(0xdc00 | (u & 0x3ff));
+              }
+            }
+          }
+        }
+      }
+      if (isFinal && state.needed > 0) {
+        state.needed = 0;
+        state.cp = 0;
+        state.lower = 0x80;
+        state.upper = 0xbf;
+        if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+        pushCode(0xfffd);
+      }
+      flush();
+      return parts.join('');
+    };
+
+    const chunkToBytes = (chunk) => {
+      if (chunk instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer)) {
+        if (chunk.detached || chunk._homeDetached || chunk.byteLength === 0) return new Uint8Array(0);
+        return new Uint8Array(chunk);
+      }
+      if (ArrayBuffer.isView(chunk)) {
+        if ((chunk.buffer && (chunk.buffer.detached || chunk.buffer._homeDetached)) || chunk.byteLength === 0) return new Uint8Array(0);
+        return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      }
+      throw new TypeError('The "chunk" argument must be an ArrayBuffer or ArrayBufferView.');
+    };
+
+    class SpecTextDecoderStream {
+      constructor(label = 'utf-8', options = {}) {
+        const dec = new globalThis.TextDecoder(label, options);
+        this._encoding = dec.encoding || String(label || 'utf-8').toLowerCase();
+        this._fatal = Boolean(options && options.fatal);
+        this._ignoreBOM = Boolean(options && options.ignoreBOM);
+        const isUtf8 = this._encoding === 'utf-8' || this._encoding === 'utf8';
+        const state = { needed: 0, cp: 0, lower: 0x80, upper: 0xbf, bomSeen: false };
+        const fatal = this._fatal;
+        const ignoreBOM = this._ignoreBOM;
+        this._ts = new globalThis.TransformStream({
+          transform(chunk, controller) {
+            try {
+              const bytes = chunkToBytes(chunk);
+              if (bytes.byteLength === 0) return;
+              const text = isUtf8
+                ? decodeUtf8Stream(bytes, state, false, fatal, ignoreBOM)
+                : dec.decode(bytes, { stream: true });
+              if (text.length > 0) controller.enqueue(text);
+            } catch (e) {
+              controller.error(e);
+              throw e;
+            }
+          },
+          flush(controller) {
+            try {
+              const tail = isUtf8
+                ? decodeUtf8Stream(new Uint8Array(0), state, true, fatal, ignoreBOM)
+                : dec.decode();
+              if (tail.length > 0) controller.enqueue(tail);
+            } catch (e) {
+              controller.error(e);
+              throw e;
+            }
+          },
+        });
+      }
+      get encoding() { return this._encoding; }
+      get fatal() { return this._fatal; }
+      get ignoreBOM() { return this._ignoreBOM; }
+      get readable() { return this._ts.readable; }
+      get writable() { return this._ts.writable; }
+    }
+    globalThis.TextDecoderStream = SpecTextDecoderStream;
+    if (builtins.util) builtins.util.TextDecoderStream = SpecTextDecoderStream;
+
+    // 26b. MessagePort.prototype.postMessage transferList ArrayBuffer detachment
+    if (typeof globalThis.MessagePort === 'function' && typeof globalThis.MessagePort.prototype.postMessage === 'function') {
+      const origPostMessage = globalThis.MessagePort.prototype.postMessage;
+      globalThis.MessagePort.prototype.postMessage = function postMessage(message, transfer) {
+        const res = origPostMessage.apply(this, arguments);
+        const list = Array.isArray(transfer) ? transfer : (transfer && Array.isArray(transfer.transfer) ? transfer.transfer : null);
+        if (list) {
+          for (const item of list) {
+            if (item instanceof ArrayBuffer) {
+              try { Object.defineProperty(item, '_homeDetached', { value: true, configurable: true }); } catch {}
+              if (typeof item.transfer === 'function') {
+                try { item.transfer(); } catch {}
+              }
+            }
+          }
+        }
+        return res;
+      };
+    }
+
+    // 26c. Spec-exact WHATWG/V8 maximal-subpart UTF-8 fallback for Buffer.prototype.toString
+    if (typeof globalThis.Buffer === 'function' && typeof globalThis.Buffer.prototype.toString === 'function') {
+      const origBufToString = globalThis.Buffer.prototype.toString;
+      const isUtf8Fn = builtins.buffer && typeof builtins.buffer.isUtf8 === 'function' ? builtins.buffer.isUtf8 : null;
+      const wrappedBufToString = function toString(enc, start, end) {
+        const res = origBufToString.apply(this, arguments);
+        if (res.indexOf('\ufffd') !== -1) {
+          const isUtf8Enc = enc === undefined || enc === '' || (typeof enc === 'string' && (enc.toLowerCase() === 'utf8' || enc.toLowerCase() === 'utf-8'));
+          if (isUtf8Enc) {
+            const s = start === undefined ? 0 : Math.max(0, Math.min(this.length, Math.trunc(Number(start)) || 0));
+            const e = end === undefined ? this.length : Math.max(0, Math.min(this.length, Math.trunc(Number(end)) || 0));
+            if (e <= s) return '';
+            const sub = this.subarray(s, e);
+            if (isUtf8Fn && isUtf8Fn(sub)) return res;
+            const st = { needed: 0, cp: 0, lower: 0x80, upper: 0xbf, bomSeen: true };
+            return decodeUtf8Stream(sub, st, true, false, true);
+          }
+        }
+        return res;
+      };
+      globalThis.Buffer.prototype.toString = wrappedBufToString;
+      globalThis.Buffer.prototype.toLocaleString = wrappedBufToString;
+    }
   }
 
   // Done.
