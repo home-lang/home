@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-08 02:20 UTC",
-  "git_sha": "3c057ff15",
+  "generated_at": "2026-12-08 02:47 UTC",
+  "git_sha": "2aec86bb6",
   "zig_js_version": "0.2.4",
   "ts_unwired_corpora": {
     "fourslash": 6567,
@@ -283,8 +283,8 @@
       "skipped": 20,
       "failed": 337,
       "pass_rate_pct": 17.4,
-      "coverage_pct": 16.6,
-      "elapsed_sec": 171.9,
+      "coverage_pct": 16.59,
+      "elapsed_sec": 329.0,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -717,10 +717,6 @@
           "count": 2
         },
         {
-          "error": "non-zero exit (no output)",
-          "count": 2
-        },
-        {
           "error": "Error: Expected 2 to be 1",
           "count": 2
         },
@@ -751,6 +747,10 @@
         {
           "error": "Error: Expected 'home-tool (zig-js): Error: cannot resolve module /private/var/folders/cv/vscx542522j3h3vknn13gbbw0000gn",
           "count": 2
+        },
+        {
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'once'\" to be ''",
+          "count": 2
         }
       ],
       "title": "Bun Core Runtime (js/bun)",
@@ -759,12 +759,12 @@
     "web": {
       "name": "web",
       "total": 151,
-      "passed": 16,
+      "passed": 19,
       "skipped": 7,
-      "failed": 128,
-      "pass_rate_pct": 11.11,
-      "coverage_pct": 10.6,
-      "elapsed_sec": 102.3,
+      "failed": 125,
+      "pass_rate_pct": 13.19,
+      "coverage_pct": 12.58,
+      "elapsed_sec": 202.9,
       "categories": {
         "(root)": {
           "passed": 1,
@@ -847,20 +847,20 @@
           "coverage_pct": 0.0
         },
         "streams": {
-          "passed": 0,
-          "skipped": 0,
-          "failed": 7,
-          "total": 7,
-          "pass_rate_pct": 0.0,
-          "coverage_pct": 0.0
-        },
-        "timers": {
-          "passed": 2,
+          "passed": 1,
           "skipped": 0,
           "failed": 6,
+          "total": 7,
+          "pass_rate_pct": 14.3,
+          "coverage_pct": 14.3
+        },
+        "timers": {
+          "passed": 4,
+          "skipped": 0,
+          "failed": 4,
           "total": 8,
-          "pass_rate_pct": 25.0,
-          "coverage_pct": 25.0
+          "pass_rate_pct": 50.0,
+          "coverage_pct": 50.0
         },
         "url": {
           "passed": 0,
@@ -906,7 +906,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 41
+          "count": 39
         },
         {
           "error": "home-tool (zig-js): Error: Test runner did not settle before exit",
@@ -945,11 +945,11 @@
           "count": 2
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be ''",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be ''",
           "count": 1
         },
         {
-          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'Promise'\" to be ''",
+          "error": "Error: Expected \"home-tool (zig-js): SyntaxError: Unexpected identifier 'delivered'\" to be ''",
           "count": 1
         },
         {
@@ -994,9 +994,9 @@
       "passed": 51,
       "skipped": 17,
       "failed": 197,
-      "pass_rate_pct": 20.6,
-      "coverage_pct": 19.2,
-      "elapsed_sec": 58.3,
+      "pass_rate_pct": 20.56,
+      "coverage_pct": 19.25,
+      "elapsed_sec": 110.8,
       "categories": {
         "(root)": {
           "passed": 7,
@@ -1282,7 +1282,7 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 11
+          "count": 10
         },
         {
           "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
@@ -1367,12 +1367,12 @@
     "node_parallel": {
       "name": "node_parallel",
       "total": 2818,
-      "passed": 879,
+      "passed": 896,
       "skipped": 693,
-      "failed": 1246,
-      "pass_rate_pct": 41.4,
-      "coverage_pct": 31.2,
-      "elapsed_sec": 555.1,
+      "failed": 1229,
+      "pass_rate_pct": 42.16,
+      "coverage_pct": 31.8,
+      "elapsed_sec": 996.9,
       "categories": {
         "abortsignal": {
           "passed": 1,
@@ -1735,12 +1735,12 @@
           "coverage_pct": 100.0
         },
         "fs": {
-          "passed": 119,
+          "passed": 125,
           "skipped": 9,
-          "failed": 200,
+          "failed": 194,
           "total": 328,
-          "pass_rate_pct": 37.3,
-          "coverage_pct": 36.3
+          "pass_rate_pct": 39.2,
+          "coverage_pct": 38.1
         },
         "global": {
           "passed": 1,
@@ -2239,12 +2239,12 @@
           "coverage_pct": 0.0
         },
         "url": {
-          "passed": 12,
+          "passed": 23,
           "skipped": 0,
-          "failed": 26,
+          "failed": 15,
           "total": 38,
-          "pass_rate_pct": 31.6,
-          "coverage_pct": 31.6
+          "pass_rate_pct": 60.5,
+          "coverage_pct": 60.5
         },
         "utf8": {
           "passed": 1,
@@ -2346,23 +2346,23 @@
       "top_errors": [
         {
           "error": "TIMEOUT (4.0s)",
-          "count": 167
+          "count": 177
         },
         {
           "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 151
+          "count": 142
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
-          "count": 114
-        },
-        {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
-          "count": 100
+          "count": 107
         },
         {
           "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 100
+          "count": 98
+        },
+        {
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Missing expected exception",
+          "count": 96
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
@@ -2378,18 +2378,14 @@
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
-          "count": 23
-        },
-        {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
-          "count": 12
+          "count": 22
         },
         {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected rejection",
-          "count": 12
+          "count": 13
         },
         {
-          "error": "non-zero exit (no output)",
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Assertion failed (==)",
           "count": 12
         },
         {
@@ -2409,10 +2405,6 @@
           "count": 7
         },
         {
-          "error": "at AssertionError (home:tool-builtins-install:<line>)",
-          "count": 6
-        },
-        {
           "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Assertion failed (deepStrictEqual)",
           "count": 6
         },
@@ -2421,7 +2413,15 @@
           "count": 6
         },
         {
+          "error": "at AssertionError (home:tool-builtins-install:<line>)",
+          "count": 5
+        },
+        {
           "error": "at NodeAssertionError (home:tool-node-compat-ext-install:<line>)",
+          "count": 5
+        },
+        {
+          "error": "Uncaught unhandledRejection: AssertionError [ERR_ASSERTION]: Missing expected exception",
           "count": 5
         }
       ],
@@ -2436,7 +2436,7 @@
       "failed": 18,
       "pass_rate_pct": 45.45,
       "coverage_pct": 30.0,
-      "elapsed_sec": 11.4,
+      "elapsed_sec": 25.2,
       "categories": {
         "buffer": {
           "passed": 0,
@@ -2577,12 +2577,8 @@
       },
       "top_errors": [
         {
-          "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
-          "count": 3
-        },
-        {
           "error": "TIMEOUT (4.0s)",
-          "count": 2
+          "count": 4
         },
         {
           "error": "Uncaught uncaughtException: AssertionError [ERR_ASSERTION]: Expected values to be strictEqual:",
@@ -2593,11 +2589,11 @@
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
+          "error": "home-tool (zig-js): Error: Failed to spawn process: <path>",
           "count": 1
         },
         {
-          "error": "home-tool (zig-js): Error: Failed to spawn process: <path>",
+          "error": "home-tool (zig-js): AssertionError [ERR_ASSERTION]: Thrown error did not match expected specification",
           "count": 1
         },
         {
@@ -2613,11 +2609,15 @@
           "count": 1
         },
         {
+          "error": "SERVER 2>home-tool (zig-js): RangeError: evaluation step budget exceeded",
+          "count": 1
+        },
+        {
           "error": "Uncaught uncaughtException: TypeError: process.getActiveResourcesInfo is not a function. (In 'process.getActiveResources",
           "count": 1
         },
         {
-          "error": "SERVER 2>home-tool (zig-js): RangeError: evaluation step budget exceeded",
+          "error": "PASS <path> (0 pass, 0 skip, 0 todo)",
           "count": 1
         },
         {

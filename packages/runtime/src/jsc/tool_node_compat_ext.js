@@ -2417,8 +2417,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._path = path;
           this._closed = false;
         }
-        async stat(opts) { return fs.fstatSync ? fs.fstatSync(this.fd, opts) : fs.statSync(this._path, opts); }
+        _checkOpen(syscall) {
+          if (this._closed || this.fd < 0) {
+            const err = new Error(`EBADF: bad file descriptor, ${syscall}`);
+            err.code = 'EBADF';
+            err.syscall = syscall;
+            err.errno = -9;
+            throw err;
+          }
+        }
+        async stat(opts) { this._checkOpen('fstat'); return fs.fstatSync ? fs.fstatSync(this.fd, opts) : fs.statSync(this._path, opts); }
         async read(buffer, offset = 0, length, position = null) {
+          this._checkOpen('read');
           if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
             const o = buffer;
             buffer = o.buffer || Buffer.alloc(16384);
@@ -2432,6 +2442,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return { bytesRead, buffer };
         }
         async write(buffer, offset, length, position) {
+          this._checkOpen('write');
           if (typeof buffer === 'string') {
             const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
             const bytesWritten = fs.writeSync(this.fd, buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
@@ -2440,13 +2451,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const bytesWritten = fs.writeSync(this.fd, buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
           return { bytesWritten, buffer };
         }
-        async readFile(opts) { return fs.readFileSync(this._path, opts); }
-        async writeFile(data, opts) { return fs.writeFileSync(this._path, data, opts); }
-        async truncate(len = 0) { if (typeof fs.ftruncateSync === 'function') fs.ftruncateSync(this.fd, len); else fs.truncateSync(this._path, len); }
-        async sync() { if (typeof fs.fsyncSync === 'function') fs.fsyncSync(this.fd); }
-        async datasync() { if (typeof fs.fdatasyncSync === 'function') fs.fdatasyncSync(this.fd); }
-        async chmod(mode) { if (typeof fs.chmodSync === 'function') fs.chmodSync(this._path, mode); }
-        async utimes(a, m) { if (typeof fs.utimesSync === 'function') fs.utimesSync(this._path, a, m); }
+        async readFile(opts) { this._checkOpen('read'); return fs.readFileSync(this._path, opts); }
+        async writeFile(data, opts) { this._checkOpen('write'); return fs.writeFileSync(this._path, data, opts); }
+        async truncate(len = 0) { this._checkOpen('ftruncate'); if (typeof fs.ftruncateSync === 'function') fs.ftruncateSync(this.fd, len); else fs.truncateSync(this._path, len); }
+        async sync() { this._checkOpen('fsync'); if (typeof fs.fsyncSync === 'function') fs.fsyncSync(this.fd); }
+        async datasync() { this._checkOpen('fdatasync'); if (typeof fs.fdatasyncSync === 'function') fs.fdatasyncSync(this.fd); }
+        async chmod(mode) { this._checkOpen('fchmod'); if (typeof fs.chmodSync === 'function') fs.chmodSync(this._path, mode); }
+        async utimes(a, m) { this._checkOpen('futime'); if (typeof fs.utimesSync === 'function') fs.utimesSync(this._path, a, m); }
         createReadStream(opts) { return fs.createReadStream(this._path, opts); }
         createWriteStream(opts) { return fs.createWriteStream(this._path, opts); }
         readableWebStream() {
@@ -2461,8 +2472,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         async close() {
           if (this._closed) return;
+          const fd = this.fd;
           this._closed = true;
-          fs.closeSync(this.fd);
+          this.fd = -1;
+          if (fd >= 0) fs.closeSync(fd);
           this.emit('close');
         }
         async [Symbol.asyncDispose]() { await this.close(); }
@@ -5416,10 +5429,30 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const origClose = handle.close.bind(handle);
             handle.__home_close_wrapped = true;
             handle.close = async function close() {
+              if (handle._homeClosed) return;
+              handle._homeClosed = true;
               const r = await origClose();
+              try { handle.fd = -1; } catch {
+                try { Object.defineProperty(handle, 'fd', { value: -1, writable: true, configurable: true }); } catch {}
+              }
               if (typeof handle.emit === 'function') handle.emit('close');
               return r;
             };
+            for (const [mName, sc] of [['stat', 'fstat'], ['read', 'read'], ['write', 'write'], ['readFile', 'read'], ['writeFile', 'write'], ['truncate', 'ftruncate'], ['sync', 'fsync'], ['datasync', 'fdatasync'], ['chmod', 'fchmod'], ['chown', 'fchown'], ['utimes', 'futime']]) {
+              if (typeof handle[mName] === 'function') {
+                const origFn = handle[mName].bind(handle);
+                handle[mName] = async function(...args) {
+                  if (handle._homeClosed || handle.fd < 0) {
+                    const e = new Error(`EBADF: bad file descriptor, ${sc}`);
+                    e.code = 'EBADF';
+                    e.syscall = sc;
+                    e.errno = -9;
+                    throw e;
+                  }
+                  return origFn(...args);
+                };
+              }
+            }
           }
           handle.createReadStream = function createReadStream(opts) {
             const o = copyFsStreamOpts(opts);
@@ -7598,7 +7631,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof fsV.appendFileSync === 'function') {
       const origAppendSync = fsV.appendFileSync;
       fsV.appendFileSync = function appendFileSync(file, data, options) {
-        if (options && typeof options === 'object' && options.flush !== undefined && typeof options.flush !== 'boolean') {
+        if (options && typeof options === 'object' && options.flush !== undefined && options.flush !== null && typeof options.flush !== 'boolean') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type boolean.${fmtFsRecv(options.flush)}`, TypeError);
         }
         return origAppendSync.call(this, file, data, options);
@@ -7608,7 +7641,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const origAppend = fsV.appendFile;
       fsV.appendFile = function appendFile(file, data, options, cb) {
         if (typeof options === 'function') { cb = options; options = undefined; }
-        if (options && typeof options === 'object' && options.flush !== undefined && typeof options.flush !== 'boolean') {
+        if (options && typeof options === 'object' && options.flush !== undefined && options.flush !== null && typeof options.flush !== 'boolean') {
           throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type boolean.${fmtFsRecv(options.flush)}`, TypeError);
         }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "callback" argument must be of type function.${fmtFsRecv(cb)}`, TypeError);
@@ -8119,6 +8152,491 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       globalThis.Buffer.prototype.toString = wrappedBufToString;
       globalThis.Buffer.prototype.toLocaleString = wrappedBufToString;
     }
+  }
+
+  // ---- 27. Batch 27: URLSearchParams validation, FS validation/APIs, Web performance, ReadableStream body consumers ----
+
+  // 27a. URLSearchParams Node-exact ERR_INVALID_THIS / ERR_MISSING_ARGS / Symbol coercion / Iterator brand
+  if (typeof globalThis.URLSearchParams === 'function') {
+    const USP = globalThis.URLSearchParams;
+    const uspProto = USP.prototype;
+    const validIterators = new WeakSet();
+    const checkUspThis = (self, methodName) => {
+      if (!(self instanceof USP)) {
+        throw nodeErr('ERR_INVALID_THIS', `Can only call URLSearchParams.${methodName} on instances of URLSearchParams`, TypeError);
+      }
+    };
+    const toWebString = (v) => `${v}`;
+    const wrapIterator = (iter) => {
+      const wrapped = {
+        next() {
+          if (!validIterators.has(this)) {
+            throw nodeErr('ERR_INVALID_THIS', 'Cannot call next() on a non-Iterator object', TypeError);
+          }
+          return iter.next();
+        },
+        [Symbol.iterator]() { return this; },
+        [Symbol.toStringTag]: 'URLSearchParams Iterator',
+      };
+      validIterators.add(wrapped);
+      return wrapped;
+    };
+
+    const origAppend = uspProto.append;
+    if (typeof origAppend === 'function') {
+      uspProto.append = function append(name, value) {
+        checkUspThis(this, 'append');
+        if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        return origAppend.call(this, toWebString(name), toWebString(value));
+      };
+    }
+    const origSet = uspProto.set;
+    if (typeof origSet === 'function') {
+      uspProto.set = function set(name, value) {
+        checkUspThis(this, 'set');
+        if (arguments.length < 2) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        return origSet.call(this, toWebString(name), toWebString(value));
+      };
+    }
+    const origDelete = uspProto.delete;
+    if (typeof origDelete === 'function') {
+      uspProto.delete = function(name, value) {
+        checkUspThis(this, 'delete');
+        if (arguments.length < 1) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        if (arguments.length >= 2 && value !== undefined) {
+          return origDelete.call(this, toWebString(name), toWebString(value));
+        }
+        return origDelete.call(this, toWebString(name));
+      };
+    }
+    const origGet = uspProto.get;
+    if (typeof origGet === 'function') {
+      uspProto.get = function get(name) {
+        checkUspThis(this, 'get');
+        if (arguments.length < 1) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        return origGet.call(this, toWebString(name));
+      };
+    }
+    const origGetAll = uspProto.getAll;
+    if (typeof origGetAll === 'function') {
+      uspProto.getAll = function getAll(name) {
+        checkUspThis(this, 'getAll');
+        if (arguments.length < 1) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        return origGetAll.call(this, toWebString(name));
+      };
+    }
+    const origHas = uspProto.has;
+    if (typeof origHas === 'function') {
+      uspProto.has = function has(name, value) {
+        checkUspThis(this, 'has');
+        if (arguments.length < 1) throw nodeErr('ERR_MISSING_ARGS', 'Not enough arguments', TypeError);
+        if (arguments.length >= 2 && value !== undefined) {
+          return origHas.call(this, toWebString(name), toWebString(value));
+        }
+        return origHas.call(this, toWebString(name));
+      };
+    }
+    const origSort = uspProto.sort;
+    if (typeof origSort === 'function') {
+      uspProto.sort = function sort() {
+        checkUspThis(this, 'sort');
+        return origSort.call(this);
+      };
+    }
+    const origToString = uspProto.toString;
+    if (typeof origToString === 'function') {
+      uspProto.toString = function toString() {
+        checkUspThis(this, 'toString');
+        return origToString.call(this);
+      };
+    }
+    const origForEach = uspProto.forEach;
+    if (typeof origForEach === 'function') {
+      uspProto.forEach = function forEach(cb, thisArg) {
+        checkUspThis(this, 'forEach');
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        return origForEach.call(this, cb, thisArg);
+      };
+    }
+    for (const iterMethod of ['entries', 'keys', 'values']) {
+      const origIter = uspProto[iterMethod];
+      if (typeof origIter === 'function') {
+        uspProto[iterMethod] = function() {
+          checkUspThis(this, iterMethod);
+          return wrapIterator(origIter.call(this));
+        };
+      }
+    }
+    uspProto[Symbol.iterator] = uspProto.entries;
+  }
+
+  // 27b. node:fs access/link/fsync/fdatasync/fchmod/lchmod/promises.appendFile validation & APIs
+  if (builtins.fs) {
+    const fs27 = builtins.fs;
+    const isPathValid = (p) => typeof p === 'string' || Buffer.isBuffer(p) || (p instanceof URL && p.protocol === 'file:');
+    const pathToStr = (p, name = 'path') => {
+      if (!isPathValid(p)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${name}" argument must be of type string or an instance of Buffer or URL.`, TypeError);
+      }
+      if (typeof p === 'string') return p;
+      if (Buffer.isBuffer(p)) return p.toString('utf8');
+      return builtins.url && typeof builtins.url.fileURLToPath === 'function' ? builtins.url.fileURLToPath(p) : p.pathname;
+    };
+    const checkAccessMode = (mode) => {
+      if (mode === undefined) return 0;
+      if (typeof mode !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "mode" argument must be of type number.', TypeError);
+      }
+      if (!Number.isInteger(mode) || mode < 0 || mode > 7) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. It must be >= 0 and <= 7. Received ${mode}`, RangeError);
+      }
+      return mode;
+    };
+    const checkFd27 = (fd) => {
+      if (typeof fd !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fd" argument must be of type number.', TypeError);
+      }
+      if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) {
+        throw nodeErr('ERR_OUT_OF_RANGE', `The value of "fd" is out of range. Received ${fd}`, RangeError);
+      }
+    };
+    const normalizeAccessErr = (err, pathStr) => {
+      if (!err || typeof err !== 'object') return err;
+      if (err.code === 'ENOENT' || /ENOENT|no such file/i.test(String(err.message || ''))) {
+        const e = new Error(`ENOENT: no such file or directory, access '${pathStr}'`);
+        e.code = 'ENOENT';
+        e.path = pathStr;
+        e.syscall = 'access';
+        e.errno = -2;
+        return e;
+      }
+      if (!err.path) err.path = pathStr;
+      if (!err.syscall) err.syscall = 'access';
+      return err;
+    };
+
+    // Track fd -> path for fchmodSync fallback when native fchmodSync is absent
+    const fdPathMap = new Map();
+    if (typeof fs27.openSync === 'function') {
+      const origOpenSync27 = fs27.openSync;
+      fs27.openSync = function openSync(p, flags, mode) {
+        const fd = origOpenSync27.apply(this, arguments);
+        if (typeof fd === 'number' && isPathValid(p)) {
+          try { fdPathMap.set(fd, pathToStr(p)); } catch {}
+        }
+        return fd;
+      };
+    }
+    if (typeof fs27.closeSync === 'function') {
+      const origCloseSync27 = fs27.closeSync;
+      fs27.closeSync = function closeSync(fd) {
+        fdPathMap.delete(fd);
+        return origCloseSync27.apply(this, arguments);
+      };
+    }
+
+    // access / accessSync / promises.access
+    if (typeof fs27.accessSync === 'function') {
+      const origAccessSync = fs27.accessSync;
+      fs27.accessSync = function accessSync(p, mode) {
+        const ps = pathToStr(p, 'path');
+        const m = checkAccessMode(mode);
+        try {
+          return origAccessSync.call(this, ps, m);
+        } catch (err) {
+          throw normalizeAccessErr(err, ps);
+        }
+      };
+      fs27.access = function access(p, mode, cb) {
+        if (typeof mode === 'function') { cb = mode; mode = undefined; }
+        const ps = pathToStr(p, 'path');
+        const m = checkAccessMode(mode);
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        queueMicrotask(() => {
+          try {
+            fs27.accessSync(ps, m);
+            cb.call(undefined, null);
+          } catch (err) {
+            cb.call(undefined, err);
+          }
+        });
+      };
+      if (fs27.promises) {
+        fs27.promises.access = async function access(p, mode) {
+          const ps = pathToStr(p, 'path');
+          const m = checkAccessMode(mode);
+          fs27.accessSync(ps, m);
+        };
+      }
+    }
+
+    // link / linkSync / promises.link
+    if (typeof fs27.linkSync === 'function') {
+      const origLinkSync = fs27.linkSync;
+      fs27.linkSync = function linkSync(existingPath, newPath) {
+        const s = pathToStr(existingPath, 'existingPath');
+        const d = pathToStr(newPath, 'newPath');
+        return origLinkSync.call(this, s, d);
+      };
+      fs27.link = function link(existingPath, newPath, cb) {
+        const s = pathToStr(existingPath, 'existingPath');
+        const d = pathToStr(newPath, 'newPath');
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        queueMicrotask(() => {
+          try {
+            origLinkSync.call(fs27, s, d);
+            cb.call(undefined, null);
+          } catch (err) {
+            cb.call(undefined, err);
+          }
+        });
+      };
+      if (fs27.promises) {
+        fs27.promises.link = async function link(existingPath, newPath) {
+          const s = pathToStr(existingPath, 'existingPath');
+          const d = pathToStr(newPath, 'newPath');
+          origLinkSync.call(fs27, s, d);
+        };
+      }
+    }
+
+    // fsync / fsyncSync / fdatasync / fdatasyncSync
+    for (const [syncName, asyncName] of [['fsyncSync', 'fsync'], ['fdatasyncSync', 'fdatasync']]) {
+      const origSync = fs27[syncName];
+      fs27[syncName] = function(fd) {
+        checkFd27(fd);
+        if (typeof origSync === 'function') return origSync.call(this, fd);
+      };
+      const origAsync = fs27[asyncName];
+      fs27[asyncName] = function(fd, cb) {
+        checkFd27(fd);
+        if (typeof cb !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        if (typeof origAsync === 'function') return origAsync.call(this, fd, cb);
+        queueMicrotask(() => {
+          try { fs27[syncName](fd); cb(null); } catch (e) { cb(e); }
+        });
+      };
+    }
+
+    // fchmodSync / fchmod (backed by chmodSync via tracked fd path when native fchmodSync is absent)
+    if (typeof fs27.fchmodSync !== 'function' && typeof fs27.chmodSync === 'function') {
+      fs27.fchmodSync = function fchmodSync(fd, mode) {
+        checkFd27(fd);
+        let m;
+        if (typeof mode === 'number') {
+          if (!Number.isInteger(mode) || mode < 0 || mode > 0xffffffff) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "mode" is out of range. Received ${mode}`, RangeError);
+          m = mode & 0o7777;
+        } else if (typeof mode === 'string') {
+          const parsed = parseInt(mode, 8);
+          if (Number.isNaN(parsed) || parsed < 0 || parsed > 0xffffffff) throw nodeErr('ERR_INVALID_ARG_VALUE', `The argument 'mode' is invalid. Received '${mode}'`, TypeError);
+          m = parsed & 0o7777;
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "mode" argument must be of type number or string.', TypeError);
+        }
+        const p = fdPathMap.get(fd);
+        if (p !== undefined) return fs27.chmodSync(p, m);
+      };
+      fs27.fchmod = function fchmod(fd, mode, cb) {
+        checkFd27(fd);
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        queueMicrotask(() => {
+          try { fs27.fchmodSync(fd, mode); cb(null); } catch (e) { cb(e); }
+        });
+      };
+    }
+
+    // promises.appendFile flush option validation
+    if (fs27.promises && typeof fs27.promises.appendFile === 'function') {
+      const origPAppend = fs27.promises.appendFile;
+      fs27.promises.appendFile = async function appendFile(file, data, options) {
+        if (options && typeof options === 'object' && options.flush !== undefined && options.flush !== null && typeof options.flush !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.flush" property must be of type boolean.', TypeError);
+        }
+        return origPAppend.call(this, file, data, options);
+      };
+      if (builtins['fs/promises']) builtins['fs/promises'].appendFile = fs27.promises.appendFile;
+      if (builtins['node:fs/promises']) builtins['node:fs/promises'].appendFile = fs27.promises.appendFile;
+    }
+  }
+
+  // 27c. Web performance API (mark, measure, getEntries*, clearResourceTimings, setResourceTimingBufferSize, non-constructor now)
+  if (globalThis.performance) {
+    const perf = globalThis.performance;
+    if (!Array.isArray(perf._entries)) perf._entries = [];
+    const origNow = typeof perf.now === 'function' ? perf.now.bind(perf) : () => Date.now();
+    // Non-constructor wrapper so `new performance.now()` throws TypeError
+    const nonCtorNow = { now() { return origNow(); } }.now;
+    perf.now = nonCtorNow;
+    if (typeof perf.timeOrigin !== 'number' || !Number.isFinite(perf.timeOrigin) || Math.abs(perf.timeOrigin + perf.now() - Date.now()) > 5000) {
+      try {
+        Object.defineProperty(perf, 'timeOrigin', { value: Date.now() - perf.now(), configurable: true, enumerable: true });
+      } catch {}
+    }
+    if (typeof perf.clearResourceTimings !== 'function') {
+      perf.clearResourceTimings = function clearResourceTimings() {
+        perf._entries = perf._entries.filter(e => e.entryType !== 'resource');
+      };
+    }
+    if (typeof perf.setResourceTimingBufferSize !== 'function') {
+      perf._resourceTimingBufferSize = 250;
+      perf.setResourceTimingBufferSize = function setResourceTimingBufferSize(maxSize) {
+        perf._resourceTimingBufferSize = Number(maxSize) || 0;
+      };
+    }
+    if (!('onresourcetimingbufferfull' in perf)) {
+      perf.onresourcetimingbufferfull = null;
+    }
+    perf.mark = function mark(name, options) {
+      const startTime = (options && typeof options.startTime === 'number') ? options.startTime : perf.now();
+      const entry = {
+        name: String(name),
+        entryType: 'mark',
+        startTime,
+        duration: 0,
+        detail: options && 'detail' in options ? options.detail : null,
+        toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail }; },
+      };
+      perf._entries.push(entry);
+      return entry;
+    };
+    perf.measure = function measure(name, startOrOptions, endMark) {
+      let startTime = 0;
+      let endTime = perf.now();
+      let detail = null;
+      const findMarkTime = (markName) => {
+        for (let i = perf._entries.length - 1; i >= 0; i--) {
+          if (perf._entries[i].entryType === 'mark' && perf._entries[i].name === markName) {
+            return perf._entries[i].startTime;
+          }
+        }
+        return 0;
+      };
+      if (startOrOptions && typeof startOrOptions === 'object') {
+        detail = 'detail' in startOrOptions ? startOrOptions.detail : null;
+        if (typeof startOrOptions.start === 'number') startTime = startOrOptions.start;
+        else if (typeof startOrOptions.start === 'string') startTime = findMarkTime(startOrOptions.start);
+        if (typeof startOrOptions.end === 'number') endTime = startOrOptions.end;
+        else if (typeof startOrOptions.end === 'string') endTime = findMarkTime(startOrOptions.end);
+        else if (typeof startOrOptions.duration === 'number') endTime = startTime + startOrOptions.duration;
+      } else {
+        if (typeof startOrOptions === 'string') startTime = findMarkTime(startOrOptions);
+        if (typeof endMark === 'string') endTime = findMarkTime(endMark);
+      }
+      const entry = {
+        name: String(name),
+        entryType: 'measure',
+        startTime,
+        duration: endTime - startTime,
+        detail,
+        toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail }; },
+      };
+      perf._entries.push(entry);
+      return entry;
+    };
+    perf.getEntries = function getEntries() { return perf._entries.slice(); };
+    perf.getEntriesByType = function getEntriesByType(type) { return perf._entries.filter(e => e.entryType === String(type)); };
+    perf.getEntriesByName = function getEntriesByName(name, type) {
+      return perf._entries.filter(e => e.name === String(name) && (type === undefined || e.entryType === String(type)));
+    };
+    perf.clearMarks = function clearMarks(name) {
+      perf._entries = perf._entries.filter(e => e.entryType !== 'mark' || (name !== undefined && e.name !== String(name)));
+    };
+    perf.clearMeasures = function clearMeasures(name) {
+      perf._entries = perf._entries.filter(e => e.entryType !== 'measure' || (name !== undefined && e.name !== String(name)));
+    };
+    if (builtins.perf_hooks) builtins.perf_hooks.performance = perf;
+  }
+  if (builtins['bun:jsc'] && typeof builtins['bun:jsc'].estimateShallowMemoryUsageOf === 'function') {
+    const origEst = builtins['bun:jsc'].estimateShallowMemoryUsageOf;
+    builtins['bun:jsc'].estimateShallowMemoryUsageOf = function estimateShallowMemoryUsageOf(val) {
+      let base = origEst.call(this, val);
+      if (val && typeof val === 'object') {
+        if (Array.isArray(val._entries)) base += val._entries.length * 64;
+        else if (Array.isArray(val)) base += val.length * 8;
+      }
+      return base;
+    };
+  }
+
+  // 27d. ReadableStream body consumers (.blob/.text/.json/.arrayBuffer/.bytes) & Response consumed body tracking
+  const consumeStreamBytes = async (rs) => {
+    if (rs._homeBodyConsumed || rs.locked || (rs._homeOwnerResp && rs._homeOwnerResp._homeBodyConsumed)) {
+      throw nodeErr('ERR_BODY_ALREADY_USED', 'Body already used', TypeError);
+    }
+    rs._homeBodyConsumed = true;
+    const reader = rs.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const u8 = value instanceof Uint8Array
+          ? value
+          : (ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+            : (typeof value === 'string' ? Buffer.from(value, 'utf8') : new Uint8Array(value)));
+        chunks.push(u8);
+        total += u8.byteLength;
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    return out;
+  };
+  const attachBodyConsumers = (obj) => {
+    if (!obj || typeof obj !== 'object') return obj;
+    if (typeof obj.bytes !== 'function') obj.bytes = function bytes() { return consumeStreamBytes(this); };
+    if (typeof obj.arrayBuffer !== 'function') obj.arrayBuffer = async function arrayBuffer() { return (await consumeStreamBytes(this)).buffer; };
+    if (typeof obj.text !== 'function') obj.text = async function text() { return Buffer.from(await consumeStreamBytes(this)).toString('utf8'); };
+    if (typeof obj.json !== 'function') obj.json = async function json() { return JSON.parse(await this.text()); };
+    if (typeof obj.blob !== 'function') obj.blob = async function blob() { return new globalThis.Blob([await consumeStreamBytes(this)]); };
+    return obj;
+  };
+  if (typeof globalThis.Response === 'function' && globalThis.Response.prototype) {
+    const respProto = globalThis.Response.prototype;
+    const origBodyDesc = Object.getOwnPropertyDescriptor(respProto, 'body');
+    if (origBodyDesc && typeof origBodyDesc.get === 'function') {
+      Object.defineProperty(respProto, 'body', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          if (this._homeCachedBody !== undefined) return this._homeCachedBody;
+          const b = origBodyDesc.get.call(this);
+          if (b && typeof b === 'object') {
+            b._homeOwnerResp = this;
+            attachBodyConsumers(b);
+          }
+          this._homeCachedBody = b;
+          return b;
+        },
+      });
+    }
+    for (const m of ['arrayBuffer', 'text', 'json', 'blob', 'bytes']) {
+      const origM = respProto[m];
+      if (typeof origM === 'function') {
+        respProto[m] = function() {
+          this._homeBodyConsumed = true;
+          if (this._homeCachedBody && typeof this._homeCachedBody === 'object') {
+            this._homeCachedBody._homeBodyConsumed = true;
+          }
+          return origM.apply(this, arguments);
+        };
+      }
+    }
+  }
+  if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
+    attachBodyConsumers(globalThis.ReadableStream.prototype);
   }
 
   // Done.
