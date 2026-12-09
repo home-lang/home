@@ -10,9 +10,12 @@ const reported_nodejs_version = "26.3.0";
 /// fast, small, threadsafe). Applied only when statically compiling sqlite3.c
 /// on Linux/Windows/cross targets; macOS links the system libsqlite3 instead.
 const sqlite_amalgamation_flags = [_][]const u8{
-    "-Os",
+    "-Oz",
     "-ffunction-sections",
     "-fdata-sections",
+    "-fno-unwind-tables",
+    "-fno-asynchronous-unwind-tables",
+    "-fomit-frame-pointer",
     "-DSQLITE_THREADSAFE=1",
     "-DSQLITE_ENABLE_COLUMN_METADATA=1",
     "-DSQLITE_MAX_VARIABLE_NUMBER=250000",
@@ -944,6 +947,7 @@ pub fn build(b: *std.Build) void {
         } else {
             tool_app_runtime_pkg.linkFramework("JavaScriptCore", .{});
         }
+        const omit_unwind = strip_executables and target.result.os.tag != .windows;
         const home_app_exe = b.addExecutable(.{
             .name = "home-app",
             .root_module = b.createModule(.{
@@ -951,10 +955,33 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .strip = strip_executables,
+                .unwind_tables = if (omit_unwind) .none else null,
+                .omit_frame_pointer = if (strip_executables) true else null,
                 .link_libc = true,
             }),
         });
+        if (strip_executables) {
+            for ([_]*std.Build.Module{
+                tool_app_runtime_pkg,
+                tool_sqlite_native_pkg,
+                tool_compat_pkg,
+                tool_glob_matcher_pkg,
+                tool_markdown_parser_pkg,
+                tool_yaml_parser_pkg,
+            }) |m| {
+                if (omit_unwind) m.unwind_tables = .none;
+                m.omit_frame_pointer = true;
+            }
+        }
         home_app_exe.link_gc_sections = true;
+        if (strip_executables and target.result.os.tag == .linux) {
+            home_app_exe.use_lld = true;
+            if (@hasField(std.Build.Step.Compile, "lto")) {
+                home_app_exe.lto = .thin;
+            } else if (@hasField(std.Build.Step.Compile, "want_lto")) {
+                home_app_exe.want_lto = true;
+            }
+        }
         if (target.result.os.tag == .windows) {
             home_app_exe.root_module.linkSystemLibrary("ws2_32", .{});
             home_app_exe.root_module.linkSystemLibrary("crypt32", .{});

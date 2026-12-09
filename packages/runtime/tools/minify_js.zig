@@ -39,6 +39,13 @@ fn canPrecedingAllowRegex(last_sig: u8, last_word: []const u8) bool {
     };
 }
 
+fn isNewlineDroppableAfter(c: u8) bool {
+    return switch (c) {
+        '{', ',', ';', '(', '[' => true,
+        else => false,
+    };
+}
+
 fn isSpaceDroppablePunct(c: u8) bool {
     return switch (c) {
         '(', ')', '{', '}', '[', ']', ';', ',', ':', '=', '?', '&', '|', '!', '~', '*', '%', '^', '<', '>' => true,
@@ -259,8 +266,11 @@ fn minifyJs(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
             while (out.items.len > 0 and (out.items[out.items.len - 1] == ' ' or out.items[out.items.len - 1] == '\t')) {
                 _ = out.pop();
             }
-            if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') {
-                try out.append(allocator, '\n');
+            if (out.items.len > 0) {
+                const prev = out.items[out.items.len - 1];
+                if (prev != '\n' and !isNewlineDroppableAfter(prev)) {
+                    try out.append(allocator, '\n');
+                }
             }
             at_line_start = true;
             i += 1;
