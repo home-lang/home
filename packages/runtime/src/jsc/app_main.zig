@@ -100,20 +100,18 @@ fn patchPeSubsystemGui(bytes: []u8) bool {
 
 fn decompressZstdBounded(allocator: std.mem.Allocator, payload: []const u8, max_out: usize) ![]u8 {
     var input: std.Io.Reader = .fixed(payload);
-    const win_len = std.compress.zstd.default_window_len;
-    const buf = try allocator.alloc(u8, win_len + std.compress.zstd.block_size_max);
-    defer allocator.free(buf);
-    var dec: std.compress.zstd.Decompress = .init(&input, buf, .{ .window_len = win_len });
+    // Empty reader buffer selects `streamDirect`, writing straight into `out.writer`
+    // without allocating an 8 MiB intermediate sliding-window buffer.
+    var dec: std.compress.zstd.Decompress = .init(&input, &.{}, .{});
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     while (true) {
         const remaining = max_out - out.written().len;
         const step = @min(remaining + 1, 64 * 1024);
-        const n = dec.reader.stream(&out.writer, .limited(step)) catch |err| switch (err) {
+        _ = dec.reader.stream(&out.writer, .limited(step)) catch |err| switch (err) {
             error.EndOfStream => break,
             else => return err,
         };
-        if (n == 0) break;
         if (out.written().len > max_out) return error.LimitExceeded;
     }
     if (dec.err) |e| return e;
