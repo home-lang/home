@@ -933,6 +933,13 @@
       this.signal = init.signal || null;
       this.bodyUsed = false;
     }
+    get body() {
+      if (this._body === null || this._body === undefined) return null;
+      if (this._body && typeof this._body.getReader === 'function') return this._body;
+      if (this._body instanceof BunFile) return this._body.stream();
+      const bytes = toUint8(this._body);
+      return new HomeReadableStream({ start(c) { if (bytes.byteLength > 0) c.enqueue(bytes); c.close(); } });
+    }
     async bytes() { this.bodyUsed = true; return collectBodyBytes(this._body); }
     async arrayBuffer() { const b = await this.bytes(); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
     async text() { return decodeUtf8(await this.bytes()); }
