@@ -669,12 +669,16 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     slot.status = @intFromEnum(response.head.status);
     slot.final_url = try allocator.dupe(u8, slot.req_url);
 
+    const will_decompress = slot.decompress and response.head.content_encoding != .identity and method != .HEAD and slot.status != 204 and slot.status != 304;
     var hdr_json: std.ArrayListUnmanaged(u8) = .empty;
     defer hdr_json.deinit(allocator);
     try hdr_json.append(allocator, '[');
     var it = response.head.iterateHeaders();
     var first = true;
     while (it.next()) |h| {
+        if (will_decompress and (std.ascii.eqlIgnoreCase(h.name, "content-encoding") or std.ascii.eqlIgnoreCase(h.name, "content-length"))) {
+            continue;
+        }
         if (!first) try hdr_json.append(allocator, ',');
         first = false;
         try hdr_json.append(allocator, '[');

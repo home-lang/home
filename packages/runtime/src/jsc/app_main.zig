@@ -23,10 +23,11 @@ const build_options = @import("build_options");
 const app_runtime = @import("tool_app_runtime");
 
 const g_io = std.Io.Threaded.global_single_threaded.io();
-const HOME_VERSION = "0.3.5";
+const HOME_VERSION = "0.3.6";
 
 const TRAILER_MAGIC_HOME = "HOMEAPP1";
 const TRAILER_MAGIC_HOME_GZ = "HOMEAPP2";
+const TRAILER_MAGIC_HOME_ZSTD = "HOMEAPP3";
 const TRAILER_MAGIC_ZIGJS = "ZIGJSAPP";
 const TRAILER_SIZE: usize = 8 + 8 + 4; // [u64 payload_len][u32 crc32][8-byte magic]
 const MAX_BUNDLE_UNCOMPRESSED: usize = 128 * 1024 * 1024;
@@ -97,6 +98,28 @@ fn patchPeSubsystemGui(bytes: []u8) bool {
     return true;
 }
 
+fn decompressZstdBounded(allocator: std.mem.Allocator, payload: []const u8, max_out: usize) ![]u8 {
+    var input: std.Io.Reader = .fixed(payload);
+    const win_len = std.compress.zstd.default_window_len;
+    const buf = try allocator.alloc(u8, win_len + std.compress.zstd.block_size_max);
+    defer allocator.free(buf);
+    var dec: std.compress.zstd.Decompress = .init(&input, buf, .{ .window_len = win_len });
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    while (true) {
+        const remaining = max_out - out.written().len;
+        const step = @min(remaining + 1, 64 * 1024);
+        const n = dec.reader.stream(&out.writer, .limited(step)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        if (out.written().len > max_out) return error.LimitExceeded;
+    }
+    if (dec.err) |e| return e;
+    return try out.toOwnedSlice();
+}
+
 fn tryReadEmbeddedBundle(allocator: std.mem.Allocator, exe_path: []const u8) ?[]u8 {
     const file = std.Io.Dir.cwd().openFile(g_io, exe_path, .{ .mode = .read_only }) catch return null;
     defer file.close(g_io);
@@ -110,7 +133,8 @@ fn tryReadEmbeddedBundle(allocator: std.mem.Allocator, exe_path: []const u8) ?[]
 
     const magic = trailer[12..20];
     const is_gz = std.mem.eql(u8, magic, TRAILER_MAGIC_HOME_GZ);
-    if (!is_gz and !std.mem.eql(u8, magic, TRAILER_MAGIC_HOME) and !std.mem.eql(u8, magic, TRAILER_MAGIC_ZIGJS)) {
+    const is_zstd = std.mem.eql(u8, magic, TRAILER_MAGIC_HOME_ZSTD);
+    if (!is_gz and !is_zstd and !std.mem.eql(u8, magic, TRAILER_MAGIC_HOME) and !std.mem.eql(u8, magic, TRAILER_MAGIC_ZIGJS)) {
         return null;
     }
     const payload_len = std.mem.readInt(u64, trailer[0..8], .little);
@@ -135,6 +159,10 @@ fn tryReadEmbeddedBundle(allocator: std.mem.Allocator, exe_path: []const u8) ?[]
         allocator.free(payload);
         return null;
     }
+    if (is_zstd) {
+        defer allocator.free(payload);
+        return decompressZstdBounded(allocator, payload, MAX_BUNDLE_UNCOMPRESSED) catch return null;
+    }
     if (is_gz) {
         defer allocator.free(payload);
         return app_runtime.gzip.decompressBounded(allocator, payload, MAX_BUNDLE_UNCOMPRESSED) catch return null;
@@ -145,9 +173,17 @@ fn tryReadEmbeddedBundle(allocator: std.mem.Allocator, exe_path: []const u8) ?[]
 fn tryFindSiblingAppBundle(allocator: std.mem.Allocator, exe_path: []const u8) ?[]u8 {
     const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
     const candidates = [_][]const u8{
+        "../Resources/launcher.bundle.js.zst",
+        "../Resources/launcher.bundle.js.gz",
         "../Resources/launcher.bundle.js",
+        "../Resources/app.bundle.js.zst",
+        "../Resources/app.bundle.js.gz",
         "../Resources/app.bundle.js",
+        "resources/launcher.bundle.js.zst",
+        "resources/launcher.bundle.js.gz",
         "resources/launcher.bundle.js",
+        "resources/app.bundle.js.zst",
+        "resources/app.bundle.js.gz",
         "resources/app.bundle.js",
     };
     for (candidates) |rel| {
@@ -159,6 +195,19 @@ fn tryFindSiblingAppBundle(allocator: std.mem.Allocator, exe_path: []const u8) ?
         }
     }
     return null;
+}
+
+fn readSiblingBundleSource(allocator: std.mem.Allocator, bundle_path: []const u8) ![]u8 {
+    const raw = try readFileAll(allocator, bundle_path);
+    if (std.mem.endsWith(u8, bundle_path, ".zst")) {
+        defer allocator.free(raw);
+        return decompressZstdBounded(allocator, raw, MAX_BUNDLE_UNCOMPRESSED);
+    }
+    if (std.mem.endsWith(u8, bundle_path, ".gz")) {
+        defer allocator.free(raw);
+        return app_runtime.gzip.decompressBounded(allocator, raw, MAX_BUNDLE_UNCOMPRESSED);
+    }
+    return raw;
 }
 
 fn compileStandalone(
@@ -178,6 +227,7 @@ fn compileStandalone(
         const tail = exe_bytes[base_len - TRAILER_SIZE ..];
         if (std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_HOME) or
             std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_HOME_GZ) or
+            std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_HOME_ZSTD) or
             std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_ZIGJS))
         {
             const prev_len = std.mem.readInt(u64, tail[0..8], .little);
@@ -457,7 +507,7 @@ pub fn main(init: std.process.Init) !void {
     if (!explicit_subcmd) {
         if (tryFindSiblingAppBundle(allocator, exe_path)) |bundle_path| {
             defer allocator.free(bundle_path);
-            const source = try readFileAll(allocator, bundle_path);
+            const source = try readSiblingBundleSource(allocator, bundle_path);
             defer allocator.free(source);
             var argv: std.ArrayListUnmanaged([]const u8) = .empty;
             defer argv.deinit(allocator);
@@ -532,7 +582,7 @@ pub fn main(init: std.process.Init) !void {
     const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, script_arg });
     defer allocator.free(entry_path);
 
-    const source = try readFileAll(allocator, entry_path);
+    const source = try readSiblingBundleSource(allocator, entry_path);
     defer allocator.free(source);
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;

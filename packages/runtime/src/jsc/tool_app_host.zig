@@ -540,6 +540,8 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     slot.final_url = try allocator.dupe(u8, slot.req_url);
 
     // Serialize response headers as JSON array [[k, v], ...]
+    // Strip stale wire content-encoding / content-length when fetch() auto-decompresses the body.
+    const will_decompress = slot.decompress and response.head.content_encoding != .identity and method != .HEAD and slot.status != 204 and slot.status != 304;
     var hdr_json: std.ArrayListUnmanaged(u8) = .empty;
     defer hdr_json.deinit(allocator);
     try hdr_json.append(allocator, '[');
@@ -547,11 +549,14 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     var first = true;
     var content_length: ?u64 = null;
     while (it.next()) |h| {
-        if (!first) try hdr_json.append(allocator, ',');
-        first = false;
         if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
             content_length = std.fmt.parseInt(u64, std.mem.trim(u8, h.value, " \t"), 10) catch null;
+            if (will_decompress) continue;
+        } else if (will_decompress and std.ascii.eqlIgnoreCase(h.name, "content-encoding")) {
+            continue;
         }
+        if (!first) try hdr_json.append(allocator, ',');
+        first = false;
         try hdr_json.append(allocator, '[');
         try appendJsonString(allocator, &hdr_json, h.name);
         try hdr_json.append(allocator, ',');

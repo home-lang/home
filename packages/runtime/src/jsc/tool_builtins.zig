@@ -31,14 +31,16 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
     if (!evalBuiltin(allocator, ctx, minified_js.tool_dns, "home:tool-dns-factory-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_path_win32, "home:tool-win32-path-factory-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_vm, "home:tool-vm-factory-install")) return;
-    if (!evalBuiltin(allocator, ctx, minified_js.tool_function_mocks, "home:tool-function-mocks-factory-install")) return;
+    if (!is_app) {
+        if (!evalBuiltin(allocator, ctx, minified_js.tool_function_mocks, "home:tool-function-mocks-factory-install")) return;
+    }
     if (!evalBuiltin(allocator, ctx, minified_js.tool_parse_args, "home:tool-parse-args-factory-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_node_extras, "home:tool-node-extras-factory-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_bun_extras, "home:tool-bun-extras-factory-install")) return;
     if (!is_app) {
         if (!evalBuiltin(allocator, ctx, minified_js.tool_bun_test, "home:tool-bun-test-factory-install")) return;
+        if (!evalBuiltin(allocator, ctx, minified_js.tool_net_dgram, "home:tool-net-dgram-install")) return;
     }
-    if (!evalBuiltin(allocator, ctx, minified_js.tool_net_dgram, "home:tool-net-dgram-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_http_wire, "home:tool-http-wire-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_node_compat_ext, "home:tool-node-compat-ext-install")) return;
     _ = evalBuiltin(allocator, ctx, minified_js.tool_builtins, "home:tool-builtins-install");

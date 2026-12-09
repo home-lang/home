@@ -27,6 +27,7 @@ export interface HomeAppAsset {
 
 export const HOME_APP_TRAILER_MAGIC = Buffer.from('HOMEAPP1', 'ascii')
 export const HOME_APP_TRAILER_MAGIC_GZ = Buffer.from('HOMEAPP2', 'ascii')
+export const HOME_APP_TRAILER_MAGIC_ZSTD = Buffer.from('HOMEAPP3', 'ascii')
 export const HOME_APP_TRAILER_SIZE = 20 // [u64 len][u32 crc32][8-byte magic]
 
 export const HOME_APP_BUILTIN_FILTER = /^(?:node:|bun$|bun:|fs$|fs\/promises$|path$|path\/posix$|path\/win32$|os$|process$|crypto$|child_process$|events$|url$|util$|util\/types$|stream$|stream\/consumers$|stream\/promises$|zlib$|tty$|readline$|buffer$|http$|https$|http2$|net$|tls$|dns$|dns\/promises$|dgram$|cluster$|assert$|assert\/strict$|querystring$|string_decoder$|timers$|timers\/promises$|async_hooks$|module$|perf_hooks$|worker_threads$|diagnostics_channel$|v8$|vm$|inspector$|punycode$|constants$)/
@@ -366,7 +367,7 @@ export function writeStandaloneHomeApp(
   runtimeBinaryPath: string,
   bundleJs: string | Uint8Array,
   outputPath: string,
-  options: { windowsGui?: boolean, compress?: boolean } = {},
+  options: { windowsGui?: boolean, compress?: boolean | 'gzip' | 'zstd' } = {},
 ): void {
   let runtime = Buffer.from(fs.readFileSync(runtimeBinaryPath))
   if (runtime.length >= HOME_APP_TRAILER_SIZE) {
@@ -374,6 +375,7 @@ export function writeStandaloneHomeApp(
     if (
       tailMagic.equals(HOME_APP_TRAILER_MAGIC)
       || tailMagic.equals(HOME_APP_TRAILER_MAGIC_GZ)
+      || tailMagic.equals(HOME_APP_TRAILER_MAGIC_ZSTD)
       || tailMagic.toString('ascii') === 'ZIGJSAPP'
     ) {
       const prevLen = Number(runtime.readBigUInt64LE(runtime.length - HOME_APP_TRAILER_SIZE))
@@ -384,12 +386,21 @@ export function writeStandaloneHomeApp(
   }
   if (options.windowsGui) patchPeSubsystemGui(runtime)
   const rawPayload = typeof bundleJs === 'string' ? Buffer.from(bundleJs, 'utf8') : Buffer.from(bundleJs)
-  const compress = Boolean(options.compress)
-  const payload = compress ? Buffer.from(gzipSync(rawPayload, { level: 9 })) : rawPayload
+  const mode = options.compress === 'zstd' ? 'zstd' : options.compress ? 'gzip' : 'none'
+  const payload = mode === 'zstd'
+    ? Buffer.from(Bun.zstdCompressSync(rawPayload, { level: 19 }))
+    : mode === 'gzip'
+      ? Buffer.from(gzipSync(rawPayload, { level: 9 }))
+      : rawPayload
+  const magic = mode === 'zstd'
+    ? HOME_APP_TRAILER_MAGIC_ZSTD
+    : mode === 'gzip'
+      ? HOME_APP_TRAILER_MAGIC_GZ
+      : HOME_APP_TRAILER_MAGIC
   const trailer = Buffer.alloc(HOME_APP_TRAILER_SIZE)
   trailer.writeBigUInt64LE(BigInt(payload.length), 0)
   trailer.writeUInt32LE(crc32(payload), 8)
-  ;(compress ? HOME_APP_TRAILER_MAGIC_GZ : HOME_APP_TRAILER_MAGIC).copy(trailer, 12)
+  magic.copy(trailer, 12)
   fs.mkdirSync(path.dirname(outputPath), { recursive: true })
   fs.writeFileSync(outputPath, Buffer.concat([runtime, payload, trailer]))
   if (process.platform !== 'win32' && !outputPath.endsWith('.exe')) {
