@@ -118,7 +118,7 @@ jobs:
           cat > compile_smoke.js <<'EOF'
           console.log('COMPILED_OK:' + process.platform + ':' + process.argv.slice(2).join(','));
           EOF
-          "$BIN" compile compile_smoke.js -o "dist/compiled_smoke${{ matrix.ext }}"
+          "$BIN" compile compile_smoke.js -o "dist/compiled_smoke${{ matrix.ext }}" --compress
           if [[ "${{ runner.os }}" == "macOS" ]]; then
             codesign --force --sign - "dist/compiled_smoke${{ matrix.ext }}"
           fi

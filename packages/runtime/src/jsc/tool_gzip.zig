@@ -7,15 +7,19 @@ const callback = @import("callback.zig");
 pub const max_bytes = 2 * 1024 * 1024;
 
 pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    return compressFramed(allocator, input, .gzip);
+    return compressFramedBounded(allocator, input, .gzip, max_bytes);
+}
+
+pub fn compressBounded(allocator: std.mem.Allocator, input: []const u8, limit: usize) ![]u8 {
+    return compressFramedBounded(allocator, input, .gzip, limit);
 }
 
 pub fn deflateRaw(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    return compressFramed(allocator, input, .raw);
+    return compressFramedBounded(allocator, input, .raw, max_bytes);
 }
 
-fn compressFramed(allocator: std.mem.Allocator, input: []const u8, container: std.compress.flate.Container) ![]u8 {
-    if (input.len > max_bytes) return error.LimitExceeded;
+fn compressFramedBounded(allocator: std.mem.Allocator, input: []const u8, container: std.compress.flate.Container, limit: usize) ![]u8 {
+    if (input.len > limit) return error.LimitExceeded;
     const storage = try allocator.alloc(u8, input.len + input.len / 8 + 1024);
     errdefer allocator.free(storage);
     var output: std.Io.Writer = .fixed(storage);
@@ -56,7 +60,11 @@ fn header(input: []const u8) !void {
 }
 
 pub fn decompress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    if (input.len > max_bytes + max_bytes / 8 + 1024) return error.LimitExceeded;
+    return decompressBounded(allocator, input, max_bytes);
+}
+
+pub fn decompressBounded(allocator: std.mem.Allocator, input: []const u8, limit: usize) ![]u8 {
+    if (input.len > limit + limit / 8 + 1024) return error.LimitExceeded;
     if (input.len == 0) return error.TruncatedInput;
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
@@ -73,7 +81,7 @@ pub fn decompress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         const history = try allocator.alloc(u8, std.compress.flate.max_window_len);
         defer allocator.free(history);
         var decoder: std.compress.flate.Decompress = .init(&source, .gzip, history);
-        const bytes = decoder.reader.allocRemaining(allocator, .limited(max_bytes - result.items.len)) catch |err| {
+        const bytes = decoder.reader.allocRemaining(allocator, .limited(limit - result.items.len)) catch |err| {
             if (err == error.StreamTooLong) return error.LimitExceeded;
             if (decoder.err) |reason| {
                 if (reason == error.EndOfStream) return error.TruncatedInput;

@@ -7,7 +7,13 @@
 
   const httpServe = globalThis.__home_app_http_serve;
   const httpFinish = globalThis.__home_app_http_finish;
+  const httpStreamStart = globalThis.__home_app_http_stream_start;
+  const httpStreamChunk = globalThis.__home_app_http_stream_chunk;
+  const httpStreamEnd = globalThis.__home_app_http_stream_end;
+  const httpStreamOpen = globalThis.__home_app_http_stream_open;
   const httpStop = globalThis.__home_app_http_stop;
+  const tcpListenOpen = globalThis.__home_app_listen_open;
+  const tcpListenClose = globalThis.__home_app_listen_close;
   const fetchStart = globalThis.__home_app_fetch_start;
   const fetchPoll = globalThis.__home_app_fetch_poll;
   const spawnAsyncNative = globalThis.__home_app_spawn_async;
@@ -47,7 +53,9 @@
   const fullAppMode = Boolean(globalThis.__home_app_full_mode);
 
   const internalNames = [
-    '__home_app_http_serve', '__home_app_http_finish', '__home_app_http_stop',
+    '__home_app_http_serve', '__home_app_http_finish', '__home_app_http_stream_start',
+    '__home_app_http_stream_chunk', '__home_app_http_stream_end', '__home_app_http_stream_open',
+    '__home_app_http_stop', '__home_app_listen_open', '__home_app_listen_close',
     '__home_app_fetch_start', '__home_app_fetch_poll',
     '__home_app_spawn_async', '__home_app_spawn_detached', '__home_app_waitpid', '__home_app_kill',
     '__home_app_fd_read_into', '__home_app_fd_write_from', '__home_app_fd_close', '__home_app_take_signals',
@@ -962,6 +970,8 @@
 
   const activeFetches = [];
   const activePipes = [];
+  const activeWritablePipes = [];
+  const activeHttpStreams = [];
   const activeChildren = [];
   const scratchPipeBuf = new Uint8Array(64 * 1024);
 
@@ -1072,25 +1082,116 @@
 
   function createWritablePipe(fd) {
     let closed = fd < 0;
-    return {
+    let ending = false;
+    const queue = [];
+    const flushWaiters = [];
+
+    function failAll(err) {
+      while (queue.length > 0) {
+        const item = queue.shift();
+        if (item.cb) item.cb(err);
+      }
+      while (flushWaiters.length > 0) {
+        flushWaiters.shift().reject(err);
+      }
+    }
+
+    function finishClose() {
+      if (!closed && fd >= 0) {
+        fdClose(fd);
+        closed = true;
+      }
+      const idx = activeWritablePipes.indexOf(pipe);
+      if (idx >= 0) activeWritablePipes.splice(idx, 1);
+    }
+
+    function drain() {
+      if (closed || fd < 0) return false;
+      let progressed = false;
+      while (queue.length > 0) {
+        const head = queue[0];
+        const rem = head.bytes.byteLength - head.offset;
+        if (rem <= 0) {
+          queue.shift();
+          if (head.cb) head.cb(null);
+          progressed = true;
+          continue;
+        }
+        const n = fdWriteFrom(fd, head.bytes, head.offset, rem);
+        if (n > 0) {
+          head.offset += n;
+          progressed = true;
+          if (head.offset >= head.bytes.byteLength) {
+            queue.shift();
+            if (head.cb) head.cb(null);
+          }
+        } else if (n === -1) {
+          if (activeWritablePipes.indexOf(pipe) < 0) activeWritablePipes.push(pipe);
+          return progressed;
+        } else {
+          finishClose();
+          const err = makeErrnoError('EPIPE', 'write');
+          failAll(err);
+          return true;
+        }
+      }
+      while (flushWaiters.length > 0) {
+        flushWaiters.shift().resolve(0);
+      }
+      if (ending) {
+        finishClose();
+      } else {
+        const idx = activeWritablePipes.indexOf(pipe);
+        if (idx >= 0) activeWritablePipes.splice(idx, 1);
+      }
+      return progressed;
+    }
+
+    const pipe = {
+      _drain: drain,
+      _hasPending() { return !closed && (queue.length > 0 || ending); },
       write(chunk, enc, cb) {
         if (typeof enc === 'function') { cb = enc; enc = undefined; }
-        if (closed || fd < 0) { if (cb) cb(new Error('Stream closed')); return false; }
+        if (closed || fd < 0) {
+          const err = makeErrnoError('EPIPE', 'write');
+          if (cb) { cb(err); return false; }
+          throw err;
+        }
         const bytes = typeof chunk === 'string' ? BufferCtor.from(chunk, enc || 'utf8') : toUint8(chunk);
-        fdWriteFrom(fd, bytes, 0, bytes.byteLength);
-        if (cb) cb(null);
-        return true;
+        if (bytes.byteLength === 0) {
+          if (cb) cb(null);
+          return true;
+        }
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        queue.push({ bytes: copy, offset: 0, cb: typeof cb === 'function' ? cb : null });
+        drain();
+        return queue.length === 0;
+      },
+      flush() {
+        if (closed || fd < 0) return 0;
+        drain();
+        if (queue.length === 0) return 0;
+        return new Promise((resolve, reject) => flushWaiters.push({ resolve, reject }));
       },
       end(chunk, enc, cb) {
         if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
         else if (typeof enc === 'function') { cb = enc; enc = undefined; }
-        if (chunk !== undefined) this.write(chunk, enc);
-        if (!closed && fd >= 0) { fdClose(fd); closed = true; }
+        if (chunk !== undefined) {
+          try { this.write(chunk, enc); } catch {}
+        }
+        ending = true;
+        drain();
         if (cb) cb();
       },
-      destroy() { if (!closed && fd >= 0) { fdClose(fd); closed = true; } },
+      destroy() {
+        ending = true;
+        finishClose();
+        failAll(makeErrnoError('EPIPE', 'write'));
+      },
       on() { return this; },
     };
+    return pipe;
   }
 
   const SIGNAL_NUMBERS = {
@@ -1245,10 +1346,12 @@
     const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes) {
       let parsedHeaders = [];
       try { parsedHeaders = JSON.parse(headersJson || '[]'); } catch {}
+      const reqAbort = new globalThis.AbortController();
       const req = new HomeRequest(url, {
         method,
         headers: parsedHeaders,
         body: bodyBytes || null,
+        signal: reqAbort.signal,
       });
 
       function sendResponse(resp) {
@@ -1264,6 +1367,56 @@
           return;
         }
         if (resp._bodyStream) {
+          if (typeof httpStreamStart === 'function' && typeof resp._bodyStream.getReader === 'function') {
+            if (!httpStreamStart(reqId, status, hdrJson)) {
+              reqAbort.abort();
+              if (typeof resp._bodyStream.cancel === 'function') {
+                try { Promise.resolve(resp._bodyStream.cancel()).catch(() => {}); } catch {}
+              }
+              return;
+            }
+            const reader = resp._bodyStream.getReader();
+            let streamDone = false;
+            const streamEntry = {
+              reqId,
+              abort() {
+                if (streamDone) return;
+                streamDone = true;
+                reqAbort.abort();
+                try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+              },
+            };
+            activeHttpStreams.push(streamEntry);
+            const cleanup = () => {
+              streamDone = true;
+              const idx = activeHttpStreams.indexOf(streamEntry);
+              if (idx >= 0) activeHttpStreams.splice(idx, 1);
+            };
+            const pump = () => {
+              if (streamDone) return;
+              reader.read().then(({ done, value }) => {
+                if (streamDone) return;
+                if (done) {
+                  cleanup();
+                  httpStreamEnd(reqId);
+                  return;
+                }
+                const chunk = value instanceof Uint8Array ? value : toUint8(value);
+                if (chunk.byteLength > 0 && !httpStreamChunk(reqId, chunk)) {
+                  cleanup();
+                  reqAbort.abort();
+                  try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+                  return;
+                }
+                pump();
+              }, () => {
+                cleanup();
+                httpStreamEnd(reqId);
+              });
+            };
+            pump();
+            return;
+          }
           drainStreamToBytes(resp._bodyStream).then(
             bytes => httpFinish(reqId, status, hdrJson, bytes, null),
             () => httpFinish(reqId, 500, '[["content-type","text/plain"]]', encodeUtf8('Stream Error'), null)
@@ -1418,6 +1571,27 @@
         }
       }
       if (!p._ended && p._fd >= 0) hasActive = true;
+    }
+
+    // 3b. Active writable pipes (non-blocking EAGAIN drain)
+    for (let i = activeWritablePipes.length - 1; i >= 0; i--) {
+      const wp = activeWritablePipes[i];
+      if (wp._drain()) didWork = true;
+      if (wp._hasPending()) hasActive = true;
+    }
+
+    // 3c. Active streaming HTTP responses (detect client disconnect)
+    if (typeof httpStreamOpen === 'function') {
+      for (let i = activeHttpStreams.length - 1; i >= 0; i--) {
+        const st = activeHttpStreams[i];
+        if (!httpStreamOpen(st.reqId)) {
+          activeHttpStreams.splice(i, 1);
+          didWork = true;
+          st.abort();
+        } else {
+          hasActive = true;
+        }
+      }
     }
 
     // 4. Active async child processes
@@ -2500,7 +2674,9 @@
       let argv, opts;
       if (Array.isArray(cmdOrOpts)) { argv = cmdOrOpts; opts = maybeOpts || {}; }
       else { argv = cmdOrOpts.cmd; opts = cmdOrOpts; }
-      const rawStdin = opts.stdin;
+      const rawStdin = opts.stdin !== undefined ? opts.stdin : (Array.isArray(opts.stdio) ? opts.stdio[0] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));
+      const rawStdout = opts.stdout !== undefined ? opts.stdout : (Array.isArray(opts.stdio) ? opts.stdio[1] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));
+      const rawStderr = opts.stderr !== undefined ? opts.stderr : (Array.isArray(opts.stdio) ? opts.stdio[2] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));
       const isStdinData = rawStdin !== undefined && rawStdin !== null
         && rawStdin !== 'ignore' && rawStdin !== 'pipe' && rawStdin !== 'inherit' && rawStdin !== 'null'
         && (rawStdin instanceof Uint8Array || rawStdin instanceof ArrayBuffer || ArrayBuffer.isView(rawStdin)
@@ -2510,8 +2686,8 @@
         env: opts.env,
         detached: opts.detached,
         stdin: isStdinData ? 'pipe' : (rawStdin !== undefined && rawStdin !== null ? rawStdin : 'ignore'),
-        stdout: opts.stdout !== undefined ? opts.stdout : 'pipe',
-        stderr: opts.stderr !== undefined ? opts.stderr : 'inherit',
+        stdout: rawStdout !== undefined && rawStdout !== null ? rawStdout : 'pipe',
+        stderr: rawStderr !== undefined && rawStderr !== null ? rawStderr : 'inherit',
       });
 
       const stdoutStream = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
@@ -2602,6 +2778,129 @@
     }
     if (!bunApi.stdout) bunApi.stdout = process.stdout;
     if (!bunApi.stderr) bunApi.stderr = process.stderr;
+
+    // Native Bun.listen (TCP listener / port probe)
+    if (typeof tcpListenOpen === 'function' && (typeof bunApi.listen !== 'function' || fullAppMode)) {
+      bunApi.listen = function bunListen(opts) {
+        const hostname = (opts && opts.hostname) ? String(opts.hostname) : '0.0.0.0';
+        const port = (opts && opts.port !== undefined) ? Number(opts.port) : 0;
+        const opened = tcpListenOpen(hostname, port);
+        if (!opened) {
+          const err = new Error(`Failed to listen on ${hostname}:${port}`);
+          err.code = 'EADDRINUSE';
+          throw err;
+        }
+        let closed = false;
+        return {
+          hostname,
+          port: opened.port,
+          stop() {
+            if (!closed) {
+              closed = true;
+              tcpListenClose(opened.fd);
+            }
+          },
+          ref() {},
+          unref() {},
+        };
+      };
+    }
+
+    // Native Bun.which (PATH executable resolution)
+    if (typeof bunApi.which !== 'function' || fullAppMode) {
+      bunApi.which = function bunWhich(command, opts) {
+        const cmd = String(command || '');
+        if (!cmd) return null;
+        const pathMod = builtins['node:path'] || builtins.path;
+        const isExecFile = (p) => {
+          try {
+            const st = fs.statSync(p);
+            if (!st || !st.isFile()) return false;
+            return (st.mode & 0o111) !== 0;
+          } catch { return false; }
+        };
+        if (cmd.includes('/')) {
+          const base = (opts && opts.cwd) ? String(opts.cwd) : process.cwd();
+          const candidate = cmd.startsWith('/') ? cmd : (pathMod ? pathMod.resolve(base, cmd) : base + '/' + cmd);
+          return isExecFile(candidate) ? candidate : null;
+        }
+        const rawPath = (opts && typeof opts.PATH === 'string') ? opts.PATH : (process.env && process.env.PATH ? process.env.PATH : '');
+        const dirs = rawPath.split(':');
+        for (let i = 0; i < dirs.length; i++) {
+          const dir = dirs[i];
+          if (!dir) continue;
+          const candidate = dir.endsWith('/') ? (dir + cmd) : (dir + '/' + cmd);
+          if (isExecFile(candidate)) return candidate;
+        }
+        return null;
+      };
+    }
+
+    // Native Bun.secrets (macOS Keychain via `security -i` stdin / Linux Secret Service via `secret-tool`)
+    if (!bunApi.secrets) {
+      const secQuote = (s) => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '') + '"';
+      bunApi.secrets = {
+        async get(opts) {
+          const service = String((opts && opts.service) || '');
+          const name = String((opts && opts.name) || '');
+          if (!service || !name) return null;
+          if (process.platform === 'darwin') {
+            const p = bunApi.spawn(['/usr/bin/security', 'find-generic-password', '-s', service, '-a', name, '-w'], {
+              stdin: 'ignore', stdout: 'pipe', stderr: 'ignore',
+            });
+            const [out, code] = await Promise.all([new HomeResponse(p.stdout).text(), p.exited]);
+            return code === 0 ? out.replace(/\r?\n$/, '') : null;
+          }
+          const tool = bunApi.which('secret-tool');
+          if (!tool) return null;
+          const p = bunApi.spawn([tool, 'lookup', 'service', service, 'name', name], {
+            stdin: 'ignore', stdout: 'pipe', stderr: 'ignore',
+          });
+          const [out, code] = await Promise.all([new HomeResponse(p.stdout).text(), p.exited]);
+          return code === 0 ? out.replace(/\r?\n$/, '') : null;
+        },
+        async set(opts) {
+          const service = String((opts && opts.service) || '');
+          const name = String((opts && opts.name) || '');
+          const value = String((opts && opts.value) ?? '');
+          if (!service || !name) throw new TypeError('Bun.secrets.set requires service and name');
+          if (process.platform === 'darwin') {
+            // Pass command over stdin to `security -i` so the secret never appears in argv/ps.
+            const script = `add-generic-password -U -s ${secQuote(service)} -a ${secQuote(name)} -w ${secQuote(value)}\n`;
+            const p = bunApi.spawn(['/usr/bin/security', '-i'], {
+              stdin: encodeUtf8(script), stdout: 'ignore', stderr: 'pipe',
+            });
+            const [err, code] = await Promise.all([new HomeResponse(p.stderr).text(), p.exited]);
+            if (code !== 0) throw new Error(err.trim() || 'Failed to store secret in macOS Keychain');
+            return;
+          }
+          const tool = bunApi.which('secret-tool');
+          if (!tool) throw new Error('secret-tool (libsecret) is required to store secrets on Linux');
+          const p = bunApi.spawn([tool, 'store', `--label=${service}`, 'service', service, 'name', name], {
+            stdin: encodeUtf8(value), stdout: 'ignore', stderr: 'pipe',
+          });
+          const [err, code] = await Promise.all([new HomeResponse(p.stderr).text(), p.exited]);
+          if (code !== 0) throw new Error(err.trim() || 'Failed to store secret via secret-tool');
+        },
+        async delete(opts) {
+          const service = String((opts && opts.service) || '');
+          const name = String((opts && opts.name) || '');
+          if (!service || !name) return false;
+          if (process.platform === 'darwin') {
+            const p = bunApi.spawn(['/usr/bin/security', 'delete-generic-password', '-s', service, '-a', name], {
+              stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
+            });
+            return (await p.exited) === 0;
+          }
+          const tool = bunApi.which('secret-tool');
+          if (!tool) return false;
+          const p = bunApi.spawn([tool, 'clear', 'service', service, 'name', name], {
+            stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
+          });
+          return (await p.exited) === 0;
+        },
+      };
+    }
   }
 
   // -------------------------------------------------------------------------

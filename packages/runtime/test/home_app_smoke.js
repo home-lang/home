@@ -226,6 +226,19 @@
             return Response.json({ field: fd.get('name'), fileName: file?.name ?? '', fileText });
           });
         }
+        if (u.pathname === '/stream') {
+          const enc = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(enc.encode('chunk-1\n'));
+              setTimeout(() => {
+                controller.enqueue(enc.encode('chunk-2\n'));
+                controller.close();
+              }, 25);
+            },
+          });
+          return new Response(stream, { headers: { 'content-type': 'application/x-ndjson' } });
+        }
         return new Response('target');
       },
     });
@@ -237,6 +250,28 @@
       const rawGzBuf = new Uint8Array(await rawGz.arrayBuffer());
       assert(rawGz.headers.get('content-encoding') === 'gzip', 'fetch decompress:false header');
       assert(new TextDecoder().decode(Bun.gunzipSync(rawGzBuf)) === 'compressed-body', 'fetch decompress:false raw bytes');
+      const streamedRes = await fetch(`http://127.0.0.1:${redirServer.port}/stream`);
+      assert(streamedRes.ok && (await streamedRes.text()) === 'chunk-1\nchunk-2\n', 'HTTP/1.1 chunked ReadableStream response');
+
+      // 12. Bun.listen, Bun.which, Bun.secrets surface, Bun.spawn stdio array + large pipe write + flush
+      const listener = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+      assert(typeof listener.port === 'number' && listener.port > 0, 'Bun.listen port');
+      listener.stop();
+      const foundBin = Bun.which(isWin ? 'cmd.exe' : 'sh');
+      assert(typeof foundBin === 'string' && foundBin.length > 0, 'Bun.which');
+      assert(Bun.secrets && typeof Bun.secrets.get === 'function' && typeof Bun.secrets.set === 'function' && typeof Bun.secrets.delete === 'function', 'Bun.secrets API');
+      const stdioProc = Bun.spawn(bunEchoCmd, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const stdioOut = (await new Response(stdioProc.stdout).text()).trim();
+      assert(stdioOut === 'bun-stream-ok' && (await stdioProc.exited) === 0, 'Bun.spawn stdio array');
+      if (!isWin) {
+        const bigPayload = Buffer.from('A'.repeat(140 * 1024) + '\n', 'utf8');
+        const catProc = Bun.spawn(['/bin/cat'], { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' });
+        catProc.stdin.write(bigPayload);
+        await catProc.stdin.flush();
+        catProc.stdin.end();
+        const echoed = await new Response(catProc.stdout).bytes();
+        assert((await catProc.exited) === 0 && echoed.byteLength === bigPayload.byteLength, `large pipe write got ${echoed.byteLength} expected ${bigPayload.byteLength}`);
+      }
       const fd = new FormData();
       fd.set('name', 'postline-form');
       fd.append('file', new File([Buffer.from('pixel-bytes')], 'pixel.png', { type: 'image/png' }));

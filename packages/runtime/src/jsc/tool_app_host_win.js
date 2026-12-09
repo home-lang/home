@@ -16,7 +16,16 @@
   const winKillPid = globalThis.__win_kill_pid;
   const winHttpServe = globalThis.__win_http_serve;
   const winHttpFinish = globalThis.__win_http_finish;
+  const winHttpStreamStart = globalThis.__win_http_stream_start;
+  const winHttpStreamChunk = globalThis.__win_http_stream_chunk;
+  const winHttpStreamEnd = globalThis.__win_http_stream_end;
+  const winHttpStreamOpen = globalThis.__win_http_stream_open;
   const winHttpStop = globalThis.__win_http_stop;
+  const winListenOpen = globalThis.__win_listen_open;
+  const winListenClose = globalThis.__win_listen_close;
+  const winSecretGet = globalThis.__win_secret_get;
+  const winSecretSet = globalThis.__win_secret_set;
+  const winSecretDelete = globalThis.__win_secret_delete;
   const winFetchStart = globalThis.__win_fetch_start;
   const winFetchPoll = globalThis.__win_fetch_poll;
   const winFsStat = globalThis.__win_fs_stat;
@@ -62,7 +71,10 @@
 
   const cleanupKeys = [
     '__win_now_ms', '__win_write_std', '__win_exit', '__win_cwd', '__win_chdir',
-    '__win_os_info', '__win_kill_pid', '__win_http_serve', '__win_http_finish', '__win_http_stop',
+    '__win_os_info', '__win_kill_pid', '__win_http_serve', '__win_http_finish',
+    '__win_http_stream_start', '__win_http_stream_chunk', '__win_http_stream_end', '__win_http_stream_open',
+    '__win_http_stop', '__win_listen_open', '__win_listen_close',
+    '__win_secret_get', '__win_secret_set', '__win_secret_delete',
     '__win_fetch_start', '__win_fetch_poll', '__win_fs_stat', '__win_fs_readdir', '__win_fs_read_file',
     '__win_fs_write_file', '__win_fs_mkdir', '__win_fs_unlink', '__win_fs_rmdir', '__win_fs_rename',
     '__win_fs_copy', '__win_fs_realpath', '__win_fs_statfs', '__win_fs_open', '__win_fs_pread',
@@ -1818,7 +1830,9 @@
   function bunSpawn(cmd, opts = {}) {
     const argv = Array.isArray(cmd) ? cmd.map(String) : [String(cmd)];
     const normMode = m => (m === 'inherit' || m === 'ignore' || m === 'pipe') ? m : 'pipe';
-    const rawStdin = opts.stdin;
+    const rawStdin = opts.stdin !== undefined ? opts.stdin : (Array.isArray(opts.stdio) ? opts.stdio[0] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));
+    const rawStdout = opts.stdout !== undefined ? opts.stdout : (Array.isArray(opts.stdio) ? opts.stdio[1] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));
+    const rawStderr = opts.stderr !== undefined ? opts.stderr : (Array.isArray(opts.stdio) ? opts.stdio[2] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));
     const isStdinData = rawStdin !== undefined && rawStdin !== null
       && rawStdin !== 'ignore' && rawStdin !== 'pipe' && rawStdin !== 'inherit' && rawStdin !== 'null'
       && (rawStdin instanceof Uint8Array || rawStdin instanceof ArrayBuffer || ArrayBuffer.isView(rawStdin)
@@ -1826,8 +1840,8 @@
     const spawnOpts = {
       cwd: opts.cwd || '',
       stdin: isStdinData ? 'pipe' : (rawStdin ? normMode(rawStdin) : 'ignore'),
-      stdout: opts.stdout ? normMode(opts.stdout) : 'pipe',
-      stderr: opts.stderr ? normMode(opts.stderr) : 'pipe',
+      stdout: rawStdout ? normMode(rawStdout) : 'pipe',
+      stderr: rawStderr ? normMode(rawStderr) : 'pipe',
       detached: Boolean(opts.detached),
       windowsHide: opts.windowsHide !== false,
       env: opts.env || null,
@@ -2107,8 +2121,10 @@
   cpMod.default = cpMod;
 
   // -------------------------------------------------------------------------
-  // Bun.serve (HTTP/1.1 server over Winsock2)
+  // Bun.serve (HTTP/1.1 server over Winsock2 with chunked streaming)
   // -------------------------------------------------------------------------
+  const activeHttpStreams = new Set();
+
   function bunServe(options = {}) {
     const hostname = options.hostname || '127.0.0.1';
     const port = options.port !== undefined ? Number(options.port) : 3000;
@@ -2118,16 +2134,57 @@
     const actualPort = winHttpServe(hostname, port, (reqId, method, url, headersJson, bodyU8) => {
       let hdrPairs = [];
       try { hdrPairs = JSON.parse(headersJson); } catch {}
-      const req = new HomeRequest(url, { method, headers: hdrPairs, body: bodyU8 });
+      const reqAbort = new globalThis.AbortController();
+      const req = new HomeRequest(url, { method, headers: hdrPairs, body: bodyU8, signal: reqAbort.signal });
       Promise.resolve().then(() => handler(req)).then(async resp => {
         const r = resp instanceof HomeResponse ? resp : new HomeResponse(resp);
         const pairs = r.headers.toPairs();
+        const hdrJson = JSON.stringify(pairs);
         if (r._filePath) {
-          winHttpFinish(reqId, r.status, JSON.stringify(pairs), null, r._filePath);
-        } else {
-          const bytes = await collectBodyBytes(r._body);
-          winHttpFinish(reqId, r.status, JSON.stringify(pairs), bytes, null);
+          winHttpFinish(reqId, r.status, hdrJson, null, r._filePath);
+          return;
         }
+        if (r._body && typeof r._body.getReader === 'function' && typeof winHttpStreamStart === 'function') {
+          if (!winHttpStreamStart(reqId, r.status, hdrJson)) {
+            reqAbort.abort();
+            if (typeof r._body.cancel === 'function') {
+              try { Promise.resolve(r._body.cancel()).catch(() => {}); } catch {}
+            }
+            return;
+          }
+          const reader = r._body.getReader();
+          let streamDone = false;
+          const entry = {
+            reqId,
+            abort() {
+              if (streamDone) return;
+              streamDone = true;
+              reqAbort.abort();
+              try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+            },
+          };
+          activeHttpStreams.add(entry);
+          const cleanup = () => { streamDone = true; activeHttpStreams.delete(entry); };
+          const pump = () => {
+            if (streamDone) return;
+            reader.read().then(({ done, value }) => {
+              if (streamDone) return;
+              if (done) { cleanup(); winHttpStreamEnd(reqId); return; }
+              const chunk = value instanceof Uint8Array ? value : toUint8(value);
+              if (chunk.byteLength > 0 && !winHttpStreamChunk(reqId, chunk)) {
+                cleanup();
+                reqAbort.abort();
+                try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+                return;
+              }
+              pump();
+            }, () => { cleanup(); winHttpStreamEnd(reqId); });
+          };
+          pump();
+          return;
+        }
+        const bytes = await collectBodyBytes(r._body);
+        winHttpFinish(reqId, r.status, hdrJson, bytes, null);
       }).catch(err => {
         const msg = encodeUtf8(err && err.message ? err.message : 'Internal Server Error');
         winHttpFinish(reqId, 500, JSON.stringify([['content-type', 'text/plain; charset=utf-8']]), msg, null);
@@ -2544,7 +2601,7 @@
 
   const BunObj = {
     version: '1.3.0-home',
-    revision: 'home-app-0.3.0',
+    revision: 'home-app-0.3.5',
     env: envObj,
     argv: parsedArgv,
     main: parsedArgv[1] || parsedArgv[0] || '',
@@ -2598,6 +2655,48 @@
       if (!r.success) return null;
       const first = r.stdout.toString('utf8').split(/\r?\n/)[0];
       return first ? first.trim() : null;
+    },
+    listen(opts) {
+      const hostname = (opts && opts.hostname) ? String(opts.hostname) : '0.0.0.0';
+      const port = (opts && opts.port !== undefined) ? Number(opts.port) : 0;
+      const opened = typeof winListenOpen === 'function' ? winListenOpen(hostname, port) : null;
+      if (!opened) throw makeErrnoError('EADDRINUSE', 'listen', `${hostname}:${port}`);
+      let closed = false;
+      return {
+        hostname,
+        port: opened.port,
+        stop() {
+          if (!closed) {
+            closed = true;
+            winListenClose(opened.sock);
+          }
+        },
+        ref() {},
+        unref() {},
+      };
+    },
+    secrets: {
+      async get(opts) {
+        const service = String((opts && opts.service) || '');
+        const name = String((opts && opts.name) || '');
+        if (!service || !name || typeof winSecretGet !== 'function') return null;
+        return winSecretGet(service, name);
+      },
+      async set(opts) {
+        const service = String((opts && opts.service) || '');
+        const name = String((opts && opts.name) || '');
+        const value = String((opts && opts.value) ?? '');
+        if (!service || !name) throw new TypeError('Bun.secrets.set requires service and name');
+        if (typeof winSecretSet !== 'function' || !winSecretSet(service, name, value)) {
+          throw new Error('Failed to store secret in Windows Credential Manager');
+        }
+      },
+      async delete(opts) {
+        const service = String((opts && opts.service) || '');
+        const name = String((opts && opts.name) || '');
+        if (!service || !name || typeof winSecretDelete !== 'function') return false;
+        return Boolean(winSecretDelete(service, name));
+      },
     },
   };
   globalThis.Bun = BunObj;
@@ -2988,6 +3087,17 @@
       }
     }
 
+    // 2b. Poll active streaming HTTP responses for client disconnect
+    if (activeHttpStreams.size > 0 && typeof winHttpStreamOpen === 'function') {
+      for (const st of Array.from(activeHttpStreams)) {
+        if (!winHttpStreamOpen(st.reqId)) {
+          activeHttpStreams.delete(st);
+          didWork = true;
+          st.abort();
+        }
+      }
+    }
+
     // 3. Fire due timers
     const now = winNowMs();
     let nextDue = Infinity;
@@ -3012,7 +3122,7 @@
     for (const p of activeProcs) {
       if (p.refed !== false) { hasRefProc = true; break; }
     }
-    if (hasRefProc || activeFetches.size > 0) return 10;
+    if (hasRefProc || activeFetches.size > 0 || activeHttpStreams.size > 0) return 10;
     if (hasRefTimer && nextDue < Infinity) return Math.max(1, Math.min(250, nextDue - winNowMs()));
     return -1;
   });

@@ -23,11 +23,13 @@ const build_options = @import("build_options");
 const app_runtime = @import("tool_app_runtime");
 
 const g_io = std.Io.Threaded.global_single_threaded.io();
-const HOME_VERSION = "0.3.4";
+const HOME_VERSION = "0.3.5";
 
 const TRAILER_MAGIC_HOME = "HOMEAPP1";
+const TRAILER_MAGIC_HOME_GZ = "HOMEAPP2";
 const TRAILER_MAGIC_ZIGJS = "ZIGJSAPP";
 const TRAILER_SIZE: usize = 8 + 8 + 4; // [u64 payload_len][u32 crc32][8-byte magic]
+const MAX_BUNDLE_UNCOMPRESSED: usize = 128 * 1024 * 1024;
 
 const _darwin_exe = if (builtin.os.tag == .macos) struct {
     extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
@@ -42,7 +44,7 @@ fn usage() noreturn {
         "usage:\n" ++
             "  home-app run <script.js> [args...]\n" ++
             "  home-app eval <js> [--print]\n" ++
-            "  home-app compile <bundle.js> -o <outfile> [--windows-gui]\n" ++
+            "  home-app compile <bundle.js> -o <outfile> [--windows-gui] [--compress]\n" ++
             "  home-app patch-gui <exe-path>\n" ++
             "  home-app --version\n",
         .{},
@@ -107,7 +109,8 @@ fn tryReadEmbeddedBundle(allocator: std.mem.Allocator, exe_path: []const u8) ?[]
     if (tn != TRAILER_SIZE) return null;
 
     const magic = trailer[12..20];
-    if (!std.mem.eql(u8, magic, TRAILER_MAGIC_HOME) and !std.mem.eql(u8, magic, TRAILER_MAGIC_ZIGJS)) {
+    const is_gz = std.mem.eql(u8, magic, TRAILER_MAGIC_HOME_GZ);
+    if (!is_gz and !std.mem.eql(u8, magic, TRAILER_MAGIC_HOME) and !std.mem.eql(u8, magic, TRAILER_MAGIC_ZIGJS)) {
         return null;
     }
     const payload_len = std.mem.readInt(u64, trailer[0..8], .little);
@@ -117,13 +120,25 @@ fn tryReadEmbeddedBundle(allocator: std.mem.Allocator, exe_path: []const u8) ?[]
     }
 
     const payload = allocator.alloc(u8, @intCast(payload_len)) catch return null;
-    errdefer allocator.free(payload);
     const start_off = file_size - TRAILER_SIZE - payload_len;
-    const pn = file.readPositionalAll(g_io, payload, start_off) catch return null;
-    if (pn != payload.len) return null;
+    const pn = file.readPositionalAll(g_io, payload, start_off) catch {
+        allocator.free(payload);
+        return null;
+    };
+    if (pn != payload.len) {
+        allocator.free(payload);
+        return null;
+    }
 
     const actual_crc = std.hash.Crc32.hash(payload);
-    if (actual_crc != expected_crc) return null;
+    if (actual_crc != expected_crc) {
+        allocator.free(payload);
+        return null;
+    }
+    if (is_gz) {
+        defer allocator.free(payload);
+        return app_runtime.gzip.decompressBounded(allocator, payload, MAX_BUNDLE_UNCOMPRESSED) catch return null;
+    }
     return payload;
 }
 
@@ -152,6 +167,7 @@ fn compileStandalone(
     bundle_path: []const u8,
     outfile: []const u8,
     windows_gui: bool,
+    compress: bool,
 ) !void {
     const exe_bytes = try readFileAll(allocator, exe_path);
     defer allocator.free(exe_bytes);
@@ -160,7 +176,10 @@ fn compileStandalone(
     var base_len = exe_bytes.len;
     if (base_len >= TRAILER_SIZE) {
         const tail = exe_bytes[base_len - TRAILER_SIZE ..];
-        if (std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_HOME) or std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_ZIGJS)) {
+        if (std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_HOME) or
+            std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_HOME_GZ) or
+            std.mem.eql(u8, tail[12..20], TRAILER_MAGIC_ZIGJS))
+        {
             const prev_len = std.mem.readInt(u64, tail[0..8], .little);
             if (prev_len <= base_len - TRAILER_SIZE) {
                 base_len = @intCast(base_len - TRAILER_SIZE - prev_len);
@@ -172,15 +191,23 @@ fn compileStandalone(
         _ = patchPeSubsystemGui(exe_bytes[0..base_len]);
     }
 
-    const bundle_bytes = try readFileAll(allocator, bundle_path);
-    defer allocator.free(bundle_bytes);
-    if (bundle_bytes.len == 0) return error.EmptyBundle;
+    const raw_bundle = try readFileAll(allocator, bundle_path);
+    defer allocator.free(raw_bundle);
+    if (raw_bundle.len == 0) return error.EmptyBundle;
 
-    const crc = std.hash.Crc32.hash(bundle_bytes);
+    var compressed_bundle: ?[]u8 = null;
+    defer if (compressed_bundle) |cb| allocator.free(cb);
+
+    const payload: []const u8 = if (compress) blk: {
+        compressed_bundle = try app_runtime.gzip.compressBounded(allocator, raw_bundle, MAX_BUNDLE_UNCOMPRESSED);
+        break :blk compressed_bundle.?;
+    } else raw_bundle;
+
+    const crc = std.hash.Crc32.hash(payload);
     var trailer: [TRAILER_SIZE]u8 = undefined;
-    std.mem.writeInt(u64, trailer[0..8], @intCast(bundle_bytes.len), .little);
+    std.mem.writeInt(u64, trailer[0..8], @intCast(payload.len), .little);
     std.mem.writeInt(u32, trailer[8..12], crc, .little);
-    @memcpy(trailer[12..20], TRAILER_MAGIC_HOME);
+    @memcpy(trailer[12..20], if (compress) TRAILER_MAGIC_HOME_GZ else TRAILER_MAGIC_HOME);
 
     if (std.fs.path.dirname(outfile)) |parent| {
         if (parent.len > 0) std.Io.Dir.cwd().createDirPath(g_io, parent) catch {};
@@ -193,7 +220,7 @@ fn compileStandalone(
     defer out_file.close(g_io);
 
     try out_file.writeStreamingAll(g_io, exe_bytes[0..base_len]);
-    try out_file.writeStreamingAll(g_io, bundle_bytes);
+    try out_file.writeStreamingAll(g_io, payload);
     try out_file.writeStreamingAll(g_io, &trailer);
 }
 
@@ -471,6 +498,7 @@ pub fn main(init: std.process.Init) !void {
         const bundle_path = raw_args.items[2];
         var outfile: ?[]const u8 = null;
         var windows_gui = false;
+        var compress = false;
         var i: usize = 3;
         while (i < raw_args.items.len) : (i += 1) {
             if ((std.mem.eql(u8, raw_args.items[i], "-o") or std.mem.eql(u8, raw_args.items[i], "--outfile")) and i + 1 < raw_args.items.len) {
@@ -478,10 +506,12 @@ pub fn main(init: std.process.Init) !void {
                 i += 1;
             } else if (std.mem.eql(u8, raw_args.items[i], "--windows-gui")) {
                 windows_gui = true;
+            } else if (std.mem.eql(u8, raw_args.items[i], "--compress") or std.mem.eql(u8, raw_args.items[i], "-z")) {
+                compress = true;
             }
         }
         const out_path = outfile orelse usage();
-        try compileStandalone(allocator, exe_path, bundle_path, out_path, windows_gui);
+        try compileStandalone(allocator, exe_path, bundle_path, out_path, windows_gui, compress);
         return;
     }
 

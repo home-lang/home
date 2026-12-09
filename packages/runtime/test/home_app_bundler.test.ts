@@ -53,6 +53,13 @@ describe('home-app-bundler', () => {
       writeStandaloneHomeApp(out1, 'console.log(2)', out2)
       const b2 = readFileSync(out2)
       expect(b2.length).toBe(pe.length + 14 + HOME_APP_TRAILER_SIZE)
+
+      const out3 = join(dir, 'out3.exe')
+      const largePayload = 'console.log("' + 'x'.repeat(20_000) + '");'
+      writeStandaloneHomeApp(out2, largePayload, out3, { compress: true })
+      const b3 = readFileSync(out3)
+      expect(b3.subarray(b3.length - 8).toString('ascii')).toBe('HOMEAPP2')
+      expect(b3.length).toBeLessThan(pe.length + 512)
     }
     finally {
       rmSync(dir, { recursive: true, force: true })

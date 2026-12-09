@@ -320,6 +320,7 @@ const HttpConnState = enum {
     free,
     reading,
     waiting_js,
+    streaming,
 };
 
 const HttpConn = struct {
@@ -693,7 +694,13 @@ pub const Host = struct {
         // HTTP server
         callback.registerCallback(self.ctx, global, "__home_app_http_serve", httpServeNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_finish", httpFinishNative);
+        callback.registerCallback(self.ctx, global, "__home_app_http_stream_start", httpStreamStartNative);
+        callback.registerCallback(self.ctx, global, "__home_app_http_stream_chunk", httpStreamChunkNative);
+        callback.registerCallback(self.ctx, global, "__home_app_http_stream_end", httpStreamEndNative);
+        callback.registerCallback(self.ctx, global, "__home_app_http_stream_open", httpStreamOpenNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_stop", httpStopNative);
+        callback.registerCallback(self.ctx, global, "__home_app_listen_open", tcpListenOpenNative);
+        callback.registerCallback(self.ctx, global, "__home_app_listen_close", tcpListenCloseNative);
 
         // Native non-blocking TLS fetch
         callback.registerCallback(self.ctx, global, "__home_app_fetch_start", fetchStartNative);
@@ -1055,7 +1062,7 @@ pub const Host = struct {
                 nfds += 1;
             }
             for (&self.conns) |*conn| {
-                if (conn.state == .reading and conn.fd >= 0) {
+                if ((conn.state == .reading or conn.state == .streaming) and conn.fd >= 0) {
                     pfds[nfds] = .{ .fd = conn.fd, .events = c.POLL.IN, .revents = 0 };
                     nfds += 1;
                 }
@@ -1281,6 +1288,220 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
 
     host.gc_work_ops +|= 1;
     return api.JSValueMakeBoolean(cx, true);
+}
+
+fn httpStreamStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeBoolean(cx, false);
+    if (argc < 3) return api.JSValueMakeBoolean(cx, false);
+
+    const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    var target: ?*HttpConn = null;
+    for (&host.conns) |*conn| {
+        if (conn.state == .waiting_js and conn.req_id == req_id) {
+            target = conn;
+            break;
+        }
+    }
+    const conn = target orelse return api.JSValueMakeBoolean(cx, false);
+    if (conn.fd < 0) {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    }
+
+    const status_f = api.JSValueToNumber(cx, argv[1], null);
+    const status: u16 = if (std.math.isFinite(status_f) and status_f >= 100 and status_f <= 599) @intFromFloat(status_f) else 200;
+    const headers_json = valueToUtf8(host.allocator, cx, argv[2]) orelse {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    };
+    defer host.allocator.free(headers_json);
+
+    var hdr_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer hdr_buf.deinit(host.allocator);
+    const status_line = std.fmt.allocPrint(host.allocator, "HTTP/1.1 {d} {s}\r\n", .{ status, statusReason(status) }) catch {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    };
+    defer host.allocator.free(status_line);
+    hdr_buf.appendSlice(host.allocator, status_line) catch {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    };
+
+    var has_connection = false;
+    var arena_state = std.heap.ArenaAllocator.init(host.allocator);
+    defer arena_state.deinit();
+    if (std.json.parseFromSlice(std.json.Value, arena_state.allocator(), headers_json, .{})) |parsed| {
+        if (parsed.value == .array) {
+            for (parsed.value.array.items) |pair| {
+                if (pair != .array or pair.array.items.len < 2) continue;
+                const k = if (pair.array.items[0] == .string) pair.array.items[0].string else continue;
+                const v = if (pair.array.items[1] == .string) pair.array.items[1].string else continue;
+                if (std.ascii.eqlIgnoreCase(k, "transfer-encoding") or std.ascii.eqlIgnoreCase(k, "content-length")) continue;
+                if (std.ascii.eqlIgnoreCase(k, "connection")) has_connection = true;
+                hdr_buf.appendSlice(host.allocator, k) catch continue;
+                hdr_buf.appendSlice(host.allocator, ": ") catch continue;
+                hdr_buf.appendSlice(host.allocator, v) catch continue;
+                hdr_buf.appendSlice(host.allocator, "\r\n") catch continue;
+            }
+        }
+    } else |_| {}
+
+    hdr_buf.appendSlice(host.allocator, "Transfer-Encoding: chunked\r\n") catch {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    };
+    if (!has_connection) {
+        hdr_buf.appendSlice(host.allocator, "Connection: close\r\n") catch {
+            conn.reset(host.allocator);
+            return api.JSValueMakeBoolean(cx, false);
+        };
+    }
+    hdr_buf.appendSlice(host.allocator, "\r\n") catch {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    };
+
+    if (!writeAllFd(conn.fd, hdr_buf.items)) {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    }
+    if (conn.is_head) {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    }
+    conn.state = .streaming;
+    conn.last_activity_ms = nowMs();
+    host.gc_work_ops +|= 1;
+    return api.JSValueMakeBoolean(cx, true);
+}
+
+fn httpStreamChunkNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeBoolean(cx, false);
+    if (argc < 2) return api.JSValueMakeBoolean(cx, false);
+
+    const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    var target: ?*HttpConn = null;
+    for (&host.conns) |*conn| {
+        if (conn.state == .streaming and conn.req_id == req_id) {
+            target = conn;
+            break;
+        }
+    }
+    const conn = target orelse return api.JSValueMakeBoolean(cx, false);
+    if (conn.fd < 0) {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    }
+    const slice = getTypedArraySlice(cx, argv[1]) orelse return api.JSValueMakeBoolean(cx, true);
+    if (slice.len == 0) return api.JSValueMakeBoolean(cx, true);
+
+    var len_buf: [24]u8 = undefined;
+    const len_hdr = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{slice.len}) catch return api.JSValueMakeBoolean(cx, false);
+    if (!writeAllFd(conn.fd, len_hdr) or !writeAllFd(conn.fd, slice) or !writeAllFd(conn.fd, "\r\n")) {
+        conn.reset(host.allocator);
+        return api.JSValueMakeBoolean(cx, false);
+    }
+    conn.last_activity_ms = nowMs();
+    return api.JSValueMakeBoolean(cx, true);
+}
+
+fn httpStreamEndNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeBoolean(cx, false);
+    if (argc < 1) return api.JSValueMakeBoolean(cx, false);
+
+    const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    for (&host.conns) |*conn| {
+        if (conn.state == .streaming and conn.req_id == req_id) {
+            if (conn.fd >= 0) _ = writeAllFd(conn.fd, "0\r\n\r\n");
+            conn.reset(host.allocator);
+            host.gc_work_ops +|= 1;
+            return api.JSValueMakeBoolean(cx, true);
+        }
+    }
+    return api.JSValueMakeBoolean(cx, false);
+}
+
+fn httpStreamOpenNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeBoolean(cx, false);
+    if (argc < 1) return api.JSValueMakeBoolean(cx, false);
+
+    const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    for (&host.conns) |*conn| {
+        if ((conn.state == .streaming or conn.state == .waiting_js) and conn.req_id == req_id) {
+            if (conn.fd < 0) {
+                conn.reset(host.allocator);
+                return api.JSValueMakeBoolean(cx, false);
+            }
+            var pfd = c.pollfd{ .fd = conn.fd, .events = c.POLL.IN, .revents = 0 };
+            const prc = c.poll(@ptrCast(&pfd), 1, 0);
+            if (prc > 0) {
+                if ((pfd.revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL)) != 0) {
+                    conn.reset(host.allocator);
+                    return api.JSValueMakeBoolean(cx, false);
+                }
+                if ((pfd.revents & c.POLL.IN) != 0) {
+                    var peek_byte: [1]u8 = undefined;
+                    const rn = c.recv(conn.fd, &peek_byte, 1, c.MSG.PEEK);
+                    if (rn == 0) {
+                        conn.reset(host.allocator);
+                        return api.JSValueMakeBoolean(cx, false);
+                    }
+                }
+            }
+            return api.JSValueMakeBoolean(cx, true);
+        }
+    }
+    return api.JSValueMakeBoolean(cx, false);
+}
+
+fn tcpListenOpenNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 2) return api.JSValueMakeNull(cx);
+    const allocator = std.heap.smp_allocator;
+    const hostname = valueToUtf8(allocator, cx, argv[0]) orelse return api.JSValueMakeNull(cx);
+    defer allocator.free(hostname);
+    const port_num = api.JSValueToNumber(cx, argv[1], null);
+    const port: u16 = if (std.math.isFinite(port_num) and port_num >= 0 and port_num <= 65535) @intFromFloat(port_num) else 0;
+
+    const fd = socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return api.JSValueMakeNull(cx);
+    const one: c_int = 1;
+    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+    var addr = c.sockaddr.in{
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = parseHostV4(hostname),
+    };
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0 or c.listen(fd, 16) != 0) {
+        _ = c.close(fd);
+        return api.JSValueMakeNull(cx);
+    }
+    setNonBlocking(fd);
+    var bound_addr: c.sockaddr.in = undefined;
+    var bound_len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    var actual_port: u16 = port;
+    if (c.getsockname(fd, @ptrCast(&bound_addr), &bound_len) == 0) {
+        actual_port = std.mem.bigToNative(u16, bound_addr.port);
+    }
+    const obj = api.JSObjectMake(cx, null, null) orelse {
+        _ = c.close(fd);
+        return api.JSValueMakeNull(cx);
+    };
+    setObjProp(cx, obj, "fd", api.JSValueMakeNumber(cx, @floatFromInt(fd)));
+    setObjProp(cx, obj, "port", api.JSValueMakeNumber(cx, @floatFromInt(actual_port)));
+    return @ptrCast(obj);
+}
+
+fn tcpListenCloseNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeUndefined(cx);
+    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    if (fd >= 0) _ = c.close(fd);
+    return api.JSValueMakeUndefined(cx);
 }
 
 fn httpStopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
@@ -1786,7 +2007,10 @@ fn fdWriteFromNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
     if (off >= slice.len or len == 0) return api.JSValueMakeNumber(cx, 0);
     const to_write = @min(len, slice.len - off);
     const n = c.write(fd, slice.ptr + off, to_write);
-    return api.JSValueMakeNumber(cx, @floatFromInt(n));
+    if (n >= 0) return api.JSValueMakeNumber(cx, @floatFromInt(n));
+    const err = std.posix.errno(n);
+    if (err == .AGAIN or err == .INTR) return api.JSValueMakeNumber(cx, -1);
+    return api.JSValueMakeNumber(cx, -2);
 }
 
 fn fdCloseNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {

@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import process from 'node:process'
+import { gzipSync } from 'node:zlib'
 
 export type HomeAppTarget = 'darwin-arm64' | 'linux-x64' | 'windows-x64'
 
@@ -25,6 +26,7 @@ export interface HomeAppAsset {
 }
 
 export const HOME_APP_TRAILER_MAGIC = Buffer.from('HOMEAPP1', 'ascii')
+export const HOME_APP_TRAILER_MAGIC_GZ = Buffer.from('HOMEAPP2', 'ascii')
 export const HOME_APP_TRAILER_SIZE = 20 // [u64 len][u32 crc32][8-byte magic]
 
 export const HOME_APP_BUILTIN_FILTER = /^(?:node:|bun$|bun:|fs$|fs\/promises$|path$|path\/posix$|path\/win32$|os$|process$|crypto$|child_process$|events$|url$|util$|util\/types$|stream$|stream\/consumers$|stream\/promises$|zlib$|tty$|readline$|buffer$|http$|https$|http2$|net$|tls$|dns$|dns\/promises$|dgram$|cluster$|assert$|assert\/strict$|querystring$|string_decoder$|timers$|timers\/promises$|async_hooks$|module$|perf_hooks$|worker_threads$|diagnostics_channel$|v8$|vm$|inspector$|punycode$|constants$)/
@@ -364,12 +366,16 @@ export function writeStandaloneHomeApp(
   runtimeBinaryPath: string,
   bundleJs: string | Uint8Array,
   outputPath: string,
-  options: { windowsGui?: boolean } = {},
+  options: { windowsGui?: boolean, compress?: boolean } = {},
 ): void {
   let runtime = Buffer.from(fs.readFileSync(runtimeBinaryPath))
   if (runtime.length >= HOME_APP_TRAILER_SIZE) {
     const tailMagic = runtime.subarray(runtime.length - 8)
-    if (tailMagic.equals(HOME_APP_TRAILER_MAGIC) || tailMagic.toString('ascii') === 'ZIGJSAPP') {
+    if (
+      tailMagic.equals(HOME_APP_TRAILER_MAGIC)
+      || tailMagic.equals(HOME_APP_TRAILER_MAGIC_GZ)
+      || tailMagic.toString('ascii') === 'ZIGJSAPP'
+    ) {
       const prevLen = Number(runtime.readBigUInt64LE(runtime.length - HOME_APP_TRAILER_SIZE))
       if (prevLen >= 0 && prevLen + HOME_APP_TRAILER_SIZE <= runtime.length) {
         runtime = runtime.subarray(0, runtime.length - HOME_APP_TRAILER_SIZE - prevLen)
@@ -377,11 +383,13 @@ export function writeStandaloneHomeApp(
     }
   }
   if (options.windowsGui) patchPeSubsystemGui(runtime)
-  const payload = typeof bundleJs === 'string' ? Buffer.from(bundleJs, 'utf8') : Buffer.from(bundleJs)
+  const rawPayload = typeof bundleJs === 'string' ? Buffer.from(bundleJs, 'utf8') : Buffer.from(bundleJs)
+  const compress = Boolean(options.compress)
+  const payload = compress ? Buffer.from(gzipSync(rawPayload, { level: 9 })) : rawPayload
   const trailer = Buffer.alloc(HOME_APP_TRAILER_SIZE)
   trailer.writeBigUInt64LE(BigInt(payload.length), 0)
   trailer.writeUInt32LE(crc32(payload), 8)
-  HOME_APP_TRAILER_MAGIC.copy(trailer, 12)
+  ;(compress ? HOME_APP_TRAILER_MAGIC_GZ : HOME_APP_TRAILER_MAGIC).copy(trailer, 12)
   fs.mkdirSync(path.dirname(outputPath), { recursive: true })
   fs.writeFileSync(outputPath, Buffer.concat([runtime, payload, trailer]))
   if (process.platform !== 'win32' && !outputPath.endsWith('.exe')) {
