@@ -39,8 +39,8 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
     if (!evalBuiltin(allocator, ctx, minified_js.tool_bun_extras, "home:tool-bun-extras-factory-install")) return;
     if (!is_app) {
         if (!evalBuiltin(allocator, ctx, minified_js.tool_bun_test, "home:tool-bun-test-factory-install")) return;
-        if (!evalBuiltin(allocator, ctx, minified_js.tool_net_dgram, "home:tool-net-dgram-install")) return;
     }
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_net_dgram, "home:tool-net-dgram-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_http_wire, "home:tool-http-wire-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_node_compat_ext, "home:tool-node-compat-ext-install")) return;
     _ = evalBuiltin(allocator, ctx, minified_js.tool_builtins, "home:tool-builtins-install");
