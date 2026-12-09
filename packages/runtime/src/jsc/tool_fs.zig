@@ -702,9 +702,14 @@ fn operation(
         const flags: u32 = if (std.mem.eql(u8, op, "lstat")) std.c.AT.SYMLINK_NOFOLLOW else 0;
         // Dir.statFile folds ENOTDIR into ENOENT. Preserve the kernel errno
         // before applying Node's distinct stat/lstat throwIfNoEntry policies.
+        const statx_mask: if (native_linux) std.os.linux.STATX else void = if (native_linux) blk: {
+            var m = std.os.linux.STATX.BASIC_STATS;
+            m.BTIME = true;
+            break :blk m;
+        } else {};
         while (true) {
             const result = if (native_linux)
-                std.c.statx(std.c.AT.FDCWD, path_z, flags, std.os.linux.STATX.BASIC_STATS | std.os.linux.STATX.BTIME, &stat)
+                std.c.statx(std.c.AT.FDCWD, path_z, flags, statx_mask, &stat)
             else
                 std.c.fstatat(std.c.AT.FDCWD, path_z, &stat, flags);
             const err = std.posix.errno(result);
@@ -739,7 +744,7 @@ fn operation(
             @floatFromInt(stat.dev);
         const ctime_ms = statTimeMillis(if (native_linux) stat.ctime else stat.ctime());
         const birthtime_ms: f64 = if (native_linux)
-            if ((@as(u32, @bitCast(stat.mask)) & @as(u32, @bitCast(std.os.linux.STATX.BTIME))) != 0)
+            if (stat.mask.BTIME)
                 statTimeMillis(stat.btime)
             else
                 ctime_ms
