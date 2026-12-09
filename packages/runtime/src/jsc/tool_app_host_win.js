@@ -1818,9 +1818,14 @@
   function bunSpawn(cmd, opts = {}) {
     const argv = Array.isArray(cmd) ? cmd.map(String) : [String(cmd)];
     const normMode = m => (m === 'inherit' || m === 'ignore' || m === 'pipe') ? m : 'pipe';
+    const rawStdin = opts.stdin;
+    const isStdinData = rawStdin !== undefined && rawStdin !== null
+      && rawStdin !== 'ignore' && rawStdin !== 'pipe' && rawStdin !== 'inherit' && rawStdin !== 'null'
+      && (rawStdin instanceof Uint8Array || rawStdin instanceof ArrayBuffer || ArrayBuffer.isView(rawStdin)
+        || typeof rawStdin.arrayBuffer === 'function' || typeof rawStdin.bytes === 'function');
     const spawnOpts = {
       cwd: opts.cwd || '',
-      stdin: opts.stdin ? normMode(opts.stdin) : 'ignore',
+      stdin: isStdinData ? 'pipe' : (rawStdin ? normMode(rawStdin) : 'ignore'),
       stdout: opts.stdout ? normMode(opts.stdout) : 'pipe',
       stderr: opts.stderr ? normMode(opts.stderr) : 'pipe',
       detached: Boolean(opts.detached),
@@ -1844,6 +1849,13 @@
         if (!stdinClosed) { stdinClosed = true; winFsClose(res.stdinFd); }
       },
     } : null;
+
+    if (isStdinData && stdin) {
+      Promise.resolve(collectBodyBytes(rawStdin)).then(
+        bytes => { if (bytes.byteLength > 0) stdin.write(bytes); stdin.end(); },
+        () => stdin.end()
+      );
+    }
 
     let resolveExit;
     const exited = new Promise(r => { resolveExit = r; });

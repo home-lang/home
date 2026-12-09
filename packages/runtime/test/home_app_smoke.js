@@ -78,11 +78,17 @@
     });
     assert(cpOut === 'home-pipe-ok', 'child_process.spawn');
 
-    // 5. Bun.spawn streaming stdout + Response(stream)
+    // 5. Bun.spawn streaming stdout + stdin buffer/Blob + Response(stream)
     const bunEchoCmd = isWin ? ['cmd.exe', '/d', '/s', '/c', 'echo bun-stream-ok'] : ['/bin/echo', 'bun-stream-ok'];
     const proc = Bun.spawn(bunEchoCmd, { stdout: 'pipe' });
     const bunOut = (await new Response(proc.stdout).text()).trim();
     assert(bunOut === 'bun-stream-ok' && (await proc.exited) === 0, 'Bun.spawn');
+    if (!isWin) {
+      const cat1 = Bun.spawn(['/bin/cat'], { stdin: new TextEncoder().encode('hello-u8\n'), stdout: 'pipe', stderr: 'ignore' });
+      assert((await new Response(cat1.stdout).text()).trim() === 'hello-u8' && (await cat1.exited) === 0, 'Bun.spawn Uint8Array stdin');
+      const cat2 = Bun.spawn(['/bin/cat'], { stdin: new Blob(['hello-blob\n']), stdout: 'pipe', stderr: 'ignore' });
+      assert((await new Response(cat2.stdout).text()).trim() === 'hello-blob' && (await cat2.exited) === 0, 'Bun.spawn Blob stdin');
+    }
 
     // 6. Concurrent Bun.serve + zero-copy Bun.file() + fetch()
     const server = Bun.serve({

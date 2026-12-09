@@ -2500,11 +2500,16 @@
       let argv, opts;
       if (Array.isArray(cmdOrOpts)) { argv = cmdOrOpts; opts = maybeOpts || {}; }
       else { argv = cmdOrOpts.cmd; opts = cmdOrOpts; }
+      const rawStdin = opts.stdin;
+      const isStdinData = rawStdin !== undefined && rawStdin !== null
+        && rawStdin !== 'ignore' && rawStdin !== 'pipe' && rawStdin !== 'inherit' && rawStdin !== 'null'
+        && (rawStdin instanceof Uint8Array || rawStdin instanceof ArrayBuffer || ArrayBuffer.isView(rawStdin)
+          || typeof rawStdin.arrayBuffer === 'function' || typeof rawStdin.bytes === 'function');
       const info = spawnAsyncCore(argv, {
         cwd: opts.cwd,
         env: opts.env,
         detached: opts.detached,
-        stdin: opts.stdin !== undefined ? opts.stdin : 'ignore',
+        stdin: isStdinData ? 'pipe' : (rawStdin !== undefined && rawStdin !== null ? rawStdin : 'ignore'),
         stdout: opts.stdout !== undefined ? opts.stdout : 'pipe',
         stderr: opts.stderr !== undefined ? opts.stderr : 'inherit',
       });
@@ -2512,6 +2517,35 @@
       const stdoutStream = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
       const stderrStream = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
       const stdinStream = info.stdinFd >= 0 ? createWritablePipe(info.stdinFd) : null;
+
+      if (isStdinData && info.stdinFd >= 0) {
+        const stdinFd = info.stdinFd;
+        const pumpBytes = (bytes) => {
+          let offset = 0;
+          const step = () => {
+            while (offset < bytes.byteLength) {
+              const written = fdWriteFrom(stdinFd, bytes, offset, bytes.byteLength - offset);
+              if (written > 0) {
+                offset += written;
+              } else if (written === -1) {
+                setTimeout(step, 1);
+                return;
+              } else {
+                break;
+              }
+            }
+            fdClose(stdinFd);
+          };
+          step();
+        };
+        if (rawStdin instanceof Uint8Array || rawStdin instanceof ArrayBuffer || ArrayBuffer.isView(rawStdin)) {
+          pumpBytes(toUint8(rawStdin));
+        } else if (typeof rawStdin.bytes === 'function') {
+          Promise.resolve(rawStdin.bytes()).then(b => pumpBytes(toUint8(b)), () => fdClose(stdinFd));
+        } else if (typeof rawStdin.arrayBuffer === 'function') {
+          Promise.resolve(rawStdin.arrayBuffer()).then(ab => pumpBytes(new Uint8Array(ab)), () => fdClose(stdinFd));
+        }
+      }
 
       let exitCode = null;
       let signalCode = null;
