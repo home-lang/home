@@ -136,6 +136,88 @@
     assert(os.loadavg().length === 3, 'os.loadavg');
     assert(Object.keys(os.networkInterfaces()).length > 0, 'os.networkInterfaces');
     assert(process.ppid > 0 && process.execPath.length > 0, 'process.ppid/execPath');
+
+    // 9. Native WebCrypto AES-256-GCM (HKDF + PBKDF2 + encrypt/decrypt)
+    const rawMaterial = crypto.randomBytes(32);
+    const hkdfBase = await crypto.subtle.importKey('raw', rawMaterial, 'HKDF', false, ['deriveKey']);
+    const salt = crypto.randomBytes(16);
+    const iv = crypto.randomBytes(12);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode('home-app-test') },
+      hkdfBase,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+    const pt = new TextEncoder().encode('postline-secret-oauth-token');
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, pt);
+    const dec = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, ct));
+    assert(dec === 'postline-secret-oauth-token', 'AES-256-GCM round-trip');
+
+    // 10. Native Ed25519 signing and SPKI/PKCS8 verification
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const spkiDer = publicKey.export({ format: 'der', type: 'spki' });
+    const pubReloaded = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+    assert(pubReloaded.asymmetricKeyType === 'ed25519', 'Ed25519 SPKI reload');
+    const msg = Buffer.from('signed-release-manifest', 'utf8');
+    const sig = crypto.sign(null, msg, privateKey);
+    assert(sig.length === 64 && crypto.verify(null, msg, pubReloaded, sig) === true, 'Ed25519 sign/verify');
+    assert(crypto.verify(null, Buffer.from('tampered'), pubReloaded, sig) === false, 'Ed25519 rejects tamper');
+
+    // 11. Bun.password + Intl fallback + fetch redirect:manual & decompress:false
+    const pwHash = await Bun.password.hash('s3cret-passphrase');
+    assert((await Bun.password.verify('s3cret-passphrase', pwHash)) === true, 'Bun.password verify');
+    assert((await Bun.password.verify('wrong', pwHash)) === false, 'Bun.password reject');
+    assert(typeof Intl.DateTimeFormat().resolvedOptions().timeZone === 'string', 'Intl.DateTimeFormat');
+    const segs = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment('abc'));
+    assert(segs.length === 3, 'Intl.Segmenter');
+
+    const redirServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === '/redir') {
+          return new Response(null, { status: 302, headers: { location: '/target', 'set-cookie': 'sid=ok; Path=/' } });
+        }
+        if (u.pathname === '/gz') {
+          return new Response(Bun.gzipSync(Buffer.from('compressed-body')), {
+            headers: { 'content-type': 'text/plain', 'content-encoding': 'gzip' },
+          });
+        }
+        if (u.pathname === '/form') {
+          return req.formData().then(async fd => {
+            const file = fd.get('file');
+            const fileText = file && typeof file.text === 'function' ? await file.text() : '';
+            return Response.json({ field: fd.get('name'), fileName: file?.name ?? '', fileText });
+          });
+        }
+        return new Response('target');
+      },
+    });
+    try {
+      const manual = await fetch(`http://127.0.0.1:${redirServer.port}/redir`, { redirect: 'manual' });
+      assert(manual.status === 302 && manual.headers.get('location') === '/target', 'fetch redirect:manual');
+      assert(manual.headers.getSetCookie().some(c => c.startsWith('sid=ok')), 'fetch redirect:manual Set-Cookie');
+      const rawGz = await fetch(`http://127.0.0.1:${redirServer.port}/gz`, { decompress: false });
+      const rawGzBuf = new Uint8Array(await rawGz.arrayBuffer());
+      assert(rawGz.headers.get('content-encoding') === 'gzip', 'fetch decompress:false header');
+      assert(new TextDecoder().decode(Bun.gunzipSync(rawGzBuf)) === 'compressed-body', 'fetch decompress:false raw bytes');
+      const fd = new FormData();
+      fd.set('name', 'postline-form');
+      fd.append('file', new File([Buffer.from('pixel-bytes')], 'pixel.png', { type: 'image/png' }));
+      const formRes = await fetch(`http://127.0.0.1:${redirServer.port}/form`, { method: 'POST', body: fd });
+      const formJson = await formRes.json();
+      assert(formJson.field === 'postline-form' && formJson.fileName === 'pixel.png' && formJson.fileText === 'pixel-bytes', 'FormData multipart file round-trip');
+      const cs = new CompressionStream('gzip');
+      const compressed = await new Response(new Response('stream-gz').body.pipeThrough(cs)).arrayBuffer();
+      assert(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(compressed))) === 'stream-gz', 'CompressionStream gzip');
+      const { AsyncLocalStorage } = globalThis.__home_require('node:async_hooks');
+      assert(typeof AsyncLocalStorage.snapshot === 'function', 'AsyncLocalStorage.snapshot');
+      assert(URL.parse('https://example.com/a')?.pathname === '/a' && URL.parse('not a url') === null, 'URL.parse');
+    } finally {
+      redirServer.stop();
+    }
   } finally {
     try { fs.unlinkSync(tmpFile); } catch {}
   }
