@@ -107,10 +107,10 @@ fn decompressZstdBounded(allocator: std.mem.Allocator, payload: []const u8, max_
     errdefer out.deinit();
     while (true) {
         const remaining = max_out - out.written().len;
-        const step = @min(remaining + 1, 64 * 1024);
+        const step = @min(remaining + 1, std.compress.zstd.block_size_max);
         _ = dec.reader.stream(&out.writer, .limited(step)) catch |err| switch (err) {
             error.EndOfStream => break,
-            else => return err,
+            else => return if (dec.err) |e| e else err,
         };
         if (out.written().len > max_out) return error.LimitExceeded;
     }
