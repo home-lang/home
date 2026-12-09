@@ -22,14 +22,17 @@ globalThis.__home_tool_zlib_factory = function(nativeGzip, Buffer, Transform, sc
     return highWaterMark !== undefined ? { highWaterMark } : {};
   }
   function bytes(input, label) {
-    if (typeof input !== 'string' && !(input instanceof Uint8Array))
+    if (input instanceof ArrayBuffer) return Buffer.from(new Uint8Array(input));
+    if (ArrayBuffer.isView(input)) return Buffer.from(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
+    if (typeof input !== 'string')
       fail('ERR_INVALID_ARG_TYPE', `${label} input must be a string, Buffer or Uint8Array`, TypeError);
     return Buffer.from(input);
   }
   function operation(mode, input, options, outputLimit) {
     optionsFor(options, false);
     const limit = mode === 0 || mode === 3 || mode === 5 ? maxBytes : maxBytes + maxBytes / 8 + 1024;
-    if ((typeof input === 'string' || input instanceof Uint8Array) && input.length > limit)
+    const inputLen = typeof input === 'string' ? input.length : (input instanceof ArrayBuffer || ArrayBuffer.isView(input) ? input.byteLength : 0);
+    if (inputLen > limit)
       fail('ERR_BUFFER_TOO_LARGE', `Home ${mode === 2 || mode === 4 ? 'inflate' : mode === 3 || mode === 5 ? 'deflateRaw' : 'gzip'} input exceeds its bounded profile`, RangeError);
     const value = bytes(input, mode === 2 || mode === 4 ? 'Inflate' : 'Gzip');
     const result = mode === 2 || mode === 4 ? nativeGzip(mode, value, outputLimit) : nativeGzip(mode, value);

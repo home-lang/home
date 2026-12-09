@@ -421,6 +421,8 @@ const FetchSlot = struct {
     req_headers_json: []u8 = &.{},
     req_body: ?[]u8 = null,
     stream_to_file: bool = false,
+    follow_redirects: bool = true,
+    decompress: bool = true,
     // Response outputs (written by worker before state=2, read & freed by main thread)
     status: u16 = 0,
     final_url: []u8 = &.{},
@@ -507,7 +509,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
 
-    const redirect_behavior: std.http.Client.Request.RedirectBehavior = if (slot.req_body == null)
+    const redirect_behavior: std.http.Client.Request.RedirectBehavior = if (slot.follow_redirects and slot.req_body == null)
         @enumFromInt(@as(u16, 10))
     else
         .unhandled;
@@ -563,16 +565,17 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         return;
     }
 
-    const decompress_buf: []u8 = switch (response.head.content_encoding) {
-        .identity => &.{},
-        .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return error.UnsupportedCompressionMethod,
-    };
-
     var transfer_buf: [8192]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+    var decompress_state: std.http.Decompress = undefined;
+    const reader = if (slot.decompress) blk: {
+        const decompress_buf: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        break :blk response.readerDecompressing(&transfer_buf, &decompress_state, decompress_buf);
+    } else response.reader(&transfer_buf);
 
     const use_temp_file = slot.stream_to_file or (content_length != null and content_length.? > FETCH_DISK_THRESHOLD);
     if (use_temp_file) {
@@ -1312,6 +1315,14 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
         }
     }
     const stream_to_file = argc >= 5 and argv[4] != null and api.JSValueToBoolean(cx, argv[4]);
+    const follow_redirects = if (argc >= 6 and argv[5] != null and !api.JSValueIsUndefined(cx, argv[5]))
+        api.JSValueToBoolean(cx, argv[5])
+    else
+        true;
+    const decompress_opt = if (argc >= 7 and argv[6] != null and !api.JSValueIsUndefined(cx, argv[6]))
+        api.JSValueToBoolean(cx, argv[6])
+    else
+        true;
 
     var chosen: ?usize = null;
     for (&g_fetch_slots, 0..) |*slot, i| {
@@ -1337,6 +1348,8 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     slot.req_headers_json = headers_json;
     slot.req_body = req_body;
     slot.stream_to_file = stream_to_file;
+    slot.follow_redirects = follow_redirects;
+    slot.decompress = decompress_opt;
     slot.status = 0;
     slot.final_url = &.{};
     slot.resp_headers_json = &.{};

@@ -23,7 +23,7 @@ const build_options = @import("build_options");
 const app_runtime = @import("tool_app_runtime");
 
 const g_io = std.Io.Threaded.global_single_threaded.io();
-const HOME_VERSION = "0.2.0";
+const HOME_VERSION = "0.3.0";
 
 const TRAILER_MAGIC_HOME = "HOMEAPP1";
 const TRAILER_MAGIC_ZIGJS = "ZIGJSAPP";
@@ -326,6 +326,7 @@ fn runSource(
         databases.install(global);
 
         app_runtime.util_types.install(ctx, global);
+        app_runtime.sockets.install(ctx, global);
         app_runtime.builtins.install(allocator, ctx);
 
         var app_host = app_runtime.app_host.Host.init(allocator, ctx);

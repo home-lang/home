@@ -423,6 +423,27 @@
     return out;
   }
 
+  function pipeThroughStream(stream, transform) {
+    if (!transform || !transform.writable || !transform.readable) {
+      throw new TypeError('pipeThrough requires a TransformStream-like object');
+    }
+    const reader = stream.getReader();
+    const writer = transform.writable.getWriter();
+    (async () => {
+      try {
+        while (true) {
+          const step = await reader.read();
+          if (step.done) break;
+          await writer.write(step.value);
+        }
+        await writer.close();
+      } catch (err) {
+        if (typeof writer.abort === 'function') await writer.abort(err);
+      }
+    })();
+    return transform.readable;
+  }
+
   function makeByteStream(bytes) {
     let consumed = false;
     const data = bytes && bytes.byteLength > 0 ? bytes : null;
@@ -441,6 +462,7 @@
         };
       },
       async cancel() { consumed = true; },
+      pipeThrough(transform) { return pipeThroughStream(stream, transform); },
       [Symbol.asyncIterator]() {
         const reader = stream.getReader();
         return { next: () => reader.read() };
@@ -481,6 +503,7 @@
         };
       },
       async cancel() { done = true; cleanup(); },
+      pipeThrough(transform) { return pipeThroughStream(stream, transform); },
       [Symbol.asyncIterator]() {
         const reader = stream.getReader();
         return { next: () => reader.read() };
@@ -558,8 +581,139 @@
         const reader = this.getReader();
         return { next: () => reader.read() };
       }
+      pipeThrough(transform) {
+        if (!transform || !transform.writable || !transform.readable) {
+          throw new TypeError('pipeThrough requires a TransformStream-like object');
+        }
+        const reader = this.getReader();
+        const writer = transform.writable.getWriter();
+        (async () => {
+          try {
+            while (true) {
+              const step = await reader.read();
+              if (step.done) break;
+              await writer.write(step.value);
+            }
+            await writer.close();
+          } catch (err) {
+            if (typeof writer.abort === 'function') await writer.abort(err);
+          }
+        })();
+        return transform.readable;
+      }
     }
     globalThis.ReadableStream = HomeReadableStream;
+  }
+  if (typeof globalThis.ReadableStream === 'function' && typeof globalThis.ReadableStream.prototype.pipeThrough !== 'function') {
+    globalThis.ReadableStream.prototype.pipeThrough = function pipeThrough(transform) {
+      return pipeThroughStream(this, transform);
+    };
+  }
+
+  if (typeof globalThis.File !== 'function' && typeof globalThis.Blob === 'function') {
+    class HomeFile extends globalThis.Blob {
+      constructor(parts, name, opts) {
+        super(parts, opts);
+        this.name = String(name ?? '');
+        this.lastModified = opts && opts.lastModified !== undefined ? Number(opts.lastModified) : Date.now();
+      }
+    }
+    globalThis.File = HomeFile;
+  }
+
+  function isFormDataObj(v) {
+    return Boolean(v && typeof v === 'object' && (
+      (typeof globalThis.FormData === 'function' && v instanceof globalThis.FormData) ||
+      (typeof v.entries === 'function' && typeof v.append === 'function' && typeof v.get === 'function' && !(v instanceof HeadersCtor) && !(typeof URLSearchParams === 'function' && v instanceof URLSearchParams))
+    ));
+  }
+
+  async function serializeFormDataAsync(fd) {
+    const boundary = '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const chunks = [];
+    for (const [k, v] of fd.entries()) {
+      const safeName = String(k).replace(/"/g, '%22');
+      if (v && typeof v === 'object' && (v._bytes instanceof Uint8Array || typeof v.arrayBuffer === 'function')) {
+        const fname = String(v.name || 'blob').replace(/"/g, '%22');
+        const ctype = v.type || 'application/octet-stream';
+        const data = v._bytes instanceof Uint8Array ? v._bytes : new Uint8Array(await v.arrayBuffer());
+        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`));
+        chunks.push(data);
+        chunks.push(encodeUtf8('\r\n'));
+      } else {
+        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(v)}\r\n`));
+      }
+    }
+    chunks.push(encodeUtf8(`--${boundary}--\r\n`));
+    return { bytes: concatUint8(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+  }
+
+  function serializeFormData(fd) {
+    const boundary = '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const chunks = [];
+    for (const [k, v] of fd.entries()) {
+      const safeName = String(k).replace(/"/g, '%22');
+      if (v && typeof v === 'object' && v._bytes instanceof Uint8Array) {
+        const fname = String(v.name || 'blob').replace(/"/g, '%22');
+        const ctype = v.type || 'application/octet-stream';
+        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`));
+        chunks.push(v._bytes);
+        chunks.push(encodeUtf8('\r\n'));
+      } else {
+        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(v)}\r\n`));
+      }
+    }
+    chunks.push(encodeUtf8(`--${boundary}--\r\n`));
+    return { bytes: concatUint8(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+  }
+
+  function parseFormDataBytes(bytes, contentType) {
+    const fd = new globalThis.FormData();
+    const ct = String(contentType || '');
+    if (ct.toLowerCase().includes('application/x-www-form-urlencoded')) {
+      const params = new URLSearchParams(decodeUtf8(bytes));
+      for (const [k, v] of params.entries()) fd.append(k, v);
+      return fd;
+    }
+    const bMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(ct);
+    if (!bMatch) return fd;
+    const boundary = bMatch[1] || bMatch[2];
+    const delim = encodeUtf8('--' + boundary);
+    const buf = BufferCtor.from(bytes);
+    let pos = buf.indexOf(delim);
+    while (pos !== -1) {
+      let partStart = pos + delim.length;
+      if (buf[partStart] === 45 && buf[partStart + 1] === 45) break; // '--' end
+      if (buf[partStart] === 13 && buf[partStart + 1] === 10) partStart += 2;
+      else if (buf[partStart] === 10) partStart += 1;
+      const nextPos = buf.indexOf(delim, partStart);
+      if (nextPos === -1) break;
+      let partEnd = nextPos;
+      if (partEnd >= 2 && buf[partEnd - 2] === 13 && buf[partEnd - 1] === 10) partEnd -= 2;
+      else if (partEnd >= 1 && buf[partEnd - 1] === 10) partEnd -= 1;
+      const part = buf.subarray(partStart, partEnd);
+      let hdrEnd = part.indexOf(BufferCtor.from('\r\n\r\n'));
+      let sepLen = 4;
+      if (hdrEnd === -1) { hdrEnd = part.indexOf(BufferCtor.from('\n\n')); sepLen = 2; }
+      if (hdrEnd !== -1) {
+        const hdrText = part.subarray(0, hdrEnd).toString('utf8');
+        const bodySlice = part.subarray(hdrEnd + sepLen);
+        const nameMatch = /name="([^"]*)"/i.exec(hdrText);
+        if (nameMatch) {
+          const fieldName = nameMatch[1];
+          const fileMatch = /filename="([^"]*)"/i.exec(hdrText);
+          if (fileMatch) {
+            const typeMatch = /content-type:\s*([^\r\n]+)/i.exec(hdrText);
+            const f = new globalThis.File([bodySlice], fileMatch[1], { type: typeMatch ? typeMatch[1].trim() : 'application/octet-stream' });
+            fd.append(fieldName, f);
+          } else {
+            fd.append(fieldName, bodySlice.toString('utf8'));
+          }
+        }
+      }
+      pos = nextPos;
+    }
+    return fd;
   }
 
   if (typeof globalThis.Blob !== 'function') {
@@ -613,13 +767,33 @@
         this.url = input.url;
         this.method = (init && init.method ? String(init.method) : input.method).toUpperCase();
         this.headers = new HeadersCtor((init && init.headers) || input.headers);
-        this._bodyBytes = (init && init.body !== undefined) ? toUint8(init.body) : input._bodyBytes;
+        if (init && init.body !== undefined) {
+          if (isFormDataObj(init.body)) {
+            const ser = serializeFormData(init.body);
+            this._bodyBytes = ser.bytes;
+            if (!this.headers.has('content-type')) this.headers.set('content-type', ser.contentType);
+          } else {
+            this._bodyBytes = init.body === null ? null : toUint8(init.body);
+          }
+        } else {
+          this._bodyBytes = input._bodyBytes;
+        }
         this.signal = (init && init.signal) || input.signal || null;
       } else {
         this.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
         this.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
         this.headers = new HeadersCtor(init && init.headers);
-        this._bodyBytes = (init && init.body !== undefined && init.body !== null) ? toUint8(init.body) : null;
+        if (init && init.body !== undefined && init.body !== null) {
+          if (isFormDataObj(init.body)) {
+            const ser = serializeFormData(init.body);
+            this._bodyBytes = ser.bytes;
+            if (!this.headers.has('content-type')) this.headers.set('content-type', ser.contentType);
+          } else {
+            this._bodyBytes = toUint8(init.body);
+          }
+        } else {
+          this._bodyBytes = null;
+        }
         this.signal = (init && init.signal) || null;
       }
       this.bodyUsed = false;
@@ -634,6 +808,7 @@
     async text() { this.bodyUsed = true; return decodeUtf8(this._bodyBytes); }
     async json() { return JSON.parse(await this.text()); }
     async blob() { return new globalThis.Blob([await this.bytes()], { type: this.headers.get('content-type') || '' }); }
+    async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
     clone() {
       return new HomeRequest(this.url, {
         method: this.method,
@@ -643,7 +818,7 @@
       });
     }
   }
-  if (typeof globalThis.Request !== 'function') globalThis.Request = HomeRequest;
+  if (fullAppMode || typeof globalThis.Request !== 'function') globalThis.Request = HomeRequest;
 
   class HomeResponse {
     constructor(body, init) {
@@ -947,6 +1122,8 @@
       let reqHeaders = new HeadersCtor();
       let reqBody = null;
       let signal = null;
+      let redirect = 'follow';
+      let decompress = true;
 
       if (input && typeof input === 'object' && typeof input.url === 'string') {
         url = input.url;
@@ -954,17 +1131,68 @@
         if (input.headers) reqHeaders = new HeadersCtor(input.headers);
         if (input._bodyBytes) reqBody = input._bodyBytes;
         if (input.signal) signal = input.signal;
+        if (input.redirect) redirect = String(input.redirect).toLowerCase();
       } else if (typeof URL !== 'undefined' && input instanceof URL) {
         url = input.href;
       } else {
         url = String(input);
       }
 
+      let pendingFormData = null;
       if (init && typeof init === 'object') {
         if (init.method) method = String(init.method).toUpperCase();
         if (init.headers) reqHeaders = new HeadersCtor(init.headers);
-        if (init.body !== undefined && init.body !== null) reqBody = toUint8(init.body);
+        if (init.body !== undefined && init.body !== null) {
+          if (isFormDataObj(init.body)) {
+            pendingFormData = init.body;
+          } else {
+            reqBody = toUint8(init.body);
+          }
+        }
         if (init.signal) signal = init.signal;
+        if (init.redirect) redirect = String(init.redirect).toLowerCase();
+        if (init.decompress === false) decompress = false;
+      }
+
+      const startNativeFetch = () => {
+        if (signal && signal.aborted) {
+          reject(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+          return;
+        }
+        const headersJson = JSON.stringify(headersToPairs(reqHeaders));
+        const followRedirects = redirect === 'follow';
+        const id = fetchStart(method, url, headersJson, reqBody, false, followRedirects, decompress);
+        if (id < 0) {
+          reject(new TypeError('fetch failed: unable to start HTTP request'));
+          return;
+        }
+        const resolveWrapped = redirect === 'error'
+          ? (resp) => {
+              if (resp && resp.status >= 300 && resp.status < 400) {
+                reject(new TypeError('fetch failed: redirect not allowed (redirect: error)'));
+              } else {
+                resolve(resp);
+              }
+            }
+          : resolve;
+        const entry = { id, resolve: resolveWrapped, reject, signal, done: false };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', () => {
+            if (entry.done) return;
+            entry.done = true;
+            reject(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+          }, { once: true });
+        }
+        activeFetches.push(entry);
+      };
+
+      if (pendingFormData) {
+        serializeFormDataAsync(pendingFormData).then((ser) => {
+          reqBody = ser.bytes;
+          if (!reqHeaders.has('content-type')) reqHeaders.set('content-type', ser.contentType);
+          startNativeFetch();
+        }, reject);
+        return;
       }
 
       if (signal && signal.aborted) {
@@ -997,22 +1225,7 @@
         return;
       }
 
-      const headersJson = JSON.stringify(headersToPairs(reqHeaders));
-      const id = fetchStart(method, url, headersJson, reqBody, false);
-      if (id < 0) {
-        reject(new TypeError('fetch failed: unable to start HTTP request'));
-        return;
-      }
-
-      const entry = { id, resolve, reject, signal, done: false };
-      if (signal && typeof signal.addEventListener === 'function') {
-        signal.addEventListener('abort', () => {
-          if (entry.done) return;
-          entry.done = true;
-          reject(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
-        }, { once: true });
-      }
-      activeFetches.push(entry);
+      startNativeFetch();
     });
   };
 
@@ -2311,6 +2524,184 @@
     }
     if (builtins['node:https'] === undefined) {
       builtins['node:https'] = builtins.https = builtins['node:http'];
+    }
+    if (builtins['node:tls'] === undefined) {
+      const tlsStub = {
+        TLSSocket: class TLSSocket {},
+        connect() { throw new Error('node:tls.connect is not available in slim home-app runtime; use fetch()'); },
+        createServer() { throw new Error('node:tls.createServer is not available in slim home-app runtime'); },
+        createSecureContext() { return {}; },
+        rootCertificates: [],
+        DEFAULT_MIN_VERSION: 'TLSv1.2',
+        DEFAULT_MAX_VERSION: 'TLSv1.3',
+      };
+      builtins['node:tls'] = builtins.tls = tlsStub;
+    }
+    if (typeof globalThis.Home === 'object' && globalThis.Home && typeof globalThis.Home.createRequire !== 'function') {
+      globalThis.Home.createRequire = () => homeRequire;
+    }
+    if (typeof bunApi.password !== 'object' && cryptoMod && typeof cryptoMod.pbkdf2Sync === 'function') {
+      const hashSync = (pw) => {
+        const salt = cryptoMod.randomBytes(16).toString('base64');
+        const dk = cryptoMod.pbkdf2Sync(String(pw), salt, 100000, 32, 'sha256').toString('base64');
+        return `$pbkdf2-sha256$i=100000$${salt}$${dk}`;
+      };
+      const verifySync = (pw, encoded) => {
+        const parts = String(encoded).split('$');
+        if (parts[1] !== 'pbkdf2-sha256' || parts.length !== 5) return false;
+        const iters = Number(parts[2].slice(2)) || 100000;
+        const dk = cryptoMod.pbkdf2Sync(String(pw), parts[3], iters, 32, 'sha256');
+        const exp = BufferCtor.from(parts[4], 'base64');
+        return dk.length === exp.length && cryptoMod.timingSafeEqual(dk, exp);
+      };
+      bunApi.password = {
+        hashSync,
+        verifySync,
+        async hash(pw, opts) { return hashSync(pw, opts); },
+        async verify(pw, h) { return verifySync(pw, h); },
+      };
+    }
+    if (!Array.isArray(bunApi.embeddedFiles)) {
+      bunApi.embeddedFiles = [];
+    }
+    if (typeof globalThis.URL === 'function') {
+      if (typeof globalThis.URL.parse !== 'function') {
+        globalThis.URL.parse = function parse(input, base) {
+          try { return base !== undefined ? new globalThis.URL(input, base) : new globalThis.URL(input); }
+          catch { return null; }
+        };
+      }
+      if (typeof globalThis.URL.canParse !== 'function') {
+        globalThis.URL.canParse = function canParse(input, base) {
+          return globalThis.URL.parse(input, base) !== null;
+        };
+      }
+    }
+    const zlibMod = builtins.zlib || builtins['node:zlib'];
+    if (zlibMod && typeof globalThis.CompressionStream !== 'function') {
+      function makeZlibTransform(format, compress) {
+        const fmt = String(format || '').toLowerCase();
+        const chunks = [];
+        let ctrl;
+        const readable = new globalThis.ReadableStream({
+          start(c) { ctrl = c; },
+        });
+        const writable = {
+          getWriter() {
+            return {
+              async write(chunk) {
+                if (chunk !== undefined && chunk !== null) chunks.push(toUint8(chunk));
+              },
+              async close() {
+                try {
+                  const input = concatUint8(chunks);
+                  let out;
+                  if (fmt === 'gzip') out = compress ? zlibMod.gzipSync(input) : zlibMod.gunzipSync(input);
+                  else if (fmt === 'deflate') out = compress ? zlibMod.deflateSync(input) : zlibMod.inflateSync(input);
+                  else if (fmt === 'deflate-raw') out = compress ? zlibMod.deflateRawSync(input) : zlibMod.inflateRawSync(input);
+                  else throw new TypeError(`Unsupported compression format: ${format}`);
+                  if (out && out.byteLength > 0) ctrl.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+                  ctrl.close();
+                } catch (e) { ctrl.error(e); }
+              },
+              async abort(err) { ctrl.error(err); },
+            };
+          },
+        };
+        return { readable, writable };
+      }
+      globalThis.CompressionStream = class CompressionStream {
+        constructor(format) {
+          const pair = makeZlibTransform(format, true);
+          this.readable = pair.readable;
+          this.writable = pair.writable;
+        }
+      };
+      globalThis.DecompressionStream = class DecompressionStream {
+        constructor(format) {
+          const pair = makeZlibTransform(format, false);
+          this.readable = pair.readable;
+          this.writable = pair.writable;
+        }
+      };
+    }
+    if (typeof globalThis.Intl === 'undefined') {
+      const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      const MONTHS_ES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+      const pad2 = n => String(n).padStart(2, '0');
+      function DateTimeFormat(locale, opts) {
+        if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locale, opts);
+        const o = opts && typeof opts === 'object' ? { ...opts } : {};
+        this._locale = Array.isArray(locale) ? (locale[0] || 'en-US') : (locale || 'en-US');
+        this._opts = o;
+        this._tz = o.timeZone || (process.env && process.env.TZ) || 'UTC';
+      }
+      DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
+        return { locale: this._locale, timeZone: this._tz, calendar: 'gregory', numberingSystem: 'latn' };
+      };
+      DateTimeFormat.prototype.formatToParts = function formatToParts(d) {
+        const dt = d instanceof Date ? d : new Date(d ?? Date.now());
+        const utc = this._tz === 'UTC' || this._tz === 'Etc/UTC' || this._tz === 'GMT';
+        const y = utc ? dt.getUTCFullYear() : dt.getFullYear();
+        const m = (utc ? dt.getUTCMonth() : dt.getMonth()) + 1;
+        const day = utc ? dt.getUTCDate() : dt.getDate();
+        const h = utc ? dt.getUTCHours() : dt.getHours();
+        const min = utc ? dt.getUTCMinutes() : dt.getMinutes();
+        const sec = utc ? dt.getUTCSeconds() : dt.getSeconds();
+        return [
+          { type: 'year', value: String(y) }, { type: 'literal', value: '-' },
+          { type: 'month', value: pad2(m) }, { type: 'literal', value: '-' },
+          { type: 'day', value: pad2(day) }, { type: 'literal', value: ' ' },
+          { type: 'hour', value: pad2(h) }, { type: 'literal', value: ':' },
+          { type: 'minute', value: pad2(min) }, { type: 'literal', value: ':' },
+          { type: 'second', value: pad2(sec) },
+        ];
+      };
+      DateTimeFormat.prototype.format = function format(d) {
+        const dt = d instanceof Date ? d : new Date(d ?? Date.now());
+        const utc = this._tz === 'UTC' || this._tz === 'Etc/UTC' || this._tz === 'GMT';
+        const y = utc ? dt.getUTCFullYear() : dt.getFullYear();
+        const mi = utc ? dt.getUTCMonth() : dt.getMonth();
+        const day = utc ? dt.getUTCDate() : dt.getDate();
+        const h = utc ? dt.getUTCHours() : dt.getHours();
+        const min = utc ? dt.getUTCMinutes() : dt.getMinutes();
+        if (this._opts.hour && !this._opts.year && !this._opts.month && !this._opts.day) return pad2(h);
+        if (this._opts.month === 'short' && this._opts.day) {
+          const isEs = String(this._locale).toLowerCase().startsWith('es');
+          const names = isEs ? MONTHS_ES : MONTHS_EN;
+          return isEs ? `${day} ${names[mi]}` : `${names[mi]} ${day}`;
+        }
+        if (this._opts.year && this._opts.month && this._opts.day) {
+          const base = `${y}-${pad2(mi + 1)}-${pad2(day)}`;
+          return this._opts.hour ? `${base}, ${pad2(h)}:${pad2(min)}` : base;
+        }
+        return dt.toISOString();
+      };
+      class Segmenter {
+        constructor(locale, opts) { this._locale = locale || 'en'; this._opts = opts || {}; }
+        segment(str) {
+          const s = String(str);
+          return {
+            *[Symbol.iterator]() {
+              let i = 0;
+              for (const ch of s) { yield { segment: ch, index: i, input: s }; i += ch.length; }
+            },
+          };
+        }
+      }
+      function NumberFormat(locale, opts) {
+        if (!(this instanceof NumberFormat)) return new NumberFormat(locale, opts);
+        this._locale = locale || 'en-US';
+        this._opts = opts || {};
+      }
+      NumberFormat.prototype.format = function format(n) { return String(n); };
+      function Collator(locale, opts) {
+        if (!(this instanceof Collator)) return new Collator(locale, opts);
+        this._locale = locale || 'en-US';
+        this._opts = opts || {};
+      }
+      Collator.prototype.compare = function compare(a, b) { return a < b ? -1 : a > b ? 1 : 0; };
+      globalThis.Intl = { DateTimeFormat, Segmenter, NumberFormat, Collator };
     }
   }
 

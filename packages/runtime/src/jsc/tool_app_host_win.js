@@ -53,7 +53,10 @@
   const nativeCryptoPbkdf2 = globalThis.__home_tool_crypto_pbkdf2;
   const nativeCryptoHkdf = globalThis.__home_tool_crypto_hkdf;
   const nativeCryptoTimingSafeEqual = globalThis.__home_tool_crypto_timing_safe_equal;
+  const nativeCryptoAesGcm = globalThis.__home_tool_crypto_aes_gcm;
+  const nativeCryptoEd25519 = globalThis.__home_tool_crypto_ed25519;
   const nativeGzip = globalThis.__home_tool_gzip;
+  const nativeMarkdown = globalThis.__home_tool_markdown_render;
   const nativeSqlite = globalThis.__home_tool_sqlite;
   const sqliteFactory = globalThis.__home_tool_sqlite_factory;
 
@@ -68,7 +71,8 @@
     '__win_gc', '__win_set_event_tick', '__win_argv_json', '__win_env_json',
     '__home_tool_random_bytes', '__home_tool_sha256', '__home_tool_crypto_hash',
     '__home_tool_crypto_hmac', '__home_tool_crypto_pbkdf2', '__home_tool_crypto_hkdf',
-    '__home_tool_crypto_timing_safe_equal', '__home_tool_gzip', '__home_tool_sqlite',
+    '__home_tool_crypto_timing_safe_equal', '__home_tool_crypto_aes_gcm', '__home_tool_crypto_ed25519',
+    '__home_tool_gzip', '__home_tool_markdown_render', '__home_tool_sqlite',
     '__home_tool_sqlite_factory',
   ];
   for (let i = 0; i < cleanupKeys.length; i++) {
@@ -922,9 +926,109 @@
     async text() { return decodeUtf8(await this.bytes()); }
     async json() { return JSON.parse(await this.text()); }
     async blob() { return new HomeBlob([await this.bytes()], { type: this.headers.get('content-type') || '' }); }
+    async formData() { return parseFormDataBytesWin(await this.bytes(), this.headers.get('content-type') || ''); }
     clone() { return new HomeRequest(this.url, { method: this.method, headers: this.headers, body: this._body, signal: this.signal }); }
   }
   globalThis.Request = HomeRequest;
+
+  class HomeFile extends HomeBlob {
+    constructor(parts, name, opts = {}) {
+      super(parts, opts);
+      this.name = String(name ?? '');
+      this.lastModified = opts.lastModified !== undefined ? Number(opts.lastModified) : Date.now();
+    }
+  }
+  globalThis.File = HomeFile;
+
+  class HomeFormData {
+    constructor() { this._entries = []; }
+    append(k, v, filename) {
+      const val = (v instanceof HomeBlob && filename !== undefined) ? new HomeFile([v], filename, { type: v.type }) : (v instanceof HomeBlob ? v : String(v));
+      this._entries.push([String(k), val]);
+    }
+    set(k, v, filename) {
+      const key = String(k);
+      this._entries = this._entries.filter(([ek]) => ek !== key);
+      this.append(key, v, filename);
+    }
+    delete(k) { const key = String(k); this._entries = this._entries.filter(([ek]) => ek !== key); }
+    get(k) { const key = String(k); const f = this._entries.find(([ek]) => ek === key); return f ? f[1] : null; }
+    getAll(k) { const key = String(k); return this._entries.filter(([ek]) => ek === key).map(([, v]) => v); }
+    has(k) { const key = String(k); return this._entries.some(([ek]) => ek === key); }
+    entries() { return this._entries[Symbol.iterator](); }
+    keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
+    values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
+    forEach(cb, thisArg) { for (const [k, v] of this._entries) cb.call(thisArg, v, k, this); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  if (typeof globalThis.FormData !== 'function') globalThis.FormData = HomeFormData;
+
+  function serializeFormDataWin(fd) {
+    const boundary = '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const chunks = [];
+    for (const [k, v] of fd.entries()) {
+      const safeName = String(k).replace(/"/g, '%22');
+      if (v && typeof v === 'object' && v._bytes instanceof Uint8Array) {
+        const fname = String(v.name || 'blob').replace(/"/g, '%22');
+        const ctype = v.type || 'application/octet-stream';
+        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`));
+        chunks.push(v._bytes);
+        chunks.push(encodeUtf8('\r\n'));
+      } else {
+        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(v)}\r\n`));
+      }
+    }
+    chunks.push(encodeUtf8(`--${boundary}--\r\n`));
+    return { bytes: concatUint8(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+  }
+
+  function parseFormDataBytesWin(bytes, contentType) {
+    const fd = new globalThis.FormData();
+    const ct = String(contentType || '');
+    if (ct.toLowerCase().includes('application/x-www-form-urlencoded')) {
+      const params = new URLSearchParams(decodeUtf8(bytes));
+      for (const [k, v] of params.entries()) fd.append(k, v);
+      return fd;
+    }
+    const bMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(ct);
+    if (!bMatch) return fd;
+    const boundary = bMatch[1] || bMatch[2];
+    const delim = encodeUtf8('--' + boundary);
+    const buf = Buffer.from(bytes);
+    let pos = buf.indexOf(delim);
+    while (pos !== -1) {
+      let partStart = pos + delim.length;
+      if (buf[partStart] === 45 && buf[partStart + 1] === 45) break;
+      if (buf[partStart] === 13 && buf[partStart + 1] === 10) partStart += 2;
+      else if (buf[partStart] === 10) partStart += 1;
+      const nextPos = buf.indexOf(delim, partStart);
+      if (nextPos === -1) break;
+      let partEnd = nextPos;
+      if (partEnd >= 2 && buf[partEnd - 2] === 13 && buf[partEnd - 1] === 10) partEnd -= 2;
+      else if (partEnd >= 1 && buf[partEnd - 1] === 10) partEnd -= 1;
+      const part = buf.subarray(partStart, partEnd);
+      let hdrEnd = part.indexOf(Buffer.from('\r\n\r\n'));
+      let sepLen = 4;
+      if (hdrEnd === -1) { hdrEnd = part.indexOf(Buffer.from('\n\n')); sepLen = 2; }
+      if (hdrEnd !== -1) {
+        const hdrText = part.subarray(0, hdrEnd).toString('utf8');
+        const bodySlice = part.subarray(hdrEnd + sepLen);
+        const nameMatch = /name="([^"]*)"/i.exec(hdrText);
+        if (nameMatch) {
+          const fieldName = nameMatch[1];
+          const fileMatch = /filename="([^"]*)"/i.exec(hdrText);
+          if (fileMatch) {
+            const typeMatch = /content-type:\s*([^\r\n]+)/i.exec(hdrText);
+            fd.append(fieldName, new globalThis.File([bodySlice], fileMatch[1], { type: typeMatch ? typeMatch[1].trim() : 'application/octet-stream' }));
+          } else {
+            fd.append(fieldName, bodySlice.toString('utf8'));
+          }
+        }
+      }
+      pos = nextPos;
+    }
+    return fd;
+  }
 
   class HomeResponse {
     constructor(body = null, init = {}) {
@@ -976,12 +1080,32 @@
     const signal = init.signal || req.signal || null;
     if (signal && signal.aborted) throw signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
 
-    const bodyBytes = req._body !== null && req._body !== undefined ? await collectBodyBytes(req._body) : null;
-    const id = winFetchStart(req.method, req.url, JSON.stringify(req.headers.toPairs()), bodyBytes);
+    const redirect = String((init && init.redirect) || req.redirect || 'follow').toLowerCase();
+    const decompress = !(init && init.decompress === false);
+    let bodyBytes = null;
+    if (req._body !== null && req._body !== undefined) {
+      if (req._body instanceof globalThis.FormData || (req._body && typeof req._body.entries === 'function' && typeof req._body.append === 'function' && !(req._body instanceof HomeHeaders))) {
+        const ser = serializeFormDataWin(req._body);
+        bodyBytes = ser.bytes;
+        if (!req.headers.has('content-type')) req.headers.set('content-type', ser.contentType);
+      } else {
+        bodyBytes = await collectBodyBytes(req._body);
+      }
+    }
+    const id = winFetchStart(req.method, req.url, JSON.stringify(req.headers.toPairs()), bodyBytes, redirect === 'follow', decompress);
     if (id < 0) throw new TypeError(`fetch failed to start for ${req.url}`);
 
     return new Promise((resolve, reject) => {
-      const entry = { id, resolve, reject, settled: false, onAbort: null };
+      const resolveWrapped = redirect === 'error'
+        ? (resp) => {
+            if (resp && resp.status >= 300 && resp.status < 400) {
+              reject(new TypeError('fetch failed: redirect not allowed (redirect: error)'));
+            } else {
+              resolve(resp);
+            }
+          }
+        : resolve;
+      const entry = { id, resolve: resolveWrapped, reject, settled: false, onAbort: null };
       if (signal) {
         entry.onAbort = () => {
           if (entry.settled) return;
@@ -1550,6 +1674,12 @@
     unlinkSync,
     rmdirSync,
     rmSync,
+    linkSync(src, dst) {
+      const s = coerceFsPath(src);
+      const d = coerceFsPath(dst);
+      if (existsSync(d)) throw makeErrnoError('EEXIST', 'link', d);
+      copyFileSync(s, d);
+    },
     renameSync,
     copyFileSync,
     realpathSync,
@@ -2006,12 +2136,11 @@
   // node:crypto
   // -------------------------------------------------------------------------
   const algoCodeMap = {
-    sha256: 0, 'sha-256': 0,
-    sha512: 1, 'sha-512': 1,
-    sha384: 2, 'sha-384': 2,
-    sha1: 3, 'sha-1': 3,
-    md5: 4,
-    blake2b512: 5,
+    sha1: 1, 'sha-1': 1,
+    sha256: 2, 'sha-256': 2,
+    sha384: 3, 'sha-384': 3,
+    sha512: 4, 'sha-512': 4,
+    md5: 5,
   };
 
   function createHash(algorithm) {
@@ -2091,18 +2220,207 @@
       return Boolean(nativeCryptoTimingSafeEqual(toUint8(a), toUint8(b)));
     },
     pbkdf2Sync(pw, salt, iter, keylen, digest) {
-      const code = algoCodeMap[String(digest || 'sha256').toLowerCase()] ?? 0;
+      const code = algoCodeMap[String(digest || 'sha256').toLowerCase()] ?? 2;
       return Buffer.from(nativeCryptoPbkdf2(code, toUint8(pw), toUint8(salt), Number(iter), Number(keylen)));
     },
     hkdfSync(digest, ikm, salt, info, keylen) {
-      const code = algoCodeMap[String(digest || 'sha256').toLowerCase()] ?? 0;
-      return Buffer.from(nativeCryptoHkdf(code, toUint8(ikm), toUint8(salt), toUint8(info), Number(keylen)));
+      const code = algoCodeMap[String(digest || 'sha256').toLowerCase()] ?? 2;
+      const out = nativeCryptoHkdf(code, toUint8(ikm), toUint8(salt), toUint8(info), Number(keylen));
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    },
+    hash(algorithm, data, outputEncoding = 'hex') {
+      return createHash(algorithm).update(data).digest(outputEncoding);
+    },
+  };
+
+  // WebCrypto SubtleCrypto (digest, HMAC, PBKDF2, HKDF, AES-GCM)
+  const subtleCrypto = {
+    async digest(algorithm, data) {
+      const name = typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name;
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : toUint8(data);
+      const out = createHash(String(name || '')).update(bytes).digest();
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    },
+    async importKey(format, keyData, algorithm, extractable, keyUsages) {
+      if (format !== 'raw') throw new Error(`Unsupported SubtleCrypto key format: ${format}`);
+      const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toUint8(keyData));
+      const alg = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
+      return { type: 'secret', extractable: Boolean(extractable), algorithm: alg, usages: Array.from(keyUsages || []), _raw: raw };
+    },
+    async exportKey(format, key) {
+      if (format !== 'raw' || !key || !key._raw) throw new Error('Unsupported key export');
+      if (!key.extractable) throw new Error('Key is not extractable');
+      return key._raw.buffer.slice(key._raw.byteOffset, key._raw.byteOffset + key._raw.byteLength);
+    },
+    async sign(algorithm, key, data) {
+      const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      if (algName !== 'HMAC') throw new Error(`Unsupported SubtleCrypto sign algorithm: ${algName}`);
+      const hashName = typeof key.algorithm.hash === 'string' ? key.algorithm.hash : key.algorithm.hash && key.algorithm.hash.name;
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : toUint8(data);
+      const sig = createHmac(hashName || 'sha256', key._raw).update(bytes).digest();
+      return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
+    },
+    async verify(algorithm, key, signature, data) {
+      const expected = new Uint8Array(await subtleCrypto.sign(algorithm, key, data));
+      const actual = signature instanceof ArrayBuffer ? new Uint8Array(signature) : toUint8(signature);
+      if (expected.byteLength !== actual.byteLength) return false;
+      return cryptoMod.timingSafeEqual(expected, actual);
+    },
+    async deriveBits(algorithm, baseKey, length) {
+      const name = String(algorithm && algorithm.name || '').toUpperCase();
+      const byteLen = Math.floor(length / 8);
+      const hashName = typeof algorithm.hash === 'string' ? algorithm.hash : algorithm.hash && algorithm.hash.name;
+      if (name === 'PBKDF2') {
+        const salt = algorithm.salt instanceof ArrayBuffer ? new Uint8Array(algorithm.salt) : toUint8(algorithm.salt);
+        const out = cryptoMod.pbkdf2Sync(baseKey._raw, salt, algorithm.iterations, byteLen, hashName || 'sha256');
+        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+      }
+      if (name === 'HKDF') {
+        const salt = algorithm.salt instanceof ArrayBuffer ? new Uint8Array(algorithm.salt) : toUint8(algorithm.salt);
+        const info = algorithm.info instanceof ArrayBuffer ? new Uint8Array(algorithm.info) : toUint8(algorithm.info);
+        return cryptoMod.hkdfSync(hashName || 'sha256', baseKey._raw, salt, info, byteLen);
+      }
+      throw new Error(`Unsupported SubtleCrypto deriveBits algorithm: ${name}`);
+    },
+    async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+      const dAlg = typeof derivedKeyType === 'string' ? { name: derivedKeyType } : { ...derivedKeyType };
+      const bitLen = Number(dAlg.length || 256);
+      const bits = await subtleCrypto.deriveBits(algorithm, baseKey, bitLen);
+      return subtleCrypto.importKey('raw', bits, dAlg, extractable, keyUsages);
+    },
+    async encrypt(algorithm, key, data) {
+      const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto encrypt algorithm: ${name}`);
+      if (typeof nativeCryptoAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
+      const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toUint8(algorithm.iv);
+      const aad = algorithm.additionalData
+        ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toUint8(algorithm.additionalData))
+        : new Uint8Array(0);
+      const plain = data instanceof ArrayBuffer ? new Uint8Array(data) : toUint8(data);
+      const res = nativeCryptoAesGcm(true, key._raw, iv, aad, plain);
+      if (!(res instanceof Uint8Array)) throw new Error('AES-GCM encryption failed');
+      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+    },
+    async decrypt(algorithm, key, data) {
+      const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto decrypt algorithm: ${name}`);
+      if (typeof nativeCryptoAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
+      const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toUint8(algorithm.iv);
+      const aad = algorithm.additionalData
+        ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toUint8(algorithm.additionalData))
+        : new Uint8Array(0);
+      const cipher = data instanceof ArrayBuffer ? new Uint8Array(data) : toUint8(data);
+      const res = nativeCryptoAesGcm(false, key._raw, iv, aad, cipher);
+      if (!(res instanceof Uint8Array)) throw new Error('AES-GCM decryption failed');
+      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+    },
+  };
+
+  // Ed25519 KeyObject / createPublicKey / createPrivateKey / sign / verify
+  const ED25519_SPKI_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
+  const ED25519_PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+  function decodePemOrDerWin(input) {
+    if (typeof input === 'string') {
+      const stripped = input.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
+      return Buffer.from(stripped, 'base64');
+    }
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    return toUint8(input);
+  }
+  function bytesPrefixMatchWin(buf, prefix) {
+    if (buf.byteLength < prefix.byteLength) return false;
+    for (let i = 0; i < prefix.byteLength; i++) if (buf[i] !== prefix[i]) return false;
+    return true;
+  }
+  function makeEd25519KeyWin(type, raw32) {
+    const raw = new Uint8Array(raw32);
+    return {
+      type,
+      asymmetricKeyType: 'ed25519',
+      _ed25519Raw: raw,
+      export(opts = {}) {
+        const format = opts.format || 'pem';
+        const prefix = type === 'public' ? ED25519_SPKI_PREFIX : ED25519_PKCS8_PREFIX;
+        const der = Buffer.allocUnsafe(prefix.length + 32);
+        der.set(prefix, 0);
+        der.set(raw, prefix.length);
+        if (format === 'der') return der;
+        const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
+        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+      },
+    };
+  }
+  if (typeof nativeCryptoEd25519 === 'function') {
+    cryptoMod.createPublicKey = function createPublicKey(input) {
+      if (input && typeof input === 'object' && input._ed25519Raw) {
+        if (input.type === 'public') return input;
+        const pub = nativeCryptoEd25519(1, input._ed25519Raw);
+        if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
+        return makeEd25519KeyWin('public', pub);
+      }
+      const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
+      const bytes = decodePemOrDerWin(keyData);
+      if (bytes.byteLength === ED25519_SPKI_PREFIX.length + 32 && bytesPrefixMatchWin(bytes, ED25519_SPKI_PREFIX)) {
+        return makeEd25519KeyWin('public', bytes.subarray(ED25519_SPKI_PREFIX.length));
+      }
+      if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatchWin(bytes, ED25519_PKCS8_PREFIX)) {
+        const pub = nativeCryptoEd25519(1, bytes.subarray(ED25519_PKCS8_PREFIX.length));
+        if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
+        return makeEd25519KeyWin('public', pub);
+      }
+      throw new Error('Unsupported public key format (only Ed25519 SPKI/PKCS8 supported)');
+    };
+    cryptoMod.createPrivateKey = function createPrivateKey(input) {
+      if (input && typeof input === 'object' && input._ed25519Raw && input.type === 'private') return input;
+      const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
+      const bytes = decodePemOrDerWin(keyData);
+      if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatchWin(bytes, ED25519_PKCS8_PREFIX)) {
+        return makeEd25519KeyWin('private', bytes.subarray(ED25519_PKCS8_PREFIX.length));
+      }
+      throw new Error('Unsupported private key format (only Ed25519 PKCS8 supported)');
+    };
+    cryptoMod.generateKeyPairSync = function generateKeyPairSync(type, options) {
+      if (String(type).toLowerCase() !== 'ed25519') throw new Error(`Unsupported key pair type: ${type}`);
+      const pair = nativeCryptoEd25519(0);
+      if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
+      const priv = makeEd25519KeyWin('private', pair.subarray(0, 32));
+      const pub = makeEd25519KeyWin('public', pair.subarray(32, 64));
+      return {
+        publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+        privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+      };
+    };
+    cryptoMod.sign = function sign(algorithm, data, key) {
+      const kObj = (key && key._ed25519Raw) ? key : cryptoMod.createPrivateKey(key);
+      const msg = data instanceof ArrayBuffer ? new Uint8Array(data) : toUint8(data);
+      const sig = nativeCryptoEd25519(2, kObj._ed25519Raw, msg);
+      if (!(sig instanceof Uint8Array)) throw new Error('Ed25519 signing failed');
+      return Buffer.from(sig);
+    };
+    cryptoMod.verify = function verify(algorithm, data, key, signature) {
+      const kObj = (key && key._ed25519Raw) ? key : cryptoMod.createPublicKey(key);
+      const pubRaw = kObj.type === 'public' ? kObj._ed25519Raw : nativeCryptoEd25519(1, kObj._ed25519Raw);
+      const msg = data instanceof ArrayBuffer ? new Uint8Array(data) : toUint8(data);
+      const sig = signature instanceof ArrayBuffer ? new Uint8Array(signature) : toUint8(signature);
+      return Boolean(nativeCryptoEd25519(3, pubRaw, msg, sig));
+    };
+  }
+  cryptoMod.subtle = subtleCrypto;
+  cryptoMod.webcrypto = {
+    subtle: subtleCrypto,
+    randomUUID: cryptoMod.randomUUID,
+    getRandomValues(arr) {
+      const v = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+      nativeRandomBytes(v);
+      return arr;
     },
   };
   cryptoMod.default = cryptoMod;
 
   if (!globalThis.crypto) {
     globalThis.crypto = {
+      subtle: subtleCrypto,
       randomUUID: cryptoMod.randomUUID,
       getRandomValues(arr) {
         const v = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
@@ -2110,6 +2428,8 @@
         return arr;
       },
     };
+  } else if (!globalThis.crypto.subtle) {
+    globalThis.crypto.subtle = subtleCrypto;
   }
 
   // -------------------------------------------------------------------------
@@ -2139,6 +2459,19 @@
     return new URL(`file:///${abs.replace(/^\/+/, '')}`);
   }
   const urlMod = { URL: globalThis.URL, URLSearchParams: globalThis.URLSearchParams, fileURLToPath, pathToFileURL };
+  if (typeof globalThis.URL === 'function') {
+    if (typeof globalThis.URL.parse !== 'function') {
+      globalThis.URL.parse = function parse(input, base) {
+        try { return base !== undefined ? new globalThis.URL(input, base) : new globalThis.URL(input); }
+        catch { return null; }
+      };
+    }
+    if (typeof globalThis.URL.canParse !== 'function') {
+      globalThis.URL.canParse = function canParse(input, base) {
+        return globalThis.URL.parse(input, base) !== null;
+      };
+    }
+  }
   urlMod.default = urlMod;
 
   const utilMod = {
@@ -2199,10 +2532,11 @@
 
   const BunObj = {
     version: '1.3.0-home',
-    revision: 'home-app-0.2.0',
+    revision: 'home-app-0.3.0',
     env: envObj,
     argv: parsedArgv,
     main: parsedArgv[1] || parsedArgv[0] || '',
+    embeddedFiles: [],
     serve: bunServe,
     file(p, opts) { return new BunFile(p, opts); },
     async write(dest, data) {
@@ -2216,6 +2550,35 @@
     sleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, Number(ms) || 0))); },
     gc() { if (typeof winGc === 'function') winGc(); },
     CryptoHasher,
+    hash(data) {
+      const h = createHash('sha256').update(typeof data === 'string' ? data : toUint8(data)).digest();
+      let acc = 0n;
+      for (let i = 0; i < 8; i++) acc = (acc << 8n) | BigInt(h[i]);
+      return acc;
+    },
+    markdown: {
+      render(text, opts) {
+        if (typeof nativeMarkdown === 'function') return nativeMarkdown(String(text || ''), opts || {});
+        return String(text || '');
+      },
+    },
+    password: {
+      hashSync(pw) {
+        const salt = cryptoMod.randomBytes(16).toString('base64');
+        const dk = cryptoMod.pbkdf2Sync(String(pw), salt, 100000, 32, 'sha256').toString('base64');
+        return `$pbkdf2-sha256$i=100000$${salt}$${dk}`;
+      },
+      verifySync(pw, encoded) {
+        const parts = String(encoded).split('$');
+        if (parts[1] !== 'pbkdf2-sha256' || parts.length !== 5) return false;
+        const iters = Number(parts[2].slice(2)) || 100000;
+        const dk = cryptoMod.pbkdf2Sync(String(pw), parts[3], iters, 32, 'sha256');
+        const exp = Buffer.from(parts[4], 'base64');
+        return dk.length === exp.length && cryptoMod.timingSafeEqual(dk, exp);
+      },
+      async hash(pw, opts) { return BunObj.password.hashSync(pw, opts); },
+      async verify(pw, h) { return BunObj.password.verifySync(pw, h); },
+    },
     gzipSync: zlibMod.gzipSync,
     gunzipSync: zlibMod.gunzipSync,
     which(bin) {
@@ -2227,6 +2590,222 @@
   };
   globalThis.Bun = BunObj;
   globalThis.Home = BunObj;
+
+  // Lightweight Intl fallback for slim zig-js builds without ICU
+  if (typeof globalThis.Intl === 'undefined') {
+    const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const MONTHS_ES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+    const pad2 = n => String(n).padStart(2, '0');
+    function DateTimeFormat(locale, opts) {
+      if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locale, opts);
+      const o = opts && typeof opts === 'object' ? { ...opts } : {};
+      this._locale = Array.isArray(locale) ? (locale[0] || 'en-US') : (locale || 'en-US');
+      this._opts = o;
+      this._tz = o.timeZone || envObj.TZ || 'UTC';
+    }
+    DateTimeFormat.prototype.resolvedOptions = function resolvedOptions() {
+      return { locale: this._locale, timeZone: this._tz, calendar: 'gregory', numberingSystem: 'latn' };
+    };
+    DateTimeFormat.prototype.formatToParts = function formatToParts(d) {
+      const dt = d instanceof Date ? d : new Date(d ?? Date.now());
+      const utc = this._tz === 'UTC' || this._tz === 'Etc/UTC' || this._tz === 'GMT';
+      const y = utc ? dt.getUTCFullYear() : dt.getFullYear();
+      const m = (utc ? dt.getUTCMonth() : dt.getMonth()) + 1;
+      const day = utc ? dt.getUTCDate() : dt.getDate();
+      const h = utc ? dt.getUTCHours() : dt.getHours();
+      const min = utc ? dt.getUTCMinutes() : dt.getMinutes();
+      const sec = utc ? dt.getUTCSeconds() : dt.getSeconds();
+      return [
+        { type: 'year', value: String(y) }, { type: 'literal', value: '-' },
+        { type: 'month', value: pad2(m) }, { type: 'literal', value: '-' },
+        { type: 'day', value: pad2(day) }, { type: 'literal', value: ' ' },
+        { type: 'hour', value: pad2(h) }, { type: 'literal', value: ':' },
+        { type: 'minute', value: pad2(min) }, { type: 'literal', value: ':' },
+        { type: 'second', value: pad2(sec) },
+      ];
+    };
+    DateTimeFormat.prototype.format = function format(d) {
+      const dt = d instanceof Date ? d : new Date(d ?? Date.now());
+      const utc = this._tz === 'UTC' || this._tz === 'Etc/UTC' || this._tz === 'GMT';
+      const y = utc ? dt.getUTCFullYear() : dt.getFullYear();
+      const mi = utc ? dt.getUTCMonth() : dt.getMonth();
+      const day = utc ? dt.getUTCDate() : dt.getDate();
+      const h = utc ? dt.getUTCHours() : dt.getHours();
+      const min = utc ? dt.getUTCMinutes() : dt.getMinutes();
+      if (this._opts.hour && !this._opts.year && !this._opts.month && !this._opts.day) return pad2(h);
+      if (this._opts.month === 'short' && this._opts.day) {
+        const isEs = String(this._locale).toLowerCase().startsWith('es');
+        const names = isEs ? MONTHS_ES : MONTHS_EN;
+        return isEs ? `${day} ${names[mi]}` : `${names[mi]} ${day}`;
+      }
+      if (this._opts.year && this._opts.month && this._opts.day) {
+        const base = `${y}-${pad2(mi + 1)}-${pad2(day)}`;
+        return this._opts.hour ? `${base}, ${pad2(h)}:${pad2(min)}` : base;
+      }
+      return dt.toISOString();
+    };
+    class Segmenter {
+      constructor(locale, opts) { this._locale = locale || 'en'; this._opts = opts || {}; }
+      segment(str) {
+        const s = String(str);
+        return {
+          *[Symbol.iterator]() {
+            let i = 0;
+            for (const ch of s) { yield { segment: ch, index: i, input: s }; i += ch.length; }
+          },
+        };
+      }
+    }
+    function NumberFormat(locale, opts) {
+      if (!(this instanceof NumberFormat)) return new NumberFormat(locale, opts);
+      this._locale = locale || 'en-US';
+      this._opts = opts || {};
+    }
+    NumberFormat.prototype.format = function format(n) { return String(n); };
+    function Collator(locale, opts) {
+      if (!(this instanceof Collator)) return new Collator(locale, opts);
+      this._locale = locale || 'en-US';
+      this._opts = opts || {};
+    }
+    Collator.prototype.compare = function compare(a, b) { return a < b ? -1 : a > b ? 1 : 0; };
+    globalThis.Intl = { DateTimeFormat, Segmenter, NumberFormat, Collator };
+  }
+
+  class AsyncLocalStorage {
+    constructor() { this._store = undefined; }
+    getStore() { return this._store; }
+    run(store, fn, ...args) {
+      const prev = this._store;
+      this._store = store;
+      try { return fn(...args); } finally { this._store = prev; }
+    }
+    enterWith(store) { this._store = store; }
+    exit(fn, ...args) { return this.run(undefined, fn, ...args); }
+    static snapshot() {
+      return function runInSnapshot(fn, ...args) { return fn.apply(this, args); };
+    }
+    static bind(fn) { return fn; }
+  }
+  if (typeof globalThis.CompressionStream !== 'function') {
+    function makeWinZlibTransform(format, compress) {
+      const fmt = String(format || '').toLowerCase();
+      const chunks = [];
+      let ctrl;
+      const readable = new HomeReadableStream({ start(c) { ctrl = c; } });
+      const writable = {
+        getWriter() {
+          return {
+            async write(chunk) { if (chunk !== undefined && chunk !== null) chunks.push(toUint8(chunk)); },
+            async close() {
+              try {
+                const input = concatUint8(chunks);
+                let out;
+                if (fmt === 'gzip') out = compress ? zlibMod.gzipSync(input) : zlibMod.gunzipSync(input);
+                else if (fmt === 'deflate') out = compress ? zlibMod.deflateSync(input) : zlibMod.inflateSync(input);
+                else if (fmt === 'deflate-raw') out = compress ? zlibMod.deflateRawSync(input) : zlibMod.inflateRawSync(input);
+                else throw new TypeError(`Unsupported compression format: ${format}`);
+                if (out && out.byteLength > 0) ctrl.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+                ctrl.close();
+              } catch (e) { ctrl.error(e); }
+            },
+            async abort(err) { ctrl.error(err); },
+          };
+        },
+      };
+      return { readable, writable };
+    }
+    globalThis.CompressionStream = class CompressionStream {
+      constructor(format) { const p = makeWinZlibTransform(format, true); this.readable = p.readable; this.writable = p.writable; }
+    };
+    globalThis.DecompressionStream = class DecompressionStream {
+      constructor(format) { const p = makeWinZlibTransform(format, false); this.readable = p.readable; this.writable = p.writable; }
+    };
+  }
+  if (typeof HomeReadableStream.prototype.pipeThrough !== 'function') {
+    HomeReadableStream.prototype.pipeThrough = function pipeThrough(transform) {
+      const reader = this.getReader();
+      const writer = transform.writable.getWriter();
+      (async () => {
+        try {
+          while (true) {
+            const step = await reader.read();
+            if (step.done) break;
+            await writer.write(step.value);
+          }
+          await writer.close();
+        } catch (err) {
+          if (typeof writer.abort === 'function') await writer.abort(err);
+        }
+      })();
+      return transform.readable;
+    };
+  }
+  const asyncHooksMod = { AsyncLocalStorage, default: { AsyncLocalStorage } };
+  const diagChannels = new Map();
+  const diagnosticsChannelMod = {
+    channel(name) {
+      if (!diagChannels.has(name)) {
+        const subs = new Set();
+        diagChannels.set(name, {
+          name,
+          get hasSubscribers() { return subs.size > 0; },
+          subscribe(fn) { subs.add(fn); },
+          unsubscribe(fn) { return subs.delete(fn); },
+          publish(msg) { for (const fn of subs) fn(msg, name); },
+        });
+      }
+      return diagChannels.get(name);
+    },
+    hasSubscribers(name) { return Boolean(diagChannels.get(name)?.hasSubscribers); },
+    subscribe(name, fn) { diagnosticsChannelMod.channel(name).subscribe(fn); },
+    unsubscribe(name, fn) { return diagnosticsChannelMod.channel(name).unsubscribe(fn); },
+  };
+  const timersPromisesMod = {
+    setTimeout(delay = 1, value, options) {
+      return new Promise((resolve, reject) => {
+        const sig = options && options.signal;
+        if (sig && sig.aborted) { reject(sig.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' })); return; }
+        const id = setTimeout(() => resolve(value), Math.max(0, Number(delay) || 0));
+        if (sig && typeof sig.addEventListener === 'function') {
+          sig.addEventListener('abort', () => {
+            clearTimeout(id);
+            reject(sig.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        }
+      });
+    },
+    setImmediate(value) { return new Promise(resolve => setTimeout(() => resolve(value), 0)); },
+  };
+  const netStub = {
+    isIP(input) {
+      const s = String(input || '');
+      if (/^(\d{1,3}\.){3}\d{1,3}$/.test(s) && s.split('.').every(p => Number(p) <= 255)) return 4;
+      if (s.includes(':')) return 6;
+      return 0;
+    },
+    isIPv4(input) { return netStub.isIP(input) === 4; },
+    isIPv6(input) { return netStub.isIP(input) === 6; },
+    createConnection() { throw new Error('node:net.createConnection is not supported on Windows slim home-app'); },
+    connect() { return netStub.createConnection(); },
+    createServer() { throw new Error('node:net.createServer is not supported on Windows slim home-app'); },
+  };
+  const dnsPromisesStub = {
+    async lookup(host) {
+      if (host === 'localhost' || host === '127.0.0.1') return { address: '127.0.0.1', family: 4 };
+      if (host === '::1') return { address: '::1', family: 6 };
+      return { address: String(host), family: netStub.isIP(host) || 4 };
+    },
+  };
+  const httpStub = { STATUS_CODES: { 200: 'OK', 201: 'Created', 204: 'No Content', 302: 'Found', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 500: 'Internal Server Error' } };
+  const tlsStub = { TLSSocket: class TLSSocket {}, connect() { throw new Error('node:tls unavailable in slim home-app'); }, createSecureContext() { return {}; }, rootCertificates: [] };
+  const streamPromisesMod = { async pipeline(...streams) { return streams[streams.length - 1]; }, async finished() {} };
+  const ttyMod = { isatty() { return false; }, ReadStream: class {}, WriteStream: class {} };
+  const rlMod = { createInterface() { return { question(_q, cb) { if (cb) cb(''); }, close() {}, on() { return this; }, once() { return this; } }; } };
+  const perfHooksMod = { performance: { now: () => winNowMs(), timeOrigin: Date.now() } };
+  const v8Mod = { getHeapStatistics() { return { total_heap_size: 0, used_heap_size: 0, heap_size_limit: 0 }; } };
+  const workerThreadsMod = { isMainThread: true, threadId: 0, parentPort: null, workerData: null };
+  const moduleMod = { createRequire() { return homeRequire; }, builtinModules: [] };
+  BunObj.createRequire = () => homeRequire;
 
   // -------------------------------------------------------------------------
   // Built-in Module Registry
@@ -2243,11 +2822,30 @@
     'node:buffer': { Buffer, default: { Buffer } }, buffer: { Buffer, default: { Buffer } },
     'node:url': urlMod, url: urlMod,
     'node:util': utilMod, util: utilMod,
+    'node:util/types': utilMod.types, 'util/types': utilMod.types,
     'node:process': procObj, process: procObj,
     'node:stream': streamMod, stream: streamMod,
     'node:stream/consumers': streamConsumers, 'stream/consumers': streamConsumers,
+    'node:stream/promises': streamPromisesMod, 'stream/promises': streamPromisesMod,
+    'node:timers/promises': timersPromisesMod, 'timers/promises': timersPromisesMod,
+    'node:async_hooks': asyncHooksMod, async_hooks: asyncHooksMod,
+    'node:diagnostics_channel': diagnosticsChannelMod, diagnostics_channel: diagnosticsChannelMod,
+    'node:net': netStub, net: netStub,
+    'node:dns': { promises: dnsPromisesStub }, dns: { promises: dnsPromisesStub },
+    'node:dns/promises': dnsPromisesStub, 'dns/promises': dnsPromisesStub,
+    'node:http': httpStub, http: httpStub,
+    'node:https': httpStub, https: httpStub,
+    'node:http2': {}, http2: {},
+    'node:tls': tlsStub, tls: tlsStub,
+    'node:tty': ttyMod, tty: ttyMod,
+    'node:readline': rlMod, readline: rlMod,
+    'node:perf_hooks': perfHooksMod, perf_hooks: perfHooksMod,
+    'node:v8': v8Mod, v8: v8Mod,
+    'node:worker_threads': workerThreadsMod, worker_threads: workerThreadsMod,
+    'node:module': moduleMod, module: moduleMod,
     'bun:sqlite': sqliteMod,
     'bun:ffi': ffiMod,
+    'bun:test': {},
     bun: BunObj,
   });
 

@@ -88,6 +88,26 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
       error.code = 'ERR_HOME_UNSUPPORTED';
       throw error;
     }
+    static snapshot() {
+      const captured = getContext();
+      return function runInSnapshot(fn, ...args) {
+        callable(fn);
+        const previous = swapContext(captured);
+        try {
+          return Reflect.apply(fn, this, args);
+        }
+        finally {
+          swapContext(previous);
+        }
+      };
+    }
+    static bind(fn) {
+      callable(fn);
+      const run = AsyncLocalStorage.snapshot();
+      return function boundSnapshot(...args) {
+        return run.call(this, fn, ...args);
+      };
+    }
   }
   return { AsyncLocalStorage };
 };

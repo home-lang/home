@@ -556,6 +556,8 @@ const FetchSlot = struct {
     req_url: []u8 = &.{},
     req_headers_json: []u8 = &.{},
     req_body: ?[]u8 = null,
+    follow_redirects: bool = true,
+    decompress: bool = true,
     status: u16 = 0,
     final_url: []u8 = &.{},
     resp_headers_json: []u8 = &.{},
@@ -619,10 +621,14 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
 
     const uri = try std.Uri.parse(slot.req_url);
     const method = std.meta.stringToEnum(std.http.Method, slot.req_method) orelse .GET;
+    const redirect_behavior: std.http.Client.Request.RedirectBehavior = if (slot.follow_redirects and slot.req_body == null)
+        @enumFromInt(@as(u16, 10))
+    else
+        .unhandled;
     var req = try client.request(method, uri, .{
         .headers = std_headers,
         .extra_headers = extra_headers.items,
-        .redirect_behavior = @enumFromInt(10),
+        .redirect_behavior = redirect_behavior,
     });
     defer req.deinit();
 
@@ -659,15 +665,17 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         return;
     }
 
-    const decompress_buf: []u8 = switch (response.head.content_encoding) {
-        .identity => &.{},
-        .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return error.UnsupportedCompressionMethod,
-    };
     var transfer_buf: [8192]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+    var decompress_state: std.http.Decompress = undefined;
+    const reader = if (slot.decompress) blk: {
+        const decompress_buf: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        break :blk response.readerDecompressing(&transfer_buf, &decompress_state, decompress_buf);
+    } else response.reader(&transfer_buf);
     var body_writer = std.Io.Writer.Allocating.init(allocator);
     defer body_writer.deinit();
     _ = reader.streamRemaining(&body_writer.writer) catch |err| switch (err) {
@@ -1486,6 +1494,14 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
             req_body = s;
         }
     }
+    const follow_redirects = if (argc >= 5 and argv[4] != null and !api.JSValueIsUndefined(cx, argv[4]))
+        api.JSValueToBoolean(cx, argv[4])
+    else
+        true;
+    const decompress_opt = if (argc >= 6 and argv[5] != null and !api.JSValueIsUndefined(cx, argv[5]))
+        api.JSValueToBoolean(cx, argv[5])
+    else
+        true;
     var chosen: ?usize = null;
     for (&g_fetch_slots, 0..) |*slot, i| {
         if (slot.state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) { chosen = i; break; }
@@ -1503,6 +1519,8 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     slot.req_url = url;
     slot.req_headers_json = headers_json;
     slot.req_body = req_body;
+    slot.follow_redirects = follow_redirects;
+    slot.decompress = decompress_opt;
     slot.status = 0;
     slot.final_url = &.{};
     slot.resp_headers_json = &.{};

@@ -36,6 +36,7 @@ pub const dns = if (builtin.os.tag != .windows) @import("tool_dns.zig") else str
 pub const vm = if (builtin.os.tag != .windows) @import("tool_vm.zig") else struct {};
 pub const fs = if (builtin.os.tag != .windows) @import("tool_fs.zig") else struct {};
 pub const spawn = if (builtin.os.tag != .windows) @import("tool_spawn.zig") else struct {};
+pub const sockets = if (builtin.os.tag != .windows) @import("tool_sockets.zig") else struct {};
 pub const host = if (builtin.os.tag != .windows) @import("tool_host.zig") else struct {};
 pub const app_host = if (builtin.os.tag != .windows) @import("tool_app_host.zig") else struct {};
 pub const builtins = if (builtin.os.tag != .windows) @import("tool_builtins.zig") else struct {};
