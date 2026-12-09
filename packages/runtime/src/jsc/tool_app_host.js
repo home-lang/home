@@ -2537,6 +2537,196 @@
       };
       builtins['node:tls'] = builtins.tls = tlsStub;
     }
+    if (typeof globalThis.performance === 'undefined') {
+      globalThis.performance = { now: () => Date.now() };
+    }
+    if (globalThis.process && !globalThis.process.stdin) {
+      globalThis.process.stdin = {
+        isTTY: false,
+        on() { return this; },
+        once() { return this; },
+        off() { return this; },
+        removeListener() { return this; },
+        resume() { return this; },
+        pause() { return this; },
+        setRawMode() { return this; },
+      };
+    }
+    if (bunApi && !bunApi.stdout && typeof bunApi.write === 'function') {
+      const stdOutHandle = { _std: 1 };
+      const stdErrHandle = { _std: 2 };
+      const origWrite = bunApi.write.bind(bunApi);
+      bunApi.stdout = stdOutHandle;
+      bunApi.stderr = stdErrHandle;
+      bunApi.write = async (dest, data) => {
+        if (dest === stdOutHandle || dest === stdErrHandle) {
+          const text = typeof data === 'string'
+            ? data
+            : new TextDecoder().decode(data instanceof Uint8Array ? data : new Uint8Array(data));
+          (dest === stdErrHandle ? globalThis.process.stderr : globalThis.process.stdout).write(text);
+          return text.length;
+        }
+        return origWrite(dest, data);
+      };
+    }
+    if (fs && fs.realpathSync && !fs.realpathSync.native) {
+      fs.realpathSync.native = fs.realpathSync;
+    }
+    if (osMod && typeof osMod.networkInterfaces !== 'function') {
+      osMod.networkInterfaces = () => ({});
+    }
+    if (typeof globalThis.setTimeout === 'function' && typeof globalThis.clearTimeout === 'function') {
+      const origST = globalThis.setTimeout;
+      const origCT = globalThis.clearTimeout;
+      const origSI = globalThis.setInterval;
+      const origCI = globalThis.clearInterval;
+      globalThis.clearTimeout = (t) => origCT(t && typeof t === 'object' && '_id' in t ? t._id : t);
+      globalThis.clearInterval = (t) => origCI(t && typeof t === 'object' && '_id' in t ? t._id : t);
+      globalThis.setTimeout = (fn, delay, ...args) => {
+        const id = origST(fn, delay, ...args);
+        if (id && typeof id === 'object' && typeof id.unref === 'function') return id;
+        return { _id: id, [Symbol.toPrimitive]() { return id; }, unref() { return this; }, ref() { return this; } };
+      };
+      globalThis.setInterval = (fn, delay, ...args) => {
+        const id = origSI(fn, delay, ...args);
+        if (id && typeof id === 'object' && typeof id.unref === 'function') return id;
+        return { _id: id, [Symbol.toPrimitive]() { return id; }, unref() { return this; }, ref() { return this; } };
+      };
+    }
+    if (builtins.bun === undefined) {
+      builtins.bun = {
+        ...bunApi,
+        default: bunApi,
+        RedisClient: class RedisClient {
+          constructor() { throw new Error('RedisClient is not available in slim home-app runtime'); }
+        },
+      };
+    } else if (!builtins.bun.RedisClient) {
+      builtins.bun.RedisClient = class RedisClient {
+        constructor() { throw new Error('RedisClient is not available in slim home-app runtime'); }
+      };
+    }
+    const ensureBuiltin = (name, mod) => {
+      if (builtins['node:' + name] === undefined && builtins[name] === undefined) {
+        builtins['node:' + name] = builtins[name] = mod;
+      }
+    };
+    ensureBuiltin('http2', {
+      constants: {},
+      connect() { throw new Error('node:http2 is not supported in slim home-app runtime'); },
+      createServer() { throw new Error('node:http2 is not supported in slim home-app runtime'); },
+    });
+    ensureBuiltin('dgram', {
+      createSocket() { throw new Error('node:dgram is not supported in slim home-app runtime'); },
+    });
+    ensureBuiltin('cluster', { isPrimary: true, isMaster: true, isWorker: false, workers: {} });
+    ensureBuiltin('buffer', { Buffer: BufferCtor, default: { Buffer: BufferCtor } });
+    ensureBuiltin('tty', { isatty: () => false, ReadStream: class {}, WriteStream: class {} });
+    ensureBuiltin('readline', (() => {
+      const rl = {
+        createInterface: () => ({ question: (_q, cb) => cb && cb(''), close() {}, on() { return this; }, once() { return this; } }),
+        emitKeypressEvents() {},
+        cursorTo() {},
+        clearLine() {},
+        moveCursor() {},
+        clearScreenDown() {},
+      };
+      return { ...rl, default: rl };
+    })());
+    if (eventsMod && eventsMod.EventEmitter) {
+      class Stream extends eventsMod.EventEmitter {}
+      ensureBuiltin('stream', { Stream, Readable: Stream, Writable: Stream, Duplex: Stream, Transform: Stream, PassThrough: Stream, default: Stream });
+    }
+    ensureBuiltin('stream/promises', { finished: async () => {}, pipeline: async () => {} });
+    ensureBuiltin('perf_hooks', { performance: globalThis.performance, default: { performance: globalThis.performance } });
+    ensureBuiltin('worker_threads', {
+      isMainThread: true,
+      parentPort: null,
+      workerData: null,
+      threadId: 0,
+      Worker: class { constructor() { throw new Error('node:worker_threads is not supported in slim home-app runtime'); } },
+    });
+    ensureBuiltin('diagnostics_channel', (() => {
+      const ch = { subscribe() {}, unsubscribe() {}, publish() {}, hasSubscribers: false };
+      return {
+        channel: () => ch,
+        tracingChannel: () => ({
+          subscribe() {},
+          unsubscribe() {},
+          traceSync: (fn, _c, t, ...a) => fn.apply(t, a),
+          tracePromise: (fn, _c, t, ...a) => fn.apply(t, a),
+        }),
+        default: { channel: () => ch },
+      };
+    })());
+    ensureBuiltin('v8', {
+      serialize: (v) => BufferCtor.from(JSON.stringify(v)),
+      deserialize: (b) => JSON.parse(BufferCtor.from(b).toString('utf8')),
+      getHeapStatistics: () => ({}),
+    });
+    ensureBuiltin('vm', { runInNewContext: () => undefined, runInThisContext: () => undefined, createContext: (x) => x || {} });
+    ensureBuiltin('inspector', { url: () => undefined, open() {}, close() {}, Session: class {} });
+    // OS-native DNS resolution (dscacheutil on macOS, getent on Linux)
+    const netMod = builtins['node:net'] || builtins.net;
+    const isIpFn = netMod && typeof netMod.isIP === 'function'
+      ? netMod.isIP
+      : (s) => (/^(\d{1,3}\.){3}\d{1,3}$/.test(String(s)) ? 4 : String(s).includes(':') ? 6 : 0);
+    const osDnsLookup = async (host, opts) => {
+      const all = Boolean(opts && typeof opts === 'object' && opts.all);
+      const clean = String(host || '').replace(/^\[|\]$/g, '');
+      const ipVer = isIpFn(clean);
+      if (ipVer) return all ? [{ address: clean, family: ipVer }] : { address: clean, family: ipVer };
+      if (clean.toLowerCase() === 'localhost') {
+        return all ? [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }] : { address: '127.0.0.1', family: 4 };
+      }
+      const records = [];
+      const seen = new Set();
+      const push = (addr) => {
+        const a = String(addr || '').trim();
+        const f = isIpFn(a);
+        if (f && !seen.has(a)) { seen.add(a); records.push({ address: a, family: f }); }
+      };
+      if (globalThis.process && globalThis.process.platform === 'darwin') {
+        const r = bunApi.spawnSync(['/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', clean], { stdout: 'pipe', stderr: 'pipe' });
+        if (r.exitCode === 0) {
+          for (const line of r.stdout.toString().split('\n')) {
+            const m = /^ipv?[46]?_address:\s*(\S+)/.exec(line.trim());
+            if (m) push(m[1]);
+          }
+        }
+      } else {
+        const r = bunApi.spawnSync(['getent', 'ahosts', clean], { stdout: 'pipe', stderr: 'pipe' });
+        if (r.exitCode === 0) {
+          for (const line of r.stdout.toString().split('\n')) push(line.trim().split(/\s+/)[0]);
+        }
+      }
+      if (!records.length) {
+        const err = new Error('getaddrinfo ENOTFOUND ' + clean);
+        err.code = 'ENOTFOUND';
+        throw err;
+      }
+      return all ? records : records[0];
+    };
+    const osDnsPromises = {
+      lookup: osDnsLookup,
+      resolve4: async (h) => (await osDnsLookup(h, { all: true })).filter((r) => r.family === 4).map((r) => r.address),
+      resolve6: async (h) => (await osDnsLookup(h, { all: true })).filter((r) => r.family === 6).map((r) => r.address),
+    };
+    const osDnsMod = {
+      lookup(h, o, cb) {
+        const fn = typeof o === 'function' ? o : cb;
+        const opt = typeof o === 'function' ? {} : o;
+        osDnsLookup(h, opt).then(
+          (r) => (Array.isArray(r) ? fn(null, r) : fn(null, r.address, r.family)),
+          (err) => fn(err),
+        );
+      },
+      promises: osDnsPromises,
+      default: { lookup: null, promises: osDnsPromises },
+    };
+    osDnsMod.default.lookup = osDnsMod.lookup;
+    builtins['node:dns'] = builtins.dns = osDnsMod;
+    builtins['node:dns/promises'] = builtins['dns/promises'] = osDnsPromises;
     if (typeof globalThis.Home === 'object' && globalThis.Home && typeof globalThis.Home.createRequire !== 'function') {
       globalThis.Home.createRequire = () => homeRequire;
     }

@@ -23,7 +23,7 @@ const build_options = @import("build_options");
 const app_runtime = @import("tool_app_runtime");
 
 const g_io = std.Io.Threaded.global_single_threaded.io();
-const HOME_VERSION = "0.3.2";
+const HOME_VERSION = "0.3.4";
 
 const TRAILER_MAGIC_HOME = "HOMEAPP1";
 const TRAILER_MAGIC_ZIGJS = "ZIGJSAPP";

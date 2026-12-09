@@ -2789,12 +2789,82 @@
     connect() { return netStub.createConnection(); },
     createServer() { throw new Error('node:net.createServer is not supported on Windows slim home-app'); },
   };
+  const dnsLookup = async (host, opts) => {
+    const all = Boolean(opts && typeof opts === 'object' && opts.all);
+    const clean = String(host || '').replace(/^\[|\]$/g, '');
+    const ipVer = netStub.isIP(clean);
+    if (ipVer) return all ? [{ address: clean, family: ipVer }] : { address: clean, family: ipVer };
+    if (clean.toLowerCase() === 'localhost') {
+      return all ? [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }] : { address: '127.0.0.1', family: 4 };
+    }
+    const records = [];
+    const seen = new Set();
+    const push = (addr) => {
+      const a = String(addr || '').trim();
+      const f = netStub.isIP(a);
+      if (f && !seen.has(a)) { seen.add(a); records.push({ address: a, family: f }); }
+    };
+    const r = BunObj.spawnSync([
+      'powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+      '[System.Net.Dns]::GetHostAddresses($env:HOME_DNS_HOST) | ForEach-Object { $_.IPAddressToString }',
+    ], { stdout: 'pipe', stderr: 'pipe', env: { ...procObj.env, HOME_DNS_HOST: clean } });
+    if (r.exitCode === 0) {
+      for (const line of r.stdout.toString().split(/\r?\n/)) push(line);
+    }
+    if (!records.length) {
+      const err = new Error('getaddrinfo ENOTFOUND ' + clean);
+      err.code = 'ENOTFOUND';
+      throw err;
+    }
+    return all ? records : records[0];
+  };
   const dnsPromisesStub = {
-    async lookup(host) {
-      if (host === 'localhost' || host === '127.0.0.1') return { address: '127.0.0.1', family: 4 };
-      if (host === '::1') return { address: '::1', family: 6 };
-      return { address: String(host), family: netStub.isIP(host) || 4 };
+    lookup: dnsLookup,
+    resolve4: async (h) => (await dnsLookup(h, { all: true })).filter((r) => r.family === 4).map((r) => r.address),
+    resolve6: async (h) => (await dnsLookup(h, { all: true })).filter((r) => r.family === 6).map((r) => r.address),
+  };
+  const dnsMod = {
+    lookup(h, o, cb) {
+      const fn = typeof o === 'function' ? o : cb;
+      const opt = typeof o === 'function' ? {} : o;
+      dnsLookup(h, opt).then(
+        (r) => (Array.isArray(r) ? fn(null, r) : fn(null, r.address, r.family)),
+        (err) => fn(err),
+      );
     },
+    promises: dnsPromisesStub,
+    default: { lookup: null, promises: dnsPromisesStub },
+  };
+  dnsMod.default.lookup = dnsMod.lookup;
+  if (fsMod.realpathSync && !fsMod.realpathSync.native) fsMod.realpathSync.native = fsMod.realpathSync;
+  if (typeof osMod.networkInterfaces !== 'function') osMod.networkInterfaces = () => ({});
+  if (typeof globalThis.URL === 'function') {
+    if (typeof globalThis.URL.parse !== 'function') {
+      globalThis.URL.parse = (u, b) => { try { return b !== undefined ? new globalThis.URL(u, b) : new globalThis.URL(u); } catch { return null; } };
+    }
+    if (typeof globalThis.URL.canParse !== 'function') {
+      globalThis.URL.canParse = (u, b) => globalThis.URL.parse(u, b) !== null;
+    }
+  }
+  if (!BunObj.stdout && typeof BunObj.write === 'function') {
+    const stdOutHandle = { _std: 1 };
+    const stdErrHandle = { _std: 2 };
+    const origWrite = BunObj.write.bind(BunObj);
+    BunObj.stdout = stdOutHandle;
+    BunObj.stderr = stdErrHandle;
+    BunObj.write = async (dest, data) => {
+      if (dest === stdOutHandle || dest === stdErrHandle) {
+        const text = typeof data === 'string'
+          ? data
+          : new TextDecoder().decode(data instanceof Uint8Array ? data : new Uint8Array(data));
+        (dest === stdErrHandle ? procObj.stderr : procObj.stdout).write(text);
+        return text.length;
+      }
+      return origWrite(dest, data);
+    };
+  }
+  BunObj.RedisClient = class RedisClient {
+    constructor() { throw new Error('RedisClient is not available in slim home-app runtime'); }
   };
   const httpStub = { STATUS_CODES: { 200: 'OK', 201: 'Created', 204: 'No Content', 302: 'Found', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 500: 'Internal Server Error' } };
   const tlsStub = { TLSSocket: class TLSSocket {}, connect() { throw new Error('node:tls unavailable in slim home-app'); }, createSecureContext() { return {}; }, rootCertificates: [] };
@@ -2802,9 +2872,13 @@
   const ttyMod = { isatty() { return false; }, ReadStream: class {}, WriteStream: class {} };
   const rlMod = { createInterface() { return { question(_q, cb) { if (cb) cb(''); }, close() {}, on() { return this; }, once() { return this; } }; } };
   const perfHooksMod = { performance: { now: () => winNowMs(), timeOrigin: Date.now() } };
-  const v8Mod = { getHeapStatistics() { return { total_heap_size: 0, used_heap_size: 0, heap_size_limit: 0 }; } };
-  const workerThreadsMod = { isMainThread: true, threadId: 0, parentPort: null, workerData: null };
+  const v8Mod = { serialize: (v) => Buffer.from(JSON.stringify(v)), deserialize: (b) => JSON.parse(Buffer.from(b).toString('utf8')), getHeapStatistics() { return { total_heap_size: 0, used_heap_size: 0, heap_size_limit: 0 }; } };
+  const workerThreadsMod = { isMainThread: true, threadId: 0, parentPort: null, workerData: null, Worker: class { constructor() { throw new Error('node:worker_threads unavailable in slim home-app'); } } };
   const moduleMod = { createRequire() { return homeRequire; }, builtinModules: [] };
+  const dgramStub = { createSocket() { throw new Error('node:dgram unavailable in slim home-app'); } };
+  const clusterStub = { isPrimary: true, isMaster: true, isWorker: false, workers: {} };
+  const vmStub = { runInNewContext: () => undefined, runInThisContext: () => undefined, createContext: (x) => x || {} };
+  const inspectorStub = { url: () => undefined, open() {}, close() {}, Session: class {} };
   BunObj.createRequire = () => homeRequire;
 
   // -------------------------------------------------------------------------
@@ -2831,22 +2905,27 @@
     'node:async_hooks': asyncHooksMod, async_hooks: asyncHooksMod,
     'node:diagnostics_channel': diagnosticsChannelMod, diagnostics_channel: diagnosticsChannelMod,
     'node:net': netStub, net: netStub,
-    'node:dns': { promises: dnsPromisesStub }, dns: { promises: dnsPromisesStub },
+    'node:dns': dnsMod, dns: dnsMod,
     'node:dns/promises': dnsPromisesStub, 'dns/promises': dnsPromisesStub,
     'node:http': httpStub, http: httpStub,
     'node:https': httpStub, https: httpStub,
-    'node:http2': {}, http2: {},
+    'node:http2': { constants: {}, connect() { throw new Error('node:http2 unavailable'); }, createServer() { throw new Error('node:http2 unavailable'); } },
+    http2: { constants: {}, connect() { throw new Error('node:http2 unavailable'); }, createServer() { throw new Error('node:http2 unavailable'); } },
+    'node:dgram': dgramStub, dgram: dgramStub,
+    'node:cluster': clusterStub, cluster: clusterStub,
     'node:tls': tlsStub, tls: tlsStub,
     'node:tty': ttyMod, tty: ttyMod,
     'node:readline': rlMod, readline: rlMod,
     'node:perf_hooks': perfHooksMod, perf_hooks: perfHooksMod,
     'node:v8': v8Mod, v8: v8Mod,
+    'node:vm': vmStub, vm: vmStub,
+    'node:inspector': inspectorStub, inspector: inspectorStub,
     'node:worker_threads': workerThreadsMod, worker_threads: workerThreadsMod,
     'node:module': moduleMod, module: moduleMod,
     'bun:sqlite': sqliteMod,
     'bun:ffi': ffiMod,
     'bun:test': {},
-    bun: BunObj,
+    bun: { ...BunObj, default: BunObj },
   });
 
   function homeRequire(id) {
