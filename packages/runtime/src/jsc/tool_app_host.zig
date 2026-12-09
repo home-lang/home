@@ -744,7 +744,7 @@ pub const Host = struct {
         const res = evaluate.evaluateUtf8Detailed(
             self.allocator,
             self.ctx,
-            @embedFile("tool_app_host.js"),
+            @import("minified_js").tool_app_host,
             "home:tool-app-host-install",
             1,
         ) catch return;

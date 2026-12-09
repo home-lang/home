@@ -10,6 +10,9 @@ const reported_nodejs_version = "26.3.0";
 /// fast, small, threadsafe). Applied only when statically compiling sqlite3.c
 /// on Linux/Windows/cross targets; macOS links the system libsqlite3 instead.
 const sqlite_amalgamation_flags = [_][]const u8{
+    "-Os",
+    "-ffunction-sections",
+    "-fdata-sections",
     "-DSQLITE_THREADSAFE=1",
     "-DSQLITE_ENABLE_COLUMN_METADATA=1",
     "-DSQLITE_MAX_VARIABLE_NUMBER=250000",
@@ -22,6 +25,11 @@ const sqlite_amalgamation_flags = [_][]const u8{
     "-DSQLITE_ENABLE_UPDATE_DELETE_LIMIT=1",
     "-DSQLITE_UDL_CAPABLE_PARSER=1",
     "-DSQLITE_DQS=0",
+    "-DSQLITE_OMIT_DEPRECATED=1",
+    "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+    "-DSQLITE_OMIT_PROGRESS_CALLBACK=1",
+    "-DSQLITE_OMIT_SHARED_CACHE=1",
+    "-DSQLITE_OMIT_UTF16=1",
     "-Wno-incompatible-pointer-types-discards-qualifiers",
 };
 
@@ -817,7 +825,60 @@ pub fn build(b: *std.Build) void {
         tool_runtime_pkg.addImport("tsconfig", tsconfig_pkg);
         tool_runtime_pkg.addImport("ts_resolver", ts_resolver_pkg);
         tool_runtime_pkg.addImport("tool_yaml_parser", tool_yaml_parser_pkg);
+        // Minify embedded JS runtime shims at build time (ASI-safe comment and
+        // whitespace stripping) to cut binary size and cold-boot JS parse cost.
+        const minify_js_tool = b.addExecutable(.{
+            .name = "minify-js",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("packages/runtime/tools/minify_js.zig"),
+                .target = b.graph.host,
+                .optimize = .ReleaseFast,
+            }),
+        });
+        const run_minify_js = b.addRunArtifact(minify_js_tool);
+        const minified_jsc_dir = run_minify_js.addOutputDirectoryArg("minified_jsc");
+        const embedded_jsc_files = [_][]const u8{
+            "packages/runtime/src/jsc/tool_events.js",
+            "packages/runtime/src/jsc/tool_buffer.js",
+            "packages/runtime/src/jsc/tool_string_decoder.js",
+            "packages/runtime/src/jsc/tool_tty.js",
+            "packages/runtime/src/jsc/tool_streams.js",
+            "packages/runtime/src/jsc/tool_zlib.js",
+            "packages/runtime/src/jsc/tool_glob.js",
+            "packages/runtime/src/jsc/tool_file.js",
+            "packages/runtime/src/jsc/tool_async_hooks.js",
+            "packages/runtime/src/jsc/tool_performance.js",
+            "packages/runtime/src/jsc/tool_markdown.js",
+            "packages/runtime/src/jsc/tool_timers.js",
+            "packages/runtime/src/jsc/tool_spawn.js",
+            "packages/runtime/src/jsc/tool_exec.js",
+            "packages/runtime/src/jsc/tool_sqlite.js",
+            "packages/runtime/src/jsc/tool_v8.js",
+            "packages/runtime/src/jsc/tool_net.js",
+            "packages/runtime/src/jsc/tool_dns.js",
+            "packages/runtime/src/jsc/tool_path_win32.js",
+            "packages/runtime/src/jsc/tool_vm.js",
+            "packages/runtime/src/jsc/tool_function_mocks.js",
+            "packages/runtime/src/jsc/tool_parse_args.js",
+            "packages/runtime/src/jsc/tool_node_extras.js",
+            "packages/runtime/src/jsc/tool_bun_extras.js",
+            "packages/runtime/src/jsc/tool_bun_test.js",
+            "packages/runtime/src/jsc/tool_net_dgram.js",
+            "packages/runtime/src/jsc/tool_http_wire.js",
+            "packages/runtime/src/jsc/tool_node_compat_ext.js",
+            "packages/runtime/src/jsc/tool_builtins.js",
+            "packages/runtime/src/jsc/tool_app_host.js",
+            "packages/runtime/src/jsc/tool_app_host_win.js",
+        };
+        for (embedded_jsc_files) |js_path| {
+            run_minify_js.addFileArg(b.path(js_path));
+        }
+        const minified_js_module = b.createModule(.{
+            .root_source_file = minified_jsc_dir.path(b, "minified_js.zig"),
+        });
+
         tool_runtime_pkg.addImport("tool_sqlite_native", tool_sqlite_native_pkg);
+        tool_runtime_pkg.addImport("minified_js", minified_js_module);
         tool_runtime_pkg.link_libc = true;
         if (tool_use_zig_js) {
             linkZigJs(b, tool_runtime_pkg, configured_zig_js_root);
@@ -876,6 +937,7 @@ pub fn build(b: *std.Build) void {
         tool_app_runtime_pkg.addImport("build_options", tool_build_options_module);
         tool_app_runtime_pkg.addImport("tool_yaml_parser", tool_yaml_parser_pkg);
         tool_app_runtime_pkg.addImport("tool_sqlite_native", tool_sqlite_native_pkg);
+        tool_app_runtime_pkg.addImport("minified_js", minified_js_module);
         tool_app_runtime_pkg.link_libc = true;
         if (tool_use_zig_js) {
             linkZigJs(b, tool_app_runtime_pkg, configured_zig_js_root);
@@ -892,6 +954,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             }),
         });
+        home_app_exe.link_gc_sections = true;
         if (target.result.os.tag == .windows) {
             home_app_exe.root_module.linkSystemLibrary("ws2_32", .{});
             home_app_exe.root_module.linkSystemLibrary("crypt32", .{});

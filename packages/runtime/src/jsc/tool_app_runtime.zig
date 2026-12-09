@@ -21,7 +21,7 @@ pub const evaluate = @import("evaluate.zig");
 pub const extern_fns = @import("extern_fns.zig");
 pub const opaques = @import("opaques.zig");
 
-pub const sqlite_js_source = @embedFile("tool_sqlite.js");
+pub const sqlite_js_source = @import("minified_js").tool_sqlite;
 
 pub const win_host = if (builtin.os.tag == .windows) @import("tool_app_host_win.zig") else struct {};
 

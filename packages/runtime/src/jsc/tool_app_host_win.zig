@@ -985,7 +985,7 @@ const WinHost = struct {
         const res = evaluate.evaluateUtf8Detailed(
             self.allocator,
             self.ctx,
-            @embedFile("tool_app_host_win.js"),
+            @import("minified_js").tool_app_host_win,
             "home:tool-app-host-win",
             1,
         ) catch return;

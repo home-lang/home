@@ -2,92 +2,54 @@
 const std = @import("std");
 const evaluate = @import("evaluate.zig");
 const opaques = @import("opaques.zig");
+const minified_js = @import("minified_js");
+
+fn evalBuiltin(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, source: []const u8, label: [:0]const u8) bool {
+    const res = evaluate.evaluateUtf8Detailed(allocator, ctx, source, label, 1) catch return false;
+    defer res.deinit(allocator);
+    return res.exception == null;
+}
+
+fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptime is_app: bool) void {
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_events, "home:tool-events-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_buffer, "home:tool-buffer-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_string_decoder, "home:tool-string-decoder-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_tty, "home:tool-tty-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_streams, "home:tool-streams-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_zlib, "home:tool-zlib-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_glob, "home:tool-glob-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_file, "home:tool-file-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_async_hooks, "home:tool-async-hooks-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_performance, "home:tool-performance-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_markdown, "home:tool-markdown-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_timers, "home:tool-timers-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_spawn, "home:tool-spawn-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_exec, "home:tool-exec-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_sqlite, "home:tool-sqlite-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_v8, "home:tool-v8-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_net, "home:tool-net-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_dns, "home:tool-dns-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_path_win32, "home:tool-win32-path-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_vm, "home:tool-vm-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_function_mocks, "home:tool-function-mocks-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_parse_args, "home:tool-parse-args-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_node_extras, "home:tool-node-extras-factory-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_bun_extras, "home:tool-bun-extras-factory-install")) return;
+    if (!is_app) {
+        if (!evalBuiltin(allocator, ctx, minified_js.tool_bun_test, "home:tool-bun-test-factory-install")) return;
+    }
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_net_dgram, "home:tool-net-dgram-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_http_wire, "home:tool-http-wire-install")) return;
+    if (!evalBuiltin(allocator, ctx, minified_js.tool_node_compat_ext, "home:tool-node-compat-ext-install")) return;
+    _ = evalBuiltin(allocator, ctx, minified_js.tool_builtins, "home:tool-builtins-install");
+}
 
 pub fn install(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef) void {
-    const events = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_events.js"), "home:tool-events-install", 1) catch return;
-    defer events.deinit(allocator);
-    if (events.exception != null) return;
-    const buffer = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_buffer.js"), "home:tool-buffer-factory-install", 1) catch return;
-    defer buffer.deinit(allocator);
-    if (buffer.exception != null) return;
-    const string_decoder = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_string_decoder.js"), "home:tool-string-decoder-factory-install", 1) catch return;
-    defer string_decoder.deinit(allocator);
-    if (string_decoder.exception != null) return;
-    const tty = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_tty.js"), "home:tool-tty-factory-install", 1) catch return;
-    defer tty.deinit(allocator);
-    if (tty.exception != null) return;
-    const streams = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_streams.js"), "home:tool-streams-factory-install", 1) catch return;
-    defer streams.deinit(allocator);
-    if (streams.exception != null) return;
-    const zlib = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_zlib.js"), "home:tool-zlib-factory-install", 1) catch return;
-    defer zlib.deinit(allocator);
-    if (zlib.exception != null) return;
-    const glob = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_glob.js"), "home:tool-glob-factory-install", 1) catch return;
-    defer glob.deinit(allocator);
-    if (glob.exception != null) return;
-    const file = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_file.js"), "home:tool-file-factory-install", 1) catch return;
-    defer file.deinit(allocator);
-    if (file.exception != null) return;
-    const async_hooks = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_async_hooks.js"), "home:tool-async-hooks-factory-install", 1) catch return;
-    defer async_hooks.deinit(allocator);
-    if (async_hooks.exception != null) return;
-    const performance = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_performance.js"), "home:tool-performance-install", 1) catch return;
-    defer performance.deinit(allocator);
-    if (performance.exception != null) return;
-    const markdown = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_markdown.js"), "home:tool-markdown-install", 1) catch return;
-    defer markdown.deinit(allocator);
-    if (markdown.exception != null) return;
-    const timers = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_timers.js"), "home:tool-timers-install", 1) catch return;
-    defer timers.deinit(allocator);
-    if (timers.exception != null) return;
-    const spawn = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_spawn.js"), "home:tool-spawn-install", 1) catch return;
-    defer spawn.deinit(allocator);
-    if (spawn.exception != null) return;
-    const exec = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_exec.js"), "home:tool-exec-factory-install", 1) catch return;
-    defer exec.deinit(allocator);
-    if (exec.exception != null) return;
-    const sqlite = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_sqlite.js"), "home:tool-sqlite-factory-install", 1) catch return;
-    defer sqlite.deinit(allocator);
-    if (sqlite.exception != null) return;
-    const v8 = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_v8.js"), "home:tool-v8-factory-install", 1) catch return;
-    defer v8.deinit(allocator);
-    if (v8.exception != null) return;
-    const net = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_net.js"), "home:tool-net-factory-install", 1) catch return;
-    defer net.deinit(allocator);
-    if (net.exception != null) return;
-    const dns = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_dns.js"), "home:tool-dns-factory-install", 1) catch return;
-    defer dns.deinit(allocator);
-    if (dns.exception != null) return;
-    const win32_path = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_path_win32.js"), "home:tool-win32-path-factory-install", 1) catch return;
-    defer win32_path.deinit(allocator);
-    if (win32_path.exception != null) return;
-    const vm = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_vm.js"), "home:tool-vm-factory-install", 1) catch return;
-    defer vm.deinit(allocator);
-    if (vm.exception != null) return;
-    const function_mocks = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_function_mocks.js"), "home:tool-function-mocks-factory-install", 1) catch return;
-    defer function_mocks.deinit(allocator);
-    if (function_mocks.exception != null) return;
-    const parse_args = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_parse_args.js"), "home:tool-parse-args-factory-install", 1) catch return;
-    defer parse_args.deinit(allocator);
-    if (parse_args.exception != null) return;
-    const node_extras = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_node_extras.js"), "home:tool-node-extras-factory-install", 1) catch return;
-    defer node_extras.deinit(allocator);
-    if (node_extras.exception != null) return;
-    const bun_extras = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_bun_extras.js"), "home:tool-bun-extras-factory-install", 1) catch return;
-    defer bun_extras.deinit(allocator);
-    if (bun_extras.exception != null) return;
-    const bun_test = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_bun_test.js"), "home:tool-bun-test-factory-install", 1) catch return;
-    defer bun_test.deinit(allocator);
-    if (bun_test.exception != null) return;
-    const net_dgram = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_net_dgram.js"), "home:tool-net-dgram-install", 1) catch return;
-    defer net_dgram.deinit(allocator);
-    if (net_dgram.exception != null) return;
-    const http_wire = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_http_wire.js"), "home:tool-http-wire-install", 1) catch return;
-    defer http_wire.deinit(allocator);
-    if (http_wire.exception != null) return;
-    const compat_ext = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_node_compat_ext.js"), "home:tool-node-compat-ext-install", 1) catch return;
-    defer compat_ext.deinit(allocator);
-    if (compat_ext.exception != null) return;
-    const result = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_builtins.js"), "home:tool-builtins-install", 1) catch return;
-    result.deinit(allocator);
+    installImpl(allocator, ctx, false);
+}
+
+/// Slim installer for standalone `home-app` binaries: omits test-runner shims
+/// (`bun:test`, `function_mocks`) that standalone applications never execute.
+pub fn installForApp(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef) void {
+    installImpl(allocator, ctx, true);
 }

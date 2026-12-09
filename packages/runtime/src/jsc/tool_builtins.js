@@ -1707,7 +1707,7 @@
   builtins['bun:sqlite'] = sqliteFactory(sqliteNative, bufferApi.Buffer);
   const functionMocksFactory = globalThis.__home_tool_function_mocks_factory;
   delete globalThis.__home_tool_function_mocks_factory;
-  builtins['bun:test'] = functionMocksFactory();
+  builtins['bun:test'] = typeof functionMocksFactory === 'function' ? functionMocksFactory() : {};
   builtins.assert = assert;
   builtins['node:assert'] = assert;
   builtins.constants = legacyConstants;
@@ -1844,7 +1844,7 @@
   });
   const bunTestFactory = globalThis.__home_tool_bun_test_factory;
   delete globalThis.__home_tool_bun_test_factory;
-  if (globalThis.__home_tool_test_mode === true) {
+  if (globalThis.__home_tool_test_mode === true && typeof bunTestFactory === 'function') {
     delete globalThis.__home_tool_test_mode;
     const fullBunTest = bunTestFactory(builtins['bun:test'], nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
     const runTestsFn = fullBunTest.__runAllTests;
