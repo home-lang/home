@@ -1191,7 +1191,7 @@
           reqBody = ser.bytes;
           if (!reqHeaders.has('content-type')) reqHeaders.set('content-type', ser.contentType);
           startNativeFetch();
-        }, reject);
+        }).catch(reject);
         return;
       }
 

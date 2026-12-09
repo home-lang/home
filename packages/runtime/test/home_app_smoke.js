@@ -215,6 +215,40 @@
       const { AsyncLocalStorage } = globalThis.__home_require('node:async_hooks');
       assert(typeof AsyncLocalStorage.snapshot === 'function', 'AsyncLocalStorage.snapshot');
       assert(URL.parse('https://example.com/a')?.pathname === '/a' && URL.parse('not a url') === null, 'URL.parse');
+      if (process.platform !== 'win32') {
+        const net = globalThis.__home_require('node:net');
+        assert(typeof net.createConnection === 'function' && typeof net.createServer === 'function', 'node:net socket API');
+        const sockPath = path.join(os.tmpdir(), `home_app_unix_${process.pid}_${Date.now()}.sock`);
+        try { fs.unlinkSync(sockPath); } catch {}
+        const reply = await new Promise((resolve, reject) => {
+          const srv = net.createServer(conn => {
+            conn.on('data', chunk => {
+              if (chunk.toString('utf8').includes('zPING')) {
+                conn.write(Buffer.from('PONG\0'));
+                conn.end();
+              }
+            });
+          });
+          srv.on('error', reject);
+          srv.listen(sockPath, () => {
+            const client = net.createConnection({ path: sockPath });
+            const chunks = [];
+            client.on('connect', () => client.write(Buffer.from('zPING\0')));
+            client.on('data', d => chunks.push(d));
+            client.on('end', () => {
+              client.destroy();
+              srv.close();
+              resolve(Buffer.concat(chunks).toString('utf8'));
+            });
+            client.on('error', err => { srv.close(); reject(err); });
+          });
+        });
+        try { fs.unlinkSync(sockPath); } catch {}
+        assert(reply === 'PONG\0', `Unix socket round-trip got ${JSON.stringify(reply)}`);
+        const dnsP = globalThis.__home_require('node:dns/promises');
+        const looked = await dnsP.lookup('127.0.0.1');
+        assert(looked && looked.address === '127.0.0.1' && looked.family === 4, 'node:dns/promises lookup');
+      }
     } finally {
       redirServer.stop();
     }

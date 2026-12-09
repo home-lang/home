@@ -2706,11 +2706,42 @@
     };
     globalThis.__home_tool_run_bun_tests = runTestsFn;
   } else {
-    delete globalThis.__home_tool_install_net_dgram;
     delete globalThis.__home_tool_install_http_wire;
     delete globalThis.__home_tool_install_compat_ext;
   }
   globalThis.Bun = bunApi;
   builtins.bun = bunApi;
+  if (!builtins.dns && builtins['node:dns/promises']) {
+    const dnsP = builtins['node:dns/promises'];
+    const dnsSyncMod = {
+      promises: dnsP,
+      ADDRCONFIG: 1024,
+      V4MAPPED: 2048,
+      ALL: 16,
+      lookup(hostname, optionsOrCb, maybeCb) {
+        const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+        const opts = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
+        if (typeof cb !== 'function') throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: 'ERR_INVALID_ARG_TYPE' });
+        dnsP.lookup(hostname, opts).then(
+          res => {
+            if (Array.isArray(res)) cb(null, res);
+            else cb(null, res.address, res.family);
+          },
+          err => cb(err),
+        );
+      },
+      getDefaultResultOrder() { return 'verbatim'; },
+      setDefaultResultOrder() {},
+    };
+    builtins.dns = dnsSyncMod;
+    builtins['node:dns'] = dnsSyncMod;
+  }
+  if (typeof globalThis.__home_tool_install_net_dgram === 'function') {
+    const installNetDgram = globalThis.__home_tool_install_net_dgram;
+    delete globalThis.__home_tool_install_net_dgram;
+    if (globalThis.__home_tool_sockets) {
+      installNetDgram(builtins);
+    }
+  }
   globalThis.__home_tool_builtins = builtins;
 })();
