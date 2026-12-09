@@ -610,6 +610,7 @@
     result.mtime = new Date(result.mtimeMs);
     result.ctime = new Date(result.ctimeMs);
     if (result.atimeMs !== undefined) result.atime = new Date(result.atimeMs);
+    if (result.birthtimeMs !== undefined) result.birthtime = new Date(result.birthtimeMs);
     return result;
   }
   function syncStat(operation, path, options) {

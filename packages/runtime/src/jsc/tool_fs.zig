@@ -704,7 +704,7 @@ fn operation(
         // before applying Node's distinct stat/lstat throwIfNoEntry policies.
         while (true) {
             const result = if (native_linux)
-                std.c.statx(std.c.AT.FDCWD, path_z, flags, std.os.linux.STATX.BASIC_STATS, &stat)
+                std.c.statx(std.c.AT.FDCWD, path_z, flags, std.os.linux.STATX.BASIC_STATS | std.os.linux.STATX.BTIME, &stat)
             else
                 std.c.fstatat(std.c.AT.FDCWD, path_z, &stat, flags);
             const err = std.posix.errno(result);
@@ -733,15 +733,35 @@ fn operation(
             std.fmt.bufPrint(&identity_buffer, "{d}:{d}:{d}", .{ stat.dev_major, stat.dev_minor, stat.ino }) catch unreachable
         else
             std.fmt.bufPrint(&identity_buffer, "{d}:{d}", .{ stat.dev, stat.ino }) catch unreachable;
+        const dev_num: f64 = if (native_linux)
+            @floatFromInt((@as(u64, stat.dev_major) << 20) | @as(u64, stat.dev_minor))
+        else
+            @floatFromInt(stat.dev);
+        const ctime_ms = statTimeMillis(if (native_linux) stat.ctime else stat.ctime());
+        const birthtime_ms: f64 = if (native_linux)
+            if ((@as(u32, @bitCast(stat.mask)) & @as(u32, @bitCast(std.os.linux.STATX.BTIME))) != 0)
+                statTimeMillis(stat.btime)
+            else
+                ctime_ms
+        else if (builtin.os.tag == .macos)
+            statTimeMillis(stat.birthtime())
+        else
+            ctime_ms;
         set(c, object, "identity", text(c, identity));
         set(c, object, "kind", text(c, @tagName(kind)));
+        set(c, object, "dev", api.JSValueMakeNumber(c, dev_num));
         set(c, object, "mode", api.JSValueMakeNumber(c, @floatFromInt(stat.mode)));
         set(c, object, "size", api.JSValueMakeNumber(c, @floatFromInt(stat.size)));
         set(c, object, "ino", api.JSValueMakeNumber(c, @floatFromInt(stat.ino)));
         set(c, object, "nlink", api.JSValueMakeNumber(c, @floatFromInt(stat.nlink)));
+        set(c, object, "uid", api.JSValueMakeNumber(c, @floatFromInt(stat.uid)));
+        set(c, object, "gid", api.JSValueMakeNumber(c, @floatFromInt(stat.gid)));
+        set(c, object, "blksize", api.JSValueMakeNumber(c, @floatFromInt(stat.blksize)));
+        set(c, object, "blocks", api.JSValueMakeNumber(c, @floatFromInt(stat.blocks)));
         set(c, object, "mtimeMs", api.JSValueMakeNumber(c, statTimeMillis(if (native_linux) stat.mtime else stat.mtime())));
-        set(c, object, "ctimeMs", api.JSValueMakeNumber(c, statTimeMillis(if (native_linux) stat.ctime else stat.ctime())));
+        set(c, object, "ctimeMs", api.JSValueMakeNumber(c, ctime_ms));
         set(c, object, "atimeMs", api.JSValueMakeNumber(c, statTimeMillis(if (native_linux) stat.atime else stat.atime())));
+        set(c, object, "birthtimeMs", api.JSValueMakeNumber(c, birthtime_ms));
     } else return failure(c, object, error.Unsupported);
     return @ptrCast(object);
 }
