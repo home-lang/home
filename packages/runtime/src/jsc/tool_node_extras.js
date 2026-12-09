@@ -14,6 +14,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     Buffer, assert, strict, AssertionError, utilApi, cryptoApi, urlApi,
     posixPath, win32Path, builtins, eventsApi, childProcess, nativeRandomBytes,
     nativeHash, nativeHmac, nativePbkdf2, nativeHkdf, nativeTimingSafeEqual,
+    nativeAesGcm, nativeEd25519,
   } = deps;
 
   function argError(code, message, isRange) {
@@ -1378,7 +1379,147 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       throw new Error(`Unsupported SubtleCrypto deriveBits algorithm: ${name}`);
     },
+    async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+      const dAlg = typeof derivedKeyType === 'string' ? { name: derivedKeyType } : { ...derivedKeyType };
+      const bitLen = Number(dAlg.length || 256);
+      const bits = await subtleCrypto.deriveBits(algorithm, baseKey, bitLen);
+      return subtleCrypto.importKey('raw', bits, dAlg, extractable, keyUsages);
+    },
+    async encrypt(algorithm, key, data) {
+      const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto encrypt algorithm: ${name}`);
+      if (typeof nativeAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
+      const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+      const aad = algorithm.additionalData
+        ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
+        : new Uint8Array(0);
+      const plain = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
+      const res = nativeAesGcm(true, key._raw, iv, aad, plain);
+      if (!(res instanceof Uint8Array)) throw new Error('AES-GCM encryption failed');
+      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+    },
+    async decrypt(algorithm, key, data) {
+      const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto decrypt algorithm: ${name}`);
+      if (typeof nativeAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
+      const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
+      const aad = algorithm.additionalData
+        ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
+        : new Uint8Array(0);
+      const cipher = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
+      const res = nativeAesGcm(false, key._raw, iv, aad, cipher);
+      if (!(res instanceof Uint8Array)) throw new Error('AES-GCM decryption failed');
+      return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+    },
   };
+
+  // ---- Ed25519 KeyObject / createPublicKey / createPrivateKey / sign / verify ----
+  const ED25519_SPKI_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
+  const ED25519_PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+
+  function decodePemOrDer(input) {
+    if (typeof input === 'string') {
+      const stripped = input.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
+      return Buffer.from(stripped, 'base64');
+    }
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    return toBytes(input);
+  }
+
+  function bytesPrefixMatch(buf, prefix) {
+    if (buf.byteLength < prefix.byteLength) return false;
+    for (let i = 0; i < prefix.byteLength; i++) if (buf[i] !== prefix[i]) return false;
+    return true;
+  }
+
+  function makeEd25519KeyObject(type, raw32) {
+    const raw = new Uint8Array(raw32);
+    return {
+      type,
+      asymmetricKeyType: 'ed25519',
+      _ed25519Raw: raw,
+      export(opts = {}) {
+        const format = opts.format || 'pem';
+        const prefix = type === 'public' ? ED25519_SPKI_PREFIX : ED25519_PKCS8_PREFIX;
+        const der = Buffer.allocUnsafe(prefix.length + 32);
+        der.set(prefix, 0);
+        der.set(raw, prefix.length);
+        if (format === 'der') return der;
+        const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
+        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+      },
+    };
+  }
+
+  if (typeof nativeEd25519 === 'function') {
+    cryptoApi.createPublicKey = function createPublicKey(input) {
+      if (input && typeof input === 'object' && input._ed25519Raw) {
+        if (input.type === 'public') return input;
+        const pub = nativeEd25519(1, input._ed25519Raw);
+        if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
+        return makeEd25519KeyObject('public', pub);
+      }
+      const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
+      const bytes = decodePemOrDer(keyData);
+      if (bytes.byteLength === ED25519_SPKI_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_SPKI_PREFIX)) {
+        return makeEd25519KeyObject('public', bytes.subarray(ED25519_SPKI_PREFIX.length));
+      }
+      if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_PKCS8_PREFIX)) {
+        const pub = nativeEd25519(1, bytes.subarray(ED25519_PKCS8_PREFIX.length));
+        if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
+        return makeEd25519KeyObject('public', pub);
+      }
+      throw new Error('Unsupported public key format (only Ed25519 SPKI/PKCS8 supported)');
+    };
+
+    cryptoApi.createPrivateKey = function createPrivateKey(input) {
+      if (input && typeof input === 'object' && input._ed25519Raw && input.type === 'private') return input;
+      const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
+      const bytes = decodePemOrDer(keyData);
+      if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_PKCS8_PREFIX)) {
+        return makeEd25519KeyObject('private', bytes.subarray(ED25519_PKCS8_PREFIX.length));
+      }
+      throw new Error('Unsupported private key format (only Ed25519 PKCS8 supported)');
+    };
+
+    cryptoApi.generateKeyPairSync = function generateKeyPairSync(type, options) {
+      if (String(type).toLowerCase() !== 'ed25519') {
+        throw new Error(`Unsupported key pair type: ${type}`);
+      }
+      const pair = nativeEd25519(0);
+      if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
+      const priv = makeEd25519KeyObject('private', pair.subarray(0, 32));
+      const pub = makeEd25519KeyObject('public', pair.subarray(32, 64));
+      return {
+        publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+        privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+      };
+    };
+
+    cryptoApi.sign = function sign(algorithm, data, key) {
+      const kObj = (key && key._ed25519Raw) ? key : cryptoApi.createPrivateKey(key);
+      if (kObj.asymmetricKeyType !== 'ed25519' || kObj.type !== 'private') {
+        throw new Error('Only Ed25519 private keys are supported by crypto.sign');
+      }
+      const msg = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
+      const sig = nativeEd25519(2, kObj._ed25519Raw, msg);
+      if (!(sig instanceof Uint8Array)) throw new Error('Ed25519 signing failed');
+      return Buffer.from(sig);
+    };
+
+    cryptoApi.verify = function verify(algorithm, data, key, signature) {
+      const kObj = (key && key._ed25519Raw) ? key : cryptoApi.createPublicKey(key);
+      if (kObj.asymmetricKeyType !== 'ed25519') {
+        throw new Error('Only Ed25519 public keys are supported by crypto.verify');
+      }
+      const pubRaw = kObj.type === 'public' ? kObj._ed25519Raw : nativeEd25519(1, kObj._ed25519Raw);
+      const msg = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
+      const sig = signature instanceof ArrayBuffer ? new Uint8Array(signature) : toBytes(signature);
+      return Boolean(nativeEd25519(3, pubRaw, msg, sig));
+    };
+  }
+
   cryptoApi.subtle = subtleCrypto;
   cryptoApi.webcrypto = {
     subtle: subtleCrypto,

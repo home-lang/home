@@ -297,6 +297,113 @@ fn cryptoTimingSafeEqual(
     return api.JSValueMakeBoolean(c, diff == 0);
 }
 
+fn cryptoAesGcm(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    // (encrypt: bool, key: u8[16|32], iv: u8[12], aad: u8[], data: u8[])
+    if (count != 5 or args[0] == null) return api.JSValueMakeBoolean(c, false);
+    const is_encrypt = api.JSValueToBoolean(c, args[0]);
+    const key = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const iv = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const aad = sliceFromUint8Array(c, args[3], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const data = sliceFromUint8Array(c, args[4], exception) orelse return api.JSValueMakeBoolean(c, false);
+    if (iv.len != 12) return api.JSValueMakeBoolean(c, false);
+    if (key.len != 16 and key.len != 32) return api.JSValueMakeBoolean(c, false);
+
+    const allocator = std.heap.smp_allocator;
+    if (is_encrypt) {
+        const out = allocator.alloc(u8, data.len + 16) catch return api.JSValueMakeBoolean(c, false);
+        defer allocator.free(out);
+        var tag: [16]u8 = undefined;
+        if (key.len == 16) {
+            std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..16].*);
+        } else {
+            std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..32].*);
+        }
+        @memcpy(out[data.len..][0..16], &tag);
+        return managedBytes(c, out, exception);
+    } else {
+        if (data.len < 16) return api.JSValueMakeBoolean(c, false);
+        const ct_len = data.len - 16;
+        const out = allocator.alloc(u8, ct_len) catch return api.JSValueMakeBoolean(c, false);
+        defer allocator.free(out);
+        const tag = data[ct_len..][0..16].*;
+        if (key.len == 16) {
+            std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..16].*) catch return api.JSValueMakeBoolean(c, false);
+        } else {
+            std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..32].*) catch return api.JSValueMakeBoolean(c, false);
+        }
+        return managedBytes(c, out, exception);
+    }
+}
+
+fn cryptoEd25519(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count < 1 or args[0] == null) return api.JSValueMakeBoolean(c, false);
+    const op = api.JSValueToNumber(c, args[0], exception);
+    const Ed25519 = std.crypto.sign.Ed25519;
+
+    // op 0: generate keypair -> [seed(32) || pub(32)]
+    if (op == 0) {
+        var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        io.randomSecure(&seed) catch return api.JSValueMakeBoolean(c, false);
+        const kp = Ed25519.KeyPair.generateDeterministic(seed) catch return api.JSValueMakeBoolean(c, false);
+        var out: [64]u8 = undefined;
+        @memcpy(out[0..32], &seed);
+        @memcpy(out[32..64], &kp.public_key.bytes);
+        return managedBytes(c, &out, exception);
+    }
+    // op 1: derive public key from 32-byte seed
+    if (op == 1 and count == 2) {
+        const seed = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+        if (seed.len != Ed25519.KeyPair.seed_length) return api.JSValueMakeBoolean(c, false);
+        const kp = Ed25519.KeyPair.generateDeterministic(seed[0..32].*) catch return api.JSValueMakeBoolean(c, false);
+        return managedBytes(c, &kp.public_key.bytes, exception);
+    }
+    // op 2: sign(seed32, message) -> sig64
+    if (op == 2 and count == 3) {
+        const seed = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+        const msg = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
+        if (seed.len != Ed25519.KeyPair.seed_length) return api.JSValueMakeBoolean(c, false);
+        const kp = Ed25519.KeyPair.generateDeterministic(seed[0..32].*) catch return api.JSValueMakeBoolean(c, false);
+        const sig = kp.sign(msg, null) catch return api.JSValueMakeBoolean(c, false);
+        const sig_bytes = sig.toBytes();
+        return managedBytes(c, &sig_bytes, exception);
+    }
+    // op 3: verify(pub32, message, sig64) -> bool
+    if (op == 3 and count == 4) {
+        const pub_bytes = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+        const msg = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
+        const sig_bytes = sliceFromUint8Array(c, args[3], exception) orelse return api.JSValueMakeBoolean(c, false);
+        if (pub_bytes.len != Ed25519.PublicKey.encoded_length or sig_bytes.len != Ed25519.Signature.encoded_length) {
+            return api.JSValueMakeBoolean(c, false);
+        }
+        const pk = Ed25519.PublicKey.fromBytes(pub_bytes[0..32].*) catch return api.JSValueMakeBoolean(c, false);
+        const sig = Ed25519.Signature.fromBytes(sig_bytes[0..64].*);
+        sig.verify(msg, pk) catch return api.JSValueMakeBoolean(c, false);
+        return api.JSValueMakeBoolean(c, true);
+    }
+    return api.JSValueMakeBoolean(c, false);
+}
+
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_random_bytes", randomBytes);
     callback.registerCallback(ctx, global, "__home_tool_sha256", sha256);
@@ -305,6 +412,8 @@ pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_crypto_pbkdf2", cryptoPbkdf2);
     callback.registerCallback(ctx, global, "__home_tool_crypto_hkdf", cryptoHkdf);
     callback.registerCallback(ctx, global, "__home_tool_crypto_timing_safe_equal", cryptoTimingSafeEqual);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_aes_gcm", cryptoAesGcm);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_ed25519", cryptoEd25519);
 }
 
 test "managed SHA256 state round trips all block boundaries and copies" {

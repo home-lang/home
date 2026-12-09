@@ -110,11 +110,15 @@
   const nativeCryptoPbkdf2 = globalThis.__home_tool_crypto_pbkdf2;
   const nativeCryptoHkdf = globalThis.__home_tool_crypto_hkdf;
   const nativeCryptoTimingSafeEqual = globalThis.__home_tool_crypto_timing_safe_equal;
+  const nativeCryptoAesGcm = globalThis.__home_tool_crypto_aes_gcm;
+  const nativeCryptoEd25519 = globalThis.__home_tool_crypto_ed25519;
   delete globalThis.__home_tool_crypto_hash;
   delete globalThis.__home_tool_crypto_hmac;
   delete globalThis.__home_tool_crypto_pbkdf2;
   delete globalThis.__home_tool_crypto_hkdf;
   delete globalThis.__home_tool_crypto_timing_safe_equal;
+  delete globalThis.__home_tool_crypto_aes_gcm;
+  delete globalThis.__home_tool_crypto_ed25519;
   const hashStates = new WeakMap();
   function hashOptions(options) {
     if (options === undefined || options === null) return;
@@ -1819,6 +1823,8 @@
     nativePbkdf2: nativeCryptoPbkdf2,
     nativeHkdf: nativeCryptoHkdf,
     nativeTimingSafeEqual: nativeCryptoTimingSafeEqual,
+    nativeAesGcm: nativeCryptoAesGcm,
+    nativeEd25519: nativeCryptoEd25519,
   });
   const bunExtrasFactory = globalThis.__home_tool_bun_extras_factory;
   delete globalThis.__home_tool_bun_extras_factory;
