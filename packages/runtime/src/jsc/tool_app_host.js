@@ -1584,6 +1584,84 @@
     if (typeof fs.chmod !== 'function') fs.chmod = wrapAsyncCallback((p, m) => fs.chmodSync(p, m));
     if (typeof fs.mkdtemp !== 'function') fs.mkdtemp = wrapAsyncCallback((p, o) => fs.mkdtempSync(p, o));
 
+    if (typeof fs.watch !== 'function') {
+      fs.watch = function watch(filename, options, listener) {
+        if (typeof options === 'function') {
+          listener = options;
+          options = {};
+        }
+        const opts = typeof options === 'string' ? { encoding: options } : (options || {});
+        const target = String(filename);
+        const initialStat = fs.statSync(target);
+        const isDir = initialStat.isDirectory();
+        const watcher = new EventEmitter();
+        if (typeof listener === 'function') watcher.on('change', listener);
+
+        let closed = false;
+        let lastMtimeMs = initialStat.mtimeMs;
+        let lastSize = initialStat.size;
+        let knownEntries = null;
+        if (isDir) {
+          try { knownEntries = new Set(fs.readdirSync(target)); }
+          catch { knownEntries = new Set(); }
+        }
+
+        const intervalMs = Math.max(250, Number(opts.interval) || 1500);
+        const timer = setInterval(() => {
+          if (closed) return;
+          try {
+            const st = fs.statSync(target);
+            if (isDir && st.isDirectory()) {
+              let current = null;
+              try { current = new Set(fs.readdirSync(target)); } catch { return; }
+              if (knownEntries) {
+                for (const name of current) {
+                  if (!knownEntries.has(name)) watcher.emit('change', 'rename', name);
+                }
+                for (const name of knownEntries) {
+                  if (!current.has(name)) watcher.emit('change', 'rename', name);
+                }
+              }
+              knownEntries = current;
+              if (st.mtimeMs !== lastMtimeMs) lastMtimeMs = st.mtimeMs;
+            } else if (st.mtimeMs !== lastMtimeMs || st.size !== lastSize) {
+              lastMtimeMs = st.mtimeMs;
+              lastSize = st.size;
+              const base = target.slice(target.lastIndexOf('/') + 1);
+              watcher.emit('change', 'change', base);
+            }
+          } catch (err) {
+            if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+              const base = target.slice(target.lastIndexOf('/') + 1);
+              watcher.emit('change', 'rename', base);
+              watcher.close();
+            } else {
+              watcher.emit('error', err);
+            }
+          }
+        }, intervalMs);
+
+        if (opts.persistent === false && timer && typeof timer.unref === 'function') {
+          timer.unref();
+        }
+        watcher.close = function close() {
+          if (closed) return;
+          closed = true;
+          clearInterval(timer);
+          watcher.emit('close');
+        };
+        watcher.ref = function ref() {
+          if (timer && typeof timer.ref === 'function') timer.ref();
+          return watcher;
+        };
+        watcher.unref = function unref() {
+          if (timer && typeof timer.unref === 'function') timer.unref();
+          return watcher;
+        };
+        return watcher;
+      };
+    }
+
     if (typeof fs.truncateSync !== 'function' || fullAppMode) {
       fs.truncateSync = function truncateSync(targetPath, len) {
         const p = String(targetPath);

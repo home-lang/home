@@ -123,14 +123,42 @@
     Bun.gc();
     await Bun.sleep(20);
 
-    // 8. OS & process primitives + fs.promises.lstat + symlink/readlink
+    // 8. OS & process primitives + fs.promises.lstat + symlink/readlink + renameSync + watch
     const ls = await fsp.lstat(tmpFile);
     assert(ls.isFile() && ls.size === payload.byteLength, 'fs.promises.lstat');
     if (!isWin) {
+      assert(typeof ls.dev === 'number' && typeof ls.uid === 'number' && typeof ls.gid === 'number', 'lstat dev/uid/gid');
+      assert(typeof ls.blocks === 'number' && ls.blocks > 0 && typeof ls.blksize === 'number', 'lstat blocks/blksize');
+      assert(typeof ls.birthtimeMs === 'number' && ls.birthtime instanceof Date, 'lstat birthtime');
+      assert(typeof process.getuid === 'function' && process.getuid() >= 0, 'process.getuid');
+      assert(typeof process.geteuid === 'function' && process.geteuid() >= 0, 'process.geteuid');
+      assert(typeof process.getgid === 'function' && process.getgid() >= 0, 'process.getgid');
+      assert(typeof process.getegid === 'function' && process.getegid() >= 0, 'process.getegid');
+
+      const renamedFile = tmpFile + '.renamed';
+      fs.renameSync(tmpFile, renamedFile);
+      assert(fs.existsSync(renamedFile) && !fs.existsSync(tmpFile), 'fs.renameSync');
+      fs.renameSync(renamedFile, tmpFile);
+      assert(fs.existsSync(tmpFile) && !fs.existsSync(renamedFile), 'fs.renameSync back');
+
       const linkPath = tmpFile + '.lnk';
       fs.symlinkSync(tmpFile, linkPath);
       assert(fs.readlinkSync(linkPath) === tmpFile, 'symlinkSync/readlinkSync');
       fs.unlinkSync(linkPath);
+
+      const watchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'home-app-watch-'));
+      try {
+        let sawEvent = false;
+        const watcher = fs.watch(watchDir, { persistent: false, interval: 250 }, (eventType, name) => {
+          if (eventType === 'rename' && name === 'probe.txt') sawEvent = true;
+        });
+        fs.writeFileSync(path.join(watchDir, 'probe.txt'), 'ok');
+        for (let i = 0; i < 12 && !sawEvent; i++) await Bun.sleep(60);
+        watcher.close();
+        assert(sawEvent, 'fs.watch detects file creation');
+      } finally {
+        fs.rmSync(watchDir, { recursive: true, force: true });
+      }
     }
     assert(os.totalmem() > 0 && os.freemem() > 0 && os.freemem() <= os.totalmem(), 'os.freemem <= os.totalmem');
     assert(os.loadavg().length === 3, 'os.loadavg');

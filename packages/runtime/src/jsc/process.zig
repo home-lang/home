@@ -177,6 +177,18 @@ fn staticInfoNative(
     setProp(c, object, "version", jsStringValue(c, "v" ++ node_version));
     setProp(c, object, "node", jsStringValue(c, node_version));
     setProp(c, object, "pid", extern_fns.JSValueMakeNumber(c, @floatFromInt(std.c.getpid())));
+    if (comptime builtin.os.tag != .windows) {
+        const c_ids = struct {
+            extern "c" fn getuid() c_uint;
+            extern "c" fn geteuid() c_uint;
+            extern "c" fn getgid() c_uint;
+            extern "c" fn getegid() c_uint;
+        };
+        setProp(c, object, "uid", extern_fns.JSValueMakeNumber(c, @floatFromInt(c_ids.getuid())));
+        setProp(c, object, "euid", extern_fns.JSValueMakeNumber(c, @floatFromInt(c_ids.geteuid())));
+        setProp(c, object, "gid", extern_fns.JSValueMakeNumber(c, @floatFromInt(c_ids.getgid())));
+        setProp(c, object, "egid", extern_fns.JSValueMakeNumber(c, @floatFromInt(c_ids.getegid())));
+    }
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe: []const u8 = if (std.process.executablePath(std.Options.debug_io, &exe_buf)) |n| exe_buf[0..n] else |_| "";
     setProp(c, object, "execPath", jsStringValue(c, exe));
@@ -453,6 +465,10 @@ const install_glue =
     \\    },
     \\    features: { debug: false },
     \\    pid: info.pid,
+    \\    getuid: info.uid !== undefined ? function() { return info.uid; } : undefined,
+    \\    geteuid: info.euid !== undefined ? function() { return info.euid; } : undefined,
+    \\    getgid: info.gid !== undefined ? function() { return info.gid; } : undefined,
+    \\    getegid: info.egid !== undefined ? function() { return info.egid; } : undefined,
     \\    execPath: info.execPath,
     \\    execArgv: [],
     \\    exitCode: undefined,
