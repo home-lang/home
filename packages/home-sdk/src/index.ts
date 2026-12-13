@@ -1,0 +1,183 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export type HomeCompilerTarget =
+  | 'linux-x64'
+  | 'linux-arm64'
+  | 'darwin-x64'
+  | 'darwin-arm64'
+  | 'windows-x64'
+  | 'windows-arm64'
+
+export type HomeAppTarget =
+  | 'darwin-arm64'
+  | 'linux-x64'
+  | 'windows-x64'
+
+export interface ReleaseArtifactEntry {
+  kind: 'compiler' | 'home-app'
+  target: string
+  filename: string
+  sha256: string
+  size: number
+}
+
+export interface ReleaseManifest {
+  packageName: string
+  version: string
+  tag: string
+  sourceSha: string
+  repository: string
+  artifacts: ReleaseArtifactEntry[]
+}
+
+export const REQUIRED_COMPILER_TARGETS: readonly HomeCompilerTarget[] = [
+  'linux-x64',
+  'linux-arm64',
+  'darwin-x64',
+  'darwin-arm64',
+  'windows-x64',
+  'windows-arm64',
+] as const
+
+export const REQUIRED_HOME_APP_TARGETS: readonly HomeAppTarget[] = [
+  'darwin-arm64',
+  'linux-x64',
+  'windows-x64',
+] as const
+
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+export function getPackageVersion(): string {
+  const pkgPath = join(PACKAGE_ROOT, 'package.json')
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string }
+  if (!pkg.version) {
+    throw new Error(`Missing version in ${pkgPath}`)
+  }
+  return pkg.version
+}
+
+export function resolveHostTarget(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): HomeCompilerTarget {
+  const osPart = platform === 'darwin'
+    ? 'darwin'
+    : platform === 'linux'
+      ? 'linux'
+      : platform === 'win32'
+        ? 'windows'
+        : null
+  const archPart = arch === 'x64' || arch === 'x86_64'
+    ? 'x64'
+    : arch === 'arm64' || arch === 'aarch64'
+      ? 'arm64'
+      : null
+
+  if (!osPart || !archPart) {
+    throw new Error(`Unsupported platform/arch combination: ${platform}/${arch}`)
+  }
+
+  return `${osPart}-${archPart}` as HomeCompilerTarget
+}
+
+export function compilerArchiveName(target: HomeCompilerTarget): string {
+  const ext = target.startsWith('windows-') ? 'zip' : 'tar.gz'
+  return `home-${target}.${ext}`
+}
+
+export function homeAppBinaryName(target: HomeAppTarget): string {
+  const ext = target.startsWith('windows-') ? '.exe' : ''
+  return `home-app-${target}${ext}`
+}
+
+export function readReleaseManifest(manifestPath: string = join(PACKAGE_ROOT, 'release-manifest.json')): ReleaseManifest {
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Release manifest not found at ${manifestPath}`)
+  }
+  const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as ReleaseManifest
+  verifyReleaseManifest(parsed)
+  return parsed
+}
+
+export function verifyReleaseManifest(manifest: ReleaseManifest): void {
+  if (manifest.packageName !== '@home-lang/home') {
+    throw new Error(`Unexpected packageName in release manifest: ${String(manifest.packageName)}`)
+  }
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(manifest.version)) {
+    throw new Error(`Invalid version in release manifest: ${String(manifest.version)}`)
+  }
+  if (manifest.tag !== `v${manifest.version}`) {
+    throw new Error(`Release manifest tag ${manifest.tag} does not match version ${manifest.version}`)
+  }
+  if (!/^[0-9a-f]{40}$/i.test(manifest.sourceSha)) {
+    throw new Error(`Invalid sourceSha in release manifest: ${String(manifest.sourceSha)}`)
+  }
+  if (!Array.isArray(manifest.artifacts) || manifest.artifacts.length === 0) {
+    throw new Error('Release manifest contains no artifacts')
+  }
+
+  const compilerTargets = new Set<string>()
+  for (const artifact of manifest.artifacts) {
+    if (!/^[0-9a-f]{64}$/i.test(artifact.sha256)) {
+      throw new Error(`Invalid sha256 digest for ${artifact.filename}`)
+    }
+    if (typeof artifact.size !== 'number' || artifact.size <= 0) {
+      throw new Error(`Invalid artifact size for ${artifact.filename}`)
+    }
+    if (artifact.kind === 'compiler') {
+      compilerTargets.add(artifact.target)
+    }
+  }
+
+  for (const target of REQUIRED_COMPILER_TARGETS) {
+    if (!compilerTargets.has(target)) {
+      throw new Error(`Release manifest is missing required compiler target: ${target}`)
+    }
+  }
+}
+
+export function resolveHomeBinary(options: { binaryPath?: string } = {}): string {
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  const candidates = [
+    options.binaryPath,
+    process.env.HOME_BIN_PATH,
+    process.env.HOME_BIN_DIR ? join(process.env.HOME_BIN_DIR, `home${ext}`) : undefined,
+    process.env.HOME ? join(process.env.HOME, '.home', 'bin', `home${ext}`) : undefined,
+    join(PACKAGE_ROOT, 'bin', `home-native${ext}`),
+  ].filter((value): value is string => Boolean(value))
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate
+    }
+  }
+
+  throw new Error(
+    `Native Home binary not found. Checked: ${candidates.join(', ')}. Install via install.sh or set HOME_BIN_PATH.`,
+  )
+}
+
+export interface RunHomeResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+}
+
+export function runHome(args: readonly string[], options: { binaryPath?: string, cwd?: string } = {}): RunHomeResult {
+  const bin = resolveHomeBinary({ binaryPath: options.binaryPath })
+  const result = spawnSync(bin, [...args], {
+    cwd: options.cwd,
+    encoding: 'utf8',
+  })
+  if (result.error) {
+    throw result.error
+  }
+  return {
+    exitCode: result.status ?? 1,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+  }
+}

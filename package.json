@@ -47,7 +47,12 @@
     "test:all": "bash scripts/run-all-compat-tests.sh --full",
     "test:ts-conformance-exact": "bun test --cwd scripts/tests ts-conformance-exact.test.mjs",
     "typecheck": "bun --bun tsc --noEmit",
-    "release": "bunx --bun @stacksjs/bumpx -r --all"
+    "changelog": "bunx --bun @stacksjs/logsmith --verbose",
+    "changelog:generate": "bunx --bun @stacksjs/logsmith --output CHANGELOG.md",
+    "release": "bunx --bun @stacksjs/bumpx prompt --recursive",
+    "release:patch": "bunx --bun @stacksjs/bumpx patch --recursive --commit --tag --push --yes",
+    "release:minor": "bunx --bun @stacksjs/bumpx minor --recursive --commit --tag --push --yes",
+    "release:major": "bunx --bun @stacksjs/bumpx major --recursive --commit --tag --push --yes"
   },
   "devDependencies": {
     "@stacksjs/bunpress": "^0.2.17",
@@ -56,6 +61,7 @@
     "react": "18.3.1"
   },
   "workspaces": [
+    "./packages/home-sdk",
     "./packages/vscode-home",
     "./packages/action"
   ],

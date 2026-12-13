@@ -4,64 +4,68 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build-home-binaries:
-    name: Build Home Compiler Binaries
+    name: Build Home Compiler (${{ matrix.artifact-name }})
+    if: ${{ !endsWith(github.ref_name, '.x') }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux builds (cross-compile from Ubuntu)
+          # Linux builds (native + cross-compile from Ubuntu)
           - runner: ubuntu-latest
             target: x86_64-linux-gnu
             artifact-name: home-linux-x64
             binary-name: home
             ext: ''
+            native: true
           - runner: ubuntu-latest
             target: aarch64-linux-gnu
             artifact-name: home-linux-arm64
             binary-name: home
             ext: ''
+            native: false
 
-          # macOS builds (native builds)
-          - runner: macos-13  # Intel Mac
-            target: x86_64-macos
-            artifact-name: home-darwin-x64
-            binary-name: home
-            ext: ''
-          - runner: macos-14  # Apple Silicon Mac
+          # macOS builds (native arm64 + Zig cross-compile x64 from macos-15)
+          - runner: macos-15
             target: aarch64-macos
             artifact-name: home-darwin-arm64
             binary-name: home
             ext: ''
+            native: true
+          - runner: macos-15
+            target: x86_64-macos
+            artifact-name: home-darwin-x64
+            binary-name: home
+            ext: ''
+            native: false
 
-          # Windows builds (native + cross-compile)
+          # Windows builds (native x64 + cross-compile arm64)
           - runner: windows-latest
             target: x86_64-windows-msvc
             artifact-name: home-windows-x64
             binary-name: home
             ext: '.exe'
+            native: true
           - runner: ubuntu-latest
             target: aarch64-windows-gnu
             artifact-name: home-windows-arm64
             binary-name: home
             ext: '.exe'
+            native: false
 
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-
-      - name: Setup Home
-        uses: ./packages/action
-        with:
-          home-version: 'latest'
-          cache: 'true'
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -72,18 +76,17 @@ jobs:
         run: zig version
 
       - name: Build Home Compiler (Native)
-        if: matrix.runner == matrix.runner && (matrix.target == 'x86_64-linux-gnu' || matrix.target == 'x86_64-macos' || matrix.target == 'aarch64-macos' || matrix.target == 'x86_64-windows-msvc')
-        run: zig build -Doptimize=ReleaseFast
+        if: matrix.native
+        run: zig build -Doptimize=ReleaseFast -Denable_jsc=false
 
       - name: Build Home Compiler (Cross-compile)
-        if: matrix.target == 'aarch64-linux-gnu' || matrix.target == 'aarch64-windows-gnu'
-        run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }}
+        if: ${{ !matrix.native }}
+        run: zig build -Doptimize=ReleaseFast -Denable_jsc=false -Dtarget=${{ matrix.target }}
 
       - name: Run Tests (Native builds only)
-        if: matrix.target == 'x86_64-linux-gnu' || matrix.target == 'x86_64-macos' || matrix.target == 'aarch64-macos' || matrix.target == 'x86_64-windows-msvc'
+        if: matrix.native
         # Exercise the same optimization mode as the binary packaged below.
-        # Debug-only tests can hide linkage and optimization-dependent failures.
-        run: zig build test -Doptimize=ReleaseFast --summary all
+        run: zig build test -Doptimize=ReleaseFast -Denable_jsc=false --summary all
 
       - name: Package Binary (Unix)
         if: runner.os != 'Windows'
@@ -121,48 +124,175 @@ jobs:
             ${{ matrix.artifact-name }}.zip.sha256
           if-no-files-found: ignore
 
-  npm:
-    name: npm
+  build-home-app-binaries:
+    name: Build Standalone Runtime (${{ matrix.artifact }})
+    if: ${{ !endsWith(github.ref_name, '.x') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-macos.13.0
+            artifact: home-app-darwin-arm64
+            ext: ''
+          - os: ubuntu-latest
+            target: x86_64-linux-gnu.2.31
+            artifact: home-app-linux-x64
+            ext: ''
+          - os: windows-latest
+            target: x86_64-windows-gnu
+            artifact: home-app-windows-x64.exe
+            ext: '.exe'
+
+    steps:
+      - name: Checkout Home
+        uses: actions/checkout@v6
+
+      - name: Checkout zig-js (v0.2.5)
+        uses: actions/checkout@v6
+        with:
+          repository: zig-utils/zig-js
+          ref: v0.2.5
+          path: deps/zig-js
+
+      - name: Setup Zig 0.18 for zig-js
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.18.0-dev.146+35accc06e'
+
+      - name: Build slim zig-js static archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd deps/zig-js
+          zig version
+          zig build home-tool-bootstrap \
+            -Dtarget=${{ matrix.target }} \
+            -Doptimize=ReleaseSmall \
+            -Dslim=true
+
+      - name: Setup Zig 0.17 for home-app
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.0-dev.2163+89ff10d56'
+
+      - name: Build slim home-app binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig version
+          EXTRA_ZIG_FLAGS=()
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            EXTRA_ZIG_FLAGS+=(--search-prefix "$(xcrun --show-sdk-path)/usr")
+          fi
+          zig build home-app \
+            -Dtarget=${{ matrix.target }} \
+            -Doptimize=ReleaseSmall \
+            -Dstrip=true \
+            -Dtool-js-engine=zig-js \
+            -Dzig-js-root=deps/zig-js \
+            "${EXTRA_ZIG_FLAGS[@]}"
+
+          BIN="zig-out/bin/home-app${{ matrix.ext }}"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            strip -x "$BIN" || true
+          elif [[ "${{ runner.os }}" == "Linux" ]]; then
+            strip --strip-unneeded "$BIN" || true
+          fi
+          mkdir -p dist
+          cp "$BIN" "dist/${{ matrix.artifact }}"
+
+      - name: Smoke test home-app natively
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="dist/${{ matrix.artifact }}"
+          "$BIN" --version
+          OUT="$("$BIN" run packages/runtime/test/home_app_smoke.js)"
+          echo "$OUT"
+          if [[ "$OUT" != *"HOME APP RUNTIME SMOKE OK"* ]]; then
+            echo "::error::home_app_smoke.js did not report success"
+            exit 1
+          fi
+
+      - name: Upload home-app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  release:
+    name: Publish & Release
+    needs: [build-home-binaries, build-home-app-binaries]
+    if: ${{ !endsWith(github.ref_name, '.x') }}
     runs-on: ubuntu-latest
-    needs: [build-home-binaries]
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
 
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
+      - name: Setup Pantry
+        uses: pantry-pm/pantry/packages/action@main
+        with:
+          install: 'false'
+          token: ${{ secrets.PANTRY_TOKEN }}
+
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
-        # env:
-        #   BUN_AUTH_TOKEN: ${{secrets.NPM_TOKEN}}
         with:
           bun-version: latest
 
-      - name: Use cached node_modules
-        uses: actions/cache@v5
-        with:
-          path: node_modules
-          key: node-modules-${{ hashFiles('**/bun.lock') }}
-          restore-keys: |
-            node-modules-
-
       - name: Install Dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
-      - name: Publish to npm
-        run: ./scripts/publish.sh
-        env:
-          BUN_AUTH_TOKEN: ${{secrets.NPM_TOKEN}}
-
-      - name: Download Home Binaries
+      - name: Download Home Compiler Binaries
         uses: actions/download-artifact@v4
         with:
+          pattern: home-*
           path: home-binaries
 
-      - name: Create GitHub Release
-        uses: stacksjs/action-releaser@v1.2.9
+      - name: Download Standalone home-app Binaries
+        uses: actions/download-artifact@v4
         with:
-          files: |
+          pattern: standalone-home-app-*
+          path: home-app-binaries
+          merge-multiple: true
+
+      - name: Verify Matrix Artifacts and Publish @home-lang/home to npm
+        run: |
+          ./scripts/publish.sh \
+            --binaries-dir home-binaries \
+            --home-app-dir home-app-binaries \
+            --tag "${{ github.ref_name }}" \
+            --expected-sha "${{ github.sha }}" \
+            --proof artifacts/npm-publication/proof.json
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
+
+      - name: Retain Publication Proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-publication-proof
+          path: artifacts/npm-publication/proof.json
+          if-no-files-found: ignore
+
+      - name: Create GitHub Release
+        uses: pantry-pm/pantry/packages/action@main
+        with:
+          install: 'false'
+          release: 'true'
+          release-tag: ${{ github.ref_name }}
+          release-files: |
             home-binaries/home-linux-x64/*.tar.gz
             home-binaries/home-linux-x64/*.sha256
             home-binaries/home-linux-arm64/*.tar.gz
@@ -175,5 +305,9 @@ jobs:
             home-binaries/home-darwin-x64/*.sha256
             home-binaries/home-darwin-arm64/*.tar.gz
             home-binaries/home-darwin-arm64/*.sha256
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            home-app-binaries/home-app-darwin-arm64
+            home-app-binaries/home-app-linux-x64
+            home-app-binaries/home-app-windows-x64.exe
+          release-checksums: 'true'
+          release-changelog: auto
+          release-token: ${{ secrets.GITHUB_TOKEN }}

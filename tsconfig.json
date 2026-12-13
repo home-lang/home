@@ -26,6 +26,7 @@
   },
   "files": [],
   "references": [
+    { "path": "packages/home-sdk" },
     { "path": "packages/action" },
     { "path": "packages/vscode-home" }
   ],

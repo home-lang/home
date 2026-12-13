@@ -1,0 +1,38 @@
+{
+  "name": "@home-lang/home",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Native CLI launcher and TypeScript/JavaScript SDK for the Home programming language",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/home-lang/home.git",
+    "directory": "packages/home-sdk"
+  },
+  "homepage": "https://home-lang.org",
+  "bugs": {
+    "url": "https://github.com/home-lang/home/issues"
+  },
+  "bin": {
+    "home": "./bin/home.mjs"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "bin",
+    "dist",
+    "release-manifest.json",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target node && bun --bun tsc -p tsconfig.json --emitDeclarationOnly",
+    "typecheck": "bun --bun tsc -p tsconfig.json --noEmit"
+  }
+}

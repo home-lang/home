@@ -42,7 +42,12 @@
     "test:compat:fast": "python3 scripts/run-bun-node-compat.py --fast",
     "test:all": "bash scripts/run-all-compat-tests.sh --full",
     "typecheck": "bun --bun tsc --noEmit",
-    "release": "bunx --bun bumpx -r --all"
+    "changelog": "bunx --bun @stacksjs/logsmith --verbose",
+    "changelog:generate": "bunx --bun @stacksjs/logsmith --output CHANGELOG.md",
+    "release": "bunx --bun @stacksjs/bumpx prompt --recursive",
+    "release:patch": "bunx --bun @stacksjs/bumpx patch --recursive --commit --tag --push --yes",
+    "release:minor": "bunx --bun @stacksjs/bumpx minor --recursive --commit --tag --push --yes",
+    "release:major": "bunx --bun @stacksjs/bumpx major --recursive --commit --tag --push --yes"
   },
   "dependencies": {
     "ziglang.org": "0.17.0-dev.2163+89ff10d56"
@@ -51,6 +56,7 @@
     "zig-js": "0.2.5"
   },
   "workspaces": [
+    "./packages/home-sdk",
     "./packages/vscode-home",
     "./packages/action"
   ],

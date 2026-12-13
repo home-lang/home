@@ -26,6 +26,13 @@
         "typescript": "^5.3.3",
       },
     },
+    "packages/home-sdk": {
+      "name": "@home-lang/home",
+      "version": "0.1.0",
+      "bin": {
+        "home": "./bin/home.mjs",
+      },
+    },
     "packages/vscode-home": {
       "name": "home-language",
       "version": "0.1.0",
@@ -55,6 +62,8 @@
     "@cwcss/crosswind": ["@cwcss/crosswind@0.2.19", "", { "dependencies": { "@stacksjs/clapp": "^0.2.0", "bunfig": "^0.15.17" }, "bin": { "crosswind": "./dist/cli.js" } }, "sha512-NswUZPNHbdkW4rxvmwjjIM7jyfQ/rr0X1J1uwjTUwixc3BXQs1Fk7pP5cC7MxkGGnmRTFs2O9J+U9tJ36ZJ7fQ=="],
 
     "@fastify/busboy": ["@fastify/busboy@2.1.1", "", {}, "sha512-vBZP4NlzfOlerQTnba4aqZoMhE/a9HY7HRqoOPaETQcSQuWEIyZMHGfVu6w9wGtGK5fED5qRs2DteVCjOH60sA=="],
+
+    "@home-lang/home": ["@home-lang/home@workspace:packages/home-sdk"],
 
     "@home-lang/setup-home": ["@home-lang/setup-home@workspace:packages/action"],
 

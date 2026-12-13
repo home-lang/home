@@ -118,3 +118,8 @@ app-with-resources
 
 # Pantry-managed Zig 0.18 bootstrap toolchain for zig-js
 .pantry-zig-018/
+
+# Generated SDK release build artifacts
+packages/home-sdk/dist/
+packages/home-sdk/release-manifest.json
+/artifacts/

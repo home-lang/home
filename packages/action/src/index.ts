@@ -9,8 +9,8 @@ const GITHUB_REPO = 'home-lang/home';
 const INSTALL_BASE = `https://github.com/${GITHUB_REPO}/releases/download`;
 const HTTP_TIMEOUT_MS = 30_000;
 
-type Platform = 'macos' | 'linux' | 'windows';
-type Arch = 'x64' | 'aarch64';
+type Platform = 'darwin' | 'linux' | 'windows';
+type Arch = 'x64' | 'arm64';
 
 interface GitHubRelease {
   tag_name?: string;
@@ -158,28 +158,29 @@ function fetchJson<T>(url: string): Promise<T | null> {
   });
 }
 
-function getDownloadUrl(version: string): string {
-  const platform = getPlatform();
-  const arch = getArch();
+export function getDownloadUrl(
+  version: string,
+  platform: Platform = getPlatform(),
+  arch: Arch = getArch(),
+): string {
   const ext = platform === 'windows' ? 'zip' : 'tar.gz';
-  return `${INSTALL_BASE}/v${version}/home-${version}-${platform}-${arch}.${ext}`;
+  const normalizedVersion = version.replace(/^v/, '');
+  return `${INSTALL_BASE}/v${normalizedVersion}/home-${platform}-${arch}.${ext}`;
 }
 
-function getPlatform(): Platform {
-  const platform = os.platform();
+export function getPlatform(platform: NodeJS.Platform = os.platform()): Platform {
   switch (platform) {
-    case 'darwin': return 'macos';
+    case 'darwin': return 'darwin';
     case 'linux': return 'linux';
     case 'win32': return 'windows';
     default: throw new Error(`Unsupported platform: ${platform}`);
   }
 }
 
-function getArch(): Arch {
-  const arch = os.arch();
+export function getArch(arch: string = os.arch()): Arch {
   switch (arch) {
     case 'x64': return 'x64';
-    case 'arm64': return 'aarch64';
+    case 'arm64': return 'arm64';
     default: throw new Error(`Unsupported architecture: ${arch}`);
   }
 }
@@ -192,4 +193,6 @@ async function verifyInstallation(): Promise<void> {
   }
 }
 
-run();
+if (process.env.NODE_ENV !== 'test' && !process.env.BUN_TEST) {
+  run();
+}
