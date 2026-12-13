@@ -6,7 +6,15 @@ Home's JSC-enabled build still links most C++ bindings and vendor libraries from
 
 ## Build and dependencies
 
-Run `zig build debug -Denable_jsc=true`. The existing `HOME_BUN_OBJ_ROOT` and `HOME_BUN_WEBKIT_LIB` overrides still select the external native artifacts.
+For compiler-only and freestanding kernel builds on macOS (without a local Bun native object tree), run:
+
+```bash
+./pantry/.bin/zig build home -Doptimize=ReleaseSafe -Denable_jsc=false
+```
+
+Omitting `-Denable_jsc` automatically disables the JSC/Bun native link when `.native/liblolhtml.a`, `HOME_BUN_WEBKIT_LIB`, or `HOME_BUN_OBJ_ROOT` is absent. Passing `-Denable_jsc=true` explicitly without those native prerequisites stops during configuration with the exact missing requirement instead of falling through to unresolved linker symbols.
+
+Run `zig build debug -Denable_jsc=true` when the Bun native artifacts are present. The existing `HOME_BUN_OBJ_ROOT` and `HOME_BUN_WEBKIT_LIB` overrides still select the external native artifacts.
 
 `zig build home -Denable_jsc=true` builds the complete Home executable and its `hm`/`homecheck` aliases. `zig build native-runtime-bindings -Denable_jsc=true` verifies and caches Home's owned C++ binding objects before building the complete executable. Both targets use the same object producers and ABI settings. Runtime verification uses the complete Home executable. `-Dstrip=true` strips symbols from compiler executables for a release build with less debug metadata; it preserves the runtime and compiler features.
 

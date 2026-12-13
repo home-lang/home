@@ -506,6 +506,10 @@ pub fn build(b: *std.Build) void {
     // whose tags are lowercase, while older supported dev builds return
     // `std.builtin.OptimizeMode` with title-case tags. The semantic tag name is
     // stable across that API transition.
+    const opt_debug: @TypeOf(optimize) = if (@hasField(@TypeOf(optimize), "debug")) .debug else .Debug;
+    const opt_safe: @TypeOf(optimize) = if (@hasField(@TypeOf(optimize), "safe")) .safe else .ReleaseSafe;
+    const opt_fast: @TypeOf(optimize) = if (@hasField(@TypeOf(optimize), "fast")) .fast else .ReleaseFast;
+    const opt_small: @TypeOf(optimize) = if (@hasField(@TypeOf(optimize), "small")) .small else .ReleaseSmall;
     const extra_safety = b.option(bool, "extra-safety", "Enable additional runtime safety checks") orelse
         std.ascii.eqlIgnoreCase(@tagName(optimize), "debug");
 
@@ -835,7 +839,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path("packages/runtime/tools/minify_js.zig"),
                 .target = b.graph.host,
-                .optimize = .ReleaseFast,
+                .optimize = opt_fast,
             }),
         });
         const run_minify_js = b.addRunArtifact(minify_js_tool);
@@ -2591,6 +2595,17 @@ pub fn build(b: *std.Build) void {
         break :blk true;
     };
     const use_bun_jsc = enable_jsc and linkBunNative(b, home_rt_pkg, target, have_lolhtml);
+    if (enable_jsc and !use_bun_jsc) {
+        std.debug.print(
+            \\error: -Denable_jsc=true requires Bun's native WebKit headers and compiled objects
+            \\       (HOME_BUN_WEBKIT_LIB and HOME_BUN_OBJ_ROOT). Falling back to system JavaScriptCore
+            \\       would fail at link time with unresolved Bun native symbols.
+            \\       For a compiler-only or freestanding kernel build, pass -Denable_jsc=false
+            \\       (or omit -Denable_jsc when Bun native objects are not present).
+            \\
+        , .{});
+        std.process.exit(1);
+    }
     build_options.addOption(bool, "have_lolhtml", have_lolhtml);
     build_options.addOption(bool, "enable_craft", enable_craft);
     build_options.addOption(bool, "debug_logging", debug_logging);
@@ -2621,7 +2636,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "is_canary", false);
     build_options.addOption([]const u8, "canary_revision", "");
     build_options.addOption([]const u8, "base_path", "");
-    build_options.addOption(bool, "enable_logs", debug_logging or optimize == .debug);
+    build_options.addOption(bool, "enable_logs", debug_logging or std.ascii.eqlIgnoreCase(@tagName(optimize), "debug"));
     build_options.addOption(bool, "enable_asan", enable_sanitize_address);
     build_options.addOption(bool, "enable_fuzzilli", false);
     build_options.addOption(bool, "enable_tinycc", false);
@@ -5277,7 +5292,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("packages/home_test/src/home_rt_test_launcher.zig"),
             .target = b.graph.host,
-            .optimize = .safe,
+            .optimize = opt_safe,
         }),
     });
     // Pantry Zig's server-mode test runner deadlocks for the native-linked
@@ -5826,7 +5841,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/lexer_bench.zig"),
             .target = target,
-            .optimize = .fast,
+            .optimize = opt_fast,
         }),
     });
 
@@ -5847,7 +5862,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/parser_bench.zig"),
             .target = target,
-            .optimize = .fast,
+            .optimize = opt_fast,
         }),
     });
 
@@ -6031,7 +6046,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .strip = strip_executables,
-            .optimize = .debug,
+            .optimize = opt_debug,
         }),
     });
     debug_exe.root_module.addImport("lexer", lexer_pkg);
@@ -6105,7 +6120,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .strip = strip_executables,
-            .optimize = .safe,
+            .optimize = opt_safe,
         }),
     });
     release_safe_exe.root_module.addImport("lexer", lexer_pkg);
@@ -6150,7 +6165,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .strip = strip_executables,
-            .optimize = .small,
+            .optimize = opt_small,
         }),
     });
     release_small_exe.root_module.addImport("lexer", lexer_pkg);
@@ -6200,7 +6215,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .strip = strip_executables,
-            .optimize = .fast,
+            .optimize = opt_fast,
         }),
     });
     release_fast_exe.root_module.addImport("lexer", lexer_pkg);
