@@ -165,5 +165,20 @@ globalThis.__home_tool_net_factory = function() {
       return result;
     }
   }
-  return { isIP, isIPv4, isIPv6, BlockList };
+  let autoSelectFamily = true;
+  let autoSelectFamilyAttemptTimeout = 250;
+  function getDefaultAutoSelectFamily() { return autoSelectFamily; }
+  function setDefaultAutoSelectFamily(v) { autoSelectFamily = Boolean(v); }
+  function getDefaultAutoSelectFamilyAttemptTimeout() { return autoSelectFamilyAttemptTimeout; }
+  function setDefaultAutoSelectFamilyAttemptTimeout(v) { autoSelectFamilyAttemptTimeout = Number(v); }
+  return {
+    isIP,
+    isIPv4,
+    isIPv6,
+    BlockList,
+    getDefaultAutoSelectFamily,
+    setDefaultAutoSelectFamily,
+    getDefaultAutoSelectFamilyAttemptTimeout,
+    setDefaultAutoSelectFamilyAttemptTimeout,
+  };
 };

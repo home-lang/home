@@ -2212,7 +2212,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
   }
 
-  // ---- Web BroadcastChannel (in-process) ----
+  // ---- Web BroadcastChannel (in-process & worker-scoped) ----
   if (typeof globalThis.BroadcastChannel !== 'function' && typeof globalThis.EventTarget === 'function') {
     const bcRegistry = new Map();
     class BroadcastChannel extends globalThis.EventTarget {
@@ -2225,20 +2225,25 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!bcRegistry.has(this.name)) bcRegistry.set(this.name, new Set());
         bcRegistry.get(this.name).add(this);
       }
+      ref() { return this; }
+      unref() { return this; }
       postMessage(data) {
         if (this._closed) throw Object.assign(new Error('Channel is closed'), { name: 'InvalidStateError' });
         const peers = bcRegistry.get(this.name);
         if (!peers) return;
+        const snapshot = Array.from(peers);
         const cloned = typeof globalThis.structuredClone === 'function' ? globalThis.structuredClone(data) : data;
-        for (const peer of peers) {
+        for (const peer of snapshot) {
           if (peer === this || peer._closed) continue;
           queueMicrotask(() => {
             if (peer._closed) return;
             const ev = typeof globalThis.MessageEvent === 'function'
-              ? new globalThis.MessageEvent('message', { data: cloned })
-              : Object.assign(new Event('message'), { data: cloned });
-            peer.dispatchEvent(ev);
+              ? new globalThis.MessageEvent('message', { data: cloned, origin: '', source: null })
+              : Object.assign(new Event('message'), { data: cloned, origin: '', source: null });
+            try { Object.defineProperty(ev, 'target', { value: peer, configurable: true }); } catch {}
+            try { Object.defineProperty(ev, 'currentTarget', { value: peer, configurable: true }); } catch {}
             if (typeof peer.onmessage === 'function') peer.onmessage(ev);
+            if (!peer._closed) peer.dispatchEvent(ev);
           });
         }
       }
@@ -2250,6 +2255,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           peers.delete(this);
           if (peers.size === 0) bcRegistry.delete(this.name);
         }
+      }
+      [Symbol.for('nodejs.util.inspect.custom')](_depth, opts) {
+        const nameRepr = `'${String(this.name).replace(/'/g, "\\'")}'`;
+        const activeRepr = String(!this._closed);
+        const single = `BroadcastChannel { name: ${nameRepr}, active: ${activeRepr} }`;
+        const breakLen = opts && typeof opts.breakLength === 'number' ? opts.breakLength : 80;
+        if (single.length > breakLen) {
+          if (opts && opts.compact === true) {
+            return `BroadcastChannel { name:\n   ${nameRepr},\n  active:\n   ${activeRepr} }`;
+          }
+          return `BroadcastChannel {\n  name: ${nameRepr},\n  active: ${activeRepr}\n}`;
+        }
+        return single;
       }
     }
     globalThis.BroadcastChannel = BroadcastChannel;

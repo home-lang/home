@@ -243,9 +243,24 @@ pub fn main(init: std.process.Init) !void {
         if (is_explicit_eval and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
         const emitted = try emitTypeScript(allocator, input, false);
         defer allocator.free(emitted);
+        const should_print = print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print"));
+        const needs_top_level_await = !is_explicit_eval and !should_print and
+            (std.mem.indexOf(u8, emitted, "await ") != null or
+            std.mem.indexOf(u8, emitted, "await(") != null or
+            std.mem.indexOf(u8, emitted, "await\n") != null);
+        var wrapped_eval: ?[]u8 = null;
+        defer if (wrapped_eval) |w| allocator.free(w);
+        const eval_source = if (needs_top_level_await) blk: {
+            wrapped_eval = try std.fmt.allocPrint(
+                allocator,
+                "(async () => {{\n{s}\n}})().catch((e) => {{ console.error(e); if (typeof process !== 'undefined') process.exitCode = 1; }});\n",
+                .{emitted},
+            );
+            break :blk wrapped_eval.?;
+        } else emitted;
         const argv = [_][]const u8{ "home-tool", "eval" };
         // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
-        const code = try runSource(allocator, emitted, "home:tool-eval", &argv, print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print")), false, conditions.items, !is_explicit_eval);
+        const code = try runSource(allocator, eval_source, "home:tool-eval", &argv, should_print, false, conditions.items, !is_explicit_eval);
         if (code != 0) std.process.exit(code);
         return;
     }

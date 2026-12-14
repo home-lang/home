@@ -1399,3 +1399,22 @@ descriptor, libuv, waiter-thread, package-script, and rejected-input ownership
 remain tracked in [#678](https://github.com/home-lang/home/issues/678). No
 workload, assertion, deadline, fixture, or skip was changed, and #66 remains
 open for the wider corpus.
+
+## Atomics, SharedArrayBuffer, and BroadcastChannel Admission (#810)
+
+All six unmodified upstream Atomics / SharedArrayBuffer / BroadcastChannel
+corpus files execute and pass on Home's native `home-tool` runtime (macOS arm64,
+with Linux CI coverage via the hermetic `zig-js` release runtime from #791):
+
+- `js/web/atomics.test.ts`: **28 pass / 0 fail / 0 skip** (`0.75s`)
+- `regression/issue/atomics-waitasync-wtftimer-uaf.test.ts`: **2 pass / 0 fail / 0 skip** (`0.18s`)
+- `js/node/test/parallel/test-atomics-wake.js`: **PASS** (`0.10s`)
+- `js/web/broadcastchannel/broadcast-channel.test.ts`: **11 pass / 0 fail / 0 skip** (`0.72s`, including all 100 worker-channel batches and `util.inspect`)
+- `js/web/broadcastchannel/broadcast-channel-worker-gc.test.ts`: **4 pass / 0 fail / 0 skip** (`0.98s`)
+- `js/web/broadcastchannel/message-event-init-gc.test.ts`: **1 pass / 0 fail / 0 skip** (`0.99s`)
+
+Fixes landed to admit this corpus unmodified:
+- Top-level `await` support in `home-tool -e` (`packages/runtime/src/jsc/tool_main.zig`).
+- `MessageEvent` / `ErrorEvent` / `CloseEvent` prototype preservation (`Object.setPrototypeOf(this, new.target.prototype)`), `MessageEvent.prototype.initMessageEvent`, and Web `Worker` (supporting `file://` and `blob:` URLs with per-worker channel teardown on `terminate()`) in `packages/runtime/src/jsc/tool_node_compat_ext.js`.
+- `BroadcastChannel` `ref()` / `unref()`, `target` / DOM EventHandler delivery ordering, and `util.inspect.custom` formatting in `packages/runtime/src/jsc/tool_node_extras.js`.
+- Unconditional `net.getDefaultAutoSelectFamilyAttemptTimeout` export in `packages/runtime/src/jsc/tool_net.js`.

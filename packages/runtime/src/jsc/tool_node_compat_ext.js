@@ -3888,6 +3888,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       globalThis.MessageEvent = class MessageEvent extends globalThis.Event {
         constructor(type, init = {}) {
           super(type, init);
+          Object.setPrototypeOf(this, new.target.prototype);
           this.data = init && 'data' in init ? init.data : null;
           this.origin = init && init.origin !== undefined ? String(init.origin) : '';
           this.lastEventId = init && init.lastEventId !== undefined ? String(init.lastEventId) : '';
@@ -3896,10 +3897,166 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       };
     }
+    if (typeof globalThis.MessageEvent.prototype.initMessageEvent !== 'function') {
+      globalThis.MessageEvent.prototype.initMessageEvent = function initMessageEvent(
+        type,
+        bubbles = false,
+        cancelable = false,
+        data = null,
+        origin = '',
+        lastEventId = '',
+        source = null,
+        ports = [],
+      ) {
+        try { Object.defineProperty(this, 'type', { value: String(type), configurable: true, writable: true }); } catch {}
+        try { Object.defineProperty(this, 'bubbles', { value: Boolean(bubbles), configurable: true, writable: true }); } catch {}
+        try { Object.defineProperty(this, 'cancelable', { value: Boolean(cancelable), configurable: true, writable: true }); } catch {}
+        try { Object.defineProperty(this, 'data', { value: data, configurable: true, writable: true }); } catch { this.data = data; }
+        try { Object.defineProperty(this, 'origin', { value: origin !== undefined ? String(origin) : '', configurable: true, writable: true }); } catch {}
+        try { Object.defineProperty(this, 'lastEventId', { value: lastEventId !== undefined ? String(lastEventId) : '', configurable: true, writable: true }); } catch {}
+        try { Object.defineProperty(this, 'source', { value: source ?? null, configurable: true, writable: true }); } catch {}
+        try { Object.defineProperty(this, 'ports', { value: Array.isArray(ports) ? ports : [], configurable: true, writable: true }); } catch {}
+      };
+    }
+    if (typeof globalThis.Worker !== 'function' && typeof globalThis.EventTarget === 'function') {
+      const BaseBC = globalThis.BroadcastChannel;
+      globalThis.Worker = class WebWorker extends globalThis.EventTarget {
+        constructor(scriptURL, _options = {}) {
+          super();
+          this.onmessage = null;
+          this.onerror = null;
+          this._terminated = false;
+          this._channels = new Set();
+          this._workerSelf = null;
+          const rawUrl = scriptURL instanceof URL ? scriptURL.href : String(scriptURL);
+
+          const runWorkerCode = (sourceCode) => {
+            if (this._terminated) return;
+            const workerInstance = this;
+            const ScopedBroadcastChannel = typeof BaseBC === 'function'
+              ? class WorkerBroadcastChannel extends BaseBC {
+                  constructor(name) {
+                    super(name);
+                    workerInstance._channels.add(this);
+                  }
+                  close() {
+                    workerInstance._channels.delete(this);
+                    super.close();
+                  }
+                }
+              : BaseBC;
+
+            const workerPostMessage = (msg) => {
+              if (workerInstance._terminated) return;
+              queueMicrotask(() => {
+                if (workerInstance._terminated) return;
+                const ev = new globalThis.MessageEvent('message', { data: msg });
+                try { Object.defineProperty(ev, 'target', { value: workerInstance, configurable: true }); } catch {}
+                if (typeof workerInstance.onmessage === 'function') workerInstance.onmessage(ev);
+                if (!workerInstance._terminated) workerInstance.dispatchEvent(ev);
+              });
+            };
+
+            const workerSelf = {
+              onmessage: null,
+              onerror: null,
+              postMessage: workerPostMessage,
+              close: () => workerInstance.terminate(),
+              BroadcastChannel: ScopedBroadcastChannel,
+              addEventListener: () => {},
+              removeEventListener: () => {},
+            };
+            this._workerSelf = workerSelf;
+
+            try {
+              const fn = new Function(
+                'self',
+                'postMessage',
+                'close',
+                'BroadcastChannel',
+                'addEventListener',
+                'removeEventListener',
+                sourceCode,
+              );
+              fn.call(
+                workerSelf,
+                workerSelf,
+                workerPostMessage,
+                workerSelf.close,
+                ScopedBroadcastChannel,
+                workerSelf.addEventListener,
+                workerSelf.removeEventListener,
+              );
+            } catch (err) {
+              const ev = typeof globalThis.ErrorEvent === 'function'
+                ? new globalThis.ErrorEvent('error', { message: err && err.message ? err.message : String(err), error: err })
+                : Object.assign(new globalThis.Event('error'), { message: String(err), error: err });
+              if (typeof workerInstance.onerror === 'function') workerInstance.onerror(ev);
+              workerInstance.dispatchEvent(ev);
+            }
+          };
+
+          if (rawUrl.startsWith('blob:')) {
+            queueMicrotask(async () => {
+              if (this._terminated) return;
+              try {
+                const blob = builtins.buffer && typeof builtins.buffer.resolveObjectURL === 'function'
+                  ? builtins.buffer.resolveObjectURL(rawUrl)
+                  : null;
+                if (!blob) throw new Error(`Cannot resolve blob URL: ${rawUrl}`);
+                const sourceCode = await blob.text();
+                runWorkerCode(sourceCode);
+              } catch (err) {
+                const ev = typeof globalThis.ErrorEvent === 'function'
+                  ? new globalThis.ErrorEvent('error', { message: err && err.message ? err.message : String(err), error: err })
+                  : Object.assign(new globalThis.Event('error'), { message: String(err), error: err });
+                if (typeof this.onerror === 'function') this.onerror(ev);
+                this.dispatchEvent(ev);
+              }
+            });
+          } else {
+            try {
+              const fsPath = rawUrl.startsWith('file://') && builtins.url && typeof builtins.url.fileURLToPath === 'function'
+                ? builtins.url.fileURLToPath(rawUrl)
+                : rawUrl;
+              const sourceCode = builtins.fs.readFileSync(fsPath, 'utf8');
+              runWorkerCode(sourceCode);
+            } catch (err) {
+              queueMicrotask(() => {
+                const ev = typeof globalThis.ErrorEvent === 'function'
+                  ? new globalThis.ErrorEvent('error', { message: err && err.message ? err.message : String(err), error: err })
+                  : Object.assign(new globalThis.Event('error'), { message: String(err), error: err });
+                if (typeof this.onerror === 'function') this.onerror(ev);
+                this.dispatchEvent(ev);
+              });
+            }
+          }
+        }
+        postMessage(data) {
+          if (this._terminated) return;
+          queueMicrotask(() => {
+            if (this._terminated || !this._workerSelf) return;
+            const ev = new globalThis.MessageEvent('message', { data });
+            if (typeof this._workerSelf.onmessage === 'function') this._workerSelf.onmessage(ev);
+          });
+        }
+        terminate() {
+          if (this._terminated) return;
+          this._terminated = true;
+          for (const ch of Array.from(this._channels)) {
+            try { ch.close(); } catch {}
+          }
+          this._channels.clear();
+        }
+        ref() { return this; }
+        unref() { return this; }
+      };
+    }
     if (typeof globalThis.ErrorEvent !== 'function') {
       globalThis.ErrorEvent = class ErrorEvent extends globalThis.Event {
         constructor(type, init = {}) {
           super(type, init);
+          Object.setPrototypeOf(this, new.target.prototype);
           this.message = init && init.message !== undefined ? String(init.message) : '';
           this.filename = init && init.filename !== undefined ? String(init.filename) : '';
           this.lineno = init && init.lineno !== undefined ? Number(init.lineno) : 0;
@@ -3912,6 +4069,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       globalThis.CloseEvent = class CloseEvent extends globalThis.Event {
         constructor(type, init = {}) {
           super(type, init);
+          Object.setPrototypeOf(this, new.target.prototype);
           this.wasClean = Boolean(init && init.wasClean);
           this.code = init && init.code !== undefined ? Number(init.code) : 0;
           this.reason = init && init.reason !== undefined ? String(init.reason) : '';
