@@ -98,8 +98,12 @@ features:
 <section class="hl-metrics">
   <div class="hl-metrics-grid">
     <div>
-      <span class="hl-metric-value">5,907 / 5,907</span>
-      <span class="hl-metric-label">TypeScript conformance corpus, coarse mode</span>
+      <span class="hl-metric-value">3,748 / 3,817</span>
+      <span class="hl-metric-label">TypeScript conformance runnable cases passing (98.2%)</span>
+    </div>
+    <div>
+      <span class="hl-metric-value">30 / 30</span>
+      <span class="hl-metric-label">TypeScript CLI &amp; checker parity suites vs tsc / tsgo</span>
     </div>
     <div>
       <span class="hl-metric-value">24 / 47</span>
@@ -109,12 +113,8 @@ features:
       <span class="hl-metric-value">76 / ~80</span>
       <span class="hl-metric-label">Language-server methods routed</span>
     </div>
-    <div>
-      <span class="hl-metric-value">~8,415</span>
-      <span class="hl-metric-label">Tests in the compiler suite</span>
-    </div>
   </div>
-  <p class="hl-metrics-note">Every figure is a file-count or row-count measurement against an external baseline, refreshed 2026-08-28. <a href="/docs/PARITY-STATUS">Read how each one is produced</a>.</p>
+  <p class="hl-metrics-note">Every figure is measured directly from the repository's parity harnesses and benchmark runs with pinned hardware and repeat counts. <a href="/docs/PARITY-STATUS">Read how each one is produced</a>.</p>
 </section>
 
 <section class="hl-band">
@@ -277,7 +277,7 @@ fn main() {
       <div class="hl-status-row">
         <span class="hl-status-name">TypeScript checking</span>
         <span class="hl-pill is-ready">Usable today</span>
-        <span class="hl-status-note">Coarse conformance is saturated at 5,907 of 5,907 cases, and the leading 2,960 match byte for byte against the pinned tsgo baselines.</span>
+        <span class="hl-status-note">3,748 of 3,817 runnable conformance cases (98.2%) and 30/30 CLI &amp; checker parity suites pass against pinned tsc 5.9/6.0 and native TS 7.0.2 baselines.</span>
       </div>
       <div class="hl-status-row">
         <span class="hl-status-name">Native code generation</span>
