@@ -40,11 +40,214 @@ const lint_cmd = @import("lint_command.zig");
 const package_cmd = @import("package_command.zig");
 const build_cli_options = @import("build_cli_options.zig");
 const home_test = @import("home_test");
-// `home tsc`: the tsc-compatible TypeScript compiler (packages/ts_cli).
-const tsc_main = @import("tsc_main");
-// `home lsp` serves TypeScript documents through the ts_lsp_server dispatcher.
-const ts_lsp_server = @import("ts_lsp_server");
-const ts_aot = @import("ts_aot");
+// `home tsc` / `home lsp` (TS) / `home run --check` are compiled in the isolated
+// `libhome-tsc-cli.a` static archive (#855 bounded-memory builds).
+const tsc_cli = struct {
+    pub const RunCheckCliOverrides = struct {
+        check: ?bool = null,
+        sound: ?bool = null,
+        no_cache: bool = false,
+    };
+
+    extern fn home_tsc_run_cli(environ_ptr: *const anyopaque, args_ptr: [*]const [*:0]const u8, args_len: usize) callconv(.c) c_int;
+    extern fn home_tsc_run_check_entry(
+        io_ptr: *const anyopaque,
+        environ_ptr: *const anyopaque,
+        path_ptr: [*]const u8,
+        path_len: usize,
+        check_override: i8,
+        sound_override: i8,
+        no_cache: u8,
+    ) callconv(.c) c_int;
+    extern fn home_tsc_lsp_init_caps(out_ptr: *?[*]u8, out_len: *usize) callconv(.c) c_int;
+    extern fn home_tsc_lsp_document_uri_is_home(msg_ptr: [*]const u8, msg_len: usize) callconv(.c) c_int;
+    extern fn home_tsc_lsp_create_default() callconv(.c) ?*anyopaque;
+    extern fn home_tsc_lsp_destroy(handle: ?*anyopaque) callconv(.c) void;
+    extern fn home_tsc_lsp_handle(
+        handle: *anyopaque,
+        msg_ptr: [*]const u8,
+        msg_len: usize,
+        out_ptr: *?[*]u8,
+        out_len: *usize,
+        err_name_ptr: *?[*:0]const u8,
+    ) callconv(.c) c_int;
+    extern fn home_tsc_lsp_take_diag(handle: *anyopaque, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) c_int;
+    extern fn home_tsc_free_bytes(ptr: ?[*]u8, len: usize) callconv(.c) void;
+
+    pub fn run(allocator: std.mem.Allocator, environ: *const std.process.Environ.Map, args: []const [:0]const u8) !void {
+        var ptrs = try allocator.alloc([*:0]const u8, args.len);
+        defer allocator.free(ptrs);
+        for (args, 0..) |a, i| ptrs[i] = a.ptr;
+        if (home_tsc_run_cli(@ptrCast(environ), ptrs.ptr, ptrs.len) != 0) {
+            std.process.exit(1);
+        }
+    }
+
+    pub fn runCheckEntry(
+        env_ptr: *const std.process.Environ,
+        environ: *const std.process.Environ.Map,
+        file_path: []const u8,
+        cli: RunCheckCliOverrides,
+    ) void {
+        const check_ov: i8 = if (cli.check) |b| (if (b) 1 else 0) else -1;
+        const sound_ov: i8 = if (cli.sound) |b| (if (b) 1 else 0) else -1;
+        const rc = home_tsc_run_check_entry(
+            @ptrCast(env_ptr),
+            @ptrCast(environ),
+            file_path.ptr,
+            file_path.len,
+            check_ov,
+            sound_ov,
+            if (cli.no_cache) 1 else 0,
+        );
+        if (rc != 0) std.process.exit(1);
+    }
+
+    pub fn initCapabilities(allocator: std.mem.Allocator) ![]u8 {
+        var ptr: ?[*]u8 = null;
+        var len: usize = 0;
+        if (home_tsc_lsp_init_caps(&ptr, &len) != 0 or ptr == null) return error.OutOfMemory;
+        defer home_tsc_free_bytes(ptr, len);
+        return try allocator.dupe(u8, ptr.?[0..len]);
+    }
+
+    pub fn documentUriIsHome(message: []const u8) bool {
+        return home_tsc_lsp_document_uri_is_home(message.ptr, message.len) != 0;
+    }
+
+    pub const LspHandle = struct {
+        raw: *anyopaque,
+
+        pub fn create() !LspHandle {
+            const h = home_tsc_lsp_create_default() orelse return error.OutOfMemory;
+            return .{ .raw = h };
+        }
+
+        pub fn destroy(self: LspHandle) void {
+            home_tsc_lsp_destroy(self.raw);
+        }
+
+        pub fn handle(self: LspHandle, allocator: std.mem.Allocator, message: []const u8, err_out: *?[]const u8) !?[]u8 {
+            var ptr: ?[*]u8 = null;
+            var len: usize = 0;
+            var err_z: ?[*:0]const u8 = null;
+            if (home_tsc_lsp_handle(self.raw, message.ptr, message.len, &ptr, &len, &err_z) != 0) {
+                err_out.* = if (err_z) |z| std.mem.span(z) else "InternalError";
+                return error.LspHandleFailed;
+            }
+            if (ptr == null or len == 0) return null;
+            defer home_tsc_free_bytes(ptr, len);
+            return try allocator.dupe(u8, ptr.?[0..len]);
+        }
+
+        pub fn takePendingDiagnostic(self: LspHandle, allocator: std.mem.Allocator) !?[]u8 {
+            var ptr: ?[*]u8 = null;
+            var len: usize = 0;
+            if (home_tsc_lsp_take_diag(self.raw, &ptr, &len) == 0 or ptr == null) return null;
+            defer home_tsc_free_bytes(ptr, len);
+            return try allocator.dupe(u8, ptr.?[0..len]);
+        }
+    };
+};
+
+// Whole-program JS/TS AOT compiler is compiled in the isolated
+// `libhome-ts-aot.a` static archive (#855, #1070).
+const ts_aot_cli = struct {
+    pub const CompileArgs = extern struct {
+        entrypoint_ptr: [*]const u8,
+        entrypoint_len: usize,
+        output_ptr: ?[*]const u8,
+        output_len: usize,
+        target_ptr: ?[*]const u8,
+        target_len: usize,
+        trim: u8,
+        eval_mode: u8,
+        explain: u8,
+        opt_level: u8,
+        pure_native: u8,
+        trim_report: u8,
+        lto: u8,
+        windows_gui: u8,
+        macos_app: u8,
+        dump_ir: u8,
+        keep_ptrs: [16]?[*]const u8,
+        keep_lens: [16]usize,
+        keep_count: usize,
+    };
+
+    extern fn home_ts_aot_explain_check(io_ptr: *const anyopaque, path_ptr: [*]const u8, path_len: usize, explain_json: u8) callconv(.c) c_int;
+    extern fn home_ts_aot_explain_module(src_ptr: [*]const u8, src_len: usize, path_ptr: [*]const u8, path_len: usize) callconv(.c) c_int;
+    extern fn home_ts_aot_patch_pe_gui(bytes_ptr: [*]u8, bytes_len: usize) callconv(.c) c_int;
+    extern fn home_ts_aot_compile(io_ptr: *const anyopaque, args_ptr: *const CompileArgs) callconv(.c) c_int;
+
+    pub fn explainCheck(env_ptr: *const std.process.Environ, file_path: []const u8, is_json: bool) !void {
+        if (home_ts_aot_explain_check(@ptrCast(env_ptr), file_path.ptr, file_path.len, if (is_json) 1 else 0) != 0) {
+            return error.AotExplainFailed;
+        }
+    }
+
+    pub fn explainModule(src: []const u8, file_path: []const u8) void {
+        _ = home_ts_aot_explain_module(src.ptr, src.len, file_path.ptr, file_path.len);
+    }
+
+    pub fn patchPeSubsystemGui(bytes: []u8) bool {
+        return home_ts_aot_patch_pe_gui(bytes.ptr, bytes.len) != 0;
+    }
+
+    pub fn compile(env_ptr: *const std.process.Environ, opts: build_cli_options.Options) !void {
+        var keep_ptrs: [16]?[*]const u8 = @splat(null);
+        var keep_lens: [16]usize = @splat(0);
+        const keeps = opts.keepSlice();
+        const keep_n = @min(keeps.len, 16);
+        for (0..keep_n) |i| {
+            keep_ptrs[i] = keeps[i].ptr;
+            keep_lens[i] = keeps[i].len;
+        }
+        const args = CompileArgs{
+            .entrypoint_ptr = opts.entrypoint.ptr,
+            .entrypoint_len = opts.entrypoint.len,
+            .output_ptr = if (opts.output_path) |p| p.ptr else null,
+            .output_len = if (opts.output_path) |p| p.len else 0,
+            .target_ptr = if (opts.target) |t| t.ptr else null,
+            .target_len = if (opts.target) |t| t.len else 0,
+            .trim = switch (opts.trim) {
+                .auto => 0,
+                .aggressive => 1,
+                .off => 2,
+            },
+            .eval_mode = switch (opts.eval_mode) {
+                .auto => 0,
+                .allow => 1,
+                .disabled => 2,
+            },
+            .explain = switch (opts.explain) {
+                .none => 0,
+                .text => 1,
+                .json => 2,
+            },
+            .opt_level = switch (opts.opt_level) {
+                .O0 => 0,
+                .O1 => 1,
+                .O2 => 2,
+                .O3 => 3,
+                .Os => 4,
+                .Oz => 5,
+            },
+            .pure_native = if (opts.pure_native) 1 else 0,
+            .trim_report = if (opts.trim_report) 1 else 0,
+            .lto = if (opts.lto) 1 else 0,
+            .windows_gui = if (opts.windows_gui) 1 else 0,
+            .macos_app = if (opts.macos_app) 1 else 0,
+            .dump_ir = if (opts.dump_ir) 1 else 0,
+            .keep_ptrs = keep_ptrs,
+            .keep_lens = keep_lens,
+            .keep_count = keep_n,
+        };
+        if (home_ts_aot_compile(@ptrCast(env_ptr), &args) != 0) {
+            std.process.exit(1);
+        }
+    }
+};
 const tool_runner = if (build_options.has_tool_runner) struct {
     extern fn home_tool_try_run_embedded_standalone(init_ptr: *const anyopaque) callconv(.c) c_int;
     extern fn home_tool_run_unified_cli(init_ptr: *const anyopaque) callconv(.c) c_int;
@@ -61,6 +264,7 @@ const home_rt = if (build_options.enable_jsc) @import("home_rt") else @import("h
 
 const Io = std.Io;
 var g_io: Io = undefined;
+var g_environ: std.process.Environ = .empty;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -174,7 +378,8 @@ fn printUsage() void {
         \\  init [name]        Initialize a new Home project with complete structure
         \\  parse <file>       Tokenize an Home file and display tokens
         \\  ast <file>         Parse an Home file and display the AST
-        \\  check <path>       Type check an Home file or directory
+        \\  check [--kernel] <path>
+        \\                     Type check an Home file or directory (--kernel for freestanding intrinsics)
         \\  tsc [tsc options]  Type-check and build TypeScript, a drop-in for `tsc`
         \\  explain <code>     Explain a diagnostic code
         \\  lint <file>        Lint and show diagnostics
@@ -549,7 +754,7 @@ fn astCommand(allocator: std.mem.Allocator, file_path: []const u8) !void {
     std.debug.print("\n{s}Success:{s} Parsed {d} statements\n", .{ Color.Green.code(), Color.Reset.code(), program.statements.len });
 }
 
-fn checkFile(allocator: std.mem.Allocator, file_path: []const u8) !bool {
+fn checkFile(allocator: std.mem.Allocator, file_path: []const u8, kernel_mode: bool) !bool {
     // Read the file
     const source = Io.Dir.cwd().readFileAlloc(g_io, file_path, allocator, std.Io.Limit.unlimited) catch |err| {
         std.debug.print("{s}Error:{s} Failed to read file '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), file_path, err });
@@ -594,6 +799,7 @@ fn checkFile(allocator: std.mem.Allocator, file_path: []const u8) !bool {
     var type_checker = TypeChecker.initWithSourcePath(allocator, program, file_path);
     type_checker.comptime_store = &comptime_store;
     type_checker.io = g_io;
+    type_checker.kernel_mode = kernel_mode;
     defer type_checker.deinit();
 
     std.debug.print("{s}Checking:{s} {s}\n\n", .{ Color.Blue.code(), Color.Reset.code(), file_path });
@@ -612,20 +818,20 @@ fn checkFile(allocator: std.mem.Allocator, file_path: []const u8) !bool {
     }
 }
 
-fn checkCommand(allocator: std.mem.Allocator, file_path: []const u8) !void {
-    if (!try checkFile(allocator, file_path)) {
+fn checkCommand(allocator: std.mem.Allocator, file_path: []const u8, kernel_mode: bool) !void {
+    if (!try checkFile(allocator, file_path, kernel_mode)) {
         std.process.exit(1);
     }
 }
 
-fn checkPathCommand(allocator: std.mem.Allocator, path: []const u8) !void {
+fn checkPathCommand(allocator: std.mem.Allocator, path: []const u8, kernel_mode: bool) !void {
     const stat = Io.Dir.cwd().statFile(g_io, path, .{}) catch |err| {
         std.debug.print("{s}Error:{s} Cannot read '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), path, err });
         return err;
     };
 
     if (stat.kind == .file) {
-        try checkCommand(allocator, path);
+        try checkCommand(allocator, path, kernel_mode);
         return;
     }
 
@@ -644,7 +850,7 @@ fn checkPathCommand(allocator: std.mem.Allocator, path: []const u8) !void {
     std.debug.print("{s}Checking {d} Home file(s)...{s}\n\n", .{ Color.Blue.code(), files.items.len, Color.Reset.code() });
     var failed: usize = 0;
     for (files.items) |file| {
-        if (!try checkFile(allocator, file)) {
+        if (!try checkFile(allocator, file, kernel_mode)) {
             failed += 1;
         }
     }
@@ -1168,7 +1374,7 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
 
     // Created on the first TypeScript message, so sessions that only
     // touch `.home` files never load a TypeScript project.
-    var ts_project: ?*tsc_main.LspProject = null;
+    var ts_project: ?tsc_cli.LspHandle = null;
     defer if (ts_project) |project| project.destroy();
 
     while (true) {
@@ -1192,7 +1398,7 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
             try writeLspMessage(writer, response);
         }
         if (ts_project) |project| {
-            while (project.takePendingDiagnostic()) |body| {
+            while (try project.takePendingDiagnostic(allocator)) |body| {
                 defer allocator.free(body);
                 try writeLspMessage(writer, body);
             }
@@ -1206,7 +1412,7 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
 /// language service.
 fn routeLspMessage(
     allocator: std.mem.Allocator,
-    ts_project: *?*tsc_main.LspProject,
+    ts_project: *?tsc_cli.LspHandle,
     request: LspRequest,
     message: []const u8,
 ) !?[]u8 {
@@ -1214,27 +1420,27 @@ fn routeLspMessage(
         const id_json = request.id_json orelse return null;
         // TypeScript's capabilities are a superset of Home's; add Home's
         // extra completion triggers.
-        const capabilities = try ts_lsp_server.renderInitializeCapabilitiesWithCompletionTriggers(allocator, &.{ ":", "@" });
+        const capabilities = try tsc_cli.initCapabilities(allocator);
         defer allocator.free(capabilities);
         return try lspResponse(allocator, id_json, capabilities);
     }
     if (std.mem.eql(u8, request.method, "shutdown")) {
         return try handleLspRequest(allocator, request);
     }
-    if (ts_lsp_server.documentUri(message)) |uri| {
-        if (isHomeDocumentUri(uri)) return try handleLspRequest(allocator, request);
+    if (tsc_cli.documentUriIsHome(message)) {
+        return try handleLspRequest(allocator, request);
     }
 
     const project = ts_project.* orelse blk: {
-        const created = try tsc_main.LspProject.create(allocator, "tsconfig.json");
+        const created = try tsc_cli.LspHandle.create();
         ts_project.* = created;
         break :blk created;
     };
-    const body = project.handle(message) catch |err| {
+    var err_name: ?[]const u8 = null;
+    const body = project.handle(allocator, message, &err_name) catch {
         const id_json = request.id_json orelse return null;
-        return try lspErrorResponse(allocator, id_json, -32603, @errorName(err));
+        return try lspErrorResponse(allocator, id_json, -32603, err_name orelse "InternalError");
     };
-    if (body.len == 0) return null;
     return body;
 }
 
@@ -1442,7 +1648,7 @@ fn ciCommand(allocator: std.mem.Allocator, target: []const u8) !void {
 
     try doctorCommand(allocator);
     std.debug.print("\n{s}Checking sources{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
-    try checkPathCommand(allocator, target);
+    try checkPathCommand(allocator, target, false);
 
     std.debug.print("\n{s}Generating declarations{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
     try pkgDeclarations(allocator, &.{});
@@ -3027,7 +3233,7 @@ fn tryNativePackageRun(args: []const [:0]const u8, target: []const u8, comptime 
     return false;
 }
 
-fn parseRunCheckFlag(arg: []const u8, cli: *tsc_main.run_check.CliOverrides) bool {
+fn parseRunCheckFlag(arg: []const u8, cli: *tsc_cli.RunCheckCliOverrides) bool {
     if (std.mem.eql(u8, arg, "--check")) {
         cli.check = true;
         return true;
@@ -3052,24 +3258,12 @@ fn parseRunCheckFlag(arg: []const u8, cli: *tsc_main.run_check.CliOverrides) boo
 }
 
 fn maybeTypeCheckRunEntry(
-    allocator: std.mem.Allocator,
+    _: std.mem.Allocator,
     file_path: []const u8,
-    cli: tsc_main.run_check.CliOverrides,
+    cli: tsc_cli.RunCheckCliOverrides,
     environ: *const std.process.Environ.Map,
 ) !void {
-    if (!tsc_main.run_check.isTypeScriptPath(file_path)) return;
-    const cwd = try std.process.currentPathAlloc(g_io, allocator);
-    defer allocator.free(cwd);
-    const entry_abs = try std.fs.path.resolve(allocator, &.{ cwd, file_path });
-    defer allocator.free(entry_abs);
-    const settings = tsc_main.run_check.resolveSettings(allocator, g_io, entry_abs, cli, environ);
-    if (!settings.check) return;
-    const result = try tsc_main.checkEntryGraph(allocator, entry_abs, .{
-        .sound = settings.sound,
-        .no_cache = settings.no_cache,
-        .environ = environ,
-    });
-    if (!result.ok) std.process.exit(1);
+    tsc_cli.runCheckEntry(&g_environ, environ, file_path, cli);
 }
 
 fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, environ: *const std.process.Environ.Map) !void {
@@ -3090,7 +3284,7 @@ fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, envir
     // module and failed with "Module not found '--bun'".
     var experimental_stream_iter = false;
     var explain_aot = false;
-    var check_cli: tsc_main.run_check.CliOverrides = .{};
+    var check_cli: tsc_cli.RunCheckCliOverrides = .{};
     var ri: usize = 2;
     while (ri < args.len) : (ri += 1) {
         const a = args[ri];
@@ -3132,10 +3326,7 @@ fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, envir
     if (explain_aot) {
         if (Io.Dir.cwd().readFileAlloc(g_io, args[ri], allocator, std.Io.Limit.limited(4 * 1024 * 1024))) |src| {
             defer allocator.free(src);
-            if (ts_aot.explainModule(allocator, src, args[ri])) |report| {
-                defer allocator.free(report);
-                std.debug.print("{s}", .{report});
-            } else |_| {}
+            ts_aot_cli.explainModule(src, args[ri]);
         } else |_| {}
     }
     if (comptime build_options.enable_jsc) {
@@ -3298,26 +3489,11 @@ fn printCompileUsage() void {
 }
 
 fn runAotExplainCheck(
-    allocator: std.mem.Allocator,
+    _: std.mem.Allocator,
     file_path: []const u8,
     explain_mode: build_cli_options.ExplainMode,
 ) !void {
-    var graph = try ts_aot.module_graph.ModuleGraph.loadFromEntry(allocator, g_io, file_path);
-    defer graph.deinit();
-    var sema_res = try ts_aot.sema.ProgramSema.analyze(allocator, &graph);
-    defer sema_res.deinit();
-    const trim_plan = try ts_aot.trim.computeTrimPlan(&graph, &sema_res, .auto, .auto, &.{});
-
-    if (explain_mode == .json) {
-        const json = try ts_aot.explain.formatJsonReport(allocator, &sema_res, trim_plan);
-        defer allocator.free(json);
-        std.debug.print("{s}", .{json});
-        return;
-    }
-
-    const report = try ts_aot.explain.formatTextReport(allocator, &sema_res, trim_plan);
-    defer allocator.free(report);
-    std.debug.print("{s}", .{report});
+    try ts_aot_cli.explainCheck(&g_environ, file_path, explain_mode == .json);
 }
 
 fn runCompileCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
@@ -3332,155 +3508,18 @@ fn runCompileCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !
         .err => |parse_error| failBuildCliParse(parse_error),
     };
 
-    if (opts.pure_native) {
-        const src = Io.Dir.cwd().readFileAlloc(g_io, opts.entrypoint, allocator, std.Io.Limit.limited(16 * 1024 * 1024)) catch |err| {
-            std.debug.print("error: failed to read '{s}': {}\n", .{ opts.entrypoint, err });
-            std.process.exit(1);
-        };
-        defer allocator.free(src);
-        const out_path = opts.output_path orelse "a.out";
-        const target = if (opts.target) |t|
-            codegen_mod.NativeTarget.parse(t) orelse {
-                std.debug.print("error: --pure-native does not yet support target '{s}'\n", .{t});
-                std.process.exit(1);
-            }
-        else
-            codegen_mod.NativeTarget.host();
-        ts_aot.compileTypeScriptToExecutable(allocator, g_io, src, opts.entrypoint, out_path, target) catch |err| {
-            std.debug.print("error: pure-native AOT compilation failed: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
-        };
-        std.debug.print("Compiled (pure-native AOT): {s} -> {s}\n", .{ opts.entrypoint, out_path });
-        return;
-    }
-
-    if (isHomeSourceFile(opts.entrypoint)) {
+    if (!opts.pure_native and isHomeSourceFile(opts.entrypoint)) {
         try buildCommand(allocator, opts);
         return;
     }
 
-    // Whole-program JS/TS AOT pipeline (Epic #1070: module_graph -> sema -> trim -> lower -> opt -> backend -> LLD)
-    var graph = ts_aot.module_graph.ModuleGraph.loadFromEntry(allocator, g_io, opts.entrypoint) catch |err| {
-        std.debug.print("error: failed to load module graph for '{s}': {s}\n", .{ opts.entrypoint, @errorName(err) });
-        std.process.exit(1);
-    };
-    defer graph.deinit();
-
-    var sema_res = try ts_aot.sema.ProgramSema.analyze(allocator, &graph);
-    defer sema_res.deinit();
-
-    const trim_policy: ts_aot.trim.TrimPolicy = switch (opts.trim) {
-        .auto => .auto,
-        .aggressive => .aggressive,
-        .off => .off,
-    };
-    const eval_policy: ts_aot.trim.EvalPolicy = switch (opts.eval_mode) {
-        .auto => .auto,
-        .allow => .allow,
-        .disabled => .disabled,
-    };
-    const trim_plan = ts_aot.trim.computeTrimPlan(&graph, &sema_res, trim_policy, eval_policy, opts.keepSlice()) catch |err| {
-        if (err == error.EvalForbiddenByNoEval) {
-            std.debug.print("error: eval() or new Function() is reachable but --no-eval was specified\n", .{});
-        } else {
-            std.debug.print("error: --trim analysis failed: {s}\n", .{@errorName(err)});
-        }
-        std.process.exit(1);
-    };
-
-    if (opts.explain != .none) {
-        const rep = if (opts.explain == .json)
-            try ts_aot.explain.formatJsonReport(allocator, &sema_res, trim_plan)
-        else
-            try ts_aot.explain.formatTextReport(allocator, &sema_res, trim_plan);
-        defer allocator.free(rep);
-        std.debug.print("{s}", .{rep});
-    } else if (opts.trim_report) {
-        const rep = try trim_plan.formatReport(allocator);
-        defer allocator.free(rep);
-        std.debug.print("{s}", .{rep});
-    }
-
-    var pool = ts_aot.const_pool.ConstPool.init(allocator);
-    defer pool.deinit();
-    var mod_ir = try ts_aot.lower.LowerContext.lowerGraph(allocator, &graph, &sema_res, &pool);
-    defer mod_ir.deinit();
-
-    const ir_opt_level: ts_aot.opt.OptLevel = switch (opts.opt_level) {
-        .O0 => .O0,
-        .O1 => .O1,
-        .O2 => .O2,
-        .O3 => .O3,
-        .Os => .Os,
-        .Oz => .Oz,
-    };
-    _ = try ts_aot.opt.optimizeModule(allocator, &mod_ir, ir_opt_level);
-
-    if (opts.dump_ir) {
-        for (mod_ir.functions.items) |*f| {
-            const dumped = try f.dump(allocator);
-            defer allocator.free(dumped);
-            std.debug.print("{s}\n", .{dumped});
-        }
-    }
-
-    const out_path = opts.output_path orelse "a.out";
-    const link_target = if (opts.target) |t|
-        ts_aot.linker_driver.TargetTriple.parse(t) orelse ts_aot.linker_driver.TargetTriple.host()
-    else
-        ts_aot.linker_driver.TargetTriple.host();
-    const rt_lib: ?[]const u8 = if (Io.Dir.cwd().access(g_io, "zig-out/lib/libhome-aot-rt.a", .{})) |_|
-        "zig-out/lib/libhome-aot-rt.a"
-    else |_|
-        null;
-
-    const link_opts = ts_aot.linker_driver.LinkOptions{
-        .target = link_target,
-        .opt_level = ir_opt_level,
-        .runtime_archive = rt_lib,
-        .gc_sections = opts.lto,
-        .windows_gui = opts.windows_gui,
-    };
-
-    var macos_bin_owned: ?[]u8 = null;
-    defer if (macos_bin_owned) |p| allocator.free(p);
-    const effective_out: []const u8 = if (opts.macos_app) blk: {
-        const app_name = std.fs.path.stem(out_path);
-        const contents_dir = try std.fmt.allocPrint(allocator, "{s}.app/Contents", .{out_path});
-        defer allocator.free(contents_dir);
-        const macos_dir = try std.fmt.allocPrint(allocator, "{s}/MacOS", .{contents_dir});
-        defer allocator.free(macos_dir);
-        Io.Dir.cwd().createDirPath(g_io, macos_dir) catch {};
-        const plist_path = try std.fmt.allocPrint(allocator, "{s}/Info.plist", .{contents_dir});
-        defer allocator.free(plist_path);
-        const plist = try std.fmt.allocPrint(
-            allocator,
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>{s}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
-            .{app_name},
-        );
-        defer allocator.free(plist);
-        try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = plist_path, .data = plist });
-        macos_bin_owned = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ macos_dir, app_name });
-        break :blk macos_bin_owned.?;
-    } else out_path;
-
-    const entry_src = if (graph.modules.items.len > 0) graph.modules.items[0].source else "";
-    var cached = try ts_aot.linker_driver.emitCachedObject(allocator, g_io, &mod_ir, entry_src, opts.entrypoint, link_opts);
-    defer cached.deinit(allocator);
-    try ts_aot.linker_driver.linkExecutable(allocator, g_io, &.{cached.obj_path}, effective_out, link_opts);
-
-    std.debug.print("Compiled (AOT, {s}, saved ~{d} KB): {s} -> {s}\n", .{
-        link_target.zigTriple(),
-        trim_plan.saved_kb,
-        opts.entrypoint,
-        effective_out,
-    });
+    try ts_aot_cli.compile(&g_environ, opts);
 }
 
 fn patchGuiCommand(allocator: std.mem.Allocator, exe_path: []const u8) !void {
     const bytes = try Io.Dir.cwd().readFileAlloc(g_io, exe_path, allocator, std.Io.Limit.limited(256 * 1024 * 1024));
     defer allocator.free(bytes);
-    if (!ts_aot.coff.patchPeSubsystemGui(bytes)) {
+    if (!ts_aot_cli.patchPeSubsystemGui(bytes)) {
         std.debug.print("error: '{s}' is not a valid Windows PE32/PE32+ executable\n", .{exe_path});
         std.process.exit(1);
     }
@@ -5957,6 +5996,7 @@ fn testCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
 /// Test options struct
 pub fn main(init: std.process.Init) !void {
     g_io = init.io;
+    g_environ = init.minimal.environ;
     // WebKit must run on process thread 0 with a CoreFoundation-owned event
     // loop. The parent therefore launches this same executable with the IPC fd
     // in the environment. Honor that private entry before output, allocators,
@@ -6056,7 +6096,7 @@ pub fn main(init: std.process.Init) !void {
     // Invoked through a `tsc` / `home-tsc` symlink: behave exactly like tsc,
     // so `ln -s "$(command -v home)" tsc` is a drop-in replacement.
     if (isTscProgramName(program_name)) {
-        try tsc_main.run(init.environ_map, args[1..]);
+        try tsc_cli.run(allocator, init.environ_map, args[1..]);
         return;
     }
     if (build_options.enable_jsc and envFlagSet("HOME_NATIVE_VM") and
@@ -6133,7 +6173,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "tsc")) {
-        try tsc_main.run(init.environ_map, args[2..]);
+        try tsc_cli.run(allocator, init.environ_map, args[2..]);
         return;
     }
 
@@ -6323,39 +6363,48 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "check")) {
-        if (args.len < 3) {
-            std.debug.print("{s}Error:{s} 'check' command requires a path\n\n", .{ Color.Red.code(), Color.Reset.code() });
-            printUsage();
-            std.process.exit(1);
-        }
-
-        // Support `home check --aot [--explain[=text|json]] <file>` (#1072)
-        var check_aot = false;
-        var explain_mode: build_cli_options.ExplainMode = .text;
-        var check_target: ?[]const u8 = null;
-        for (args[2..]) |a| {
-            if (std.mem.eql(u8, a, "--aot")) {
-                check_aot = true;
-            } else if (std.mem.eql(u8, a, "--explain") or std.mem.eql(u8, a, "--explain-aot")) {
-                explain_mode = .text;
-            } else if (std.mem.eql(u8, a, "--explain=json")) {
-                explain_mode = .json;
-            } else if (std.mem.eql(u8, a, "--explain=text")) {
-                explain_mode = .text;
-            } else if (!std.mem.startsWith(u8, a, "-")) {
-                check_target = a;
-            }
-        }
-        if (check_aot) {
-            const target_file = check_target orelse {
-                std.debug.print("{s}Error:{s} 'check --aot' requires a file path\n", .{ Color.Red.code(), Color.Reset.code() });
+        const check_opts = switch (build_cli_options.parseCheck(args[2..])) {
+            .ok => |opts| opts,
+            .err => |parse_err| {
+                switch (parse_err.kind) {
+                    .missing_path => {
+                        std.debug.print("{s}Error:{s} 'check' command requires a path\n\n", .{ Color.Red.code(), Color.Reset.code() });
+                        printUsage();
+                    },
+                    .duplicate_path => std.debug.print("{s}Error:{s} 'check' command accepts a single path, got extra argument '{s}'\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                        parse_err.argument orelse "",
+                    }),
+                    .unknown_option => std.debug.print("{s}Error:{s} Unknown option for 'check': '{s}'\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                        parse_err.argument orelse "",
+                    }),
+                    .unsupported_explain => std.debug.print("{s}Error:{s} Unsupported --explain value for 'check': '{s}' (expected text or json)\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                        parse_err.argument orelse "",
+                    }),
+                    .explain_requires_aot => std.debug.print("{s}Error:{s} '--explain' in 'check' requires '--aot'\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                    .kernel_conflicts_with_aot => std.debug.print("{s}Error:{s} '--kernel' cannot be combined with '--aot' in 'check'\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                }
                 std.process.exit(1);
-            };
-            try runAotExplainCheck(allocator, target_file, explain_mode);
+            },
+        };
+
+        if (check_opts.aot) {
+            try runAotExplainCheck(allocator, check_opts.target, check_opts.explain);
             return;
         }
 
-        try checkPathCommand(allocator, args[2]);
+        try checkPathCommand(allocator, check_opts.target, check_opts.kernel_mode);
         return;
     }
 
@@ -6853,7 +6902,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (has_file and (native_vm or std.mem.startsWith(u8, command, "-") or looksLikeRunnableFile(command))) {
             var experimental_stream_iter = false;
-            var check_cli: tsc_main.run_check.CliOverrides = .{};
+            var check_cli: tsc_cli.RunCheckCliOverrides = .{};
             var positional_only = false;
             var i: usize = 1;
             while (i < args.len) : (i += 1) {

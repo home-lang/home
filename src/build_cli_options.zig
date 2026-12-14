@@ -109,6 +109,90 @@ pub const TypeCheckOutcome = enum {
     continue_by_request,
 };
 
+pub const CheckOptions = struct {
+    target: []const u8,
+    kernel_mode: bool = false,
+    aot: bool = false,
+    explain: ExplainMode = .text,
+};
+
+pub const CheckErrorKind = enum {
+    missing_path,
+    duplicate_path,
+    unknown_option,
+    unsupported_explain,
+    explain_requires_aot,
+    kernel_conflicts_with_aot,
+};
+
+pub const CheckParseError = struct {
+    kind: CheckErrorKind,
+    argument: ?[]const u8 = null,
+};
+
+pub const CheckParseResult = union(enum) {
+    ok: CheckOptions,
+    err: CheckParseError,
+};
+
+pub fn parseCheck(args: []const [:0]const u8) CheckParseResult {
+    var target: ?[]const u8 = null;
+    var kernel_mode = false;
+    var aot = false;
+    var explain: ExplainMode = .text;
+    var explain_explicit = false;
+    var positional_only = false;
+
+    for (args) |raw| {
+        const arg: []const u8 = raw;
+        if (!positional_only and std.mem.eql(u8, arg, "--")) {
+            positional_only = true;
+            continue;
+        }
+        if (!positional_only and std.mem.startsWith(u8, arg, "-") and arg.len > 1) {
+            if (std.mem.eql(u8, arg, "--kernel")) {
+                kernel_mode = true;
+            } else if (std.mem.eql(u8, arg, "--aot")) {
+                aot = true;
+            } else if (std.mem.eql(u8, arg, "--explain") or
+                std.mem.eql(u8, arg, "--explain-aot") or
+                std.mem.eql(u8, arg, "--explain=text"))
+            {
+                explain = .text;
+                explain_explicit = true;
+            } else if (std.mem.eql(u8, arg, "--explain=json")) {
+                explain = .json;
+                explain_explicit = true;
+            } else if (std.mem.startsWith(u8, arg, "--explain=")) {
+                return .{ .err = .{ .kind = .unsupported_explain, .argument = arg } };
+            } else {
+                return .{ .err = .{ .kind = .unknown_option, .argument = arg } };
+            }
+            continue;
+        }
+
+        if (target != null) {
+            return .{ .err = .{ .kind = .duplicate_path, .argument = arg } };
+        }
+        target = arg;
+    }
+
+    const path = target orelse return .{ .err = .{ .kind = .missing_path } };
+    if (kernel_mode and aot) {
+        return .{ .err = .{ .kind = .kernel_conflicts_with_aot } };
+    }
+    if (explain_explicit and !aot) {
+        return .{ .err = .{ .kind = .explain_requires_aot } };
+    }
+
+    return .{ .ok = .{
+        .target = path,
+        .kernel_mode = kernel_mode,
+        .aot = aot,
+        .explain = explain,
+    } };
+}
+
 pub fn checkPassed(had_parse_errors: bool, type_check_passed: bool) bool {
     return !had_parse_errors and type_check_passed;
 }
@@ -638,6 +722,66 @@ test "build/compile options reject conflicting AOT/trim/eval combinations (#1072
         switch (parse(c.args)) {
             .err => |e| try std.testing.expectEqual(c.kind, e.kind),
             .ok => return error.ExpectedBuildParseError,
+        }
+    }
+}
+
+test "check options support --kernel in any position for files and directories (#1069)" {
+    const trailing = [_][:0]const u8{ "uart.home", "--kernel" };
+    const trailing_opts = switch (parseCheck(&trailing)) {
+        .ok => |v| v,
+        .err => return error.ExpectedCheckOptions,
+    };
+    try std.testing.expect(trailing_opts.kernel_mode);
+    try std.testing.expect(!trailing_opts.aot);
+    try std.testing.expectEqualStrings("uart.home", trailing_opts.target);
+
+    const leading = [_][:0]const u8{ "--kernel", "kernel/src" };
+    const leading_opts = switch (parseCheck(&leading)) {
+        .ok => |v| v,
+        .err => return error.ExpectedCheckOptions,
+    };
+    try std.testing.expect(leading_opts.kernel_mode);
+    try std.testing.expectEqualStrings("kernel/src", leading_opts.target);
+
+    const hosted = [_][:0]const u8{"app.home"};
+    const hosted_opts = switch (parseCheck(&hosted)) {
+        .ok => |v| v,
+        .err => return error.ExpectedCheckOptions,
+    };
+    try std.testing.expect(!hosted_opts.kernel_mode);
+    try std.testing.expectEqualStrings("app.home", hosted_opts.target);
+
+    const aot_json = [_][:0]const u8{ "--aot", "--explain=json", "cli.ts" };
+    const aot_opts = switch (parseCheck(&aot_json)) {
+        .ok => |v| v,
+        .err => return error.ExpectedCheckOptions,
+    };
+    try std.testing.expect(aot_opts.aot);
+    try std.testing.expect(!aot_opts.kernel_mode);
+    try std.testing.expectEqual(ExplainMode.json, aot_opts.explain);
+    try std.testing.expectEqualStrings("cli.ts", aot_opts.target);
+}
+
+test "check options reject unknown flags, missing/duplicate paths, and conflicts (#1069)" {
+    const cases = [_]struct {
+        args: []const [:0]const u8,
+        kind: CheckErrorKind,
+    }{
+        .{ .args = &.{}, .kind = .missing_path },
+        .{ .args = &.{"--kernel"}, .kind = .missing_path },
+        .{ .args = &.{ "a.home", "b.home" }, .kind = .duplicate_path },
+        .{ .args = &.{ "uart.home", "--unknown" }, .kind = .unknown_option },
+        .{ .args = &.{ "-k", "uart.home" }, .kind = .unknown_option },
+        .{ .args = &.{ "--aot", "--explain=xml", "cli.ts" }, .kind = .unsupported_explain },
+        .{ .args = &.{ "--explain=json", "cli.ts" }, .kind = .explain_requires_aot },
+        .{ .args = &.{ "--kernel", "--aot", "uart.home" }, .kind = .kernel_conflicts_with_aot },
+    };
+
+    for (cases) |c| {
+        switch (parseCheck(c.args)) {
+            .err => |e| try std.testing.expectEqual(c.kind, e.kind),
+            .ok => return error.ExpectedCheckParseError,
         }
     }
 }

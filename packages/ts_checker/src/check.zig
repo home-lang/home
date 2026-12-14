@@ -5427,6 +5427,9 @@ pub const Checker = struct {
     /// Acyclic structural graphs can branch exponentially within the depth
     /// limit. Bound diagnostic expansion as well as recursion depth.
     type_name_work: usize = 0,
+    /// Cached spellings can multiply without visiting additional type nodes.
+    /// Charge returned text as well as graph visits before a parent copies it.
+    type_name_bytes: usize = 0,
     /// Active structural displays must terminate when their TypeId recurs.
     type_name_in_progress: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     /// Types currently being expanded as signature parameter/return
@@ -58767,6 +58770,14 @@ pub const Checker = struct {
         t: TypeId,
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!TypeId {
+        // Refreshing a declaration can supply an empty or identity mapper.
+        // Preserve the graph, including deferred operators and display aliases,
+        // just as the ordinary substitution entry point does.
+        var entries = subs.iterator();
+        const changes_type = while (entries.next()) |entry| {
+            if (entry.key_ptr.* != entry.value_ptr.*) break true;
+        } else false;
+        if (!changes_type) return t;
         var visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
         defer visited.deinit(self.gpa);
         return try self.substituteTypeNoCyclesInner(t, subs, &visited);
@@ -81802,6 +81813,7 @@ pub const Checker = struct {
     const max_instantiation_count: u32 = 5_000_000;
     /// Defensive cap for the recursive diagnostic type-name renderer.
     const max_type_name_depth: u32 = 200;
+    const max_type_name_bytes: usize = 65536;
     /// Maximum tuple expansion length before TypeScript reports TS2799.
     const max_tuple_representation_elements: usize = 10_000;
     /// Maximum union cross-product size before TypeScript reports TS2590.
@@ -100103,6 +100115,12 @@ pub const Checker = struct {
     }
 
     fn checkerAssignableTo(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!bool {
+        // The bottom type satisfies every target without inspecting it. Do
+        // this before resolving aliases: a recursive conditional target can
+        // otherwise produce a fresh instantiation on every branch comparison,
+        // so neither the exact-pair guard nor substitution's depth guard ends
+        // the relation. No target expansion is needed to prove this relation.
+        if (source_t == types.Primitive.never) return true;
         // Identical types are reflexively assignable. In particular, walking
         // a recursive callback member before this check re-enters the same
         // object relation without ever reaching the engine's cycle guard.
@@ -180229,9 +180247,9 @@ pub const Checker = struct {
     }
 
     /// Prove that a complete reachable graph is independent of this mapper.
-    /// Cycles are visited by identity. Side-table types participate in the proof;
-    /// operators that may evaluate without changing an input remain on the
-    /// ordinary substitution path. Only a completed negative walk is memoized.
+    /// Cycles are visited by identity. Side-table types and deferred operands
+    /// participate, with the same declaration-receiver boundary as ordinary
+    /// substitution. Only a completed negative walk is memoized.
     fn substitutionGraphUnchanged(
         self: *Checker,
         root: TypeId,
@@ -180266,8 +180284,16 @@ pub const Checker = struct {
             } else if (flags.is_indexed_access) {
                 const indexed = self.indexedAccessPayloadOrNull(current) orelse return false;
                 try pending.appendSlice(self.gpa, &.{ indexed.object, indexed.index });
-            } else if (flags.is_conditional or flags.is_mapped or flags.is_template_literal or flags.is_string_mapping) {
-                return false;
+            } else if (flags.is_conditional) {
+                const conditional = self.interner.conditionalPayload(current);
+                try pending.appendSlice(self.gpa, &.{ conditional.check_type, conditional.extends_type, conditional.true_branch, conditional.false_branch });
+            } else if (flags.is_mapped) {
+                const mapped = self.interner.mappedPayload(current);
+                try pending.appendSlice(self.gpa, &.{ mapped.constraint, mapped.template, mapped.key_parameter });
+            } else if (flags.is_template_literal) {
+                try pending.appendSlice(self.gpa, self.interner.templateLiteralTypes(current));
+            } else if (flags.is_string_mapping) {
+                try pending.append(self.gpa, self.interner.stringMappingPayload(current).inner);
             } else if (flags.is_instantiation) {
                 const reference = self.interner.pool.instantiation_payloads.items[self.interner.pool.payloadOf(current)];
                 try pending.appendSlice(self.gpa, self.interner.pool.type_arg_pool.items[reference.args_start..][0..reference.args_len]);
@@ -180287,13 +180313,21 @@ pub const Checker = struct {
                     if (self.signature_param_this_types.get(key)) |receiver| try pending.append(self.gpa, receiver);
                 }
             } else if (flags.is_object_type) {
-                // Declaration parameters also govern instance identity and its
-                // displayed arguments when they do not occur in a member.
+                // An instantiated identity depends on its captured arguments,
+                // already visited above, rather than the declaration's mutable
+                // formal slots. A declaration refresh can assign those slots
+                // fresh IDs while closed instances still refer to this owner.
+                // Uninstantiated identities retain their formal dependencies,
+                // including parameters absent from structural members.
                 const declaration = self.class_decl_by_instance.get(current) orelse self.interfaceDeclarationForTypeIdentity(current);
                 if (declaration) |decl| {
                     if (self.nodeBelongsToCurrentHir(decl)) {
-                        for (self.typeParamNodesOfDecl(decl)) |parameter_node| {
-                            try pending.append(self.gpa, self.hir.typeOf(parameter_node));
+                        const parameter_nodes = self.typeParamNodesOfDecl(decl);
+                        const arguments = self.substituted_interface_display_args.get(current) orelse self.alias_type_args.get(current);
+                        if (arguments == null or arguments.?.len != parameter_nodes.len) {
+                            for (parameter_nodes) |parameter_node| {
+                                try pending.append(self.gpa, self.hir.typeOf(parameter_node));
+                            }
                         }
                     }
                 }
@@ -180310,6 +180344,10 @@ pub const Checker = struct {
                 if (self.decl_single_base.get(current)) |base| try pending.append(self.gpa, base);
                 if (self.generator_type_info.get(current)) |generator| try pending.appendSlice(self.gpa, &.{ generator.yield_type, generator.return_type, generator.next_type });
             } else if (flags.is_type_parameter) {
+                // Match substituteTypeUncached: a declaration receiver's
+                // constraint is bound to its owner, not a free mapper input.
+                // Direct receiver binding was already tested by subs.contains.
+                if (self.isThisTypeParameter(current)) continue;
                 const parameter = self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(current)];
                 try pending.appendSlice(self.gpa, &.{ parameter.constraint, parameter.default });
             }
@@ -210090,22 +210128,31 @@ pub const Checker = struct {
         return self.allocSimpleTypeName(t);
     }
 
+    fn accountTypeNameText(self: *Checker, text: []const u8) []const u8 {
+        if (text.len > max_type_name_bytes - self.type_name_bytes) return "...";
+        self.type_name_bytes += text.len;
+        return text;
+    }
+
     fn allocSimpleTypeName(self: *Checker, t: TypeId) CheckError!?[]const u8 {
         // Defensive recursion cap. The evaluation guards above keep
         // types finite, but a self-referential structural shape that
         // slipped through (e.g. an interned object whose member type is
         // the object itself) would otherwise overflow the native stack
         // here. Bail to an opaque name rather than crash.
-        if (self.type_name_depth == 0) self.type_name_work = 0;
-        if (self.type_name_depth >= max_type_name_depth or self.type_name_work >= 2048) return "...";
+        if (self.type_name_depth == 0) {
+            self.type_name_work = 0;
+            self.type_name_bytes = 0;
+        }
+        if (self.type_name_depth >= max_type_name_depth or self.type_name_work >= 2048 or self.type_name_bytes >= max_type_name_bytes) return "...";
         self.type_name_work += 1;
         const active = try self.type_name_in_progress.getOrPut(self.gpa, t);
-        if (active.found_existing) return self.alias_display_names.get(t) orelse "...";
+        if (active.found_existing) return self.accountTypeNameText(self.alias_display_names.get(t) orelse "...");
         defer _ = self.type_name_in_progress.remove(t);
         self.type_name_depth += 1;
         defer self.type_name_depth -= 1;
         if (self.noInferInnerType(t)) |inner| return self.allocSimpleTypeName(inner);
-        return switch (t) {
+        const rendered: ?[]const u8 = switch (t) {
             types.Primitive.any => "any",
             types.Primitive.unknown => "unknown",
             types.Primitive.never => "never",
@@ -210891,6 +210938,7 @@ pub const Checker = struct {
                 };
             },
         };
+        return if (rendered) |text| self.accountTypeNameText(text) else null;
     }
 
     fn allocNonDistributiveInferConditionalName(self: *Checker, c: types.ConditionalPayload) CheckError!?[]const u8 {
@@ -311354,6 +311402,47 @@ test "checker: checked interface merges retain overload groups and own surfaces"
     }
 }
 
+test "checker: never relation preserves deferred conditional targets" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const parameter = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant);
+    const argument = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("U"), types.Primitive.unknown, types.Primitive.none, .bivariant);
+    const body = try s.ti.internConditionalWithDistribution(parameter, types.Primitive.number_t, parameter, types.Primitive.boolean_t, true);
+    const definition = try s.ti.reserveGenericDefinition();
+    try s.ti.completeGenericDefinition(definition, &.{parameter}, body);
+    const reference = try s.ti.internInstantiation(definition, &.{argument});
+    const count = s.ti.pool.typeCount();
+    const instantiations = s.checker.instantiation_count;
+    try T.expect(try s.checker.checkerAssignableTo(types.Primitive.never, body));
+    try T.expect(try s.checker.checkerAssignableTo(types.Primitive.never, reference));
+    try T.expectEqual(count, s.ti.pool.typeCount());
+    try T.expectEqual(instantiations, s.checker.instantiation_count);
+    try T.expect(!s.checker.generic_instances.contains(reference));
+    try T.expectEqual(@as(usize, 0), s.checker.checker_assignable_in_progress.count());
+    // Concrete sources must still satisfy the conditional's selected branch.
+    const concrete = try s.ti.internInstantiation(definition, &.{types.Primitive.number_t});
+    try T.expect(try s.checker.checkerAssignableTo(types.Primitive.number_t, concrete));
+    try T.expect(!try s.checker.checkerAssignableTo(types.Primitive.string_t, concrete));
+    try T.expect(!try s.checker.checkerAssignableTo(types.Primitive.number_t, types.Primitive.never));
+}
+
+test "checker: never return satisfies recursive conditional alias" {
+    const s = try newSetup(
+        \\type Loop<T, N extends number> = N extends 0 ? T : Loop<T, N>;
+        \\declare const bottom: never;
+        \\function create<T, N extends number>(): Loop<T, N> { return bottom; }
+        \\function incompatible<T, N extends number>(): Loop<T, N> { return "wrong"; }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    const diagnostic = s.checker.diagnostics.items[0];
+    const position = diagnostic.pos orelse s.hir.spanOf(diagnostic.node).start;
+    try T.expect(position > std.mem.indexOf(u8, s.checker.source.?, "function incompatible").?);
+}
+
 test "checker: generic resolution defers structural display until requested" {
     const s = try newSetup("");
     defer destroySetup(s);
@@ -313865,4 +313954,182 @@ test "checker sound mode #817: machine numeric types allow same-type ops and emi
         if (d.code_prefix == .HM and d.code == 9009) hm9009_count += 1;
     }
     try T.expectEqual(@as(usize, 3), hm9009_count);
+}
+test "checker: cycle-cutting identity substitutions preserve deferred constraints" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const parameter = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant);
+    const value = try s.sint.intern("value");
+    const deferred = try s.sint.intern("deferred");
+    const lookup = try s.ti.internObjectType(&.{.{ .name = value, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false }});
+    const indexed = try s.ti.internIndexedAccess(lookup, try s.ti.internStringLiteral(value));
+    const conditional = try s.ti.internConditional(parameter, types.Primitive.string_t, indexed, parameter);
+    const body = try s.ti.internObjectType(&.{
+        .{ .name = value, .type = parameter, .is_optional = false, .is_readonly = false, .is_method = false },
+        .{ .name = deferred, .type = indexed, .is_optional = false, .is_readonly = false, .is_method = false },
+        .{ .name = try s.sint.intern("operator"), .type = conditional, .is_optional = false, .is_readonly = false, .is_method = false },
+    });
+    var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer substitutions.deinit(T.allocator);
+    const before = s.ti.pool.typeCount();
+    for ([_]bool{ false, true }) |identity| {
+        if (identity) try substitutions.put(T.allocator, parameter, parameter);
+        try T.expectEqual(body, try s.checker.substituteTypeNoCycles(body, &substitutions));
+        try T.expectEqual(before, s.ti.pool.typeCount());
+        try T.expectEqual(indexed, s.ti.objectMember(body, deferred).?);
+    }
+    // An actual replacement still traverses and resolves the dependent body.
+    try substitutions.put(T.allocator, parameter, types.Primitive.string_t);
+    const replaced = try s.checker.substituteTypeNoCycles(body, &substitutions);
+    try T.expectEqual(types.Primitive.string_t, s.ti.objectMember(replaced, value).?);
+    try T.expectEqual(types.Primitive.number_t, s.ti.objectMember(replaced, deferred).?);
+}
+
+test "checker: diagnostic work accounts for cached alias text in shared graphs" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const a = try s.sint.intern("a");
+    const b = try s.sint.intern("b");
+    const c = try s.sint.intern("c");
+    const leaf = try s.ti.internObjectType(&.{});
+    const cached = try s.checker.diag_arena.allocator().alloc(u8, 8192);
+    @memset(cached, 'X');
+    try s.checker.alias_display_names.put(T.allocator, leaf, cached);
+    var root = leaf;
+    for (0..12) |_| root = try s.ti.internObjectType(&.{
+        .{ .name = a, .type = root, .is_optional = false, .is_readonly = false, .is_method = false },
+        .{ .name = b, .type = root, .is_optional = false, .is_readonly = false, .is_method = false },
+        .{ .name = c, .type = root, .is_optional = false, .is_readonly = false, .is_method = false },
+    });
+    // The cached spelling is still reachable through the alias table. Bound
+    // all new rendering storage: counting visited nodes alone admits >10 MB.
+    var storage: [1024 * 1024]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&storage);
+    const saved_arena = s.checker.diag_arena;
+    s.checker.diag_arena = std.heap.ArenaAllocator.init(bounded.allocator());
+    defer {
+        s.checker.diag_arena.deinit();
+        s.checker.diag_arena = saved_arena;
+    }
+    const before = s.ti.pool.typeCount();
+    const display = (try s.checker.allocSimpleTypeName(root)).?;
+    try T.expect(std.mem.indexOf(u8, display, "...") != null);
+    try T.expect(display.len <= 65536);
+    try T.expectEqual(before, s.ti.pool.typeCount());
+    try T.expectEqual(@as(usize, 0), s.checker.type_name_in_progress.count());
+    try T.expectEqual(@as(u32, 0), s.checker.type_name_depth);
+    // Each independent request gets a fresh budget.
+    try T.expectEqualStrings(cached, (try s.checker.allocSimpleTypeName(leaf)).?);
+    try T.expectEqualStrings("number", (try s.checker.allocSimpleTypeName(types.Primitive.number_t)).?);
+}
+
+test "checker: substitution graph proves unrelated deferred operators without depth truncation" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const unrelated = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("Outer"), types.Primitive.unknown, types.Primitive.none, .bivariant);
+    const parameter = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("Inner"), types.Primitive.unknown, types.Primitive.none, .bivariant);
+    const empty = try s.sint.intern("");
+    const member = try s.sint.intern("next");
+    const operators = [_]TypeId{
+        try s.ti.internConditional(parameter, types.Primitive.string_t, types.Primitive.number_t, types.Primitive.boolean_t),
+        try s.ti.internMapped(types.Primitive.string_t, parameter, .none, .none),
+        try s.ti.internTemplateLiteral(&.{ empty, empty }, &.{parameter}),
+        try s.ti.internStringMapping(.uppercase, parameter),
+    };
+    var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer substitutions.deinit(T.allocator);
+    for (operators) |operator| {
+        var root = operator;
+        for (0..64) |_| root = try s.ti.internObjectType(&.{.{ .name = member, .type = root, .is_optional = false, .is_readonly = false, .is_method = false }});
+        substitutions.clearRetainingCapacity();
+        try substitutions.put(T.allocator, unrelated, types.Primitive.number_t);
+        const before = s.ti.pool.typeCount();
+        try T.expect(try s.checker.substitutionGraphUnchanged(root, &substitutions));
+        try T.expectEqual(root, try s.checker.substituteType(root, &substitutions));
+        try T.expectEqual(root, try s.checker.substituteTypeNoCycles(root, &substitutions));
+        try T.expectEqual(before, s.ti.pool.typeCount());
+        // A dependency beyond the former recursive scan's depth limit must
+        // defeat the negative proof, so actual substitutions still run.
+        try substitutions.put(T.allocator, parameter, types.Primitive.string_t);
+        try T.expect(!try s.checker.substitutionGraphUnchanged(root, &substitutions));
+    }
+}
+
+test "checker: substitution graph respects declaration receiver boundaries" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const parameter = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant);
+    const value = try s.sint.intern("value");
+    const owner = try s.ti.internObjectType(&.{.{ .name = value, .type = parameter, .is_optional = false, .is_readonly = false, .is_method = false }});
+    const receiver = try s.checker.freshThisTypeParameter(try s.sint.intern("this"));
+    s.ti.pool.type_parameter_payloads.items[s.ti.pool.payloadOf(receiver)].constraint = owner;
+    const body = try s.ti.internObjectType(&.{.{ .name = value, .type = receiver, .is_optional = false, .is_readonly = false, .is_method = false }});
+    var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer substitutions.deinit(T.allocator);
+    try substitutions.put(T.allocator, parameter, types.Primitive.number_t);
+    const before = s.ti.pool.typeCount();
+    // A receiver describes its declaration; its constraint is not a free
+    // input. This must agree with substituteTypeUncached's receiver branch.
+    try T.expect(try s.checker.substitutionGraphUnchanged(body, &substitutions));
+    try T.expectEqual(body, try s.checker.substituteType(body, &substitutions));
+    try T.expectEqual(before, s.ti.pool.typeCount());
+    try T.expectEqual(owner, s.ti.pool.type_parameter_payloads.items[s.ti.pool.payloadOf(receiver)].constraint);
+    // Direct receiver binding still participates in the map.
+    try substitutions.put(T.allocator, receiver, types.Primitive.string_t);
+    try T.expect(!try s.checker.substitutionGraphUnchanged(body, &substitutions));
+    const bound = try s.checker.substituteType(body, &substitutions);
+    try T.expectEqual(types.Primitive.string_t, s.ti.objectMember(bound, value).?);
+    // Ordinary type parameters retain dependencies through their constraints.
+    const ordinary = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("U"), parameter, types.Primitive.none, .bivariant);
+    const dependent = try s.ti.internObjectType(&.{.{ .name = value, .type = ordinary, .is_optional = false, .is_readonly = false, .is_method = false }});
+    try T.expect(!try s.checker.substitutionGraphUnchanged(dependent, &substitutions));
+    const replaced = try s.checker.substituteType(dependent, &substitutions);
+    const concrete = s.ti.objectMember(replaced, value).?;
+    try T.expectEqual(types.Primitive.number_t, s.ti.pool.type_parameter_payloads.items[s.ti.pool.payloadOf(concrete)].constraint);
+}
+
+test "checker: substitution graph uses concrete arguments instead of declaration formals" {
+    const s = try newSetup("interface Item<T> { value:T; }");
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    const declaration = hir_mod.blockStmts(&s.hir, s.root)[0];
+    const info = s.checker.generic_interfaces_by_decl.get(declaration).?;
+    var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer substitutions.deinit(T.allocator);
+    try substitutions.put(T.allocator, info.params[0], types.Primitive.number_t);
+    const instance = try s.checker.substituteType(info.body, &substitutions);
+    try T.expectEqual(types.Primitive.number_t, s.checker.substituted_interface_display_args.get(instance).?[0]);
+    const refreshed = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant);
+    const parameter_nodes = s.checker.typeParamNodesOfDecl(declaration);
+    s.hir.setType(parameter_nodes[0], refreshed);
+    substitutions.clearRetainingCapacity();
+    try substitutions.put(T.allocator, refreshed, info.params[0]);
+    const before = s.ti.pool.typeCount();
+    // Item<number> is closed over its actual argument. Its declaration's T
+    // must not create a false dependency on an unrelated later T mapper.
+    try T.expect(try s.checker.substitutionGraphUnchanged(instance, &substitutions));
+    try T.expectEqual(instance, try s.checker.substituteType(instance, &substitutions));
+    try T.expectEqual(instance, try s.checker.substituteTypeNoCycles(instance, &substitutions));
+    try T.expectEqual(before, s.ti.pool.typeCount());
+    try T.expectEqualStrings("Item<number>", (try s.checker.allocSimpleTypeName(instance)).?);
+    // Actual argument dependencies still force substitution, even when the
+    // instance belongs to a declaration in this HIR.
+    try substitutions.put(T.allocator, types.Primitive.number_t, types.Primitive.boolean_t);
+    try T.expect(!try s.checker.substitutionGraphUnchanged(instance, &substitutions));
+    const changed = try s.checker.substituteType(instance, &substitutions);
+    try T.expectEqual(types.Primitive.boolean_t, s.ti.objectMember(changed, try s.sint.intern("value")).?);
+    try T.expectEqualStrings("Item<boolean>", (try s.checker.allocSimpleTypeName(changed)).?);
+    // A declaration's uninstantiated identity still depends on its formals
+    // when those parameters do not occur in its structural members.
+    const phantom = try newSetup("interface Phantom<T> { marker:string; }");
+    defer destroySetup(phantom);
+    try phantom.checker.checkSourceFile(phantom.root);
+    const phantom_decl = hir_mod.blockStmts(&phantom.hir, phantom.root)[0];
+    const phantom_info = phantom.checker.generic_interfaces_by_decl.get(phantom_decl).?;
+    _ = phantom.checker.alias_type_args.remove(phantom_info.body);
+    _ = phantom.checker.substituted_interface_display_args.remove(phantom_info.body);
+    var phantom_map: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer phantom_map.deinit(T.allocator);
+    try phantom_map.put(T.allocator, phantom_info.params[0], types.Primitive.number_t);
+    try T.expect(!try phantom.checker.substitutionGraphUnchanged(phantom_info.body, &phantom_map));
 }

@@ -55525,7 +55525,7 @@ test "conformance: baseline-aware type-relationship survey" {
     }
     const ts_root = paths.cases;
     const baseline_root = paths.baselines;
-    const fallback_baseline_root = try resolveOriginalTsBaselineRoot(T.allocator, "conformance");
+    const fallback_baseline_root = try resolveOriginalTsBaselineRoot(T.allocator);
     defer if (fallback_baseline_root) |root| T.allocator.free(root);
 
     const specs = [_]CategorySpec{
@@ -55598,11 +55598,13 @@ fn resolveTsCorpusPaths(gpa: std.mem.Allocator) !?TsCorpusPaths {
     return resolveTsCaseFamilyPaths(gpa, "conformance");
 }
 
-fn resolveOriginalTsBaselineRoot(gpa: std.mem.Allocator, family: []const u8) !?[]u8 {
+// Original TypeScript baselines are flat across case families. Only tsgo's
+// generated baseline tree uses the conformance/compiler subdirectories.
+fn resolveOriginalTsBaselineRoot(gpa: std.mem.Allocator) !?[]u8 {
     const path = try std.fmt.allocPrint(
         gpa,
-        "{s}/_submodules/TypeScript/tests/baselines/reference/{s}",
-        .{ tsSuiteRootSlice(), family },
+        "{s}/_submodules/TypeScript/tests/baselines/reference",
+        .{tsSuiteRootSlice()},
     );
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -55647,9 +55649,20 @@ test "conformance: tsgo submodule cases use tsgo-generated baselines" {
 }
 
 test "conformance: original TypeScript baselines are available as a fallback" {
-    const root = (try resolveOriginalTsBaselineRoot(T.allocator, "conformance")) orelse return;
+    const paths = (try resolveTsCorpusPaths(T.allocator)) orelse return;
+    defer {
+        T.allocator.free(paths.cases);
+        T.allocator.free(paths.baselines);
+    }
+    // An initialized corpus must not silently pass this control when the
+    // fallback helper resolves a directory that does not exist.
+    const root = (try resolveOriginalTsBaselineRoot(T.allocator)) orelse return error.MissingOriginalTypeScriptBaselines;
     defer T.allocator.free(root);
-    try T.expect(std.mem.endsWith(u8, root, "/_submodules/TypeScript/tests/baselines/reference/conformance"));
+    try T.expect(std.mem.endsWith(u8, root, "/_submodules/TypeScript/tests/baselines/reference"));
+    var directory = try std.Io.Dir.cwd().openDir(T.io, root, .{});
+    defer directory.close(T.io);
+    var baseline = try directory.openFile(T.io, "switchStatements.errors.txt", .{});
+    defer baseline.close(T.io);
 }
 
 fn resolveTsgoTestdataCaseFamilyPaths(gpa: std.mem.Allocator, family: []const u8) !?TsCorpusPaths {
@@ -55729,7 +55742,7 @@ fn runOptInTsSuiteFamily(
     const fallback_baseline_root = if (use_tsgo_testdata)
         null
     else
-        try resolveOriginalTsBaselineRoot(T.allocator, family);
+        try resolveOriginalTsBaselineRoot(T.allocator);
     defer if (fallback_baseline_root) |root| T.allocator.free(root);
 
     const start_env = env_prefix ++ "_START";
@@ -55883,7 +55896,7 @@ test "conformance: opt-in full local TypeScript corpus survey" {
     }
     const ts_root = paths.cases;
     const baseline_root = paths.baselines;
-    const fallback_baseline_root = try resolveOriginalTsBaselineRoot(T.allocator, "conformance");
+    const fallback_baseline_root = try resolveOriginalTsBaselineRoot(T.allocator);
     defer if (fallback_baseline_root) |root| T.allocator.free(root);
 
     var results: std.ArrayListUnmanaged(Result) = .empty;

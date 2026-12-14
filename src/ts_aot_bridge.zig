@@ -1,0 +1,248 @@
+const std = @import("std");
+const Io = std.Io;
+const ts_aot = @import("ts_aot");
+const codegen_mod = @import("codegen");
+
+const c_alloc = std.heap.c_allocator;
+
+pub const AotCompileArgs = extern struct {
+    entrypoint_ptr: [*]const u8,
+    entrypoint_len: usize,
+    output_ptr: ?[*]const u8,
+    output_len: usize,
+    target_ptr: ?[*]const u8,
+    target_len: usize,
+    trim: u8, // 0=auto, 1=aggressive, 2=off
+    eval_mode: u8, // 0=auto, 1=allow, 2=disabled
+    explain: u8, // 0=none, 1=text, 2=json
+    opt_level: u8, // 0=O0, 1=O1, 2=O2, 3=O3, 4=Os, 5=Oz
+    pure_native: u8,
+    trim_report: u8,
+    lto: u8,
+    windows_gui: u8,
+    macos_app: u8,
+    dump_ir: u8,
+    keep_ptrs: [16]?[*]const u8,
+    keep_lens: [16]usize,
+    keep_count: usize,
+};
+
+export fn home_ts_aot_explain_check(
+    env_ptr: *const anyopaque,
+    path_ptr: [*]const u8,
+    path_len: usize,
+    explain_json: u8,
+) callconv(.c) c_int {
+    const env: std.process.Environ = @as(*const std.process.Environ, @ptrCast(@alignCast(env_ptr))).*;
+    var threaded = std.Io.Threaded.init(c_alloc, .{ .environ = env });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const file_path = path_ptr[0..path_len];
+    var graph = ts_aot.module_graph.ModuleGraph.loadFromEntry(c_alloc, io, file_path) catch |err| {
+        std.debug.print("error: failed to load module graph for '{s}': {s}\n", .{ file_path, @errorName(err) });
+        return 1;
+    };
+    defer graph.deinit();
+    var sema_res = ts_aot.sema.ProgramSema.analyze(c_alloc, &graph) catch |err| {
+        std.debug.print("error: AOT semantic analysis failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer sema_res.deinit();
+    const trim_plan = ts_aot.trim.computeTrimPlan(&graph, &sema_res, .auto, .auto, &.{}) catch |err| {
+        std.debug.print("error: AOT trim analysis failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+
+    if (explain_json != 0) {
+        const json = ts_aot.explain.formatJsonReport(c_alloc, &sema_res, trim_plan) catch return 1;
+        defer c_alloc.free(json);
+        std.debug.print("{s}", .{json});
+        return 0;
+    }
+
+    const report = ts_aot.explain.formatTextReport(c_alloc, &sema_res, trim_plan) catch return 1;
+    defer c_alloc.free(report);
+    std.debug.print("{s}", .{report});
+    return 0;
+}
+
+export fn home_ts_aot_explain_module(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    path_ptr: [*]const u8,
+    path_len: usize,
+) callconv(.c) c_int {
+    if (ts_aot.explainModule(c_alloc, src_ptr[0..src_len], path_ptr[0..path_len])) |report| {
+        defer c_alloc.free(report);
+        std.debug.print("{s}", .{report});
+        return 0;
+    } else |_| return 1;
+}
+
+export fn home_ts_aot_patch_pe_gui(bytes_ptr: [*]u8, bytes_len: usize) callconv(.c) c_int {
+    return if (ts_aot.coff.patchPeSubsystemGui(bytes_ptr[0..bytes_len])) 1 else 0;
+}
+
+export fn home_ts_aot_compile(
+    env_ptr: *const anyopaque,
+    args_ptr: *const AotCompileArgs,
+) callconv(.c) c_int {
+    const env: std.process.Environ = @as(*const std.process.Environ, @ptrCast(@alignCast(env_ptr))).*;
+    var threaded = std.Io.Threaded.init(c_alloc, .{ .environ = env });
+    defer threaded.deinit();
+    const io = threaded.io();
+    compileImpl(io, args_ptr) catch |err| {
+        std.debug.print("error: AOT compilation failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return 0;
+}
+
+fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
+    const entrypoint = args.entrypoint_ptr[0..args.entrypoint_len];
+    const output_path: ?[]const u8 = if (args.output_ptr) |p| p[0..args.output_len] else null;
+    const target_str: ?[]const u8 = if (args.target_ptr) |p| p[0..args.target_len] else null;
+
+    if (args.pure_native != 0) {
+        const src = Io.Dir.cwd().readFileAlloc(io, entrypoint, c_alloc, std.Io.Limit.limited(16 * 1024 * 1024)) catch |err| {
+            std.debug.print("error: failed to read '{s}': {}\n", .{ entrypoint, err });
+            std.process.exit(1);
+        };
+        defer c_alloc.free(src);
+        const out_path = output_path orelse "a.out";
+        const target = if (target_str) |t|
+            codegen_mod.NativeTarget.parse(t) orelse {
+                std.debug.print("error: --pure-native does not yet support target '{s}'\n", .{t});
+                std.process.exit(1);
+            }
+        else
+            codegen_mod.NativeTarget.host();
+        ts_aot.compileTypeScriptToExecutable(c_alloc, io, src, entrypoint, out_path, target) catch |err| {
+            std.debug.print("error: pure-native AOT compilation failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        std.debug.print("Compiled (pure-native AOT): {s} -> {s}\n", .{ entrypoint, out_path });
+        return;
+    }
+
+    var graph = ts_aot.module_graph.ModuleGraph.loadFromEntry(c_alloc, io, entrypoint) catch |err| {
+        std.debug.print("error: failed to load module graph for '{s}': {s}\n", .{ entrypoint, @errorName(err) });
+        std.process.exit(1);
+    };
+    defer graph.deinit();
+
+    var sema_res = try ts_aot.sema.ProgramSema.analyze(c_alloc, &graph);
+    defer sema_res.deinit();
+
+    const trim_policy: ts_aot.trim.TrimPolicy = switch (args.trim) {
+        0 => .auto,
+        1 => .aggressive,
+        else => .off,
+    };
+    const eval_policy: ts_aot.trim.EvalPolicy = switch (args.eval_mode) {
+        0 => .auto,
+        1 => .allow,
+        else => .disabled,
+    };
+    var keep_buf: [16][]const u8 = @splat("");
+    const keep_n = @min(args.keep_count, keep_buf.len);
+    for (0..keep_n) |i| {
+        keep_buf[i] = if (args.keep_ptrs[i]) |p| p[0..args.keep_lens[i]] else "";
+    }
+    const trim_plan = ts_aot.trim.computeTrimPlan(&graph, &sema_res, trim_policy, eval_policy, keep_buf[0..keep_n]) catch |err| {
+        if (err == error.EvalForbiddenByNoEval) {
+            std.debug.print("error: eval() or new Function() is reachable but --no-eval was specified\n", .{});
+        } else {
+            std.debug.print("error: --trim analysis failed: {s}\n", .{@errorName(err)});
+        }
+        std.process.exit(1);
+    };
+
+    if (args.explain != 0) {
+        const rep = if (args.explain == 2)
+            try ts_aot.explain.formatJsonReport(c_alloc, &sema_res, trim_plan)
+        else
+            try ts_aot.explain.formatTextReport(c_alloc, &sema_res, trim_plan);
+        defer c_alloc.free(rep);
+        std.debug.print("{s}", .{rep});
+    } else if (args.trim_report != 0) {
+        const rep = try trim_plan.formatReport(c_alloc);
+        defer c_alloc.free(rep);
+        std.debug.print("{s}", .{rep});
+    }
+
+    var pool = ts_aot.const_pool.ConstPool.init(c_alloc);
+    defer pool.deinit();
+    var mod_ir = try ts_aot.lower.LowerContext.lowerGraph(c_alloc, &graph, &sema_res, &pool);
+    defer mod_ir.deinit();
+
+    const ir_opt_level: ts_aot.opt.OptLevel = switch (args.opt_level) {
+        0 => .O0,
+        1 => .O1,
+        2 => .O2,
+        3 => .O3,
+        4 => .Os,
+        else => .Oz,
+    };
+    _ = try ts_aot.opt.optimizeModule(c_alloc, &mod_ir, ir_opt_level);
+
+    if (args.dump_ir != 0) {
+        for (mod_ir.functions.items) |*f| {
+            const dumped = try f.dump(c_alloc);
+            defer c_alloc.free(dumped);
+            std.debug.print("{s}\n", .{dumped});
+        }
+    }
+
+    const out_path = output_path orelse "a.out";
+    const link_target = if (target_str) |t|
+        ts_aot.linker_driver.TargetTriple.parse(t) orelse ts_aot.linker_driver.TargetTriple.host()
+    else
+        ts_aot.linker_driver.TargetTriple.host();
+    const rt_lib: ?[]const u8 = if (Io.Dir.cwd().access(io, "zig-out/lib/libhome-aot-rt.a", .{})) |_|
+        "zig-out/lib/libhome-aot-rt.a"
+    else |_|
+        null;
+
+    const link_opts = ts_aot.linker_driver.LinkOptions{
+        .target = link_target,
+        .opt_level = ir_opt_level,
+        .runtime_archive = rt_lib,
+        .gc_sections = args.lto != 0,
+        .windows_gui = args.windows_gui != 0,
+    };
+
+    var macos_bin_owned: ?[]u8 = null;
+    defer if (macos_bin_owned) |p| c_alloc.free(p);
+    const effective_out: []const u8 = if (args.macos_app != 0) blk: {
+        const app_name = std.fs.path.stem(out_path);
+        const contents_dir = try std.fmt.allocPrint(c_alloc, "{s}.app/Contents", .{out_path});
+        defer c_alloc.free(contents_dir);
+        const macos_dir = try std.fmt.allocPrint(c_alloc, "{s}/MacOS", .{contents_dir});
+        defer c_alloc.free(macos_dir);
+        Io.Dir.cwd().createDirPath(io, macos_dir) catch {};
+        const plist_path = try std.fmt.allocPrint(c_alloc, "{s}/Info.plist", .{contents_dir});
+        defer c_alloc.free(plist_path);
+        const plist = try std.fmt.allocPrint(
+            c_alloc,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>{s}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
+            .{app_name},
+        );
+        defer c_alloc.free(plist);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = plist_path, .data = plist });
+        macos_bin_owned = try std.fmt.allocPrint(c_alloc, "{s}/{s}", .{ macos_dir, app_name });
+        break :blk macos_bin_owned.?;
+    } else out_path;
+
+    const entry_src = if (graph.modules.items.len > 0) graph.modules.items[0].source else "";
+    var cached = try ts_aot.linker_driver.emitCachedObject(c_alloc, io, &mod_ir, entry_src, entrypoint, link_opts);
+    defer cached.deinit(c_alloc);
+    try ts_aot.linker_driver.linkExecutable(c_alloc, io, &.{cached.obj_path}, effective_out, link_opts);
+
+    std.debug.print("Compiled (AOT, {s}, saved ~{d} KB): {s} -> {s}\n", .{
+        link_target.zigTriple(),
+        trim_plan.saved_kb,
+        entrypoint,
+        effective_out,
+    });
+}

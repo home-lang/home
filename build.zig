@@ -869,6 +869,7 @@ pub fn build(b: *std.Build) void {
     // prevent independent build targets such as home-tsc from configuring on
     // Linux or Windows.
     var tool_runner_pkg_opt: ?*std.Build.Module = null;
+    var tool_runner_lib_opt: ?*std.Build.Step.Compile = null;
     var tool_runtime_pkg_opt: ?*std.Build.Module = null;
     var tool_compat_pkg_opt: ?*std.Build.Module = null;
     var tool_yaml_parser_pkg_opt: ?*std.Build.Module = null;
@@ -1010,6 +1011,7 @@ pub fn build(b: *std.Build) void {
             .name = "home-tool-runner",
             .root_module = tool_runner_pkg,
         });
+        tool_runner_lib_opt = tool_runner_lib;
         if (!enable_jsc) {
             exe.root_module.linkLibrary(tool_runner_lib);
             if (tool_use_zig_js) {
@@ -2631,6 +2633,39 @@ pub fn build(b: *std.Build) void {
     ts_aot_pkg.addImport("codegen", codegen_pkg);
     ts_aot_pkg.addImport("aot_rt", aot_rt_pkg);
 
+    // Isolated static archive for TypeScript CLI (`home tsc`), `home lsp` TS
+    // language service, and `home run --check` (#855 bounded-memory builds).
+    const tsc_cli_bridge_mod = b.createModule(.{
+        .root_source_file = b.path("src/tsc_cli_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip_executables,
+        .link_libc = true,
+    });
+    tsc_cli_bridge_mod.addImport("tsc_main", tsc_main_pkg);
+    tsc_cli_bridge_mod.addImport("ts_lsp_server", ts_lsp_server_pkg);
+    const tsc_cli_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "home-tsc-cli",
+        .root_module = tsc_cli_bridge_mod,
+    });
+
+    // Isolated static archive for the whole-program JS/TS AOT compiler (#855, #1070).
+    const ts_aot_bridge_mod = b.createModule(.{
+        .root_source_file = b.path("src/ts_aot_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip_executables,
+        .link_libc = true,
+    });
+    ts_aot_bridge_mod.addImport("ts_aot", ts_aot_pkg);
+    ts_aot_bridge_mod.addImport("codegen", codegen_pkg);
+    const ts_aot_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "home-ts-aot",
+        .root_module = ts_aot_bridge_mod,
+    });
+
     // Add package imports to the main unified `home` executable (hoisted above)
     exe.root_module.addImport("lexer", lexer_pkg);
     exe.root_module.addImport("ast", ast_pkg);
@@ -2658,13 +2693,14 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("http", http_pkg);
     exe.root_module.addImport("cloud", cloud_pkg);
     exe.root_module.addImport("home_test", home_test_pkg);
-    exe.root_module.addImport("tsc_main", tsc_main_pkg);
-    exe.root_module.addImport("ts_lsp_server", ts_lsp_server_pkg);
-    exe.root_module.addImport("ts_aot", ts_aot_pkg);
+    exe.root_module.linkLibrary(tsc_cli_lib);
+    exe.root_module.linkLibrary(ts_aot_lib);
     // `home eval`/`home run` reach the native JSC runtime through home_rt.
-    // JSC itself is linked into `exe` below, gated on `enable_jsc`.
-    exe.root_module.addImport("home", home_rt_pkg);
-    exe.root_module.addImport("home_rt", home_rt_pkg);
+    // Only attach home_rt directly to exe when `enable_jsc` is active.
+    if (enable_jsc) {
+        exe.root_module.addImport("home", home_rt_pkg);
+        exe.root_module.addImport("home_rt", home_rt_pkg);
+    }
 
     // Create build options module for conditional compilation
     const build_options = b.addOptions();
@@ -6344,11 +6380,24 @@ pub fn build(b: *std.Build) void {
     debug_exe.root_module.addImport("http", http_pkg);
     debug_exe.root_module.addImport("cloud", cloud_pkg);
     debug_exe.root_module.addImport("home_test", home_test_pkg);
-    debug_exe.root_module.addImport("tsc_main", tsc_main_pkg);
-    debug_exe.root_module.addImport("ts_lsp_server", ts_lsp_server_pkg);
+    debug_exe.root_module.linkLibrary(tsc_cli_lib);
+    debug_exe.root_module.linkLibrary(ts_aot_lib);
+    if (!enable_jsc) {
+        if (tool_runner_lib_opt) |tr_lib| {
+            debug_exe.root_module.linkLibrary(tr_lib);
+            if (tool_use_zig_js) {
+                linkZigJs(b, debug_exe.root_module, configured_zig_js_root);
+            } else if (target.result.os.tag == .macos) {
+                debug_exe.root_module.linkFramework("JavaScriptCore", .{});
+            }
+            if (target.result.os.tag == .macos) debug_exe.root_module.linkSystemLibrary("sqlite3", .{});
+        }
+    }
     debug_exe.root_module.addImport("build_options", build_options_module);
-    debug_exe.root_module.addImport("home", home_rt_pkg);
-    debug_exe.root_module.addImport("home_rt", home_rt_pkg);
+    if (enable_jsc) {
+        debug_exe.root_module.addImport("home", home_rt_pkg);
+        debug_exe.root_module.addImport("home_rt", home_rt_pkg);
+    }
 
     const install_debug = b.addInstallArtifact(debug_exe, .{});
     const debug_step = b.step("debug", "Build Home compiler in Debug mode (with safety checks)");
@@ -6415,13 +6464,26 @@ pub fn build(b: *std.Build) void {
     release_safe_exe.root_module.addImport("network", network_pkg);
     release_safe_exe.root_module.addImport("http", http_pkg);
     release_safe_exe.root_module.addImport("build_options", build_options_module);
-    release_safe_exe.root_module.addImport("home", home_rt_pkg);
-    release_safe_exe.root_module.addImport("home_rt", home_rt_pkg);
+    if (enable_jsc) {
+        release_safe_exe.root_module.addImport("home", home_rt_pkg);
+        release_safe_exe.root_module.addImport("home_rt", home_rt_pkg);
+    }
     release_safe_exe.root_module.addImport("cloud", cloud_pkg);
     release_safe_exe.root_module.addImport("compiler", compiler_pkg);
     release_safe_exe.root_module.addImport("home_test", home_test_pkg);
-    release_safe_exe.root_module.addImport("tsc_main", tsc_main_pkg);
-    release_safe_exe.root_module.addImport("ts_lsp_server", ts_lsp_server_pkg);
+    release_safe_exe.root_module.linkLibrary(tsc_cli_lib);
+    release_safe_exe.root_module.linkLibrary(ts_aot_lib);
+    if (!enable_jsc) {
+        if (tool_runner_lib_opt) |tr_lib| {
+            release_safe_exe.root_module.linkLibrary(tr_lib);
+            if (tool_use_zig_js) {
+                linkZigJs(b, release_safe_exe.root_module, configured_zig_js_root);
+            } else if (target.result.os.tag == .macos) {
+                release_safe_exe.root_module.linkFramework("JavaScriptCore", .{});
+            }
+            if (target.result.os.tag == .macos) release_safe_exe.root_module.linkSystemLibrary("sqlite3", .{});
+        }
+    }
     release_safe_exe.root_module.addImport("macros", macros_pkg);
     release_safe_exe.root_module.addImport("optimizer", optimizer_pkg);
 
@@ -6461,13 +6523,26 @@ pub fn build(b: *std.Build) void {
     release_small_exe.root_module.addImport("network", network_pkg);
     release_small_exe.root_module.addImport("http", http_pkg);
     release_small_exe.root_module.addImport("build_options", build_options_module);
-    release_small_exe.root_module.addImport("home", home_rt_pkg);
-    release_small_exe.root_module.addImport("home_rt", home_rt_pkg);
+    if (enable_jsc) {
+        release_small_exe.root_module.addImport("home", home_rt_pkg);
+        release_small_exe.root_module.addImport("home_rt", home_rt_pkg);
+    }
     release_small_exe.root_module.addImport("cloud", cloud_pkg);
     release_small_exe.root_module.addImport("compiler", compiler_pkg);
     release_small_exe.root_module.addImport("home_test", home_test_pkg);
-    release_small_exe.root_module.addImport("tsc_main", tsc_main_pkg);
-    release_small_exe.root_module.addImport("ts_lsp_server", ts_lsp_server_pkg);
+    release_small_exe.root_module.linkLibrary(tsc_cli_lib);
+    release_small_exe.root_module.linkLibrary(ts_aot_lib);
+    if (!enable_jsc) {
+        if (tool_runner_lib_opt) |tr_lib| {
+            release_small_exe.root_module.linkLibrary(tr_lib);
+            if (tool_use_zig_js) {
+                linkZigJs(b, release_small_exe.root_module, configured_zig_js_root);
+            } else if (target.result.os.tag == .macos) {
+                release_small_exe.root_module.linkFramework("JavaScriptCore", .{});
+            }
+            if (target.result.os.tag == .macos) release_small_exe.root_module.linkSystemLibrary("sqlite3", .{});
+        }
+    }
     release_small_exe.root_module.addImport("macros", macros_pkg);
     release_small_exe.root_module.addImport("optimizer", optimizer_pkg);
 
@@ -6512,13 +6587,26 @@ pub fn build(b: *std.Build) void {
     release_fast_exe.root_module.addImport("network", network_pkg);
     release_fast_exe.root_module.addImport("http", http_pkg);
     release_fast_exe.root_module.addImport("build_options", build_options_module);
-    release_fast_exe.root_module.addImport("home", home_rt_pkg);
-    release_fast_exe.root_module.addImport("home_rt", home_rt_pkg);
+    if (enable_jsc) {
+        release_fast_exe.root_module.addImport("home", home_rt_pkg);
+        release_fast_exe.root_module.addImport("home_rt", home_rt_pkg);
+    }
     release_fast_exe.root_module.addImport("cloud", cloud_pkg);
     release_fast_exe.root_module.addImport("compiler", compiler_pkg);
     release_fast_exe.root_module.addImport("home_test", home_test_pkg);
-    release_fast_exe.root_module.addImport("tsc_main", tsc_main_pkg);
-    release_fast_exe.root_module.addImport("ts_lsp_server", ts_lsp_server_pkg);
+    release_fast_exe.root_module.linkLibrary(tsc_cli_lib);
+    release_fast_exe.root_module.linkLibrary(ts_aot_lib);
+    if (!enable_jsc) {
+        if (tool_runner_lib_opt) |tr_lib| {
+            release_fast_exe.root_module.linkLibrary(tr_lib);
+            if (tool_use_zig_js) {
+                linkZigJs(b, release_fast_exe.root_module, configured_zig_js_root);
+            } else if (target.result.os.tag == .macos) {
+                release_fast_exe.root_module.linkFramework("JavaScriptCore", .{});
+            }
+            if (target.result.os.tag == .macos) release_fast_exe.root_module.linkSystemLibrary("sqlite3", .{});
+        }
+    }
     release_fast_exe.root_module.addImport("macros", macros_pkg);
     release_fast_exe.root_module.addImport("optimizer", optimizer_pkg);
     // LTO is enabled by default for ReleaseFast under modern Zig
