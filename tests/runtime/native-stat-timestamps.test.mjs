@@ -3,6 +3,9 @@ import { mkdtempSync, statSync, utimesSync, writeFileSync, rmSync } from 'node:f
 import { stat as statAsync } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const root = mkdtempSync(join(tmpdir(), 'home-stat-timestamps-'))
 const file = join(root, 'file')

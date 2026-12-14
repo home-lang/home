@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 // Record Node's public results without involving filesystem path encoding.
 // The same operations run under Home; JSON retains unpaired UTF-16 surrogates.

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer, connect } from 'node:net'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 // Exercise ordinary FIN handling with both directions independently open.
 const server = createServer({ allowHalfOpen: true })

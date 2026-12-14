@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 function bounds(range) {
   assert.equal(typeof range.jsMemoryEstimate, 'number')

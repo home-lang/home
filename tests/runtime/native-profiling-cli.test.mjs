@@ -6,6 +6,9 @@ import { join } from 'node:path'
 import { Session } from 'node:inspector/promises'
 import { Worker } from 'node:worker_threads'
 import vm from 'node:vm'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const dir = mkdtempSync(join(tmpdir(), 'home-native-profiling-'))
 const workload = `function profileWork(){let result=0;for(let i=0;i<1000;i++)result+=Math.sqrt(i);return result}const end=performance.now()+150;while(performance.now()<end)profileWork();console.log('done')`

@@ -3,6 +3,9 @@ import { once } from 'node:events'
 import { connect, createServer } from 'node:net'
 import { createServer as createHttpServer, get } from 'node:http'
 import { PerformanceEntry, PerformanceObserver, PerformanceObserverEntryList, performance } from 'node:perf_hooks'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 assert.equal(PerformanceObserverEntryList.length, 0)
 assert.equal(PerformanceObserverEntryList.prototype.getEntries.length, 0)

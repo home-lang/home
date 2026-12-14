@@ -3,6 +3,9 @@ import { PerformanceObserver, performance as nodePerformance } from 'node:perf_h
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { gzipSync } from 'node:zlib'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 performance.clearResourceTimings()
 const payload = 'fetch resource body'

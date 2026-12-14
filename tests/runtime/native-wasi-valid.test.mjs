@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { WASI } from 'node:wasi'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const output = []
 const wasi = new WASI({ args: ['home', 'héllo'], env: { HOME_WASI_TEST: 'value' }, sendStdout: bytes => output.push(Buffer.from(bytes)) })

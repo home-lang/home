@@ -6,6 +6,9 @@ import { pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
 import { createHook, executionAsyncId, executionAsyncResource } from 'node:async_hooks'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 {
 const base=fs.mkdtempSync(join(tmpdir(),'home-mkdir-callback-result-'))

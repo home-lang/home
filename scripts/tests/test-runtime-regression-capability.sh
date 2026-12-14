@@ -35,4 +35,27 @@ if [[ "$output" != *'explicit HOME_BIN is not executable'* ]]; then
     exit 1
 fi
 
+# Guard #809: every runtime test must assert Home execPath, no developer paths
+# remain in src/main.zig, and a failing `bun` on PATH cannot affect the runner.
+python3 - "$root" <<'PY'
+import glob, os, re, sys
+root = sys.argv[1]
+files = sorted(glob.glob(os.path.join(root, "tests", "runtime", "*.test.mjs")))
+assert files, "expected tests/runtime/*.test.mjs files"
+pat = re.compile(r"execPath.*home|home.*execPath|HOME_RUNTIME_EXPECTED_BIN", re.I)
+missing = [os.path.relpath(f, root) for f in files if not pat.search(open(f, encoding="utf-8").read())]
+assert not missing, f"runtime tests missing Home execPath assertion: {missing}"
+main_src = open(os.path.join(root, "src", "main.zig"), encoding="utf-8").read()
+assert "/Users/chris" not in main_src, "hardcoded developer path found in src/main.zig"
+PY
+
+fake_bun_dir="$(mktemp -d -t home-fake-bun.XXXXXX)"
+trap 'rm -rf "$fake_bun_dir"' EXIT
+printf '#!/bin/sh\necho "unexpected bun fallback" >&2\nexit 1\n' > "$fake_bun_dir/bun"
+chmod +x "$fake_bun_dir/bun"
+if ! PATH="$fake_bun_dir:$PATH" HOME_BIN="$fake" HOME_FAKE_MODE=disabled bash "$runner" >/dev/null 2>&1; then
+    printf 'runtime-regression failed when a failing fake bun was placed on PATH\n' >&2
+    exit 1
+fi
+
 printf 'runtime-regression capability controls passed\n'

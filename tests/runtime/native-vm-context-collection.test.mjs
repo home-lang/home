@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import { Session } from 'node:inspector/promises'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 async function collect() {
   for (let i = 0; i < 20; i++) {
     await new Promise(resolve => setImmediate(resolve))

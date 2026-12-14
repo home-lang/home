@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { addAbortListener } from 'node:events'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 for (const capture of [false, true]) {
   const controller = new AbortController()

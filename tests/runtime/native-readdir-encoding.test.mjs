@@ -3,6 +3,9 @@ import fs from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const hostGaps = []
 const root = fs.mkdtempSync(join(tmpdir(), 'home-readdir-encoding-'))

@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, cpSync, ex
 import { tmpdir } from 'node:os'
 import { join, basename, relative } from 'node:path'
 
+assert.match(basename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
+
 const temp = mkdtempSync(join(tmpdir(), 'home-native-suite-'))
 const root = join(temp, 'packages/runtime/test/test')
 const folder = join(root, 'js/bun/test/suite')

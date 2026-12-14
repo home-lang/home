@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { Session } from 'node:inspector/promises';
 import { Session as CallbackSession } from 'node:inspector';
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 {
 const context=vm.createContext({answer:41},{name:'promise-realm'});
 const session=new Session();session.connect();const contexts=[];

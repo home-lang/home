@@ -1647,17 +1647,25 @@ fn findBunBinary() ![]const u8 {
     return error.BunNotFound;
 }
 
-fn findPantryBinary() ![]const u8 {
+fn findPantryBinary(allocator: std.mem.Allocator) ![]u8 {
+    if (std.c.getenv("HOME")) |home_z| {
+        const home_dir = std.mem.sliceTo(home_z, 0);
+        if (home_dir.len > 0) {
+            const user_pantry = try std.fs.path.join(allocator, &.{ home_dir, ".local", "share", "pantry", "global", "bin", "pantry" });
+            if (Io.Dir.cwd().access(g_io, user_pantry, .{})) |_| {
+                return user_pantry;
+            } else |_| {
+                allocator.free(user_pantry);
+            }
+        }
+    }
     const candidates = [_][]const u8{
-        "/Users/chris/Code/pantry/packages/zig/zig-out/bin/pantry",
-        "/Users/chris/Code/pantry/packages/zig/packages/zig/bin/pantry",
-        "/Users/chrisbreuer/.local/share/pantry/global/bin/pantry",
         "/usr/local/bin/pantry",
         "/opt/homebrew/bin/pantry",
     };
     for (candidates) |c| {
         Io.Dir.cwd().access(g_io, c, .{}) catch continue;
-        return c;
+        return allocator.dupe(u8, c);
     }
     return error.PantryNotFound;
 }
@@ -1764,10 +1772,11 @@ fn execBunCommand(allocator: std.mem.Allocator, bun_subcommand: []const u8, extr
 }
 
 fn execPantryCommand(allocator: std.mem.Allocator, pantry_subcommand: []const u8, extra_args: []const [:0]const u8) !void {
-    const pantry_path = findPantryBinary() catch {
-        std.debug.print("{s}Error:{s} `home {s}` requires the Pantry CLI (~/Code/pantry).\n", .{ Color.Red.code(), Color.Reset.code(), pantry_subcommand });
+    const pantry_path = findPantryBinary(allocator) catch {
+        std.debug.print("{s}Error:{s} `home {s}` requires the Pantry CLI.\n", .{ Color.Red.code(), Color.Reset.code(), pantry_subcommand });
         std.process.exit(1);
     };
+    defer allocator.free(pantry_path);
 
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(allocator);

@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { getFips, X509Certificate } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { constants as osConstants, userInfo, getPriority, setPriority } from 'node:os'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const config = process.binding('config')
 assert.equal(config.fipsMode, Boolean(getFips()))

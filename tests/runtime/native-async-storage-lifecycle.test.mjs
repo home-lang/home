@@ -6,6 +6,9 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { AsyncLocalStorage, AsyncResource, createHook, executionAsyncId, triggerAsyncId, executionAsyncResource } from 'node:async_hooks'
 import { EventEmitter, EventEmitterAsyncResource, captureRejectionSymbol } from 'node:events'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const first = new AsyncLocalStorage()
 const second = new AsyncLocalStorage()

@@ -4,6 +4,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const source = readFileSync(fileURLToPath(new URL('./fixtures/init-existing-entry.ts', import.meta.url)), 'utf8')
 const root = mkdtempSync(join(tmpdir(), 'home-init-existing-entry-'))

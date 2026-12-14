@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { PerformanceObserver, PerformanceObserverEntryList, PerformanceResourceTiming, performance as nodePerformance } from 'node:perf_hooks'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 assert.equal(globalThis.PerformanceObserver, PerformanceObserver)
 assert.equal(globalThis.PerformanceObserverEntryList, PerformanceObserverEntryList)

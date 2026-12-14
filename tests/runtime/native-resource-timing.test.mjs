@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { PerformanceEntry, PerformanceObserver, PerformanceResourceTiming, performance } from 'node:perf_hooks'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const makeTiming = start => ({
   startTime: start, endTime: start + 10, finalServiceWorkerStartTime: 0,

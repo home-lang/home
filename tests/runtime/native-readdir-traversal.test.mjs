@@ -3,6 +3,9 @@ import fs from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 const root = fs.mkdtempSync(join(tmpdir(), 'home-readdir-traversal-'))
 const normalize = value => value.split(sep).join('/')
 const paths = values => values.map(item => normalize(relative(root, join(item.parentPath ?? item.path, item.name)))).sort()

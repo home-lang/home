@@ -5,6 +5,9 @@ import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const fixture = fileURLToPath(new URL('./fixtures/https-localhost/', import.meta.url))
 const cert = readFileSync(join(fixture, 'openssl_localhost.crt'))

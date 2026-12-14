@@ -3,6 +3,9 @@ import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { createHistogram, monitorEventLoopDelay, PerformanceEntry, PerformanceNodeTiming, performance as nodePerformance } from 'node:perf_hooks'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 async function waitFor(condition) {
   const deadline = Date.now() + 2000

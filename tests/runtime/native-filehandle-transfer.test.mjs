@@ -5,6 +5,9 @@ import { open } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Worker, MessageChannel } from 'node:worker_threads'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 const root = mkdtempSync(join(tmpdir(), 'home-native-file-transfer-'))
 const file = join(root, 'data')

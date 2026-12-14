@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import { Session } from 'node:inspector/promises'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 const context = vm.createContext({ answer: 42 }, { name: 'console-regression-realm' })
 console.count("before-native-attachment")
 console.time("before-native-attachment-time")

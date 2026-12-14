@@ -7,6 +7,9 @@ import { constants as fsConstants } from 'node:fs'
 import { constants as osConstants } from 'node:os'
 import { StringDecoder } from 'node:string_decoder'
 import { ReadStream, WriteStream, isatty } from 'node:tty'
+import { basename as __homeBasename } from 'node:path'
+
+assert.match(__homeBasename(process.execPath), /^home(?:-(?:debug|release-(?:safe|fast|small)))?(?:\.exe)?$/)
 
 assert.equal(importedBuffer, Buffer)
 assert.equal(processDefault, process)
