@@ -23,6 +23,7 @@ variadic_tuple_families = 256
 checkjs_jsdoc_families = 128
 commonjs_graph_families = 128
 recursive_generic_families = 256
+async_await_families = 128
 
 [workloads.startup]
 description = "One small, valid file; isolates cold CLI and frontend startup."
@@ -83,6 +84,9 @@ description = "128 checked JavaScript CommonJS owners consumed from one explicit
 
 [workloads.recursive_generics]
 description = "256 distinct payload types consumed through an imported generic class and four growing recursive array levels, with concrete container and leaf checks."
+
+[workloads.async_await]
+description = "128 async/await families covering awaited generic Promises, custom PromiseLike thenables, typed async returns, and discriminated-union control-flow consumption."
 
 [compilers.tsc]
 version = "6.0.3"

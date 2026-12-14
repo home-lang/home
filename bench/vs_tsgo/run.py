@@ -120,7 +120,13 @@ def host_metadata() -> dict[str, object]:
     return host
 
 
-def shared_config(*, jsx: bool = False, check_js: bool = False) -> str:
+def shared_config(
+    *,
+    jsx: bool = False,
+    check_js: bool = False,
+    target: str | None = None,
+    types: list[str] | None = None,
+) -> str:
     compiler_options: dict[str, object] = {
         "strict": True,
         "noEmit": True,
@@ -128,6 +134,10 @@ def shared_config(*, jsx: bool = False, check_js: bool = False) -> str:
         "skipLibCheck": True,
         "pretty": False,
     }
+    if target is not None:
+        compiler_options["target"] = target
+    if types is not None:
+        compiler_options["types"] = types
     if jsx:
         compiler_options["jsx"] = "preserve"
     if check_js:
@@ -904,6 +914,87 @@ def generate_recursive_generics(directory: Path, families: int) -> None:
     write(directory / "src/recursive-generics.ts", "".join(blocks))
 
 
+def generate_async_await(directory: Path, families: int) -> None:
+    if families < 1:
+        raise ValueError("async_await_families must be positive")
+    write(directory / "tsconfig.json", shared_config(target="es2022", types=[]))
+    generate_minimal_lib(directory)
+    write(
+        directory / "src/async-lib.d.ts",
+        "interface PromiseLike<T> {\n"
+        "  then<TResult1 = T, TResult2 = never>(\n"
+        "    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null,\n"
+        "    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | undefined | null,\n"
+        "  ): PromiseLike<TResult1 | TResult2>;\n"
+        "}\n"
+        "interface PromiseConstructorLike {\n"
+        "  new <T>(executor: (resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: any) => void) => void): PromiseLike<T>;\n"
+        "}\n"
+        "interface Promise<T> {\n"
+        "  then<TResult1 = T, TResult2 = never>(\n"
+        "    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null,\n"
+        "    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | undefined | null,\n"
+        "  ): Promise<TResult1 | TResult2>;\n"
+        "  catch<TResult = never>(\n"
+        "    onrejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | undefined | null,\n"
+        "  ): Promise<T | TResult>;\n"
+        "}\n"
+        "interface PromiseConstructor {\n"
+        "  new <T>(executor: (resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: unknown) => void) => void): Promise<T>;\n"
+        "  resolve(): Promise<void>;\n"
+        "  resolve<T>(value: T | PromiseLike<T>): Promise<Awaited<T>>;\n"
+        "  reject<T = never>(reason?: unknown): Promise<T>;\n"
+        "}\n"
+        "declare var Promise: PromiseConstructor;\n"
+        "type Awaited<T> = T extends null | undefined ? T :\n"
+        "  T extends object & { then(onfulfilled: infer F, ...args: infer _): any } ?\n"
+        "    F extends ((value: infer V, ...args: infer _) => any) ? Awaited<V> : never :\n"
+        "  T;\n",
+    )
+    blocks = [
+        "export type AsyncOutcome<T, E> =\n"
+        "  | { readonly ok: true; readonly data: T }\n"
+        "  | { readonly ok: false; readonly reason: E };\n\n"
+        "export interface ThenableBox<T> extends PromiseLike<T> {\n"
+        "  readonly label: string;\n"
+        "}\n\n"
+        "async function unwrapPromise<T>(input: Promise<T>): Promise<T> {\n"
+        "  return await input;\n"
+        "}\n\n"
+        "async function unwrapThenable<T>(input: PromiseLike<T>): Promise<T> {\n"
+        "  return await input;\n"
+        "}\n\n",
+    ]
+    for i in range(families):
+        blocks.append(
+            f"export interface AsyncPayload{i} {{\n"
+            f"  readonly id: number;\n"
+            f"  readonly tag{i}: string;\n"
+            f"  readonly active: boolean;\n"
+            f"}}\n"
+            f"export async function loadPayload{i}(\n"
+            f"  primary: Promise<AsyncOutcome<AsyncPayload{i}, string>>,\n"
+            f"  fallback: ThenableBox<AsyncPayload{i}>,\n"
+            f"  useFallback: boolean,\n"
+            f"): Promise<readonly [number, string, boolean]> {{\n"
+            f"  if (useFallback) {{\n"
+            f"    const fb = await unwrapThenable(fallback);\n"
+            f"    const id: number = fb.id;\n"
+            f"    const tag: string = fb.tag{i};\n"
+            f"    return [id, tag, fb.active];\n"
+            f"  }}\n"
+            f"  const outcome = await unwrapPromise(primary);\n"
+            f"  if (outcome.ok) {{\n"
+            f"    const data: AsyncPayload{i} = outcome.data;\n"
+            f"    return [data.id, data.tag{i}, data.active];\n"
+            f"  }}\n"
+            f"  const err: string = outcome.reason;\n"
+            f"  return [{i}, err, false];\n"
+            f"}}\n\n"
+        )
+    write(directory / "src/async-await.ts", "".join(blocks))
+
+
 def cmd_corpus() -> None:
     cfg = manifest()["generated"]
     shutil.rmtree(CORPUS, ignore_errors=True)
@@ -952,6 +1043,7 @@ def cmd_corpus() -> None:
         cfg["commonjs_graph_families"],
     )
     generate_recursive_generics(CORPUS / "recursive_generics", cfg["recursive_generic_families"])
+    generate_async_await(CORPUS / "async_await", cfg["async_await_families"])
     print(f"Generated deterministic corpus in {CORPUS}")
 
 
@@ -1170,6 +1262,48 @@ def validate(commands: dict[str, list[str]], workload: str, *, profiles: dict | 
         validate_checkjs_jsdoc_negatives(commands, **options)
     elif workload == "null_safe_access":
         validate_null_safe_access_negatives(commands, **options)
+    elif workload == "async_await":
+        validate_async_await_negatives(commands, **options)
+
+
+def validate_async_await_negatives(commands: dict[str, list[str]], *, trace: list | None = None) -> None:
+    families = manifest()["generated"]["async_await_families"]
+    indices = sorted({0, families // 2, families - 1})
+    checks = []
+    for idx in indices:
+        checks.append(
+            f"async function badAsyncChecks{idx}(\n"
+            f"  p: Promise<AsyncOutcome<AsyncPayload{idx}, string>>,\n"
+            f"  tb: ThenableBox<AsyncPayload{idx}>,\n"
+            f"): Promise<number> {{\n"
+            f"  const badAwaited: string = (await tb).id;\n"
+            f"  const unawaited: number = unwrapThenable(tb);\n"
+            f"  const outcome = await p;\n"
+            f"  if (!outcome.ok) {{\n"
+            f"    const badBranch: number = outcome.reason;\n"
+            f"    void badAwaited; void unawaited; void badBranch;\n"
+            f"  }}\n"
+            f"  return \"wrong-return\";\n"
+            f"}}\n"
+            f"void badAsyncChecks{idx};\n"
+        )
+    with tempfile.TemporaryDirectory(prefix="home-bench-async-") as temporary:
+        project = Path(temporary) / "project"
+        shutil.copytree(CORPUS / "async_await", project)
+        source = project / "src/async-await.ts"
+        write(source, source.read_text(encoding="utf-8") + "\n" + "".join(checks))
+        expected = ["2322"] * (4 * len(indices))
+        for name, command in commands.items():
+            result, passed = admission_process(
+                name,
+                command + ["--noEmit", "-p", str(project / "tsconfig.json")],
+                "async_await",
+                expected_codes=expected,
+                trace=trace,
+            )
+            if not passed:
+                details = result.stdout + result.stderr
+                raise SystemExit(f"{name} failed async_await negative controls:\n{details}")
 
 
 def validate_null_safe_access_negatives(commands: dict[str, list[str]], *, trace: list | None = None) -> None:

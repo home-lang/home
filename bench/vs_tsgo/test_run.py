@@ -371,6 +371,60 @@ class RecursiveGenericWorkloadTests(unittest.TestCase):
             run.validate(commands, "recursive_generics")
             negatives.assert_called_once_with(commands)
 
+
+class AsyncAwaitWorkloadTests(unittest.TestCase):
+    def setUp(self):
+        config = {"generated": {"async_await_families": 128}}
+        patcher = mock.patch.object(run, "manifest", return_value=config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_generator_covers_promises_thenables_and_control_flow(self):
+        with mock.patch.object(run, "write") as write:
+            run.generate_async_await(run.Path("project"), 3)
+        sources = {str(call.args[0]): call.args[1] for call in write.call_args_list}
+        self.assertIn("interface PromiseLike<T>", sources["project/src/async-lib.d.ts"])
+        self.assertIn("interface Promise<T>", sources["project/src/async-lib.d.ts"])
+        self.assertIn("type Awaited<T>", sources["project/src/async-lib.d.ts"])
+        src = sources["project/src/async-await.ts"]
+        for index in range(3):
+            self.assertIn(f"export interface AsyncPayload{index}", src)
+            self.assertIn(f"export async function loadPayload{index}(", src)
+            self.assertIn(f"await unwrapThenable(fallback)", src)
+            self.assertIn(f"await unwrapPromise(primary)", src)
+        with self.assertRaises(ValueError):
+            run.generate_async_await(run.Path("project"), 0)
+
+    def test_negative_controls_append_to_copy_and_cover_first_middle_last(self):
+        complete = "error TS2322: wrong\n" * 12
+        with mock.patch.object(run.shutil, "copytree") as copy, mock.patch.object(
+            run.Path, "read_text", return_value="original async source\n"
+        ), mock.patch.object(run, "write") as write, mock.patch.object(
+            run.subprocess, "run", return_value=subprocess.CompletedProcess([], 2, complete, "")
+        ):
+            run.validate_async_await_negatives({"home": ["home"]})
+            self.assertEqual(run.CORPUS / "async_await", copy.call_args.args[0])
+            self.assertNotEqual(run.CORPUS / "async_await/src/async-await.ts", write.call_args.args[0])
+            for index in (0, 64, 127):
+                self.assertIn(f"badAsyncChecks{index}", write.call_args.args[1])
+
+    def test_negative_controls_reject_partial_errors_acceptance_and_crashes(self):
+        complete = "error TS2322: wrong\n" * 12
+        for code, output in ((0, ""), (0, complete), (1, "error TS2322: wrong\n"), (-11, complete), (3, complete)):
+            with mock.patch.object(run.shutil, "copytree"), mock.patch.object(run.Path, "read_text", return_value="source\n"), mock.patch.object(
+                run, "write"
+            ), mock.patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], code, output, "")):
+                with self.assertRaisesRegex(SystemExit, "failed async_await negative controls"):
+                    run.validate_async_await_negatives({"home": ["home"]})
+
+    def test_positive_workload_requires_negative_admission(self):
+        commands = {"home": ["home"]}
+        with mock.patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), mock.patch.object(
+            run, "validate_async_await_negatives"
+        ) as negatives:
+            run.validate(commands, "async_await")
+            negatives.assert_called_once_with(commands)
+
 class CommonJsGraphWorkloadTests(unittest.TestCase):
     def setUp(self):
         config = {"generated": {"commonjs_graph_families": 128}}
