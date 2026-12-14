@@ -92,15 +92,15 @@ pub const Headers = struct {
 
     /// Get all header names
     pub fn names(self: *const Headers, allocator: std.mem.Allocator) ![][]const u8 {
-        var list = std.ArrayList([]const u8).init(allocator);
-        errdefer list.deinit();
+        var list = std.ArrayList([]const u8).empty;
+        errdefer list.deinit(allocator);
 
         var it = self.map.keyIterator();
         while (it.next()) |key| {
-            try list.append(key.*);
+            try list.append(allocator, key.*);
         }
 
-        return list.toOwnedSlice();
+        return list.toOwnedSlice(allocator);
     }
 
     /// Convert string to lowercase for case-insensitive comparison

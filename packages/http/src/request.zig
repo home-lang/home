@@ -143,31 +143,32 @@ pub const Request = struct {
 
     /// Decode percent-encoded sequences (%XX) and '+' → ' ' in query strings.
     fn percentDecode(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-        var result = std.ArrayList(u8).init(allocator);
+        var result = std.ArrayList(u8).empty;
+        errdefer result.deinit(allocator);
         var i: usize = 0;
         while (i < input.len) {
             if (input[i] == '%' and i + 2 < input.len) {
                 const hi = std.fmt.charToDigit(input[i + 1], 16) catch {
-                    try result.append(input[i]);
+                    try result.append(allocator, input[i]);
                     i += 1;
                     continue;
                 };
                 const lo = std.fmt.charToDigit(input[i + 2], 16) catch {
-                    try result.append(input[i]);
+                    try result.append(allocator, input[i]);
                     i += 1;
                     continue;
                 };
-                try result.append((hi << 4) | lo);
+                try result.append(allocator, (hi << 4) | lo);
                 i += 3;
             } else if (input[i] == '+') {
-                try result.append(' ');
+                try result.append(allocator, ' ');
                 i += 1;
             } else {
-                try result.append(input[i]);
+                try result.append(allocator, input[i]);
                 i += 1;
             }
         }
-        return result.toOwnedSlice();
+        return result.toOwnedSlice(allocator);
     }
 };
 

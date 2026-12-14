@@ -26,7 +26,7 @@ pub const Stack = struct {
 
     pub fn init(allocator: std.mem.Allocator) Stack {
         return .{
-            .middlewares = .{},
+            .middlewares = .empty,
             .allocator = allocator,
         };
     }
@@ -220,7 +220,7 @@ test "Middleware basic execution" {
     var req = try Request.init(allocator, .GET, "/test");
     defer req.deinit();
 
-    var res = Response.init(allocator);
+    var res = try Response.init(allocator);
     defer res.deinit();
 
     const should_continue = try stack.execute(req, res);
@@ -259,7 +259,7 @@ test "Middleware chain execution order" {
     var req = try Request.init(allocator, .GET, "/test");
     defer req.deinit();
 
-    var res = Response.init(allocator);
+    var res = try Response.init(allocator);
     defer res.deinit();
 
     const should_continue = try stack.execute(req, res);
@@ -276,7 +276,7 @@ test "Auth middleware blocks unauthorized requests" {
     var req = try Request.init(allocator, .GET, "/protected");
     defer req.deinit();
 
-    var res = Response.init(allocator);
+    var res = try Response.init(allocator);
     defer res.deinit();
 
     const should_continue = try authMiddleware(req, res);
@@ -294,7 +294,7 @@ test "Auth middleware allows authorized requests" {
 
     try req.headers.set("Authorization", "Bearer token123");
 
-    var res = Response.init(allocator);
+    var res = try Response.init(allocator);
     defer res.deinit();
 
     const should_continue = try authMiddleware(req, res);

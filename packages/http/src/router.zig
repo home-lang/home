@@ -109,7 +109,7 @@ pub const Router = struct {
 
     pub fn init(allocator: std.mem.Allocator) Router {
         return Router{
-            .routes = .{},
+            .routes = .empty,
             .allocator = allocator,
         };
     }

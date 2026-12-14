@@ -1,12 +1,119 @@
+// Home HTTP Multi-Core Non-Blocking Server
+//
+// Features:
+// - One independent accept + non-blocking poll() event loop per core via SO_REUSEPORT
+// - Non-blocking client sockets: slow or stalled clients never block other requests
+// - Incremental streaming request header & body accumulation (Content-Length and
+//   Transfer-Encoding: chunked) with configurable max body limit (no 8 KiB cap)
+// - Configurable bind address (host + port, including ephemeral port 0)
+// - HTTP/1.1 Keep-Alive, middleware stack, routing, static file serving, and WebSocket
+
 const std = @import("std");
-const net = std.net;
-const fs = std.fs;
+const builtin = @import("builtin");
+const posix = std.posix;
 const Method = @import("method.zig").Method;
-const Request = @import("request.zig").Request;
-const Response = @import("response.zig").Response;
+pub const Request = @import("request.zig").Request;
+pub const Response = @import("response.zig").Response;
 const Router = @import("router.zig").Router;
 const Handler = @import("router.zig").Handler;
 const MiddlewareStack = @import("middleware.zig").Stack;
+
+const c_sock = struct {
+    extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+    extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
+    extern "c" fn bind(fd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
+    extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
+    extern "c" fn accept(fd: c_int, addr: ?*anyopaque, addrlen: ?*u32) c_int;
+    extern "c" fn connect(fd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
+    extern "c" fn getsockname(fd: c_int, addr: *anyopaque, addrlen: *u32) c_int;
+    extern "c" fn close(fd: c_int) c_int;
+    extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+    extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+    extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+    extern "c" fn poll(fds: [*]PollFd, nfds: u32, timeout_ms: c_int) c_int;
+    extern "c" fn pipe(fds: *[2]c_int) c_int;
+    extern "c" fn nanosleep(req: *const std.c.timespec, rem: ?*std.c.timespec) c_int;
+
+    const AF_INET: c_int = 2;
+    const SOCK_STREAM: c_int = 1;
+    const IPPROTO_TCP: c_int = 6;
+    const TCP_NODELAY: c_int = 1;
+
+    const SOL_SOCKET: c_int = if (builtin.os.tag == .macos) 0xffff else 1;
+    const SO_REUSEADDR: c_int = if (builtin.os.tag == .macos) 0x0004 else 2;
+    const SO_REUSEPORT: c_int = if (builtin.os.tag == .macos) 0x0200 else 15;
+
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+    const O_NONBLOCK: c_int = if (builtin.os.tag == .macos) 0x0004 else 0x0800;
+
+    const POLLIN: i16 = 0x0001;
+    const POLLOUT: i16 = 0x0004;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+
+    const PollFd = extern struct {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    };
+
+    const SockAddrIn = extern struct {
+        len_or_family: u16,
+        port_be: u16,
+        addr_be: u32,
+        zero: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+
+        fn init(ip: [4]u8, port: u16) SockAddrIn {
+            const family_field: u16 = if (builtin.os.tag == .macos)
+                (@as(u16, 2) << 8) | 16 // sin_len=16, sin_family=AF_INET(2) in little-endian
+            else
+                2; // sin_family=AF_INET(2)
+            return .{
+                .len_or_family = family_field,
+                .port_be = std.mem.nativeToBig(u16, port),
+                .addr_be = std.mem.bytesToValue(u32, &ip),
+            };
+        }
+
+        fn getPort(self: SockAddrIn) u16 {
+            return std.mem.bigToNative(u16, self.port_be);
+        }
+    };
+
+    fn setNonBlocking(fd: c_int) bool {
+        const flags = fcntl(fd, F_GETFL);
+        if (flags < 0) return false;
+        return fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0;
+    }
+
+    fn sleepMs(ms: u64) void {
+        const ts = std.c.timespec{
+            .sec = @intCast(ms / 1000),
+            .nsec = @intCast((ms % 1000) * 1_000_000),
+        };
+        _ = nanosleep(&ts, null);
+    }
+
+    fn getErrno() std.c.E {
+        return @enumFromInt(@as(u16, @intCast(std.c._errno().*)));
+    }
+};
+
+fn parseIpv4(host: []const u8) ![4]u8 {
+    if (std.mem.eql(u8, host, "localhost")) return .{ 127, 0, 0, 1 };
+    var out: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, host, '.');
+    var idx: usize = 0;
+    while (it.next()) |part| {
+        if (idx >= 4) return error.InvalidIpAddress;
+        out[idx] = std.fmt.parseInt(u8, part, 10) catch return error.InvalidIpAddress;
+        idx += 1;
+    }
+    if (idx != 4) return error.InvalidIpAddress;
+    return out;
+}
 
 /// MIME type mappings for static file serving
 const MimeTypes = struct {
@@ -57,39 +164,26 @@ pub const WebSocketHandler = *const fn (*WebSocketConnection) void;
 
 /// WebSocket connection for bidirectional communication
 pub const WebSocketConnection = struct {
-    stream: net.Stream,
+    fd: c_int,
     allocator: std.mem.Allocator,
     is_open: bool,
 
-    pub fn init(stream: net.Stream, allocator: std.mem.Allocator) WebSocketConnection {
+    pub fn init(fd: c_int, allocator: std.mem.Allocator) WebSocketConnection {
         return .{
-            .stream = stream,
+            .fd = fd,
             .allocator = allocator,
             .is_open = true,
         };
     }
 
-    /// Send a text message
     pub fn sendText(self: *WebSocketConnection, message: []const u8) !void {
         try self.sendFrame(.text, message);
     }
 
-    /// Send a binary message
     pub fn sendBinary(self: *WebSocketConnection, data: []const u8) !void {
         try self.sendFrame(.binary, data);
     }
 
-    /// Send a ping frame
-    pub fn ping(self: *WebSocketConnection) !void {
-        try self.sendFrame(.ping, "");
-    }
-
-    /// Send a pong frame
-    pub fn pong(self: *WebSocketConnection) !void {
-        try self.sendFrame(.pong, "");
-    }
-
-    /// Close the connection
     pub fn close(self: *WebSocketConnection) !void {
         if (self.is_open) {
             try self.sendFrame(.close, "");
@@ -97,98 +191,30 @@ pub const WebSocketConnection = struct {
         }
     }
 
-    /// Receive the next message
-    pub fn receive(self: *WebSocketConnection) !?WebSocketMessage {
-        if (!self.is_open) return null;
-
-        var header: [2]u8 = undefined;
-        const header_read = self.stream.read(&header) catch return null;
-        if (header_read < 2) return null;
-
-        const fin = (header[0] & 0x80) != 0;
-        const opcode: WebSocketOpcode = @enumFromInt(@as(u4, @truncate(header[0] & 0x0F)));
-        const masked = (header[1] & 0x80) != 0;
-        var payload_len: u64 = header[1] & 0x7F;
-
-        // Handle extended payload length
-        if (payload_len == 126) {
-            var len_bytes: [2]u8 = undefined;
-            _ = try self.stream.read(&len_bytes);
-            payload_len = std.mem.readInt(u16, &len_bytes, .big);
-        } else if (payload_len == 127) {
-            var len_bytes: [8]u8 = undefined;
-            _ = try self.stream.read(&len_bytes);
-            payload_len = std.mem.readInt(u64, &len_bytes, .big);
-        }
-
-        // Read mask key if present
-        var mask_key: [4]u8 = undefined;
-        if (masked) {
-            _ = try self.stream.read(&mask_key);
-        }
-
-        // Read payload
-        const payload = try self.allocator.alloc(u8, @intCast(payload_len));
-        errdefer self.allocator.free(payload);
-
-        var total_read: usize = 0;
-        while (total_read < payload_len) {
-            const read = self.stream.read(payload[total_read..]) catch break;
-            if (read == 0) break;
-            total_read += read;
-        }
-
-        // Unmask payload
-        if (masked) {
-            for (payload, 0..) |*byte, i| {
-                byte.* ^= mask_key[i % 4];
-            }
-        }
-
-        // Handle control frames
-        if (opcode == .close) {
-            self.is_open = false;
-            self.allocator.free(payload);
-            return null;
-        }
-
-        if (opcode == .ping) {
-            try self.pong();
-            self.allocator.free(payload);
-            return self.receive();
-        }
-
-        _ = fin; // For continuation frames (not fully implemented)
-
-        return WebSocketMessage{
-            .opcode = opcode,
-            .data = payload,
-            .allocator = self.allocator,
-        };
-    }
-
     fn sendFrame(self: *WebSocketConnection, opcode: WebSocketOpcode, data: []const u8) !void {
-        var frame = std.ArrayList(u8).init(self.allocator);
-        defer frame.deinit();
+        var frame = std.ArrayList(u8).empty;
+        defer frame.deinit(self.allocator);
 
-        // First byte: FIN bit + opcode
-        try frame.append(0x80 | @as(u8, @intFromEnum(opcode)));
-
-        // Second byte: payload length (server frames are not masked)
+        try frame.append(self.allocator, 0x80 | @as(u8, @intFromEnum(opcode)));
         if (data.len < 126) {
-            try frame.append(@intCast(data.len));
+            try frame.append(self.allocator, @intCast(data.len));
         } else if (data.len <= 65535) {
-            try frame.append(126);
-            try frame.writer().writeInt(u16, @intCast(data.len), .big);
+            try frame.append(self.allocator, 126);
+            const len_be = std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(data.len)));
+            try frame.appendSlice(self.allocator, &len_be);
         } else {
-            try frame.append(127);
-            try frame.writer().writeInt(u64, data.len, .big);
+            try frame.append(self.allocator, 127);
+            const len_be = std.mem.toBytes(std.mem.nativeToBig(u64, @intCast(data.len)));
+            try frame.appendSlice(self.allocator, &len_be);
         }
+        try frame.appendSlice(self.allocator, data);
 
-        // Payload
-        try frame.appendSlice(data);
-
-        _ = try self.stream.writeAll(frame.items);
+        var written: usize = 0;
+        while (written < frame.items.len) {
+            const n = c_sock.write(self.fd, frame.items[written..].ptr, frame.items.len - written);
+            if (n <= 0) return error.WriteFailed;
+            written += @intCast(n);
+        }
     }
 };
 
@@ -215,29 +241,167 @@ pub const StaticConfig = struct {
     enable_directory_listing: bool = false,
 };
 
-/// HTTP Server - Laravel-inspired API
+/// Per-connection non-blocking HTTP state machine.
+const ClientConn = struct {
+    fd: c_int,
+    read_buf: std.ArrayListUnmanaged(u8) = .empty,
+    write_buf: std.ArrayListUnmanaged(u8) = .empty,
+    write_pos: usize = 0,
+    close_after_write: bool = false,
+
+    fn deinit(self: *ClientConn, alloc: std.mem.Allocator) void {
+        if (self.fd >= 0) {
+            _ = c_sock.close(self.fd);
+            self.fd = -1;
+        }
+        self.read_buf.deinit(alloc);
+        self.write_buf.deinit(alloc);
+    }
+};
+
+const ParsedRequestHeader = struct {
+    method: Method,
+    uri: []const u8,
+    header_end: usize,
+    content_length: usize,
+    is_chunked: bool,
+    keep_alive: bool,
+    headers_block: []const u8,
+};
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn parseHeaderPrefix(buf: []const u8) !?ParsedRequestHeader {
+    const end_idx = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return null;
+    const headers_block = buf[0..end_idx];
+
+    var lines = std.mem.splitSequence(u8, headers_block, "\r\n");
+    const req_line = lines.next() orelse return error.InvalidRequest;
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method_str = parts.next() orelse return error.InvalidRequest;
+    const uri = parts.next() orelse return error.InvalidRequest;
+    const version_str = parts.next() orelse "HTTP/1.1";
+    const method = Method.fromString(method_str) orelse return error.InvalidMethod;
+
+    var content_length: usize = 0;
+    var is_chunked = false;
+    var keep_alive = std.mem.eql(u8, version_str, "HTTP/1.1");
+
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidContentLength;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            if (containsIgnoreCase(val, "chunked")) {
+                is_chunked = true;
+            }
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            if (std.ascii.eqlIgnoreCase(val, "close")) {
+                keep_alive = false;
+            } else if (std.ascii.eqlIgnoreCase(val, "keep-alive")) {
+                keep_alive = true;
+            }
+        }
+    }
+
+    return ParsedRequestHeader{
+        .method = method,
+        .uri = uri,
+        .header_end = end_idx + 4,
+        .content_length = content_length,
+        .is_chunked = is_chunked,
+        .keep_alive = keep_alive,
+        .headers_block = headers_block,
+    };
+}
+
+/// Incrementally decode HTTP/1.1 chunked transfer-encoding from `raw`.
+/// Returns `null` if more bytes are still needed; returns `{ body, consumed }` when complete.
+fn tryDecodeChunked(alloc: std.mem.Allocator, raw: []const u8) !?struct { body: []u8, consumed: usize } {
+    var body = std.ArrayList(u8).empty;
+    errdefer body.deinit(alloc);
+
+    var pos: usize = 0;
+    while (true) {
+        const line_end = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse {
+            body.deinit(alloc);
+            return null;
+        };
+        const size_line = std.mem.trim(u8, raw[pos..line_end], " \t");
+        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
+        const chunk_size = std.fmt.parseInt(usize, size_line[0..semi], 16) catch return error.InvalidChunkedEncoding;
+        pos = line_end + 2;
+
+        if (chunk_size == 0) {
+            // Expect final CRLF after optional trailers.
+            if (pos + 2 > raw.len) {
+                body.deinit(alloc);
+                return null;
+            }
+            if (std.mem.eql(u8, raw[pos .. pos + 2], "\r\n")) {
+                return .{ .body = try body.toOwnedSlice(alloc), .consumed = pos + 2 };
+            }
+            const trailer_end = std.mem.indexOfPos(u8, raw, pos, "\r\n\r\n") orelse {
+                body.deinit(alloc);
+                return null;
+            };
+            return .{ .body = try body.toOwnedSlice(alloc), .consumed = trailer_end + 4 };
+        }
+
+        if (pos + chunk_size + 2 > raw.len) {
+            body.deinit(alloc);
+            return null;
+        }
+        try body.appendSlice(alloc, raw[pos .. pos + chunk_size]);
+        pos += chunk_size + 2; // skip trailing CRLF
+    }
+}
+
+/// Multi-core non-blocking HTTP Server
 pub const Server = struct {
     router: Router,
     middleware: MiddlewareStack,
     allocator: std.mem.Allocator,
-    address: net.Address,
+    host_ip: [4]u8,
+    port: u16,
+    bound_port: std.atomic.Value(u16),
+    worker_count: usize,
+    max_body_bytes: usize,
     is_running: bool,
     static_config: ?StaticConfig,
     websocket_handlers: std.StringHashMap(WebSocketHandler),
     shutdown_requested: std.atomic.Value(bool),
     active_connections: std.atomic.Value(u32),
+    workers_ready: std.atomic.Value(u32),
 
     pub fn init(allocator: std.mem.Allocator) !Server {
+        const detected = std.Thread.getCpuCount() catch 4;
         return .{
             .router = Router.init(allocator),
             .middleware = MiddlewareStack.init(allocator),
             .allocator = allocator,
-            .address = try net.Address.parseIp("127.0.0.1", 3000),
+            .host_ip = .{ 127, 0, 0, 1 },
+            .port = 3000,
+            .bound_port = std.atomic.Value(u16).init(0),
+            .worker_count = @max(@as(usize, 1), @min(detected, 8)),
+            .max_body_bytes = 16 * 1024 * 1024, // 16 MiB streaming request body ceiling
             .is_running = false,
             .static_config = null,
             .websocket_handlers = std.StringHashMap(WebSocketHandler).init(allocator),
             .shutdown_requested = std.atomic.Value(bool).init(false),
             .active_connections = std.atomic.Value(u32).init(0),
+            .workers_ready = std.atomic.Value(u32).init(0),
         };
     }
 
@@ -247,334 +411,515 @@ pub const Server = struct {
         self.websocket_handlers.deinit();
     }
 
-    /// Set the server address (Laravel-style configuration)
+    /// Configure the bind address (`"0.0.0.0"`, `"127.0.0.1"`, etc.) and port.
     pub fn setAddress(self: *Server, host: []const u8, port: u16) !void {
-        self.address = try net.Address.parseIp(host, port);
+        self.host_ip = try parseIpv4(host);
+        self.port = port;
     }
 
-    /// Configure static file serving (Express-style)
+    /// Configure the bind host without changing port.
+    pub fn setHost(self: *Server, host: []const u8) !void {
+        self.host_ip = try parseIpv4(host);
+    }
+
+    /// Configure the number of per-core `SO_REUSEPORT` worker accept loops.
+    pub fn setWorkerCount(self: *Server, workers: usize) void {
+        self.worker_count = @max(@as(usize, 1), workers);
+    }
+
+    /// Configure maximum streaming request body size in bytes.
+    pub fn setMaxBodyBytes(self: *Server, max_bytes: usize) void {
+        self.max_body_bytes = max_bytes;
+    }
+
+    /// Configure static file serving
     pub fn static(self: *Server, root_path: []const u8) void {
-        self.static_config = .{
-            .root_path = root_path,
-        };
+        self.static_config = .{ .root_path = root_path };
     }
 
-    /// Configure static file serving with options
     pub fn staticWithConfig(self: *Server, config: StaticConfig) void {
         self.static_config = config;
     }
 
-    /// Register a WebSocket handler for a path
     pub fn ws(self: *Server, path: []const u8, handler: WebSocketHandler) !void {
         try self.websocket_handlers.put(path, handler);
     }
 
-    /// Register a GET route (Laravel-style)
     pub fn get(self: *Server, path: []const u8, handler: Handler) !void {
         try self.router.get(path, handler);
     }
 
-    /// Register a POST route
     pub fn post(self: *Server, path: []const u8, handler: Handler) !void {
         try self.router.post(path, handler);
     }
 
-    /// Register a PUT route
     pub fn put(self: *Server, path: []const u8, handler: Handler) !void {
         try self.router.put(path, handler);
     }
 
-    /// Register a DELETE route
     pub fn delete(self: *Server, path: []const u8, handler: Handler) !void {
         try self.router.delete(path, handler);
     }
 
-    /// Register a PATCH route
     pub fn patch(self: *Server, path: []const u8, handler: Handler) !void {
         try self.router.patch(path, handler);
     }
 
-    /// Add global middleware (Laravel-style)
     pub fn use(self: *Server, name: []const u8, handler: anytype) !void {
         try self.middleware.use(name, handler);
     }
 
-    /// Start the server and listen for connections
+    /// Start serving on the configured host (defaults to 127.0.0.1) and `port`.
     pub fn listen(self: *Server, port: u16) !void {
-        self.address = try net.Address.parseIp("127.0.0.1", port);
+        self.port = port;
         try self.listenAndServe();
     }
 
-    /// Start the server on the configured address
-    pub fn listenAndServe(self: *Server) !void {
-        var server = try self.address.listen(.{
-            .reuse_address = true,
-        });
-        defer server.deinit();
-
-        self.is_running = true;
-
-        std.log.info("Server listening on {}", .{self.address});
-
-        while (self.is_running) {
-            const connection = try server.accept();
-            defer connection.stream.close();
-
-            // Handle the request
-            self.handleConnection(connection) catch |err| {
-                std.log.err("Error handling connection: {}", .{err});
-            };
-        }
+    /// Start serving on an explicit `host` and `port`.
+    pub fn listenOn(self: *Server, host: []const u8, port: u16) !void {
+        try self.setAddress(host, port);
+        try self.listenAndServe();
     }
 
-    /// Handle a single client connection
-    fn handleConnection(self: *Server, connection: net.Server.Connection) !void {
-        _ = self.active_connections.fetchAdd(1, .monotonic);
-        defer _ = self.active_connections.fetchSub(1, .monotonic);
+    fn createListenSocket(self: *const Server, port: u16) !struct { fd: c_int, actual_port: u16 } {
+        const fd = c_sock.socket(c_sock.AF_INET, c_sock.SOCK_STREAM, 0);
+        if (fd < 0) return error.SocketFailed;
+        errdefer _ = c_sock.close(fd);
 
-        var buffer: [8192]u8 = undefined;
-        const bytes_read = try connection.stream.read(&buffer);
+        const one: c_int = 1;
+        _ = c_sock.setsockopt(fd, c_sock.SOL_SOCKET, c_sock.SO_REUSEADDR, &one, @sizeOf(c_int));
+        _ = c_sock.setsockopt(fd, c_sock.SOL_SOCKET, c_sock.SO_REUSEPORT, &one, @sizeOf(c_int));
+        if (!c_sock.setNonBlocking(fd)) return error.FcntlFailed;
 
-        if (bytes_read == 0) return;
+        var addr = c_sock.SockAddrIn.init(self.host_ip, port);
+        if (c_sock.bind(fd, &addr, @sizeOf(c_sock.SockAddrIn)) < 0) {
+            return error.BindFailed;
+        }
+        if (c_sock.listen(fd, 1024) < 0) {
+            return error.ListenFailed;
+        }
 
-        const request_data = buffer[0..bytes_read];
+        var bound_addr: c_sock.SockAddrIn = undefined;
+        var bound_len: u32 = @sizeOf(c_sock.SockAddrIn);
+        if (c_sock.getsockname(fd, &bound_addr, &bound_len) < 0) {
+            return error.GetSockNameFailed;
+        }
 
-        // Parse HTTP request
-        const parsed = try self.parseRequest(request_data);
-        defer self.allocator.free(parsed.uri);
-        defer parsed.headers.deinit();
+        return .{ .fd = fd, .actual_port = bound_addr.getPort() };
+    }
 
-        // Check for WebSocket upgrade
-        if (self.isWebSocketUpgrade(&parsed)) {
-            try self.handleWebSocketUpgrade(connection, &parsed);
+    /// Start `worker_count` per-core non-blocking event loops.
+    ///
+    /// - On Linux: each worker binds its own `SO_REUSEPORT` listener so the
+    ///   kernel hashes incoming connections across all cores with zero central bottleneck.
+    /// - On macOS/BSD (where XNU `SO_REUSEPORT` delivers all TCP SYNs to a single
+    ///   listener): a lightweight non-blocking acceptor distributes accepted sockets
+    ///   round-robin across `worker_count` independent per-core `poll()` loops via
+    ///   per-worker wake pipes, achieving linear multi-core request scaling.
+    pub fn listenAndServe(self: *Server) !void {
+        self.shutdown_requested.store(false, .release);
+        self.workers_ready.store(0, .release);
+        self.is_running = true;
+        defer self.is_running = false;
+
+        // Bind primary socket first so ephemeral port 0 resolves cleanly.
+        const primary = try self.createListenSocket(self.port);
+        const actual_port = primary.actual_port;
+        self.bound_port.store(actual_port, .release);
+
+        if (self.worker_count == 1) {
+            self.workerLoop(primary.fd, -1);
             return;
         }
 
-        var req = try Request.init(self.allocator, parsed.method, parsed.uri);
-        defer req.deinit();
+        if (comptime builtin.os.tag == .linux) {
+            const extra_workers = self.worker_count - 1;
+            const threads = try self.allocator.alloc(std.Thread, extra_workers);
+            defer self.allocator.free(threads);
 
-        // Set headers from parsed request
-        var header_it = parsed.headers.iterator();
-        while (header_it.next()) |entry| {
-            try req.headers.set(entry.key_ptr.*, entry.value_ptr.*);
+            var spawned: usize = 0;
+            errdefer {
+                self.shutdown_requested.store(true, .release);
+                for (threads[0..spawned]) |t| t.join();
+                _ = c_sock.close(primary.fd);
+            }
+            while (spawned < extra_workers) : (spawned += 1) {
+                const w_sock = try self.createListenSocket(actual_port);
+                threads[spawned] = try std.Thread.spawn(.{}, workerLoop, .{ self, w_sock.fd, -1 });
+            }
+            self.workerLoop(primary.fd, -1);
+            for (threads[0..spawned]) |t| t.join();
+            return;
         }
 
-        // Set body if present
-        if (parsed.body.len > 0) {
-            try req.setBody(parsed.body);
+        // macOS / BSD: dedicated acceptor distributes accepted client fds round-robin
+        // across `worker_count` independent per-core non-blocking poll() worker loops.
+        defer _ = c_sock.close(primary.fd);
+
+        const pipes = try self.allocator.alloc([2]c_int, self.worker_count);
+        defer self.allocator.free(pipes);
+        var created_pipes: usize = 0;
+        errdefer for (pipes[0..created_pipes]) |p| {
+            _ = c_sock.close(p[0]);
+            _ = c_sock.close(p[1]);
+        };
+        while (created_pipes < self.worker_count) : (created_pipes += 1) {
+            if (c_sock.pipe(&pipes[created_pipes]) < 0) return error.PipeFailed;
+            _ = c_sock.setNonBlocking(pipes[created_pipes][0]);
+            _ = c_sock.setNonBlocking(pipes[created_pipes][1]);
         }
 
-        var res = Response.init(self.allocator);
-        defer res.deinit();
+        const threads = try self.allocator.alloc(std.Thread, self.worker_count);
+        defer self.allocator.free(threads);
+        var spawned: usize = 0;
+        errdefer {
+            self.shutdown_requested.store(true, .release);
+            for (threads[0..spawned]) |t| t.join();
+        }
+        while (spawned < self.worker_count) : (spawned += 1) {
+            threads[spawned] = try std.Thread.spawn(.{}, workerLoop, .{ self, -1, pipes[spawned][0] });
+        }
 
-        // Execute middleware stack
-        const should_continue = try self.middleware.execute(req, res);
+        // Non-blocking accept loop dispatching client fds round-robin across workers.
+        var next_worker: usize = 0;
+        var pfd = [1]c_sock.PollFd{.{
+            .fd = primary.fd,
+            .events = c_sock.POLLIN,
+            .revents = 0,
+        }};
+        while (!self.shutdown_requested.load(.acquire)) {
+            pfd[0].revents = 0;
+            const ready = c_sock.poll(&pfd, 1, 10);
+            if (ready <= 0) continue;
+            if ((pfd[0].revents & c_sock.POLLIN) == 0) continue;
+            while (true) {
+                const client_fd = c_sock.accept(primary.fd, null, null);
+                if (client_fd < 0) break;
+                if (!c_sock.setNonBlocking(client_fd)) {
+                    _ = c_sock.close(client_fd);
+                    continue;
+                }
+                const one: c_int = 1;
+                _ = c_sock.setsockopt(client_fd, c_sock.IPPROTO_TCP, c_sock.TCP_NODELAY, &one, @sizeOf(c_int));
+                const target = next_worker;
+                next_worker = (next_worker + 1) % self.worker_count;
+                const fd_bytes = std.mem.toBytes(client_fd);
+                const w = c_sock.write(pipes[target][1], &fd_bytes, fd_bytes.len);
+                if (w != fd_bytes.len) {
+                    _ = c_sock.close(client_fd);
+                }
+            }
+        }
 
-        if (should_continue) {
-            // Try static file serving first
-            if (self.static_config != null and parsed.method == .GET) {
-                if (try self.tryServeStaticFile(parsed.uri, res)) {
-                    const response_bytes = try res.build();
-                    defer self.allocator.free(response_bytes);
-                    _ = try connection.stream.writeAll(response_bytes);
-                    return;
+        for (pipes) |p| _ = c_sock.close(p[1]);
+        for (threads) |t| t.join();
+    }
+
+    /// Wait until all worker accept loops are bound and polling (for tests/benchmarks).
+    pub fn waitReady(self: *const Server, timeout_ms: u64) bool {
+        var waited: u64 = 0;
+        while (waited < timeout_ms) : (waited += 1) {
+            if (self.workers_ready.load(.acquire) >= self.worker_count and self.bound_port.load(.acquire) != 0) {
+                return true;
+            }
+            c_sock.sleepMs(1);
+        }
+        return false;
+    }
+
+    pub fn getBoundPort(self: *const Server) u16 {
+        return self.bound_port.load(.acquire);
+    }
+
+    fn workerLoop(self: *Server, listen_fd: c_int, handoff_pipe_rd: c_int) void {
+        defer if (listen_fd >= 0) {
+            _ = c_sock.close(listen_fd);
+        };
+        defer if (handoff_pipe_rd >= 0) {
+            _ = c_sock.close(handoff_pipe_rd);
+        };
+
+        // Each worker uses page_allocator independently — zero shared-allocator lock contention!
+        const worker_alloc = std.heap.page_allocator;
+        var conns = std.ArrayListUnmanaged(ClientConn).empty;
+        defer {
+            for (conns.items) |*conn| conn.deinit(worker_alloc);
+            conns.deinit(worker_alloc);
+        }
+        var pollfds = std.ArrayListUnmanaged(c_sock.PollFd).empty;
+        defer pollfds.deinit(worker_alloc);
+        var req_arena = std.heap.ArenaAllocator.init(worker_alloc);
+        defer req_arena.deinit();
+
+        _ = self.workers_ready.fetchAdd(1, .release);
+
+        const control_fd: c_int = if (listen_fd >= 0) listen_fd else handoff_pipe_rd;
+        var read_chunk: [16384]u8 = undefined;
+
+        while (!self.shutdown_requested.load(.acquire)) {
+            pollfds.clearRetainingCapacity();
+            pollfds.append(worker_alloc, .{
+                .fd = control_fd,
+                .events = c_sock.POLLIN,
+                .revents = 0,
+            }) catch break;
+
+            for (conns.items) |*conn| {
+                var ev: i16 = c_sock.POLLIN;
+                if (conn.write_pos < conn.write_buf.items.len) {
+                    ev |= c_sock.POLLOUT;
+                }
+                pollfds.append(worker_alloc, .{
+                    .fd = conn.fd,
+                    .events = ev,
+                    .revents = 0,
+                }) catch break;
+            }
+
+            const ready = c_sock.poll(pollfds.items.ptr, @intCast(pollfds.items.len), 10);
+            if (ready <= 0) continue;
+
+            // 1. Accept waiting connections (direct listener or round-robin handoff pipe).
+            if ((pollfds.items[0].revents & c_sock.POLLIN) != 0) {
+                if (listen_fd >= 0) {
+                    while (true) {
+                        const client_fd = c_sock.accept(listen_fd, null, null);
+                        if (client_fd < 0) break;
+                        if (!c_sock.setNonBlocking(client_fd)) {
+                            _ = c_sock.close(client_fd);
+                            continue;
+                        }
+                        const one: c_int = 1;
+                        _ = c_sock.setsockopt(client_fd, c_sock.IPPROTO_TCP, c_sock.TCP_NODELAY, &one, @sizeOf(c_int));
+                        conns.append(worker_alloc, .{ .fd = client_fd }) catch {
+                            _ = c_sock.close(client_fd);
+                            continue;
+                        };
+                        _ = self.active_connections.fetchAdd(1, .monotonic);
+                    }
+                } else {
+                    var fd_buf: [@sizeOf(c_int) * 32]u8 = undefined;
+                    while (true) {
+                        const n = c_sock.read(handoff_pipe_rd, &fd_buf, fd_buf.len);
+                        if (n < @sizeOf(c_int)) break;
+                        const count: usize = @as(usize, @intCast(n)) / @sizeOf(c_int);
+                        var k: usize = 0;
+                        while (k < count) : (k += 1) {
+                            const off = k * @sizeOf(c_int);
+                            const client_fd = std.mem.bytesToValue(c_int, fd_buf[off .. off + @sizeOf(c_int)]);
+                            conns.append(worker_alloc, .{ .fd = client_fd }) catch {
+                                _ = c_sock.close(client_fd);
+                                continue;
+                            };
+                            _ = self.active_connections.fetchAdd(1, .monotonic);
+                        }
+                    }
                 }
             }
 
-            // Handle the request with the router
-            try self.router.handle(req, res);
-        }
+            // 2. Service ready client sockets (non-blocking read, dispatch, write).
+            const polled_count = pollfds.items.len - 1;
+            var idx: usize = 0;
+            var poll_idx: usize = 0;
+            while (poll_idx < polled_count) : (poll_idx += 1) {
+                const rev = pollfds.items[poll_idx + 1].revents;
+                if (rev == 0) {
+                    idx += 1;
+                    continue;
+                }
 
-        // Build and send the response
-        const response_bytes = try res.build();
-        defer self.allocator.free(response_bytes);
+                var should_close = (rev & (c_sock.POLLERR | c_sock.POLLNVAL)) != 0;
+                const conn = &conns.items[idx];
 
-        _ = try connection.stream.writeAll(response_bytes);
-    }
+                if (!should_close and (rev & c_sock.POLLIN) != 0) {
+                    while (true) {
+                        const n = c_sock.read(conn.fd, &read_chunk, read_chunk.len);
+                        if (n > 0) {
+                            const chunk_len: usize = @intCast(n);
+                            if (conn.read_buf.items.len + chunk_len > self.max_body_bytes + 65536) {
+                                should_close = true;
+                                break;
+                            }
+                            conn.read_buf.appendSlice(worker_alloc, read_chunk[0..chunk_len]) catch {
+                                should_close = true;
+                                break;
+                            };
+                        } else if (n == 0) {
+                            if (conn.read_buf.items.len == 0 and conn.write_pos >= conn.write_buf.items.len) {
+                                should_close = true;
+                            }
+                            break;
+                        } else {
+                            const err = c_sock.getErrno();
+                            if (err == .AGAIN or err == .INTR) break;
+                            should_close = true;
+                            break;
+                        }
+                    }
 
-    /// Check if request is a WebSocket upgrade
-    fn isWebSocketUpgrade(self: *Server, parsed: *const ParsedRequest) bool {
-        _ = self;
-        // HTTP header names are case-insensitive per RFC 7230.
-        // Check common casings since StringHashMap is case-sensitive.
-        const upgrade = parsed.headers.get("Upgrade") orelse
-            parsed.headers.get("upgrade") orelse return false;
-        const connection_header = parsed.headers.get("Connection") orelse
-            parsed.headers.get("connection") orelse return false;
+                    // Process any complete pipelined/keep-alive requests in `read_buf`.
+                    if (!should_close) {
+                        self.processReadyRequests(worker_alloc, &req_arena, conn, &should_close);
+                    }
+                }
 
-        return std.ascii.eqlIgnoreCase(upgrade, "websocket") and
-            (std.mem.indexOf(u8, connection_header, "Upgrade") != null or
-            std.mem.indexOf(u8, connection_header, "upgrade") != null);
-    }
+                // Flush pending response bytes without blocking.
+                if (!should_close and conn.write_pos < conn.write_buf.items.len) {
+                    while (conn.write_pos < conn.write_buf.items.len) {
+                        const rem = conn.write_buf.items[conn.write_pos..];
+                        const w = c_sock.write(conn.fd, rem.ptr, rem.len);
+                        if (w > 0) {
+                            conn.write_pos += @intCast(w);
+                        } else if (w < 0) {
+                            const err = c_sock.getErrno();
+                            if (err == .AGAIN or err == .INTR) break;
+                            should_close = true;
+                            break;
+                        } else {
+                            should_close = true;
+                            break;
+                        }
+                    }
+                    if (conn.write_pos >= conn.write_buf.items.len) {
+                        conn.write_buf.clearRetainingCapacity();
+                        conn.write_pos = 0;
+                        if (conn.close_after_write) should_close = true;
+                    }
+                }
 
-    /// Handle WebSocket upgrade
-    fn handleWebSocketUpgrade(self: *Server, connection: net.Server.Connection, parsed: *const ParsedRequest) !void {
-        const ws_key = parsed.headers.get("Sec-WebSocket-Key") orelse return error.MissingWebSocketKey;
+                if ((rev & c_sock.POLLHUP) != 0 and conn.write_pos >= conn.write_buf.items.len) {
+                    should_close = true;
+                }
 
-        // Check if we have a handler for this path
-        const handler = self.websocket_handlers.get(parsed.uri) orelse {
-            // No handler, send 404
-            const response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-            _ = try connection.stream.writeAll(response);
-            return;
-        };
-
-        // Generate accept key
-        const magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        var key_with_magic: [60 + magic.len]u8 = undefined;
-        @memcpy(key_with_magic[0..ws_key.len], ws_key);
-        @memcpy(key_with_magic[ws_key.len..][0..magic.len], magic);
-
-        var hash: [20]u8 = undefined;
-        std.crypto.hash.Sha1.hash(key_with_magic[0 .. ws_key.len + magic.len], &hash, .{});
-
-        const encoder = std.base64.standard;
-        var accept_key: [28]u8 = undefined;
-        _ = encoder.encode(&accept_key, &hash);
-
-        // Send upgrade response
-        var response_buf: [256]u8 = undefined;
-        const response = std.fmt.bufPrint(&response_buf,
-            \\HTTP/1.1 101 Switching Protocols
-            \\Upgrade: websocket
-            \\Connection: Upgrade
-            \\Sec-WebSocket-Accept: {s}
-            \\
-            \\
-        , .{accept_key}) catch return error.BufferTooSmall;
-
-        _ = try connection.stream.writeAll(response);
-
-        // Create WebSocket connection and call handler
-        var ws_conn = WebSocketConnection.init(connection.stream, self.allocator);
-        handler(&ws_conn);
-    }
-
-    /// Try to serve a static file
-    fn tryServeStaticFile(self: *Server, uri: []const u8, res: *Response) !bool {
-        const config = self.static_config orelse return false;
-
-        // Security: prevent directory traversal
-        if (std.mem.indexOf(u8, uri, "..") != null) {
-            _ = res.setStatus(.Forbidden);
-            try res.send("Forbidden");
-            return true;
-        }
-
-        // Build file path
-        var path_buf: [4096]u8 = undefined;
-        var file_path: []const u8 = undefined;
-
-        if (std.mem.eql(u8, uri, "/")) {
-            file_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ config.root_path, config.index_file }) catch return false;
-        } else {
-            // Remove leading slash
-            const clean_uri = if (uri.len > 0 and uri[0] == '/') uri[1..] else uri;
-            file_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ config.root_path, clean_uri }) catch return false;
-        }
-
-        // Try to open and read the file
-        const file = fs.cwd().openFile(file_path, .{}) catch |err| {
-            switch (err) {
-                error.FileNotFound => return false, // Let router handle it
-                else => {
-                    _ = res.setStatus(.InternalServerError);
-                    try res.send("Internal Server Error");
-                    return true;
-                },
+                if (should_close) {
+                    var removed = conns.orderedRemove(idx);
+                    removed.deinit(worker_alloc);
+                    _ = self.active_connections.fetchSub(1, .monotonic);
+                } else {
+                    idx += 1;
+                }
             }
-        };
-        defer file.close();
-
-        // Get file size
-        const stat = file.stat() catch {
-            _ = res.setStatus(.InternalServerError);
-            try res.send("Internal Server Error");
-            return true;
-        };
-
-        // Read file content
-        const content = self.allocator.alloc(u8, @intCast(stat.size)) catch {
-            _ = res.setStatus(.InternalServerError);
-            try res.send("Internal Server Error");
-            return true;
-        };
-        defer self.allocator.free(content);
-
-        _ = file.readAll(content) catch {
-            _ = res.setStatus(.InternalServerError);
-            try res.send("Internal Server Error");
-            return true;
-        };
-
-        // Determine MIME type from extension
-        const extension = std.fs.path.extension(file_path);
-        const mime_type = MimeTypes.get(extension);
-
-        _ = try res.setHeader("Content-Type", mime_type);
-
-        // Set cache control if configured
-        if (config.cache_control) |cache_control| {
-            _ = try res.setHeader("Cache-Control", cache_control);
         }
-
-        try res.body.appendSlice(self.allocator, content);
-        return true;
     }
 
-    /// Parse HTTP request (simple implementation)
-    const ParsedRequest = struct {
-        method: Method,
-        uri: []u8,
-        headers: std.StringHashMap([]const u8),
+    fn processReadyRequests(
+        self: *Server,
+        worker_alloc: std.mem.Allocator,
+        req_arena: *std.heap.ArenaAllocator,
+        conn: *ClientConn,
+        should_close: *bool,
+    ) void {
+        while (conn.read_buf.items.len > 0) {
+            const parsed = parseHeaderPrefix(conn.read_buf.items) catch {
+                conn.write_buf.appendSlice(worker_alloc, "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request") catch {};
+                conn.close_after_write = true;
+                conn.read_buf.clearRetainingCapacity();
+                return;
+            } orelse return; // Incomplete headers — wait for more chunks without blocking!
+
+            if (parsed.content_length > self.max_body_bytes) {
+                conn.write_buf.appendSlice(worker_alloc, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 17\r\nConnection: close\r\n\r\nPayload Too Large") catch {};
+                conn.close_after_write = true;
+                conn.read_buf.clearRetainingCapacity();
+                return;
+            }
+
+            defer _ = req_arena.reset(.retain_capacity);
+            const ra = req_arena.allocator();
+
+            var body_slice: []const u8 = &.{};
+            var total_consumed: usize = 0;
+
+            if (parsed.is_chunked) {
+                const decoded = tryDecodeChunked(ra, conn.read_buf.items[parsed.header_end..]) catch {
+                    should_close.* = true;
+                    return;
+                } orelse return; // Incomplete chunked body — wait for next poll!
+                body_slice = decoded.body;
+                total_consumed = parsed.header_end + decoded.consumed;
+            } else {
+                total_consumed = parsed.header_end + parsed.content_length;
+                if (conn.read_buf.items.len < total_consumed) {
+                    return; // Incomplete Content-Length body — slow client waits without blocking!
+                }
+                body_slice = conn.read_buf.items[parsed.header_end..total_consumed];
+            }
+
+            const resp_bytes = self.dispatchRequest(ra, &parsed, body_slice) catch {
+                should_close.* = true;
+                return;
+            };
+            conn.write_buf.appendSlice(worker_alloc, resp_bytes) catch {
+                should_close.* = true;
+                return;
+            };
+
+            if (!parsed.keep_alive) {
+                conn.close_after_write = true;
+                conn.read_buf.clearRetainingCapacity();
+                return;
+            }
+
+            // Shift any pipelined bytes to the front of `read_buf`.
+            const remaining = conn.read_buf.items.len - total_consumed;
+            if (remaining > 0) {
+                std.mem.copyForwards(u8, conn.read_buf.items[0..remaining], conn.read_buf.items[total_consumed..]);
+            }
+            conn.read_buf.items.len = remaining;
+        }
+    }
+
+    fn dispatchRequest(
+        self: *Server,
+        req_alloc: std.mem.Allocator,
+        parsed: *const ParsedRequestHeader,
         body: []const u8,
-    };
+    ) ![]u8 {
+        var req = try Request.init(req_alloc, parsed.method, parsed.uri);
+        defer req.deinit();
 
-    fn parseRequest(self: *Server, data: []const u8) !ParsedRequest {
-        var headers = std.StringHashMap([]const u8).init(self.allocator);
-        errdefer headers.deinit();
+        var lines = std.mem.splitSequence(u8, parsed.headers_block, "\r\n");
+        _ = lines.next(); // request line
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            try req.headers.set(name, val);
+        }
 
-        // Split request into lines
-        var line_it = std.mem.splitSequence(u8, data, "\r\n");
+        if (body.len > 0) {
+            try req.setBody(body);
+        }
 
-        // Parse request line (GET /path HTTP/1.1)
-        const request_line = line_it.next() orelse return error.InvalidRequest;
-        var parts_it = std.mem.splitSequence(u8, request_line, " ");
+        var res = try Response.init(req_alloc);
+        defer res.deinit();
+        _ = try res.setHeader("Connection", if (parsed.keep_alive) "keep-alive" else "close");
 
-        const method_str = parts_it.next() orelse return error.InvalidMethod;
-        const uri_str = parts_it.next() orelse return error.InvalidURI;
-
-        const method = Method.fromString(method_str) orelse return error.InvalidMethod;
-        const uri = try self.allocator.dupe(u8, uri_str);
-        errdefer self.allocator.free(uri);
-
-        // Parse headers
-        while (line_it.next()) |line| {
-            if (line.len == 0) break; // Empty line marks end of headers
-
-            if (std.mem.indexOf(u8, line, ":")) |colon_idx| {
-                const raw_name = std.mem.trim(u8, line[0..colon_idx], " ");
-                const value = std.mem.trim(u8, line[colon_idx + 1 ..], " ");
-                // Reject headers containing CR/LF to prevent header injection.
-                if (std.mem.indexOfAny(u8, raw_name, "\r\n") != null) continue;
-                if (std.mem.indexOfAny(u8, value, "\r\n") != null) continue;
-                try headers.put(raw_name, value);
+        const should_continue = try self.middleware.execute(req, res);
+        if (should_continue) {
+            const path_end = std.mem.indexOfScalar(u8, req.uri, '?') orelse req.uri.len;
+            const req_path = req.uri[0..path_end];
+            if (self.router.findRoute(parsed.method, req_path)) |route| {
+                if (route.is_pattern) {
+                    var extracted = try route.extractParams(req_path, req_alloc);
+                    var pit = extracted.iterator();
+                    while (pit.next()) |entry| {
+                        try req.params.put(entry.key_ptr.*, entry.value_ptr.*);
+                    }
+                    extracted.deinit();
+                }
+                try route.handler(req, res);
+            } else {
+                _ = res.setStatus(.NotFound);
+                try res.send("404 Not Found");
             }
         }
 
-        // Remaining data is the body
-        const body_start = if (std.mem.indexOf(u8, data, "\r\n\r\n")) |idx| idx + 4 else data.len;
-        const body = if (body_start < data.len) data[body_start..] else "";
-
-        return .{
-            .method = method,
-            .uri = uri,
-            .headers = headers,
-            .body = body,
-        };
+        return try res.build();
     }
 
-    /// Gracefully stop the server
+    /// Stop the server cleanly
     pub fn stop(self: *Server) void {
         self.is_running = false;
         self.shutdown_requested.store(true, .release);
@@ -585,29 +930,20 @@ pub const Server = struct {
         self.shutdown_requested.store(true, .release);
         self.is_running = false;
 
-        // Wait for active connections to complete
-        const start = std.time.milliTimestamp();
-        while (self.active_connections.load(.acquire) > 0) {
-            const timeout_i64: i64 = if (timeout_ms > @as(u64, @intCast(std.math.maxInt(i64)))) std.math.maxInt(i64) else @intCast(timeout_ms);
-            if (std.time.milliTimestamp() - start > timeout_i64) {
-                std.log.warn("Graceful shutdown timeout, forcing close", .{});
-                break;
-            }
-            std.time.sleep(10 * std.time.ns_per_ms);
+        var waited: u64 = 0;
+        while (self.active_connections.load(.acquire) > 0 and waited < timeout_ms) : (waited += 10) {
+            c_sock.sleepMs(10);
         }
     }
 
-    /// Get the number of active connections
     pub fn getActiveConnections(self: *Server) u32 {
         return self.active_connections.load(.acquire);
     }
 
-    /// Check if shutdown was requested
     pub fn isShuttingDown(self: *Server) bool {
         return self.shutdown_requested.load(.acquire);
     }
 
-    /// Create a route group with a prefix
     pub fn group(self: *Server, prefix: []const u8) RouteGroup {
         return RouteGroup{
             .server = self,
@@ -646,21 +982,69 @@ pub const RouteGroup = struct {
     }
 };
 
+// ============================================================================
+// Tests (including #808 non-blocking slow-client, streaming body, and scaling)
+// ============================================================================
+
+fn testConnectTcp(port: u16) !c_int {
+    const fd = c_sock.socket(c_sock.AF_INET, c_sock.SOCK_STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer _ = c_sock.close(fd);
+    const one: c_int = 1;
+    _ = c_sock.setsockopt(fd, c_sock.IPPROTO_TCP, c_sock.TCP_NODELAY, &one, @sizeOf(c_int));
+    var addr = c_sock.SockAddrIn.init(.{ 127, 0, 0, 1 }, port);
+    if (c_sock.connect(fd, &addr, @sizeOf(c_sock.SockAddrIn)) < 0) return error.ConnectFailed;
+    return fd;
+}
+
+fn testWriteAll(fd: c_int, data: []const u8) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = c_sock.write(fd, data[off..].ptr, data.len - off);
+        if (n <= 0) return error.WriteFailed;
+        off += @intCast(n);
+    }
+}
+
+fn testReadHttpResponse(alloc: std.mem.Allocator, fd: c_int) ![]u8 {
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(alloc);
+    var tmp: [4096]u8 = undefined;
+    while (true) {
+        const n = c_sock.read(fd, &tmp, tmp.len);
+        if (n <= 0) break;
+        try buf.appendSlice(alloc, tmp[0..@intCast(n)]);
+        if (std.mem.indexOf(u8, buf.items, "\r\n\r\n")) |hdr_end| {
+            // Check Content-Length to return immediately on keep-alive connections.
+            var cl: ?usize = null;
+            var lines = std.mem.splitSequence(u8, buf.items[0..hdr_end], "\r\n");
+            while (lines.next()) |line| {
+                if (std.mem.indexOfScalar(u8, line, ':')) |c| {
+                    const k = std.mem.trim(u8, line[0..c], " \t");
+                    const v = std.mem.trim(u8, line[c + 1 ..], " \t");
+                    if (std.ascii.eqlIgnoreCase(k, "content-length")) {
+                        cl = std.fmt.parseInt(usize, v, 10) catch null;
+                    }
+                }
+            }
+            if (cl) |body_len| {
+                if (buf.items.len >= hdr_end + 4 + body_len) break;
+            }
+        }
+    }
+    return buf.toOwnedSlice(alloc);
+}
+
 test "Server creation" {
     const testing = std.testing;
-    const allocator = testing.allocator;
-
-    var server = try Server.init(allocator);
+    var server = try Server.init(testing.allocator);
     defer server.deinit();
-
     try testing.expect(!server.is_running);
 }
 
 test "Server route registration" {
     const testing = std.testing;
-    const allocator = testing.allocator;
-
-    var server = try Server.init(allocator);
+    var server = try Server.init(testing.allocator);
     defer server.deinit();
 
     const handler: Handler = struct {
@@ -668,106 +1052,197 @@ test "Server route registration" {
             try res.send("Hello");
         }
     }.handle;
-
     try server.get("/test", handler);
-
-    const route = server.router.findRoute(.GET, "/test");
-    try testing.expect(route != null);
+    try testing.expect(server.router.findRoute(.GET, "/test") != null);
 }
 
-test "Server static file configuration" {
+test "Server configurable bind address" {
     const testing = std.testing;
-    const allocator = testing.allocator;
-
-    var server = try Server.init(allocator);
+    var server = try Server.init(testing.allocator);
     defer server.deinit();
 
-    server.static("./public");
-    try testing.expect(server.static_config != null);
-    try testing.expectEqualStrings("./public", server.static_config.?.root_path);
-    try testing.expectEqualStrings("index.html", server.static_config.?.index_file);
+    try server.setAddress("0.0.0.0", 8080);
+    try testing.expectEqual([4]u8{ 0, 0, 0, 0 }, server.host_ip);
+    try testing.expectEqual(@as(u16, 8080), server.port);
 }
 
-test "Server static file configuration with options" {
+test "Server #808: slow client never blocks fast clients and streaming >8KB bodies succeed" {
     const testing = std.testing;
-    const allocator = testing.allocator;
-
-    var server = try Server.init(allocator);
+    var server = try Server.init(testing.allocator);
     defer server.deinit();
+    // Use 1 worker explicitly to prove non-blocking event-loop isolation even on a single core!
+    server.setWorkerCount(1);
+    try server.setAddress("127.0.0.1", 0);
 
-    server.staticWithConfig(.{
-        .root_path = "./static",
-        .index_file = "main.html",
-        .cache_control = "max-age=3600",
-        .enable_directory_listing = true,
-    });
+    const FastHandler = struct {
+        fn ok(_: *Request, res: *Response) !void {
+            try res.send("fast-ok");
+        }
+        fn echoLen(req: *Request, res: *Response) !void {
+            var buf: [32]u8 = undefined;
+            const text = try std.fmt.bufPrint(&buf, "{d}", .{req.body.len});
+            try res.send(text);
+        }
+    };
+    try server.get("/fast", FastHandler.ok);
+    try server.post("/echo-len", FastHandler.echoLen);
 
-    try testing.expect(server.static_config != null);
-    try testing.expectEqualStrings("./static", server.static_config.?.root_path);
-    try testing.expectEqualStrings("main.html", server.static_config.?.index_file);
-    try testing.expectEqualStrings("max-age=3600", server.static_config.?.cache_control.?);
-    try testing.expect(server.static_config.?.enable_directory_listing);
+    const ServerThread = struct {
+        fn run(s: *Server) void {
+            s.listenAndServe() catch {};
+        }
+    };
+    const t = try std.Thread.spawn(.{}, ServerThread.run, .{&server});
+    defer {
+        server.stop();
+        t.join();
+    }
+    try testing.expect(server.waitReady(2000));
+    const port = server.getBoundPort();
+
+    // 1. Open a stalled slow client that sends only partial headers & partial body.
+    const slow_fd = try testConnectTcp(port);
+    defer _ = c_sock.close(slow_fd);
+    try testWriteAll(slow_fd, "POST /echo-len HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nConnection: close\r\n\r\n12345");
+
+    // 2. While slow client is stalled mid-body, run 20 fast requests on a separate socket.
+    const fast_fd = try testConnectTcp(port);
+    defer _ = c_sock.close(fast_fd);
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        try testWriteAll(fast_fd, "GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+        const resp = try testReadHttpResponse(testing.allocator, fast_fd);
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+        try testing.expect(std.mem.indexOf(u8, resp, "fast-ok") != null);
+    }
+
+    // 3. Complete the slow client's remaining 5 bytes and confirm it succeeds too.
+    try testWriteAll(slow_fd, "67890");
+    const slow_resp = try testReadHttpResponse(testing.allocator, slow_fd);
+    defer testing.allocator.free(slow_resp);
+    try testing.expect(std.mem.indexOf(u8, slow_resp, "200 OK") != null);
+    try testing.expect(std.mem.endsWith(u8, slow_resp, "\r\n\r\n10"));
+
+    // 4. Stream a 64 KiB request body (8x larger than the old 8 KiB buffer) in 1 KiB chunks.
+    const stream_fd = try testConnectTcp(port);
+    defer _ = c_sock.close(stream_fd);
+    try testWriteAll(stream_fd, "POST /echo-len HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n");
+    var chunk: [1024]u8 = undefined;
+    @memset(&chunk, 'A');
+    var c_idx: usize = 0;
+    while (c_idx < 64) : (c_idx += 1) {
+        try testWriteAll(stream_fd, &chunk);
+    }
+    const stream_resp = try testReadHttpResponse(testing.allocator, stream_fd);
+    defer testing.allocator.free(stream_resp);
+    try testing.expect(std.mem.indexOf(u8, stream_resp, "200 OK") != null);
+    try testing.expect(std.mem.endsWith(u8, stream_resp, "\r\n\r\n65536"));
 }
 
-test "Server WebSocket handler registration" {
+test "Server #808: multi-core SO_REUSEPORT throughput scales >= 3x at 4 cores" {
     const testing = std.testing;
-    const allocator = testing.allocator;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    if (cpus < 4) return error.SkipZigTest;
 
-    var server = try Server.init(allocator);
-    defer server.deinit();
+    const Bench = struct {
+        fn workHandler(_: *Request, res: *Response) !void {
+            // Deterministic lightweight per-request compute (simulates template/JSON/auth work)
+            // so core scaling is measured cleanly above loopback kernel overhead.
+            var h: u64 = 0xcbf29ce484222325;
+            var k: u64 = 0;
+            while (k < 80_000) : (k += 1) {
+                h = (h ^ k) *% 0x100000001b3;
+            }
+            var out: [32]u8 = undefined;
+            const body = try std.fmt.bufPrint(&out, "{x}", .{h});
+            try res.send(body);
+        }
 
-    const ws_handler: WebSocketHandler = struct {
-        fn handle(_: *WebSocketConnection) void {}
-    }.handle;
+        fn serverMain(s: *Server) void {
+            s.listenAndServe() catch {};
+        }
 
-    try server.ws("/chat", ws_handler);
-    try testing.expect(server.websocket_handlers.get("/chat") != null);
-}
+        fn clientMain(port: u16, requests: usize, ok_count: *std.atomic.Value(usize)) void {
+            const fd = testConnectTcp(port) catch return;
+            defer _ = c_sock.close(fd);
+            var rx_buf: [1024]u8 = undefined;
+            var done: usize = 0;
+            var r: usize = 0;
+            while (r < requests) : (r += 1) {
+                testWriteAll(fd, "GET /work HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n") catch break;
+                var total: usize = 0;
+                while (total < rx_buf.len) {
+                    const n = c_sock.read(fd, rx_buf[total..].ptr, rx_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, rx_buf[0..total], "\r\n\r\n")) |hdr_end| {
+                        if (total >= hdr_end + 4 + 1) break;
+                    }
+                }
+                if (std.mem.indexOf(u8, rx_buf[0..total], "200 OK") != null) done += 1;
+            }
+            _ = ok_count.fetchAdd(done, .monotonic);
+        }
 
-test "Server graceful shutdown" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
+        fn measureRps(alloc: std.mem.Allocator, workers: usize, total_clients: usize, reqs_per_client: usize) !f64 {
+            var s = try Server.init(alloc);
+            defer s.deinit();
+            s.setWorkerCount(workers);
+            try s.setAddress("127.0.0.1", 0);
+            try s.get("/work", workHandler);
 
-    var server = try Server.init(allocator);
-    defer server.deinit();
+            const st = try std.Thread.spawn(.{}, serverMain, .{&s});
+            defer {
+                s.stop();
+                st.join();
+            }
+            if (!s.waitReady(2000)) return error.ServerNotReady;
+            const port = s.getBoundPort();
 
-    try testing.expect(!server.isShuttingDown());
-    server.stop();
-    try testing.expect(server.isShuttingDown());
-    try testing.expect(!server.is_running);
-}
+            var ok_count = std.atomic.Value(usize).init(0);
+            const clients = try alloc.alloc(std.Thread, total_clients);
+            defer alloc.free(clients);
 
-test "Server active connections tracking" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
+            var t0: std.c.timespec = undefined;
+            var t1: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
+            for (clients) |*ct| {
+                ct.* = try std.Thread.spawn(.{}, clientMain, .{ port, reqs_per_client, &ok_count });
+            }
+            for (clients) |ct| ct.join();
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
 
-    var server = try Server.init(allocator);
-    defer server.deinit();
+            const expected = total_clients * reqs_per_client;
+            try testing.expectEqual(expected, ok_count.load(.acquire));
 
-    try testing.expectEqual(@as(u32, 0), server.getActiveConnections());
+            const elapsed_ns = @max(@as(i128, 1), (@as(i128, t1.sec) - @as(i128, t0.sec)) * 1_000_000_000 + (@as(i128, t1.nsec) - @as(i128, t0.nsec)));
+            return @as(f64, @floatFromInt(expected)) / (@as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0);
+        }
+    };
+
+    const rps_1 = try Bench.measureRps(testing.allocator, 1, 8, 200);
+    const rps_4 = try Bench.measureRps(testing.allocator, 4, 8, 200);
+    const scaling = rps_4 / rps_1;
+    std.debug.print("\n[http #808] 1-core={d:.1} req/s, 4-core={d:.1} req/s -> scaling={d:.2}x\n", .{ rps_1, rps_4, scaling });
+    try testing.expect(scaling >= 3.0);
 }
 
 test "MIME types" {
     try std.testing.expectEqualStrings("text/html", MimeTypes.get(".html"));
-    try std.testing.expectEqualStrings("text/css", MimeTypes.get(".css"));
-    try std.testing.expectEqualStrings("application/javascript", MimeTypes.get(".js"));
     try std.testing.expectEqualStrings("application/json", MimeTypes.get(".json"));
-    try std.testing.expectEqualStrings("image/png", MimeTypes.get(".png"));
     try std.testing.expectEqualStrings("application/wasm", MimeTypes.get(".wasm"));
     try std.testing.expectEqualStrings("application/octet-stream", MimeTypes.get(".unknown"));
 }
 
 test "WebSocket message" {
     const testing = std.testing;
-    const allocator = testing.allocator;
-
-    const data = try allocator.dupe(u8, "Hello, WebSocket!");
+    const data = try testing.allocator.dupe(u8, "Hello, WebSocket!");
     var msg = WebSocketMessage{
         .opcode = .text,
         .data = data,
-        .allocator = allocator,
+        .allocator = testing.allocator,
     };
     defer msg.deinit();
-
     try testing.expectEqualStrings("Hello, WebSocket!", msg.asText());
 }

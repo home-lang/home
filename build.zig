@@ -5744,6 +5744,17 @@ pub fn build(b: *std.Build) void {
     const run_pantry_tests = b.addRunArtifact(pantry_tests);
     dependOnTest(test_step, &run_pantry_tests.step, test_filter, "pantry");
 
+    // Multi-core non-blocking HTTP server tests (#808)
+    const http_server_mod = b.createModule(.{
+        .root_source_file = b.path("packages/http/src/server.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    http_server_mod.link_libc = true;
+    const http_server_tests = b.addTest(.{ .root_module = http_server_mod });
+    const run_http_server_tests = b.addRunArtifact(http_server_tests);
+    dependOnTest(test_step, &run_http_server_tests.step, test_filter, "http");
+
     // ════════════════════════════════════════════════════════════════
     // Diagnostic snapshot tests
     // ════════════════════════════════════════════════════════════════

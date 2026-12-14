@@ -18,7 +18,7 @@ pub const Response = struct {
             .status = .OK,
             .version = .HTTP_1_1,
             .headers = Headers.init(allocator),
-            .body = .{},
+            .body = .empty,
             .allocator = allocator,
         };
         return res;
@@ -52,50 +52,9 @@ pub const Response = struct {
     /// Uses std.json for proper serialization
     pub fn json(self: *Response, value: anytype) !void {
         _ = try self.setHeader("Content-Type", MimeType.ApplicationJSON);
-
-        // Use std.json.stringify for proper JSON serialization
-        const T = @TypeOf(value);
-        const type_info = @typeInfo(T);
-
-        switch (type_info) {
-            .@"struct" => |s| {
-                try self.body.appendSlice(self.allocator, "{");
-                inline for (s.fields, 0..) |field, i| {
-                    if (i > 0) try self.body.appendSlice(self.allocator, ",");
-
-                    const field_name = try std.fmt.allocPrint(self.allocator, "\"{s}\":", .{field.name});
-                    defer self.allocator.free(field_name);
-                    try self.body.appendSlice(self.allocator, field_name);
-
-                    const field_value = @field(value, field.name);
-                    const FT = @TypeOf(field_value);
-                    const field_type_info = @typeInfo(FT);
-
-                    switch (field_type_info) {
-                        .@"int" => {
-                            const val_str = try std.fmt.allocPrint(self.allocator, "{d}", .{field_value});
-                            defer self.allocator.free(val_str);
-                            try self.body.appendSlice(self.allocator, val_str);
-                        },
-                        .pointer => |ptr_info| {
-                            if (ptr_info.size == .slice and ptr_info.child == u8) {
-                                const val_str = try std.fmt.allocPrint(self.allocator, "\"{s}\"", .{field_value});
-                                defer self.allocator.free(val_str);
-                                try self.body.appendSlice(self.allocator, val_str);
-                            }
-                        },
-                        else => try self.body.appendSlice(self.allocator, "null"),
-                    }
-                }
-                try self.body.appendSlice(self.allocator, "}");
-            },
-            else => {
-                // Fallback for non-struct types
-                const str = try std.fmt.allocPrint(self.allocator, "\"{any}\"", .{value});
-                defer self.allocator.free(str);
-                try self.body.appendSlice(self.allocator, str);
-            },
-        }
+        const encoded = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
+        defer self.allocator.free(encoded);
+        try self.body.appendSlice(self.allocator, encoded);
     }
 
     /// Send HTML response
@@ -115,53 +74,50 @@ pub const Response = struct {
 
     /// Set cookie
     pub fn setCookie(self: *Response, name: []const u8, value: []const u8, options: CookieOptions) !void {
-        var cookie_value = std.ArrayList(u8).init(self.allocator);
-        defer cookie_value.deinit();
+        var cookie_value = std.ArrayList(u8).empty;
+        defer cookie_value.deinit(self.allocator);
 
-        // Cookie names and values must not contain special characters
-        // like semicolons, commas, or spaces without proper encoding.
-        // Validate basic safety — reject obviously invalid names.
         for (name) |ch| {
             if (ch == ';' or ch == '=' or ch == ' ' or ch == '\t') {
                 return error.InvalidCookieName;
             }
         }
-        try cookie_value.writer().print("{s}={s}", .{ name, value });
+        try cookie_value.print(self.allocator, "{s}={s}", .{ name, value });
 
         if (options.max_age) |max_age| {
-            try cookie_value.writer().print("; Max-Age={d}", .{max_age});
+            try cookie_value.print(self.allocator, "; Max-Age={d}", .{max_age});
         }
 
         if (options.path) |path| {
-            try cookie_value.writer().print("; Path={s}", .{path});
+            try cookie_value.print(self.allocator, "; Path={s}", .{path});
         }
 
         if (options.domain) |domain| {
-            try cookie_value.writer().print("; Domain={s}", .{domain});
+            try cookie_value.print(self.allocator, "; Domain={s}", .{domain});
         }
 
         if (options.secure) {
-            try cookie_value.appendSlice("; Secure");
+            try cookie_value.appendSlice(self.allocator, "; Secure");
         }
 
         if (options.http_only) {
-            try cookie_value.appendSlice("; HttpOnly");
+            try cookie_value.appendSlice(self.allocator, "; HttpOnly");
         }
 
         if (options.same_site) |same_site| {
-            try cookie_value.writer().print("; SameSite={s}", .{@tagName(same_site)});
+            try cookie_value.print(self.allocator, "; SameSite={s}", .{@tagName(same_site)});
         }
 
-        try self.setHeader("Set-Cookie", cookie_value.items);
+        _ = try self.setHeader("Set-Cookie", cookie_value.items);
     }
 
     /// Build the complete HTTP response as bytes
     pub fn build(self: *Response) ![]u8 {
-        var result = std.ArrayList(u8).init(self.allocator);
-        errdefer result.deinit();
+        var result = std.ArrayList(u8).empty;
+        errdefer result.deinit(self.allocator);
 
         // Status line
-        try result.writer().print("{s} {d} {s}\r\n", .{
+        try result.print(self.allocator, "{s} {d} {s}\r\n", .{
             self.version.toString(),
             @intFromEnum(self.status),
             self.status.reasonPhrase(),
@@ -184,17 +140,17 @@ pub const Response = struct {
 
         for (names_list) |name| {
             if (self.headers.get(name)) |value| {
-                try result.writer().print("{s}: {s}\r\n", .{ name, value });
+                try result.print(self.allocator, "{s}: {s}\r\n", .{ name, value });
             }
         }
 
         // Empty line between headers and body
-        try result.appendSlice("\r\n");
+        try result.appendSlice(self.allocator, "\r\n");
 
         // Body
-        try result.appendSlice(self.body.items);
+        try result.appendSlice(self.allocator, self.body.items);
 
-        return result.toOwnedSlice();
+        return result.toOwnedSlice(self.allocator);
     }
 };
 
@@ -218,7 +174,7 @@ test "Response basic usage" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    var res = Response.init(allocator);
+    var res = try Response.init(allocator);
     defer res.deinit();
 
     _ = res.setStatus(.NotFound);
@@ -232,7 +188,7 @@ test "Response JSON" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    var res = Response.init(allocator);
+    var res = try Response.init(allocator);
     defer res.deinit();
 
     const Data = struct { name: []const u8, age: i32 };
@@ -253,7 +209,7 @@ test "Response redirect" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    var res = Response.init(allocator);
+    var res = try Response.init(allocator);
     defer res.deinit();
 
     try res.redirect("/login", null);
