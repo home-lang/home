@@ -22,6 +22,7 @@ const ts_program = @import("ts_program");
 const ts_resolver = @import("ts_resolver");
 const tsconfig_mod = @import("tsconfig");
 const options_table = @import("options_table.zig");
+pub const run_check = @import("run_check.zig");
 const codes = ts_diagnostics.codes;
 
 pub const all_options = options_table.all_options;
@@ -2761,4 +2762,8 @@ test "CLI: JSON resolution boolean aliases override config and direct options" {
             try T.expectEqual(enabled, ts_driver.effectiveResolveJsonModule(direct));
         }
     }
+}
+
+test {
+    _ = run_check;
 }

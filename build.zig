@@ -781,6 +781,8 @@ pub fn build(b: *std.Build) void {
     // Home's public-C engine leaves, never the Bun/WebCore runtime aggregator.
     // Unsupported tool backends must not prevent independent build targets
     // such as home-tsc from configuring on Linux or Windows.
+    var home_tool_exe_opt: ?*std.Build.Step.Compile = null;
+    var tool_runtime_pkg_opt: ?*std.Build.Module = null;
     if (tool_use_zig_js or target.result.os.tag == .macos) {
         const tool_build_options = b.addOptions();
         tool_build_options.addOption(bool, "enable_jsc", true);
@@ -793,9 +795,6 @@ pub fn build(b: *std.Build) void {
         tool_compat_pkg.addImport("build_options", tool_build_options_module);
         const tool_yaml_parser_pkg = createPackage(b, "packages/runtime/src/parsers/yaml.zig", target, optimize, zig_test_framework);
         tool_yaml_parser_pkg.addImport("bun", tool_compat_pkg);
-        const tool_config_graph_pkg = createPackage(b, "packages/ts_program/src/config_graph.zig", target, optimize, zig_test_framework);
-        tool_config_graph_pkg.addImport("tsconfig", tsconfig_pkg);
-        tool_config_graph_pkg.addImport("ts_resolver", ts_resolver_pkg);
         const tool_glob_support_pkg = createPackage(b, "packages/runtime/src/tool_glob_support.zig", target, optimize, zig_test_framework);
         tool_glob_support_pkg.addImport("home", tool_glob_support_pkg);
         tool_glob_support_pkg.addImport("bun", tool_glob_support_pkg);
@@ -828,9 +827,9 @@ pub fn build(b: *std.Build) void {
         tool_runtime_pkg.addImport("build_options", tool_build_options_module);
         tool_runtime_pkg.addImport("ts_driver", ts_driver_pkg);
         tool_runtime_pkg.addImport("hir", hir_pkg);
-        tool_runtime_pkg.addImport("tool_config_graph", tool_config_graph_pkg);
         tool_runtime_pkg.addImport("tsconfig", tsconfig_pkg);
         tool_runtime_pkg.addImport("ts_resolver", ts_resolver_pkg);
+        tool_runtime_pkg_opt = tool_runtime_pkg;
         tool_runtime_pkg.addImport("tool_yaml_parser", tool_yaml_parser_pkg);
         // Minify embedded JS runtime shims at build time (ASI-safe comment and
         // whitespace stripping) to cut binary size and cold-boot JS parse cost.
@@ -905,6 +904,7 @@ pub fn build(b: *std.Build) void {
         home_tool_exe.root_module.addImport("tool_runtime", tool_runtime_pkg);
         home_tool_exe.root_module.addImport("ts_driver", ts_driver_pkg);
         home_tool_exe.root_module.addImport("build_options", tool_build_options_module);
+        home_tool_exe_opt = home_tool_exe;
         const warning_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path("packages/runtime/src/jsc/process.zig"),
@@ -2353,6 +2353,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     for (tsc_main_imports) |imp| tsc_main_pkg.addImport(imp[0], imp[1]);
+    if (tool_runtime_pkg_opt) |tool_rt| {
+        tool_rt.addImport("ts_program", ts_program_pkg);
+    }
+    if (home_tool_exe_opt) |exe_tool| {
+        exe_tool.root_module.addImport("tsc_main", tsc_main_pkg);
+    }
 
     const home_tsc_exe = b.addExecutable(.{
         .name = "home-tsc",

@@ -4,15 +4,57 @@ const std = @import("std");
 const build_options = @import("build_options");
 const tool_runtime = @import("tool_runtime");
 const ts_driver = @import("ts_driver");
+const tsc_main = @import("tsc_main");
 
 const g_io = std.Io.Threaded.global_single_threaded.io();
 
 fn usage() noreturn {
     std.debug.print(
-        "usage: home-tool [--conditions <name>]... eval <typescript> [--print] | home-tool run <file> [args...] | home-tool test <file> [files...]\n",
+        "usage: home-tool [--conditions <name>]... [--check] [--sound] eval <typescript> [--print] | home-tool run [--check] [--sound] <file> [args...] | home-tool test <file> [files...]\n",
         .{},
     );
     std.process.exit(2);
+}
+
+fn parseCheckFlag(arg: []const u8, cli: *tsc_main.run_check.CliOverrides) bool {
+    if (std.mem.eql(u8, arg, "--check")) {
+        cli.check = true;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--no-check")) {
+        cli.check = false;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--sound") or std.mem.eql(u8, arg, "--home-sound")) {
+        cli.sound = true;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--no-sound") or std.mem.eql(u8, arg, "--no-home-sound")) {
+        cli.sound = false;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--no-check-cache")) {
+        cli.no_cache = true;
+        return true;
+    }
+    return false;
+}
+
+fn maybeTypeCheckEntry(
+    allocator: std.mem.Allocator,
+    entry_path: []const u8,
+    cli: tsc_main.run_check.CliOverrides,
+    environ: *const std.process.Environ.Map,
+) !void {
+    if (!isTypeScript(entry_path)) return;
+    const settings = tsc_main.run_check.resolveSettings(allocator, g_io, entry_path, cli, environ);
+    if (!settings.check) return;
+    const check_res = try tsc_main.checkEntryGraph(allocator, entry_path, .{
+        .sound = settings.sound,
+        .no_cache = settings.no_cache,
+        .environ = environ,
+    });
+    if (!check_res.ok) std.process.exit(1);
 }
 
 fn isTypeScript(path: []const u8) bool {
@@ -166,12 +208,15 @@ pub fn main(init: std.process.Init) !void {
     _ = iterator.next();
     var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
     defer conditions.deinit(allocator);
+    var check_cli: tsc_main.run_check.CliOverrides = .{};
     var command = iterator.next() orelse usage();
     while (true) {
         if (std.mem.eql(u8, command, "--conditions")) {
             try conditions.append(allocator, iterator.next() orelse usage());
         } else if (std.mem.startsWith(u8, command, "--conditions=")) {
             try conditions.append(allocator, command["--conditions=".len..]);
+        } else if (parseCheckFlag(command, &check_cli)) {
+            // Handled via check_cli.
         } else if (std.mem.eql(u8, command, "--smol") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
@@ -206,13 +251,28 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "run")) {
-        const path = iterator.next() orelse usage();
+        var path = iterator.next() orelse usage();
+        while (true) {
+            if (parseCheckFlag(path, &check_cli)) {
+                path = iterator.next() orelse usage();
+            } else if (std.mem.eql(u8, path, "--conditions")) {
+                try conditions.append(allocator, iterator.next() orelse usage());
+                path = iterator.next() orelse usage();
+            } else if (std.mem.startsWith(u8, path, "--conditions=")) {
+                try conditions.append(allocator, path["--conditions=".len..]);
+                path = iterator.next() orelse usage();
+            } else if (std.mem.eql(u8, path, "--")) {
+                path = iterator.next() orelse usage();
+                break;
+            } else break;
+        }
         const cwd = try std.process.currentPathAlloc(g_io, allocator);
         defer allocator.free(cwd);
         // Node/Bun expose a lexical absolute entry path, even when invoked
         // relatively. Entry guards compare argv[1] with the module filename.
         const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
         defer allocator.free(entry_path);
+        try maybeTypeCheckEntry(allocator, entry_path, check_cli, init.environ_map);
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
         try argv.append(allocator, "home-tool");
@@ -284,6 +344,7 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(cwd);
         const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, command });
         defer allocator.free(entry_path);
+        try maybeTypeCheckEntry(allocator, entry_path, check_cli, init.environ_map);
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
         try argv.append(allocator, "home-tool");

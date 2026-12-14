@@ -25,10 +25,12 @@ if (process.argv.includes('--home-profile')) {
     loaded++;
   }
   if (Object.keys(requireHere.cache).sort().join() !== cacheBefore) throw new Error('builtin loads forged file cache entries');
+  // `worker_threads` is now unconditionally available in the tool profile (#1040).
+  check('worker_threads advertised in builtinModules', builtinModules.includes('worker_threads') && isBuiltin('node:worker_threads'));
   // These unavailable modules must remain absent from both discovery and the
   // actual loader. This is a registered namespace inventory, not full Node API
   // compatibility within each namespace.
-  for (const name of ['http', 'https', 'tls', 'worker_threads', 'inspector', 'bun:sqlite', 'bun:test']) {
+  for (const name of ['http', 'https', 'tls', 'inspector', 'bun:sqlite', 'bun:test']) {
     if (builtinModules.includes(name) || builtinModules.includes('node:' + name) || isBuiltin(name)) throw new Error('unavailable Node builtin advertised ' + name);
     if (!name.startsWith('bun:')) {
       let refused = false;

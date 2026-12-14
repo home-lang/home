@@ -2303,7 +2303,7 @@ pub const Program = struct {
             try sources.append(self.gpa, .{ .path = f.path, .compilation = compilation });
         }
         const classes = class_declarations.collect(self.gpa, self.resolver, sources.items) catch return error.OutOfMemory;
-        var out: std.ArrayListUnmanaged(ts_driver.ProgramExportedClass) = .{ .items = @constCast(classes), .capacity = classes.len, .pointer_stability = .{} };
+        var out = std.ArrayListUnmanaged(ts_driver.ProgramExportedClass).fromOwnedSlice(@constCast(classes));
         errdefer freeProgramExportedClasses(self.gpa, out.items);
         var namespace_augmentations: std.ArrayListUnmanaged(ProgramNamespaceStaticAugmentation) = .empty;
         defer {
@@ -5040,8 +5040,9 @@ pub const Program = struct {
         added += try self.loadCompilerInjectedImports(options);
         var discovery_options = options;
         discovery_options.bind_only = true;
+        const debug_mode = comptime if (@hasField(std.builtin.OptimizeMode, "debug")) std.builtin.OptimizeMode.debug else std.builtin.OptimizeMode.Debug;
         while (true) {
-            if (parallel and builtin.mode != .debug and self.files.items.len >= 16)
+            if (parallel and builtin.mode != debug_mode and self.files.items.len >= 16)
                 try self.compileAllParallel(discovery_options, workers)
             else
                 try self.compileAll(discovery_options);
@@ -5172,7 +5173,7 @@ pub const Program = struct {
             return added;
         }
         if (!options.bind_only) {
-            if (parallel and builtin.mode != .debug and self.files.items.len >= 16)
+            if (parallel and builtin.mode != debug_mode and self.files.items.len >= 16)
                 try self.compileAllParallel(options, workers)
             else
                 try self.compileAll(options);

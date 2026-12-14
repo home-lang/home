@@ -5135,7 +5135,10 @@ const DiagnosticPaths = struct {
         if (self.cache.get(path)) |cached| return cached;
         const allocator = self.arena.allocator();
         const key = try allocator.dupe(u8, path);
-        const relative = try std.fs.path.relativeAlloc(allocator, self.directory, null, self.directory, path);
+        const relative = if (comptime @hasDecl(std.fs.path, "relativeAlloc"))
+            try std.fs.path.relativeAlloc(allocator, self.directory, null, self.directory, path)
+        else
+            try std.fs.path.relative(allocator, self.directory, null, self.directory, path);
         if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, relative, '\\', '/');
         try self.cache.put(allocator, key, relative);
         return relative;
@@ -5992,6 +5995,203 @@ fn resolveTsConfigPath(gpa: std.mem.Allocator, project: ?[]const u8) !?[]u8 {
         cur = new_cur;
     }
     return null;
+}
+
+pub const run_check = ts_cli.run_check;
+
+pub const RunCheckOptions = struct {
+    sound: ?bool = null,
+    no_cache: bool = false,
+    cache_dir: ?[]const u8 = null,
+    environ: ?*const std.process.Environ.Map = null,
+    /// Optional buffer to capture formatted diagnostics (when null, prints to stderr).
+    diagnostic_sink: ?*std.ArrayListUnmanaged(u8) = null,
+};
+
+pub const RunCheckResult = struct {
+    ok: bool,
+    cache_hit: bool = false,
+    error_count: usize = 0,
+    files_checked: usize = 0,
+};
+
+/// Type-check a TypeScript entry point and its transitive module graph before
+/// execution (`home run --check` / `home-tool run --check`, #785).
+///
+/// Honors the nearest `tsconfig.json` (including `home.sound`), applies CLI /
+/// config / env overrides (`--sound`), caches clean module-graph results by
+/// SHA-256 content hashes of all files in the graph, and reports formatted
+/// diagnostics when errors are found.
+pub fn checkEntryGraph(
+    gpa: std.mem.Allocator,
+    entry_abs_path: []const u8,
+    opts: RunCheckOptions,
+) !RunCheckResult {
+    if (!run_check.isTypeScriptPath(entry_abs_path)) {
+        return .{ .ok = true };
+    }
+
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const start_dir = std.fs.path.dirname(entry_abs_path) orelse ".";
+    const tsconfig_path = try run_check.findNearestTsConfig(gpa, io, start_dir);
+    defer if (tsconfig_path) |p| gpa.free(p);
+
+    const cache_dir = try run_check.resolveCacheDir(gpa, opts.cache_dir, opts.environ);
+    defer gpa.free(cache_dir);
+    const cache_key = run_check.computeCacheKey(entry_abs_path, tsconfig_path, opts.sound);
+
+    if (!opts.no_cache) {
+        if (run_check.isCacheHit(gpa, io, cache_dir, &cache_key, tsconfig_path)) {
+            return .{ .ok = true, .cache_hit = true };
+        }
+    }
+
+    var cfg_arena = std.heap.ArenaAllocator.init(gpa);
+    defer cfg_arena.deinit();
+    var cfg_src: ?[]const u8 = null;
+    defer if (cfg_src) |s| gpa.free(s);
+    var loaded_cfg: ?tsconfig_mod.TsConfig = null;
+    if (tsconfig_path) |cfg_path| {
+        if (RealFs.readWithIo(gpa, io, cfg_path)) |source| {
+            cfg_src = source;
+            if (tsconfig_mod.parseString(gpa, cfg_arena.allocator(), source)) |parsed| {
+                loaded_cfg = parsed;
+                loaded_cfg.?.file_path = cfg_path;
+                if (loaded_cfg.?.extends.len != 0) {
+                    if (resolveConfigExtends(gpa, cfg_arena.allocator(), loaded_cfg.?, cfg_path)) |resolved| {
+                        loaded_cfg = resolved;
+                    } else |_| {}
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    var resolver_fs = ResolverRealFs.init(gpa);
+    defer resolver_fs.deinit();
+    const resolver_config: ts_resolver.Config = if (loaded_cfg) |c|
+        resolverConfigFromConfig(cfg_arena.allocator(), c, null)
+    else
+        .{};
+    var resolver = ts_resolver.Resolver.init(gpa, resolver_fs.fs(), resolver_config);
+    defer resolver.deinit();
+
+    var program = ts_program.Program.init(gpa, &resolver);
+    defer program.deinit();
+
+    const entry_source = try RealFs.readWithIo(gpa, io, entry_abs_path);
+    defer gpa.free(entry_source);
+    _ = try program.add(entry_abs_path, entry_source);
+
+    var compile_opts: ts_driver.CompileOptions = if (loaded_cfg) |*c|
+        ts_driver.optionsFromConfig(c)
+    else
+        .{};
+    compile_opts.no_emit = true;
+    compile_opts.allow_js = true;
+    if (loaded_cfg == null or loaded_cfg.?.compiler_options.skip_lib_check == null) {
+        compile_opts.skip_lib_check = true;
+    }
+    if (std.mem.endsWith(u8, entry_abs_path, ".tsx")) {
+        compile_opts.is_tsx = true;
+        compile_opts.jsx_option_present = true;
+    }
+    if (opts.sound) |sound_override| {
+        compile_opts.home_options.sound = sound_override;
+    }
+
+    var resolver_adapter = CheckerResolverAdapter.init(gpa, &resolver);
+    defer resolver_adapter.deinit();
+    resolver_adapter.setProgramSources(&program, compile_opts);
+    compile_opts.external_resolver = .{
+        .ptr = &resolver_adapter,
+        .vtable = &CheckerResolverAdapter.vtable,
+    };
+
+    var discovery_opts = compile_opts;
+    discovery_opts.bind_only = true;
+    _ = program.loadImportClosureParallel(discovery_opts, null) catch {};
+
+    try program.compileAll(compile_opts);
+
+    var diagnostic_paths = try DiagnosticPaths.init(gpa);
+    defer diagnostic_paths.deinit();
+
+    var error_count: usize = 0;
+    for (program.files.items) |f| {
+        const comp = f.compilation orelse continue;
+        for (comp.diagnostics.items) |d| {
+            if (d.phase == .emit or d.category != .error_) continue;
+            error_count += 1;
+            const pos = ts_diagnostics.positionToLineCol(f.source, d.pos);
+            const code = if (d.code != 0) d.code else mapPhaseToCode(d.phase);
+            const prefix: ts_diagnostics.Diagnostic.CodePrefix = switch (d.code_prefix) {
+                .TS => .TS,
+                .HM => .HM,
+            };
+            var chain_arena = std.heap.ArenaAllocator.init(gpa);
+            defer chain_arena.deinit();
+            const rendered_chain = mapDriverChain(chain_arena.allocator(), d.chain) catch &.{};
+            const rendered_related: []ts_diagnostics.Related = mapDriverRelated(chain_arena.allocator(), &program, f, d.related) catch &.{};
+            for (rendered_related) |*info| info.file = diagnostic_paths.display(info.file) catch info.file;
+            const fdiag: ts_diagnostics.Diagnostic = .{
+                .file = if (d.is_global) "" else diagnostic_paths.display(f.path) catch f.path,
+                .line = pos.line,
+                .col = pos.col,
+                .code = code,
+                .code_prefix = prefix,
+                .severity = .err,
+                .message = d.message,
+                .span_len = 0,
+                .chain = rendered_chain,
+                .related = rendered_related,
+            };
+            const formatted = ts_diagnostics.formatDefault(gpa, fdiag) catch continue;
+            defer gpa.free(formatted);
+            if (opts.diagnostic_sink) |sink| {
+                try sink.appendSlice(gpa, formatted);
+                try sink.append(gpa, '\n');
+            } else {
+                std.debug.print("{s}\n", .{formatted});
+            }
+        }
+    }
+
+    if (error_count == 0) {
+        if (!opts.no_cache) {
+            var digests: std.ArrayListUnmanaged(run_check.GraphFileDigest) = .empty;
+            defer digests.deinit(gpa);
+            for (program.files.items) |f| {
+                var check_file = std.Io.Dir.cwd().openFile(io, f.path, .{}) catch continue;
+                check_file.close(io);
+                try digests.append(gpa, .{
+                    .path = f.path,
+                    .sha256_hex = run_check.sha256Hex(f.source),
+                });
+            }
+            if (digests.items.len > 0) {
+                run_check.writeManifest(gpa, io, cache_dir, &cache_key, tsconfig_path, cfg_src, digests.items) catch {};
+            }
+        }
+        return .{
+            .ok = true,
+            .cache_hit = false,
+            .error_count = 0,
+            .files_checked = program.files.items.len,
+        };
+    }
+
+    if (!opts.no_cache) {
+        run_check.invalidateManifest(gpa, io, cache_dir, &cache_key);
+    }
+    return .{
+        .ok = false,
+        .cache_hit = false,
+        .error_count = error_count,
+        .files_checked = program.files.items.len,
+    };
 }
 
 test "tsc_main: TS5042 project mixed with source files diagnostic" {

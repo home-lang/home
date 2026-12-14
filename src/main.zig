@@ -2997,7 +2997,52 @@ fn tryNativePackageRun(args: []const [:0]const u8, target: []const u8, comptime 
     return false;
 }
 
-fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
+fn parseRunCheckFlag(arg: []const u8, cli: *tsc_main.run_check.CliOverrides) bool {
+    if (std.mem.eql(u8, arg, "--check")) {
+        cli.check = true;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--no-check")) {
+        cli.check = false;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--sound") or std.mem.eql(u8, arg, "--home-sound")) {
+        cli.sound = true;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--no-sound") or std.mem.eql(u8, arg, "--no-home-sound")) {
+        cli.sound = false;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--no-check-cache")) {
+        cli.no_cache = true;
+        return true;
+    }
+    return false;
+}
+
+fn maybeTypeCheckRunEntry(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    cli: tsc_main.run_check.CliOverrides,
+    environ: *const std.process.Environ.Map,
+) !void {
+    if (!tsc_main.run_check.isTypeScriptPath(file_path)) return;
+    const cwd = try std.process.currentPathAlloc(g_io, allocator);
+    defer allocator.free(cwd);
+    const entry_abs = try std.fs.path.resolve(allocator, &.{ cwd, file_path });
+    defer allocator.free(entry_abs);
+    const settings = tsc_main.run_check.resolveSettings(allocator, g_io, entry_abs, cli, environ);
+    if (!settings.check) return;
+    const result = try tsc_main.checkEntryGraph(allocator, entry_abs, .{
+        .sound = settings.sound,
+        .no_cache = settings.no_cache,
+        .environ = environ,
+    });
+    if (!result.ok) std.process.exit(1);
+}
+
+fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, environ: *const std.process.Environ.Map) !void {
     if (args.len < 3) {
         if (try tryNativePackageRun(args, "", .RunCommand)) return;
         // No file provided, start REPL
@@ -3014,6 +3059,7 @@ fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
     // was hard-coded to `args[2]`, so `run --bun x` treated `--bun` as the
     // module and failed with "Module not found '--bun'".
     var experimental_stream_iter = false;
+    var check_cli: tsc_main.run_check.CliOverrides = .{};
     var ri: usize = 2;
     while (ri < args.len) : (ri += 1) {
         const a = args[ri];
@@ -3021,6 +3067,7 @@ fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
             experimental_stream_iter = true;
             continue;
         }
+        if (parseRunCheckFlag(a, &check_cli)) continue;
         // A lone `-` is Bun's stdin entrypoint, not a runtime flag.
         if (std.mem.eql(u8, a, "-")) break;
         // Any other leading `--flag`/`-x` is a runtime flag (e.g. --bun,
@@ -3046,6 +3093,7 @@ fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void
         return;
     }
 
+    try maybeTypeCheckRunEntry(allocator, args[ri], check_cli, environ);
     if (comptime build_options.enable_jsc) {
         if (experimental_stream_iter) {
             home_rt.jsc.ModuleLoader.HardcodedModule.setStreamIterEnabled(true);
@@ -6011,7 +6059,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, command, "run")) return runCliCommand(allocator, args);
+    if (std.mem.eql(u8, command, "run")) return runCliCommand(allocator, args, init.environ_map);
 
     if (std.mem.eql(u8, command, "build")) {
         if (!buildForcesHomeCompiler(args[2..])) {
@@ -6298,7 +6346,7 @@ pub fn main(init: std.process.Init) !void {
             try forwarded.appendSlice(allocator, &.{ args[0], "run" });
             try forwarded.appendSlice(allocator, args[1..run_index]);
             try forwarded.appendSlice(allocator, args[run_index + 1 ..]);
-            return runCliCommand(allocator, forwarded.items);
+            return runCliCommand(allocator, forwarded.items, init.environ_map);
         }
     }
 
@@ -6349,6 +6397,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (has_file and (native_vm or std.mem.startsWith(u8, command, "-") or looksLikeRunnableFile(command))) {
             var experimental_stream_iter = false;
+            var check_cli: tsc_main.run_check.CliOverrides = .{};
             var positional_only = false;
             var i: usize = 1;
             while (i < args.len) : (i += 1) {
@@ -6361,12 +6410,14 @@ pub fn main(init: std.process.Init) !void {
                     experimental_stream_iter = true;
                     continue;
                 }
+                if (!positional_only and parseRunCheckFlag(a, &check_cli)) continue;
                 if (!positional_only and runtimeFlagConsumesNext(a)) {
                     if (i + 1 < args.len) i += 1;
                     continue;
                 }
                 if (!positional_only and a.len > 0 and a[0] == '-') continue;
                 if (looksLikeRunnableFile(a) or native_vm) {
+                    try maybeTypeCheckRunEntry(allocator, a, check_cli, init.environ_map);
                     if (comptime build_options.enable_jsc) {
                         if (experimental_stream_iter) {
                             home_rt.jsc.ModuleLoader.HardcodedModule.setStreamIterEnabled(true);
