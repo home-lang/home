@@ -74,7 +74,7 @@ fn moduleIdFromPath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 
     // Resolve `.` and `..` first. An import writes `../mm/buddy.home`, and the
     // same module reached from two directories must yield the same prefix or
     // the caller and the definition disagree about the symbol's name.
-    var parts: std.ArrayList([]const u8) = .{ .items = &[_][]const u8{}, .capacity = 0, .pointer_stability = .{} };
+    var parts: std.ArrayList([]const u8) = .empty;
     defer parts.deinit(allocator);
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| {
@@ -719,12 +719,12 @@ pub const HomeKernelCodegen = struct {
         result.allocator = allocator;
         result.symbol_table = symbol_table;
         result.module_resolver = module_resolver;
-        result.output = .{ .items = &[_]u8{}, .capacity = 0, .pointer_stability = .{} };
+        result.output = .empty;
         result.kernel_opts = kernel_codegen.KernelCodegenOptions{};
         result.arch = .x86_64;
         result.locals = std.StringHashMap(i32).init(allocator);
         result.stack_offset = -8; // Start at -8 from %rbp (first local variable)
-        result.string_literals = .{ .items = &[_]StringLiteral{}, .capacity = 0, .pointer_stability = .{} };
+        result.string_literals = .empty;
         result.next_label = 0;
         result.current_fn = "";
         result.loop_break = "";
@@ -736,7 +736,7 @@ pub const HomeKernelCodegen = struct {
         result.globals = std.StringHashMap(i64).init(allocator);
         result.at_top_level = true;
         result.global_vars = std.StringHashMap(GlobalVar).init(allocator);
-        result.global_order = .{ .items = &[_][]const u8{}, .capacity = 0, .pointer_stability = .{} };
+        result.global_order = .empty;
         result.assigned_names = std.StringHashMap(void).init(allocator);
         result.local_types = std.StringHashMap([]const u8).init(allocator);
         result.structs = std.StringHashMap(StructInfo).init(allocator);
@@ -749,7 +749,7 @@ pub const HomeKernelCodegen = struct {
         result.module_aliases = std.StringHashMap([]const u8).init(allocator);
         result.extern_fns = std.StringHashMap(void).init(allocator);
         result.type_aliases = std.StringHashMap([]const u8).init(allocator);
-        result.pending_structs = .{ .items = &[_]PendingStruct{}, .capacity = 0, .pointer_stability = .{} };
+        result.pending_structs = .empty;
         result.pointer_type_names = std.StringHashMap([]const u8).init(allocator);
         result.sret_slot = 0;
         result.current_return_type = "";
@@ -4684,7 +4684,7 @@ pub const HomeKernelCodegen = struct {
                 const BodyLabel = struct { label: []const u8, clause_idx: usize };
                 // Unmanaged ArrayList: this Zig version takes the allocator
                 // per call rather than storing it.
-                var bodies: std.ArrayList(BodyLabel) = .{ .items = &[_]BodyLabel{}, .capacity = 0, .pointer_stability = .{} };
+                var bodies: std.ArrayList(BodyLabel) = .empty;
                 defer {
                     for (bodies.items) |b| self.allocator.free(b.label);
                     bodies.deinit(self.allocator);
@@ -5636,7 +5636,7 @@ pub const HomeKernelCodegen = struct {
     ) !void {
         // Build the full symbol name for FFI
         // e.g., "serial.init" becomes "basics_os_serial_init"
-        var ffi_name: std.ArrayList(u8) = .{ .items = &[_]u8{}, .capacity = 0, .pointer_stability = .{} };
+        var ffi_name: std.ArrayList(u8) = .empty;
         defer ffi_name.deinit(self.allocator);
 
         // Convert module path to C-compatible name

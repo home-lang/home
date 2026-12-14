@@ -3220,6 +3220,10 @@ fn failBuildCliParse(parse_error: BuildCliParseError) noreturn {
             "error: unsupported sourcemap mode '{s}' (expected external, inline, linked, or none)\n",
             .{parse_error.argument.?},
         ),
+        .unsupported_emit => std.debug.print(
+            "error: unsupported emit mode '{s}' (expected exe or obj)\n",
+            .{parse_error.argument.?},
+        ),
         .output_path_conflicts_with_outdir => std.debug.print(
             "error: '--outfile' and '--outdir' cannot be used together\n",
             .{},
@@ -3470,34 +3474,39 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         std.debug.print("\n{s}Success:{s} Generated kernel assembly: {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
         std.debug.print("{s}Info:{s} Assemble with: as -o {s}.o {s}\n", .{ Color.Blue.code(), Color.Reset.code(), out_path[0 .. out_path.len - 2], out_path });
     } else {
-        // Normal mode: generate executable
-        const out_path = options.output_path orelse blk: {
-            if (std.mem.endsWith(u8, file_path, ".home")) {
-                break :blk file_path[0 .. file_path.len - 5];
-            } else if (std.mem.endsWith(u8, file_path, ".hm")) {
-                break :blk file_path[0 .. file_path.len - 3];
-            }
-            // Warn if the input file doesn't have a recognized extension.
-            if (!std.mem.endsWith(u8, file_path, ".home") and
-                !std.mem.endsWith(u8, file_path, ".hm"))
-            {
+        // Normal mode: generate executable or relocatable object (--emit=obj)
+        var owned_default_out: ?[]u8 = null;
+        defer if (owned_default_out) |p| allocator.free(p);
+        const out_path: []const u8 = options.output_path orelse blk: {
+            const stem: []const u8 = if (std.mem.endsWith(u8, file_path, ".home"))
+                file_path[0 .. file_path.len - 5]
+            else if (std.mem.endsWith(u8, file_path, ".hm"))
+                file_path[0 .. file_path.len - 3]
+            else blk2: {
                 std.debug.print("{s}Warning:{s} input file '{s}' does not have a .home or .hm extension\n", .{
                     Color.Yellow.code(), Color.Reset.code(), file_path,
                 });
+                break :blk2 if (options.emit == .obj) @as([]const u8, "a") else @as([]const u8, "a.out");
+            };
+            if (options.emit == .obj) {
+                owned_default_out = try std.fmt.allocPrint(allocator, "{s}.o", .{stem});
+                break :blk owned_default_out.?;
             }
-            break :blk "a.out";
+            break :blk stem;
         };
 
-        if (inc_compiler) |*ic| {
-            if (try restoreCachedExecutable(allocator, ic, file_path, source, out_path)) {
-                std.debug.print("{s}Cache Hit:{s} Restored byte-identical executable {s}\n", .{
-                    Color.Green.code(),
-                    Color.Reset.code(),
-                    out_path,
-                });
-                return;
+        if (options.emit == .exe) {
+            if (inc_compiler) |*ic| {
+                if (try restoreCachedExecutable(allocator, ic, file_path, source, out_path)) {
+                    std.debug.print("{s}Cache Hit:{s} Restored byte-identical executable {s}\n", .{
+                        Color.Green.code(),
+                        Color.Reset.code(),
+                        out_path,
+                    });
+                    return;
+                }
+                std.debug.print("{s}Cache Miss:{s} Recompiling module\n", .{ Color.Yellow.code(), Color.Reset.code() });
             }
-            std.debug.print("{s}Cache Miss:{s} Recompiling module\n", .{ Color.Yellow.code(), Color.Reset.code() });
         }
 
         // Pick backend by host arch. The aarch64 path implements Path B-lite
@@ -3516,12 +3525,21 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
             codegen.comptime_store = &comptime_store;
             try codegen.setSourceRoot(file_path);
 
-            codegen.writeExecutable(out_path) catch |err| {
+            const write_res = if (options.emit == .obj)
+                codegen.writeObject(out_path)
+            else
+                codegen.writeExecutable(out_path);
+            write_res catch |err| {
                 if (codegen.io) |cio| {
                     Io.Dir.cwd().deleteFile(cio, out_path) catch {};
                 }
                 return err;
             };
+
+            if (options.emit == .obj) {
+                std.debug.print("\n{s}Success:{s} Built relocatable object {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
+                return;
+            }
 
             // Apple Silicon refuses to execute unsigned arm64 binaries.
             // An ad-hoc signature (`codesign --sign - <path>`) is enough
@@ -3567,7 +3585,11 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         // Set source root for import resolution
         try codegen.setSourceRoot(file_path);
 
-        codegen.writeExecutable(out_path) catch |err| {
+        const x64_write_res = if (options.emit == .obj)
+            codegen.writeObject(out_path)
+        else
+            codegen.writeExecutable(out_path);
+        x64_write_res catch |err| {
             // Remove partial binary so a failed build doesn't leave a
             // corrupt executable on disk that could be accidentally run.
             if (codegen.io) |cio| {
@@ -3575,6 +3597,11 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
             }
             return err;
         };
+
+        if (options.emit == .obj) {
+            std.debug.print("\n{s}Success:{s} Built relocatable object {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
+            return;
+        }
 
         std.debug.print("\n{s}Success:{s} Built native executable {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
         std.debug.print("{s}Info:{s} Run with: ./{s}\n", .{ Color.Blue.code(), Color.Reset.code(), out_path });

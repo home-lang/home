@@ -1,6 +1,11 @@
 const std = @import("std");
 const codegen = @import("codegen");
 
+pub const EmitMode = enum {
+    exe,
+    obj,
+};
+
 pub const Options = struct {
     entrypoint: []const u8,
     output_path: ?[]const u8 = null,
@@ -8,6 +13,7 @@ pub const Options = struct {
     target: ?[]const u8 = null,
     format: []const u8 = "esm",
     sourcemap: ?[]const u8 = null,
+    emit: EmitMode = .exe,
     kernel_mode: bool = false,
     compile: bool = false,
     bytecode: bool = false,
@@ -24,6 +30,7 @@ pub const ErrorKind = enum {
     unsupported_target,
     unsupported_kernel_target,
     unsupported_sourcemap,
+    unsupported_emit,
     output_path_conflicts_with_outdir,
     bytecode_requires_compile,
 };
@@ -60,6 +67,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     var target: ?[]const u8 = null;
     var format: []const u8 = "esm";
     var sourcemap: ?[]const u8 = null;
+    var emit_raw: ?[]const u8 = null;
     var kernel_mode = false;
     var compile = false;
     var bytecode = false;
@@ -119,6 +127,15 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
             const value = arg["--sourcemap=".len..];
             if (value.len == 0) return .{ .err = .{ .kind = .empty_value, .argument = "--sourcemap" } };
             sourcemap = value;
+        } else if (std.mem.eql(u8, arg, "--emit")) {
+            if (i + 1 >= args.len) return .{ .err = .{ .kind = .missing_value, .argument = arg } };
+            i += 1;
+            if (args[i].len == 0) return .{ .err = .{ .kind = .empty_value, .argument = arg } };
+            emit_raw = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--emit=")) {
+            const value = arg["--emit=".len..];
+            if (value.len == 0) return .{ .err = .{ .kind = .empty_value, .argument = "--emit" } };
+            emit_raw = value;
         } else if (arg.len > 0 and arg[0] == '-') {
             return .{ .err = .{ .kind = .unknown_option, .argument = arg } };
         } else if (entrypoint != null) {
@@ -153,6 +170,16 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
             return .{ .err = .{ .kind = .unsupported_sourcemap, .argument = value } };
         }
     }
+    var emit: EmitMode = .exe;
+    if (emit_raw) |value| {
+        if (std.mem.eql(u8, value, "exe")) {
+            emit = .exe;
+        } else if (std.mem.eql(u8, value, "obj") or std.mem.eql(u8, value, "object")) {
+            emit = .obj;
+        } else {
+            return .{ .err = .{ .kind = .unsupported_emit, .argument = value } };
+        }
+    }
     if (output_path != null and outdir != null) return .{ .err = .{ .kind = .output_path_conflicts_with_outdir } };
     if (bytecode and !compile) return .{ .err = .{ .kind = .bytecode_requires_compile, .argument = "--bytecode" } };
 
@@ -163,6 +190,7 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
         .target = target,
         .format = format,
         .sourcemap = sourcemap,
+        .emit = emit,
         .kernel_mode = kernel_mode,
         .compile = compile,
         .bytecode = bytecode,
@@ -262,4 +290,27 @@ test "build type errors are fatal unless explicitly allowed" {
     var permissive = strict;
     permissive.allow_type_errors = true;
     try std.testing.expectEqual(TypeCheckOutcome.continue_by_request, typeCheckOutcome(permissive, false));
+}
+
+test "build options support --emit=obj and reject invalid emit modes" {
+    const obj_eq = [_][:0]const u8{ "app.home", "--emit=obj", "-o", "app.o" };
+    const opts1 = switch (parse(&obj_eq)) {
+        .ok => |v| v,
+        .err => return error.ExpectedBuildOptions,
+    };
+    try std.testing.expectEqual(EmitMode.obj, opts1.emit);
+    try std.testing.expectEqualStrings("app.o", opts1.output_path.?);
+
+    const obj_sep = [_][:0]const u8{ "app.home", "--emit", "obj" };
+    const opts2 = switch (parse(&obj_sep)) {
+        .ok => |v| v,
+        .err => return error.ExpectedBuildOptions,
+    };
+    try std.testing.expectEqual(EmitMode.obj, opts2.emit);
+
+    const bad = [_][:0]const u8{ "app.home", "--emit=wat" };
+    switch (parse(&bad)) {
+        .err => |e| try std.testing.expectEqual(ErrorKind.unsupported_emit, e.kind),
+        .ok => return error.ExpectedBuildParseError,
+    }
 }

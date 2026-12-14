@@ -1,7 +1,10 @@
 const std = @import("std");
 const Io = std.Io;
+const dwarf = @import("dwarf.zig");
 
-/// ELF64 file format writer
+/// ELF64 file format writer supporting:
+/// - PIE executables (`ET_DYN`, ASLR-compatible, with `.symtab` and DWARF v4 sections)
+/// - Relocatable object files (`ET_REL` for `--emit=obj`, linkable with `cc`/`ld`)
 pub const ElfWriter = struct {
     allocator: std.mem.Allocator,
     code: []const u8,
@@ -9,19 +12,35 @@ pub const ElfWriter = struct {
     entry_point: u64,
     io: ?Io = null,
     target_arch: Arch = .x86_64,
+    /// Exported function symbols for `.symtab` and DWARF `.debug_info`.
+    symbols: []const dwarf.FuncSymbol = &.{},
+    /// Source-line mappings for DWARF v4 `.debug_line`.
+    line_entries: []const dwarf.LineEntry = &.{},
+    source_file: []const u8 = "main.home",
+    comp_dir: []const u8 = ".",
 
     pub const Arch = enum { x86_64, aarch64 };
 
-    // ELF e_machine constants
+    const ET_REL: u16 = 1;
+    const ET_DYN: u16 = 3;
     const EM_X86_64: u16 = 0x3E;
     const EM_AARCH64: u16 = 0xB7;
+
+    const SHT_NULL: u32 = 0;
+    const SHT_PROGBITS: u32 = 1;
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_STRTAB: u32 = 3;
+
+    const SHF_WRITE: u64 = 1;
+    const SHF_ALLOC: u64 = 2;
+    const SHF_EXECINSTR: u64 = 4;
 
     pub fn init(allocator: std.mem.Allocator, code: []const u8, data: []const u8) ElfWriter {
         return .{
             .allocator = allocator,
             .code = code,
             .data = data,
-            .entry_point = 0x401000,
+            .entry_point = 0x1000,
         };
     }
 
@@ -30,133 +49,291 @@ pub const ElfWriter = struct {
             .allocator = allocator,
             .code = code,
             .data = data,
-            .entry_point = 0x401000,
+            .entry_point = 0x1000,
             .target_arch = .aarch64,
         };
     }
 
+    fn machineCode(self: *const ElfWriter) u16 {
+        return switch (self.target_arch) {
+            .x86_64 => EM_X86_64,
+            .aarch64 => EM_AARCH64,
+        };
+    }
+
+    /// Write a PIE (`ET_DYN`) ELF64 executable with `.symtab` and DWARF v4 debug sections.
     pub fn write(self: *ElfWriter, path: []const u8) !void {
         const io_val = self.io orelse return error.FileSystemAccessDenied;
+        const page_size: u64 = 0x1000;
+
+        // Normalize legacy 0x401000 entry points to PIE relative vaddr 0x1000 + offset.
+        const pie_entry: u64 = if (self.entry_point >= 0x401000)
+            0x1000 + (self.entry_point - 0x401000)
+        else
+            self.entry_point;
+
+        const min_inst_len: u8 = if (self.target_arch == .aarch64) 4 else 1;
+        var dwarf_secs = try dwarf.emitDwarfV4(
+            self.allocator,
+            self.source_file,
+            self.comp_dir,
+            page_size,
+            self.code.len,
+            min_inst_len,
+            self.line_entries,
+            self.symbols,
+        );
+        defer dwarf_secs.deinit(self.allocator);
+
+        // Build .strtab and .symtab
+        var strtab = std.ArrayList(u8).empty;
+        defer strtab.deinit(self.allocator);
+        try strtab.append(self.allocator, 0);
+
+        var symtab = std.ArrayList(u8).empty;
+        defer symtab.deinit(self.allocator);
+        try symtab.appendNTimes(self.allocator, 0, 24); // STN_UNDEF
+
+        for (self.symbols) |sym| {
+            const name_off: u32 = @intCast(strtab.items.len);
+            try strtab.appendSlice(self.allocator, sym.name);
+            try strtab.append(self.allocator, 0);
+            try appendElf64Sym(&symtab, self.allocator, name_off, (1 << 4) | 2, 1, page_size + sym.code_offset, sym.code_size);
+        }
+
+        const shstrtab = "\x00.text\x00.data\x00.debug_line\x00.debug_abbrev\x00.debug_info\x00.symtab\x00.strtab\x00.shstrtab\x00";
+
+        // Layout:
+        //   [0x0000] ELF64 header (64B) + 2 PT_LOAD phdrs (112B)
+        //   [0x1000] .text (code) + padding + .data
+        const data_file_off: u64 = page_size + std.mem.alignForward(u64, self.code.len, 16);
+        const load_end: u64 = data_file_off + self.data.len;
+        const load_filesz: u64 = std.mem.alignForward(u64, load_end - page_size, page_size);
+
+        const dbg_line_off: u64 = page_size + load_filesz;
+        const dbg_abbrev_off: u64 = dbg_line_off + dwarf_secs.debug_line.len;
+        const dbg_info_off: u64 = dbg_abbrev_off + dwarf_secs.debug_abbrev.len;
+        const symtab_off: u64 = std.mem.alignForward(u64, dbg_info_off + dwarf_secs.debug_info.len, 8);
+        const strtab_off: u64 = symtab_off + symtab.items.len;
+        const shstrtab_off: u64 = strtab_off + strtab.items.len;
+        const shdr_off: u64 = std.mem.alignForward(u64, shstrtab_off + shstrtab.len, 8);
 
         const file = try Io.Dir.cwd().createFile(io_val, path, .{});
         defer file.close(io_val);
 
-        try self.writeElfHeader(io_val, file);
-        try self.writeProgramHeader(io_val, file);
+        // ELF64 header (e_type = ET_DYN for PIE)
+        var ehdr: [64]u8 = @splat(0);
+        ehdr[0] = 0x7F;
+        ehdr[1] = 'E';
+        ehdr[2] = 'L';
+        ehdr[3] = 'F';
+        ehdr[4] = 2; // 64-bit
+        ehdr[5] = 1; // little-endian
+        ehdr[6] = 1; // EV_CURRENT
+        std.mem.writeInt(u16, ehdr[16..18], ET_DYN, .little);
+        std.mem.writeInt(u16, ehdr[18..20], self.machineCode(), .little);
+        std.mem.writeInt(u32, ehdr[20..24], 1, .little);
+        std.mem.writeInt(u64, ehdr[24..32], pie_entry, .little);
+        std.mem.writeInt(u64, ehdr[32..40], 64, .little); // e_phoff
+        std.mem.writeInt(u64, ehdr[40..48], shdr_off, .little); // e_shoff
+        std.mem.writeInt(u16, ehdr[52..54], 64, .little); // e_ehsize
+        std.mem.writeInt(u16, ehdr[54..56], 56, .little); // e_phentsize
+        std.mem.writeInt(u16, ehdr[56..58], 2, .little); // e_phnum
+        std.mem.writeInt(u16, ehdr[58..60], 64, .little); // e_shentsize
+        std.mem.writeInt(u16, ehdr[60..62], 9, .little); // e_shnum
+        std.mem.writeInt(u16, ehdr[62..64], 8, .little); // e_shstrndx (.shstrtab)
+        try file.writePositionalAll(io_val, &ehdr, 0);
 
-        // Write code at page boundary.
-        try file.writePositionalAll(io_val, self.code, 0x1000);
+        // Program header 0: PT_LOAD for ELF headers at vaddr 0x0 (RO)
+        var ph0: [56]u8 = @splat(0);
+        std.mem.writeInt(u32, ph0[0..4], 1, .little); // PT_LOAD
+        std.mem.writeInt(u32, ph0[4..8], 4, .little); // PF_R
+        std.mem.writeInt(u64, ph0[8..16], 0, .little); // p_offset
+        std.mem.writeInt(u64, ph0[16..24], 0, .little); // p_vaddr
+        std.mem.writeInt(u64, ph0[24..32], 0, .little); // p_paddr
+        std.mem.writeInt(u64, ph0[32..40], 176, .little); // p_filesz
+        std.mem.writeInt(u64, ph0[40..48], 176, .little); // p_memsz
+        std.mem.writeInt(u64, ph0[48..56], page_size, .little);
+        try file.writePositionalAll(io_val, &ph0, 64);
 
-        // Write data section immediately after code so string
-        // literals and static data are accessible at runtime.
+        // Program header 1: PT_LOAD for code + data at vaddr 0x1000 (RWX)
+        var ph1: [56]u8 = @splat(0);
+        std.mem.writeInt(u32, ph1[0..4], 1, .little); // PT_LOAD
+        std.mem.writeInt(u32, ph1[4..8], if (self.data.len > 0) 7 else 5, .little);
+        std.mem.writeInt(u64, ph1[8..16], page_size, .little);
+        std.mem.writeInt(u64, ph1[16..24], page_size, .little);
+        std.mem.writeInt(u64, ph1[24..32], page_size, .little);
+        std.mem.writeInt(u64, ph1[32..40], load_filesz, .little);
+        std.mem.writeInt(u64, ph1[40..48], load_filesz, .little);
+        std.mem.writeInt(u64, ph1[48..56], page_size, .little);
+        try file.writePositionalAll(io_val, &ph1, 120);
+
+        // Write .text, .data, DWARF, .symtab, .strtab, .shstrtab
+        try file.writePositionalAll(io_val, self.code, page_size);
         if (self.data.len > 0) {
-            const data_offset = 0x1000 + std.mem.alignForward(u64, self.code.len, 0x10);
-            try file.writePositionalAll(io_val, self.data, data_offset);
+            try file.writePositionalAll(io_val, self.data, data_file_off);
+        }
+        try file.writePositionalAll(io_val, dwarf_secs.debug_line, dbg_line_off);
+        try file.writePositionalAll(io_val, dwarf_secs.debug_abbrev, dbg_abbrev_off);
+        try file.writePositionalAll(io_val, dwarf_secs.debug_info, dbg_info_off);
+        try file.writePositionalAll(io_val, symtab.items, symtab_off);
+        try file.writePositionalAll(io_val, strtab.items, strtab_off);
+        try file.writePositionalAll(io_val, shstrtab, shstrtab_off);
+
+        // Section headers (9 entries)
+        const shdrs = [9][64]u8{
+            makeShdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0),
+            makeShdr(1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, page_size, page_size, self.code.len, 0, 0, 16, 0), // .text
+            makeShdr(7, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data_file_off, data_file_off, self.data.len, 0, 0, 8, 0), // .data
+            makeShdr(13, SHT_PROGBITS, 0, 0, dbg_line_off, dwarf_secs.debug_line.len, 0, 0, 1, 0), // .debug_line
+            makeShdr(25, SHT_PROGBITS, 0, 0, dbg_abbrev_off, dwarf_secs.debug_abbrev.len, 0, 0, 1, 0), // .debug_abbrev
+            makeShdr(39, SHT_PROGBITS, 0, 0, dbg_info_off, dwarf_secs.debug_info.len, 0, 0, 1, 0), // .debug_info
+            makeShdr(51, SHT_SYMTAB, 0, 0, symtab_off, symtab.items.len, 7, 1, 8, 24), // .symtab
+            makeShdr(59, SHT_STRTAB, 0, 0, strtab_off, strtab.items.len, 0, 0, 1, 0), // .strtab
+            makeShdr(67, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab.len, 0, 0, 1, 0), // .shstrtab
+        };
+        var pos = shdr_off;
+        for (&shdrs) |*sh| {
+            try file.writePositionalAll(io_val, sh, pos);
+            pos += 64;
         }
 
         try file.setPermissions(io_val, Io.File.Permissions.fromMode(0o755));
     }
 
-    fn writeElfHeader(self: *ElfWriter, io_val: Io, file: Io.File) !void {
-        var header: [64]u8 = undefined;
-        @memset(&header, 0);
+    /// Write a relocatable ELF64 object file (`ET_REL`) linkable with `cc` / `ld`.
+    pub fn writeObject(self: *ElfWriter, path: []const u8) !void {
+        const io_val = self.io orelse return error.FileSystemAccessDenied;
+        const min_inst_len: u8 = if (self.target_arch == .aarch64) 4 else 1;
 
-        // ELF magic number
-        header[0] = 0x7F;
-        header[1] = 'E';
-        header[2] = 'L';
-        header[3] = 'F';
+        var dwarf_secs = try dwarf.emitDwarfV4(
+            self.allocator,
+            self.source_file,
+            self.comp_dir,
+            0,
+            self.code.len,
+            min_inst_len,
+            self.line_entries,
+            self.symbols,
+        );
+        defer dwarf_secs.deinit(self.allocator);
 
-        // 64-bit, little-endian, current version
-        header[4] = 2; // 64-bit
-        header[5] = 1; // Little endian
-        header[6] = 1; // Current ELF version
-        header[7] = 0; // System V ABI
+        var strtab = std.ArrayList(u8).empty;
+        defer strtab.deinit(self.allocator);
+        try strtab.append(self.allocator, 0);
 
-        // e_type: ET_EXEC (executable file)
-        std.mem.writeInt(u16, header[16..18], 2, .little);
+        var symtab = std.ArrayList(u8).empty;
+        defer symtab.deinit(self.allocator);
+        try symtab.appendNTimes(self.allocator, 0, 24); // STN_UNDEF
 
-        // e_machine — branched on target arch.
-        const e_machine: u16 = switch (self.target_arch) {
-            .x86_64 => EM_X86_64,
-            .aarch64 => EM_AARCH64,
+        for (self.symbols) |sym| {
+            const name_off: u32 = @intCast(strtab.items.len);
+            try strtab.appendSlice(self.allocator, sym.name);
+            try strtab.append(self.allocator, 0);
+            try appendElf64Sym(&symtab, self.allocator, name_off, (1 << 4) | 2, 1, sym.code_offset, sym.code_size);
+        }
+
+        const shstrtab = "\x00.text\x00.data\x00.debug_line\x00.debug_abbrev\x00.debug_info\x00.symtab\x00.strtab\x00.shstrtab\x00";
+
+        const text_off: u64 = 64;
+        const data_off: u64 = std.mem.alignForward(u64, text_off + self.code.len, 8);
+        const dbg_line_off: u64 = data_off + self.data.len;
+        const dbg_abbrev_off: u64 = dbg_line_off + dwarf_secs.debug_line.len;
+        const dbg_info_off: u64 = dbg_abbrev_off + dwarf_secs.debug_abbrev.len;
+        const symtab_off: u64 = std.mem.alignForward(u64, dbg_info_off + dwarf_secs.debug_info.len, 8);
+        const strtab_off: u64 = symtab_off + symtab.items.len;
+        const shstrtab_off: u64 = strtab_off + strtab.items.len;
+        const shdr_off: u64 = std.mem.alignForward(u64, shstrtab_off + shstrtab.len, 8);
+
+        const file = try Io.Dir.cwd().createFile(io_val, path, .{});
+        defer file.close(io_val);
+
+        var ehdr: [64]u8 = @splat(0);
+        ehdr[0] = 0x7F;
+        ehdr[1] = 'E';
+        ehdr[2] = 'L';
+        ehdr[3] = 'F';
+        ehdr[4] = 2;
+        ehdr[5] = 1;
+        ehdr[6] = 1;
+        std.mem.writeInt(u16, ehdr[16..18], ET_REL, .little);
+        std.mem.writeInt(u16, ehdr[18..20], self.machineCode(), .little);
+        std.mem.writeInt(u32, ehdr[20..24], 1, .little);
+        std.mem.writeInt(u64, ehdr[40..48], shdr_off, .little);
+        std.mem.writeInt(u16, ehdr[52..54], 64, .little);
+        std.mem.writeInt(u16, ehdr[58..60], 64, .little);
+        std.mem.writeInt(u16, ehdr[60..62], 9, .little);
+        std.mem.writeInt(u16, ehdr[62..64], 8, .little);
+        try file.writePositionalAll(io_val, &ehdr, 0);
+
+        try file.writePositionalAll(io_val, self.code, text_off);
+        if (self.data.len > 0) try file.writePositionalAll(io_val, self.data, data_off);
+        try file.writePositionalAll(io_val, dwarf_secs.debug_line, dbg_line_off);
+        try file.writePositionalAll(io_val, dwarf_secs.debug_abbrev, dbg_abbrev_off);
+        try file.writePositionalAll(io_val, dwarf_secs.debug_info, dbg_info_off);
+        try file.writePositionalAll(io_val, symtab.items, symtab_off);
+        try file.writePositionalAll(io_val, strtab.items, strtab_off);
+        try file.writePositionalAll(io_val, shstrtab, shstrtab_off);
+
+        const shdrs = [9][64]u8{
+            makeShdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0),
+            makeShdr(1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, text_off, self.code.len, 0, 0, 16, 0),
+            makeShdr(7, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, data_off, self.data.len, 0, 0, 8, 0),
+            makeShdr(13, SHT_PROGBITS, 0, 0, dbg_line_off, dwarf_secs.debug_line.len, 0, 0, 1, 0),
+            makeShdr(25, SHT_PROGBITS, 0, 0, dbg_abbrev_off, dwarf_secs.debug_abbrev.len, 0, 0, 1, 0),
+            makeShdr(39, SHT_PROGBITS, 0, 0, dbg_info_off, dwarf_secs.debug_info.len, 0, 0, 1, 0),
+            makeShdr(51, SHT_SYMTAB, 0, 0, symtab_off, symtab.items.len, 7, 1, 8, 24),
+            makeShdr(59, SHT_STRTAB, 0, 0, strtab_off, strtab.items.len, 0, 0, 1, 0),
+            makeShdr(67, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab.len, 0, 0, 1, 0),
         };
-        std.mem.writeInt(u16, header[18..20], e_machine, .little);
-
-        // e_version: EV_CURRENT
-        std.mem.writeInt(u32, header[20..24], 1, .little);
-
-        // e_entry: entry point address
-        std.mem.writeInt(u64, header[24..32], self.entry_point, .little);
-
-        // e_phoff: program header offset
-        std.mem.writeInt(u64, header[32..40], 64, .little); // Right after ELF header
-
-        // e_shoff: section header offset (0 = none)
-        std.mem.writeInt(u64, header[40..48], 0, .little);
-
-        // e_flags: processor-specific flags
-        std.mem.writeInt(u32, header[48..52], 0, .little);
-
-        // e_ehsize: ELF header size
-        std.mem.writeInt(u16, header[52..54], 64, .little);
-
-        // e_phentsize: program header entry size
-        std.mem.writeInt(u16, header[54..56], 56, .little);
-
-        // e_phnum: number of program header entries
-        std.mem.writeInt(u16, header[56..58], 1, .little);
-
-        // e_shentsize: section header entry size
-        std.mem.writeInt(u16, header[58..60], 0, .little);
-
-        // e_shnum: number of section header entries
-        std.mem.writeInt(u16, header[60..62], 0, .little);
-
-        // e_shstrndx: section header string table index
-        std.mem.writeInt(u16, header[62..64], 0, .little);
-
-        try file.writeStreamingAll(io_val, &header);
+        var pos = shdr_off;
+        for (&shdrs) |*sh| {
+            try file.writePositionalAll(io_val, sh, pos);
+            pos += 64;
+        }
     }
 
-    fn writeProgramHeader(self: *ElfWriter, io_val: Io, file: Io.File) !void {
-        var header: [56]u8 = undefined;
-        @memset(&header, 0);
+    fn appendElf64Sym(
+        buf: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+        name_off: u32,
+        info: u8,
+        shndx: u16,
+        value: u64,
+        size: u64,
+    ) !void {
+        var entry: [24]u8 = @splat(0);
+        std.mem.writeInt(u32, entry[0..4], name_off, .little);
+        entry[4] = info;
+        std.mem.writeInt(u16, entry[6..8], shndx, .little);
+        std.mem.writeInt(u64, entry[8..16], value, .little);
+        std.mem.writeInt(u64, entry[16..24], size, .little);
+        try buf.appendSlice(allocator, &entry);
+    }
 
-        // Use the actual code size rounded up to a page so the loader
-        // maps the full code section — not just the first 4 KB.
-        const page_size: u64 = 0x1000;
-        // Total loadable bytes = code + padding + data, page-aligned.
-        const data_padded = if (self.data.len > 0)
-            std.mem.alignForward(u64, self.code.len, 16) - self.code.len + self.data.len
-        else
-            0;
-        const code_size_aligned = std.mem.alignForward(u64, self.code.len + data_padded, page_size);
-
-        // p_type: PT_LOAD (loadable segment)
-        std.mem.writeInt(u32, header[0..4], 1, .little);
-
-        // p_flags: PF_X | PF_R (executable + readable)
-        std.mem.writeInt(u32, header[4..8], 5, .little);
-
-        // p_offset: segment file offset
-        std.mem.writeInt(u64, header[8..16], page_size, .little);
-
-        // p_vaddr: virtual address
-        std.mem.writeInt(u64, header[16..24], 0x401000, .little);
-
-        // p_paddr: physical address (same as virtual for most cases)
-        std.mem.writeInt(u64, header[24..32], 0x401000, .little);
-
-        // p_filesz: segment size in file (actual code, page-aligned)
-        std.mem.writeInt(u64, header[32..40], code_size_aligned, .little);
-
-        // p_memsz: segment size in memory
-        std.mem.writeInt(u64, header[40..48], code_size_aligned, .little);
-
-        // p_align: segment alignment
-        std.mem.writeInt(u64, header[48..56], page_size, .little);
-
-        try file.writeStreamingAll(io_val, &header);
+    fn makeShdr(
+        name: u32,
+        sh_type: u32,
+        flags: u64,
+        addr: u64,
+        offset: u64,
+        size: u64,
+        link: u32,
+        info: u32,
+        addralign: u64,
+        entsize: u64,
+    ) [64]u8 {
+        var sh: [64]u8 = @splat(0);
+        std.mem.writeInt(u32, sh[0..4], name, .little);
+        std.mem.writeInt(u32, sh[4..8], sh_type, .little);
+        std.mem.writeInt(u64, sh[8..16], flags, .little);
+        std.mem.writeInt(u64, sh[16..24], addr, .little);
+        std.mem.writeInt(u64, sh[24..32], offset, .little);
+        std.mem.writeInt(u64, sh[32..40], size, .little);
+        std.mem.writeInt(u32, sh[40..44], link, .little);
+        std.mem.writeInt(u32, sh[44..48], info, .little);
+        std.mem.writeInt(u64, sh[48..56], addralign, .little);
+        std.mem.writeInt(u64, sh[56..64], entsize, .little);
+        return sh;
     }
 };

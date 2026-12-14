@@ -1295,3 +1295,271 @@ test "regalloc #801: NativeCodegen adopts LinearScanAllocator for callee-saved x
     try testing.expectEqual(slot0, slot6);
     try testing.expect(codegen.NativeCodegen.calleeSavedRegForSlot(slot0) != null);
 }
+
+test "format #796: ELF64 and Mach-O x86_64 emit PIE (ET_DYN / MH_PIE), symbols, and DWARF v4" {
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const code = [_]u8{ 0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x5D, 0xC3 };
+    const syms = [_]codegen.dwarf.FuncSymbol{
+        .{ .name = "main", .code_offset = 0, .code_size = code.len, .decl_line = 1 },
+    };
+    const lines = [_]codegen.dwarf.LineEntry{
+        .{ .address_offset = 0, .line = 1 },
+        .{ .address_offset = 4, .line = 2 },
+    };
+
+    // 1. ELF64 x86_64 PIE executable (e_type == ET_DYN == 3) + DWARF sections
+    const elf_path = "/tmp/home_796_pie_x64.elf";
+    defer std.Io.Dir.cwd().deleteFile(io, elf_path) catch {};
+    var ew = codegen.elf.ElfWriter.init(allocator, &code, &.{});
+    ew.io = io;
+    ew.symbols = &syms;
+    ew.line_entries = &lines;
+    ew.source_file = "sample.home";
+    ew.comp_dir = "/tmp";
+    try ew.write(elf_path);
+
+    const elf_bytes = try std.Io.Dir.cwd().readFileAlloc(io, elf_path, allocator, std.Io.Limit.limited(1024 * 1024));
+    defer allocator.free(elf_bytes);
+    try testing.expectEqualStrings("\x7FELF", elf_bytes[0..4]);
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, elf_bytes[16..18], .little)); // ET_DYN (PIE)
+    try testing.expect(std.mem.indexOf(u8, elf_bytes, ".debug_line") != null);
+    try testing.expect(std.mem.indexOf(u8, elf_bytes, ".debug_info") != null);
+    try testing.expect(std.mem.indexOf(u8, elf_bytes, ".symtab") != null);
+    try testing.expect(std.mem.indexOf(u8, elf_bytes, "sample.home") != null);
+
+    // 2. ELF64 relocatable object (e_type == ET_REL == 1)
+    const elf_obj_path = "/tmp/home_796_obj_x64.o";
+    defer std.Io.Dir.cwd().deleteFile(io, elf_obj_path) catch {};
+    try ew.writeObject(elf_obj_path);
+    const elf_obj_bytes = try std.Io.Dir.cwd().readFileAlloc(io, elf_obj_path, allocator, std.Io.Limit.limited(1024 * 1024));
+    defer allocator.free(elf_obj_bytes);
+    try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, elf_obj_bytes[16..18], .little)); // ET_REL
+
+    // 3. Mach-O x86_64 PIE executable (flags & MH_PIE != 0) + __DWARF
+    const macho_path = "/tmp/home_796_pie_x64.macho";
+    defer std.Io.Dir.cwd().deleteFile(io, macho_path) catch {};
+    var mw = codegen.macho.MachOWriter.init(allocator, &code, &.{});
+    mw.io = io;
+    mw.symbols = &syms;
+    mw.line_entries = &lines;
+    mw.source_file = "sample.home";
+    mw.comp_dir = "/tmp";
+    try mw.write(macho_path);
+
+    const macho_bytes = try std.Io.Dir.cwd().readFileAlloc(io, macho_path, allocator, std.Io.Limit.limited(1024 * 1024));
+    defer allocator.free(macho_bytes);
+    try testing.expectEqual(@as(u32, 0xfeedfacf), std.mem.readInt(u32, macho_bytes[0..4], .little));
+    const flags = std.mem.readInt(u32, macho_bytes[24..28], .little);
+    try testing.expect((flags & 0x00200000) != 0); // MH_PIE
+    try testing.expect((flags & 0x00000004) != 0); // MH_DYLDLINK
+    try testing.expect(std.mem.indexOf(u8, macho_bytes, "__DWARF") != null);
+    try testing.expect(std.mem.indexOf(u8, macho_bytes, "__debug_line") != null);
+}
+
+test "format #796: macOS arm64 executable is PIE, uses libSystem (zero raw svc), and lldb breaks on Home source line" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const src_path = "/tmp/home_796_debug_demo.home";
+    const bin_path = "/tmp/home_796_debug_demo";
+    const source =
+        \\fn compute(x: i64): i64 {
+        \\  let doubled = x * 2
+        \\  return doubled + 1
+        \\}
+        \\fn main(): i64 {
+        \\  println("pie-libsystem-ok")
+        \\  let r = compute(20)
+        \\  return r
+        \\}
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = src_path, .data = source });
+    defer std.Io.Dir.cwd().deleteFile(io, src_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, bin_path) catch {};
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var lexer = Lexer.init(a, source);
+    const tokens = try lexer.tokenize();
+    var parser = try Parser.init(a, tokens.items);
+    const program = try parser.parse();
+    try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
+    defer cg.deinit();
+    cg.io = io;
+    try cg.setSourceRoot(src_path);
+    try cg.writeExecutable(bin_path);
+
+    // Ad-hoc sign so macOS executes the arm64 binary cleanly.
+    const sign_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "codesign", "--sign", "-", "--force", bin_path },
+    });
+    defer allocator.free(sign_res.stdout);
+    defer allocator.free(sign_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sign_res.term);
+
+    // 1. Run binary: verify libSystem `_write` + `_exit` work end-to-end.
+    const run_res = try std.process.run(allocator, io, .{ .argv = &.{bin_path} });
+    defer allocator.free(run_res.stdout);
+    defer allocator.free(run_res.stderr);
+    try testing.expectEqualStrings("pie-libsystem-ok\n", run_res.stdout);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 41 }, run_res.term);
+
+    // 2. Verify `otool -hv` reports PIE.
+    const otool_hv = try std.process.run(allocator, io, .{
+        .argv = &.{ "otool", "-hv", bin_path },
+    });
+    defer allocator.free(otool_hv.stdout);
+    defer allocator.free(otool_hv.stderr);
+    try testing.expect(std.mem.indexOf(u8, otool_hv.stdout, "PIE") != null);
+
+    // 3. Verify `otool -tV` disassembly contains ZERO raw `svc` syscalls.
+    const otool_tv = try std.process.run(allocator, io, .{
+        .argv = &.{ "otool", "-tV", bin_path },
+    });
+    defer allocator.free(otool_tv.stdout);
+    defer allocator.free(otool_tv.stderr);
+    try testing.expect(std.mem.indexOf(u8, otool_tv.stdout, "\tsvc\t") == null);
+
+    // 4. Verify `dwarfdump --debug-line` resolves Home file & line numbers.
+    const dd_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "dwarfdump", "--debug-line", bin_path },
+    });
+    defer allocator.free(dd_res.stdout);
+    defer allocator.free(dd_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, dd_res.term);
+    try testing.expect(std.mem.indexOf(u8, dd_res.stdout, "home_796_debug_demo.home") != null);
+
+    // 5. Verify `lldb` sets a real resolved breakpoint on a Home source line!
+    const lldb_res = try std.process.run(allocator, io, .{
+        .argv = &.{ "lldb", "--batch", "-o", "b home_796_debug_demo.home:3", bin_path },
+    });
+    defer allocator.free(lldb_res.stdout);
+    defer allocator.free(lldb_res.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, lldb_res.term);
+    try testing.expect(std.mem.indexOf(u8, lldb_res.stdout, "Breakpoint 1: where =") != null);
+    try testing.expect(std.mem.indexOf(u8, lldb_res.stdout, "`compute") != null);
+    try testing.expect(std.mem.indexOf(u8, lldb_res.stdout, "at home_796_debug_demo.home:3") != null);
+    try testing.expect(std.mem.indexOf(u8, lldb_res.stdout, "address = 0x") != null);
+}
+
+test "format #796: --emit=obj links with cc into working C+Home and standalone executables" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // Case A: Home library functions called from a C driver via `cc home_lib.o driver.c -o app`.
+    const lib_obj = "/tmp/home_796_lib.o";
+    const c_driver = "/tmp/home_796_driver.c";
+    const linked_app = "/tmp/home_796_linked_app";
+    defer std.Io.Dir.cwd().deleteFile(io, lib_obj) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, c_driver) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, linked_app) catch {};
+
+    const home_lib_src =
+        \\fn home_add(a: i64, b: i64): i64 {
+        \\  return a + b
+        \\}
+        \\fn home_mul_add(a: i64, b: i64, c: i64): i64 {
+        \\  return home_add(a * b, c)
+        \\}
+    ;
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var lexer = Lexer.init(a, home_lib_src);
+        const tokens = try lexer.tokenize();
+        var parser = try Parser.init(a, tokens.items);
+        const program = try parser.parse();
+        try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+        var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
+        defer cg.deinit();
+        cg.io = io;
+        try cg.setSourceRoot("/tmp/home_796_lib.home");
+        try cg.writeObject(lib_obj);
+    }
+
+    const driver_src =
+        \\#include <stdio.h>
+        \\extern long long home_add(long long a, long long b);
+        \\extern long long home_mul_add(long long a, long long b, long long c);
+        \\int main(void) {
+        \\    long long r = home_mul_add(6, 7, 5);
+        \\    printf("result=%lld\n", r);
+        \\    return (r == 47) ? 0 : 1;
+        \\}
+        \\
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = c_driver, .data = driver_src });
+
+    const cc_a = try std.process.run(allocator, io, .{
+        .argv = &.{ "cc", lib_obj, c_driver, "-o", linked_app },
+    });
+    defer allocator.free(cc_a.stdout);
+    defer allocator.free(cc_a.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cc_a.term);
+
+    const run_a = try std.process.run(allocator, io, .{ .argv = &.{linked_app} });
+    defer allocator.free(run_a.stdout);
+    defer allocator.free(run_a.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run_a.term);
+    try testing.expectEqualStrings("result=47\n", run_a.stdout);
+
+    // Case B: Home program with `main` + `println` (external `_write` relocation) linked by `cc`.
+    const main_obj = "/tmp/home_796_main.o";
+    const main_app = "/tmp/home_796_main_app";
+    defer std.Io.Dir.cwd().deleteFile(io, main_obj) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, main_app) catch {};
+
+    const home_main_src =
+        \\fn main(): i64 {
+        \\  println("linked-via-cc")
+        \\  return 7
+        \\}
+    ;
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var lexer = Lexer.init(a, home_main_src);
+        const tokens = try lexer.tokenize();
+        var parser = try Parser.init(a, tokens.items);
+        const program = try parser.parse();
+        try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+        var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
+        defer cg.deinit();
+        cg.io = io;
+        try cg.setSourceRoot("/tmp/home_796_main.home");
+        try cg.writeObject(main_obj);
+    }
+
+    const cc_b = try std.process.run(allocator, io, .{
+        .argv = &.{ "cc", main_obj, "-o", main_app },
+    });
+    defer allocator.free(cc_b.stdout);
+    defer allocator.free(cc_b.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cc_b.term);
+
+    const run_b = try std.process.run(allocator, io, .{ .argv = &.{main_app} });
+    defer allocator.free(run_b.stdout);
+    defer allocator.free(run_b.stderr);
+    try testing.expectEqualStrings("linked-via-cc\n", run_b.stdout);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 7 }, run_b.term);
+}

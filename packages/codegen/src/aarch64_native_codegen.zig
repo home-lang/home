@@ -6,6 +6,7 @@ const ComptimeValueStore = @import("comptime").integration.ComptimeValueStore;
 const arm64 = @import("arm64.zig");
 const macho = @import("macho.zig");
 const elf = @import("elf.zig");
+const dwarf = @import("dwarf.zig");
 
 /// AArch64 native codegen — Path B-lite of issue #5.
 ///
@@ -103,21 +104,33 @@ const OwnedHeapLocal = struct {
     freed: bool = false,
 };
 
-const THREADING_IMPORTS = [_][]const u8{
+const LIBSYSTEM_IMPORTS = [_][]const u8{
     "_malloc",
     "_free",
     "_pthread_create",
     "_pthread_join",
     "_sched_yield",
+    "_write",
+    "_exit",
 };
 
-const THREADING_STUB_NAMES = [_][]const u8{
+const LIBSYSTEM_STUB_NAMES = [_][]const u8{
     "__ext__malloc",
     "__ext__free",
     "__ext__pthread_create",
     "__ext__pthread_join",
     "__ext__sched_yield",
+    "__ext__write",
+    "__ext__exit",
 };
+
+fn externSymbolFromStub(stub_name: []const u8, macos_prefix: bool) ?[]const u8 {
+    if (!std.mem.startsWith(u8, stub_name, "__ext__")) return null;
+    // Note: "__ext__write" has two underscores after "ext"; slice from "__ext_" so
+    // macOS C symbols keep their leading '_' ("_write") while Linux gets "write".
+    if (macos_prefix) return stub_name["__ext_".len..];
+    return stub_name["__ext__".len..];
+}
 
 pub const Aarch64NativeCodegen = struct {
     allocator: std.mem.Allocator,
@@ -185,9 +198,17 @@ pub const Aarch64NativeCodegen = struct {
     /// take a register pair) and return types (so let-decl can spill
     /// returned 16-byte enums correctly).
     fn_decls: std.StringHashMap(*const ast.FnDecl),
-    /// Set when the program uses `spawn`, `.join()`, `alloc`, or `free`,
-    /// triggering emission of pthread trampolines and PIE GOT stubs bound to `libSystem.B.dylib`.
+    /// Set when the program calls any libSystem symbol (`_write`, `_exit`,
+    /// `_malloc`, `_free`, `_pthread_create`, `_pthread_join`, `_sched_yield`),
+    /// triggering emission of PIE GOT stubs bound to `/usr/lib/libSystem.B.dylib`.
     uses_threading: bool = false,
+    /// When true (`--emit=obj`), emits C-callable functions (including `main`
+    /// returning via `ret`) and external branch relocations instead of GOT stubs.
+    emit_object: bool = false,
+    source_file: ?[]u8 = null,
+    func_symbols: std.ArrayList(dwarf.FuncSymbol),
+    line_entries: std.ArrayList(dwarf.LineEntry),
+    object_relocs: std.ArrayList(macho.MachOWriter.ObjectReloc),
     spawn_thunks: std.ArrayList(SpawnThunk),
     thunk_adr_fixups: std.ArrayList(ThunkAdrFixup),
     extern_stub_adrp_fixups: std.ArrayList(ExternStubFixup),
@@ -216,6 +237,11 @@ pub const Aarch64NativeCodegen = struct {
             .module_sources = std.ArrayList([]const u8).empty,
             .module_arenas = std.ArrayList(*std.heap.ArenaAllocator).empty,
             .uses_threading = false,
+            .emit_object = false,
+            .source_file = null,
+            .func_symbols = std.ArrayList(dwarf.FuncSymbol).empty,
+            .line_entries = std.ArrayList(dwarf.LineEntry).empty,
+            .object_relocs = std.ArrayList(macho.MachOWriter.ObjectReloc).empty,
             .spawn_thunks = std.ArrayList(SpawnThunk).empty,
             .thunk_adr_fixups = std.ArrayList(ThunkAdrFixup).empty,
             .extern_stub_adrp_fixups = std.ArrayList(ExternStubFixup).empty,
@@ -234,11 +260,20 @@ pub const Aarch64NativeCodegen = struct {
             try self.allocator.dupe(u8, ".");
         if (self.source_root) |root| self.allocator.free(root);
         self.source_root = next_root;
+        const owned_src = try self.allocator.dupe(u8, source_file);
+        if (self.source_file) |old| self.allocator.free(old);
+        self.source_file = owned_src;
     }
 
     pub fn deinit(self: *Aarch64NativeCodegen) void {
         self.assembler.deinit();
         if (self.source_root) |root| self.allocator.free(root);
+        if (self.source_file) |sf| self.allocator.free(sf);
+        for (self.func_symbols.items) |sym| self.allocator.free(sym.name);
+        self.func_symbols.deinit(self.allocator);
+        self.line_entries.deinit(self.allocator);
+        for (self.object_relocs.items) |rel| self.allocator.free(rel.symbol);
+        self.object_relocs.deinit(self.allocator);
         var function_keys = self.functions.keyIterator();
         while (function_keys.next()) |key| self.allocator.free(key.*);
         self.functions.deinit();
@@ -397,7 +432,85 @@ pub const Aarch64NativeCodegen = struct {
         };
     }
 
-    pub fn writeExecutable(self: *Aarch64NativeCodegen, path: []const u8) !void {
+    fn recordLine(self: *Aarch64NativeCodegen, line: usize) !void {
+        if (line == 0) return;
+        const pos: u64 = self.assembler.getPosition();
+        const line_u32: u32 = @intCast(line);
+        if (self.line_entries.items.len > 0) {
+            const last = self.line_entries.items[self.line_entries.items.len - 1];
+            if (last.address_offset == pos) {
+                self.line_entries.items[self.line_entries.items.len - 1].line = line_u32;
+                return;
+            }
+            if (last.line == line_u32) return;
+        }
+        try self.line_entries.append(self.allocator, .{
+            .address_offset = pos,
+            .line = line_u32,
+        });
+    }
+
+    fn exprLine(expr: *const ast.Expr) usize {
+        return switch (expr.*) {
+            .CallExpr => |n| n.node.loc.line,
+            .AssignmentExpr => |n| n.node.loc.line,
+            .BinaryExpr => |n| n.node.loc.line,
+            .UnaryExpr => |n| n.node.loc.line,
+            .Identifier => |n| n.node.loc.line,
+            .IntegerLiteral => |n| n.node.loc.line,
+            .BooleanLiteral => |n| n.node.loc.line,
+            .StringLiteral => |n| n.node.loc.line,
+            .MemberExpr => |n| n.node.loc.line,
+            .IndexExpr => |n| n.node.loc.line,
+            .MatchExpr => |n| n.node.loc.line,
+            .SpawnExpr => |n| n.node.loc.line,
+            else => 0,
+        };
+    }
+
+    fn emitOsExit(self: *Aarch64NativeCodegen) CodegenError!void {
+        switch (builtin.os.tag) {
+            .macos => {
+                // Call libSystem `_exit(x0)` via GOT stub (or external relocation in --emit=obj)
+                // instead of raw `svc #0x80` (#796).
+                self.uses_threading = true;
+                try self.emitPendingBl("__ext__exit");
+            },
+            .linux => {
+                if (self.emit_object) {
+                    self.uses_threading = true;
+                    try self.emitPendingBl("__ext__exit");
+                } else {
+                    try self.assembler.movRegImm64(.x8, 93);
+                    try self.assembler.svc(0);
+                }
+            },
+            else => return error.UnsupportedPlatform,
+        }
+    }
+
+    fn emitOsWrite(self: *Aarch64NativeCodegen) CodegenError!void {
+        switch (builtin.os.tag) {
+            .macos => {
+                // Call libSystem `_write(x0, x1, x2)` via GOT stub (or external relocation in --emit=obj)
+                // instead of raw `svc #0x80` (#796).
+                self.uses_threading = true;
+                try self.emitPendingBl("__ext__write");
+            },
+            .linux => {
+                if (self.emit_object) {
+                    self.uses_threading = true;
+                    try self.emitPendingBl("__ext__write");
+                } else {
+                    try self.assembler.movRegImm64(.x8, 64);
+                    try self.assembler.svc(0);
+                }
+            },
+            else => return error.UnsupportedPlatform,
+        }
+    }
+
+    fn emitProgram(self: *Aarch64NativeCodegen) !void {
         // Pass 0: register every StructDecl so frame sizing and member
         // accesses inside function bodies can look layouts up.
         for (self.program.statements) |stmt| {
@@ -450,14 +563,25 @@ pub const Aarch64NativeCodegen = struct {
             }
         }
 
-        // Emit pthread trampolines and libSystem GOT stubs if `spawn`/`join` were used.
-        if (self.uses_threading) {
-            try self.emitSpawnThunksAndExternStubs();
+        // Emit pthread trampolines and (in executable mode) libSystem GOT stubs.
+        if (self.uses_threading or self.spawn_thunks.items.len > 0) {
+            try self.emitSpawnThunksAndExternStubs(!self.emit_object);
         }
 
         // Resolve any forward / recursive BL calls now that all addresses
         // are known (including calls into `__ext__*` stubs and spawn thunks).
         for (self.pending_calls.items) |pc| {
+            if (self.emit_object) {
+                if (externSymbolFromStub(pc.callee, builtin.os.tag == .macos)) |ext_sym| {
+                    const owned_sym = try self.allocator.dupe(u8, ext_sym);
+                    errdefer self.allocator.free(owned_sym);
+                    try self.object_relocs.append(self.allocator, .{
+                        .code_offset = @intCast(pc.pos),
+                        .symbol = owned_sym,
+                    });
+                    continue;
+                }
+            }
             const target = self.functions.get(pc.callee) orelse return error.UndefinedFunction;
             try self.assembler.patchBl(pc.pos, target);
         }
@@ -475,7 +599,7 @@ pub const Aarch64NativeCodegen = struct {
         try self.appendStringsAndPatch();
 
         // Patch ADRP instructions in extern GOT stubs once final code size is known.
-        if (self.uses_threading and self.extern_stub_adrp_fixups.items.len > 0) {
+        if (!self.emit_object and self.uses_threading and self.extern_stub_adrp_fixups.items.len > 0) {
             const page_size: u64 = 0x4000;
             const code_size_aligned = std.mem.alignForward(u64, self.assembler.code.items.len, page_size);
             const data_vaddr: u64 = 0x100000000 + page_size + code_size_aligned;
@@ -485,25 +609,74 @@ pub const Aarch64NativeCodegen = struct {
                 try self.assembler.patchAdrp(ef.adrp_pos, .x16, page_delta);
             }
         }
+    }
+
+    pub fn writeExecutable(self: *Aarch64NativeCodegen, path: []const u8) !void {
+        self.emit_object = false;
+        try self.emitProgram();
 
         const code = self.assembler.code.items;
         const data: []const u8 = &.{};
         const main_offset = self.functions.get("main") orelse 0;
+        const src_name = if (self.source_file) |sf| std.fs.path.basename(sf) else "main.home";
+        const comp_dir = self.source_root orelse ".";
 
         switch (builtin.os.tag) {
             .macos => {
                 var writer = macho.MachOWriter.initArm64(self.allocator, code, data);
                 writer.io = self.io;
+                writer.symbols = self.func_symbols.items;
+                writer.line_entries = self.line_entries.items;
+                writer.source_file = src_name;
+                writer.comp_dir = comp_dir;
                 if (self.uses_threading) {
-                    writer.imports = &THREADING_IMPORTS;
+                    writer.imports = &LIBSYSTEM_IMPORTS;
                 }
                 try writer.writeWithEntryPoint(path, main_offset);
             },
             .linux => {
                 var writer = elf.ElfWriter.initArm64(self.allocator, code, data);
                 writer.io = self.io;
-                writer.entry_point = 0x401000 + main_offset;
+                writer.symbols = self.func_symbols.items;
+                writer.line_entries = self.line_entries.items;
+                writer.source_file = src_name;
+                writer.comp_dir = comp_dir;
+                writer.entry_point = 0x1000 + main_offset;
                 try writer.write(path);
+            },
+            else => return error.UnsupportedPlatform,
+        }
+    }
+
+    /// Emit a relocatable object file (`MH_OBJECT` on macOS, `ET_REL` on Linux)
+    /// for `--emit=obj`, linkable directly with `cc` / `ld` (#796).
+    pub fn writeObject(self: *Aarch64NativeCodegen, path: []const u8) !void {
+        self.emit_object = true;
+        try self.emitProgram();
+
+        const code = self.assembler.code.items;
+        const data: []const u8 = &.{};
+        const src_name = if (self.source_file) |sf| std.fs.path.basename(sf) else "main.home";
+        const comp_dir = self.source_root orelse ".";
+
+        switch (builtin.os.tag) {
+            .macos => {
+                var writer = macho.MachOWriter.initArm64(self.allocator, code, data);
+                writer.io = self.io;
+                writer.symbols = self.func_symbols.items;
+                writer.line_entries = self.line_entries.items;
+                writer.source_file = src_name;
+                writer.comp_dir = comp_dir;
+                try writer.writeObject(path, self.object_relocs.items);
+            },
+            .linux => {
+                var writer = elf.ElfWriter.initArm64(self.allocator, code, data);
+                writer.io = self.io;
+                writer.symbols = self.func_symbols.items;
+                writer.line_entries = self.line_entries.items;
+                writer.source_file = src_name;
+                writer.comp_dir = comp_dir;
+                try writer.writeObject(path);
             },
             else => return error.UnsupportedPlatform,
         }
@@ -517,14 +690,32 @@ pub const Aarch64NativeCodegen = struct {
                 if (!func.is_forward_decl) try self.generateFnDecl(func);
             },
             .ImportDecl => |decl| try self.handleImport(decl),
-            .StructDecl => {}, // registered in writeExecutable's pass 0
-            .EnumDecl => {}, // registered in writeExecutable's pass 0
-            .LetDecl => |decl| try self.generateLetDecl(decl),
-            .IfStmt => |if_stmt| try self.generateIfStmt(if_stmt),
-            .WhileStmt => |while_stmt| try self.generateWhileStmt(while_stmt),
-            .ReturnStmt => |ret| try self.generateReturn(ret),
-            .AssertStmt => |as| try self.emitAssertCond(as.condition),
-            .ExprStmt => |expr| try self.generateExpr(expr),
+            .StructDecl => {}, // registered in emitProgram's pass 0
+            .EnumDecl => {}, // registered in emitProgram's pass 0
+            .LetDecl => |decl| {
+                try self.recordLine(decl.node.loc.line);
+                try self.generateLetDecl(decl);
+            },
+            .IfStmt => |if_stmt| {
+                try self.recordLine(if_stmt.node.loc.line);
+                try self.generateIfStmt(if_stmt);
+            },
+            .WhileStmt => |while_stmt| {
+                try self.recordLine(while_stmt.node.loc.line);
+                try self.generateWhileStmt(while_stmt);
+            },
+            .ReturnStmt => |ret| {
+                try self.recordLine(ret.node.loc.line);
+                try self.generateReturn(ret);
+            },
+            .AssertStmt => |as| {
+                try self.recordLine(as.node.loc.line);
+                try self.emitAssertCond(as.condition);
+            },
+            .ExprStmt => |expr| {
+                try self.recordLine(exprLine(expr));
+                try self.generateExpr(expr);
+            },
             else => return error.NotImplemented,
         }
     }
@@ -653,8 +844,10 @@ pub const Aarch64NativeCodegen = struct {
         self.frame_size = std.mem.alignForward(u32, raw_frame, 16);
         if (self.frame_size > 4095) return error.FrameTooLarge; // single ADD/SUB imm12
 
-        // Prologue: save FP/LR (uniformly, even for `main` — exit syscall
-        // never returns so nothing reads them, but it keeps the layout
+        // Record DWARF line entry for the function's declaration line at entry.
+        try self.recordLine(func.node.loc.line);
+
+        // Prologue: save FP/LR (uniformly, even for `main` — keeps frame layout
         // consistent and lets us use SP-relative locals directly).
         try self.assembler.functionPrologue();
         if (self.frame_size > 0) {
@@ -698,25 +891,28 @@ pub const Aarch64NativeCodegen = struct {
         // (otherwise control would walk past the function into whatever
         // bytes follow — strings, the next function, etc.).
         const is_main = std.mem.eql(u8, effective_name, "main");
-        if (is_main) {
+        if (is_main and !self.emit_object) {
             try self.assembler.movRegImm64(.x0, 0);
-            switch (builtin.os.tag) {
-                .macos => {
-                    try self.assembler.movRegImm64(.x16, 1);
-                    try self.assembler.svc(0x80);
-                },
-                .linux => {
-                    try self.assembler.movRegImm64(.x8, 93);
-                    try self.assembler.svc(0);
-                },
-                else => return error.UnsupportedPlatform,
-            }
+            try self.emitOsExit();
         } else {
+            if (is_main) {
+                try self.assembler.movRegImm64(.x0, 0);
+            }
             if (self.frame_size > 0) {
                 try self.assembler.addRegImm(.sp, .sp, @intCast(self.frame_size));
             }
             try self.assembler.functionEpilogue();
         }
+
+        const end_offset = self.assembler.getPosition();
+        const sym_name = try self.allocator.dupe(u8, effective_name);
+        errdefer self.allocator.free(sym_name);
+        try self.func_symbols.append(self.allocator, .{
+            .name = sym_name,
+            .code_offset = offset,
+            .code_size = end_offset - offset,
+            .decl_line = @intCast(@max(func.node.loc.line, 1)),
+        });
     }
 
     fn generateLetDecl(self: *Aarch64NativeCodegen, decl: *ast.LetDecl) CodegenError!void {
@@ -939,22 +1135,9 @@ pub const Aarch64NativeCodegen = struct {
         else
             false;
 
-        if (is_main) {
-            // x0 already holds the exit code; issue the OS-specific exit syscall.
-            // No need to tear down the stack frame — the syscall doesn't return.
-            switch (builtin.os.tag) {
-                .macos => {
-                    // macOS-arm64 BSD exit: x16 = 1 (SYS_exit), svc #0x80.
-                    try self.assembler.movRegImm64(.x16, 1);
-                    try self.assembler.svc(0x80);
-                },
-                .linux => {
-                    // Linux-aarch64 exit: x8 = 93 (__NR_exit), svc #0.
-                    try self.assembler.movRegImm64(.x8, 93);
-                    try self.assembler.svc(0);
-                },
-                else => return error.UnsupportedPlatform,
-            }
+        if (is_main and !self.emit_object) {
+            // x0 already holds the exit code; call OS exit (libSystem `_exit` on macOS).
+            try self.emitOsExit();
         } else {
             // Tear down locals frame, then standard epilogue.
             if (self.frame_size > 0) {
@@ -1692,19 +1875,9 @@ pub const Aarch64NativeCodegen = struct {
         try self.assembler.cmpRegImm(.x0, 0);
         const ok_branch = self.assembler.getPosition();
         try self.assembler.bcond(.ne, 0);
-        // Assertion failed: exit(1) via OS exit syscall.
+        // Assertion failed: exit(1) via libSystem `_exit` on macOS / exit syscall on Linux.
         try self.assembler.movRegImm64(.x0, 1);
-        switch (builtin.os.tag) {
-            .macos => {
-                try self.assembler.movRegImm64(.x16, 1);
-                try self.assembler.svc(0x80);
-            },
-            .linux => {
-                try self.assembler.movRegImm64(.x8, 93);
-                try self.assembler.svc(0);
-            },
-            else => return error.UnsupportedPlatform,
-        }
+        try self.emitOsExit();
         const ok_target = self.assembler.getPosition();
         try self.assembler.patchBcond(ok_branch, .ne, ok_target);
         try self.assembler.movRegImm64(.x0, 0);
@@ -1824,7 +1997,7 @@ pub const Aarch64NativeCodegen = struct {
         self.stack_delta -= 16;
     }
 
-    fn emitSpawnThunksAndExternStubs(self: *Aarch64NativeCodegen) CodegenError!void {
+    fn emitSpawnThunksAndExternStubs(self: *Aarch64NativeCodegen, emit_got_stubs: bool) CodegenError!void {
         // 1. Emit each pthread trampoline thunk.
         for (self.spawn_thunks.items) |*thunk| {
             thunk.code_offset = self.assembler.getPosition();
@@ -1851,8 +2024,9 @@ pub const Aarch64NativeCodegen = struct {
             try self.assembler.ret();
         }
 
-        // 2. Emit PIE GOT stubs for each libSystem import.
-        for (THREADING_STUB_NAMES, 0..) |stub_name, slot| {
+        // 2. Emit PIE GOT stubs for each libSystem import (executable mode only).
+        if (!emit_got_stubs) return;
+        for (LIBSYSTEM_STUB_NAMES, 0..) |stub_name, slot| {
             const stub_pos = self.assembler.getPosition();
             const owned_name = try self.allocator.dupe(u8, stub_name);
             errdefer self.allocator.free(owned_name);
@@ -1978,17 +2152,7 @@ pub const Aarch64NativeCodegen = struct {
 
         try self.emitStaticWrite(lit.value, 2, true);
         try self.assembler.movRegImm64(.x0, 101);
-        switch (builtin.os.tag) {
-            .macos => {
-                try self.assembler.movRegImm64(.x16, 1);
-                try self.assembler.svc(0x80);
-            },
-            .linux => {
-                try self.assembler.movRegImm64(.x8, 93);
-                try self.assembler.svc(0);
-            },
-            else => return error.UnsupportedPlatform,
-        }
+        try self.emitOsExit();
     }
 
     fn emitStaticWrite(self: *Aarch64NativeCodegen, bytes: []const u8, fd: i64, append_newline: bool) CodegenError!void {
@@ -2016,17 +2180,7 @@ pub const Aarch64NativeCodegen = struct {
 
         try self.assembler.movRegImm64(.x0, fd);
         try self.assembler.movRegImm64(.x2, @intCast(len_with_nl));
-        switch (builtin.os.tag) {
-            .macos => {
-                try self.assembler.movRegImm64(.x16, 4);
-                try self.assembler.svc(0x80);
-            },
-            .linux => {
-                try self.assembler.movRegImm64(.x8, 64);
-                try self.assembler.svc(0);
-            },
-            else => return error.UnsupportedPlatform,
-        }
+        try self.emitOsWrite();
     }
 
     /// Append every interned string to the end of the code buffer (still

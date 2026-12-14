@@ -4,6 +4,7 @@ const ast = @import("ast");
 pub const x64 = @import("x64.zig");
 const elf = @import("elf.zig");
 const macho = @import("macho.zig");
+const dwarf = @import("dwarf.zig");
 const builtin = @import("builtin");
 const move_checker_mod = @import("move_checker.zig");
 pub const MoveChecker = move_checker_mod.MoveChecker;
@@ -759,6 +760,12 @@ pub const NativeCodegen = struct {
     // I/O handle for Zig 0.16 Dir/File operations
     /// Optional I/O handle for filesystem operations (imports, etc.)
     io: ?Io = null,
+    /// When true (`--emit=obj`), emits C-callable functions (`ret` even for `main`)
+    /// into a relocatable Mach-O `MH_OBJECT` or ELF `ET_REL`.
+    emit_object: bool = false,
+    source_file: ?[]u8 = null,
+    func_symbols: std.ArrayList(dwarf.FuncSymbol),
+    line_entries: std.ArrayList(dwarf.LineEntry),
 
     /// Create a new native code generator for the given program.
     ///
@@ -805,6 +812,10 @@ pub const NativeCodegen = struct {
             .type_registry = type_registry,
             .regalloc = LinearScanAllocator.init(allocator, .x64),
             .current_reg_allocation = null,
+            .emit_object = false,
+            .source_file = null,
+            .func_symbols = std.ArrayList(dwarf.FuncSymbol).empty,
+            .line_entries = std.ArrayList(dwarf.LineEntry).empty,
         };
     }
 
@@ -824,6 +835,9 @@ pub const NativeCodegen = struct {
         const next_root = try self.allocator.dupe(u8, root_slice);
         if (self.source_root) |root| self.allocator.free(root);
         self.source_root = next_root;
+        const owned_src = try self.allocator.dupe(u8, source_file);
+        if (self.source_file) |old| self.allocator.free(old);
+        self.source_file = owned_src;
     }
 
     /// Clean up codegen resources.
@@ -837,6 +851,14 @@ pub const NativeCodegen = struct {
         if (self.source_root) |root| {
             self.allocator.free(root);
         }
+        if (self.source_file) |sf| {
+            self.allocator.free(sf);
+        }
+        for (self.func_symbols.items) |sym| {
+            self.allocator.free(sym.name);
+        }
+        self.func_symbols.deinit(self.allocator);
+        self.line_entries.deinit(self.allocator);
 
         // Free duplicated strings in locals HashMap (keys only, type_name points to AST or literals)
         {
@@ -3382,7 +3404,25 @@ pub const NativeCodegen = struct {
         }
     }
 
-    pub fn writeExecutable(self: *NativeCodegen, path: []const u8) !void {
+    fn recordLine(self: *NativeCodegen, line: usize) !void {
+        if (line == 0) return;
+        const pos: u64 = self.assembler.getPosition();
+        const line_u32: u32 = @intCast(line);
+        if (self.line_entries.items.len > 0) {
+            const last = self.line_entries.items[self.line_entries.items.len - 1];
+            if (last.address_offset == pos) {
+                self.line_entries.items[self.line_entries.items.len - 1].line = line_u32;
+                return;
+            }
+            if (last.line == line_u32) return;
+        }
+        try self.line_entries.append(self.allocator, .{
+            .address_offset = pos,
+            .line = line_u32,
+        });
+    }
+
+    fn emitProgram(self: *NativeCodegen) !struct { code: []const u8, data: []const u8 } {
         // PASS 1: Register all types from this module and all imports
         try self.registerAllTypes();
 
@@ -3421,36 +3461,83 @@ pub const NativeCodegen = struct {
 
         // Get the final code after patching
         const code = try self.assembler.getCode();
-        defer self.allocator.free(code);
+        errdefer self.allocator.free(code);
 
         // Write data section
         const data = try self.writeDataSection();
-        defer if (data.len > 0) self.allocator.free(data);
+        return .{ .code = code, .data = data };
+    }
+
+    pub fn writeExecutable(self: *NativeCodegen, path: []const u8) !void {
+        self.emit_object = false;
+        const emitted = try self.emitProgram();
+        defer self.allocator.free(emitted.code);
+        defer if (emitted.data.len > 0) self.allocator.free(emitted.data);
 
         // Find main function offset
         const main_offset = self.functions.get("main") orelse 0;
+        const src_name = if (self.source_file) |sf| std.fs.path.basename(sf) else "main.home";
+        const comp_dir = self.source_root orelse ".";
 
         // Use platform-appropriate binary format
         switch (builtin.os.tag) {
             .macos => {
-                var writer = macho.MachOWriter.init(self.allocator, code, data);
-                // Propagate the I/O context so the writer can actually open
-                // the output file. Without this it would always return
-                // FileSystemAccessDenied.
+                var writer = macho.MachOWriter.init(self.allocator, emitted.code, emitted.data);
                 writer.io = self.io;
+                writer.symbols = self.func_symbols.items;
+                writer.line_entries = self.line_entries.items;
+                writer.source_file = src_name;
+                writer.comp_dir = comp_dir;
                 try writer.writeWithEntryPoint(path, main_offset);
             },
             .linux => {
-                var writer = elf.ElfWriter.init(self.allocator, code, data);
+                var writer = elf.ElfWriter.init(self.allocator, emitted.code, emitted.data);
                 writer.io = self.io;
-                // Set the entry point to account for main()'s offset within the code.
-                writer.entry_point = 0x401000 + main_offset;
+                writer.symbols = self.func_symbols.items;
+                writer.line_entries = self.line_entries.items;
+                writer.source_file = src_name;
+                writer.comp_dir = comp_dir;
+                writer.entry_point = 0x1000 + main_offset;
                 try writer.write(path);
             },
             else => {
                 std.debug.print("Unsupported platform: {s}\n", .{@tagName(builtin.os.tag)});
                 return error.UnsupportedPlatform;
             },
+        }
+    }
+
+    /// Emit a relocatable x86-64 object file (`MH_OBJECT` on macOS, `ET_REL` on Linux)
+    /// for `--emit=obj`, linkable directly with `cc` / `ld` (#796).
+    pub fn writeObject(self: *NativeCodegen, path: []const u8) !void {
+        self.emit_object = true;
+        const emitted = try self.emitProgram();
+        defer self.allocator.free(emitted.code);
+        defer if (emitted.data.len > 0) self.allocator.free(emitted.data);
+
+        const src_name = if (self.source_file) |sf| std.fs.path.basename(sf) else "main.home";
+        const comp_dir = self.source_root orelse ".";
+
+        switch (builtin.os.tag) {
+            .macos => {
+                var writer = macho.MachOWriter.init(self.allocator, emitted.code, emitted.data);
+                writer.io = self.io;
+                writer.symbols = self.func_symbols.items;
+                writer.line_entries = self.line_entries.items;
+                writer.source_file = src_name;
+                writer.comp_dir = comp_dir;
+                try writer.writeObject(path, &.{});
+            },
+            .linux => {
+                var writer = elf.ElfWriter.init(self.allocator, emitted.code, emitted.data);
+                writer.io = self.io;
+                writer.symbols = self.func_symbols.items;
+                writer.line_entries = self.line_entries.items;
+                writer.source_file = src_name;
+                writer.comp_dir = comp_dir;
+                try writer.writeObject(path);
+            },
+            else => return error.UnsupportedPlatform,
         }
     }
 
@@ -3481,8 +3568,14 @@ pub const NativeCodegen = struct {
 
     fn generateStmt(self: *NativeCodegen, stmt: ast.Stmt) CodegenError!void {
         switch (stmt) {
-            .LetDecl => |decl| try self.generateLetDecl(decl),
-            .TupleDestructureDecl => |decl| try self.generateTupleDestructure(decl),
+            .LetDecl => |decl| {
+                try self.recordLine(decl.node.loc.line);
+                try self.generateLetDecl(decl);
+            },
+            .TupleDestructureDecl => |decl| {
+                try self.recordLine(decl.node.loc.line);
+                try self.generateTupleDestructure(decl);
+            },
             .ExprStmt => |expr| {
                 _ = try self.generateExpr(expr);
             },
@@ -3491,6 +3584,7 @@ pub const NativeCodegen = struct {
                 if (!func.is_forward_decl) try self.generateFnDecl(func);
             },
             .ReturnStmt => |ret| {
+                try self.recordLine(ret.node.loc.line);
                 // Async fast path: write result into the state struct,
                 // mark Ready, and jump to the function epilogue. The
                 // sync prologue/epilogue cleanup below is skipped — the
@@ -3523,7 +3617,7 @@ pub const NativeCodegen = struct {
                 try self.assembler.popReg(.rbp);
 
                 if (self.current_function_name) |func_name| {
-                    if (std.mem.eql(u8, func_name, "main")) {
+                    if (std.mem.eql(u8, func_name, "main") and !self.emit_object) {
                         // Use rax (the return value) as exit code.
                         try self.assembler.movRegReg(.rdi, .rax);
                         const exit_syscall: u64 = switch (builtin.os.tag) {
@@ -7246,6 +7340,7 @@ pub const NativeCodegen = struct {
 
         // Record function position
         const func_pos = self.assembler.getPosition();
+        try self.recordLine(func.node.loc.line);
         if (self.functions.getPtr(effective_name)) |position| {
             position.* = func_pos;
         } else {
@@ -7360,7 +7455,7 @@ pub const NativeCodegen = struct {
             try self.assembler.movRegReg(.rsp, .rbp);
             try self.assembler.popReg(.rbp);
 
-            if (std.mem.eql(u8, effective_name, "main")) {
+            if (std.mem.eql(u8, effective_name, "main") and !self.emit_object) {
                 // Implicit main epilogue: exit with code 0. Explicit
                 // `return N` in main uses N as the exit code via the
                 // ReturnStmt handler.
@@ -7373,9 +7468,22 @@ pub const NativeCodegen = struct {
                 try self.assembler.movRegImm64(.rax, exit_syscall);
                 try self.assembler.syscall();
             } else {
+                if (std.mem.eql(u8, effective_name, "main")) {
+                    try self.assembler.movRegImm64(.rax, 0);
+                }
                 try self.assembler.ret();
             }
         }
+
+        const func_end = self.assembler.getPosition();
+        const sym_name = try self.allocator.dupe(u8, effective_name);
+        errdefer self.allocator.free(sym_name);
+        try self.func_symbols.append(self.allocator, .{
+            .name = sym_name,
+            .code_offset = func_pos,
+            .code_size = func_end - func_pos,
+            .decl_line = @intCast(@max(func.node.loc.line, 1)),
+        });
     }
 
     /// Emit all deferred expressions in LIFO (reverse) order, then clear the stack.
