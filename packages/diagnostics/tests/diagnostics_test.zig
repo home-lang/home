@@ -174,3 +174,18 @@ test "diagnostics: unicode detection uses explicit locale" {
     try environ.put("LANG", "C.UTF-8");
     try testing.expect(diagnostics.BoxDrawing.supportsUnicode(&environ));
 }
+
+test "diagnostics: EnhancedReporter registerSource frees keys and values without leaks" {
+    var reporter = diagnostics.enhanced_reporter.EnhancedReporter.init(testing.allocator, .{});
+    defer reporter.deinit();
+
+    try reporter.registerSource("minimal.home", "export fn kernel_main(dtb: u64): void {}\n");
+    try reporter.registerSource("minimal.home", "export fn kernel_main(dtb: u64): void { return }\n");
+    try reporter.registerSource("second.home", "fn helper(): void {}\n");
+
+    try testing.expectEqual(@as(usize, 2), reporter.source_files.count());
+    try testing.expectEqualStrings(
+        "export fn kernel_main(dtb: u64): void { return }\n",
+        reporter.source_files.get("minimal.home").?,
+    );
+}

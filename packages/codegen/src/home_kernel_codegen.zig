@@ -776,6 +776,7 @@ pub const HomeKernelCodegen = struct {
         self.enum_values.deinit();
         self.imported_files.deinit();
         self.module_aliases.deinit();
+        self.extern_fns.deinit();
         self.type_aliases.deinit();
         self.pending_structs.deinit(self.allocator);
         self.pointer_type_names.deinit();
@@ -5693,4 +5694,36 @@ test "home kernel codegen basics" {
 
     // Test basic initialization
     try std.testing.expect(codegen.output.items.len == 0);
+}
+
+test "home kernel codegen aarch64 minimal entry and extern decl shutdown without leaks" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\extern fn board_putc(ch: u8): void
+        \\export fn kernel_main(dtb: u64): void {}
+        \\
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    var lexer = Lexer.init(arena_allocator, source);
+    const tokens = try lexer.tokenize();
+
+    var parser = try Parser.init(arena_allocator, tokens.items);
+    parser.source_text = source;
+    parser.source_file = "minimal.home";
+
+    const program = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var codegen = HomeKernelCodegen.init(allocator, &parser.symbol_table, &parser.module_resolver);
+    defer codegen.deinit();
+    codegen.arch = .aarch64;
+    codegen.source_file = "minimal.home";
+
+    const asm_code = try codegen.generate(program);
+    try std.testing.expect(std.mem.indexOf(u8, asm_code, ".global kernel_main") != null);
+    try std.testing.expect(codegen.extern_fns.contains("board_putc"));
 }

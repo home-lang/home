@@ -87,19 +87,27 @@ pub const EnhancedReporter = struct {
     }
 
     pub fn deinit(self: *EnhancedReporter) void {
-        var it = self.source_files.valueIterator();
-        while (it.next()) |source| {
-            self.allocator.free(source.*);
+        var it = self.source_files.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
         }
         self.source_files.deinit();
     }
 
     /// Register source file for better error reporting
     pub fn registerSource(self: *EnhancedReporter, file_path: []const u8, source: []const u8) !void {
-        const path_copy = try self.allocator.dupe(u8, file_path);
-        errdefer self.allocator.free(path_copy);
         const source_copy = try self.allocator.dupe(u8, source);
         errdefer self.allocator.free(source_copy);
+
+        if (self.source_files.getPtr(file_path)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = source_copy;
+            return;
+        }
+
+        const path_copy = try self.allocator.dupe(u8, file_path);
+        errdefer self.allocator.free(path_copy);
 
         try self.source_files.put(path_copy, source_copy);
     }
@@ -340,3 +348,18 @@ pub const EnhancedReporter = struct {
         }
     }
 };
+
+test "EnhancedReporter registerSource and deinit free keys and values without leaks" {
+    var reporter = EnhancedReporter.init(std.testing.allocator, .{});
+    defer reporter.deinit();
+
+    try reporter.registerSource("minimal.home", "export fn kernel_main(dtb: u64): void {}\n");
+    try reporter.registerSource("minimal.home", "export fn kernel_main(dtb: u64): void { return }\n");
+    try reporter.registerSource("other.home", "fn helper(): void {}\n");
+
+    try std.testing.expectEqual(@as(usize, 2), reporter.source_files.count());
+    try std.testing.expectEqualStrings(
+        "export fn kernel_main(dtb: u64): void { return }\n",
+        reporter.source_files.get("minimal.home").?,
+    );
+}

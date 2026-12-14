@@ -570,3 +570,35 @@ test "kernel word arithmetic respects unsigned and signed operands on both targe
         for (instructions) |insn| try testing.expect(std.mem.indexOf(u8, assembly, insn) != null);
     }
 }
+
+test "kernel codegen: minimal aarch64 entry with extern decl shuts down without leaks" {
+    const allocator = testing.allocator;
+    const source =
+        \\extern fn board_putc(ch: u8): void
+        \\export fn kernel_main(dtb: u64): void {}
+        \\
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    var lexer = Lexer.init(arena_allocator, source);
+    const tokens = try lexer.tokenize();
+
+    var parser = try Parser.init(arena_allocator, tokens.items);
+    parser.source_text = source;
+    parser.source_file = "minimal.home";
+
+    const program = try parser.parse();
+    try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var generator = codegen.HomeKernelCodegen.init(allocator, &parser.symbol_table, &parser.module_resolver);
+    defer generator.deinit();
+    generator.arch = .aarch64;
+    generator.source_file = "minimal.home";
+
+    const assembly = try generator.generate(program);
+    try testing.expect(std.mem.indexOf(u8, assembly, ".global kernel_main") != null);
+    try testing.expect(std.mem.indexOf(u8, assembly, "kernel_main:") != null);
+}
