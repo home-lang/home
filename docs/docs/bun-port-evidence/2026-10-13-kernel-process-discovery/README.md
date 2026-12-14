@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-kernel-process-discovery): Kernel process discovery — 2026-10-13."
+---
+
 # Kernel process discovery — 2026-10-13
 
 After the physical-footprint probe repair, an inspector baseline was refused with disk-measurement stop 123 and its build stopped with unavailable-memory stop 125. Direct diagnostics found ps stalled while df and the kernel footprint query returned promptly afterward. Neither inspector run receives pass credit.

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-async-properties): Native inspector promises, descriptors and cancellation — 2026-10-13."
+---
+
 # Native inspector promises, descriptors and cancellation — 2026-10-13
 
 Real JSC promise handles receive promise metadata and route `Runtime.awaitPromise` to their owning VM realm. Async function replies use the same native controller. Accessor-only property requests filter actual descriptors without invoking getters. Literal `objectId` fields inside user JSON remain unchanged across command arguments and by-value replies. Promise classification inspects the native value, including a control proving a user class named Promise is not classified as a promise.

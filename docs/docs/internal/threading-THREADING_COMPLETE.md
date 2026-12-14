@@ -1,3 +1,7 @@
+---
+description: "Historical milestone report describing the POSIX-style threading API and concurrency primitives designed for Home OS."
+---
+
 # Complete Threading System - Implementation Complete ✅
 
 ## Summary

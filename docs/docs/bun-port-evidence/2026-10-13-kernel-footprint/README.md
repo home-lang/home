@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-kernel-footprint): Kernel physical-footprint probe — 2026-10-13."
+---
+
 # Kernel physical-footprint probe — 2026-10-13
 
 The ordinary inspector baseline and corrected build each stopped with guard exit 125 after eight unavailable memory measurements. Three direct footprint(1) probes also exceeded the existing two-second deadline. These runs receive no inspector runtime/build pass credit.

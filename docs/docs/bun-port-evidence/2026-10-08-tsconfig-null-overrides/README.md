@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-tsconfig-null-overrides): TypeScript config null overrides and recovery diagnostics."
+---
+
 # TypeScript config null overrides and recovery diagnostics
 
 This checkpoint closes the null-override and malformed-list slice of

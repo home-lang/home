@@ -1,3 +1,7 @@
+---
+description: "Historical milestone summary of pure-Zig audio codecs and signal-processing features in Home's audio package."
+---
+
 # Audio Library - Advanced Features Implementation
 
 ## Overview

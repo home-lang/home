@@ -1,3 +1,7 @@
+---
+description: "Documentation of native C++ runtime binding ownership and reproducible macOS compiler-only build commands."
+---
+
 # Native runtime binding ownership
 
 Home's JSC-enabled build still links most C++ bindings and vendor libraries from a configured local Bun build. A successful build is not evidence that every runtime component has been ported into Home.

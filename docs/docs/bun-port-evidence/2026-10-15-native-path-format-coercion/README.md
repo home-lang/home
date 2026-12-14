@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-15-native-path-format-coercion): Native path format coercion."
+---
+
 # Native path format coercion
 
 Source `6826c3f99d8575d1548654cafa00cb8385429c6d` ports #900 in owned native Zig. Path format now reads the original extension's index zero before coercion, compares that value strictly with the dot string, and preserves the original field's truthiness when deciding whether to prepend a dot. The native adapter retains short-circuit getter order, root identity, direct base returns, empty coercions, symbols and thrown getter/coercion values. Returned indexed values and retained fields remain rooted across user callbacks and collection. UTF-16 code units survive native output construction.

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-parsed-umd-exports): Parsed UMD namespace exports."
+---
+
 # Parsed UMD namespace exports
 
 Published source: [30ab18c8c](https://github.com/home-lang/home/commit/30ab18c8c).

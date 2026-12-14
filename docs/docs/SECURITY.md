@@ -1,3 +1,7 @@
+---
+description: "Security policy, memory-safety assumptions, vulnerability reporting guidance, and hardening principles for Home."
+---
+
 # Security Policy for Home Programming Language
 
 This document outlines the security architecture, assumptions, and guidelines for the Home programming language.

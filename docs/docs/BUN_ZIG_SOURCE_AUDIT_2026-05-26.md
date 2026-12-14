@@ -1,3 +1,7 @@
+---
+description: "Source-presence audit verifying Home's vendored Bun Zig runtime files against the pinned upstream commit as of May 2026."
+---
+
 # Bun Zig Source Audit - 2026-05-26
 
 Audit workspace: `/tmp/home-bun-parity-main`

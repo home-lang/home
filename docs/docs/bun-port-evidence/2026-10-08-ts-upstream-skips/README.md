@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-upstream-skips): TypeScript upstream unsupported-option accounting."
+---
+
 # TypeScript upstream unsupported-option accounting
 
 This checkpoint ports the dynamic compiler-option skip boundary from the

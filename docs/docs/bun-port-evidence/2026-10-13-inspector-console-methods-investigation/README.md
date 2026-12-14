@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-console-methods-investigation): Console method investigation — 2026-10-13."
+---
+
 # Console method investigation — 2026-10-13
 
 The unchanged executable from main `4852a2330` completes the retained-context method probe on Node and Home. Owner and VM realm console.count calls produce count Runtime events in Node and none in Home. Native timeLog/timeEnd events are absent in Home. Node groupEnd and clear carry method-name string arguments; Home emits empty args. Debug, info, error, trace, dir, dirxml, table, assert and group event types arrive in both runtimes. Raw argument, stack and object-preview differences remain available in the archive; this is not full schema parity.

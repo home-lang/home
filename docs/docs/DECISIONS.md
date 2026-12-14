@@ -1,3 +1,7 @@
+---
+description: "Architectural and language design decision log for Home, recording context, alternatives considered, and rationale."
+---
+
 # Home Technical Decisions
 
 Track architectural and design decisions to maintain consistency and provide historical context.

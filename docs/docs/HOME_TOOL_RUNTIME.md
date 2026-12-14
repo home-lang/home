@@ -1,3 +1,7 @@
+---
+description: "Overview of home-tool, Home's standalone JavaScript and TypeScript repository-tool runtime backed by Home's TS frontend."
+---
+
 # Home repository-tool runtime
 
 `home-tool` runs standalone JavaScript and TypeScript repository utilities on

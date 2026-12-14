@@ -1,3 +1,7 @@
+---
+description: "Guide to Home's compile-time checked Typed ORM covering schema validation, typed queries, and relationships."
+---
+
 # Home Typed ORM - Complete Guide
 
 > **Fully Type-Safe ORM with Compile-Time Validation**

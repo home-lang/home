@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-17-ts-baseline-handles): TypeScript conformance baseline handles."
+---
+
 # TypeScript conformance baseline handles
 
 This is a partial input-fidelity repair for [#841](https://github.com/home-lang/home/issues/841). The previous loader validated baseline paths with `access` and later reopened them by pathname. A baseline root replaced between those operations could redirect expected diagnostics to a different file. The shared `readFileAlloc` also returned a short slice when a file shrank after `stat`, although the allocation had the original larger length.

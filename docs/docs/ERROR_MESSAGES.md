@@ -1,3 +1,7 @@
+---
+description: "Guide to Home's diagnostic formatting, source snippets, labels, recovery behavior, and builder API."
+---
+
 # Error Messages and Diagnostics in Home
 
 This document describes the comprehensive error message and diagnostic system implemented for the Home programming language.

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-native-dirent-encoding): Native Dirent buffers and recursive name encodings."
+---
+
 # Native Dirent buffers and recursive name encodings
 
 Source `5e3cdf8c8` completes the local #897 batch in owned native Zig code. withFileTypes dispatch precedes plain byte-array selection. Dirent names retain raw bytes and become Node Buffers; plain readdir byte arrays also become Node Buffers rather than Uint8Arrays. Root Buffer paths preserve caller identity, sibling descendant parent Buffers share identity, and root strings preserve spelling. Parent displays encode the whole relative directory while traversal keeps filesystem bytes. Recursive async names apply the requested encoding. UTF-16 parent construction preserves lone surrogates. Bun’s legacy path alias is retained.

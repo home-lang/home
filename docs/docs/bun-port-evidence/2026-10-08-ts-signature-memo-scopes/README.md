@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-signature-memo-scopes): Signature substitution memo scopes."
+---
+
 # Signature substitution memo scopes
 
 Source: [b1242be3a](https://github.com/home-lang/home/commit/b1242be3a).

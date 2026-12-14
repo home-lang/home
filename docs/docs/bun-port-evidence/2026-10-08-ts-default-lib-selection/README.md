@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-default-lib-selection): TypeScript default-library selection."
+---
+
 # TypeScript default-library selection
 
 This checkpoint corrects the library filename selected by `ts_program` for

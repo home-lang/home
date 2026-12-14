@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-07-ts-harness-honesty): Type-only declaration spaces and conformance honesty."
+---
+
 # Type-only declaration spaces and conformance honesty
 
 Previous TypeScript corpus pass claims are withdrawn. The harness at the source

@@ -113,7 +113,7 @@ export function auditDocsMetadata(directory) {
   const violations = [];
   const titles = new Map();
   const canonicals = new Map();
-  const descriptions = new Set();
+  const descriptions = new Map();
 
   if (files.length === 0) {
     violations.push({
@@ -246,7 +246,17 @@ export function auditDocsMetadata(directory) {
       }
     }
 
-    if (description !== null) descriptions.add(description);
+    if (description !== null) {
+      const existing = descriptions.get(description);
+      if (existing) {
+        violations.push({
+          file: display,
+          message: `description duplicates ${existing}: ${description}`,
+        });
+      } else {
+        descriptions.set(description, display);
+      }
+    }
   }
 
   return {

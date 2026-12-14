@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-16-ts-baseline-input-invariance): Conformance options independent of baseline availability."
+---
+
 # Conformance options independent of baseline availability
 
 This is one input-fidelity repair for [#841](https://github.com/home-lang/home/issues/841), not a full conformance claim. The loader already enumerated fixture variants and materialized each selected directive, but then derived several compiler options from whichever expected `.errors.txt` or `.js` baseline happened to exist. A missing baseline therefore changed execution inputs instead of just expectations.

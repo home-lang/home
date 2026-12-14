@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-17-ts-generic-numeric-index-write): Numeric index signatures in generic write constraints."
+---
+
 # Numeric index signatures in generic write constraints
 
 This closes the remaining `keyofAndIndexedAccess2.ts` mismatch in [#832](https://github.com/home-lang/home/issues/832), within the broader [#66](https://github.com/home-lang/home/issues/66) work. Home reported an extra TS2345 for `cb(param.elements[0])` when `T` extends a union of `string[]` and `number[]`-valued `elements` properties and the callback accepts `T["elements"][number]`. The reference TypeScript baseline has no diagnostic there.

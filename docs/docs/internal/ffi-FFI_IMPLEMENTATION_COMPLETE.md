@@ -1,3 +1,7 @@
+---
+description: "Historical milestone report documenting Home's C ABI FFI compatibility layer and interop bindings."
+---
+
 # FFI/C Compatibility Layer Implementation Complete ✓
 
 ## Summary

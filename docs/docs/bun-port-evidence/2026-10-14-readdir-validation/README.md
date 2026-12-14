@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-readdir-validation): Native readdir validation."
+---
+
 # Native readdir validation
 
 The stable native executable `d9a67421dbbf0c7407cc893e763823b28eb04ab36c42b9d9fb8b0ea136660488` validates walker source `26a428426` and the owned corpus/fixture controls from `a8be1de85`. All five owned control invocations pass: Node ALPN callback, Home ALPN callback/storage, Home fetch connection timing, and Home init entry preservation. Node and Home recursive traversal controls also pass.

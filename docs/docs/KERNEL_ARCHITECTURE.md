@@ -1,3 +1,7 @@
+---
+description: "Architecture overview of Home OS kernel subsystems covering memory management, processes, filesystems, and networking."
+---
+
 # Home OS Kernel Architecture
 
 **Last Updated**: 2025-10-24

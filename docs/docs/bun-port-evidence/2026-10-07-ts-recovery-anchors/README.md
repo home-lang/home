@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-07-ts-recovery-anchors): Recovery semantics and JSDoc declaration anchors."
+---
+
 # Recovery semantics and JSDoc declaration anchors
 
 This batch restores the four exact mismatches recorded at `02517756a`:

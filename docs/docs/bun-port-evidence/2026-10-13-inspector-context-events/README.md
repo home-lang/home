@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-context-events): Inspector context event timing and retirement — 2026-10-13."
+---
+
 # Inspector context event timing and retirement — 2026-10-13
 
 Creation notifications now reach the connected local inspector before `createContext` returns, matching Node. Disable suppresses creation events and re-enable reports existing contexts. Callback-driven disconnect/reconnect leaves the native context usable. Retirement on the owner loop removes the frontend and both exposed/native object maps before announcing destruction.

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-console-collection-investigation): Inspector console and VM collection investigation — 2026-10-13."
+---
+
 # Inspector console and VM collection investigation — 2026-10-13
 
 The normal revised Debug build completed 56/56 steps. Node controls cover owner/realm console events, native object properties, disable and independent sessions, plus dropped-context collection and announced unused-realm destruction. Home acceptance is queued behind a confirmed live shared-machine validation job, with no pass credit yet.

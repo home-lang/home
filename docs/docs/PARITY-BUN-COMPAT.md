@@ -1,3 +1,7 @@
+---
+description: "Per-symbol parity status for Home's packages/compat shim that allows vendored Bun code to compile against Home."
+---
+
 # Bun compatibility shim (`packages/compat/`)
 
 Detailed per-symbol status for the `bun` compatibility shim that

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-vm-display-and-discovery): VM displayErrors and complete pinned VM discovery."
+---
+
 # VM displayErrors and complete pinned VM discovery
 
 This checkpoint implements #892 and contributes to #66. Native script execution now decorates error stacks only when displayErrors is enabled. The default and true behavior is preserved. False leaves the original thrown error untouched and does not invoke a user-defined stack getter. Nested VM boundaries retain decoration already applied by an enabled inner boundary; an enabled outer boundary can decorate an undecorated error once.

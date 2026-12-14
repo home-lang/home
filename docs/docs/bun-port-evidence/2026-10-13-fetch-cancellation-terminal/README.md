@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-fetch-cancellation-terminal): Native fetch cancellation and terminal timing — 2026-10-13."
+---
+
 # Native fetch cancellation and terminal timing — 2026-10-13
 
 Explicit cancellation of an unread native stream now invokes its existing source cancellation without starting or pulling it. Response cancellation terminates the underlying HTTP request rather than treating it as finalizer abandonment. The HTTP result captures the actual failed/aborted terminal transition; an aborted response with measured headers publishes its resource timing once. Signal abort and unread cancellation both retain real response phases and received byte counts.

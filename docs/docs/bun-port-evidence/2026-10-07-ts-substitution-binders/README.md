@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-07-ts-substitution-binders): Substitution binders and per-file syntax."
+---
+
 # Substitution binders and per-file syntax
 
 Repeated generic substitution created fresh callable binders while attaching

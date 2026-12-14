@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-bundled-libraries): TypeScript bundled compiler-host libraries."
+---
+
 # TypeScript bundled compiler-host libraries
 
 This checkpoint wires the pinned TypeScript standard-library inputs into

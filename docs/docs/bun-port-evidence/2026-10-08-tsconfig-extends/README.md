@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-tsconfig-extends): TypeScript virtual tsconfig inheritance."
+---
+
 # TypeScript virtual `tsconfig` inheritance
 
 This checkpoint replaces the conformance adapter's single-file

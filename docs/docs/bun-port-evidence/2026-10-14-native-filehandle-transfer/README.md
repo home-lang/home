@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-native-filehandle-transfer): Native FileHandle structured-clone transfer."
+---
+
 # Native FileHandle structured-clone transfer
 
 Source `988badf238c5a1a3ad55c61f429a1bae5202d039` replaces the workerData public-string marker/graph-rewriting path with native structured-clone FileHandle branding and transfer tickets. Successful serialization moves native descriptor ownership; failures retain senders. Serialized-value destruction and receive-scope cleanup close dropped or unreferenced descriptors. Receiver construction adopts once and preserves aliases through arrays, cycles, Maps and Sets. The same native codec serves workerData, MessagePort messages and structuredClone transfers. SDK class/global-object layouts are unchanged; the owned native FileHandle cell traces its wrapper, validator and flag.

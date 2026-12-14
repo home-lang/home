@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-transfer-scratch): Owned transfer scratch and member batches."
+---
+
 # Owned transfer scratch and member batches
 
 Source: [bdb366c03](https://github.com/home-lang/home/commit/bdb366c03).

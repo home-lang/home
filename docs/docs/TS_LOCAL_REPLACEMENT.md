@@ -1,3 +1,7 @@
+---
+description: "Qualification status and control evidence for replacing local tsc invocations with home-tsc across real repositories."
+---
+
 # Local TypeScript replacement qualification
 
 Replacing `tsc` across the local project tree is **not yet qualified**. Passing

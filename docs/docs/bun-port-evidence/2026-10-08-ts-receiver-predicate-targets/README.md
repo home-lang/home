@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-receiver-predicate-targets): Receiver predicate targets and locations."
+---
+
 # Receiver predicate targets and locations
 
 Source: [0b8d584c1](https://github.com/home-lang/home/commit/0b8d584c1).

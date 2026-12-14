@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-mkdir-callback-results): Recursive mkdir callback results."
+---
+
 # Recursive mkdir callback results
 
 This checkpoint contributes to #893 and #66. The public node:fs mkdir wrapper previously discarded the native first-created path, causing two unchanged fs-mkdir.test.ts cases to fail. It now forwards (null, firstPathCreated) when a recursive operation creates a directory, and one error argument otherwise. The callback receiver remains undefined, matching the reference wrapper, while execution remains in the actual native FSREQCALLBACK scope. Promise mkdir preserves the native return independently.

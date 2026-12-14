@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-15-native-bake-full-suite): Native Bake full-suite checkpoint."
+---
+
 # Native Bake full-suite checkpoint
 
 Source: `ccecdcf9b0ddceb40473a0054d9cd462fb3cfb75`. Bun corpus: `4982b91e3702094330f3be3883354c52b8c01323`. Platform: Darwin arm64/APFS. Parent: [#66](https://github.com/home-lang/home/issues/66); tranche: [#902](https://github.com/home-lang/home/issues/902).

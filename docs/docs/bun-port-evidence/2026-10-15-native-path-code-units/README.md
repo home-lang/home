@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-15-native-path-code-units): Native path code units and evaluation order."
+---
+
 # Native path code units and evaluation order
 
 Source `c9347d9dbf115045d4734f6dac4f442167822251` repairs #898 in owned native Zig. JavaScript UTF-16 strings now reach the generic path algorithms without lossy UTF-8 conversion. Mixed arguments widen Latin1 code units, and results preserve lone high/low and paired surrogates across basename, dirname, extname, join, normalize, parse, format, relative, resolve, and Windows namespace conversion. Filesystem byte encoding remains in filesystem adapters. Previously unused UTF-16 branches now use generic overlap-safe copies and a working CWD converter. Parsed result fields remain rooted during allocation.

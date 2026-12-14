@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-realms): Native inspector VM realms — 2026-10-13."
+---
+
 # Native inspector VM realms — 2026-10-13
 
 Source `2d9025ce5` exposes actual VM contexts with their names/origins and native identities. Context-specific evaluation, separate remote handles, own properties and release use the owning JSC controller. Cross-world object arguments receive the Node inspector command error, while same-world arguments retain native identity. Request-method-aware translation maps JSC property arrays to the CDP response field. Missing metadata and missing object IDs are guarded before native value/map access.

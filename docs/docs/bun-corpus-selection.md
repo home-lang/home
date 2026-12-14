@@ -1,3 +1,7 @@
+---
+description: "Contract for Home's native Bun corpus selection, expectations parsing, platform filtering, and sharding rules."
+---
+
 # Native corpus selection
 
 The native selection modules port the file-selection contracts in `scripts/runner.node.mjs` at Bun `4982b91e3702094330f3be3883354c52b8c01323`. Selection records describe coverage; they do not represent passing tests. Full CI setup and execution remain tracked in [#724](https://github.com/home-lang/home/issues/724), under [#66](https://github.com/home-lang/home/issues/66).

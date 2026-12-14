@@ -1,3 +1,7 @@
+---
+description: "Historical summary of Home's Vitest-compatible testing framework coverage across matchers, mocks, and snapshots."
+---
+
 # Home Vitest-Compatible Testing Coverage
 
 ## Summary

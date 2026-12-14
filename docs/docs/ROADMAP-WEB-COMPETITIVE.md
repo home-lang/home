@@ -1,3 +1,7 @@
+---
+description: "Roadmap for Home web and application development ergonomics, tooling, and ecosystem competitiveness."
+---
+
 # Home Web/Application Development Competitive Roadmap
 
 **Goal**: Make Home a compelling alternative to PHP, TypeScript, Python, and Ruby for web and application development

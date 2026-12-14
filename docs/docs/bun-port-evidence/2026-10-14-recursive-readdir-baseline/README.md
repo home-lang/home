@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-recursive-readdir-baseline): Recursive readdir baseline and pending native batch."
+---
+
 # Recursive readdir baseline and pending native batch
 
 Source checkpoint `26a428426d7402fbf486517c6135f32e56355610` appends already-relative descendant names directly, encodes each opened directory’s parent path once, and returns an allocation error while freeing copied paths when synchronous queue growth fails. The maintained integration control covers relative/normalized roots, Unicode, POSIX literal backslashes, Dirent parent paths, retained results and filesystem mutation freshness. Installed Node passes that control; Pickier, Zig formatting and diff checks pass. Native compilation and Home behavior are pending.

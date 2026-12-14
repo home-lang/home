@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-stat-timestamps): Native Stats Instants and timestamp precision."
+---
+
 # Native Stats Instants and timestamp precision
 
 Source `caee73138ed00c717e7bb2542693101aeb1747af` adds native `atimeInstant`, `mtimeInstant`, `ctimeInstant` and `birthtimeInstant` accessors. Native filesystem seconds/nanoseconds are retained directly; BigInt Stats keep signed 128-bit intermediate timestamps and BigInt millisecond division, including both call and constructor/subclass paths. Actual partial-nanosecond symbol properties support ordinary inherited and proxy access. Lazy property definition and setters respect extensibility. The existing SDK constructor/global-object layouts remain unchanged, and NodeFSStatBinding.cpp is now an owned native build input.

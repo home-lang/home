@@ -1,3 +1,7 @@
+---
+description: "Reference for equality, numeric, string, truthiness, and negated assertion matchers in Home's testing framework."
+---
+
 # Home Testing Matchers Reference
 
 Complete reference for all available matchers in Home's modern testing framework.

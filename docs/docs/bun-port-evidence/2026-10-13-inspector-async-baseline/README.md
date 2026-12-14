@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-async-baseline): Inspector promises and accessor baseline — 2026-10-13."
+---
+
 # Inspector promises and accessor baseline — 2026-10-13
 
 Two strengthened controls pass on Node and fail on the pinned main Home executable. Source and executable hashes are verified. The ordinary diagnostic confirms missing promise subtype, unrouted realm promiseObjectId (-32000), and accessor-only requests returning data descriptors.

@@ -1,3 +1,7 @@
+---
+description: "Path-by-path and byte-by-byte re-verification of Home's vendored Bun runtime source ledger against pinned upstream."
+---
+
 # Bun Zig Source Audit - 2026-06-01
 
 Re-verification of the "port everything over" (source-presence) ledger

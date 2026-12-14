@@ -1,3 +1,7 @@
+---
+description: "Bisection report investigating the diag-arena and interner heap-state retention behavior in ts_conformance."
+---
+
 # §3.A follow-up — diag-arena/interner heap-state leak: bisection report
 
 **Investigation date:** 2026-05-14

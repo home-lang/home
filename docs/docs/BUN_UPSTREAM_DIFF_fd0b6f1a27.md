@@ -1,3 +1,7 @@
+---
+description: "Triaged diff of upstream Bun engine commits between Home's pinned runtime baseline and newer upstream revisions."
+---
+
 # Bun upstream diff — candidate task list
 
 Port baseline (Home): `packages/runtime/UPSTREAM_SHA.txt` = `fd0b6f1a271fca0b8124b69f230b100f4d636af6`.

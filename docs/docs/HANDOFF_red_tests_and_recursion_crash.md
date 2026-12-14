@@ -1,3 +1,7 @@
+---
+description: "Historical hand-off notes tracking ts_checker test regressions and the resolved checkExpression stack-overflow guard."
+---
+
 # Hand-off: red `ts_checker` tests + full-corpus recursion crash
 
 Captured 2026-06-09 against `main` (HEAD `31928a91`, "Object.prototype members

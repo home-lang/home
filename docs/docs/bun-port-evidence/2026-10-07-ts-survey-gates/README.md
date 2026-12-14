@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-07-ts-survey-gates): TypeScript iteration recovery and corpus-gate evidence."
+---
+
 # TypeScript iteration recovery and corpus-gate evidence
 
 The unchanged pinned conformance prefix improved from 2,985/3,020 to

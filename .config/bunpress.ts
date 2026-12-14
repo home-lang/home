@@ -57,8 +57,13 @@ export default {
     meta: {
       'theme-color': '#c2410c',
       'og:image': 'https://home-lang.org/og.png',
+      'og:image:width': '1200',
+      'og:image:height': '630',
+      'og:image:type': 'image/png',
+      'og:image:alt': 'Home programming language — Systems code that reads like TypeScript',
       'twitter:card': 'summary_large_image',
       'twitter:image': 'https://home-lang.org/og.png',
+      'twitter:image:alt': 'Home programming language — Systems code that reads like TypeScript',
     },
   },
 

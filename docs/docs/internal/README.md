@@ -1,3 +1,7 @@
+---
+description: "Index of historical milestone and session notes archived for Home contributors outside the live user reference."
+---
+
 # Internal notes
 
 This directory holds milestone-style implementation reports that were

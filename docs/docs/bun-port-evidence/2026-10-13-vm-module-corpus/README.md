@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-vm-module-corpus): Native VM module corpus and code-generation options."
+---
+
 # Native VM module corpus and code-generation options
 
 This checkpoint follows #66, #885 and #889. It tests unchanged files from Bun commit `4982b91e3702094330f3be3883354c52b8c01323` through Home's native corpus runner on macOS arm64. Original source hashes and launch flags are preserved in the raw reports.

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-relation-substitution-service): Relation substitution through owned type graphs."
+---
+
 # Relation substitution through owned type graphs
 
 Published source: [d1b893abf](https://github.com/home-lang/home/commit/d1b893abf).

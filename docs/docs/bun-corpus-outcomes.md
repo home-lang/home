@@ -1,3 +1,7 @@
+---
+description: "Specification of durable events.jsonl and JUnit outcome records emitted by Home's native Bun corpus runner."
+---
+
 # Native corpus outcome records
 
 The native corpus CLI creates a new results directory for every invocation and prints its absolute path. The default location is `zig-out/bun-corpus-results/<unique-id>`. Set `HOME_BUN_CORPUS_REPORT_DIR` to a new directory to choose a durable destination; its parent must already exist. Existing destinations are rejected before any fixture executes.

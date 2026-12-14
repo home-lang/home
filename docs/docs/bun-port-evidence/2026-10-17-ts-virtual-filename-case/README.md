@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-17-ts-virtual-filename-case): TypeScript virtual filename directive casing."
+---
+
 # TypeScript virtual filename directive casing
 
 This is a partial input-fidelity repair for [#841](https://github.com/home-lang/home/issues/841). The TypeScript conformance fixture `ts-expect-error-js.ts` declares `// @fileName: a.js`. Home recognized only `@filename:` and `@Filename:`, so it compiled the case under the physical fixture name and reported `ts-expect-error-js.ts(3,1)` instead of the upstream baseline's `a.js(3,1)`.

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-cyclic-substitution-references): Owned cyclic substitution references."
+---
+
 # Owned cyclic substitution references
 
 Sources: [9e98f427d](https://github.com/home-lang/home/commit/9e98f427d) and

@@ -808,7 +808,7 @@ def main() -> int:
     ap.add_argument("--ts-timeout", type=float, default=45.0)
     ap.add_argument("--json-out", default="docs/compatibility-status.json")
     ap.add_argument("--md-out", default="docs/docs/COMPATIBILITY_STATUS.md")
-    ap.add_argument("--also-md", default="docs/COMPATIBILITY_STATUS.md")
+    ap.add_argument("--also-md", default="")
     ap.add_argument("--update-passing", action="store_true")
     args = ap.parse_args()
 

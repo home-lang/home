@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-root-admission): TypeScript conformance root-file admission."
+---
+
 # TypeScript conformance root-file admission
 
 This checkpoint ports the pinned TypeScript harness distinction between files

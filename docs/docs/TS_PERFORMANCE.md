@@ -1,3 +1,7 @@
+---
+description: "Reproducible TypeScript frontend benchmark methodology and verified median results comparing home-tsc, tsgo, and tsc."
+---
+
 # TypeScript frontend performance
 
 Home maintains a reproducible frontend benchmark for `home-tsc`, TypeScript's

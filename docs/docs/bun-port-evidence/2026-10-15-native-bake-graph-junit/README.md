@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-15-native-bake-graph-junit): Bake graph invariant and native JUnit identities."
+---
+
 # Bake graph invariant and native JUnit identities
 
 Source `d8c890b03e45a36a121503d3218b39a45fd60431` restores the original Bake ClientFile.Packed release invariant and ports valid, reversible native JUnit identities. Real entry-point promise callbacks are now explicitly linked in filtered native roots. No SDK class/global layouts or ABI headers change.

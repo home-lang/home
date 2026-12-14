@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-filesystem-core): Filesystem core, copy and full fs.test.ts baseline."
+---
+
 # Filesystem core, copy and full fs.test.ts baseline
 
 The native Home executable at source `e9f65141f1386177e7cb26a81e48626bd395c771` ran 102 unchanged originals from Bun pin `4982b91e3702094330f3be3883354c52b8c01323` on Darwin arm64. All 102 commands and their independent corpus validators returned zero. The selection contains 350 passing registered cases and 94 passing process checks, zero failures, TODOs, filtering or retries, with 15 original case skips and two complete-file skips receiving no pass credit.

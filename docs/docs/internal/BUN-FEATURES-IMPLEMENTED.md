@@ -1,3 +1,7 @@
+---
+description: "Historical milestone summary of Bun-inspired package manager scripts and workflow features explored in Home."
+---
+
 # Bun-Inspired Features - Implementation Complete! 🎉
 
 This document summarizes all the Bun-inspired features that have been implemented in Home's package manager.

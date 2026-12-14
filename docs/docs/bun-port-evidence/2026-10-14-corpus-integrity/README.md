@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-corpus-integrity): Full corpus integrity and native build checkpoint."
+---
+
 # Full corpus integrity and native build checkpoint
 
 Source `a8be1de85f7a2dd613fba0bf82ecb9b59eeabb78` introduces a reproducible audit of all 12,996 pinned Git-tree entries, checking regular bytes, symlink targets, executable modes, manifest completeness/duplicates and the removal-only expectation policy. The audit passes. Six real-Git-tree controls reject changed assertions/fixture bytes, symlink targets, executable modes, added exclusions, altered pinned references and inventory gaps; an assertion file cannot be declared as fixture maintenance. Pickier and diff checks pass.

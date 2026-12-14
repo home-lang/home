@@ -1,3 +1,7 @@
+---
+description: "Historical milestone report covering Multiboot2 bootloader integration and header generation for Home OS."
+---
+
 # Bootloader Implementation Complete ✓
 
 ## Summary

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-static-skips): TypeScript static disabled-fixture accounting."
+---
+
 # TypeScript static disabled-fixture accounting
 
 This checkpoint ports the whole-fixture exclusion list from the pinned

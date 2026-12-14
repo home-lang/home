@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-07-ts-corpus-inputs): Compiler inputs and real declaration files."
+---
+
 # Compiler inputs and real declaration files
 
 Compiler options and diagnostic filenames no longer come from expected

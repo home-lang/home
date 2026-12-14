@@ -1,3 +1,7 @@
+---
+description: "Historical milestone report covering early Home IDE extension, debugger, profiler, and package registry tooling."
+---
+
 # Home Tooling - Complete Implementation ✅
 
 Complete tooling suite for the Home programming language including IDE support, debugger, profiler, and package registry.
@@ -11,7 +15,7 @@ Complete tooling suite for the Home programming language including IDE support, 
 3. [Debugger](#debugger)
 4. [Profiler](#profiler)
 5. [Package Registry](#package-registry)
-6. [Installation & Setup](#installathome--setup)
+6. [Installation & Setup](#installation--setup)
 7. [Usage Examples](#usage-examples)
 
 ---

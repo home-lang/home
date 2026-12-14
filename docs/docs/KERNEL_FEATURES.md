@@ -1,3 +1,7 @@
+---
+description: "Reference for Home's kernel package primitives supporting type-safe, zero-cost operating system development."
+---
+
 # Home Kernel Package - OS Development Features
 
 > **Complete OS development primitives for the Home programming language**

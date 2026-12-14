@@ -1,3 +1,7 @@
+---
+description: "Language-level security hardening recommendations covering Home's compiler, type system, memory model, and runtime."
+---
+
 # Home Programming Language - Security Hardening Guide
 
 **Date**: 2025-10-24

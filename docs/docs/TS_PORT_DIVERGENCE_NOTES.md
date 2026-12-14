@@ -1,3 +1,7 @@
+---
+description: "Record of observable diagnostic differences between typescript-go and classic TypeScript and how Home resolves them."
+---
+
 # TypeScript Port-Divergence Notes
 
 > Companion to [`TS_DIAGNOSTIC_CODE_STATUS.md`](./TS_DIAGNOSTIC_CODE_STATUS.md) and

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-07-ts-export-assignment-owners): Declaration export-assignment owners."
+---
+
 # Declaration export-assignment owners
 
 Source: [51db032e9](https://github.com/home-lang/home/commit/51db032e9).

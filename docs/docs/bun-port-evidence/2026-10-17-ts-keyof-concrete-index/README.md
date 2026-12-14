@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-17-ts-keyof-concrete-index): Concrete receiver indexed by a constrained key."
+---
+
 # Concrete receiver indexed by a constrained key
 
 This repairs one exact TypeScript conformance mismatch in [#832](https://github.com/home-lang/home/issues/832), under the broader [#66](https://github.com/home-lang/home/issues/66) work. In `keyofAndIndexedAccess.ts`, Home emitted two extra TS7053 diagnostics for `shape[key]` where `K` is constrained to `keyof Shape` or to the literal subset `"width" | "height"`. TypeScript accepts both reads.

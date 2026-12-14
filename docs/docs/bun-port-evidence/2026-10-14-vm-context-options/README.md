@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-vm-context-options): Native VM context option snapshots."
+---
+
 # Native VM context option snapshots
 
 This checkpoint implements #890, following the flag-default and exception-propagation fix in #889. It contributes to #66 and leaves the broader VM lifetime work in #885 open.

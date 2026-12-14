@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-null-key-controls): Inspector null-key controls — 2026-10-13."
+---
+
 # Inspector null-key controls — 2026-10-13
 
 The null-key/context-ID source (`311f18d42`) and subsequent draft bridge (`0d4df1f1f`) each completed a normal 56/56-step Debug build. Compilation does not establish runtime compatibility.

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-15-native-path-unicode-case): Native Windows Unicode path comparison."
+---
+
 # Native Windows Unicode path comparison
 
 Source `c2e235434db14b4c4a8d610ad0f2d34f7f7cc891` ports the Unicode comparisons tracked in #899. Home's owned native path unit calls JavaScriptCore's locale-independent lowercase converter through a private BunString bridge. The caller owns and releases its StringImpl result; SDK class/global layouts and header guards remain unchanged. Native relative paths compare the lowercased strings, preserve destination spelling, and use Node's component algorithm when lowercase changes code-unit length. Resolve/device comparisons share the Unicode-aware comparison. ASCII comparisons retain their direct path, and POSIX comparisons remain case-sensitive.

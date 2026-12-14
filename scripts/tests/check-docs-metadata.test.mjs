@@ -77,7 +77,7 @@ describe("documentation metadata policy", () => {
     });
   });
 
-  test("rejects duplicate page titles and canonical URLs", () => {
+  test("rejects duplicate page titles, canonical URLs, and descriptions", () => {
     withTemporarySite((site) => {
       mkdirSync(join(site, "copy"));
       const html = validPage({ description: "Same", path: "/same", title: "Same" });
@@ -89,6 +89,7 @@ describe("documentation metadata policy", () => {
       expect(messages.some((message) => message.startsWith("canonical URL duplicates"))).toBe(
         true,
       );
+      expect(messages.some((message) => message.startsWith("description duplicates"))).toBe(true);
     });
   });
 

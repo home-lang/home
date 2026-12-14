@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-console-collection): Native inspector console and VM structure lifetime — 2026-10-13."
+---
+
 # Native inspector console and VM structure lifetime — 2026-10-13
 
 Each VM global now receives its own native Structure, preserving the template prototype. JSC initialization writes the realm into that Structure; using the parent-cached Structure retained the most recently created context. The pinned baseline reports `[false,true]` for two dropped contexts, while Node and repaired Home report `[false,false]`. The native heap path and pinned JSC initialization evidence are preserved.

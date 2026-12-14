@@ -1,3 +1,7 @@
+---
+description: "Breakdown of upstream TypeScript conformance test categories and file counts tracked by Home's compiler suite."
+---
+
 # TS Conformance Categories
 
 Source: typescript-go/tests/cases/conformance (microsoft/TypeScript)

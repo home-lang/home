@@ -1,3 +1,7 @@
+---
+description: "Execution plan coordinating Bun runtime parity documentation, measurement, and native source workstreams in Home."
+---
+
 # Bun Parity Plan - Home
 
 > **Status:** Planning baseline refreshed 2026-06-02. This is the

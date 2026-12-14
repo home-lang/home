@@ -1,3 +1,7 @@
+---
+description: "TypeScript compiler parity roadmap and tsgo source-verification plan for Home's native TypeScript frontend."
+---
+
 # TypeScript Parity Plan — Home
 
 > **Status:** Phase 0 in progress (started 2026-05-04). Authored 2026-05-04. Verified against tsgo source 2026-05-04 (see Appendix D). Settlers III TS-flavor Home remake planning added 2026-05-11 (see Appendix E).

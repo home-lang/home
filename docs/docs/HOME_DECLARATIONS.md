@@ -1,3 +1,7 @@
+---
+description: "Specification of Home .d.hm package declaration files used for fast LSP metadata, imports, and package boundaries."
+---
+
 # Home Declarations
 
 Home uses `.d.hm` files for package API metadata.

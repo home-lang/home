@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-14-vm-script-options): Native script option parsing and empty cached data."
+---
+
 # Native script option parsing and empty cached data
 
 This checkpoint contributes to #66 and #891. The broader VM lifetime acceptance in #885 remains open.

@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-07-ts-jsdoc-contracts): JSDoc contracts and mutable field inference."
+---
+
 # JSDoc contracts and mutable field inference
 
 The unchanged `overloadTag2` and `checkJsdocTypeTag5` fixtures now match their

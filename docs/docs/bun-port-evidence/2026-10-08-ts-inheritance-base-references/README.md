@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-inheritance-base-references): Mapped inheritance base references."
+---
+
 # Mapped inheritance base references
 
 Source: [4656fcaf3](https://github.com/home-lang/home/commit/4656fcaf3).

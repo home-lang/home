@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-13-inspector-console-buffered): Native console methods, buffered replay and cleared-realm lifetime — 2026-10-13."
+---
+
 # Native console methods, buffered replay and cleared-realm lifetime — 2026-10-13
 
 Home uses canonical SDK console records for count/reset, timeLog/timeEnd and buffered replay, preserving actual values, object handles, captured native stacks and timestamps. The owner console starts inspector state at attachment; VM native consoles retain their prior state. Connected state survives Runtime.disable, while notifications are suppressed. groupEnd and clear carry their method-name argument. SDK native counter/timer storage is retained; protocol metadata adds no JavaScript roots.

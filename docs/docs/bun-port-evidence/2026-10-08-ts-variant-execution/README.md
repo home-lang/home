@@ -1,3 +1,7 @@
+---
+description: "Verification evidence archive (2026-10-08-ts-variant-execution): TypeScript conformance variant execution."
+---
+
 # TypeScript conformance variant execution
 
 This checkpoint ports the pinned TypeScript runner's file-based variation
