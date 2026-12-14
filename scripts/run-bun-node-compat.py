@@ -15,10 +15,42 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def run_process_group(
+    cmd: list[str],
+    *,
+    timeout: int,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        return 124, "", f"TIMEOUT after {timeout}s"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int = 30) -> tuple[str, int, str, float]:
@@ -29,14 +61,11 @@ def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int 
         env["NODE_TEST_DIR"] = tmpdir
         env["NODE_TEST_TMPDIR"] = tmpdir
         env["TEST_SERIAL_ID"] = str(os.getpid())
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, start_new_session=True)
-            dt = time.monotonic() - t0
-            out = (proc.stdout + "\n" + proc.stderr).strip().splitlines()
-            summary = out[-1] if out else ""
-            return (str(path), proc.returncode, summary, dt)
-        except subprocess.TimeoutExpired:
-            return (str(path), 124, f"TIMEOUT after {timeout}s", time.monotonic() - t0)
+        rc, stdout, stderr = run_process_group(cmd, timeout=timeout, env=env)
+        dt = time.monotonic() - t0
+        out = (stdout + "\n" + stderr).strip().splitlines()
+        summary = out[-1] if out else ""
+        return (str(path), rc, summary, dt)
 
 
 def main() -> None:
@@ -44,7 +73,7 @@ def main() -> None:
     parser.add_argument("--home-tool", type=Path, default=Path("zig-out/bin/home-tool"))
     parser.add_argument("--fast", action="store_true", help="Run fast subset (first-party + smoke + core upstream)")
     parser.add_argument("--skip-bun-cross-check", action="store_true")
-    parser.add_argument("--jobs", type=int, default=min(6, max(1, os.cpu_count() or 2)))
+    parser.add_argument("--jobs", type=int, default=min(2, max(1, os.cpu_count() or 1)))
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent

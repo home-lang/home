@@ -12,10 +12,36 @@ import glob
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def run_process_group(cmd: list[str], *, timeout: int) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        return 124, "", f"TIMEOUT after {timeout}s"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 FAST_SUITES = [
     "test-ts-project-inventory.py",
@@ -70,14 +96,11 @@ def run_suite(
     if "--output" in help_txt:
         cmd += ["--output", str(out_dir)]
     t0 = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        dt = time.monotonic() - t0
-        lines = (proc.stderr or proc.stdout).strip().splitlines()
-        msg = lines[-1] if lines else ""
-        return (name, proc.returncode, msg, dt)
-    except subprocess.TimeoutExpired:
-        return (name, 124, f"TIMEOUT after {timeout}s", time.monotonic() - t0)
+    rc, stdout, stderr = run_process_group(cmd, timeout=timeout)
+    dt = time.monotonic() - t0
+    lines = (stderr or stdout).strip().splitlines()
+    msg = lines[-1] if lines else ""
+    return (name, rc, msg, dt)
 
 
 def ensure_native_reference(native_path: Path) -> Path:
@@ -119,7 +142,7 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--fast", action="store_true", help="Run fast pre-commit subset")
-    parser.add_argument("--jobs", type=int, default=min(4, max(1, (os.cpu_count() or 2) // 2)))
+    parser.add_argument("--jobs", type=int, default=min(2, max(1, (os.cpu_count() or 2) // 2)))
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args()
 
