@@ -4998,9 +4998,25 @@ pub const NativeCodegen = struct {
 
         const io = self.io orelse return error.ImportFailed;
         const cwd = Io.Dir.cwd();
-        const module_source = cwd.readFileAlloc(io, src_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch
-            cwd.readFileAlloc(io, direct_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch
+        // Resolve local imports (`src/<key>.home`, `<key>.home`) and stdlib imports
+        // (`import std/http` -> `packages/stdlib/src/http.home`, #799).
+        const module_source = blk: {
+            if (cwd.readFileAlloc(io, src_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+            if (cwd.readFileAlloc(io, direct_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+            if (std.mem.startsWith(u8, relative, "std/") or std.mem.startsWith(u8, relative, "stdlib/")) {
+                const sub = if (std.mem.startsWith(u8, relative, "std/")) relative["std/".len..] else relative["stdlib/".len..];
+                const std_cwd = try std.fs.path.join(self.allocator, &.{ "packages", "stdlib", "src", sub });
+                defer self.allocator.free(std_cwd);
+                if (cwd.readFileAlloc(io, std_cwd, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+                const std_root = try std.fs.path.join(self.allocator, &.{ root, "packages", "stdlib", "src", sub });
+                defer self.allocator.free(std_root);
+                if (cwd.readFileAlloc(io, std_root, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+                const std_parent = try std.fs.path.join(self.allocator, &.{ root, "..", "packages", "stdlib", "src", sub });
+                defer self.allocator.free(std_parent);
+                if (cwd.readFileAlloc(io, std_parent, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+            }
             return error.ImportFailed;
+        };
         var source_registered = false;
         errdefer if (!source_registered) self.allocator.free(module_source);
 
@@ -9226,9 +9242,135 @@ pub const NativeCodegen = struct {
                         }
                         if (is_println) {
                             // Write "\n" to stdout.
-                            const nl = try self.allocator.dupe(u8, "\n");
-                            try self.emitWriteStderrStaticBuf(nl);
+                            try self.emitWriteStderrStatic("\n");
                         }
+                        return;
+                    }
+
+                    // Native POSIX TCP socket builtins (#799) for x86-64 Linux & macOS.
+                    if (std.mem.eql(u8, func_name, "tcp_listen") and call.args.len == 1) {
+                        try self.generateExpr(call.args[0]); // rax = port
+                        try self.assembler.subRegImm(.rsp, 32);
+                        try self.assembler.movMemReg(.rsp, 24, .rax); // save port
+
+                        // socket(AF_INET=2, SOCK_STREAM=1, 0)
+                        try self.assembler.movRegImm64(.rdi, 2);
+                        try self.assembler.movRegImm64(.rsi, 1);
+                        try self.assembler.movRegImm64(.rdx, 0);
+                        try self.assembler.movRegImm64(.rax, self.target.x64SyscallSocket());
+                        try self.assembler.syscall();
+                        try self.assembler.movRegMem(.rcx, .rsp, 24); // rcx = port
+                        try self.assembler.movMemReg(.rsp, 24, .rax); // save fd
+
+                        // Build sockaddr_in word0: header | ((port & 0xFF) << 24) | (((port >> 8) & 0xFF) << 16)
+                        try self.assembler.movRegReg(.rax, .rcx);
+                        try self.assembler.movRegImm64(.rdx, 0xFF);
+                        try self.assembler.andRegReg(.rax, .rdx);
+                        try self.assembler.shlRegImm8(.rax, 24);
+                        try self.assembler.shrRegImm8(.rcx, 8);
+                        try self.assembler.andRegReg(.rcx, .rdx);
+                        try self.assembler.shlRegImm8(.rcx, 16);
+                        try self.assembler.orRegReg(.rax, .rcx);
+                        try self.assembler.movRegImm64(.rdx, self.target.sockaddrInHeader());
+                        try self.assembler.orRegReg(.rax, .rdx);
+                        try self.assembler.movMemReg(.rsp, 0, .rax);
+                        try self.assembler.movRegImm64(.rax, 0);
+                        try self.assembler.movMemReg(.rsp, 8, .rax);
+                        try self.assembler.movRegImm64(.rax, 1);
+                        try self.assembler.movMemReg(.rsp, 16, .rax); // optval = 1
+
+                        // setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, rsp+16, 4)
+                        try self.assembler.movRegMem(.rdi, .rsp, 24);
+                        try self.assembler.movRegImm64(.rsi, self.target.solSocket());
+                        try self.assembler.movRegImm64(.rdx, self.target.soReuseAddr());
+                        try self.assembler.movRegReg(.r10, .rsp);
+                        try self.assembler.addRegImm(.r10, 16);
+                        try self.assembler.movRegImm64(.r8, 4);
+                        try self.assembler.movRegImm64(.rax, self.target.x64SyscallSetsockopt());
+                        try self.assembler.syscall();
+
+                        // bind(fd, rsp, 16)
+                        try self.assembler.movRegMem(.rdi, .rsp, 24);
+                        try self.assembler.movRegReg(.rsi, .rsp);
+                        try self.assembler.movRegImm64(.rdx, 16);
+                        try self.assembler.movRegImm64(.rax, self.target.x64SyscallBind());
+                        try self.assembler.syscall();
+
+                        // listen(fd, 128)
+                        try self.assembler.movRegMem(.rdi, .rsp, 24);
+                        try self.assembler.movRegImm64(.rsi, 128);
+                        try self.assembler.movRegImm64(.rax, self.target.x64SyscallListen());
+                        try self.assembler.syscall();
+
+                        // Return fd in rax
+                        try self.assembler.movRegMem(.rax, .rsp, 24);
+                        try self.assembler.addRegImm(.rsp, 32);
+                        return;
+                    }
+                    if (std.mem.eql(u8, func_name, "tcp_accept") and call.args.len == 1) {
+                        try self.generateExpr(call.args[0]);
+                        try self.assembler.movRegReg(.rdi, .rax);
+                        try self.assembler.movRegImm64(.rsi, 0);
+                        try self.assembler.movRegImm64(.rdx, 0);
+                        try self.assembler.movRegImm64(.rax, self.target.x64SyscallAccept());
+                        try self.assembler.syscall();
+                        return;
+                    }
+                    if (std.mem.eql(u8, func_name, "tcp_drain_request") and call.args.len == 1) {
+                        try self.generateExpr(call.args[0]);
+                        try self.assembler.subRegImm(.rsp, 512);
+                        try self.assembler.movRegReg(.rdi, .rax);
+                        try self.assembler.movRegReg(.rsi, .rsp);
+                        try self.assembler.movRegImm64(.rdx, 512);
+                        try self.assembler.movRegImm64(.rax, self.target.x64SyscallRead());
+                        try self.assembler.syscall();
+                        try self.assembler.addRegImm(.rsp, 512);
+                        return;
+                    }
+                    if (std.mem.eql(u8, func_name, "tcp_write") and call.args.len == 2) {
+                        const lit = switch (call.args[1].*) {
+                            .StringLiteral => |s| s,
+                            else => return error.UnsupportedFeature,
+                        };
+                        var unescaped = std.ArrayList(u8).empty;
+                        defer unescaped.deinit(self.allocator);
+                        var ui: usize = 0;
+                        while (ui < lit.value.len) : (ui += 1) {
+                            if (lit.value[ui] == '\\' and ui + 1 < lit.value.len) {
+                                ui += 1;
+                                switch (lit.value[ui]) {
+                                    'r' => try unescaped.append(self.allocator, '\r'),
+                                    'n' => try unescaped.append(self.allocator, '\n'),
+                                    't' => try unescaped.append(self.allocator, '\t'),
+                                    '\\' => try unescaped.append(self.allocator, '\\'),
+                                    '"' => try unescaped.append(self.allocator, '"'),
+                                    else => {
+                                        try unescaped.append(self.allocator, '\\');
+                                        try unescaped.append(self.allocator, lit.value[ui]);
+                                    },
+                                }
+                            } else {
+                                try unescaped.append(self.allocator, lit.value[ui]);
+                            }
+                        }
+                        const data_offset = try self.registerStringLiteral(unescaped.items);
+                        try self.generateExpr(call.args[0]);
+                        try self.assembler.movRegReg(.rdi, .rax);
+                        const lea_pos = try self.assembler.leaRipRel(.rsi, 0);
+                        try self.string_fixups.append(self.allocator, .{
+                            .code_pos = lea_pos,
+                            .data_offset = data_offset,
+                        });
+                        try self.assembler.movRegImm64(.rdx, @intCast(unescaped.items.len));
+                        try self.assembler.movRegImm64(.rax, self.target.x64SyscallWrite());
+                        try self.assembler.syscall();
+                        return;
+                    }
+                    if (std.mem.eql(u8, func_name, "tcp_close") and call.args.len == 1) {
+                        try self.generateExpr(call.args[0]);
+                        try self.assembler.movRegReg(.rdi, .rax);
+                        try self.assembler.movRegImm64(.rax, self.target.x64SyscallClose());
+                        try self.assembler.syscall();
                         return;
                     }
 

@@ -1,0 +1,31 @@
+// Home Standard Library — Native HTTP/1.1 Server (`import std/http`)
+//
+// Provides POSIX TCP/HTTP server primitives compiled directly to native code
+// (libSystem.B.dylib on macOS, Linux syscalls on x86_64/aarch64 Linux).
+
+fn listen(port: i64): i64 {
+  return tcp_listen(port)
+}
+
+fn accept(server_fd: i64): i64 {
+  return tcp_accept(server_fd)
+}
+
+fn drain_request(client_fd: i64): i64 {
+  return tcp_drain_request(client_fd)
+}
+
+fn close(fd: i64): i64 {
+  return tcp_close(fd)
+}
+
+fn serve_once(server_fd: i64): i64 {
+  let client = tcp_accept(server_fd)
+  if (client < 0) {
+    return -1
+  }
+  let n = tcp_drain_request(client)
+  let w = tcp_write(client, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 36\r\nConnection: close\r\n\r\nHello from Home native HTTP server!\n")
+  let c = tcp_close(client)
+  return 0
+}

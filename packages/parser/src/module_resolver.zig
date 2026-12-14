@@ -257,58 +257,65 @@ pub const ModuleResolver = struct {
 
         if (!is_stdlib) return null;
 
-        // Build path: packages/{package}/src/{rest of path}
-        var path_buf = std.ArrayList(u8).empty;
-        defer path_buf.deinit(self.allocator);
+        // Build path: packages/{package}/src/{rest of path} (also mapping `std` -> `stdlib`).
+        const pkg_candidates: []const []const u8 = if (std.mem.eql(u8, path_segments[0], "std"))
+            &.{ "stdlib", "std" }
+        else
+            &.{path_segments[0]};
 
-        try path_buf.appendSlice(self.allocator, self.packages_root);
-        try path_buf.append(self.allocator, '/');
-        try path_buf.appendSlice(self.allocator, path_segments[0]);  // Package name
-        try path_buf.appendSlice(self.allocator, "/src");
+        for (pkg_candidates) |pkg_dir| {
+            var path_buf = std.ArrayList(u8).empty;
+            defer path_buf.deinit(self.allocator);
 
-        // Add remaining path segments
-        for (path_segments[1..]) |segment| {
+            try path_buf.appendSlice(self.allocator, self.packages_root);
             try path_buf.append(self.allocator, '/');
-            try path_buf.appendSlice(self.allocator, segment);
-        }
+            try path_buf.appendSlice(self.allocator, pkg_dir);
+            try path_buf.appendSlice(self.allocator, "/src");
 
-        // Try .zig extension first (for now, since basics/os/* are in Zig)
-        const zig_path = try std.fmt.allocPrint(self.allocator, "{s}.zig", .{path_buf.items});
-        defer self.allocator.free(zig_path);
+            // Add remaining path segments
+            for (path_segments[1..]) |segment| {
+                try path_buf.append(self.allocator, '/');
+                try path_buf.appendSlice(self.allocator, segment);
+            }
 
-        if (try self.fileExists(zig_path)) {
-            return ResolvedModule{
-                .path = path_segments,
-                .file_path = try self.allocator.dupe(u8, zig_path),
-                .name = path_segments[path_segments.len - 1],
-                .is_zig = true,
-            };
-        }
+            // Try .home extension first for Home stdlib modules
+            const home_path = try std.fmt.allocPrint(self.allocator, "{s}.home", .{path_buf.items});
+            defer self.allocator.free(home_path);
 
-        // Try .home extension
-        const home_path = try std.fmt.allocPrint(self.allocator, "{s}.home", .{path_buf.items});
-        defer self.allocator.free(home_path);
+            if (try self.fileExists(home_path)) {
+                return ResolvedModule{
+                    .path = path_segments,
+                    .file_path = try self.allocator.dupe(u8, home_path),
+                    .name = path_segments[path_segments.len - 1],
+                    .is_zig = false,
+                };
+            }
 
-        if (try self.fileExists(home_path)) {
-            return ResolvedModule{
-                .path = path_segments,
-                .file_path = try self.allocator.dupe(u8, home_path),
-                .name = path_segments[path_segments.len - 1],
-                .is_zig = false,
-            };
-        }
+            // Try .hm extension
+            const hm_path = try std.fmt.allocPrint(self.allocator, "{s}.hm", .{path_buf.items});
+            defer self.allocator.free(hm_path);
 
-        // Try .hm extension
-        const hm_path = try std.fmt.allocPrint(self.allocator, "{s}.hm", .{path_buf.items});
-        defer self.allocator.free(hm_path);
+            if (try self.fileExists(hm_path)) {
+                return ResolvedModule{
+                    .path = path_segments,
+                    .file_path = try self.allocator.dupe(u8, hm_path),
+                    .name = path_segments[path_segments.len - 1],
+                    .is_zig = false,
+                };
+            }
 
-        if (try self.fileExists(hm_path)) {
-            return ResolvedModule{
-                .path = path_segments,
-                .file_path = try self.allocator.dupe(u8, hm_path),
-                .name = path_segments[path_segments.len - 1],
-                .is_zig = false,
-            };
+            // Try .zig extension (for basics/os/* in Zig)
+            const zig_path = try std.fmt.allocPrint(self.allocator, "{s}.zig", .{path_buf.items});
+            defer self.allocator.free(zig_path);
+
+            if (try self.fileExists(zig_path)) {
+                return ResolvedModule{
+                    .path = path_segments,
+                    .file_path = try self.allocator.dupe(u8, zig_path),
+                    .name = path_segments[path_segments.len - 1],
+                    .is_zig = true,
+                };
+            }
         }
 
         return null;

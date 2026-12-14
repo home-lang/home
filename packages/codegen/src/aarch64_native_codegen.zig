@@ -114,6 +114,13 @@ const LIBSYSTEM_IMPORTS = [_][]const u8{
     "_sched_yield",
     "_write",
     "_exit",
+    "_socket",
+    "_setsockopt",
+    "_bind",
+    "_listen",
+    "_accept",
+    "_read",
+    "_close",
 };
 
 const LIBSYSTEM_STUB_NAMES = [_][]const u8{
@@ -124,6 +131,13 @@ const LIBSYSTEM_STUB_NAMES = [_][]const u8{
     "__ext__sched_yield",
     "__ext__write",
     "__ext__exit",
+    "__ext__socket",
+    "__ext__setsockopt",
+    "__ext__bind",
+    "__ext__listen",
+    "__ext__accept",
+    "__ext__read",
+    "__ext__close",
 };
 
 fn externSymbolFromStub(stub_name: []const u8, macos_prefix: bool) ?[]const u8 {
@@ -385,9 +399,25 @@ pub const Aarch64NativeCodegen = struct {
 
         const io = self.io orelse return error.FileSystemAccessDenied;
         const cwd = Io.Dir.cwd();
-        const source = cwd.readFileAlloc(io, src_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch
-            cwd.readFileAlloc(io, direct_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch
+        // Resolve local imports (`src/<key>.home`, `<key>.home`) and stdlib imports
+        // (`import std/http` -> `packages/stdlib/src/http.home`, #799).
+        const source = blk: {
+            if (cwd.readFileAlloc(io, src_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+            if (cwd.readFileAlloc(io, direct_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+            if (std.mem.startsWith(u8, relative, "std/") or std.mem.startsWith(u8, relative, "stdlib/")) {
+                const sub = if (std.mem.startsWith(u8, relative, "std/")) relative["std/".len..] else relative["stdlib/".len..];
+                const std_cwd = try std.fs.path.join(self.allocator, &.{ "packages", "stdlib", "src", sub });
+                defer self.allocator.free(std_cwd);
+                if (cwd.readFileAlloc(io, std_cwd, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+                const std_root = try std.fs.path.join(self.allocator, &.{ root, "packages", "stdlib", "src", sub });
+                defer self.allocator.free(std_root);
+                if (cwd.readFileAlloc(io, std_root, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+                const std_parent = try std.fs.path.join(self.allocator, &.{ root, "..", "packages", "stdlib", "src", sub });
+                defer self.allocator.free(std_parent);
+                if (cwd.readFileAlloc(io, std_parent, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024))) |s| break :blk s else |_| {}
+            }
             return error.ModuleNotFound;
+        };
         var source_registered = false;
         errdefer if (!source_registered) self.allocator.free(source);
 
@@ -1163,6 +1193,17 @@ pub const Aarch64NativeCodegen = struct {
             .BooleanLiteral => |lit| {
                 try self.assembler.movRegImm64(.x0, if (lit.value) 1 else 0);
             },
+            .UnaryExpr => |unary| {
+                try self.generateExpr(unary.operand);
+                switch (unary.op) {
+                    .Neg => try self.assembler.negReg(.x0, .x0),
+                    .Not => {
+                        try self.assembler.cmpRegImm(.x0, 0);
+                        try self.assembler.cset(.x0, .eq);
+                    },
+                    else => return error.NotImplemented,
+                }
+            },
             .NullLiteral => |literal| {
                 if (literal.isUndefined()) return error.UndefinedHasNoRuntimeValue;
                 try self.assembler.movRegImm64(.x0, 0);
@@ -1645,6 +1686,9 @@ pub const Aarch64NativeCodegen = struct {
         if (std.mem.eql(u8, callee_name, "assert")) {
             return self.emitAssertBuiltin(call);
         }
+        if (try self.tryEmitTcpBuiltin(callee_name, call)) {
+            return;
+        }
         if (std.mem.eql(u8, callee_name, "alloc") or std.mem.eql(u8, callee_name, "heap_alloc")) {
             if (call.args.len != 1) return error.NotImplemented;
             if (self.target.os != .macos) return error.UnsupportedPlatform;
@@ -2041,6 +2085,169 @@ pub const Aarch64NativeCodegen = struct {
             try self.assembler.ldrRegMem(.x16, .x16, @intCast(slot * 8));
             try self.assembler.br(.x16);
         }
+    }
+
+    fn emitTcpSysCallOrLib(self: *Aarch64NativeCodegen, macos_stub: []const u8, linux_nr: i64) CodegenError!void {
+        switch (self.target.os) {
+            .macos => {
+                self.uses_threading = true;
+                try self.emitPendingBl(macos_stub);
+            },
+            .linux => {
+                try self.assembler.movRegImm64(.x8, linux_nr);
+                try self.assembler.svc(0);
+            },
+        }
+    }
+
+    fn tryEmitTcpBuiltin(self: *Aarch64NativeCodegen, name: []const u8, call: *ast.CallExpr) CodegenError!bool {
+        if (std.mem.eql(u8, name, "tcp_listen")) {
+            if (call.args.len != 1) return error.NotImplemented;
+            // Evaluate port into x0, save on stack alongside 16-byte sockaddr_in + 4-byte optval.
+            // Stack layout (32 bytes below sp):
+            //   [sp+0..15]  sockaddr_in (16 bytes)
+            //   [sp+16..23] optval = 1
+            //   [sp+24..31] saved port / fd
+            try self.generateExpr(call.args[0]);
+            try self.assembler.subRegImm(.sp, .sp, 32);
+            self.stack_delta += 32;
+            try self.assembler.strRegMem(.x0, .sp, 24); // save port
+
+            // fd = socket(AF_INET=2, SOCK_STREAM=1, 0)
+            try self.assembler.movRegImm64(.x0, 2);
+            try self.assembler.movRegImm64(.x1, 1);
+            try self.assembler.movRegImm64(.x2, 0);
+            try self.emitTcpSysCallOrLib("__ext__socket", 198);
+            // Save port -> x9, save fd -> [sp+24]
+            try self.assembler.ldrRegMem(.x9, .sp, 24);
+            try self.assembler.strRegMem(.x0, .sp, 24);
+
+            // Build sockaddr_in word0: header | ((port & 0xFF) << 24) | (((port >> 8) & 0xFF) << 16)
+            try self.assembler.movRegImm64(.x10, 0xFF);
+            try self.assembler.andRegReg(.x11, .x9, .x10);
+            try self.assembler.lslRegImm(.x11, .x11, 24);
+            try self.assembler.lsrRegImm(.x12, .x9, 8);
+            try self.assembler.andRegReg(.x12, .x12, .x10);
+            try self.assembler.lslRegImm(.x12, .x12, 16);
+            try self.assembler.orrRegReg(.x11, .x11, .x12);
+            try self.assembler.movRegImm64(.x12, self.target.sockaddrInHeader());
+            try self.assembler.orrRegReg(.x11, .x11, .x12);
+            try self.assembler.strRegMem(.x11, .sp, 0);
+            try self.assembler.movRegImm64(.x11, 0);
+            try self.assembler.strRegMem(.x11, .sp, 8);
+            try self.assembler.movRegImm64(.x11, 1);
+            try self.assembler.strRegMem(.x11, .sp, 16); // optval = 1
+
+            // setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &optval, 4)
+            try self.assembler.ldrRegMem(.x0, .sp, 24);
+            try self.assembler.movRegImm64(.x1, self.target.solSocket());
+            try self.assembler.movRegImm64(.x2, self.target.soReuseAddr());
+            try self.assembler.addRegImm(.x3, .sp, 16);
+            try self.assembler.movRegImm64(.x4, 4);
+            try self.emitTcpSysCallOrLib("__ext__setsockopt", 208);
+
+            // bind(fd, &sockaddr_in, 16)
+            try self.assembler.ldrRegMem(.x0, .sp, 24);
+            try self.assembler.addRegImm(.x1, .sp, 0);
+            try self.assembler.movRegImm64(.x2, 16);
+            try self.emitTcpSysCallOrLib("__ext__bind", 200);
+            try self.assembler.cmpRegImm(.x0, 0);
+            const bind_fail = self.assembler.getPosition();
+            try self.assembler.bcond(.ne, 0);
+
+            // listen(fd, 128)
+            try self.assembler.ldrRegMem(.x0, .sp, 24);
+            try self.assembler.movRegImm64(.x1, 128);
+            try self.emitTcpSysCallOrLib("__ext__listen", 201);
+            try self.assembler.cmpRegImm(.x0, 0);
+            const listen_fail = self.assembler.getPosition();
+            try self.assembler.bcond(.ne, 0);
+
+            // Success: return fd
+            try self.assembler.ldrRegMem(.x0, .sp, 24);
+            const done_br = self.assembler.getPosition();
+            try self.assembler.b(0);
+
+            // Failure: close(fd) and return -1
+            const fail_pos = self.assembler.getPosition();
+            try self.assembler.patchBcond(bind_fail, .ne, fail_pos);
+            try self.assembler.patchBcond(listen_fail, .ne, fail_pos);
+            try self.assembler.ldrRegMem(.x0, .sp, 24);
+            try self.emitTcpSysCallOrLib("__ext__close", 57);
+            try self.assembler.movRegImm64(.x0, -1);
+
+            const end_pos = self.assembler.getPosition();
+            try self.assembler.patchB(done_br, end_pos);
+            try self.assembler.addRegImm(.sp, .sp, 32);
+            self.stack_delta -= 32;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "tcp_accept")) {
+            if (call.args.len != 1) return error.NotImplemented;
+            try self.generateExpr(call.args[0]);
+            try self.assembler.movRegImm64(.x1, 0);
+            try self.assembler.movRegImm64(.x2, 0);
+            try self.emitTcpSysCallOrLib("__ext__accept", 202);
+            return true;
+        }
+        if (std.mem.eql(u8, name, "tcp_drain_request")) {
+            if (call.args.len != 1) return error.NotImplemented;
+            try self.generateExpr(call.args[0]);
+            try self.assembler.subRegImm(.sp, .sp, 512);
+            self.stack_delta += 512;
+            try self.assembler.addRegImm(.x1, .sp, 0);
+            try self.assembler.movRegImm64(.x2, 512);
+            try self.emitTcpSysCallOrLib("__ext__read", 63);
+            try self.assembler.addRegImm(.sp, .sp, 512);
+            self.stack_delta -= 512;
+            return true;
+        }
+        if (std.mem.eql(u8, name, "tcp_write")) {
+            if (call.args.len != 2) return error.NotImplemented;
+            const lit = switch (call.args[1].*) {
+                .StringLiteral => |s| s,
+                else => return error.NotImplemented,
+            };
+            var buf = std.ArrayList(u8).empty;
+            errdefer buf.deinit(self.allocator);
+            var i: usize = 0;
+            while (i < lit.value.len) : (i += 1) {
+                if (lit.value[i] == '\\' and i + 1 < lit.value.len) {
+                    i += 1;
+                    switch (lit.value[i]) {
+                        'r' => try buf.append(self.allocator, '\r'),
+                        'n' => try buf.append(self.allocator, '\n'),
+                        't' => try buf.append(self.allocator, '\t'),
+                        '\\' => try buf.append(self.allocator, '\\'),
+                        '"' => try buf.append(self.allocator, '"'),
+                        else => {
+                            try buf.append(self.allocator, '\\');
+                            try buf.append(self.allocator, lit.value[i]);
+                        },
+                    }
+                } else {
+                    try buf.append(self.allocator, lit.value[i]);
+                }
+            }
+            const owned = try buf.toOwnedSlice(self.allocator);
+            const str_idx = self.strings.items.len;
+            try self.strings.append(self.allocator, .{ .bytes = owned });
+
+            try self.generateExpr(call.args[0]); // x0 = fd
+            const adr_pos = self.assembler.getPosition();
+            try self.assembler.adr(.x1, 0);
+            try self.string_fixups.append(self.allocator, .{ .adr_pos = adr_pos, .string_index = str_idx });
+            try self.assembler.movRegImm64(.x2, @intCast(owned.len));
+            try self.emitOsWrite();
+            return true;
+        }
+        if (std.mem.eql(u8, name, "tcp_close")) {
+            if (call.args.len != 1) return error.NotImplemented;
+            try self.generateExpr(call.args[0]);
+            try self.emitTcpSysCallOrLib("__ext__close", 57);
+            return true;
+        }
+        return false;
     }
 
     fn emitPrintBuiltin(self: *Aarch64NativeCodegen, call: *ast.CallExpr, append_newline: bool) CodegenError!void {

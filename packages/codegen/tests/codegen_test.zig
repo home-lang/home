@@ -1700,3 +1700,141 @@ test "cross-compile #795: --target=x86_64-linux, aarch64-linux, x86_64-macos, aa
         try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, run_arm64.term);
     }
 }
+
+test "http server #799: natively compile Home HTTP server using std/http, serve live HTTP request, and cross-compile x86_64-linux" {
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // 1. Cross-compile examples/http_server.home (which imports std/http) to x86_64-linux ELF64 PIE.
+    const example_src = try std.Io.Dir.cwd().readFileAlloc(io, "examples/http_server.home", allocator, std.Io.Limit.limited(1024 * 1024));
+    defer allocator.free(example_src);
+    {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var lexer = Lexer.init(a, example_src);
+        const tokens = try lexer.tokenize();
+        var parser = try Parser.init(a, tokens.items);
+        const program = try parser.parse();
+        try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+        const linux_http_bin = "/tmp/home_799_http_server_x86_64_linux";
+        defer std.Io.Dir.cwd().deleteFile(io, linux_http_bin) catch {};
+        var tr = codegen.TypeRegistry.init(allocator);
+        defer tr.deinit();
+        var cg = codegen.NativeCodegen.init(allocator, program, null, &tr);
+        defer cg.deinit();
+        cg.io = io;
+        cg.target = codegen.NativeTarget.parse("x86_64-linux").?;
+        try cg.setSourceRoot("examples/http_server.home");
+        try cg.writeExecutable(linux_http_bin);
+
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, linux_http_bin, allocator, std.Io.Limit.limited(1024 * 1024));
+        defer allocator.free(bytes);
+        try testing.expectEqualStrings("\x7FELF", bytes[0..4]);
+        try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, bytes[16..18], .little)); // ET_DYN (PIE)
+        try testing.expectEqual(@as(u16, 0x3E), std.mem.readInt(u16, bytes[18..20], .little)); // EM_X86_64
+        try testing.expect(std.mem.indexOf(u8, bytes, "HTTP/1.1 200 OK") != null);
+        try testing.expect(std.mem.indexOf(u8, bytes, "Hello from Home native HTTP server!") != null);
+    }
+
+    // 2. Compile a one-shot Home HTTP server importing `std/http` to a native arm64 Mach-O PIE binary,
+    //    start it, issue a real HTTP/1.1 request over 127.0.0.1, and verify response + clean exit.
+    if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
+        const oneshot_src =
+            \\import std/http
+            \\fn main(): i64 {
+            \\  let server = http.listen(18799)
+            \\  if (server < 0) {
+            \\    return 2
+            \\  }
+            \\  let status = http.serve_once(server)
+            \\  let closed = http.close(server)
+            \\  return status
+            \\}
+        ;
+        const bin_path = "/tmp/home_799_http_server_native";
+        defer std.Io.Dir.cwd().deleteFile(io, bin_path) catch {};
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var lexer = Lexer.init(a, oneshot_src);
+        const tokens = try lexer.tokenize();
+        var parser = try Parser.init(a, tokens.items);
+        const program = try parser.parse();
+        try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+        var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
+        defer cg.deinit();
+        cg.io = io;
+        try cg.setSourceRoot("examples/http_server.home");
+        try cg.writeExecutable(bin_path);
+
+        const sign = try std.process.run(allocator, io, .{
+            .argv = &.{ "codesign", "--sign", "-", "--force", bin_path },
+        });
+        defer allocator.free(sign.stdout);
+        defer allocator.free(sign.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sign.term);
+
+        var child = try std.process.spawn(io, .{ .argv = &.{bin_path} });
+        errdefer child.kill(io);
+
+        // Connect over real loopback TCP with short retry while server binds.
+        const c = struct {
+            const sockaddr_in = extern struct {
+                sin_len: u8 = 16,
+                sin_family: u8 = 2, // AF_INET
+                sin_port: u16,
+                sin_addr: u32,
+                sin_zero: [8]u8 = @splat(0),
+            };
+            extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+            extern "c" fn connect(fd: c_int, addr: *const sockaddr_in, len: u32) c_int;
+            extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+            extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+            extern "c" fn close(fd: c_int) c_int;
+            extern "c" fn usleep(usec: u32) c_int;
+        };
+
+        var sock: c_int = -1;
+        var addr = c.sockaddr_in{
+            .sin_port = std.mem.nativeToBig(u16, 18799),
+            .sin_addr = std.mem.nativeToBig(u32, 0x7F000001), // 127.0.0.1
+        };
+        var attempt: usize = 0;
+        while (attempt < 50) : (attempt += 1) {
+            const fd = c.socket(2, 1, 0);
+            if (fd >= 0) {
+                if (c.connect(fd, &addr, @sizeOf(c.sockaddr_in)) == 0) {
+                    sock = fd;
+                    break;
+                }
+                _ = c.close(fd);
+            }
+            _ = c.usleep(10_000);
+        }
+        try testing.expect(sock >= 0);
+        defer _ = c.close(sock);
+
+        const req = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        try testing.expect(c.write(sock, req.ptr, req.len) > 0);
+
+        var resp_buf: [512]u8 = undefined;
+        var total: usize = 0;
+        while (total < resp_buf.len) {
+            const n = c.read(sock, resp_buf[total..].ptr, resp_buf.len - total);
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        const resp = resp_buf[0..total];
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+        try testing.expect(std.mem.indexOf(u8, resp, "\r\n\r\nHello from Home native HTTP server!\n") != null);
+
+        const term = try child.wait(io);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    }
+}

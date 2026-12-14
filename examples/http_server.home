@@ -1,0 +1,20 @@
+// Native HTTP/1.1 server example in Home (compiles via `home build examples/http_server.home`)
+import std/http
+
+fn main(): i64 {
+  let server = http.listen(8080)
+  if (server < 0) {
+    println("Failed to bind HTTP server on port 8080")
+    return 1
+  }
+  println("Home native HTTP server listening on http://127.0.0.1:8080")
+  let mut running = 1
+  while (running == 1) {
+    let status = http.serve_once(server)
+    if (status < 0) {
+      running = 0
+    }
+  }
+  let closed = http.close(server)
+  return 0
+}

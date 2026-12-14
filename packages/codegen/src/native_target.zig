@@ -199,6 +199,77 @@ pub const NativeTarget = struct {
             .linux => 24, // __NR_sched_yield
         };
     }
+
+    pub fn x64SyscallRead(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0x2000003,
+            .linux => 0,
+        };
+    }
+
+    pub fn x64SyscallClose(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0x2000006,
+            .linux => 3,
+        };
+    }
+
+    pub fn x64SyscallSocket(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0x2000061,
+            .linux => 41,
+        };
+    }
+
+    pub fn x64SyscallSetsockopt(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0x2000069,
+            .linux => 54,
+        };
+    }
+
+    pub fn x64SyscallBind(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0x2000068,
+            .linux => 49,
+        };
+    }
+
+    pub fn x64SyscallListen(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0x200006A,
+            .linux => 50,
+        };
+    }
+
+    pub fn x64SyscallAccept(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0x200001E,
+            .linux => 43,
+        };
+    }
+
+    pub fn solSocket(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0xFFFF,
+            .linux => 1,
+        };
+    }
+
+    pub fn soReuseAddr(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 4,
+            .linux => 2,
+        };
+    }
+
+    /// Low 16 bits of `struct sockaddr_in` (AF_INET=2; macOS includes sin_len=16 in byte 0).
+    pub fn sockaddrInHeader(self: NativeTarget) i64 {
+        return switch (self.os) {
+            .macos => 0x0210, // sin_len=16, sin_family=AF_INET(2)
+            .linux => 0x0002, // sin_family=AF_INET(2)
+        };
+    }
 };
 
 test "NativeTarget parses Linux and macOS cross-compilation triples" {
