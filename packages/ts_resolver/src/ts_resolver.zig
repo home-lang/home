@@ -585,9 +585,22 @@ pub const Resolver = struct {
         // lookup key is temporary; only a stored entry copies it into the
         // arena, so repeated hits (program closure rounds re-resolve every
         // import) do not grow the arena.
-        const lookup = std.fmt.allocPrint(self.gpa, "{s}\x00{s}", .{ containing_file, specifier }) catch
-            return self.resolveTraced(specifier, containing_file);
-        defer self.gpa.free(lookup);
+        // Assemble the temporary "<containing-file>\x00<specifier>" lookup key
+        // in a stack buffer so common cache hits do zero heap allocations while
+        // keeping the exact contiguous StringHashMap / one-shot Wyhash fast
+        // path (#851). Only oversized keys (>512 bytes) allocate temporarily,
+        // and only cache misses copy the key into the resolver arena.
+        var stack_key_buf: [512]u8 = undefined;
+        const key_len = containing_file.len + 1 + specifier.len;
+        const heap_key = if (key_len > stack_key_buf.len)
+            self.gpa.alloc(u8, key_len) catch return self.resolveTraced(specifier, containing_file)
+        else
+            null;
+        defer if (heap_key) |buf| self.gpa.free(buf);
+        const lookup = if (heap_key) |buf| buf else stack_key_buf[0..key_len];
+        @memcpy(lookup[0..containing_file.len], containing_file);
+        lookup[containing_file.len] = 0;
+        @memcpy(lookup[containing_file.len + 1 ..], specifier);
         if (self.cache.get(lookup)) |cached| return cached orelse error.NotFound;
         const result = self.resolveTraced(specifier, containing_file);
         // Don't memoize a TS2209/TS2210-ambiguous failure: the ambiguity is
@@ -6296,4 +6309,53 @@ test "Resolver: #imports — disabled under classic strategy" {
     var r = Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .classic });
     defer r.deinit();
     try T.expectError(error.NotFound, r.resolve("#x", "/proj/src/main.ts"));
+}
+
+test "Resolver: cache hits perform zero allocations via stack lookup buffer (#851)" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/src/main.ts", "");
+    try vfs.addFile("/proj/src/helper.ts", "");
+
+    var failing = T.FailingAllocator.init(T.allocator, .{});
+    var r = Resolver.init(failing.allocator(), vfs.fs(), .{});
+    defer r.deinit();
+
+    // Populate one positive and one negative cache entry.
+    const first = try r.resolve("./helper", "/proj/src/main.ts");
+    try T.expectEqualStrings("/proj/src/helper.ts", first.path);
+    try T.expectError(error.NotFound, r.resolve("./missing", "/proj/src/main.ts"));
+
+    // Freeze allocations: repeated hits must not allocate at all.
+    const allocs_before = failing.allocations;
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    for (0..1024) |_| {
+        const hit = try r.resolve("./helper", "/proj/src/main.ts");
+        try T.expectEqualStrings("/proj/src/helper.ts", hit.path);
+        try T.expectError(error.NotFound, r.resolve("./missing", "/proj/src/main.ts"));
+    }
+    try T.expectEqual(allocs_before, failing.allocations);
+}
+
+test "Resolver: oversized cache keys (>512 bytes) use heap fallback cleanly (#851)" {
+    var vfs = VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var long_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer long_buf.deinit(T.allocator);
+    try long_buf.append(T.allocator, '/');
+    for (0..70) |_| try long_buf.appendSlice(T.allocator, "segment/");
+    const main_path = try std.fmt.allocPrint(T.allocator, "{s}main.ts", .{long_buf.items});
+    defer T.allocator.free(main_path);
+    const dep_path = try std.fmt.allocPrint(T.allocator, "{s}dep.ts", .{long_buf.items});
+    defer T.allocator.free(dep_path);
+    try vfs.addFile(main_path, "");
+    try vfs.addFile(dep_path, "");
+
+    var r = Resolver.init(T.allocator, vfs.fs(), .{});
+    defer r.deinit();
+    const first = try r.resolve("./dep", main_path);
+    try T.expectEqualStrings(dep_path, first.path);
+    const second = try r.resolve("./dep", main_path);
+    try T.expectEqualStrings(dep_path, second.path);
 }
