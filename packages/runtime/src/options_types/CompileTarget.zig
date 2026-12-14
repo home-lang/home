@@ -1,10 +1,11 @@
-/// Used for `bun build --compile`
+/// Used for `home build --compile --target=...` (#792).
 ///
-/// This downloads and extracts the bun binary for the target platform
-/// It uses npm to download the bun binary from the npm registry
-/// It stores the downloaded binary into the bun install cache.
+/// Downloads and verifies Home's versioned runtime template for the target
+/// platform from Home GitHub Releases (with SHA-256 verification against the
+/// `.sha256` sidecar) and stores it in the local install cache.
 ///
 const CompileTarget = @This();
+const home_release = @import("home_release_target.zig");
 
 os: Environment.OperatingSystem = Environment.os,
 arch: Environment.Architecture = Environment.arch,
@@ -52,6 +53,7 @@ pub const DownloadError = error{
     TargetNotFound,
     NetworkError,
     InvalidResponse,
+    ChecksumMismatch,
     ExtractionFailed,
     InvalidTarget,
     OutOfMemory,
@@ -66,58 +68,70 @@ pub fn isDefault(this: *const CompileTarget) bool {
     return this.eql(&.{});
 }
 
-pub fn toNPMRegistryURL(this: *const CompileTarget, buf: []u8) ![]const u8 {
+fn toReleaseOs(this: *const CompileTarget) !home_release.TargetOs {
+    return switch (this.os) {
+        .linux => .linux,
+        .mac => .darwin,
+        .windows => .windows,
+        .freebsd => .freebsd,
+        else => error.UnsupportedTarget,
+    };
+}
+
+fn toReleaseArch(this: *const CompileTarget) !home_release.TargetArch {
+    return switch (this.arch) {
+        .x64 => .x64,
+        .arm64 => .arm64,
+        else => error.UnsupportedTarget,
+    };
+}
+
+/// Build the Home GitHub Release archive URL for this target (#792).
+pub fn toHomeReleaseURL(this: *const CompileTarget, buf: []u8) ![]const u8 {
     if (bun.env_var.BUN_COMPILE_TARGET_TARBALL_URL.get()) |url| {
         if (strings.hasPrefixComptime(url, "http://") or strings.hasPrefixComptime(url, "https://"))
             return url;
     }
 
-    return try this.toNPMRegistryURLWithURL(buf, "https://registry.npmjs.org");
+    const base_url = std.posix.getenv("HOME_COMPILE_TARGET_RELEASE_BASE_URL") orelse home_release.default_release_base_url;
+    return try this.toHomeReleaseURLWithBase(buf, base_url);
 }
 
-pub fn toNPMRegistryURLWithURL(this: *const CompileTarget, buf: []u8, registry_url: []const u8) ![]const u8 {
-    // Validate the target is supported before building URL
+pub fn toHomeReleaseURLWithBase(this: *const CompileTarget, buf: []u8, base_url: []const u8) ![]const u8 {
     if (!this.isSupported()) {
         return error.UnsupportedTarget;
     }
+    const os = try this.toReleaseOs();
+    const arch = try this.toReleaseArch();
+    return home_release.formatReleaseUrl(
+        buf,
+        base_url,
+        os,
+        arch,
+        this.version.major,
+        this.version.minor,
+        this.version.patch,
+    );
+}
 
-    return switch (this.os) {
-        inline else => |os| switch (this.arch) {
-            inline else => |arch| switch (this.libc) {
-                inline else => |libc| switch (this.baseline) {
-                    // https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-0.1.6.tgz
-                    inline else => |is_baseline| std.fmt.bufPrint(buf, comptime "{s}/@oven/bun-" ++
-                        os.npmName() ++ "-" ++ arch.npmName() ++
-                        libc.npmName() ++
-                        (if (is_baseline) "-baseline" else "") ++
-                        "/-/bun-" ++
-                        os.npmName() ++ "-" ++ arch.npmName() ++
-                        libc.npmName() ++
-                        (if (is_baseline) "-baseline" else "") ++
-                        "-" ++
-                        "{d}.{d}.{d}.tgz", .{
-                        registry_url,
-                        this.version.major,
-                        this.version.minor,
-                        this.version.patch,
-                    }) catch |err| {
-                        // Catch buffer overflow or other formatting errors
-                        if (err == error.NoSpaceLeft) {
-                            return error.BufferTooSmall;
-                        }
-                        return err;
-                    },
-                },
-            },
-        },
-    };
+pub fn toHomeChecksumURL(this: *const CompileTarget, buf: []u8, artifact_url: []const u8) ![]const u8 {
+    _ = this;
+    return home_release.formatChecksumUrl(buf, artifact_url);
+}
+
+/// Legacy alias kept for existing callers; always routes to Home GitHub Releases (#792).
+pub fn toNPMRegistryURL(this: *const CompileTarget, buf: []u8) ![]const u8 {
+    return try this.toHomeReleaseURL(buf);
+}
+
+pub fn toNPMRegistryURLWithURL(this: *const CompileTarget, buf: []u8, base_url: []const u8) ![]const u8 {
+    return try this.toHomeReleaseURLWithBase(buf, base_url);
 }
 
 pub fn format(this: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.print(
-        // bun-darwin-x64-baseline-v1.0.0
-        // This doesn't match up 100% with npm, but that's okay.
-        "bun-{s}-{s}{f}{f}-v{d}.{d}.{d}",
+        // home-darwin-arm64-v0.1.0
+        "home-{s}-{s}{f}{f}-v{d}.{d}.{d}",
         .{
             this.os.npmName(),
             this.arch.npmName(),
@@ -173,7 +187,7 @@ pub fn downloadToPath(this: *const CompileTarget, env: *bun.DotEnv.Loader, alloc
         var compressed_archive_bytes = try allocator.create(MutableString);
         compressed_archive_bytes.* = try MutableString.init(allocator, 24 * 1024 * 1024);
         var url_buffer: [2048]u8 = undefined;
-        const url_str = this.toNPMRegistryURL(&url_buffer) catch |err| {
+        const url_str = this.toHomeReleaseURL(&url_buffer) catch |err| {
             // Return error without printing - let caller decide how to handle
             return err;
         };
@@ -203,15 +217,53 @@ pub fn downloadToPath(this: *const CompileTarget, env: *bun.DotEnv.Loader, alloc
 
             switch (response.status_code) {
                 404 => {
-                    // Return error without printing - let caller handle the messaging
                     return error.TargetNotFound;
                 },
                 403, 429, 499...599 => {
-                    // Return error without printing - let caller handle the messaging
                     return error.NetworkError;
                 },
                 200 => {},
                 else => return error.NetworkError,
+            }
+        }
+
+        // Verify SHA-256 checksum against HOME_COMPILE_TARGET_SHA256 or the release `.sha256` sidecar (#792).
+        {
+            var checksum_node = refresher.start("Verifying SHA-256", 0);
+            defer checksum_node.end();
+            if (std.posix.getenv("HOME_COMPILE_TARGET_SHA256")) |expected_env| {
+                _ = home_release.verifySha256Bytes(compressed_archive_bytes.list.items, expected_env) catch {
+                    return error.ChecksumMismatch;
+                };
+            } else {
+                var sha_url_buf: [2048]u8 = undefined;
+                const sha_url_str = try this.toHomeChecksumURL(&sha_url_buf, url_str);
+                const sha_url_copy = try bun.default_allocator.dupe(u8, sha_url_str);
+                const sha_url = bun.URL.parse(sha_url_copy);
+                var sha_bytes = try allocator.create(MutableString);
+                sha_bytes.* = try MutableString.init(allocator, 512);
+                defer sha_bytes.list.deinit(allocator);
+                const http_proxy: ?bun.URL = env.getHttpProxyFor(sha_url);
+                async_http.* = HTTP.AsyncHTTP.initSync(
+                    allocator,
+                    .GET,
+                    sha_url,
+                    .{},
+                    "",
+                    sha_bytes,
+                    "",
+                    http_proxy,
+                    null,
+                    HTTP.FetchRedirect.follow,
+                );
+                async_http.client.flags.reject_unauthorized = env.getTLSRejectUnauthorized();
+                const sha_response = try async_http.sendSync();
+                if (sha_response.status_code != 200) {
+                    return error.ChecksumMismatch;
+                }
+                _ = home_release.verifySha256Bytes(compressed_archive_bytes.list.items, sha_bytes.list.items) catch {
+                    return error.ChecksumMismatch;
+                };
             }
         }
 
@@ -259,8 +311,8 @@ pub fn downloadToPath(this: *const CompileTarget, env: *bun.DotEnv.Loader, alloc
                     void,
                     {},
                     .{
-                        // "package/bin"
-                        .depth_to_skip = 2,
+                        // Home release tarballs contain `home` / `home-app` at archive root.
+                        .depth_to_skip = 0,
                     },
                 ) catch {
                     node.end();
@@ -268,9 +320,13 @@ pub fn downloadToPath(this: *const CompileTarget, env: *bun.DotEnv.Loader, alloc
                     return error.ExtractionFailed;
                 };
 
+                const primary_bin = if (this.os == .windows) "home.exe" else "home";
+                const app_bin = if (this.os == .windows) "home-app.exe" else "home-app";
+                const candidate_bin = if (bun.FD.fromStdDir(tmpdir).existsAt(app_bin)) app_bin else primary_bin;
+
                 var did_retry = false;
                 while (true) {
-                    bun.sys.moveFileZ(.fromStdDir(tmpdir), if (this.os == .windows) "bun.exe" else "bun", bun.invalid_fd, dest_z) catch {
+                    bun.sys.moveFileZ(.fromStdDir(tmpdir), candidate_bin, bun.invalid_fd, dest_z) catch {
                         if (!did_retry) {
                             did_retry = true;
                             const dirname = bun.path.dirname(dest_z, .loose);
@@ -331,7 +387,9 @@ pub fn tryFrom(input_: []const u8) ParseError!CompileTarget {
         const token = splitter.next() orelse break;
         if (token.len == 0) continue;
 
-        if (Environment.Architecture.names.get(token)) |arch| {
+        if (strings.eqlComptime(token, "home") or strings.eqlComptime(token, "bun")) {
+            continue;
+        } else if (Environment.Architecture.names.get(token)) |arch| {
             this.arch = arch;
             found_arch = true;
             continue;
@@ -463,6 +521,7 @@ pub fn defineKeys(_: *const CompileTarget) []const []const u8 {
     return &.{
         "process.platform",
         "process.arch",
+        "process.versions.home",
         "process.versions.bun",
     };
 }
@@ -483,6 +542,7 @@ pub fn defineValues(this: *const CompileTarget) []const []const u8 {
                             .wasm => @compileError("TODO"),
                         },
 
+                        "\"" ++ Global.package_json_version ++ "\"",
                         "\"" ++ Global.package_json_version ++ "\"",
                     };
                 }.values,

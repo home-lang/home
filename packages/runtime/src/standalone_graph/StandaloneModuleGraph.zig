@@ -1050,30 +1050,37 @@ pub const StandaloneModuleGraph = struct {
                 switch (err) {
                     error.TargetNotFound => {
                         Output.errGeneric(
-                            \\Does this target and version of Bun exist?
+                            \\Does this target and version of Home exist?
                             \\
-                            \\404 downloading {} from npm registry
+                            \\404 downloading {} from Home GitHub Releases
                         , .{target.*});
                     },
                     error.NetworkError => {
                         Output.errGeneric(
                             \\Failed to download cross-compilation target.
                             \\
-                            \\Network error downloading {} from npm registry
+                            \\Network error downloading {} from Home GitHub Releases
+                        , .{target.*});
+                    },
+                    error.ChecksumMismatch => {
+                        Output.errGeneric(
+                            \\Refusing to embed unverified runtime binary for {}.
+                            \\
+                            \\SHA-256 checksum mismatch against Home GitHub Releases sidecar
                         , .{target.*});
                     },
                     error.InvalidResponse => {
                         Output.errGeneric(
-                            \\Failed to verify the integrity of the downloaded tarball.
+                            \\Failed to verify the integrity of the downloaded Home runtime archive.
                             \\
                             \\The downloaded content for {} appears to be corrupted
                         , .{target.*});
                     },
                     error.ExtractionFailed => {
                         Output.errGeneric(
-                            \\Failed to extract the downloaded tarball.
+                            \\Failed to extract the downloaded Home runtime archive.
                             \\
-                            \\Could not extract executable for {}
+                            \\Could not extract Home runtime executable for {}
                         , .{target.*});
                     },
                     else => {

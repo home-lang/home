@@ -5832,6 +5832,16 @@ pub fn build(b: *std.Build) void {
     const run_ts_aot_tests = b.addRunArtifact(ts_aot_tests);
     dependOnTest(test_step, &run_ts_aot_tests.step, test_filter, "ts_aot");
 
+    // Cross-compile runtime release target URL & SHA-256 verification tests (#792)
+    const compile_target_mod = b.createModule(.{
+        .root_source_file = b.path("packages/runtime/src/options_types/home_release_target.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const compile_target_tests = b.addTest(.{ .root_module = compile_target_mod });
+    const run_compile_target_tests = b.addRunArtifact(compile_target_tests);
+    dependOnTest(test_step, &run_compile_target_tests.step, test_filter, "compile_target");
+
     // Trust-boundary type validator & real regex engine tests (#789)
     const validation_type_mod = b.createModule(.{
         .root_source_file = b.path("packages/validation/src/type_validator.zig"),
