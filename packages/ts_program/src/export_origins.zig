@@ -215,10 +215,14 @@ pub const Query = struct {
     pub fn compilation(self: *Query, path: []const u8) !?*driver.Compilation {
         if (!self.sourceAllowed(path)) return null;
         if (self.files.get(path)) |entry| return entry.compilation;
-        const source = self.resolver.fs.readFile(self.gpa, path) catch |err| switch (err) {
+        const raw_source = self.resolver.fs.readFile(self.gpa, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
+        const source = if (program.Program.isHomeModulePath(path)) blk: {
+            defer self.gpa.free(raw_source);
+            break :blk program.Program.normalizeHomeModuleSource(self.gpa, path, raw_source) catch return error.OutOfMemory;
+        } else raw_source;
         errdefer self.gpa.free(source);
         const c = try program.compileModuleForExportFacts(self.gpa, path, source);
         errdefer {

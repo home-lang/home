@@ -25,6 +25,7 @@ const ts_cache = @import("ts_cache");
 const tsconfig_mod = @import("tsconfig");
 const hir_mod_ns = @import("hir");
 const binder = @import("binder");
+const d_hm = @import("d_hm");
 const StringInterner = ts_driver.StringInterner;
 const source_owners = ts_driver.source_owners;
 
@@ -1047,7 +1048,8 @@ pub const Program = struct {
 
         const owned_path = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(owned_path);
-        const owned_source = try self.gpa.dupe(u8, source);
+        const translated_home = isHomeModulePath(path) and d_hm.looksLikeHomeDeclarations(source);
+        const owned_source = try normalizeHomeModuleSource(self.gpa, path, source);
         errdefer self.gpa.free(owned_source);
 
         const id: FileId = @intCast(self.files.items.len);
@@ -1061,7 +1063,7 @@ pub const Program = struct {
             .compilation = null,
             .owner = .none,
             .imports = .empty,
-            .is_declaration = isDeclarationPath(path),
+            .is_declaration = isDeclarationPath(path) or translated_home,
             .is_tsx = std.mem.endsWith(u8, path, ".tsx") or std.mem.endsWith(u8, path, ".jsx"),
             .node_modules_depth = 0,
             .package_type_module = self.resolver.containingPackageIsTypeModule(path),
@@ -1143,6 +1145,24 @@ pub const Program = struct {
 
     fn canonicalFileId(self: *const Program, id: FileId) FileId {
         return self.files.items[id].redirect_target orelse id;
+    }
+
+    pub fn isHomeModulePath(path: []const u8) bool {
+        return std.mem.endsWith(u8, path, ".home") or
+            std.mem.endsWith(u8, path, ".hm") or
+            std.mem.endsWith(u8, path, ".d.hm") or
+            std.mem.endsWith(u8, path, ".d.home");
+    }
+
+    pub fn normalizeHomeModuleSource(gpa: std.mem.Allocator, path: []const u8, source: []const u8) ProgramError![]u8 {
+        if (isHomeModulePath(path) and d_hm.looksLikeHomeDeclarations(source)) {
+            const is_d_hm = std.mem.endsWith(u8, path, ".d.hm") or std.mem.endsWith(u8, path, ".d.home");
+            return d_hm.translateHomeToDts(gpa, source, is_d_hm) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidDeclaration => return gpa.dupe(u8, source),
+            };
+        }
+        return gpa.dupe(u8, source);
     }
 
     pub fn isDeclarationPath(path: []const u8) bool {
@@ -1295,7 +1315,7 @@ pub const Program = struct {
         @memset(affected, false);
         self.markCanonicalRevision(canonical_id, affected);
         self.closeRevisionImporters(affected);
-        const new_dupe = try self.gpa.dupe(u8, new_source);
+        const new_dupe = try normalizeHomeModuleSource(self.gpa, canonical.path, new_source);
         errdefer self.gpa.free(new_dupe);
         const new_key = if (canonical_was_missing) try self.gpa.dupe(u8, canonical.path) else null;
         errdefer if (new_key) |key| self.gpa.free(key);
@@ -11594,7 +11614,8 @@ pub fn compileModuleForExportFacts(
     return ts_driver.compileSource(gpa, source, .{
         .is_tsx = is_tsx,
         .is_declaration_file = std.mem.endsWith(u8, module_path, ".d.ts") or
-            std.mem.endsWith(u8, module_path, ".d.mts") or std.mem.endsWith(u8, module_path, ".d.cts"),
+            std.mem.endsWith(u8, module_path, ".d.mts") or std.mem.endsWith(u8, module_path, ".d.cts") or
+            Program.isHomeModulePath(module_path),
         .continue_on_error = true,
         .no_emit = true,
         .bind_only = true,
@@ -28694,4 +28715,75 @@ test "Program: public installed libraries check aggregate library dependencies b
         try T.expectEqual(code, diagnostic.code);
         try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, entry_source, anchor).?)), diagnostic.pos);
     }
+}
+
+test "Program interop #786: .ts importing .home and .d.hm type-checks calls and emits HM1001 on mismatch" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+
+    const home_source =
+        \\pub struct Point { x: f64, y: f64 }
+        \\pub fn add(a: i32, b: i32): i32 {
+        \\    return a + b
+        \\}
+        \\pub fn greet(name: str): Option<str> {
+        \\    return name
+        \\}
+    ;
+    const dhm_source =
+        \\// Auto-generated .d.hm file. Do not edit.
+        \\pub fn scale(factor: f64, value: f64) -> f64;
+        \\pub const VERSION: str;
+    ;
+    try vfs.addFile("/proj/math.home", home_source);
+    try vfs.addFile("/proj/decl.d.hm", dhm_source);
+
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .node10 });
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    var source_exports = SourceExportResolver{
+        .resolver = &resolver,
+        .program = &p,
+        .arena = std.heap.ArenaAllocator.init(T.allocator),
+    };
+    defer source_exports.arena.deinit();
+
+    _ = try p.add("/proj/math.home", home_source);
+    _ = try p.add("/proj/decl.d.hm", dhm_source);
+    const ok_ts = try p.add("/proj/ok.ts",
+        \\import { add, greet, type Point } from "./math.home";
+        \\import * as decl from "./decl.d.hm";
+        \\const pt: Point = { x: 1, y: 2 };
+        \\const sum: number = add(pt.x, pt.y);
+        \\const maybe: string | undefined = greet("world");
+        \\const scaled: number = decl.scale(2, sum);
+        \\const ver: string = decl.VERSION;
+        \\void [maybe, scaled, ver];
+    );
+    const bad_ts = try p.add("/proj/bad.ts",
+        \\import { add } from "./math.home";
+        \\import * as decl from "./decl.d.hm";
+        \\add("not-a-number", 2);
+        \\decl.scale("bad", 3);
+    );
+
+    try p.compileAll(.{
+        .strict = true,
+        .no_emit = true,
+        .external_resolver = .{ .ptr = &source_exports, .vtable = &SourceExportResolver.vtable },
+    });
+
+    const ok_diags = p.fileById(ok_ts).compilation.?.diagnostics.items;
+    try T.expectEqual(@as(usize, 0), ok_diags.len);
+
+    const bad_diags = p.fileById(bad_ts).compilation.?.diagnostics.items;
+    var hm1001_count: usize = 0;
+    var ts2345_count: usize = 0;
+    for (bad_diags) |d| {
+        if (d.code_prefix == .HM and d.code == 1001) hm1001_count += 1;
+        if (d.code_prefix == .TS and d.code == 2345) ts2345_count += 1;
+    }
+    try T.expectEqual(@as(usize, 2), ts2345_count);
+    try T.expectEqual(@as(usize, 2), hm1001_count);
 }

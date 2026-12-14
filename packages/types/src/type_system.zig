@@ -22,6 +22,7 @@ const overflow_detection = @import("overflow_detection.zig");
 const drop_safety = @import("drop_safety.zig");
 const pattern_checker = @import("pattern_checker.zig");
 const ts_diagnostics = @import("ts_diagnostics");
+const d_ts = @import("d_ts");
 pub const PatternChecker = pattern_checker.PatternChecker;
 pub const PatternMatcher = pattern_checker.PatternMatcher;
 const error_handling = @import("error_handling.zig");
@@ -1024,6 +1025,10 @@ pub const TypeChecker = struct {
     /// missing exports instead of treating them as dynamic methods that return
     /// `void`.
     module_namespaces: std.StringHashMap(Type),
+    /// Namespace bindings and selective imports originating from TypeScript
+    /// `.ts`/`.d.ts` modules so cross-frontend call mismatches report `HM1001`.
+    ts_imported_namespaces: std.StringHashMap(void),
+    ts_imported_symbols: std.StringHashMap(void),
     /// Optional I/O context for file operations
     io: ?Io = null,
     /// Enable signatures for direct calls lowered by the freestanding backend.
@@ -1086,6 +1091,8 @@ pub const TypeChecker = struct {
             .source_path = null,
             .loaded_modules = std.StringHashMap(bool).init(allocator),
             .module_namespaces = std.StringHashMap(Type).init(allocator),
+            .ts_imported_namespaces = std.StringHashMap(void).init(allocator),
+            .ts_imported_symbols = std.StringHashMap(void).init(allocator),
             .uninitialized_vars = std.StringHashMap(ast.SourceLocation).init(allocator),
             .pointer_aliases = std.StringHashMap([]const u8).init(allocator),
             .current_function_return_type = null,
@@ -1146,6 +1153,8 @@ pub const TypeChecker = struct {
         while (loaded_it.next()) |entry| self.allocator.free(entry.key_ptr.*);
         self.loaded_modules.deinit();
         self.module_namespaces.deinit();
+        self.ts_imported_namespaces.deinit();
+        self.ts_imported_symbols.deinit();
         self.uninitialized_vars.deinit();
         self.pointer_aliases.deinit();
         self.raw_pointer_types.deinit();
@@ -1653,6 +1662,11 @@ pub const TypeChecker = struct {
         const source = try Io.Dir.cwd().readFileAlloc(io_val, file_path, self.allocator, .unlimited);
         defer self.allocator.free(source);
 
+        // Cross-frontend TypeScript / `.d.ts` import via `d_ts.Loader`.
+        if (isTypeScriptImportPath(file_path)) {
+            return try self.processTypeScriptImport(import_decl, file_path, source);
+        }
+
         // Tokenize
         var lexer = Lexer.init(self.allocator, source);
         var tokens = try lexer.tokenize();
@@ -1727,6 +1741,115 @@ pub const TypeChecker = struct {
         const namespace_name = import_decl.alias orelse
             if (import_decl.path.len > 0) import_decl.path[import_decl.path.len - 1] else "module";
         return Type{ .Struct = .{ .name = namespace_name, .fields = fields } };
+    }
+
+    fn isTypeScriptImportPath(file_path: []const u8) bool {
+        return std.mem.endsWith(u8, file_path, ".d.ts") or
+            std.mem.endsWith(u8, file_path, ".ts") or
+            std.mem.endsWith(u8, file_path, ".mts") or
+            std.mem.endsWith(u8, file_path, ".cts") or
+            std.mem.endsWith(u8, file_path, ".d.mts") or
+            std.mem.endsWith(u8, file_path, ".d.cts");
+    }
+
+    fn processTypeScriptImport(
+        self: *TypeChecker,
+        import_decl: *const ast.ImportDecl,
+        file_path: []const u8,
+        source: []const u8,
+    ) !Type {
+        var loader = d_ts.Loader.init();
+        defer loader.deinit(self.allocator);
+
+        const loaded = try loader.loadSource(self.allocator, file_path, source);
+
+        var namespace_fields = std.ArrayList(Type.StructType.Field).empty;
+        defer namespace_fields.deinit(self.allocator);
+
+        for (loaded.exports) |ex| {
+            const exported_type: Type = switch (ex.kind) {
+                .function => blk: {
+                    var params = try self.allocator.alloc(Type, ex.params.len);
+                    var params_tracked = false;
+                    errdefer if (!params_tracked) self.allocator.free(params);
+                    var required: usize = 0;
+                    for (ex.params, 0..) |p, idx| {
+                        params[idx] = try self.parseTypeName(p.home_type);
+                        if (!p.optional) required += 1;
+                    }
+                    const ret_ptr = try self.allocator.create(Type);
+                    var ret_tracked = false;
+                    errdefer if (!ret_tracked) self.allocator.destroy(ret_ptr);
+                    ret_ptr.* = try self.parseTypeName(ex.return_type);
+                    try self.allocated_types.append(self.allocator, ret_ptr);
+                    ret_tracked = true;
+                    try self.allocated_slices.append(self.allocator, params);
+                    params_tracked = true;
+                    break :blk Type{
+                        .Function = .{
+                            .params = params,
+                            .return_type = ret_ptr,
+                            .required_params = required,
+                        },
+                    };
+                },
+                .variable, .type_alias => try self.parseTypeName(ex.return_type),
+                .struct_type => blk: {
+                    var fields_list = std.ArrayList(Type.StructType.Field).empty;
+                    defer fields_list.deinit(self.allocator);
+                    for (ex.fields) |f| {
+                        try fields_list.append(self.allocator, .{
+                            .name = try self.ownString(f.name),
+                            .type = try self.parseTypeName(f.home_type),
+                        });
+                    }
+                    const owned_fields = try fields_list.toOwnedSlice(self.allocator);
+                    try self.env.trackAllocation(owned_fields);
+                    break :blk Type{
+                        .Struct = .{
+                            .name = try self.ownString(ex.name),
+                            .fields = owned_fields,
+                        },
+                    };
+                },
+                .enum_type => blk: {
+                    var variants_list = std.ArrayList(Type.EnumType.Variant).empty;
+                    defer variants_list.deinit(self.allocator);
+                    for (ex.variants) |v| {
+                        try variants_list.append(self.allocator, .{
+                            .name = try self.ownString(v),
+                            .data_type = null,
+                        });
+                    }
+                    const owned_variants = try variants_list.toOwnedSlice(self.allocator);
+                    try self.env.trackAllocation(owned_variants);
+                    break :blk Type{
+                        .Enum = .{
+                            .name = try self.ownString(ex.name),
+                            .variants = owned_variants,
+                        },
+                    };
+                },
+            };
+
+            const owned_export_name = try self.ownString(ex.name);
+            try namespace_fields.append(self.allocator, .{
+                .name = owned_export_name,
+                .type = exported_type,
+            });
+            if (importRequested(import_decl.imports, ex.name)) {
+                try self.env.define(ex.name, exported_type);
+                try self.ts_imported_symbols.put(owned_export_name, {});
+            }
+        }
+
+        const fields = try namespace_fields.toOwnedSlice(self.allocator);
+        try self.env.trackAllocation(fields);
+        const raw_ns = import_decl.alias orelse
+            if (import_decl.path.len > 0) import_decl.path[import_decl.path.len - 1] else "module";
+        const owned_ns = try self.ownString(raw_ns);
+        try self.ts_imported_namespaces.put(owned_ns, {});
+        return Type{ .Struct = .{ .name = owned_ns, .fields = fields } };
     }
 
     fn ownString(self: *TypeChecker, value: []const u8) ![]const u8 {
@@ -4265,11 +4388,21 @@ pub const TypeChecker = struct {
                                 expected_params[i] == .Reference or expected_params[i] == .MutableReference);
                         const is_integer_literal_slack =
                             arg.* == .IntegerLiteral and isIntegerType(expected_params[i]);
+                        const is_cross_ts_call = self.ts_imported_symbols.contains(func_name);
+                        const is_ts_number_int = is_cross_ts_call and isIntegerType(arg_type) and expected_params[i] == .F64;
                         if (arg_type != .Unknown and expected_params[i] != .Unknown and
                             !arg_type.equals(expected_params[i]) and !canCoerce(arg_type, expected_params[i]) and
-                            !is_string_to_pointer_like and !is_integer_literal_slack)
+                            !is_string_to_pointer_like and !is_integer_literal_slack and !is_ts_number_int)
                         {
-                            try self.addError("Argument type mismatch", call.node.loc);
+                            if (is_cross_ts_call) {
+                                try self.addErrorWithCode(
+                                    "Cross-frontend argument type mismatch calling TypeScript export",
+                                    call.node.loc,
+                                    ts_diagnostics.HmCodes.cross_frontend_type_mismatch,
+                                );
+                            } else {
+                                try self.addError("Argument type mismatch", call.node.loc);
+                            }
                             return error.TypeMismatch;
                         }
                     }
@@ -4311,13 +4444,40 @@ pub const TypeChecker = struct {
                     }
                     const required = function.required_params orelse function.params.len;
                     const provided = call.args.len + call.named_args.len;
+                    const is_cross_ts_ns = member.object.* == .Identifier and
+                        self.ts_imported_namespaces.contains(member.object.Identifier.name);
                     if (provided < required or provided > function.params.len) {
-                        try self.addError("Wrong number of arguments", call.node.loc);
+                        if (is_cross_ts_ns) {
+                            try self.addErrorWithCode(
+                                "Cross-frontend argument count mismatch calling TypeScript export",
+                                call.node.loc,
+                                ts_diagnostics.HmCodes.cross_frontend_type_mismatch,
+                            );
+                        } else {
+                            try self.addError("Wrong number of arguments", call.node.loc);
+                        }
                         return error.WrongNumberOfArguments;
                     }
                     for (call.args, 0..) |argument, index| {
                         const actual = try self.inferExpressionWithHint(argument, function.params[index]);
-                        try self.checkExpressionAgainst(argument, function.params[index], actual);
+                        if (is_cross_ts_ns and isIntegerType(actual) and function.params[index] == .F64) {
+                            continue;
+                        }
+                        const errs_before = self.errors.items.len;
+                        self.checkExpressionAgainst(argument, function.params[index], actual) catch |err| {
+                            if (is_cross_ts_ns) {
+                                if (self.errors.items.len > errs_before) {
+                                    self.errors.items[self.errors.items.len - 1].code = ts_diagnostics.HmCodes.cross_frontend_type_mismatch;
+                                } else {
+                                    try self.addErrorWithCode(
+                                        "Cross-frontend argument type mismatch calling TypeScript export",
+                                        call.node.loc,
+                                        ts_diagnostics.HmCodes.cross_frontend_type_mismatch,
+                                    );
+                                }
+                            }
+                            return err;
+                        };
                     }
                     for (call.named_args) |named_argument| {
                         _ = try self.inferExpression(named_argument.value);
@@ -4332,13 +4492,40 @@ pub const TypeChecker = struct {
                     }
                     const required = function.required_params orelse function.params.len;
                     const provided = call.args.len + call.named_args.len;
+                    const is_cross_ts_ns = member.object.* == .Identifier and
+                        self.ts_imported_namespaces.contains(member.object.Identifier.name);
                     if (provided < required or provided > function.params.len) {
-                        try self.addError("Wrong number of arguments", call.node.loc);
+                        if (is_cross_ts_ns) {
+                            try self.addErrorWithCode(
+                                "Cross-frontend argument count mismatch calling TypeScript export",
+                                call.node.loc,
+                                ts_diagnostics.HmCodes.cross_frontend_type_mismatch,
+                            );
+                        } else {
+                            try self.addError("Wrong number of arguments", call.node.loc);
+                        }
                         return error.WrongNumberOfArguments;
                     }
                     for (call.args, 0..) |argument, index| {
                         const actual = try self.inferExpressionWithHint(argument, function.params[index]);
-                        try self.checkExpressionAgainst(argument, function.params[index], actual);
+                        if (is_cross_ts_ns and isIntegerType(actual) and function.params[index] == .F64) {
+                            continue;
+                        }
+                        const errs_before = self.errors.items.len;
+                        self.checkExpressionAgainst(argument, function.params[index], actual) catch |err| {
+                            if (is_cross_ts_ns) {
+                                if (self.errors.items.len > errs_before) {
+                                    self.errors.items[self.errors.items.len - 1].code = ts_diagnostics.HmCodes.cross_frontend_type_mismatch;
+                                } else {
+                                    try self.addErrorWithCode(
+                                        "Cross-frontend argument type mismatch calling TypeScript export",
+                                        call.node.loc,
+                                        ts_diagnostics.HmCodes.cross_frontend_type_mismatch,
+                                    );
+                                }
+                            }
+                            return err;
+                        };
                     }
                     for (call.named_args) |named_argument| {
                         _ = try self.inferExpression(named_argument.value);

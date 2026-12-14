@@ -327,64 +327,41 @@ pub const ModuleResolver = struct {
 
         // Prefixes to search for local modules (current dir, src/, lib/)
         const search_prefixes = [_][]const u8{ "", "src/", "lib/" };
+        const local_extensions = [_][]const u8{ ".home", ".hm", ".d.hm", ".d.home", ".d.ts", ".ts" };
 
         // First, try searching relative to the source root (if set)
         if (self.source_root) |root| {
             for (search_prefixes) |prefix| {
-                // Try .home extension
-                const home_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}{s}.home", .{ root, prefix, path_buf.items });
-                defer self.allocator.free(home_path);
+                for (local_extensions) |ext| {
+                    const candidate = try std.fmt.allocPrint(self.allocator, "{s}/{s}{s}{s}", .{ root, prefix, path_buf.items, ext });
+                    defer self.allocator.free(candidate);
 
-                if (try self.fileExists(home_path)) {
-                    return ResolvedModule{
-                        .path = path_segments,
-                        .file_path = try self.allocator.dupe(u8, home_path),
-                        .name = path_segments[path_segments.len - 1],
-                        .is_zig = false,
-                    };
-                }
-
-                // Try .hm extension
-                const hm_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}{s}.hm", .{ root, prefix, path_buf.items });
-                defer self.allocator.free(hm_path);
-
-                if (try self.fileExists(hm_path)) {
-                    return ResolvedModule{
-                        .path = path_segments,
-                        .file_path = try self.allocator.dupe(u8, hm_path),
-                        .name = path_segments[path_segments.len - 1],
-                        .is_zig = false,
-                    };
+                    if (try self.fileExists(candidate)) {
+                        return ResolvedModule{
+                            .path = path_segments,
+                            .file_path = try self.allocator.dupe(u8, candidate),
+                            .name = path_segments[path_segments.len - 1],
+                            .is_zig = false,
+                        };
+                    }
                 }
             }
         }
 
         // Then try searching relative to current working directory
         for (search_prefixes) |prefix| {
-            // Try .home extension
-            const home_path = try std.fmt.allocPrint(self.allocator, "{s}{s}.home", .{ prefix, path_buf.items });
-            defer self.allocator.free(home_path);
+            for (local_extensions) |ext| {
+                const candidate = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ prefix, path_buf.items, ext });
+                defer self.allocator.free(candidate);
 
-            if (try self.fileExists(home_path)) {
-                return ResolvedModule{
-                    .path = path_segments,
-                    .file_path = try self.allocator.dupe(u8, home_path),
-                    .name = path_segments[path_segments.len - 1],
-                    .is_zig = false,
-                };
-            }
-
-            // Try .hm extension
-            const hm_path = try std.fmt.allocPrint(self.allocator, "{s}{s}.hm", .{ prefix, path_buf.items });
-            defer self.allocator.free(hm_path);
-
-            if (try self.fileExists(hm_path)) {
-                return ResolvedModule{
-                    .path = path_segments,
-                    .file_path = try self.allocator.dupe(u8, hm_path),
-                    .name = path_segments[path_segments.len - 1],
-                    .is_zig = false,
-                };
+                if (try self.fileExists(candidate)) {
+                    return ResolvedModule{
+                        .path = path_segments,
+                        .file_path = try self.allocator.dupe(u8, candidate),
+                        .name = path_segments[path_segments.len - 1],
+                        .is_zig = false,
+                    };
+                }
             }
         }
 

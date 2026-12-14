@@ -697,6 +697,10 @@ pub fn build(b: *std.Build) void {
     ts_parser_prec_pkg.addImport("ts_lexer", ts_lexer_pkg);
     ts_parser_prec_pkg.addImport("hir", hir_pkg);
     const d_ts_pkg = createPackage(b, "packages/d_ts/src/d_ts.zig", target, optimize, zig_test_framework);
+    d_ts_pkg.addImport("hir", hir_pkg);
+    d_ts_pkg.addImport("string_interner", string_interner_pkg);
+    d_ts_pkg.addImport("ts_lexer", ts_lexer_pkg);
+    d_ts_pkg.addImport("ts_parser", ts_parser_pkg);
     const tsconfig_jsonc_pkg = createPackage(b, "packages/tsconfig/src/jsonc.zig", target, optimize, zig_test_framework);
     // Filename identity is a shared primitive, independent of config loading
     // and resolution. Import one module so both owners use the same policy.
@@ -771,6 +775,7 @@ pub fn build(b: *std.Build) void {
     // syntax. The ts_lexer/ts_parser deps are test-only.
     d_hm_pkg.addImport("ts_lexer", ts_lexer_pkg);
     d_hm_pkg.addImport("ts_parser", ts_parser_pkg);
+    d_ts_pkg.addImport("d_hm", d_hm_pkg);
 
     // TS-parity Phase 4.5 — driver wiring lex → parse → bind → emit.
     const ts_driver_pkg = createPackage(b, "packages/ts_driver/src/ts_driver.zig", target, optimize, zig_test_framework);
@@ -2221,6 +2226,7 @@ pub fn build(b: *std.Build) void {
     ts_program_pkg.addImport("ts_lexer", ts_lexer_pkg);
     ts_program_pkg.addImport("ts_resolver", ts_resolver_pkg);
     ts_program_pkg.addImport("tsconfig", tsconfig_pkg);
+    ts_program_pkg.addImport("d_hm", d_hm_pkg);
     // Cross-module declaration-emit privacy (`cannot be named`) needs to
     // walk a resolved module's bound namespace member scopes.
     ts_program_pkg.addImport("binder", binder_pkg);
@@ -2515,6 +2521,8 @@ pub fn build(b: *std.Build) void {
     types_pkg.addImport("lexer", lexer_pkg);
     types_pkg.addImport("parser", parser_pkg);
     types_pkg.addImport("ts_diagnostics", ts_diagnostics_pkg);
+    types_pkg.addImport("d_ts", d_ts_pkg);
+    types_pkg.addImport("d_hm", d_hm_pkg);
     traits_pkg.addImport("ast", ast_pkg);
     interpreter_pkg.addImport("ast", ast_pkg);
     comptime_pkg.addImport("ast", ast_pkg);

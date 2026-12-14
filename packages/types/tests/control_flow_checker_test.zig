@@ -966,3 +966,75 @@ test "parsed default arguments, casts and single-expression branches release the
         \\fn run(): u64 { return choose(true) }
     ));
 }
+
+fn checkWithSourcePath(source: []const u8, source_path: []const u8) !struct { passed: bool, has_hm1001: bool } {
+    const allocator = std.testing.allocator;
+    var lexer = home.lexer.Lexer.init(allocator, source);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(allocator);
+
+    var parser = try home.parser.Parser.init(allocator, tokens.items);
+    defer parser.deinit();
+    parser.module_resolver.io = std.testing.io;
+    try parser.module_resolver.setSourceRoot(source_path);
+    const program = try parser.parse();
+    defer program.deinit(allocator);
+
+    var checker = home.types.TypeChecker.initWithSourcePath(allocator, program, source_path);
+    checker.io = std.testing.io;
+    defer checker.deinit();
+    const passed = try checker.check();
+    var has_hm1001 = false;
+    for (checker.errors.items) |err_info| {
+        if (err_info.code == 1001) {
+            has_hm1001 = true;
+            break;
+        }
+    }
+    return .{ .passed = passed, .has_hm1001 = has_hm1001 };
+}
+
+test "interop #786: .home calling .ts and .d.ts exports checks types and emits HM1001 on mismatch" {
+    const entry_path = "packages/types/tests/fixtures/import_alias_main.home";
+
+    // Valid calls into `.ts` and `.d.ts` exports succeed.
+    const ok_ts = try checkWithSourcePath(
+        \\import ts_interop_api as api
+        \\fn run(): f64 {
+        \\    let msg: string = api.greet("home")
+        \\    return api.add(1, 2)
+        \\}
+    , entry_path);
+    try std.testing.expect(ok_ts.passed);
+    try std.testing.expect(!ok_ts.has_hm1001);
+
+    const ok_dts = try checkWithSourcePath(
+        \\import ts_interop_decl as decl
+        \\fn run(): f64 {
+        \\    let tag: string = decl.formatTag("v1")
+        \\    return decl.multiply(3, 4)
+        \\}
+    , entry_path);
+    try std.testing.expect(ok_dts.passed);
+    try std.testing.expect(!ok_dts.has_hm1001);
+
+    // Wrong argument type calling a `.ts` export fails with HM1001.
+    const bad_ts = try checkWithSourcePath(
+        \\import ts_interop_api as api
+        \\fn run(): f64 {
+        \\    return api.add("wrong", 2)
+        \\}
+    , entry_path);
+    try std.testing.expect(!bad_ts.passed);
+    try std.testing.expect(bad_ts.has_hm1001);
+
+    // Wrong argument type calling a `.d.ts` export fails with HM1001.
+    const bad_dts = try checkWithSourcePath(
+        \\import ts_interop_decl as decl
+        \\fn run(): string {
+        \\    return decl.formatTag(123)
+        \\}
+    , entry_path);
+    try std.testing.expect(!bad_dts.passed);
+    try std.testing.expect(bad_dts.has_hm1001);
+}

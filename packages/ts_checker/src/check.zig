@@ -7770,6 +7770,7 @@ pub const Checker = struct {
         // recovery origins. Run Home rules after those passes, but before
         // source directives so their suppression behavior stays unchanged.
         try self.checkHomeRules();
+        try self.checkCrossFrontendHomeCalls(stmts);
         // Detection passes above append diagnostics in node-id
         // (i.e. AST-construction) order rather than source-position
         // order. Re-sort so the output matches tsc's per-source-line
@@ -7917,6 +7918,100 @@ pub const Checker = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidTypeGraph => unreachable,
             };
+        }
+    }
+
+    fn isHomeModulePath(path: []const u8) bool {
+        return std.mem.endsWith(u8, path, ".home") or
+            std.mem.endsWith(u8, path, ".hm") or
+            std.mem.endsWith(u8, path, ".d.hm") or
+            std.mem.endsWith(u8, path, ".d.home");
+    }
+
+    /// Emit `HM1001` (`cross_frontend_type_mismatch`) when a TypeScript file
+    /// calls an export imported from a Home module (`.home`, `.hm`, `.d.hm`,
+    /// `.d.home`) with incompatible argument types or arity.
+    fn checkCrossFrontendHomeCalls(self: *Checker, stmts: []const NodeId) CheckError!void {
+        var home_imports: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+        defer home_imports.deinit(self.gpa);
+
+        for (stmts) |stmt| {
+            if (self.hir.kindOf(stmt) != .import_decl) continue;
+            const imp = hir_mod.importOf(self.hir, stmt);
+            const spec = self.string_interner.get(imp.module);
+            var targets_home = isHomeModulePath(spec);
+            if (!targets_home) {
+                if (self.external_resolver) |resolver| {
+                    if (resolver.resolve(spec, self.importer_path)) |resolved| {
+                        targets_home = isHomeModulePath(resolved.path);
+                    }
+                }
+            }
+            if (!targets_home) continue;
+
+            if (imp.default_binding != hir_mod.none_node_id and self.hir.kindOf(imp.default_binding) == .identifier) {
+                try home_imports.put(self.gpa, hir_mod.identifierOf(self.hir, imp.default_binding).name, {});
+            }
+            if (imp.namespace_binding != hir_mod.none_node_id and self.hir.kindOf(imp.namespace_binding) == .identifier) {
+                try home_imports.put(self.gpa, hir_mod.identifierOf(self.hir, imp.namespace_binding).name, {});
+            }
+            for (hir_mod.importNamed(self.hir, stmt)) |spec_node| {
+                if (self.hir.kindOf(spec_node) != .import_specifier) continue;
+                const sp = hir_mod.importSpecifierOf(self.hir, spec_node);
+                try home_imports.put(self.gpa, sp.local, {});
+            }
+        }
+
+        if (home_imports.count() == 0) return;
+
+        const existing_len = self.diagnostics.items.len;
+        var idx: usize = 0;
+        while (idx < existing_len) : (idx += 1) {
+            const diag = self.diagnostics.items[idx];
+            if (diag.code_prefix != .TS) continue;
+            if (diag.code != TsCodes.argument_type_mismatch and
+                diag.code != TsCodes.expected_n_arguments and
+                diag.code != TsCodes.exact_optional_argument_type_mismatch) continue;
+
+            var cur = diag.node;
+            var depth: usize = 0;
+            var matched_home_call = false;
+            while (cur != hir_mod.none_node_id and depth < 16) : (depth += 1) {
+                if (self.hir.kindOf(cur) == .call_expr) {
+                    const call = hir_mod.callOf(self.hir, cur);
+                    const callee = call.callee;
+                    if (callee != hir_mod.none_node_id) {
+                        if (self.hir.kindOf(callee) == .identifier) {
+                            if (home_imports.contains(hir_mod.identifierOf(self.hir, callee).name)) {
+                                matched_home_call = true;
+                                break;
+                            }
+                        } else if (self.hir.kindOf(callee) == .member_access) {
+                            const mem = hir_mod.memberOf(self.hir, callee);
+                            if (mem.object != hir_mod.none_node_id and self.hir.kindOf(mem.object) == .identifier) {
+                                if (home_imports.contains(hir_mod.identifierOf(self.hir, mem.object).name)) {
+                                    matched_home_call = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                const parent = self.hir.parentOf(cur);
+                if (parent == cur) break;
+                cur = parent;
+            }
+
+            if (matched_home_call) {
+                try self.diagnostics.append(self.gpa, .{
+                    .node = diag.node,
+                    .pos = diag.pos,
+                    .code = 1001,
+                    .code_prefix = .HM,
+                    .message = "Cross-frontend type mismatch in call to Home export.",
+                    .category = .error_,
+                });
+            }
         }
     }
 
