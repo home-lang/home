@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-home-binaries:
-    name: Build Home Compiler (${{ matrix.artifact-name }})
+    name: Build Unified Home Binary (${{ matrix.artifact-name }})
     if: ${{ !endsWith(github.ref_name, '.x') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -20,10 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux builds (native + cross-compile from Ubuntu) — ship JS/TS runtime (#791)
+          # Linux builds (native + cross-compile from Ubuntu) — unified `home` with zig-js runtime (#791, #1095)
           - runner: ubuntu-latest
             target: x86_64-linux-gnu
-            home-app-target: x86_64-linux-gnu.2.31
+            zig-js-target: x86_64-linux-gnu.2.31
             artifact-name: home-linux-x64
             binary-name: home
             ext: ''
@@ -31,7 +31,7 @@ jobs:
             ship-js-runtime: true
           - runner: ubuntu-latest
             target: aarch64-linux-gnu
-            home-app-target: aarch64-linux-gnu.2.31
+            zig-js-target: aarch64-linux-gnu.2.31
             artifact-name: home-linux-arm64
             binary-name: home
             ext: ''
@@ -41,7 +41,7 @@ jobs:
           # macOS builds (native arm64 + Zig cross-compile x64 from macos-15)
           - runner: macos-15
             target: aarch64-macos
-            home-app-target: aarch64-macos.13.0
+            zig-js-target: aarch64-macos.13.0
             artifact-name: home-darwin-arm64
             binary-name: home
             ext: ''
@@ -49,7 +49,7 @@ jobs:
             ship-js-runtime: false
           - runner: macos-15
             target: x86_64-macos
-            home-app-target: x86_64-macos.13.0
+            zig-js-target: x86_64-macos.13.0
             artifact-name: home-darwin-x64
             binary-name: home
             ext: ''
@@ -59,7 +59,7 @@ jobs:
           # Windows builds (native x64 + cross-compile arm64)
           - runner: windows-latest
             target: x86_64-windows-msvc
-            home-app-target: x86_64-windows-gnu
+            zig-js-target: x86_64-windows-gnu
             artifact-name: home-windows-x64
             binary-name: home
             ext: '.exe'
@@ -67,7 +67,7 @@ jobs:
             ship-js-runtime: false
           - runner: ubuntu-latest
             target: aarch64-windows-gnu
-            home-app-target: ''
+            zig-js-target: ''
             artifact-name: home-windows-arm64
             binary-name: home
             ext: '.exe'
@@ -93,14 +93,14 @@ jobs:
         with:
           version: '0.18.0-dev.146+35accc06e'
 
-      - name: Build slim zig-js static archive for Linux release
+      - name: Build slim zig-js static archive for unified home release
         if: matrix.ship-js-runtime
         shell: bash
         run: |
           set -euo pipefail
           cd deps/zig-js
           zig build home-tool-bootstrap \
-            -Dtarget=${{ matrix.home-app-target }} \
+            -Dtarget=${{ matrix.zig-js-target }} \
             -Doptimize=ReleaseSmall \
             -Dslim=true
 
@@ -112,41 +112,34 @@ jobs:
       - name: Verify Zig Installation
         run: zig version
 
-      - name: Build Home Compiler (Native)
+      - name: Build Unified Home Binary (Native)
         if: matrix.native
-        run: zig build -Doptimize=ReleaseFast -Denable_jsc=false
-
-      - name: Build Home Compiler (Cross-compile)
-        if: ${{ !matrix.native }}
-        run: zig build -Doptimize=ReleaseFast -Denable_jsc=false -Dtarget=${{ matrix.target }}
-
-      - name: Build Hermetic Linux JS/TS Runtime (home-app)
-        if: matrix.ship-js-runtime
-        shell: bash
         run: |
-          set -euo pipefail
-          zig build home-app \
-            -Dtarget=${{ matrix.home-app-target }} \
-            -Doptimize=ReleaseSmall \
-            -Dstrip=true \
-            -Dtool-js-engine=zig-js \
-            -Dzig-js-root=deps/zig-js
+          if [ "${{ matrix.ship-js-runtime }}" = "true" ]; then
+            zig build -Doptimize=ReleaseFast -Denable_jsc=false -Dzig-js-root=deps/zig-js
+          else
+            zig build -Doptimize=ReleaseFast -Denable_jsc=false
+          fi
+
+      - name: Build Unified Home Binary (Cross-compile)
+        if: ${{ !matrix.native }}
+        run: |
+          if [ "${{ matrix.ship-js-runtime }}" = "true" ]; then
+            zig build -Doptimize=ReleaseFast -Denable_jsc=false -Dtarget=${{ matrix.target }} -Dzig-js-root=deps/zig-js
+          else
+            zig build -Doptimize=ReleaseFast -Denable_jsc=false -Dtarget=${{ matrix.target }}
+          fi
 
       - name: Run Tests (Native builds only)
         if: matrix.native
-        # Exercise the same optimization mode as the binary packaged below.
         run: zig build test -Doptimize=ReleaseFast -Denable_jsc=false --summary all
 
-      - name: Package Binary (Unix)
+      - name: Package Single Unified Home Binary (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p release
           cp zig-out/bin/${{ matrix.binary-name }}${{ matrix.ext }} release/
           chmod +x release/${{ matrix.binary-name }}${{ matrix.ext }}
-          if [ "${{ matrix.ship-js-runtime }}" = "true" ]; then
-            cp zig-out/bin/home-app release/home-app
-            chmod +x release/home-app
-          fi
           cd release
           tar -czf ../${{ matrix.artifact-name }}.tar.gz .
           cd ..
@@ -164,16 +157,10 @@ jobs:
           TMPDIR="$(mktemp -d)"
           tar -xzf "${{ matrix.artifact-name }}.tar.gz" -C "$TMPDIR"
           "$TMPDIR/home" --version
-          "$TMPDIR/home-app" --version
-          OUT="$("$TMPDIR/home-app" run packages/runtime/test/home_app_smoke.js)"
-          echo "$OUT"
-          if [[ "$OUT" != *"HOME APP RUNTIME SMOKE OK"* ]]; then
-            echo "::error::Packaged Linux release home-app smoke test failed"
-            exit 1
-          fi
+          "$TMPDIR/home" compile --help
           rm -rf "$TMPDIR"
 
-      - name: Package Binary (Windows)
+      - name: Package Single Unified Home Binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -194,142 +181,64 @@ jobs:
             ${{ matrix.artifact-name }}.zip.sha256
           if-no-files-found: ignore
 
-  build-home-app-binaries:
-    name: Build Standalone Runtime (${{ matrix.artifact }})
+  build-home-aot-rt-archives:
+    name: Build Zero-JIT AOT Runtime Archive (${{ matrix.slug }})
     if: ${{ !endsWith(github.ref_name, '.x') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - slug: darwin-arm64
             target: aarch64-macos.13.0
-            artifact: home-app-darwin-arm64
-            ext: ''
-            native: true
-          - os: macos-15
+          - slug: darwin-x64
             target: x86_64-macos.13.0
-            artifact: home-app-darwin-x64
-            ext: ''
-            native: false
-          - os: ubuntu-latest
+          - slug: linux-x64
             target: x86_64-linux-gnu.2.31
-            artifact: home-app-linux-x64
-            ext: ''
-            native: true
-          - os: ubuntu-latest
+          - slug: linux-arm64
             target: aarch64-linux-gnu.2.31
-            artifact: home-app-linux-arm64
-            ext: ''
-            native: false
-          - os: windows-latest
+          - slug: windows-x64
             target: x86_64-windows-gnu
-            artifact: home-app-windows-x64.exe
-            ext: '.exe'
-            native: true
+          - slug: windows-arm64
+            target: aarch64-windows-gnu
 
     steps:
       - name: Checkout Home
         uses: actions/checkout@v6
 
-      - name: Checkout zig-js (v0.2.5)
-        uses: actions/checkout@v6
-        with:
-          repository: zig-utils/zig-js
-          ref: v0.2.5
-          path: deps/zig-js
-
-      - name: Setup Zig 0.18 for zig-js
-        uses: mlugg/setup-zig@v2
-        with:
-          version: '0.18.0-dev.146+35accc06e'
-
-      - name: Build slim zig-js static archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd deps/zig-js
-          zig version
-          zig build home-tool-bootstrap \
-            -Dtarget=${{ matrix.target }} \
-            -Doptimize=ReleaseSmall \
-            -Dslim=true
-
-      - name: Setup Zig 0.17 for home-app
+      - name: Setup Zig 0.17 for libhome-aot-rt
         uses: mlugg/setup-zig@v2
         with:
           version: '0.17.0-dev.2163+89ff10d56'
 
-      - name: Build slim home-app binary
+      - name: Build stripped zero-JIT libhome-aot-rt static archive
         shell: bash
         run: |
           set -euo pipefail
-          zig version
-          EXTRA_ZIG_FLAGS=()
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            EXTRA_ZIG_FLAGS+=(--search-prefix "$(xcrun --show-sdk-path)/usr")
-          fi
-          zig build home-app \
+          zig build home-aot-rt \
             -Dtarget=${{ matrix.target }} \
             -Doptimize=ReleaseSmall \
-            -Dstrip=true \
-            -Dtool-js-engine=zig-js \
-            -Dzig-js-root=deps/zig-js \
-            "${EXTRA_ZIG_FLAGS[@]}"
-
-          BIN="zig-out/bin/home-app${{ matrix.ext }}"
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            strip -x "$BIN" || true
-          elif [[ "${{ runner.os }}" == "Linux" ]]; then
-            strip --strip-unneeded "$BIN" || true
-          fi
+            -Dstrip=true
+          ARCHIVE="libhome-aot-rt-${{ matrix.slug }}.tar.gz"
           mkdir -p dist
-          cp "$BIN" "dist/${{ matrix.artifact }}"
+          tar -czf "dist/$ARCHIVE" -C zig-out/lib .
           cd dist
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
-          elif command -v shasum >/dev/null 2>&1; then
-            shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
-          else
-            pwsh -NoProfile -Command "\$h = (Get-FileHash -Algorithm SHA256 '${{ matrix.artifact }}').Hash.ToLower(); \"\$h  ${{ matrix.artifact }}\" | Out-File -Encoding ascii '${{ matrix.artifact }}.sha256'"
-          fi
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          ls -lh "$ARCHIVE" "$ARCHIVE.sha256"
 
-      - name: Smoke test home-app natively
-        if: matrix.native
-        shell: bash
-        run: |
-          set -euo pipefail
-          BIN="dist/${{ matrix.artifact }}"
-          "$BIN" --version
-          OUT="$("$BIN" run packages/runtime/test/home_app_smoke.js)"
-          echo "$OUT"
-          if [[ "$OUT" != *"HOME APP RUNTIME SMOKE OK"* ]]; then
-            echo "::error::home_app_smoke.js did not report success"
-            exit 1
-          fi
-
-      - name: Verify cross-compiled home-app binary header
-        if: ${{ !matrix.native }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          file "dist/${{ matrix.artifact }}"
-          test -s "dist/${{ matrix.artifact }}"
-          test -s "dist/${{ matrix.artifact }}.sha256"
-
-      - name: Upload home-app artifact
+      - name: Upload libhome-aot-rt archive
         uses: actions/upload-artifact@v4
         with:
-          name: standalone-${{ matrix.artifact }}
+          name: aot-rt-${{ matrix.slug }}
           path: |
-            dist/${{ matrix.artifact }}
-            dist/${{ matrix.artifact }}.sha256
+            dist/libhome-aot-rt-${{ matrix.slug }}.tar.gz
+            dist/libhome-aot-rt-${{ matrix.slug }}.tar.gz.sha256
           if-no-files-found: error
 
   release:
     name: Publish & Release
-    needs: [build-home-binaries, build-home-app-binaries]
+    needs: [build-home-binaries, build-home-aot-rt-archives]
     if: ${{ !endsWith(github.ref_name, '.x') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -356,24 +265,24 @@ jobs:
       - name: Install Dependencies
         run: bun install --frozen-lockfile
 
-      - name: Download Home Compiler Binaries
+      - name: Download Unified Home Binaries
         uses: actions/download-artifact@v4
         with:
           pattern: home-*
           path: home-binaries
 
-      - name: Download Standalone home-app Binaries
+      - name: Download 6-Target libhome-aot-rt Archives
         uses: actions/download-artifact@v4
         with:
-          pattern: standalone-home-app-*
-          path: home-app-binaries
+          pattern: aot-rt-*
+          path: aot-rt-archives
           merge-multiple: true
 
       - name: Verify Matrix Artifacts and Publish @home-lang/home to npm
         run: |
           ./scripts/publish.sh \
             --binaries-dir home-binaries \
-            --home-app-dir home-app-binaries \
+            --aot-rt-dir aot-rt-archives \
             --tag "${{ github.ref_name }}" \
             --expected-sha "${{ github.sha }}" \
             --proof artifacts/npm-publication/proof.json
@@ -408,16 +317,18 @@ jobs:
             home-binaries/home-darwin-x64/*.sha256
             home-binaries/home-darwin-arm64/*.tar.gz
             home-binaries/home-darwin-arm64/*.sha256
-            home-app-binaries/home-app-darwin-arm64
-            home-app-binaries/home-app-darwin-arm64.sha256
-            home-app-binaries/home-app-darwin-x64
-            home-app-binaries/home-app-darwin-x64.sha256
-            home-app-binaries/home-app-linux-x64
-            home-app-binaries/home-app-linux-x64.sha256
-            home-app-binaries/home-app-linux-arm64
-            home-app-binaries/home-app-linux-arm64.sha256
-            home-app-binaries/home-app-windows-x64.exe
-            home-app-binaries/home-app-windows-x64.exe.sha256
+            aot-rt-archives/libhome-aot-rt-darwin-arm64.tar.gz
+            aot-rt-archives/libhome-aot-rt-darwin-arm64.tar.gz.sha256
+            aot-rt-archives/libhome-aot-rt-darwin-x64.tar.gz
+            aot-rt-archives/libhome-aot-rt-darwin-x64.tar.gz.sha256
+            aot-rt-archives/libhome-aot-rt-linux-x64.tar.gz
+            aot-rt-archives/libhome-aot-rt-linux-x64.tar.gz.sha256
+            aot-rt-archives/libhome-aot-rt-linux-arm64.tar.gz
+            aot-rt-archives/libhome-aot-rt-linux-arm64.tar.gz.sha256
+            aot-rt-archives/libhome-aot-rt-windows-x64.tar.gz
+            aot-rt-archives/libhome-aot-rt-windows-x64.tar.gz.sha256
+            aot-rt-archives/libhome-aot-rt-windows-arm64.tar.gz
+            aot-rt-archives/libhome-aot-rt-windows-arm64.tar.gz.sha256
           release-checksums: 'true'
           release-changelog: auto
           release-token: ${{ secrets.GITHUB_TOKEN }}

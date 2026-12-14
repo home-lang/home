@@ -311,7 +311,7 @@ pub fn downloadToPath(this: *const CompileTarget, env: *bun.DotEnv.Loader, alloc
                     void,
                     {},
                     .{
-                        // Home release tarballs contain `home` / `home-app` at archive root.
+                        // Home release tarballs contain the single unified `home` binary at archive root (#1098).
                         .depth_to_skip = 0,
                     },
                 ) catch {
@@ -320,9 +320,7 @@ pub fn downloadToPath(this: *const CompileTarget, env: *bun.DotEnv.Loader, alloc
                     return error.ExtractionFailed;
                 };
 
-                const primary_bin = if (this.os == .windows) "home.exe" else "home";
-                const app_bin = if (this.os == .windows) "home-app.exe" else "home-app";
-                const candidate_bin = if (bun.FD.fromStdDir(tmpdir).existsAt(app_bin)) app_bin else primary_bin;
+                const candidate_bin = if (this.os == .windows) "home.exe" else "home";
 
                 var did_retry = false;
                 while (true) {

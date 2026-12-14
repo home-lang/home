@@ -11,13 +11,16 @@ export type HomeCompilerTarget =
   | 'windows-x64'
   | 'windows-arm64'
 
-export type HomeAppTarget =
-  | 'darwin-arm64'
+export type AotRuntimeTarget =
   | 'linux-x64'
+  | 'linux-arm64'
+  | 'darwin-x64'
+  | 'darwin-arm64'
   | 'windows-x64'
+  | 'windows-arm64'
 
 export interface ReleaseArtifactEntry {
-  kind: 'compiler' | 'home-app'
+  kind: 'compiler' | 'aot-rt'
   target: string
   filename: string
   sha256: string
@@ -42,10 +45,13 @@ export const REQUIRED_COMPILER_TARGETS: readonly HomeCompilerTarget[] = [
   'windows-arm64',
 ] as const
 
-export const REQUIRED_HOME_APP_TARGETS: readonly HomeAppTarget[] = [
-  'darwin-arm64',
+export const REQUIRED_AOT_RUNTIME_TARGETS: readonly AotRuntimeTarget[] = [
   'linux-x64',
+  'linux-arm64',
+  'darwin-x64',
+  'darwin-arm64',
   'windows-x64',
+  'windows-arm64',
 ] as const
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -88,9 +94,19 @@ export function compilerArchiveName(target: HomeCompilerTarget): string {
   return `home-${target}.${ext}`
 }
 
-export function homeAppBinaryName(target: HomeAppTarget): string {
-  const ext = target.startsWith('windows-') ? '.exe' : ''
-  return `home-app-${target}${ext}`
+export function aotRuntimeArchiveName(target: AotRuntimeTarget): string {
+  return `libhome-aot-rt-${target}.tar.gz`
+}
+
+export function compileAot(
+  entrypoint: string,
+  options: { outfile?: string, target?: HomeCompilerTarget, trim?: boolean, binaryPath?: string, cwd?: string } = {},
+): RunHomeResult {
+  const args = ['compile', entrypoint]
+  if (options.outfile) args.push('-o', options.outfile)
+  if (options.target) args.push('--target', options.target)
+  if (options.trim !== false) args.push('--trim')
+  return runHome(args, { binaryPath: options.binaryPath, cwd: options.cwd })
 }
 
 export function readReleaseManifest(manifestPath: string = join(PACKAGE_ROOT, 'release-manifest.json')): ReleaseManifest {

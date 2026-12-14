@@ -176,7 +176,6 @@ function prepareLanes(buildDir, selected) {
 
   const homeCandidates = [
     process.env.HOME_BIN,
-    resolve(REPO_ROOT, "zig-out/bin/home-tool"),
     resolve(REPO_ROOT, "zig-out/bin/home"),
     which("home"),
   ].filter((p) => p && existsSync(p));

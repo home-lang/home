@@ -23,12 +23,13 @@ export const REQUIRED_COMPILER_TARGETS = [
   { target: 'windows-arm64', filename: 'home-windows-arm64.zip' },
 ]
 
-export const REQUIRED_HOME_APP_TARGETS = [
-  { target: 'darwin-arm64', filename: 'home-app-darwin-arm64' },
-  { target: 'darwin-x64', filename: 'home-app-darwin-x64' },
-  { target: 'linux-x64', filename: 'home-app-linux-x64' },
-  { target: 'linux-arm64', filename: 'home-app-linux-arm64' },
-  { target: 'windows-x64', filename: 'home-app-windows-x64.exe' },
+export const REQUIRED_AOT_RUNTIME_TARGETS = [
+  { target: 'linux-x64', filename: 'libhome-aot-rt-linux-x64.tar.gz' },
+  { target: 'linux-arm64', filename: 'libhome-aot-rt-linux-arm64.tar.gz' },
+  { target: 'darwin-x64', filename: 'libhome-aot-rt-darwin-x64.tar.gz' },
+  { target: 'darwin-arm64', filename: 'libhome-aot-rt-darwin-arm64.tar.gz' },
+  { target: 'windows-x64', filename: 'libhome-aot-rt-windows-x64.tar.gz' },
+  { target: 'windows-arm64', filename: 'libhome-aot-rt-windows-arm64.tar.gz' },
 ]
 
 function sha256File(filePath) {
@@ -89,8 +90,8 @@ export function verifyAndPrepareRelease(options) {
   const repoRoot = resolve(options.repoRoot ?? resolve(import.meta.dir, '..'))
   const packageDir = resolve(repoRoot, options.packageDir ?? 'packages/home-sdk')
   const binariesDir = resolve(repoRoot, options.binariesDir ?? 'home-binaries')
-  const homeAppDir = options.homeAppDir ? resolve(repoRoot, options.homeAppDir) : null
-  const requireHomeApp = options.requireHomeApp ?? Boolean(homeAppDir)
+  const aotRtDir = options.aotRtDir ? resolve(repoRoot, options.aotRtDir) : null
+  const requireAotRt = options.requireAotRt ?? Boolean(aotRtDir)
   const dryRun = options.dryRun ?? false
 
   // 1. Refuse publishing the private repo root or non-SDK workspace packages.
@@ -183,25 +184,25 @@ export function verifyAndPrepareRelease(options) {
     })
   }
 
-  // 5. Verify slim home-app binaries when present or required.
-  if (requireHomeApp) {
-    if (!homeAppDir || !existsSync(homeAppDir)) {
-      throw new Error(`home-app binaries directory not found: ${String(homeAppDir)}`)
+  // 5. Verify 6-target hermetic libhome-aot-rt archives when present or required (#1093, #1098).
+  if (requireAotRt) {
+    if (!aotRtDir || !existsSync(aotRtDir)) {
+      throw new Error(`libhome-aot-rt archives directory not found: ${String(aotRtDir)}`)
     }
-    for (const entry of REQUIRED_HOME_APP_TARGETS) {
-      const binPath = findArtifactPath(homeAppDir, `home-app-${entry.target}`, entry.filename)
-      if (!binPath) {
-        throw new Error(`Missing required home-app binary for ${entry.target}: ${entry.filename}`)
+    for (const entry of REQUIRED_AOT_RUNTIME_TARGETS) {
+      const archivePath = findArtifactPath(aotRtDir, `aot-rt-${entry.target}`, entry.filename)
+      if (!archivePath) {
+        throw new Error(`Missing required libhome-aot-rt archive for ${entry.target}: ${entry.filename}`)
       }
-      const stats = statSync(binPath)
+      const stats = statSync(archivePath)
       if (stats.size <= 0) {
-        throw new Error(`home-app binary is empty: ${binPath}`)
+        throw new Error(`libhome-aot-rt archive is empty: ${archivePath}`)
       }
       artifacts.push({
-        kind: 'home-app',
+        kind: 'aot-rt',
         target: entry.target,
         filename: entry.filename,
-        sha256: sha256File(binPath),
+        sha256: sha256File(archivePath),
         size: stats.size,
       })
     }
@@ -322,8 +323,8 @@ function parseCliArgs(argv) {
   const opts = {
     dryRun: false,
     binariesDir: 'home-binaries',
-    homeAppDir: null,
-    requireHomeApp: false,
+    aotRtDir: null,
+    requireAotRt: false,
     tag: process.env.RELEASE_TAG || (process.env.GITHUB_REF_NAME?.startsWith('v') ? process.env.GITHUB_REF_NAME : ''),
     expectedSha: process.env.EXPECTED_SOURCE_SHA || process.env.GITHUB_SHA || '',
     proofOutput: process.env.PUBLISH_PROOF_PATH || '',
@@ -333,11 +334,11 @@ function parseCliArgs(argv) {
     const arg = argv[i]
     if (arg === '--dry-run') opts.dryRun = true
     else if (arg === '--binaries-dir') opts.binariesDir = argv[++i]
-    else if (arg === '--home-app-dir') {
-      opts.homeAppDir = argv[++i]
-      opts.requireHomeApp = true
+    else if (arg === '--aot-rt-dir') {
+      opts.aotRtDir = argv[++i]
+      opts.requireAotRt = true
     }
-    else if (arg === '--require-home-app') opts.requireHomeApp = true
+    else if (arg === '--require-aot-rt') opts.requireAotRt = true
     else if (arg === '--tag') opts.tag = argv[++i]
     else if (arg === '--expected-sha') opts.expectedSha = argv[++i]
     else if (arg === '--proof') opts.proofOutput = argv[++i]

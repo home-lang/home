@@ -37,7 +37,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOME_TOOL = ROOT / "zig-out" / "bin" / "home-tool"
+HOME_TOOL = ROOT / "zig-out" / "bin" / "home"
 TS_CONFORMANCE_BIN = ROOT / "zig-out" / "bin" / "ts-conformance-tests"
 RUNTIME_TEST_ROOT = ROOT / "packages" / "runtime" / "test" / "test"
 RUNTIME_TEST_JS = RUNTIME_TEST_ROOT / "js"

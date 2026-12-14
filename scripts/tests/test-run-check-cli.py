@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for `home-tool run --check` (#785).
+"""End-to-end tests for `home run --check` (#785).
 
 Verifies:
 1. `--check` refuses to execute TypeScript with type errors (exit 1, TS2322, no side effects).
@@ -19,7 +19,7 @@ import tempfile
 import unittest
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-HOME_TOOL = os.path.join(REPO_ROOT, "zig-out", "bin", "home-tool")
+HOME_TOOL = os.path.join(REPO_ROOT, "zig-out", "bin", "home")
 
 
 def run_bounded(cmd, cwd, env, timeout=30):
@@ -45,7 +45,7 @@ def run_bounded(cmd, cwd, env, timeout=30):
 class RunCheckCliTests(unittest.TestCase):
     def setUp(self):
         if not os.path.isfile(HOME_TOOL):
-            self.skipTest(f"home-tool binary not built at {HOME_TOOL}")
+            self.skipTest(f"home binary not built at {HOME_TOOL}")
         self.tmp = tempfile.mkdtemp(prefix="home_run_check_")
         self.cache_dir = os.path.join(self.tmp, "cache")
         self.env = os.environ.copy()

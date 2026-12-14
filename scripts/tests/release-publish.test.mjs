@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
+  REQUIRED_AOT_RUNTIME_TARGETS,
   REQUIRED_COMPILER_TARGETS,
-  REQUIRED_HOME_APP_TARGETS,
   verifyAndPrepareRelease,
 } from '../publish-release.mjs'
 import {
@@ -23,7 +23,7 @@ function makeTempDir(prefix) {
   return dir
 }
 
-function writeSyntheticMatrix(baseDir, homeAppDir) {
+function writeSyntheticMatrix(baseDir, aotRtDir) {
   for (const entry of REQUIRED_COMPILER_TARGETS) {
     const dir = join(baseDir, `home-${entry.target}`)
     mkdirSync(dir, { recursive: true })
@@ -34,10 +34,10 @@ function writeSyntheticMatrix(baseDir, homeAppDir) {
     writeFileSync(join(dir, `${entry.filename}.sha256`), `${digest}  ${entry.filename}\n`)
   }
 
-  if (homeAppDir) {
-    mkdirSync(homeAppDir, { recursive: true })
-    for (const entry of REQUIRED_HOME_APP_TARGETS) {
-      writeFileSync(join(homeAppDir, entry.filename), Buffer.from(`synthetic-home-app:${entry.target}\n`))
+  if (aotRtDir) {
+    mkdirSync(aotRtDir, { recursive: true })
+    for (const entry of REQUIRED_AOT_RUNTIME_TARGETS) {
+      writeFileSync(join(aotRtDir, entry.filename), Buffer.from(`synthetic-aot-rt:${entry.target}\n`))
     }
   }
 }
@@ -49,12 +49,12 @@ afterEach(() => {
 })
 
 describe('release publisher fail-closed verification (#1062)', () => {
-  test('verifies full 6-target compiler + 5-target home-app matrix and consumer dry-run', () => {
+  test('verifies full 6-target unified home + 6-target libhome-aot-rt matrix and consumer dry-run (#1093, #1098)', () => {
     const work = makeTempDir('home-release-ok-')
     const binariesDir = join(work, 'home-binaries')
-    const homeAppDir = join(work, 'home-app-binaries')
+    const aotRtDir = join(work, 'aot-rt-archives')
     const proofPath = join(work, 'proof.json')
-    writeSyntheticMatrix(binariesDir, homeAppDir)
+    writeSyntheticMatrix(binariesDir, aotRtDir)
 
     const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'))
     const fakeSha = 'a'.repeat(40)
@@ -62,8 +62,8 @@ describe('release publisher fail-closed verification (#1062)', () => {
     const proof = verifyAndPrepareRelease({
       repoRoot: REPO_ROOT,
       binariesDir,
-      homeAppDir,
-      requireHomeApp: true,
+      aotRtDir,
+      requireAotRt: true,
       tag: `v${rootPkg.version}`,
       expectedSha: fakeSha,
       sourceShaOverride: fakeSha,
@@ -79,7 +79,7 @@ describe('release publisher fail-closed verification (#1062)', () => {
     expect(proof.sourceSha).toBe(fakeSha)
     expect(proof.dryRun).toBe(true)
     expect(proof.published).toBe(false)
-    expect(proof.artifacts.length).toBe(11)
+    expect(proof.artifacts.length).toBe(12)
     expect(existsSync(proofPath)).toBe(true)
   })
 
@@ -204,13 +204,16 @@ describe('hermetic Linux JS/TS runtime release artifacts (#791)', () => {
     )
   })
 
-  test('release workflow ships Linux x64 and arm64 JS/TS runtimes hermetically with zero developer paths', () => {
+  test('release workflow ships single unified home binary + 6-target libhome-aot-rt archives with zero home-app/home-tool (#1093, #1098)', () => {
     const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8')
     expect(workflow).not.toContain('~/Code/bun')
+    expect(workflow).not.toContain('build-home-app-binaries')
+    expect(workflow).not.toContain('home-app-linux-x64')
     expect(workflow).toContain('ship-js-runtime: true')
-    expect(workflow).toContain('home-app-linux-x64')
-    expect(workflow).toContain('home-app-linux-arm64')
-    expect(workflow).toContain('home-app-linux-arm64.sha256')
+    expect(workflow).toContain('build-home-aot-rt-archives')
+    expect(workflow).toContain('libhome-aot-rt-linux-x64.tar.gz')
+    expect(workflow).toContain('libhome-aot-rt-linux-arm64.tar.gz.sha256')
+    expect(workflow).toContain('libhome-aot-rt-windows-arm64.tar.gz.sha256')
     expect(workflow).toContain('Verify Linux Release JS/TS Runtime Smoke Test')
   })
 })

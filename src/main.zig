@@ -45,6 +45,7 @@ const tsc_main = @import("tsc_main");
 // `home lsp` serves TypeScript documents through the ts_lsp_server dispatcher.
 const ts_lsp_server = @import("ts_lsp_server");
 const ts_aot = @import("ts_aot");
+const tool_runner = if (build_options.has_tool_runner) @import("tool_runner") else struct {};
 const home_rt = if (build_options.enable_jsc) @import("home_rt") else @import("home_rt_no_jsc.zig");
 
 const Io = std.Io;
@@ -183,6 +184,7 @@ fn printUsage() void {
         \\  run <file|script>  Execute an Home, JS, or TS file (or package.json script)
         \\  repl               Start the native JavaScript REPL
         \\  build <file>       Compile a Home, JS, or TS entrypoint to a native binary
+        \\  compile <file>     Ahead-of-time compile JS/TS to a standalone native binary (--trim, --explain, --pure-native)
         \\  watch <file>       Watch file for changes and auto-recompile (hot reload)
         \\  test / t [opts]    Run tests (auto-routes to JS runtime when package.json is present)
         \\  profile <file>     Profile memory allocations during compilation
@@ -247,6 +249,8 @@ fn printUsage() void {
         \\  home run hello.home
         \\  home build hello.home -o hello
         \\  home build server.ts -o server
+        \\  home compile cli.ts --trim --explain -o cli
+        \\  home check --aot --explain cli.ts
         \\  home test src/
         \\
         \\  home pkg init
@@ -3244,8 +3248,233 @@ fn failBuildCliParse(parse_error: BuildCliParseError) noreturn {
             .{},
         ),
         .bytecode_requires_compile => std.debug.print("error: '--bytecode' requires '--compile'\n", .{}),
+        .trim_requires_compile => std.debug.print("error: '--trim' requires '--compile' (or 'home compile')\n", .{}),
+        .aot_conflicts_with_no_aot => std.debug.print("error: '--aot' and '--no-aot' cannot be used together\n", .{}),
+        .pure_native_conflicts_with_eval => std.debug.print("error: '--pure-native' cannot be combined with '--eval=allow'\n", .{}),
+        .unsupported_trim => std.debug.print("error: unsupported trim mode '{s}' (expected auto, aggressive, or off)\n", .{parse_error.argument.?}),
+        .unsupported_explain => std.debug.print("error: unsupported explain mode '{s}' (expected text, json, or none)\n", .{parse_error.argument.?}),
+        .unsupported_eval => std.debug.print("error: unsupported eval mode '{s}' (expected auto, allow, or disabled)\n", .{parse_error.argument.?}),
+        .unsupported_opt_level => std.debug.print("error: unsupported optimization level '{s}' (expected -O0, -O1, -O2, -O3, -Os, or -Oz)\n", .{parse_error.argument.?}),
+        .too_many_keep_features => std.debug.print("error: too many '--keep' features specified (max {d})\n", .{build_cli_options.max_keep_features}),
     }
     std.process.exit(1);
+}
+
+fn printCompileUsage() void {
+    std.debug.print(
+        \\Usage:
+        \\  home compile <entry.ts|js> [options]
+        \\  home build --compile --aot <entry.ts|js> [options]
+        \\
+        \\Options:
+        \\  -o, --outfile <path>          Output executable path
+        \\  --target <triple>             Target triple (aarch64-macos, x86_64-linux-gnu, x86_64-windows-msvc, ...)
+        \\  --trim[=auto|aggressive|off]  Strip unused runtime/Node/Bun APIs (default: auto)
+        \\  --trim-report                 Print stripped subsystems and bytes saved
+        \\  --keep <feature>              Keep a specific runtime feature when trimming
+        \\  --explain[=text|json]         Print impact-ranked AOT deoptimization report
+        \\  --no-eval                     Fail closed if eval / new Function is reachable
+        \\  --eval=auto|allow             Auto-strip parser/VM when eval is unused (default: auto)
+        \\  --pure-native, --no-runtime   Compile sound-TS subset with zero JS runtime (libc only)
+        \\  -O0|-O1|-O2|-O3|-Os|-Oz       SSA optimization level (default: -O2)
+        \\  --lto / --no-lto              Enable/disable link-time dead stripping (default: on)
+        \\  --windows-gui                 Patch Windows PE output to GUI subsystem
+        \\  --macos-app                   Emit signed macOS .app bundle executable
+        \\  --dump-ir                     Dump lowered & optimized SSA AOT IR
+        \\  --allow-type-errors           Continue lowering despite TypeScript type diagnostics
+        \\
+    , .{});
+}
+
+fn runAotExplainCheck(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    explain_mode: build_cli_options.ExplainMode,
+) !void {
+    var graph = try ts_aot.module_graph.ModuleGraph.loadFromEntry(allocator, g_io, file_path);
+    defer graph.deinit();
+    var sema_res = try ts_aot.sema.ProgramSema.analyze(allocator, &graph);
+    defer sema_res.deinit();
+    const trim_plan = try ts_aot.trim.computeTrimPlan(&graph, &sema_res, .auto, .auto, &.{});
+
+    if (explain_mode == .json) {
+        const json = try ts_aot.explain.formatJsonReport(allocator, &sema_res, trim_plan);
+        defer allocator.free(json);
+        std.debug.print("{s}", .{json});
+        return;
+    }
+
+    const report = try ts_aot.explain.formatTextReport(allocator, &sema_res, trim_plan);
+    defer allocator.free(report);
+    std.debug.print("{s}", .{report});
+}
+
+fn runCompileCommand(allocator: std.mem.Allocator, args: []const [:0]const u8) !void {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            printCompileUsage();
+            return;
+        }
+    }
+    const opts = switch (build_cli_options.parseCompile(args)) {
+        .ok => |v| v,
+        .err => |parse_error| failBuildCliParse(parse_error),
+    };
+
+    if (opts.pure_native) {
+        const src = Io.Dir.cwd().readFileAlloc(g_io, opts.entrypoint, allocator, std.Io.Limit.limited(16 * 1024 * 1024)) catch |err| {
+            std.debug.print("error: failed to read '{s}': {}\n", .{ opts.entrypoint, err });
+            std.process.exit(1);
+        };
+        defer allocator.free(src);
+        const out_path = opts.output_path orelse "a.out";
+        const target = if (opts.target) |t|
+            codegen_mod.NativeTarget.parse(t) orelse {
+                std.debug.print("error: --pure-native does not yet support target '{s}'\n", .{t});
+                std.process.exit(1);
+            }
+        else
+            codegen_mod.NativeTarget.host();
+        ts_aot.compileTypeScriptToExecutable(allocator, g_io, src, opts.entrypoint, out_path, target) catch |err| {
+            std.debug.print("error: pure-native AOT compilation failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        std.debug.print("Compiled (pure-native AOT): {s} -> {s}\n", .{ opts.entrypoint, out_path });
+        return;
+    }
+
+    if (isHomeSourceFile(opts.entrypoint)) {
+        try buildCommand(allocator, opts);
+        return;
+    }
+
+    // Whole-program JS/TS AOT pipeline (Epic #1070: module_graph -> sema -> trim -> lower -> opt -> backend -> LLD)
+    var graph = ts_aot.module_graph.ModuleGraph.loadFromEntry(allocator, g_io, opts.entrypoint) catch |err| {
+        std.debug.print("error: failed to load module graph for '{s}': {s}\n", .{ opts.entrypoint, @errorName(err) });
+        std.process.exit(1);
+    };
+    defer graph.deinit();
+
+    var sema_res = try ts_aot.sema.ProgramSema.analyze(allocator, &graph);
+    defer sema_res.deinit();
+
+    const trim_policy: ts_aot.trim.TrimPolicy = switch (opts.trim) {
+        .auto => .auto,
+        .aggressive => .aggressive,
+        .off => .off,
+    };
+    const eval_policy: ts_aot.trim.EvalPolicy = switch (opts.eval_mode) {
+        .auto => .auto,
+        .allow => .allow,
+        .disabled => .disabled,
+    };
+    const trim_plan = ts_aot.trim.computeTrimPlan(&graph, &sema_res, trim_policy, eval_policy, opts.keepSlice()) catch |err| {
+        if (err == error.EvalForbiddenByNoEval) {
+            std.debug.print("error: eval() or new Function() is reachable but --no-eval was specified\n", .{});
+        } else {
+            std.debug.print("error: --trim analysis failed: {s}\n", .{@errorName(err)});
+        }
+        std.process.exit(1);
+    };
+
+    if (opts.explain != .none) {
+        const rep = if (opts.explain == .json)
+            try ts_aot.explain.formatJsonReport(allocator, &sema_res, trim_plan)
+        else
+            try ts_aot.explain.formatTextReport(allocator, &sema_res, trim_plan);
+        defer allocator.free(rep);
+        std.debug.print("{s}", .{rep});
+    } else if (opts.trim_report) {
+        const rep = try trim_plan.formatReport(allocator);
+        defer allocator.free(rep);
+        std.debug.print("{s}", .{rep});
+    }
+
+    var pool = ts_aot.const_pool.ConstPool.init(allocator);
+    defer pool.deinit();
+    var mod_ir = try ts_aot.lower.LowerContext.lowerGraph(allocator, &graph, &sema_res, &pool);
+    defer mod_ir.deinit();
+
+    const ir_opt_level: ts_aot.opt.OptLevel = switch (opts.opt_level) {
+        .O0 => .O0,
+        .O1 => .O1,
+        .O2 => .O2,
+        .O3 => .O3,
+        .Os => .Os,
+        .Oz => .Oz,
+    };
+    _ = try ts_aot.opt.optimizeModule(allocator, &mod_ir, ir_opt_level);
+
+    if (opts.dump_ir) {
+        for (mod_ir.functions.items) |*f| {
+            const dumped = try f.dump(allocator);
+            defer allocator.free(dumped);
+            std.debug.print("{s}\n", .{dumped});
+        }
+    }
+
+    const out_path = opts.output_path orelse "a.out";
+    const link_target = if (opts.target) |t|
+        ts_aot.linker_driver.TargetTriple.parse(t) orelse ts_aot.linker_driver.TargetTriple.host()
+    else
+        ts_aot.linker_driver.TargetTriple.host();
+    const rt_lib: ?[]const u8 = if (Io.Dir.cwd().access(g_io, "zig-out/lib/libhome-aot-rt.a", .{})) |_|
+        "zig-out/lib/libhome-aot-rt.a"
+    else |_|
+        null;
+
+    const link_opts = ts_aot.linker_driver.LinkOptions{
+        .target = link_target,
+        .opt_level = ir_opt_level,
+        .runtime_archive = rt_lib,
+        .gc_sections = opts.lto,
+        .windows_gui = opts.windows_gui,
+    };
+
+    var macos_bin_owned: ?[]u8 = null;
+    defer if (macos_bin_owned) |p| allocator.free(p);
+    const effective_out: []const u8 = if (opts.macos_app) blk: {
+        const app_name = std.fs.path.stem(out_path);
+        const contents_dir = try std.fmt.allocPrint(allocator, "{s}.app/Contents", .{out_path});
+        defer allocator.free(contents_dir);
+        const macos_dir = try std.fmt.allocPrint(allocator, "{s}/MacOS", .{contents_dir});
+        defer allocator.free(macos_dir);
+        Io.Dir.cwd().createDirPath(g_io, macos_dir) catch {};
+        const plist_path = try std.fmt.allocPrint(allocator, "{s}/Info.plist", .{contents_dir});
+        defer allocator.free(plist_path);
+        const plist = try std.fmt.allocPrint(
+            allocator,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>{s}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
+            .{app_name},
+        );
+        defer allocator.free(plist);
+        try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = plist_path, .data = plist });
+        macos_bin_owned = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ macos_dir, app_name });
+        break :blk macos_bin_owned.?;
+    } else out_path;
+
+    const entry_src = if (graph.modules.items.len > 0) graph.modules.items[0].source else "";
+    var cached = try ts_aot.linker_driver.emitCachedObject(allocator, g_io, &mod_ir, entry_src, opts.entrypoint, link_opts);
+    defer cached.deinit(allocator);
+    try ts_aot.linker_driver.linkExecutable(allocator, g_io, &.{cached.obj_path}, effective_out, link_opts);
+
+    std.debug.print("Compiled (AOT, {s}, saved ~{d} KB): {s} -> {s}\n", .{
+        link_target.zigTriple(),
+        trim_plan.saved_kb,
+        opts.entrypoint,
+        effective_out,
+    });
+}
+
+fn patchGuiCommand(allocator: std.mem.Allocator, exe_path: []const u8) !void {
+    const bytes = try Io.Dir.cwd().readFileAlloc(g_io, exe_path, allocator, std.Io.Limit.limited(256 * 1024 * 1024));
+    defer allocator.free(bytes);
+    if (!ts_aot.coff.patchPeSubsystemGui(bytes)) {
+        std.debug.print("error: '{s}' is not a valid Windows PE32/PE32+ executable\n", .{exe_path});
+        std.process.exit(1);
+    }
+    try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = exe_path, .data = bytes });
+    std.debug.print("Patched Windows PE GUI subsystem: {s}\n", .{exe_path});
 }
 
 fn restoreCachedExecutable(
@@ -5784,6 +6013,10 @@ pub fn main(init: std.process.Init) !void {
     // the compiled program's arguments or fall through to the compiler REPL.
     // The native VM path owns graph decoding, module loading, and process exit
     // from this point, matching Bun's standalone runtime lifecycle.
+    if (comptime build_options.has_tool_runner) {
+        if (try tool_runner.tryRunEmbeddedStandalone(allocator, init)) return;
+    }
+
     if (build_options.enable_jsc and !home_rt.feature_flag.BUN_BE_BUN.get()) {
         if (try home_rt.StandaloneModuleGraph.fromExecutable(home_rt.default_allocator)) |graph| {
             try runStandaloneViaVM(graph, args[1..]);
@@ -5908,6 +6141,72 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // Unified single-binary JS/TS runtime dispatch (Epic #1070 Phase 7):
+    // routes JS/TS `run`, `eval`/`-e`/`-p`, `--conditions`, Node/Bun child flags,
+    // JS/TS `test`, legacy `build --compile`, and direct `home <script.js|ts>`
+    // execution straight into the embedded `zig-js` runtime (`tool_runner`),
+    // completely replacing the retired `home-tool` and `home-app` binaries.
+    if (comptime build_options.has_tool_runner) {
+        const is_js_ts_file = std.mem.endsWith(u8, command, ".js") or
+            std.mem.endsWith(u8, command, ".mjs") or
+            std.mem.endsWith(u8, command, ".cjs") or
+            std.mem.endsWith(u8, command, ".ts") or
+            std.mem.endsWith(u8, command, ".tsx") or
+            std.mem.endsWith(u8, command, ".mts") or
+            std.mem.endsWith(u8, command, ".cts");
+        const is_runtime_flag = std.mem.eql(u8, command, "eval") or
+            std.mem.eql(u8, command, "-e") or
+            std.mem.eql(u8, command, "--eval") or
+            std.mem.eql(u8, command, "-p") or
+            std.mem.eql(u8, command, "--print") or
+            std.mem.eql(u8, command, "--conditions") or
+            std.mem.startsWith(u8, command, "--conditions=") or
+            std.mem.eql(u8, command, "--smol") or
+            std.mem.eql(u8, command, "--no-warnings") or
+            std.mem.eql(u8, command, "--expose-gc") or
+            std.mem.eql(u8, command, "--no-deprecation") or
+            std.mem.eql(u8, command, "--experimental-vm-modules") or
+            std.mem.startsWith(u8, command, "--max-old-space-size");
+
+        if (is_js_ts_file or is_runtime_flag) {
+            try tool_runner.runUnifiedCli(init);
+            return;
+        }
+        if (std.mem.eql(u8, command, "run") and args.len >= 3) {
+            var target_is_home = false;
+            for (args[2..]) |a| {
+                if (isHomeSourceFile(a)) {
+                    target_is_home = true;
+                    break;
+                }
+            }
+            if (!target_is_home) {
+                try tool_runner.runUnifiedCli(init);
+                return;
+            }
+        }
+        if ((std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) and args.len >= 3) {
+            if (!isHomeSourceFile(args[2]) and !std.mem.startsWith(u8, args[2], "--bun-corpus") and !std.mem.eql(u8, args[2], "--help") and !std.mem.eql(u8, args[2], "-h")) {
+                try tool_runner.runUnifiedCli(init);
+                return;
+            }
+        }
+        if (std.mem.eql(u8, command, "build")) {
+            var wants_compile = false;
+            var has_home = false;
+            var wants_aot = false;
+            for (args[2..]) |a| {
+                if (std.mem.eql(u8, a, "--compile")) wants_compile = true;
+                if (std.mem.eql(u8, a, "--aot") or std.mem.eql(u8, a, "--pure-native")) wants_aot = true;
+                if (isHomeSourceFile(a)) has_home = true;
+            }
+            if (wants_compile and !has_home and !wants_aot) {
+                try tool_runner.runUnifiedCli(init);
+                return;
+            }
+        }
+    }
+
     // Faithful to `bun --eval <code>` / `bun -e <code>`: a top-level flag (not a
     // subcommand) that evaluates an inline source string. Many bun-corpus tests
     // re-spawn the runtime as `bunExe() --eval "..."`, so this must be accepted
@@ -6015,6 +6314,32 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("{s}Error:{s} 'check' command requires a path\n\n", .{ Color.Red.code(), Color.Reset.code() });
             printUsage();
             std.process.exit(1);
+        }
+
+        // Support `home check --aot [--explain[=text|json]] <file>` (#1072)
+        var check_aot = false;
+        var explain_mode: build_cli_options.ExplainMode = .text;
+        var check_target: ?[]const u8 = null;
+        for (args[2..]) |a| {
+            if (std.mem.eql(u8, a, "--aot")) {
+                check_aot = true;
+            } else if (std.mem.eql(u8, a, "--explain") or std.mem.eql(u8, a, "--explain-aot")) {
+                explain_mode = .text;
+            } else if (std.mem.eql(u8, a, "--explain=json")) {
+                explain_mode = .json;
+            } else if (std.mem.eql(u8, a, "--explain=text")) {
+                explain_mode = .text;
+            } else if (!std.mem.startsWith(u8, a, "-")) {
+                check_target = a;
+            }
+        }
+        if (check_aot) {
+            const target_file = check_target orelse {
+                std.debug.print("{s}Error:{s} 'check --aot' requires a file path\n", .{ Color.Red.code(), Color.Reset.code() });
+                std.process.exit(1);
+            };
+            try runAotExplainCheck(allocator, target_file, explain_mode);
+            return;
         }
 
         try checkPathCommand(allocator, args[2]);
@@ -6159,7 +6484,27 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, command, "run")) return runCliCommand(allocator, args, init.environ_map);
 
+    if (std.mem.eql(u8, command, "patch-gui")) {
+        if (args.len < 3) {
+            std.debug.print("error: 'patch-gui' requires a PE executable path\n", .{});
+            std.process.exit(1);
+        }
+        try patchGuiCommand(allocator, args[2]);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "compile")) {
+        try runCompileCommand(allocator, args[2..]);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "build")) {
+        for (args[2..]) |a| {
+            if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+                printCompileUsage();
+                return;
+            }
+        }
         if (!buildForcesHomeCompiler(args[2..])) {
             const ran_native = runNativeBuildCommand(args) catch |err| {
                 std.debug.print("error: native build failed: {s}\n", .{@errorName(err)});

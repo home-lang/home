@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Run Bun and Node.js compatibility test suites on `home-tool` (`zig-js`).
+"""Run Bun and Node.js compatibility test suites on unified `home` (`zig-js`).
 
 Executes:
 1. First-party Node.js & Bun compatibility suites (`tests/compat/nodejs/` and `tests/compat/bun/`)
-   under `zig-out/bin/home-tool test` (and optionally cross-checks them under `bun test`).
+   under `zig-out/bin/home test` (and optionally cross-checks them under `bun test`).
 2. Curated upstream Bun & Node.js test suites pinned in `tests/compat/upstream-passing.json`.
-3. Key `home-tool` runtime profile verification contracts (`node_builtin_modules`, `win32_path`, etc.).
+3. Key `home` runtime profile verification contracts (`node_builtin_modules`, `win32_path`, etc.).
 """
 from __future__ import annotations
 
@@ -75,17 +75,17 @@ def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--home-tool", type=Path, default=Path("zig-out/bin/home-tool"))
+    parser.add_argument("--home", "--home-tool", dest="home_bin", type=Path, default=Path("zig-out/bin/home"))
     parser.add_argument("--fast", action="store_true", help="Run fast subset (first-party + smoke + core upstream)")
     parser.add_argument("--skip-bun-cross-check", action="store_true")
     parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    home_tool = args.home_tool.resolve()
+    home_tool = args.home_bin.resolve()
     if not home_tool.is_file():
         raise SystemExit(
-            f"home-tool not found at {home_tool}; build with: ./scripts/build-zig-js.sh && ./pantry/.bin/zig build home-tool -Doptimize=ReleaseSafe"
+            f"home binary not found at {home_tool}; build with: ./scripts/build-zig-js.sh && ./pantry/.bin/zig build home -Doptimize=ReleaseSafe"
         )
 
     failures: list[str] = []

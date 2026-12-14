@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Pantry-installed zig-js static archive (libzig-js.a) for home-tool.
+# Build the Pantry-installed zig-js static archive (libzig-js.a) for the unified `home` binary.
 #
 # Resolves the zig-js source tree from:
 #   1. $HOME_ZIG_JS_ROOT (if set)

@@ -31,9 +31,9 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Home runtime tool
+      - name: Build unified Home binary
         run: |
-          zig build home-tool -Doptimize=ReleaseSmall -j2
+          zig build home -Doptimize=ReleaseSmall -j2
 
       - name: Run compiled server benchmark suite
         run: |

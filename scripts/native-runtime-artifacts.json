@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "webkitVersion": "cd821fecca0d39c8",
   "zigJs": {
     "repository": "zig-utils/zig-js",
@@ -9,31 +9,39 @@
   "targets": {
     "linux-x64": {
       "zigTarget": "x86_64-linux-gnu.2.31",
-      "homeAppArtifact": "home-app-linux-x64",
+      "aotRuntimeArchive": "libhome-aot-rt-linux-x64.tar.gz",
       "webkitArchive": "bun-webkit-linux-amd64.tar.gz",
       "webkitReleaseUrl": "https://github.com/oven-sh/WebKit/releases/download/autobuild-cd821fecca0d39c8/bun-webkit-linux-amd64.tar.gz",
       "checksumUrl": "https://github.com/oven-sh/WebKit/releases/download/autobuild-cd821fecca0d39c8/bun-webkit-linux-amd64.tar.gz.sha256"
     },
     "linux-arm64": {
       "zigTarget": "aarch64-linux-gnu.2.31",
-      "homeAppArtifact": "home-app-linux-arm64",
+      "aotRuntimeArchive": "libhome-aot-rt-linux-arm64.tar.gz",
       "webkitArchive": "bun-webkit-linux-arm64.tar.gz",
       "webkitReleaseUrl": "https://github.com/oven-sh/WebKit/releases/download/autobuild-cd821fecca0d39c8/bun-webkit-linux-arm64.tar.gz",
       "checksumUrl": "https://github.com/oven-sh/WebKit/releases/download/autobuild-cd821fecca0d39c8/bun-webkit-linux-arm64.tar.gz.sha256"
     },
     "darwin-arm64": {
       "zigTarget": "aarch64-macos.13.0",
-      "homeAppArtifact": "home-app-darwin-arm64",
+      "aotRuntimeArchive": "libhome-aot-rt-darwin-arm64.tar.gz",
       "webkitArchive": "bun-webkit-macos-arm64.tar.gz",
       "webkitReleaseUrl": "https://github.com/oven-sh/WebKit/releases/download/autobuild-cd821fecca0d39c8/bun-webkit-macos-arm64.tar.gz",
       "checksumUrl": "https://github.com/oven-sh/WebKit/releases/download/autobuild-cd821fecca0d39c8/bun-webkit-macos-arm64.tar.gz.sha256"
     },
     "darwin-x64": {
       "zigTarget": "x86_64-macos.13.0",
-      "homeAppArtifact": "home-app-darwin-x64",
+      "aotRuntimeArchive": "libhome-aot-rt-darwin-x64.tar.gz",
       "webkitArchive": "bun-webkit-macos-amd64.tar.gz",
       "webkitReleaseUrl": "https://github.com/oven-sh/WebKit/releases/download/autobuild-cd821fecca0d39c8/bun-webkit-macos-amd64.tar.gz",
       "checksumUrl": "https://github.com/oven-sh/WebKit/releases/download/autobuild-cd821fecca0d39c8/bun-webkit-macos-amd64.tar.gz.sha256"
+    },
+    "windows-x64": {
+      "zigTarget": "x86_64-windows-gnu",
+      "aotRuntimeArchive": "libhome-aot-rt-windows-x64.tar.gz"
+    },
+    "windows-arm64": {
+      "zigTarget": "aarch64-windows-gnu",
+      "aotRuntimeArchive": "libhome-aot-rt-windows-arm64.tar.gz"
     }
   }
 }

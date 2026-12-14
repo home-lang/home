@@ -1,14 +1,10 @@
 /**
- * Reusable bundler, optimizer, and standalone packer for Home's slim
- * `home-app` runtime (`home-lang/home`).
+ * Legacy trailer bundler & packer helper, now superseded by `home compile --aot --trim`
+ * (Epic #1070: whole-program JS/TS AOT compilation to native machine code linked
+ * against `libhome-aot-rt`, plus unified single-binary `home`).
  *
- * Centralizes all generic desktop/CLI bundle optimizations so downstream apps
- * stay minimal:
- *   - Routes Node/Bun built-ins directly to `home-app`'s native `globalThis.__home_require`
- *   - Deduplicates nested `node_modules` copies via `package.json` `exports`
- *   - Replaces heavy third-party packages with native-backed shims (`hash-wasm`, `bunfig`)
- *   - Prunes configurable server/cloud/codec packages and relative subpaths
- *   - Packs standalone `HOMEAPP1` binaries with CRC32 and Windows PE GUI patching
+ * Retained for backward compatibility with existing `HOMEAPP1`/`HOMEAPP2`/`HOMEAPP3`
+ * standalone trailer tooling and PE subsystem patching (`home patch-gui <exe>`).
  */
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
@@ -280,6 +276,7 @@ export async function resolveHomeAppRuntime(
   const targetEnvKey = `HOME_APP_RUNTIME_${target.toUpperCase().replace(/-/g, '_')}`
   const envOverride = [
     process.env[targetEnvKey],
+    process.env.HOME_BIN,
     process.env.HOME_APP_RUNTIME,
     process.env.ZIG_JS_RUNTIME,
   ].find((candidate): candidate is string => Boolean(candidate && candidate.trim()))

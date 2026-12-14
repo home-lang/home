@@ -39,17 +39,18 @@ jobs:
       - name: Build zig-js static library from Pantry package
         run: ./scripts/build-zig-js.sh
 
-      - name: Build home-tool against Pantry zig-js
+      - name: Build unified home binary against Pantry zig-js
         env:
           HOME_RUN_MAX_MB: '3840'
-        run: perl scripts/run-bounded.pl 1200 ./pantry/.bin/zig build home-tool -Doptimize=ReleaseSafe -j2 --summary all
+        run: perl scripts/run-bounded.pl 1200 ./pantry/.bin/zig build home -Doptimize=ReleaseSafe -j2 --summary all
 
-      - name: Run home-tool Zig smoke suites
+      - name: Run home unified JS/TS runtime & AOT smoke suites
         env:
           HOME_RUN_MAX_MB: '3840'
         run: |
           perl scripts/run-bounded.pl 600 ./pantry/.bin/zig build \
-            home-tool-smoke \
+            home-runtime-smoke \
+            home-aot-rt-smoke \
             home-tool-rejections-smoke \
             home-tool-async-context-smoke \
             home-tool-file-url-smoke \
@@ -58,4 +59,4 @@ jobs:
       - name: Run Bun & Node.js compatibility suites (first-party + curated upstream)
         env:
           HOME_RUN_MAX_MB: '3840'
-        run: perl scripts/run-bounded.pl 600 python3 scripts/run-bun-node-compat.py --home-tool zig-out/bin/home-tool
+        run: perl scripts/run-bounded.pl 600 python3 scripts/run-bun-node-compat.py --home zig-out/bin/home

@@ -846,11 +846,29 @@ pub fn build(b: *std.Build) void {
     ts_driver_pkg.addImport("tsconfig", tsconfig_pkg);
     ts_driver_pkg.addImport("ts_checker", ts_checker_pkg);
 
-    // Narrow JS/TS repository-tool runtime. It deliberately imports only
-    // Home's public-C engine leaves, never the Bun/WebCore runtime aggregator.
-    // Unsupported tool backends must not prevent independent build targets
-    // such as home-tsc from configuring on Linux or Windows.
-    var home_tool_exe_opt: ?*std.Build.Step.Compile = null;
+    // Main unified `home` executable — hoisted here so the native JS/TS
+    // runtime module (`tool_runner`), runtime smoke steps, compiler frontend,
+    // and AOT pipeline all attach directly to the single `home` binary.
+    const exe = b.addExecutable(.{
+        .name = "home",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .strip = strip_executables,
+            .optimize = optimize,
+        }),
+    });
+    // Link libc: the compiler and embedded JS/TS runtime use the Zig std
+    // allocator + POSIX/OS APIs.
+    exe.root_module.link_libc = true;
+    exe.stack_size = 32 * 1024 * 1024;
+
+    // Embedded JS/TS runtime module (`tool_runner`), wired directly into the
+    // single `home` binary (replacing the retired `home-tool` and `home-app`
+    // binaries; Epic #1070 Phase 7). Unsupported tool backends must not
+    // prevent independent build targets such as home-tsc from configuring on
+    // Linux or Windows.
+    var tool_runner_pkg_opt: ?*std.Build.Module = null;
     var tool_runtime_pkg_opt: ?*std.Build.Module = null;
     if (tool_use_zig_js or target.result.os.tag == .macos) {
         const tool_build_options = b.addOptions();
@@ -882,14 +900,21 @@ pub fn build(b: *std.Build) void {
                 .flags = &sqlite_amalgamation_flags,
             });
         }
-        const tool_errno_c = b.addTranslateC(.{
-            .root_source_file = b.path("packages/runtime/src/jsc/tool_errno.h"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
         const tool_runtime_pkg = createPackage(b, "packages/runtime/src/jsc/tool_runtime.zig", target, optimize, zig_test_framework);
-        tool_runtime_pkg.addImport("tool_errno_native", tool_errno_c.createModule());
+        if (target.result.os.tag != .windows) {
+            const tool_errno_c = b.addTranslateC(.{
+                .root_source_file = b.path("packages/runtime/src/jsc/tool_errno.h"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            tool_runtime_pkg.addImport("tool_errno_native", tool_errno_c.createModule());
+        } else {
+            tool_runtime_pkg.linkSystemLibrary("ws2_32", .{});
+            tool_runtime_pkg.linkSystemLibrary("crypt32", .{});
+            tool_runtime_pkg.linkSystemLibrary("bcrypt", .{});
+            tool_runtime_pkg.linkSystemLibrary("advapi32", .{});
+        }
         tool_runtime_pkg.addImport("bun", tool_compat_pkg);
         tool_runtime_pkg.addImport("tool_glob_matcher", tool_glob_matcher_pkg);
         tool_runtime_pkg.addImport("tool_markdown_parser", tool_markdown_parser_pkg);
@@ -961,19 +986,25 @@ pub fn build(b: *std.Build) void {
             tool_runtime_pkg.linkFramework("JavaScriptCore", .{});
         }
 
-        const home_tool_exe = b.addExecutable(.{
-            .name = "home-tool",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("packages/runtime/src/jsc/tool_main.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-            }),
+        const tool_runner_pkg = b.createModule(.{
+            .root_source_file = b.path("packages/runtime/src/jsc/tool_runner.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
         });
-        home_tool_exe.root_module.addImport("tool_runtime", tool_runtime_pkg);
-        home_tool_exe.root_module.addImport("ts_driver", ts_driver_pkg);
-        home_tool_exe.root_module.addImport("build_options", tool_build_options_module);
-        home_tool_exe_opt = home_tool_exe;
+        tool_runner_pkg.addImport("tool_runtime", tool_runtime_pkg);
+        tool_runner_pkg.addImport("ts_driver", ts_driver_pkg);
+        tool_runner_pkg.addImport("build_options", tool_build_options_module);
+        tool_runner_pkg_opt = tool_runner_pkg;
+        if (!enable_jsc) {
+            exe.root_module.addImport("tool_runner", tool_runner_pkg);
+            if (target.result.os.tag == .windows) {
+                exe.root_module.linkSystemLibrary("ws2_32", .{});
+                exe.root_module.linkSystemLibrary("crypt32", .{});
+                exe.root_module.linkSystemLibrary("bcrypt", .{});
+                exe.root_module.linkSystemLibrary("advapi32", .{});
+            }
+        }
         const warning_tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path("packages/runtime/src/jsc/process.zig"),
@@ -989,95 +1020,19 @@ pub fn build(b: *std.Build) void {
         });
         if (tool_use_zig_js) linkZigJs(b, warning_tests.root_module, configured_zig_js_root) else warning_tests.root_module.linkFramework("JavaScriptCore", .{});
         const run_warning_tests = b.addRunArtifact(warning_tests);
-        b.step("home-tool-warning-test", "Verify actual queued warning events at the public C host boundary").dependOn(&run_warning_tests.step);
-        b.installArtifact(home_tool_exe);
-        const home_tool_step = b.step("home-tool", "Build Home's native JS/TS repository-tool runner");
-        home_tool_step.dependOn(&b.addInstallArtifact(home_tool_exe, .{}).step);
-
-        // Slim standalone application runtime (`home-app`): omits Home's TS
-        // compiler (`ts_driver`/`hir`/`ts_checker`) so shipped desktop and CLI
-        // binaries stay compact (~4.5-5 MB) while providing concurrent HTTP/1.1,
-        // native TLS 1.3 fetch, streaming async pipes, SQLite, and OS I/O.
-        const tool_app_runtime_pkg = createPackage(b, "packages/runtime/src/jsc/tool_app_runtime.zig", target, optimize, zig_test_framework);
-        if (target.result.os.tag != .windows) {
-            tool_app_runtime_pkg.addImport("tool_errno_native", tool_errno_c.createModule());
-        } else {
-            tool_app_runtime_pkg.linkSystemLibrary("ws2_32", .{});
-            tool_app_runtime_pkg.linkSystemLibrary("crypt32", .{});
-            tool_app_runtime_pkg.linkSystemLibrary("bcrypt", .{});
-            tool_app_runtime_pkg.linkSystemLibrary("advapi32", .{});
-        }
-        tool_app_runtime_pkg.addImport("bun", tool_compat_pkg);
-        tool_app_runtime_pkg.addImport("tool_glob_matcher", tool_glob_matcher_pkg);
-        tool_app_runtime_pkg.addImport("tool_markdown_parser", tool_markdown_parser_pkg);
-        tool_app_runtime_pkg.addImport("build_options", tool_build_options_module);
-        tool_app_runtime_pkg.addImport("tool_yaml_parser", tool_yaml_parser_pkg);
-        tool_app_runtime_pkg.addImport("tool_sqlite_native", tool_sqlite_native_pkg);
-        tool_app_runtime_pkg.addImport("minified_js", minified_js_module);
-        tool_app_runtime_pkg.link_libc = true;
-        if (tool_use_zig_js) {
-            linkZigJs(b, tool_app_runtime_pkg, configured_zig_js_root);
-        } else {
-            tool_app_runtime_pkg.linkFramework("JavaScriptCore", .{});
-        }
-        const omit_unwind = strip_executables and target.result.os.tag != .windows;
-        const home_app_exe = b.addExecutable(.{
-            .name = "home-app",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("packages/runtime/src/jsc/app_main.zig"),
-                .target = target,
-                .optimize = optimize,
-                .strip = strip_executables,
-                .unwind_tables = if (omit_unwind) .none else null,
-                .omit_frame_pointer = if (strip_executables) true else null,
-                .link_libc = true,
-            }),
-        });
-        if (strip_executables) {
-            for ([_]*std.Build.Module{
-                tool_app_runtime_pkg,
-                tool_sqlite_native_pkg,
-                tool_compat_pkg,
-                tool_glob_matcher_pkg,
-                tool_markdown_parser_pkg,
-                tool_yaml_parser_pkg,
-            }) |m| {
-                if (omit_unwind) m.unwind_tables = .none;
-                m.omit_frame_pointer = true;
-            }
-        }
-        home_app_exe.link_gc_sections = true;
-        if (strip_executables and target.result.os.tag == .linux) {
-            home_app_exe.use_lld = true;
-            if (@hasField(std.Build.Step.Compile, "lto")) {
-                home_app_exe.lto = .thin;
-            } else if (@hasField(std.Build.Step.Compile, "want_lto")) {
-                home_app_exe.want_lto = true;
-            }
-        }
-        if (target.result.os.tag == .windows) {
-            home_app_exe.root_module.linkSystemLibrary("ws2_32", .{});
-            home_app_exe.root_module.linkSystemLibrary("crypt32", .{});
-            home_app_exe.root_module.linkSystemLibrary("bcrypt", .{});
-            home_app_exe.root_module.linkSystemLibrary("advapi32", .{});
-        }
-        home_app_exe.root_module.addImport("tool_app_runtime", tool_app_runtime_pkg);
-        home_app_exe.root_module.addImport("build_options", tool_build_options_module);
-        const home_app_step = b.step("home-app", "Build Home's slim standalone application runtime");
-        home_app_step.dependOn(&b.addInstallArtifact(home_app_exe, .{}).step);
-        const run_home_app_smoke = b.addRunArtifact(home_app_exe);
-        run_home_app_smoke.addArgs(&.{ "run", "packages/runtime/test/home_app_smoke.js" });
-        run_home_app_smoke.expectStdOutEqual("HOME APP RUNTIME SMOKE OK\n");
-        const home_app_smoke_step = b.step("home-app-smoke", "Run Home's standalone application runtime smoke test");
-        home_app_smoke_step.dependOn(&run_home_app_smoke.step);
-        const run_home_tool_smoke = b.addRunArtifact(home_tool_exe);
+        b.step("home-runtime-warning-test", "Verify actual queued warning events at the public C host boundary").dependOn(&run_warning_tests.step);
+        const run_home_app_compat_smoke = b.addRunArtifact(exe);
+        run_home_app_compat_smoke.addArgs(&.{ "run", "packages/runtime/test/home_app_smoke.js" });
+        run_home_app_compat_smoke.expectStdOutEqual("HOME APP RUNTIME SMOKE OK\n");
+        const run_home_tool_smoke = b.addRunArtifact(exe);
         run_home_tool_smoke.setCwd(b.path(""));
         run_home_tool_smoke.addArgs(&.{ "run", "packages/runtime/src/jsc/tool_smoke.ts" });
-        const run_home_tool_package_smoke = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_package_smoke = b.addRunArtifact(exe);
         run_home_tool_package_smoke.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_package_smoke.addArgs(&.{ "run", "main.ts" });
-        const home_tool_smoke_step = b.step("home-tool-smoke", "Run Home's repository-tool runner smoke test");
-        home_tool_smoke_step.dependOn(&run_warning_tests.step);
+        const home_runtime_smoke_step = b.step("home-runtime-smoke", "Run Home's unified JS/TS runtime smoke test suite");
+        home_runtime_smoke_step.dependOn(&run_warning_tests.step);
+        home_runtime_smoke_step.dependOn(&run_home_app_compat_smoke.step);
         const source_nul = b.step("home-tool-source-nul", "Verify length-preserving source strings at the public C host boundary");
         const source_nul_tests = b.addTest(.{
             .root_module = b.createModule(.{
@@ -1094,45 +1049,45 @@ pub fn build(b: *std.Build) void {
         });
         if (tool_use_zig_js) linkZigJs(b, source_nul_tests.root_module, configured_zig_js_root) else source_nul_tests.root_module.linkFramework("JavaScriptCore", .{});
         source_nul.dependOn(&b.addRunArtifact(source_nul_tests).step);
-        const run_source_nul = b.addRunArtifact(home_tool_exe);
+        const run_source_nul = b.addRunArtifact(exe);
         run_source_nul.addArgs(&.{ "run", "packages/runtime/test/tool_modules/source_nul.mjs", "--transpile" });
         run_source_nul.expectStdOutEqual("SOURCE NUL RESULTS {\"checks\":16,\"passed\":16,\"failures\":[]}\nSOURCE NUL TRANSPILE RESULTS {\"checks\":5,\"passed\":5,\"failures\":[]}\nSOURCE NUL 16 EXECUTED CHECKS OK\n");
         source_nul.dependOn(&run_source_nul.step);
-        home_tool_smoke_step.dependOn(source_nul);
+        home_runtime_smoke_step.dependOn(source_nul);
         const runtime_jsdoc = b.step("home-tool-runtime-jsdoc", "Verify runtime comments remain separate from checked JSDoc diagnostics");
-        const run_runtime_jsdoc = b.addRunArtifact(home_tool_exe);
+        const run_runtime_jsdoc = b.addRunArtifact(exe);
         run_runtime_jsdoc.addArgs(&.{ "run", "packages/runtime/test/tool_modules/jsdoc_runtime.mjs", "--transpile" });
         run_runtime_jsdoc.expectStdOutEqual("RUNTIME JSDOC RESULTS {\"checks\":19,\"passed\":19,\"failures\":[]}\nRUNTIME JSDOC TRANSPILE RESULTS {\"checks\":17,\"passed\":17,\"failures\":[]}\nRUNTIME JSDOC 19 EXECUTED CHECKS OK\n");
         runtime_jsdoc.dependOn(&run_runtime_jsdoc.step);
-        home_tool_smoke_step.dependOn(runtime_jsdoc);
+        home_runtime_smoke_step.dependOn(runtime_jsdoc);
         const setter_defaults = b.step("home-tool-setter-defaults", "Verify executable setter defaults and real accessor syntax errors");
-        const run_setter_defaults = b.addRunArtifact(home_tool_exe);
+        const run_setter_defaults = b.addRunArtifact(exe);
         run_setter_defaults.addArgs(&.{ "run", "packages/runtime/test/tool_modules/setter_runtime.mjs", "--transpile" });
         run_setter_defaults.expectStdOutEqual("SETTER DEFAULT RESULTS {\"checks\":22,\"passed\":22,\"failures\":[]}\nSETTER DEFAULT TRANSPILE RESULTS {\"checks\":23,\"passed\":23,\"failures\":[]}\nSETTER DEFAULT 22 EXECUTED CHECKS OK\n");
         setter_defaults.dependOn(&run_setter_defaults.step);
-        home_tool_smoke_step.dependOn(setter_defaults);
+        home_runtime_smoke_step.dependOn(setter_defaults);
         const unicode_property = b.step("home-tool-unicode-property", "Verify Unicode string keys remain valid JavaScript property names");
-        const run_unicode_property = b.addRunArtifact(home_tool_exe);
+        const run_unicode_property = b.addRunArtifact(exe);
         run_unicode_property.addArgs(&.{ "run", "packages/runtime/test/tool_modules/unicode_property.mjs", "--transpile" });
         run_unicode_property.expectStdOutEqual("UNICODE PROPERTY RESULTS {\"vectors\":30,\"checks\":44,\"passed\":44,\"failures\":[]}\nUNICODE PROPERTY TRANSPILE RESULTS {\"checks\":46,\"passed\":46,\"failures\":[]}\nUNICODE PROPERTY 44 EXECUTED CHECKS OK\n");
         unicode_property.dependOn(&run_unicode_property.step);
-        home_tool_smoke_step.dependOn(unicode_property);
+        home_runtime_smoke_step.dependOn(unicode_property);
         const builtin_modules = b.step("home-tool-builtin-modules", "Verify builtin discovery against real module loads and unsupported namespace refusals");
-        const run_builtin_modules = b.addRunArtifact(home_tool_exe);
+        const run_builtin_modules = b.addRunArtifact(exe);
         run_builtin_modules.addArgs(&.{ "run", "packages/runtime/test/tool_modules/node_builtin_modules.mjs", "--home-profile" });
         run_builtin_modules.expectStdOutEqual("NODE BUILTIN MODULES 42 CHECKS OK\nESM BUILTIN MODULES 7 CHECKS OK\nHOME BUILTIN INVENTORY ALL REAL NAMES LOADED; REFUSALS OK\n");
         builtin_modules.dependOn(&run_builtin_modules.step);
-        home_tool_smoke_step.dependOn(builtin_modules);
+        home_runtime_smoke_step.dependOn(builtin_modules);
         const deprecations_fixture = b.addSystemCommand(&.{"python3"});
         deprecations_fixture.addFileArg(b.path("packages/runtime/test/tool_deprecations_fixture.py"));
-        deprecations_fixture.addArtifactArg(home_tool_exe);
+        deprecations_fixture.addArtifactArg(exe);
         deprecations_fixture.addDirectoryArg(b.path("packages/runtime/test/tool_modules"));
-        home_tool_smoke_step.dependOn(&deprecations_fixture.step);
+        home_runtime_smoke_step.dependOn(&deprecations_fixture.step);
         const native_addon_fixture = b.addSystemCommand(&.{"python3"});
         native_addon_fixture.addFileArg(b.path("packages/runtime/test/tool_native_addon_fixture.py"));
-        native_addon_fixture.addArtifactArg(home_tool_exe);
+        native_addon_fixture.addArtifactArg(exe);
         native_addon_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/native_addon_refusals.cjs"));
-        home_tool_smoke_step.dependOn(&native_addon_fixture.step);
+        home_runtime_smoke_step.dependOn(&native_addon_fixture.step);
         b.step("home-tool-native-addon-refusals", "Refuse unavailable native formats without executing source or populating cache").dependOn(&native_addon_fixture.step);
         const deprecations_step = b.step("home-tool-deprecations-smoke", "Verify real warning events, deprecation forwarding, stderr and fatal policy");
         deprecations_step.dependOn(&deprecations_fixture.step);
@@ -1143,7 +1098,7 @@ pub fn build(b: *std.Build) void {
             .{ "timers_interval.mjs", "OK actual recurring timer deadlines, self-cancellation, aliases and references\n" },
             .{ "timers_unsupported.mjs", "OK owned immediate exports and unsupported timer signal APIs remain explicit\n" },
         }) |case| {
-            const run_timer = b.addRunArtifact(home_tool_exe);
+            const run_timer = b.addRunArtifact(exe);
             run_timer.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_timer.addArgs(&.{ "run", case[0] });
             run_timer.expectStdOutEqual(case[1]);
@@ -1157,143 +1112,143 @@ pub fn build(b: *std.Build) void {
             .{ "fatal", 1, "exit 1\n" },
             .{ "handler-throw", 7, "" },
         }) |case| {
-            const run_timer = b.addRunArtifact(home_tool_exe);
+            const run_timer = b.addRunArtifact(exe);
             run_timer.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_timer.addArgs(&.{ "run", "timers_exit.cjs", case[0] });
             run_timer.expectExitCode(case[1]);
             run_timer.expectStdOutEqual(case[2]);
             timer_step.dependOn(&run_timer.step);
         }
-        home_tool_smoke_step.dependOn(timer_step);
+        home_runtime_smoke_step.dependOn(timer_step);
         const run_readdir = b.addSystemCommand(&.{"python3"});
         run_readdir.addFileArg(b.path("packages/runtime/test/tool_readdir_fixture.py"));
-        run_readdir.addArtifactArg(home_tool_exe);
+        run_readdir.addArtifactArg(exe);
         run_readdir.addFileArg(b.path("packages/runtime/test/tool_modules/fs_readdir.mjs"));
         run_readdir.expectStdOutEqual("OK actual directory names, seven entry predicates, symlinks, mutations and OS errors\n");
-        home_tool_smoke_step.dependOn(&run_readdir.step);
+        home_runtime_smoke_step.dependOn(&run_readdir.step);
         const run_realpath = b.addSystemCommand(&.{"python3"});
         run_realpath.addFileArg(b.path("packages/runtime/test/tool_realpath_fixture.py"));
-        run_realpath.addArtifactArg(home_tool_exe);
+        run_realpath.addArtifactArg(exe);
         run_realpath.addFileArg(b.path("packages/runtime/test/tool_modules/fs_realpath.mjs"));
         run_realpath.expectStdOutEqual("OK actual canonical paths, symlink traversal/mutation, native alias, errno and promise rejections\n");
-        home_tool_smoke_step.dependOn(&run_realpath.step);
+        home_runtime_smoke_step.dependOn(&run_realpath.step);
         const run_stat_sync = b.addSystemCommand(&.{"python3"});
         run_stat_sync.addFileArg(b.path("packages/runtime/test/tool_stat_fixture.py"));
-        run_stat_sync.addArtifactArg(home_tool_exe);
+        run_stat_sync.addArtifactArg(exe);
         run_stat_sync.addFileArg(b.path("packages/runtime/test/tool_modules/fs_stat_sync.mjs"));
         run_stat_sync.expectStdOutEqual("OK native sync stat and lstat, seven predicates, metadata, symlinks, mutations and actual errno\n");
-        home_tool_smoke_step.dependOn(&run_stat_sync.step);
+        home_runtime_smoke_step.dependOn(&run_stat_sync.step);
         const run_stat_callback = b.addSystemCommand(&.{"python3"});
         run_stat_callback.addFileArg(b.path("packages/runtime/test/tool_stat_fixture.py"));
-        run_stat_callback.addArtifactArg(home_tool_exe);
+        run_stat_callback.addArtifactArg(exe);
         run_stat_callback.addFileArg(b.path("packages/runtime/test/tool_modules/promisify_stat.mjs"));
         run_stat_callback.expectStdOutEqual("OK native callback stat/lstat, errno, deferred delivery and genuine promisify contracts\n");
-        home_tool_smoke_step.dependOn(&run_stat_callback.step);
-        const run_stat_callback_throw = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_stat_callback.step);
+        const run_stat_callback_throw = b.addRunArtifact(exe);
         run_stat_callback_throw.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_stat_callback_throw.addArgs(&.{ "run", "fs_stat_callback_throw.cjs" });
         run_stat_callback_throw.expectStdOutEqual("OK native stat callback exception dispatch\n");
-        home_tool_smoke_step.dependOn(&run_stat_callback_throw.step);
+        home_runtime_smoke_step.dependOn(&run_stat_callback_throw.step);
         const run_read_buffer = b.addSystemCommand(&.{"python3"});
         run_read_buffer.addFileArg(b.path("packages/runtime/test/tool_read_buffer_fixture.py"));
-        run_read_buffer.addArtifactArg(home_tool_exe);
+        run_read_buffer.addArtifactArg(exe);
         run_read_buffer.addFileArg(b.path("packages/runtime/test/tool_modules/fs_read_buffer.mjs"));
         run_read_buffer.expectStdOutEqual("OK native sync and promised Buffer reads, exact bytes, UTF8 and OS errors\n");
-        home_tool_smoke_step.dependOn(&run_read_buffer.step);
+        home_runtime_smoke_step.dependOn(&run_read_buffer.step);
         const run_access = b.addSystemCommand(&.{"python3"});
         run_access.addFileArg(b.path("packages/runtime/test/tool_access_fixture.py"));
-        run_access.addArtifactArg(home_tool_exe);
+        run_access.addArtifactArg(exe);
         run_access.addFileArg(b.path("packages/runtime/test/tool_modules/fs_access.mjs"));
         run_access.expectStdOutEqual("OK native access permissions, all mode bits, aliases, symlinks, errno and rejected promises\n");
-        home_tool_smoke_step.dependOn(&run_access.step);
+        home_runtime_smoke_step.dependOn(&run_access.step);
         const run_access_callback = b.addSystemCommand(&.{"python3"});
         run_access_callback.addFileArg(b.path("packages/runtime/test/tool_access_fixture.py"));
-        run_access_callback.addArtifactArg(home_tool_exe);
+        run_access_callback.addArtifactArg(exe);
         run_access_callback.addFileArg(b.path("packages/runtime/test/tool_modules/fs_access_callback.mjs"));
         run_access_callback.expectStdOutEqual("OK callback access, actual permissions and errno, all modes, mutation and promisify\n");
-        home_tool_smoke_step.dependOn(&run_access_callback.step);
-        const run_access_callback_throw = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_access_callback.step);
+        const run_access_callback_throw = b.addRunArtifact(exe);
         run_access_callback_throw.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_access_callback_throw.addArgs(&.{ "run", "fs_access_callback_throw.cjs" });
         run_access_callback_throw.expectStdOutEqual("OK native access callback exception dispatch\n");
-        home_tool_smoke_step.dependOn(&run_access_callback_throw.step);
+        home_runtime_smoke_step.dependOn(&run_access_callback_throw.step);
         const run_append = b.addSystemCommand(&.{"python3"});
         run_append.addFileArg(b.path("packages/runtime/test/tool_append_fixture.py"));
-        run_append.addArtifactArg(home_tool_exe);
+        run_append.addArtifactArg(exe);
         run_append.addFileArg(b.path("packages/runtime/test/tool_modules/fs_append_file.mjs"));
         run_append.expectStdOutEqual("OK actual append bytes, UTF-8, binary views, descriptor offsets, flags and OS errors\n");
-        home_tool_smoke_step.dependOn(&run_append.step);
+        home_runtime_smoke_step.dependOn(&run_append.step);
         const run_creation_modes = b.addSystemCommand(&.{"python3"});
         run_creation_modes.addFileArg(b.path("packages/runtime/test/tool_mode_fixture.py"));
-        run_creation_modes.addArtifactArg(home_tool_exe);
+        run_creation_modes.addArtifactArg(exe);
         run_creation_modes.addFileArg(b.path("packages/runtime/test/tool_modules/fs_creation_modes.mjs"));
         run_creation_modes.expectStdOutEqual("OK native file/directory creation modes, umasks, existing nodes and invalid-mode rejection\n");
-        home_tool_smoke_step.dependOn(&run_creation_modes.step);
+        home_runtime_smoke_step.dependOn(&run_creation_modes.step);
         const run_descriptors = b.addSystemCommand(&.{"python3"});
         run_descriptors.addFileArg(b.path("packages/runtime/test/tool_descriptor_fixture.py"));
-        run_descriptors.addArtifactArg(home_tool_exe);
+        run_descriptors.addArtifactArg(exe);
         run_descriptors.addFileArg(b.path("packages/runtime/test/tool_modules/fs_descriptors.mjs"));
         run_descriptors.expectStdOutEqual("OK native descriptors, exact bytes, kernel append, inherited handles and syscall errors\n");
-        home_tool_smoke_step.dependOn(&run_descriptors.step);
+        home_runtime_smoke_step.dependOn(&run_descriptors.step);
         inline for (.{
             .{ "entry.mjs", "OK actual string/numeric/merged enum exports, namespace identity and lexical module binding\n" },
             .{ "entry.cjs", "OK actual CJS enum exports and namespace members\n" },
         }) |case| {
-            const run_enum_exports = b.addRunArtifact(home_tool_exe);
+            const run_enum_exports = b.addRunArtifact(exe);
             run_enum_exports.addArg("run");
             run_enum_exports.addFileArg(b.path("packages/runtime/test/tool_modules/enum_exports/" ++ case[0]));
             run_enum_exports.expectStdOutEqual(case[1]);
-            home_tool_smoke_step.dependOn(&run_enum_exports.step);
+            home_runtime_smoke_step.dependOn(&run_enum_exports.step);
         }
-        const run_async_property_names = b.addRunArtifact(home_tool_exe);
+        const run_async_property_names = b.addRunArtifact(exe);
         run_async_property_names.addArgs(&.{ "run", "packages/runtime/test/tool_modules/async_property_names.mjs" });
         run_async_property_names.expectStdOutEqual("OK actual async keyword, literal, computed and generator methods\n");
-        home_tool_smoke_step.dependOn(&run_async_property_names.step);
-        const run_decimal_property_keys = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_async_property_names.step);
+        const run_decimal_property_keys = b.addRunArtifact(exe);
         run_decimal_property_keys.addArgs(&.{ "run", "packages/runtime/test/tool_modules/decimal_property_keys.mjs" });
         run_decimal_property_keys.expectStdOutEqual("OK exact decimal string keys and actual Number exponent keys\n");
-        home_tool_smoke_step.dependOn(&run_decimal_property_keys.step);
-        const run_bun_env = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_decimal_property_keys.step);
+        const run_bun_env = b.addRunArtifact(exe);
         run_bun_env.addArg("run");
         run_bun_env.addFileArg(b.path("packages/runtime/test/tool_modules/bun_env.mjs"));
         run_bun_env.setEnvironmentVariable("ECOSYSTEM_ENV_WITNESS", "native-witness");
         run_bun_env.expectStdOutEqual("OK actual OS environment aliases, descriptor, mutation and native child forwarding\n");
-        home_tool_smoke_step.dependOn(&run_bun_env.step);
-        const run_os_platform = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_bun_env.step);
+        const run_os_platform = b.addRunArtifact(exe);
         run_os_platform.addArg("run");
         run_os_platform.addFileArg(b.path("packages/runtime/test/tool_modules/os_platform.mjs"));
         run_os_platform.expectStdOutEqual("OK native OS platform source, aliases and Node process-property semantics\n");
-        home_tool_smoke_step.dependOn(&run_os_platform.step);
-        const run_jsdoc_boundaries = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_os_platform.step);
+        const run_jsdoc_boundaries = b.addRunArtifact(exe);
         run_jsdoc_boundaries.addArg("run");
         run_jsdoc_boundaries.addFileArg(b.path("packages/runtime/test/tool_modules/jsdoc_literal_boundaries.mjs"));
         run_jsdoc_boundaries.expectStdOutEqual("OK JSDoc literal boundaries and actual nested regexp execution\n");
-        home_tool_smoke_step.dependOn(&run_jsdoc_boundaries.step);
-        const run_quoted_property_names = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_jsdoc_boundaries.step);
+        const run_quoted_property_names = b.addRunArtifact(exe);
         run_quoted_property_names.addArg("run");
         run_quoted_property_names.addFileArg(b.path("packages/runtime/test/tool_modules/quoted_property_names.mjs"));
         run_quoted_property_names.expectStdOutEqual("OK exact quoted property names and TypeScript character map\n");
-        home_tool_smoke_step.dependOn(&run_quoted_property_names.step);
-        const run_inline_expressions = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_quoted_property_names.step);
+        const run_inline_expressions = b.addRunArtifact(exe);
         run_inline_expressions.addArg("run");
         run_inline_expressions.addFileArg(b.path("packages/runtime/test/tool_modules/inline_expression_statements.mjs"));
         run_inline_expressions.expectStdOutEqual("OK inline expression statement grouping and actual destructuring effects\n");
-        home_tool_smoke_step.dependOn(&run_inline_expressions.step);
+        home_runtime_smoke_step.dependOn(&run_inline_expressions.step);
         inline for (.{
             .{ "contextual_type_assignment.mjs", "OK actual contextual type assignments across blocks and exported function bodies\n" },
             .{ "contextual_type_alias.ts", "OK actual type aliases erase without consuming contextual assignments\n" },
         }) |case| {
-            const run_contextual_type = b.addRunArtifact(home_tool_exe);
+            const run_contextual_type = b.addRunArtifact(exe);
             run_contextual_type.addArg("run");
             run_contextual_type.addFileArg(b.path("packages/runtime/test/tool_modules/" ++ case[0]));
             run_contextual_type.expectStdOutEqual(case[1]);
-            home_tool_smoke_step.dependOn(&run_contextual_type.step);
+            home_runtime_smoke_step.dependOn(&run_contextual_type.step);
         }
-        const run_async_property_newline = b.addRunArtifact(home_tool_exe);
+        const run_async_property_newline = b.addRunArtifact(exe);
         run_async_property_newline.addArgs(&.{ "run", "packages/runtime/test/tool_modules/async_property_newline.cjs" });
         run_async_property_newline.expectExitCode(1);
         run_async_property_newline.expectStdOutEqual("");
-        home_tool_smoke_step.dependOn(&run_async_property_newline.step);
+        home_runtime_smoke_step.dependOn(&run_async_property_newline.step);
         const tool_file_tests = b.addTest(.{
             .name = "home-tool-file-io-tests",
             .root_module = b.createModule(.{
@@ -1308,14 +1263,14 @@ pub fn build(b: *std.Build) void {
         });
         const tool_file_test_bin = b.step("home-tool-file-io-test-bin", "Compile the native filesystem tests without running them");
         tool_file_test_bin.dependOn(&b.addInstallArtifact(tool_file_tests, .{}).step);
-        home_tool_smoke_step.dependOn(&b.addRunArtifact(tool_file_tests).step);
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_file_tests).step);
         const run_native_copy = b.addSystemCommand(&.{"python3"});
         run_native_copy.addFileArg(b.path("packages/runtime/test/tool_copy_fixture.py"));
-        run_native_copy.addArtifactArg(home_tool_exe);
+        run_native_copy.addArtifactArg(exe);
         run_native_copy.addFileArg(b.path("packages/runtime/test/tool_modules/node_cp.mjs"));
         run_native_copy.addFileArg(b.path("packages/runtime/test/tool_modules/node_cp_unsupported.mjs"));
         run_native_copy.expectStdOutEqual("NODE CP 49 CHECKS OK\nNODE CP UNSUPPORTED 12 CHECKS OK\nHOST CP INDEPENDENT 9 MiB FILE HASHES OK\n");
-        home_tool_smoke_step.dependOn(&run_native_copy.step);
+        home_runtime_smoke_step.dependOn(&run_native_copy.step);
         const tool_sqlite_tests = b.addTest(.{
             .name = "home-tool-native-sqlite-tests",
             .root_module = b.createModule(.{
@@ -1337,44 +1292,44 @@ pub fn build(b: *std.Build) void {
         });
         const exec_capture_step = b.step("home-tool-exec-capture-test", "Verify genuine duplex pipe transport, limits and ownership");
         exec_capture_step.dependOn(&b.addRunArtifact(exec_capture_tests).step);
-        home_tool_smoke_step.dependOn(exec_capture_step);
+        home_runtime_smoke_step.dependOn(exec_capture_step);
         const exec_capture_fixture = b.addSystemCommand(&.{"python3"});
         exec_capture_fixture.addFileArg(b.path("packages/runtime/test/tool_exec_fixture.py"));
-        exec_capture_fixture.addArtifactArg(home_tool_exe);
+        exec_capture_fixture.addArtifactArg(exe);
         exec_capture_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_exec_capture.mjs"));
         exec_capture_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_exec_mirror.mjs"));
         exec_capture_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_exec_unsupported.mjs"));
         exec_capture_fixture.addFileArg(b.path("packages/runtime/test/tool_exec_child.py"));
-        home_tool_smoke_step.dependOn(&exec_capture_fixture.step);
+        home_runtime_smoke_step.dependOn(&exec_capture_fixture.step);
         b.step("home-tool-exec-capture-smoke", "Verify genuine binary child input/output and explicit unsupported modes").dependOn(&exec_capture_fixture.step);
         const spawn_sync_fixture = b.addSystemCommand(&.{"python3"});
         spawn_sync_fixture.addFileArg(b.path("packages/runtime/test/tool_spawn_sync_fixture.py"));
-        spawn_sync_fixture.addArtifactArg(home_tool_exe);
+        spawn_sync_fixture.addArtifactArg(exe);
         spawn_sync_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_spawn_sync.cjs"));
         spawn_sync_fixture.addArg("--home-profile");
-        home_tool_smoke_step.dependOn(&spawn_sync_fixture.step);
+        home_runtime_smoke_step.dependOn(&spawn_sync_fixture.step);
         b.step("home-tool-spawn-sync-smoke", "Verify actual Node synchronous child transport, results and native descriptor ownership").dependOn(&spawn_sync_fixture.step);
         const exec_shell_fixture = b.addSystemCommand(&.{"python3"});
         exec_shell_fixture.addFileArg(b.path("packages/runtime/test/tool_exec_shell_fixture.py"));
-        exec_shell_fixture.addArtifactArg(home_tool_exe);
+        exec_shell_fixture.addArtifactArg(exe);
         exec_shell_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_exec_shell.mjs"));
-        home_tool_smoke_step.dependOn(&exec_shell_fixture.step);
+        home_runtime_smoke_step.dependOn(&exec_shell_fixture.step);
         b.step("home-tool-exec-shell-smoke", "Verify real shell command execution, IO and inherited descriptors").dependOn(&exec_shell_fixture.step);
 
         const sqlite_test_step = b.step("home-tool-sqlite-test", "Run real native SQLite ownership and data tests");
         sqlite_test_step.dependOn(&b.addRunArtifact(tool_sqlite_tests).step);
-        home_tool_smoke_step.dependOn(sqlite_test_step);
+        home_runtime_smoke_step.dependOn(sqlite_test_step);
         const sqlite_fixture = b.addSystemCommand(&.{"python3"});
         sqlite_fixture.addFileArg(b.path("packages/runtime/test/tool_sqlite_fixture.py"));
-        sqlite_fixture.addArtifactArg(home_tool_exe);
+        sqlite_fixture.addArtifactArg(exe);
         sqlite_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/bun_sqlite_contract.mjs"));
         sqlite_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/bun_sqlite_reopen.mjs"));
-        home_tool_smoke_step.dependOn(&sqlite_fixture.step);
-        const sqlite_unsupported = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&sqlite_fixture.step);
+        const sqlite_unsupported = b.addRunArtifact(exe);
         sqlite_unsupported.setCwd(b.path("packages/runtime/test/tool_modules"));
         sqlite_unsupported.addArgs(&.{ "run", "bun_sqlite_unsupported.mjs" });
         sqlite_unsupported.expectStdOutEqual("HOME SQLITE UNSUPPORTED 12 REFUSALS OK\n");
-        home_tool_smoke_step.dependOn(&sqlite_unsupported.step);
+        home_runtime_smoke_step.dependOn(&sqlite_unsupported.step);
 
         const tool_dns_tests = b.addTest(.{
             .name = "home-tool-system-lookup-tests",
@@ -1385,12 +1340,12 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             }),
         });
-        home_tool_smoke_step.dependOn(&b.addRunArtifact(tool_dns_tests).step);
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_dns_tests).step);
         const tool_dns_fixture = b.addSystemCommand(&.{"python3"});
         tool_dns_fixture.addFileArg(b.path("packages/runtime/test/tool_dns_fixture.py"));
-        tool_dns_fixture.addArtifactArg(home_tool_exe);
+        tool_dns_fixture.addArtifactArg(exe);
         tool_dns_fixture.addDirectoryArg(b.path("packages/runtime/test/tool_modules"));
-        home_tool_smoke_step.dependOn(&tool_dns_fixture.step);
+        home_runtime_smoke_step.dependOn(&tool_dns_fixture.step);
         b.step("home-tool-dns-lookup-smoke", "Verify actual system lookup, physical host answers and promise liveness").dependOn(&tool_dns_fixture.step);
         const tool_cpu_tests = b.addTest(.{
             .name = "home-tool-cpu-availability-tests",
@@ -1401,7 +1356,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             }),
         });
-        home_tool_smoke_step.dependOn(&b.addRunArtifact(tool_cpu_tests).step);
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_cpu_tests).step);
         const tool_cpu_info_tests = b.addTest(.{
             .name = "home-tool-cpu-information-tests",
             .root_module = b.createModule(.{
@@ -1411,13 +1366,13 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             }),
         });
-        home_tool_smoke_step.dependOn(&b.addRunArtifact(tool_cpu_info_tests).step);
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_cpu_info_tests).step);
         const run_cpu_information = b.addSystemCommand(&.{"python3"});
         run_cpu_information.addFileArg(b.path("packages/runtime/test/tool_cpu_info_fixture.py"));
-        run_cpu_information.addArtifactArg(home_tool_exe);
+        run_cpu_information.addArtifactArg(exe);
         run_cpu_information.addFileArg(b.path("packages/runtime/test/tool_modules/node_cpu_information.mjs"));
         run_cpu_information.expectStdOutEqual("NODE CPU INFORMATION 14 CHECKS OK\nNATIVE CPU SNAPSHOT MATCHES HOST\n");
-        home_tool_smoke_step.dependOn(&run_cpu_information.step);
+        home_runtime_smoke_step.dependOn(&run_cpu_information.step);
         const tool_child_tests = b.addTest(.{
             .name = "home-tool-child-lifecycle-tests",
             .root_module = b.createModule(.{
@@ -1429,23 +1384,23 @@ pub fn build(b: *std.Build) void {
         });
         const child_test_bin = b.step("home-tool-child-lifecycle-test-bin", "Compile native child lifecycle tests without running them");
         child_test_bin.dependOn(&b.addInstallArtifact(tool_child_tests, .{}).step);
-        home_tool_smoke_step.dependOn(&b.addRunArtifact(tool_child_tests).step);
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_child_tests).step);
         const run_spawn = b.addSystemCommand(&.{"python3"});
         run_spawn.addFileArg(b.path("packages/runtime/test/tool_spawn_fixture.py"));
-        run_spawn.addArtifactArg(home_tool_exe);
+        run_spawn.addArtifactArg(exe);
         run_spawn.expectStdOutEqual("OK real child lifecycle, inherited I/O, owner-loop liveness, cleanup and refusals\n");
-        home_tool_smoke_step.dependOn(&run_spawn.step);
-        const run_util_types = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_spawn.step);
+        const run_util_types = b.addRunArtifact(exe);
         run_util_types.addArg("run");
         run_util_types.addFileArg(b.path(if (tool_use_zig_js) "packages/runtime/test/tool_modules/util_types.mjs" else "packages/runtime/test/tool_modules/util_types_unsupported.mjs"));
         run_util_types.expectStdOutEqual(if (tool_use_zig_js) "OK native Promise/Proxy brands, revoked proxies, zero traps and unchanged rejection state\n" else "OK explicit unsupported native brand inspection on JSC reference backend\n");
-        home_tool_smoke_step.dependOn(&run_util_types.step);
-        const run_file_utf8_native = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_util_types.step);
+        const run_file_utf8_native = b.addRunArtifact(exe);
         run_file_utf8_native.addArgs(&.{ "run", "packages/runtime/test/tool_modules/bun_file_utf8_native.mjs" });
         run_file_utf8_native.expectStdOutEqual("OK actual file UTF-8 matches 65536 byte pairs and multibyte boundaries\n");
-        home_tool_smoke_step.dependOn(&run_file_utf8_native.step);
+        home_runtime_smoke_step.dependOn(&run_file_utf8_native.step);
         const tool_glob_matcher_tests = b.addTest(.{ .name = "home-tool-glob-matcher-tests", .root_module = tool_glob_matcher_pkg });
-        home_tool_smoke_step.dependOn(&b.addRunArtifact(tool_glob_matcher_tests).step);
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_glob_matcher_tests).step);
         const tool_glob_walk_tests = b.addTest(.{
             .name = "home-tool-glob-walk-tests",
             .root_module = b.createModule(.{
@@ -1455,45 +1410,45 @@ pub fn build(b: *std.Build) void {
             }),
         });
         tool_glob_walk_tests.root_module.addImport("tool_glob_matcher", tool_glob_matcher_pkg);
-        home_tool_smoke_step.dependOn(&b.addRunArtifact(tool_glob_walk_tests).step);
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_glob_walk_tests).step);
         inline for (.{
             .{ "glob_contract.mjs", "OK actual filesystem glob sync async options and matching\n" },
             .{ "glob_unsupported.mjs", "OK explicit unsupported glob scans remain errors\n" },
         }) |case| {
-            const run_home_tool_glob = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_glob = b.addRunArtifact(exe);
             run_home_tool_glob.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_home_tool_glob.addArgs(&.{ "run", case[0] });
             run_home_tool_glob.expectStdOutEqual(case[1]);
-            home_tool_smoke_step.dependOn(&run_home_tool_glob.step);
+            home_runtime_smoke_step.dependOn(&run_home_tool_glob.step);
         }
-        const run_home_tool_file = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_file = b.addRunArtifact(exe);
         run_home_tool_file.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_file.addArgs(&.{ "run", "bun_file_contract.mjs" });
         run_home_tool_file.expectStdOutEqual("OK real Bun file reads, bytes, metadata and failures\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_file.step);
-        const run_home_tool_write = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_file.step);
+        const run_home_tool_write = b.addRunArtifact(exe);
         run_home_tool_write.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_write.addArgs(&.{ "run", "bun_write_contract.mjs" });
         run_home_tool_write.expectStdOutEqual("OK real Bun pathname writes, byte counts, truncation and failures\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_write.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_write.step);
         b.step("home-tool-bun-write-smoke", "Verify actual pathname writes and byte acknowledgements").dependOn(&run_home_tool_write.step);
-        const run_home_tool_write_unsupported = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_write_unsupported = b.addRunArtifact(exe);
         run_home_tool_write_unsupported.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_write_unsupported.addArgs(&.{ "run", "bun_write_unsupported.mjs" });
         run_home_tool_write_unsupported.expectStdOutEqual("OK unsupported Bun writes remain explicit failures\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_write_unsupported.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_write_unsupported.step);
         b.step("home-tool-bun-write-profile-smoke", "Verify unsupported write forms remain failures").dependOn(&run_home_tool_write_unsupported.step);
         const run_home_tool_write_modes = b.addSystemCommand(&.{ "/bin/sh", "-c", "umask 0\nexec \"$@\"", "home-write-modes" });
-        run_home_tool_write_modes.addArtifactArg(home_tool_exe);
+        run_home_tool_write_modes.addArtifactArg(exe);
         run_home_tool_write_modes.addArgs(&.{ "run", "packages/runtime/test/tool_modules/bun_write_creation_mode.mjs" });
         run_home_tool_write_modes.expectStdOutEqual("OK Bun pathname creation modes before umask\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_write_modes.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_write_modes.step);
         b.step("home-tool-bun-write-mode-smoke", "Verify real creation modes in an isolated umask-zero process").dependOn(&run_home_tool_write_modes.step);
-        const run_home_tool_file_buffer = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_file_buffer = b.addRunArtifact(exe);
         run_home_tool_file_buffer.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_file_buffer.addArgs(&.{ "run", "bun_file_buffer_independent.mjs" });
         run_home_tool_file_buffer.expectStdOutEqual("OK file reads independent of public Buffer methods\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_file_buffer.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_file_buffer.step);
         const markdown_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("packages/runtime/test/tool_markdown.zig"),
             .target = target,
@@ -1501,57 +1456,57 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "tool_markdown_parser", .module = tool_markdown_parser_pkg }},
         }) });
         const run_markdown_tests = b.addRunArtifact(markdown_tests);
-        home_tool_smoke_step.dependOn(&run_markdown_tests.step);
+        home_runtime_smoke_step.dependOn(&run_markdown_tests.step);
         const markdown_test_step = b.step("home-tool-markdown-test", "Test the owned native HTML renderer and allocation ownership");
         markdown_test_step.dependOn(&run_markdown_tests.step);
-        const run_markdown = b.addRunArtifact(home_tool_exe);
+        const run_markdown = b.addRunArtifact(exe);
         run_markdown.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_markdown.addArgs(&.{ "run", "bun_markdown.mjs" });
         run_markdown.expectStdOutEqual("OK actual Markdown HTML 217 text/options + 265 binary cases and input contracts\n");
-        home_tool_smoke_step.dependOn(&run_markdown.step);
-        const run_markdown_limits = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_markdown.step);
+        const run_markdown_limits = b.addRunArtifact(exe);
         run_markdown_limits.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_markdown_limits.addArgs(&.{ "run", "bun_markdown_buffer_limits.mjs" });
         run_markdown_limits.expectStdOutEqual("OK Markdown reentrant buffer detachment is explicitly refused\n");
-        home_tool_smoke_step.dependOn(&run_markdown_limits.step);
-        const run_string_escape_units = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_markdown_limits.step);
+        const run_string_escape_units = b.addRunArtifact(exe);
         run_string_escape_units.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_string_escape_units.addArgs(&.{ "run", "string_escape_units.mjs" });
         run_string_escape_units.expectStdOutEqual("OK 16 escaped/literal strings, property keys and function code units\n");
-        home_tool_smoke_step.dependOn(&run_string_escape_units.step);
-        const run_parenthesized_return = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_string_escape_units.step);
+        const run_parenthesized_return = b.addRunArtifact(exe);
         run_parenthesized_return.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_parenthesized_return.addArgs(&.{ "run", "parenthesized_return.ts" });
         run_parenthesized_return.expectStdOutEqual("OK Home parenthesized function return annotations\n");
-        home_tool_smoke_step.dependOn(&run_parenthesized_return.step);
-        const run_contextual_identifiers = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_parenthesized_return.step);
+        const run_contextual_identifiers = b.addRunArtifact(exe);
         run_contextual_identifiers.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_contextual_identifiers.addArgs(&.{ "run", "contextual_identifiers.mjs" });
         run_contextual_identifiers.expectStdOutEqual("OK contextual identifier object values, arrays, shorthand and arrows\n");
-        home_tool_smoke_step.dependOn(&run_contextual_identifiers.step);
-        const run_home_tool_bun_argv = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_contextual_identifiers.step);
+        const run_home_tool_bun_argv = b.addRunArtifact(exe);
         run_home_tool_bun_argv.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_bun_argv.addArgs(&.{ "run", "bun_argv.mjs", "first", "second space" });
         run_home_tool_bun_argv.expectStdOutEqual("OK actual Bun argv identity and arguments\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_bun_argv.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_bun_argv.step);
         // This capability gate is explicit: requesting it on a backend without
         // an actual rejection checkpoint fails, rather than skipping cases.
         const home_tool_rejections_step = b.step("home-tool-rejections-smoke", "Verify actual unhandled-rejection status and events");
         // This gate must fail on a backend without actual execution snapshots.
         const home_tool_async_context_step = b.step("home-tool-async-context-smoke", "Verify genuine async-context propagation through engine jobs");
-        const run_timer_context = b.addRunArtifact(home_tool_exe);
+        const run_timer_context = b.addRunArtifact(exe);
         run_timer_context.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_timer_context.addArgs(&.{ "run", "timers_async_context.mjs" });
         run_timer_context.expectStdOutEqual("OK actual timer context across callbacks, nested tasks, jobs, awaits and exceptions\n");
         home_tool_async_context_step.dependOn(&run_timer_context.step);
         const run_immediate_context = b.addSystemCommand(&.{"python3"});
         run_immediate_context.addFileArg(b.path("packages/runtime/test/tool_immediates_fixture.py"));
-        run_immediate_context.addArtifactArg(home_tool_exe);
+        run_immediate_context.addArtifactArg(exe);
         run_immediate_context.addFileArg(b.path("packages/runtime/test/tool_modules/immediates_async_context.mjs"));
         run_immediate_context.addArg("--context");
         home_tool_async_context_step.dependOn(&run_immediate_context.step);
         inline for (.{ .{ "reject", 1, "exit 1\n" }, .{ "reject-listener", 0, "rejected identity\nexit 0\n" } }) |case| {
-            const run_immediate_rejection = b.addRunArtifact(home_tool_exe);
+            const run_immediate_rejection = b.addRunArtifact(exe);
             run_immediate_rejection.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_immediate_rejection.addArg("run");
             run_immediate_rejection.addFileArg(b.path("packages/runtime/test/tool_modules/node_immediates.mjs"));
@@ -1564,14 +1519,14 @@ pub fn build(b: *std.Build) void {
             .{ "reject", 1, "exit 1\n" },
             .{ "reject-listener", 0, "rejected identity\nexit 0\n" },
         }) |case| {
-            const run_timer_rejection = b.addRunArtifact(home_tool_exe);
+            const run_timer_rejection = b.addRunArtifact(exe);
             run_timer_rejection.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_timer_rejection.addArgs(&.{ "run", "timers_exit.cjs", case[0] });
             run_timer_rejection.expectExitCode(case[1]);
             run_timer_rejection.expectStdOutEqual(case[2]);
             home_tool_rejections_step.dependOn(&run_timer_rejection.step);
         }
-        const run_home_tool_async_context = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_async_context = b.addRunArtifact(exe);
         run_home_tool_async_context.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_async_context.addArgs(&.{ "run", "async_context.mjs" });
         run_home_tool_async_context.expectStdOutEqual("OK actual async context across await, callbacks, siblings, exit and species\n");
@@ -1590,99 +1545,99 @@ pub fn build(b: *std.Build) void {
             .{ "handler-throw", 7, "" },
             .{ "second", 1, "first notification\nexit 1\n" },
         }) |case| {
-            const run_home_tool_rejection = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_rejection = b.addRunArtifact(exe);
             run_home_tool_rejection.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_home_tool_rejection.addArgs(&.{ "run", "unhandled_rejection.cjs", case[0] });
             run_home_tool_rejection.expectExitCode(case[1]);
             run_home_tool_rejection.expectStdOutEqual(case[2]);
             home_tool_rejections_step.dependOn(&run_home_tool_rejection.step);
         }
-        home_tool_smoke_step.dependOn(&run_home_tool_smoke.step);
-        home_tool_smoke_step.dependOn(&run_home_tool_package_smoke.step);
-        const run_home_tool_argv = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_smoke.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_package_smoke.step);
+        const run_home_tool_argv = b.addRunArtifact(exe);
         run_home_tool_argv.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_argv.addArgs(&.{ "run", "../tool_modules/./argv_entry.cjs", "first", "second" });
         run_home_tool_argv.expectStdOutEqual("OK absolute entry guard\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_argv.step);
-        const run_home_tool_meta_smoke = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_argv.step);
+        const run_home_tool_meta_smoke = b.addRunArtifact(exe);
         run_home_tool_meta_smoke.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_meta_smoke.addArgs(&.{ "run", "import_meta_entry.ts" });
-        home_tool_smoke_step.dependOn(&run_home_tool_meta_smoke.step);
-        const run_home_tool_transpile_smoke = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_meta_smoke.step);
+        const run_home_tool_transpile_smoke = b.addRunArtifact(exe);
         run_home_tool_transpile_smoke.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_transpile_smoke.addArgs(&.{ "run", "runtime_transpile_entry.ts" });
-        home_tool_smoke_step.dependOn(&run_home_tool_transpile_smoke.step);
-        const run_home_tool_computed_sequences = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_transpile_smoke.step);
+        const run_home_tool_computed_sequences = b.addRunArtifact(exe);
         run_home_tool_computed_sequences.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_computed_sequences.addArgs(&.{ "run", "computed_property_sequences.ts" });
         run_home_tool_computed_sequences.expectStdOutEqual("OK computed sequence keys, getters, setters, fields and binding order\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_computed_sequences.step);
-        const run_home_tool_sequence_statements = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_computed_sequences.step);
+        const run_home_tool_sequence_statements = b.addRunArtifact(exe);
         run_home_tool_sequence_statements.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_sequence_statements.addArgs(&.{ "run", "sequence_expression_statements.ts" });
         run_home_tool_sequence_statements.expectStdOutEqual("OK sequence expression statements preserve grouping and side-effect order\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_sequence_statements.step);
-        const run_home_tool_performance = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_sequence_statements.step);
+        const run_home_tool_performance = b.addRunArtifact(exe);
         run_home_tool_performance.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_performance.addArgs(&.{ "run", "performance_clock.mjs" });
         run_home_tool_performance.expectStdOutEqual("OK actual native monotonic Performance clock\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_performance.step);
-        const run_home_tool_user_timing = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_performance.step);
+        const run_home_tool_user_timing = b.addRunArtifact(exe);
         run_home_tool_user_timing.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_user_timing.addArgs(&.{ "run", "user_timing.mjs" });
         run_home_tool_user_timing.expectStdOutEqual("OK real native User Timing marks, entries, order, queries, clearing, brands and validation\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_user_timing.step);
-        const run_home_tool_overloads = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_user_timing.step);
+        const run_home_tool_overloads = b.addRunArtifact(exe);
         run_home_tool_overloads.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_overloads.addArgs(&.{ "run", "overload_entry.ts" });
         run_home_tool_overloads.expectStdOutEqual("OK actual exported overload bindings\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_overloads.step);
-        const run_home_tool_ambient = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_overloads.step);
+        const run_home_tool_ambient = b.addRunArtifact(exe);
         run_home_tool_ambient.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_ambient.addArgs(&.{ "run", "ambient_entry.ts" });
         run_home_tool_ambient.expectStdOutEqual("OK actual ambient augmentation erasure\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_ambient.step);
-        const run_home_tool_comments = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_ambient.step);
+        const run_home_tool_comments = b.addRunArtifact(exe);
         run_home_tool_comments.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_comments.addArgs(&.{ "run", "comment_boundary_entry.ts" });
         run_home_tool_comments.expectStdOutEqual("OK bounded leading documentation emission\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_comments.step);
-        const run_home_tool_declaration_scope = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_comments.step);
+        const run_home_tool_declaration_scope = b.addRunArtifact(exe);
         run_home_tool_declaration_scope.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_declaration_scope.addArgs(&.{ "run", "declaration_scope.mjs" });
         run_home_tool_declaration_scope.expectStdOutEqual("OK actual nested declaration scope and initialization\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_declaration_scope.step);
-        const run_home_tool_object_prefix = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_declaration_scope.step);
+        const run_home_tool_object_prefix = b.addRunArtifact(exe);
         run_home_tool_object_prefix.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_object_prefix.addArgs(&.{ "run", "object_prefix.mjs" });
         run_home_tool_object_prefix.expectStdOutEqual("OK actual object prefix update values and order\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_object_prefix.step);
-        const run_home_tool_basename = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_object_prefix.step);
+        const run_home_tool_basename = b.addRunArtifact(exe);
         run_home_tool_basename.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_basename.addArgs(&.{ "run", "path_basename.mjs" });
         run_home_tool_basename.expectStdOutEqual("OK actual POSIX basename and suffix boundaries\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_basename.step);
-        const run_home_tool_extname = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_basename.step);
+        const run_home_tool_extname = b.addRunArtifact(exe);
         run_home_tool_extname.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_extname.addArgs(&.{ "run", "path_extname.mjs" });
         run_home_tool_extname.expectStdOutEqual("OK actual POSIX extname lexical boundaries, aliases and validation\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_extname.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_extname.step);
         const source_extensions = b.step("home-tool-source-extensions", "Verify TypeScript source extension substitution and exact package boundaries");
-        const run_source_extensions = b.addRunArtifact(home_tool_exe);
+        const run_source_extensions = b.addRunArtifact(exe);
         run_source_extensions.addArgs(&.{ "run", "packages/runtime/test/tool_modules/js_extension_resolution/entry.mjs" });
         run_source_extensions.expectStdOutEqual("JS EXTENSION RESULTS {\"cases\":25,\"checks\":54,\"passed\":54,\"failures\":[]}\nJS EXTENSION 54 EXECUTED CHECKS OK\n");
         source_extensions.dependOn(&run_source_extensions.step);
-        const run_extension_guards = b.addRunArtifact(home_tool_exe);
+        const run_extension_guards = b.addRunArtifact(exe);
         run_extension_guards.addArgs(&.{ "run", "packages/runtime/test/tool_modules/js_extension_resolution/guards.mjs" });
         run_extension_guards.expectStdOutEqual("JS EXTENSION PACKAGE RESULTS {\"checks\":5,\"passed\":5,\"failures\":[]}\nJS EXTENSION PACKAGE GUARDS 5 CHECKS OK\n");
         source_extensions.dependOn(&run_extension_guards.step);
-        home_tool_smoke_step.dependOn(source_extensions);
+        home_runtime_smoke_step.dependOn(source_extensions);
         const transpiler_sync = b.step("home-tool-transpiler-sync", "Verify real in-memory TypeScript transforms and explicit unsupported options");
-        const run_transpiler_sync = b.addRunArtifact(home_tool_exe);
+        const run_transpiler_sync = b.addRunArtifact(exe);
         run_transpiler_sync.addArgs(&.{ "run", "packages/runtime/test/tool_modules/transpiler_sync.mjs", "--home-refusals" });
         run_transpiler_sync.expectStdOutEqual("TRANSPILE SYNC RESULTS {\"checks\":20,\"passed\":20,\"failures\":[]}\nTRANSPILE EXPLICIT REFUSALS 16\nTRANSPILE 20 EXECUTED CHECKS OK\n");
         transpiler_sync.dependOn(&run_transpiler_sync.step);
-        home_tool_smoke_step.dependOn(transpiler_sync);
+        home_runtime_smoke_step.dependOn(transpiler_sync);
         const late_static_imports = b.step("home-tool-late-static-imports", "Verify initialized static bindings before module body code");
         const late_import_emit_tests = b.addTest(.{
             .name = "home-tool-static-import-emission-tests",
@@ -1690,30 +1645,30 @@ pub fn build(b: *std.Build) void {
             .filters = &.{"commonjs host static import"},
         });
         late_static_imports.dependOn(&b.addRunArtifact(late_import_emit_tests).step);
-        const run_late_static_imports = b.addRunArtifact(home_tool_exe);
+        const run_late_static_imports = b.addRunArtifact(exe);
         run_late_static_imports.addArgs(&.{ "run", "packages/runtime/test/tool_modules/late_static_imports/entry.mjs" });
         run_late_static_imports.expectStdOutEqual("LATE STATIC IMPORT RESULTS {\"checks\":19,\"passed\":19,\"failures\":[]}\nLATE STATIC IMPORT 19 CHECKS OK\n");
         late_static_imports.dependOn(&run_late_static_imports.step);
-        home_tool_smoke_step.dependOn(late_static_imports);
-        const run_home_tool_module_scope = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(late_static_imports);
+        const run_home_tool_module_scope = b.addRunArtifact(exe);
         run_home_tool_module_scope.setCwd(b.path("packages/runtime/test/tool_modules/module_scope"));
         run_home_tool_module_scope.addArgs(&.{ "run", "entry.mjs" });
         run_home_tool_module_scope.expectStdOutEqual("OK actual ESM binding scopes and preserved CommonJS parameters: 9 modules\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_module_scope.step);
-        const run_home_tool_syntax_smoke = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_module_scope.step);
+        const run_home_tool_syntax_smoke = b.addRunArtifact(exe);
         run_home_tool_syntax_smoke.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_syntax_smoke.addArgs(&.{ "run", "runtime_invalid_syntax.js" });
         run_home_tool_syntax_smoke.expectExitCode(1);
-        home_tool_smoke_step.dependOn(&run_home_tool_syntax_smoke.step);
-        const run_home_tool_interop_smoke = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_syntax_smoke.step);
+        const run_home_tool_interop_smoke = b.addRunArtifact(exe);
         run_home_tool_interop_smoke.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_interop_smoke.addArgs(&.{ "run", "interop_entry.ts" });
-        home_tool_smoke_step.dependOn(&run_home_tool_interop_smoke.step);
-        const run_home_tool_mixed_imports = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_interop_smoke.step);
+        const run_home_tool_mixed_imports = b.addRunArtifact(exe);
         run_home_tool_mixed_imports.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_mixed_imports.addArgs(&.{ "run", "mixed_imports_entry.mjs" });
         run_home_tool_mixed_imports.expectStdOutEqual("OK mixed import bindings 42\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_mixed_imports.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_mixed_imports.step);
         inline for (.{
             .{ "node_stream_flow.mjs", "{\"data\":\"AB\",\"finished\":true,\"ended\":true}\n" },
             .{ "node_stream_backpressure.mjs", "{\"accepted\":false,\"trace\":[\"write:a\",\"ack:a\",\"drain\",\"write:b\",\"ack:b\"],\"finished\":true}\n" },
@@ -1721,18 +1676,18 @@ pub fn build(b: *std.Build) void {
             .{ "node_stream_contract.mjs", @embedFile("packages/runtime/test/tool_modules/node_stream_contract.expected.json") },
             .{ "node_stream_errors.mjs", @embedFile("packages/runtime/test/tool_modules/node_stream_errors.expected.json") },
         }) |case| {
-            const run_home_tool_stream = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_stream = b.addRunArtifact(exe);
             run_home_tool_stream.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_home_tool_stream.addArgs(&.{ "run", case[0] });
             run_home_tool_stream.expectStdOutEqual(case[1]);
-            home_tool_smoke_step.dependOn(&run_home_tool_stream.step);
+            home_runtime_smoke_step.dependOn(&run_home_tool_stream.step);
         }
-        const run_home_tool_pending_stream = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_pending_stream = b.addRunArtifact(exe);
         run_home_tool_pending_stream.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_pending_stream.addArgs(&.{ "run", "node_stream_pending.mjs" });
         run_home_tool_pending_stream.expectExitCode(1);
         run_home_tool_pending_stream.expectStdOutEqual("waiting for actual write acknowledgment\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_pending_stream.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_pending_stream.step);
         const compression_tests = b.addTest(.{
             .name = "home-tool-compression-tests",
             .root_module = b.createModule(.{
@@ -1744,18 +1699,18 @@ pub fn build(b: *std.Build) void {
         });
         const compression_step = b.step("home-tool-compression-test", "Verify real bounded native codecs and allocation cleanup");
         compression_step.dependOn(&b.addRunArtifact(compression_tests).step);
-        home_tool_smoke_step.dependOn(compression_step);
+        home_runtime_smoke_step.dependOn(compression_step);
         const raw_deflate_fixture = b.addSystemCommand(&.{"python3"});
         raw_deflate_fixture.addFileArg(b.path("packages/runtime/test/tool_deflate_raw_fixture.py"));
-        raw_deflate_fixture.addArtifactArg(home_tool_exe);
+        raw_deflate_fixture.addArtifactArg(exe);
         raw_deflate_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_deflate_raw.mjs"));
-        home_tool_smoke_step.dependOn(&raw_deflate_fixture.step);
+        home_runtime_smoke_step.dependOn(&raw_deflate_fixture.step);
         b.step("home-tool-deflate-raw-smoke", "Decode actual raw-deflate outputs independently and verify callbacks").dependOn(&raw_deflate_fixture.step);
-        const run_home_tool_gzip = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_gzip = b.addRunArtifact(exe);
         run_home_tool_gzip.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_gzip.addArgs(&.{ "run", "node_gzip_contract.mjs" });
         run_home_tool_gzip.expectStdOutEqual("OK real gzip bytes, independent decoding, validation and pipelines\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_gzip.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_gzip.step);
         const tool_exports_tests = b.addTest(.{
             .name = "home-tool-package-exports-tests",
             .root_module = b.createModule(.{
@@ -1764,72 +1719,72 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
-        home_tool_smoke_step.dependOn(&b.addRunArtifact(tool_exports_tests).step);
-        const run_home_tool_exports = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&b.addRunArtifact(tool_exports_tests).step);
+        const run_home_tool_exports = b.addRunArtifact(exe);
         run_home_tool_exports.setCwd(b.path("packages/runtime/test/tool_modules/package_exports"));
         run_home_tool_exports.addArgs(&.{ "run", "entry.mjs" });
         run_home_tool_exports.expectStdOutEqual("OK actual package exports conditions, patterns and blocked targets\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_exports.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_exports.step);
         for ([_][]const []const u8{
             &.{ "run", "entry.mjs", "prod", "--conditions", "argument-value" },
             &.{ "--conditions", "development", "--conditions=first", "--conditions", "second", "run", "entry.mjs", "dev", "--conditions", "argument-value" },
             &.{ "--conditions=development,first", "run", "entry.mjs", "literal", "--conditions", "argument-value" },
         }, [_][]const u8{ "prod", "dev", "literal" }) |args, mode| {
-            const run_conditions = b.addRunArtifact(home_tool_exe);
+            const run_conditions = b.addRunArtifact(exe);
             run_conditions.setCwd(b.path("packages/runtime/test/tool_modules/custom_conditions"));
             run_conditions.addArgs(args);
             run_conditions.expectStdOutEqual(b.fmt("OK actual custom package conditions {s}\n", .{mode}));
-            home_tool_smoke_step.dependOn(&run_conditions.step);
+            home_runtime_smoke_step.dependOn(&run_conditions.step);
         }
 
         inline for (.{ "require-only", "blocked", "missing-array", "extensionless", "directory" }) |name| {
-            const run_home_tool_export_rejection = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_export_rejection = b.addRunArtifact(exe);
             run_home_tool_export_rejection.setCwd(b.path("packages/runtime/test/tool_modules/package_exports"));
             run_home_tool_export_rejection.addArgs(&.{ "run", "reject-" ++ name ++ ".mjs" });
             run_home_tool_export_rejection.expectExitCode(1);
-            home_tool_smoke_step.dependOn(&run_home_tool_export_rejection.step);
+            home_runtime_smoke_step.dependOn(&run_home_tool_export_rejection.step);
         }
         inline for (.{
             .{ "entry.mjs", "OK actual dynamic import graphs namespaces referrers and failures\n" },
             .{ "unsupported.mjs", "OK unsupported dynamic import forms remain explicit errors\n" },
         }) |case| {
-            const run_home_tool_dynamic_import = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_dynamic_import = b.addRunArtifact(exe);
             run_home_tool_dynamic_import.setCwd(b.path("packages/runtime/test/tool_modules/dynamic_import"));
             run_home_tool_dynamic_import.addArgs(&.{ "run", case[0] });
             run_home_tool_dynamic_import.expectStdOutEqual(case[1]);
-            home_tool_smoke_step.dependOn(&run_home_tool_dynamic_import.step);
+            home_runtime_smoke_step.dependOn(&run_home_tool_dynamic_import.step);
         }
         inline for (.{ "reject-entry.mjs", "pending-entry.mjs" }) |entry| {
-            const run_home_tool_dynamic_rejection = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_dynamic_rejection = b.addRunArtifact(exe);
             run_home_tool_dynamic_rejection.setCwd(b.path("packages/runtime/test/tool_modules/dynamic_import"));
             run_home_tool_dynamic_rejection.addArgs(&.{ "run", entry });
             run_home_tool_dynamic_rejection.expectExitCode(1);
-            home_tool_smoke_step.dependOn(&run_home_tool_dynamic_rejection.step);
+            home_runtime_smoke_step.dependOn(&run_home_tool_dynamic_rejection.step);
         }
-        const run_home_tool_imports_smoke = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_imports_smoke = b.addRunArtifact(exe);
         run_home_tool_imports_smoke.setCwd(b.path("packages/runtime/test/tool_modules/package_imports"));
         run_home_tool_imports_smoke.addArgs(&.{ "run", "entry.cjs" });
-        home_tool_smoke_step.dependOn(&run_home_tool_imports_smoke.step);
-        const run_home_tool_eval_exit = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_imports_smoke.step);
+        const run_home_tool_eval_exit = b.addRunArtifact(exe);
         run_home_tool_eval_exit.addArgs(&.{ "eval", "process.exitCode = 23;" });
         run_home_tool_eval_exit.expectExitCode(23);
-        home_tool_smoke_step.dependOn(&run_home_tool_eval_exit.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_eval_exit.step);
         inline for (.{
             .{ "Promise.resolve().then(function() { process.exitCode = 19; });", 19 },
             .{ "process.nextTick(function() { process.exitCode = 17; });", 17 },
         }) |case| {
-            const run_home_tool_deferred_exit = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_deferred_exit = b.addRunArtifact(exe);
             run_home_tool_deferred_exit.addArgs(&.{ "eval", case[0] });
             run_home_tool_deferred_exit.expectExitCode(case[1]);
-            home_tool_smoke_step.dependOn(&run_home_tool_deferred_exit.step);
+            home_runtime_smoke_step.dependOn(&run_home_tool_deferred_exit.step);
         }
         inline for (.{ .{ "23", 23 }, .{ "-1", 255 }, .{ "256", 0 }, .{ "257", 1 } }) |case| {
-            const run_home_tool_exit = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_exit = b.addRunArtifact(exe);
             run_home_tool_exit.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_home_tool_exit.addArgs(&.{ "run", "natural_exit.cjs", case[0] });
             run_home_tool_exit.expectExitCode(case[1]);
             run_home_tool_exit.expectStdOutEqual("OK home-tool natural exit\n");
-            home_tool_smoke_step.dependOn(&run_home_tool_exit.step);
+            home_runtime_smoke_step.dependOn(&run_home_tool_exit.step);
         }
         inline for (.{
             .{ "error", 1, "exit 1\n" },
@@ -1842,368 +1797,368 @@ pub fn build(b: *std.Build) void {
             .{ "exit-throw", 1, "exit 1\n" },
             .{ "invalid", 0, "TypeError ERR_INVALID_ARG_TYPE\n" },
         }) |case| {
-            const run_home_tool_tick = b.addRunArtifact(home_tool_exe);
+            const run_home_tool_tick = b.addRunArtifact(exe);
             run_home_tool_tick.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_home_tool_tick.addArgs(&.{ "run", "next_tick_failure.cjs", case[0] });
             run_home_tool_tick.expectExitCode(case[1]);
             run_home_tool_tick.expectStdOutEqual(case[2]);
-            home_tool_smoke_step.dependOn(&run_home_tool_tick.step);
+            home_runtime_smoke_step.dependOn(&run_home_tool_tick.step);
         }
-        const run_home_tool_exit_listener = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_exit_listener = b.addRunArtifact(exe);
         run_home_tool_exit_listener.addArgs(&.{ "eval", "process.exitCode = 5; process.on('exit', function(code) { if (code !== 5) throw new Error('wrong exit event code'); process.exitCode = 7; console.log('OK exit listener'); });" });
         run_home_tool_exit_listener.expectExitCode(7);
         run_home_tool_exit_listener.expectStdOutEqual("OK exit listener\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_exit_listener.step);
-        const run_home_tool_exit_throw = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_exit_listener.step);
+        const run_home_tool_exit_throw = b.addRunArtifact(exe);
         run_home_tool_exit_throw.addArgs(&.{ "eval", "process.on('exit', function() { throw new Error('exit listener witness'); });" });
         run_home_tool_exit_throw.expectExitCode(1);
-        home_tool_smoke_step.dependOn(&run_home_tool_exit_throw.step);
-        const run_home_tool_process_module = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_exit_throw.step);
+        const run_home_tool_process_module = b.addRunArtifact(exe);
         run_home_tool_process_module.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_process_module.addArgs(&.{ "run", "node_process_entry.mjs" });
         run_home_tool_process_module.expectStdOutEqual("OK home-tool process module identity\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_process_module.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_process_module.step);
         const chdir_fixture = b.addSystemCommand(&.{"python3"});
         chdir_fixture.addFileArg(b.path("packages/runtime/test/tool_chdir_fixture.py"));
-        chdir_fixture.addArtifactArg(home_tool_exe);
+        chdir_fixture.addArtifactArg(exe);
         chdir_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_process_chdir.mjs"));
         chdir_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_process_chdir_profile.mjs"));
-        home_tool_smoke_step.dependOn(&chdir_fixture.step);
+        home_runtime_smoke_step.dependOn(&chdir_fixture.step);
         b.step("home-tool-chdir-smoke", "Verify real process cwd, child inheritance and anchored modules").dependOn(&chdir_fixture.step);
         const os_abi_fixture = b.addSystemCommand(&.{"python3"});
         os_abi_fixture.addFileArg(b.path("packages/runtime/test/tool_os_abi_fixture.py"));
-        os_abi_fixture.addArtifactArg(home_tool_exe);
+        os_abi_fixture.addArtifactArg(exe);
         os_abi_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_os_abi.mjs"));
-        home_tool_smoke_step.dependOn(&os_abi_fixture.step);
+        home_runtime_smoke_step.dependOn(&os_abi_fixture.step);
         b.step("home-tool-os-abi-smoke", "Verify real compiled architecture and endianness against the executable header").dependOn(&os_abi_fixture.step);
         const kernel_release_fixture = b.addSystemCommand(&.{"python3"});
         kernel_release_fixture.addFileArg(b.path("packages/runtime/test/tool_os_release_fixture.py"));
-        kernel_release_fixture.addArtifactArg(home_tool_exe);
+        kernel_release_fixture.addArtifactArg(exe);
         kernel_release_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/os_release.cjs"));
-        home_tool_smoke_step.dependOn(&kernel_release_fixture.step);
+        home_runtime_smoke_step.dependOn(&kernel_release_fixture.step);
         b.step("home-tool-kernel-release-smoke", "Verify actual uname release and OS module/primitive identity").dependOn(&kernel_release_fixture.step);
         const user_info_fixture = b.addSystemCommand(&.{"python3"});
         user_info_fixture.addFileArg(b.path("packages/runtime/test/tool_os_user_info_fixture.py"));
-        user_info_fixture.addArtifactArg(home_tool_exe);
+        user_info_fixture.addArtifactArg(exe);
         user_info_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/os_user_info.cjs"));
-        home_tool_smoke_step.dependOn(&user_info_fixture.step);
+        home_runtime_smoke_step.dependOn(&user_info_fixture.step);
         b.step("home-tool-user-info-smoke", "Verify native effective-account IDs and encoded bytes against Python pwd").dependOn(&user_info_fixture.step);
-        const run_home_tool_os = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_os = b.addRunArtifact(exe);
         run_home_tool_os.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_os.addArgs(&.{ "run", "node_os_entry.mjs" });
         run_home_tool_os.expectStdOutEqual("OK home-tool POSIX home directory\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_os.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_os.step);
         for ([_][2][]const u8{
             .{ "entry.mjs", "OK home-tool inherited tsconfig paths\n" },
             .{ "nested/entry.cjs", "OK home-tool nearest tsconfig paths\n" },
             .{ "baseurl/entry.mjs", "OK home-tool tsconfig baseUrl anchor\n" },
             .{ "arrays/entry.mjs", "OK home-tool inherited tsconfig paths\n" },
         }) |case| {
-            const positive = b.addRunArtifact(home_tool_exe);
+            const positive = b.addRunArtifact(exe);
             positive.setCwd(b.path("packages/runtime/test/tool_modules/tsconfig_paths"));
             positive.addArgs(&.{ "run", case[0] });
             positive.expectStdOutEqual(case[1]);
-            home_tool_smoke_step.dependOn(&positive.step);
+            home_runtime_smoke_step.dependOn(&positive.step);
         }
         for ([_][]const u8{ "cycle/entry.cjs", "malformed/entry.cjs", "missing/entry.cjs", "declaration/entry.cjs", "invalid-options/entry.cjs" }) |case| {
-            const negative = b.addRunArtifact(home_tool_exe);
+            const negative = b.addRunArtifact(exe);
             negative.setCwd(b.path("packages/runtime/test/tool_modules/tsconfig_paths"));
             negative.addArgs(&.{ "run", case });
             negative.expectExitCode(1);
             negative.expectStdOutEqual("");
-            home_tool_smoke_step.dependOn(&negative.step);
+            home_runtime_smoke_step.dependOn(&negative.step);
         }
-        const run_home_tool_events = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_events = b.addRunArtifact(exe);
         run_home_tool_events.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_events.addArgs(&.{ "run", "node_events_entry.cjs" });
         run_home_tool_events.expectStdOutEqual(@embedFile("packages/runtime/test/tool_modules/node_events.expected.json"));
-        home_tool_smoke_step.dependOn(&run_home_tool_events.step);
-        const run_home_tool_events_esm = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_events.step);
+        const run_home_tool_events_esm = b.addRunArtifact(exe);
         run_home_tool_events_esm.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_events_esm.addArgs(&.{ "run", "node_events_esm.mjs" });
         run_home_tool_events_esm.expectStdOutEqual("OK home-tool ESM EventEmitter identity\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_events_esm.step);
-        const run_home_tool_tty = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_events_esm.step);
+        const run_home_tool_tty = b.addRunArtifact(exe);
         run_home_tool_tty.setStdIn(.{ .bytes = "" });
         run_home_tool_tty.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_tty.addArgs(&.{ "run", "node_tty_entry.mjs", "pipe" });
         run_home_tool_tty.expectStdOutEqual("{\"descriptors\":[false,false,false],\"invalid\":[false,false,false,false,false,false,false,false,false,false,false,false,false]}\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_tty.step);
-        const run_home_tool_buffer = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_tty.step);
+        const run_home_tool_buffer = b.addRunArtifact(exe);
         run_home_tool_buffer.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_buffer.addArgs(&.{ "run", "node_buffer_entry.cjs" });
         run_home_tool_buffer.expectStdOutEqual(@embedFile("packages/runtime/test/tool_modules/node_buffer.expected.json"));
-        home_tool_smoke_step.dependOn(&run_home_tool_buffer.step);
-        const run_home_tool_buffer_esm = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_buffer.step);
+        const run_home_tool_buffer_esm = b.addRunArtifact(exe);
         run_home_tool_buffer_esm.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_buffer_esm.addArgs(&.{ "run", "node_buffer_esm.mjs" });
         run_home_tool_buffer_esm.expectStdOutEqual("OK home-tool ESM Buffer identity\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_buffer_esm.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_buffer_esm.step);
         const buffer_unsafe_fixture = b.addSystemCommand(&.{"python3"});
         buffer_unsafe_fixture.addFileArg(b.path("packages/runtime/test/tool_buffer_unsafe_fixture.py"));
-        buffer_unsafe_fixture.addArtifactArg(home_tool_exe);
+        buffer_unsafe_fixture.addArtifactArg(exe);
         buffer_unsafe_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_buffer_unsafe.mjs"));
-        home_tool_smoke_step.dependOn(&buffer_unsafe_fixture.step);
+        home_runtime_smoke_step.dependOn(&buffer_unsafe_fixture.step);
         b.step("home-tool-buffer-unsafe-smoke", "Verify genuine managed Buffer allocations and physical binary bytes").dependOn(&buffer_unsafe_fixture.step);
         const buffer_writes_fixture = b.addSystemCommand(&.{"python3"});
         buffer_writes_fixture.addFileArg(b.path("packages/runtime/test/tool_buffer_writes_fixture.py"));
-        buffer_writes_fixture.addArtifactArg(home_tool_exe);
+        buffer_writes_fixture.addArtifactArg(exe);
         buffer_writes_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_buffer_writes.mjs"));
-        home_tool_smoke_step.dependOn(&buffer_writes_fixture.step);
+        home_runtime_smoke_step.dependOn(&buffer_writes_fixture.step);
         b.step("home-tool-buffer-writes-smoke", "Verify real fixed-width integer byte writes and native file encodings").dependOn(&buffer_writes_fixture.step);
         const buffer_copy_fixture = b.addSystemCommand(&.{"python3"});
         buffer_copy_fixture.addFileArg(b.path("packages/runtime/test/tool_buffer_copy_fixture.py"));
-        buffer_copy_fixture.addArtifactArg(home_tool_exe);
+        buffer_copy_fixture.addArtifactArg(exe);
         buffer_copy_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_buffer_copy.mjs"));
-        home_tool_smoke_step.dependOn(&buffer_copy_fixture.step);
+        home_runtime_smoke_step.dependOn(&buffer_copy_fixture.step);
         b.step("home-tool-buffer-copy-smoke", "Verify real overlapping byte copies and independent physical output").dependOn(&buffer_copy_fixture.step);
         const shared_copy_fixture = b.addSystemCommand(&.{"python3"});
         shared_copy_fixture.addFileArg(b.path("packages/runtime/test/tool_buffer_copy_fixture.py"));
-        shared_copy_fixture.addArtifactArg(home_tool_exe);
+        shared_copy_fixture.addArtifactArg(exe);
         shared_copy_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_buffer_copy.mjs"));
         shared_copy_fixture.addArg("--shared");
         const shared_copy_step = b.step("home-tool-buffer-copy-shared-smoke", "Require actual SharedArrayBuffer alias-copy capability");
         shared_copy_step.dependOn(&shared_copy_fixture.step);
         // The selected zig-js profile supports shared buffers. Requesting this
         // explicit capability on JSC still fails, rather than inventing it.
-        if (tool_use_zig_js) home_tool_smoke_step.dependOn(shared_copy_step);
+        if (tool_use_zig_js) home_runtime_smoke_step.dependOn(shared_copy_step);
         const immediate_fixture = b.addSystemCommand(&.{"python3"});
         immediate_fixture.addFileArg(b.path("packages/runtime/test/tool_immediates_fixture.py"));
-        immediate_fixture.addArtifactArg(home_tool_exe);
+        immediate_fixture.addArtifactArg(exe);
         immediate_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_immediates.mjs"));
-        home_tool_smoke_step.dependOn(&immediate_fixture.step);
+        home_runtime_smoke_step.dependOn(&immediate_fixture.step);
         b.step("home-tool-immediates-smoke", "Verify real owned check-phase batches, refs and failures").dependOn(&immediate_fixture.step);
-        const run_home_tool_crypto = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_crypto = b.addRunArtifact(exe);
         run_home_tool_crypto.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_crypto.addArgs(&.{ "run", "node_crypto_entry.cjs" });
         run_home_tool_crypto.expectStdOutEqual(@embedFile("packages/runtime/test/tool_modules/node_crypto.expected.json"));
-        home_tool_smoke_step.dependOn(&run_home_tool_crypto.step);
-        const run_home_tool_crypto_esm = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_crypto.step);
+        const run_home_tool_crypto_esm = b.addRunArtifact(exe);
         run_home_tool_crypto_esm.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_crypto_esm.addArgs(&.{ "run", "node_crypto_esm.mjs" });
         run_home_tool_crypto_esm.expectStdOutEqual("OK home-tool ESM OS entropy\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_crypto_esm.step);
-        const run_home_tool_readline = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_crypto_esm.step);
+        const run_home_tool_readline = b.addRunArtifact(exe);
         run_home_tool_readline.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_readline.addArgs(&.{ "run", "node_readline_entry.cjs" });
         run_home_tool_readline.expectStdOutEqual(@embedFile("packages/runtime/test/tool_modules/node_readline.expected.json"));
-        home_tool_smoke_step.dependOn(&run_home_tool_readline.step);
-        const run_home_tool_readline_esm = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_readline.step);
+        const run_home_tool_readline_esm = b.addRunArtifact(exe);
         run_home_tool_readline_esm.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_readline_esm.addArgs(&.{ "run", "node_readline_esm.mjs" });
         run_home_tool_readline_esm.expectStdOutEqual("\x1b[1G\x1b[1D\x1b[2B\x1b[2K\x1b[0J");
-        home_tool_smoke_step.dependOn(&run_home_tool_readline_esm.step);
-        const run_home_tool_util = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_readline_esm.step);
+        const run_home_tool_util = b.addRunArtifact(exe);
         run_home_tool_util.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_util.addArgs(&.{ "run", "node_util_entry.cjs" });
         run_home_tool_util.expectStdOutEqual(@embedFile("packages/runtime/test/tool_modules/node_util.expected.json"));
-        home_tool_smoke_step.dependOn(&run_home_tool_util.step);
-        const run_home_tool_util_esm = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_util.step);
+        const run_home_tool_util_esm = b.addRunArtifact(exe);
         run_home_tool_util_esm.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_util_esm.addArgs(&.{ "run", "node_util_esm.mjs" });
         run_home_tool_util_esm.expectStdOutEqual("OK home-tool ESM VT controls\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_util_esm.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_util_esm.step);
         const util_inherits_fixture = b.addSystemCommand(&.{"python3"});
         util_inherits_fixture.addFileArg(b.path("packages/runtime/test/tool_util_inherits_fixture.py"));
-        util_inherits_fixture.addArtifactArg(home_tool_exe);
+        util_inherits_fixture.addArtifactArg(exe);
         util_inherits_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_util_inherits.mjs"));
-        home_tool_smoke_step.dependOn(&util_inherits_fixture.step);
+        home_runtime_smoke_step.dependOn(&util_inherits_fixture.step);
         b.step("home-tool-util-inherits-smoke", "Verify genuine legacy prototype inheritance and descriptor ordering").dependOn(&util_inherits_fixture.step);
         const parse_args_fixture = b.addSystemCommand(&.{"python3"});
         parse_args_fixture.addFileArg(b.path("packages/runtime/test/tool_parse_args_fixture.py"));
-        parse_args_fixture.addArtifactArg(home_tool_exe);
+        parse_args_fixture.addArtifactArg(exe);
         parse_args_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/util_parse_args.cjs"));
-        home_tool_smoke_step.dependOn(&parse_args_fixture.step);
+        home_runtime_smoke_step.dependOn(&parse_args_fixture.step);
         b.step("home-tool-parse-args-smoke", "Verify real Node-oracle argv parsing, tokens, validation and module identity").dependOn(&parse_args_fixture.step);
-        const run_home_tool_fs = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_fs = b.addRunArtifact(exe);
         run_home_tool_fs.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_fs.addArgs(&.{ "run", "node_fs_entry.cjs" });
         run_home_tool_fs.expectStdOutEqual("OK home-tool node:fs UTF-8 reads\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_fs.step);
-        const run_home_tool_fs_promises = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_fs.step);
+        const run_home_tool_fs_promises = b.addRunArtifact(exe);
         run_home_tool_fs_promises.addArgs(&.{ "run", "packages/runtime/test/tool_modules/node_fs_promises_entry.mjs" });
         run_home_tool_fs_promises.expectStdOutEqual("OK home-tool native filesystem promises\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_fs_promises.step);
-        const run_home_tool_rename = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_fs_promises.step);
+        const run_home_tool_rename = b.addRunArtifact(exe);
         run_home_tool_rename.addArgs(&.{ "run", "packages/runtime/test/tool_modules/node_fs_rename.mjs" });
         run_home_tool_rename.expectStdOutEqual("OK native promised file and directory renames\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_rename.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_rename.step);
         b.step("home-tool-rename-smoke", "Verify actual file and directory moves and failures").dependOn(&run_home_tool_rename.step);
-        const run_fs_write_file = b.addRunArtifact(home_tool_exe);
+        const run_fs_write_file = b.addRunArtifact(exe);
         run_fs_write_file.addArgs(&.{ "run", "packages/runtime/test/tool_modules/fs_write_file.mjs" });
         run_fs_write_file.expectStdOutEqual("OK actual file writes, UTF-8, 11 typed ranges, DataView, truncation and rejections\n");
-        home_tool_smoke_step.dependOn(&run_fs_write_file.step);
-        const run_fs_write_file_limits = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_fs_write_file.step);
+        const run_fs_write_file_limits = b.addRunArtifact(exe);
         run_fs_write_file_limits.addArgs(&.{ "run", "packages/runtime/test/tool_modules/fs_write_file_limits.mjs" });
         run_fs_write_file_limits.expectStdOutEqual("OK unsupported file-write options are refused before writing\n");
-        home_tool_smoke_step.dependOn(&run_fs_write_file_limits.step);
-        const run_home_tool_create_require = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_fs_write_file_limits.step);
+        const run_home_tool_create_require = b.addRunArtifact(exe);
         run_home_tool_create_require.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_create_require.addArgs(&.{ "run", "node_module_entry.cjs" });
         run_home_tool_create_require.expectStdOutEqual("OK home-tool anchored createRequire\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_create_require.step);
-        const run_home_tool_module_constructor = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_create_require.step);
+        const run_home_tool_module_constructor = b.addRunArtifact(exe);
         run_home_tool_module_constructor.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_module_constructor.addArgs(&.{ "run", "node_module_constructor.mjs" });
         // Print the actual inventory instead of capturing a synthetic result.
-        home_tool_smoke_step.dependOn(&run_home_tool_module_constructor.step);
-        const run_home_tool_dotted_filenames = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_module_constructor.step);
+        const run_home_tool_dotted_filenames = b.addRunArtifact(exe);
         run_home_tool_dotted_filenames.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_dotted_filenames.addArgs(&.{ "run", "cjs_dotted_filenames.mjs" });
-        home_tool_smoke_step.dependOn(&run_home_tool_dotted_filenames.step);
-        const run_home_tool_dot_directories = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_dotted_filenames.step);
+        const run_home_tool_dot_directories = b.addRunArtifact(exe);
         run_home_tool_dot_directories.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_dot_directories.addArgs(&.{ "run", "cjs_dot_directories/bin/check.cjs" });
         run_home_tool_dot_directories.expectStdOutEqual("OK CommonJS dot directories, main, index, resolve, cache and createRequire\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_dot_directories.step);
-        const run_home_tool_assertions = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_dot_directories.step);
+        const run_home_tool_assertions = b.addRunArtifact(exe);
         run_home_tool_assertions.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_assertions.addArgs(&.{ "run", "assert_core.mjs" });
         run_home_tool_assertions.expectStdOutEqual("OK core assertions 678 actual truthiness, SameValue, negative, error and argument checks\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_assertions.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_assertions.step);
         const strict_assert_fixture = b.addSystemCommand(&.{"python3"});
         strict_assert_fixture.addFileArg(b.path("packages/runtime/test/tool_assert_strict_fixture.py"));
-        strict_assert_fixture.addArtifactArg(home_tool_exe);
+        strict_assert_fixture.addArtifactArg(exe);
         strict_assert_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/assert_strict.mjs"));
-        home_tool_smoke_step.dependOn(&strict_assert_fixture.step);
+        home_runtime_smoke_step.dependOn(&strict_assert_fixture.step);
         b.step("home-tool-assert-strict-smoke", "Verify real strict callable namespaces and negative assertions").dependOn(&strict_assert_fixture.step);
         const v8_fixture = b.addSystemCommand(&.{"python3"});
         v8_fixture.addFileArg(b.path("packages/runtime/test/tool_v8_fixture.py"));
-        v8_fixture.addArtifactArg(home_tool_exe);
+        v8_fixture.addArtifactArg(exe);
         v8_fixture.addDirectoryArg(b.path("packages/runtime/test/tool_modules"));
         v8_fixture.addArg(if (std.mem.eql(u8, tool_js_engine, "zig-js")) "zig-js" else "jsc");
-        home_tool_smoke_step.dependOn(&v8_fixture.step);
+        home_runtime_smoke_step.dependOn(&v8_fixture.step);
         b.step("home-tool-v8-smoke", "Verify real binary serialization and explicit provider limits").dependOn(&v8_fixture.step);
         const base64_fixture = b.addSystemCommand(&.{"python3"});
         base64_fixture.addFileArg(b.path("packages/runtime/test/tool_buffer_base64_fixture.py"));
-        base64_fixture.addArtifactArg(home_tool_exe);
+        base64_fixture.addArtifactArg(exe);
         base64_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_buffer_base64.mjs"));
-        home_tool_smoke_step.dependOn(&base64_fixture.step);
+        home_runtime_smoke_step.dependOn(&base64_fixture.step);
         b.step("home-tool-buffer-base64-smoke", "Verify actual base64 bytes and Node decoding oracles").dependOn(&base64_fixture.step);
         const exec_diagnostics_fixture = b.addSystemCommand(&.{"python3"});
         exec_diagnostics_fixture.addFileArg(b.path("packages/runtime/test/tool_exec_diagnostics_fixture.py"));
-        exec_diagnostics_fixture.addArtifactArg(home_tool_exe);
+        exec_diagnostics_fixture.addArtifactArg(exe);
         exec_diagnostics_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/exec_diagnostics.cjs"));
-        home_tool_smoke_step.dependOn(&exec_diagnostics_fixture.step);
+        home_runtime_smoke_step.dependOn(&exec_diagnostics_fixture.step);
         b.step("home-tool-exec-diagnostics-smoke", "Verify real captured command failures retain Node diagnostics and raw data").dependOn(&exec_diagnostics_fixture.step);
         const console_assert_fixture = b.addSystemCommand(&.{"python3"});
         console_assert_fixture.addFileArg(b.path("packages/runtime/test/tool_console_assert_fixture.py"));
-        console_assert_fixture.addArtifactArg(home_tool_exe);
+        console_assert_fixture.addArtifactArg(exe);
         console_assert_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/console_assert.cjs"));
         console_assert_fixture.addArg("--home-profile");
-        home_tool_smoke_step.dependOn(&console_assert_fixture.step);
+        home_runtime_smoke_step.dependOn(&console_assert_fixture.step);
         b.step("home-tool-console-assert-smoke", "Verify real console assertion stderr bytes and conditional dispatch against Node").dependOn(&console_assert_fixture.step);
         const native_constants_fixture = b.addSystemCommand(&.{"python3"});
         native_constants_fixture.addFileArg(b.path("packages/runtime/test/tool_native_constants_fixture.py"));
-        native_constants_fixture.addArtifactArg(home_tool_exe);
+        native_constants_fixture.addArtifactArg(exe);
         native_constants_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/native_constants.mjs"));
         native_constants_fixture.addArg("--home-profile");
-        home_tool_smoke_step.dependOn(&native_constants_fixture.step);
+        home_runtime_smoke_step.dependOn(&native_constants_fixture.step);
         b.step("home-tool-native-constants-smoke", "Verify target errno and filesystem constants against physical OS operations").dependOn(&native_constants_fixture.step);
         const fs_mutations_fixture = b.addSystemCommand(&.{"python3"});
         fs_mutations_fixture.addFileArg(b.path("packages/runtime/test/tool_fs_mutations_fixture.py"));
-        fs_mutations_fixture.addArtifactArg(home_tool_exe);
+        fs_mutations_fixture.addArtifactArg(exe);
         fs_mutations_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/fs_callback_mutations.mjs"));
         fs_mutations_fixture.addArg("--home-profile");
-        home_tool_smoke_step.dependOn(&fs_mutations_fixture.step);
+        home_runtime_smoke_step.dependOn(&fs_mutations_fixture.step);
         b.step("home-tool-fs-mutations-smoke", "Verify callback filesystem bytes, inode identity, errors and task liveness").dependOn(&fs_mutations_fixture.step);
         const tty_stream_fixture = b.addSystemCommand(&.{"python3"});
         tty_stream_fixture.addFileArg(b.path("packages/runtime/test/tool_tty_stream_fixture.py"));
-        tty_stream_fixture.addArtifactArg(home_tool_exe);
+        tty_stream_fixture.addArtifactArg(exe);
         tty_stream_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_tty_stream.mjs"));
         tty_stream_fixture.addArg("--home-profile");
-        home_tool_smoke_step.dependOn(&tty_stream_fixture.step);
+        home_runtime_smoke_step.dependOn(&tty_stream_fixture.step);
         b.step("home-tool-tty-stream-smoke", "Verify native PTY output, window sizes and terminal color oracles").dependOn(&tty_stream_fixture.step);
         const string_decoder_fixture = b.addSystemCommand(&.{"python3"});
         string_decoder_fixture.addFileArg(b.path("packages/runtime/test/tool_string_decoder_fixture.py"));
-        string_decoder_fixture.addArtifactArg(home_tool_exe);
+        string_decoder_fixture.addArtifactArg(exe);
         string_decoder_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/node_string_decoder.mjs"));
-        home_tool_smoke_step.dependOn(&string_decoder_fixture.step);
+        home_runtime_smoke_step.dependOn(&string_decoder_fixture.step);
         b.step("home-tool-string-decoder-smoke", "Verify incremental byte decoding against Node and physical UTF-8 oracles").dependOn(&string_decoder_fixture.step);
         const callback_reads_fixture = b.addSystemCommand(&.{"python3"});
         callback_reads_fixture.addFileArg(b.path("packages/runtime/test/tool_fs_callback_reads_fixture.py"));
-        callback_reads_fixture.addArtifactArg(home_tool_exe);
+        callback_reads_fixture.addArtifactArg(exe);
         callback_reads_fixture.addDirectoryArg(b.path("packages/runtime/test/tool_modules"));
-        home_tool_smoke_step.dependOn(&callback_reads_fixture.step);
+        home_runtime_smoke_step.dependOn(&callback_reads_fixture.step);
         b.step("home-tool-fs-callback-reads-smoke", "Verify native callback reads, physical bytes and fatal policy").dependOn(&callback_reads_fixture.step);
         const win32_path_fixture = b.addSystemCommand(&.{"python3"});
         win32_path_fixture.addFileArg(b.path("packages/runtime/test/tool_win32_path_fixture.py"));
-        win32_path_fixture.addArtifactArg(home_tool_exe);
+        win32_path_fixture.addArtifactArg(exe);
         win32_path_fixture.addDirectoryArg(b.path("packages/runtime/test/tool_modules"));
-        home_tool_smoke_step.dependOn(&win32_path_fixture.step);
+        home_runtime_smoke_step.dependOn(&win32_path_fixture.step);
         b.step("home-tool-path-win32-smoke", "Verify lexical Windows normalization against the pinned Node oracle").dependOn(&win32_path_fixture.step);
         const function_mocks_fixture = b.addSystemCommand(&.{"python3"});
         function_mocks_fixture.addFileArg(b.path("packages/runtime/test/tool_function_mocks_fixture.py"));
-        function_mocks_fixture.addArtifactArg(home_tool_exe);
+        function_mocks_fixture.addArtifactArg(exe);
         function_mocks_fixture.addDirectoryArg(b.path("packages/runtime/test/tool_modules"));
-        home_tool_smoke_step.dependOn(&function_mocks_fixture.step);
+        home_runtime_smoke_step.dependOn(&function_mocks_fixture.step);
         b.step("home-tool-function-mocks-smoke", "Verify real function call traces and method spy restoration").dependOn(&function_mocks_fixture.step);
-        const arrow_heads_fixture = b.addRunArtifact(home_tool_exe);
+        const arrow_heads_fixture = b.addRunArtifact(exe);
         arrow_heads_fixture.addArg("run");
         arrow_heads_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/arrow_object_heads.mts"));
         arrow_heads_fixture.expectStdOutEqual("ARROW OBJECT HEAD 20 CHECKS OK\nTYPED ARROW OBJECT HEAD 4 CHECKS OK\n");
-        home_tool_smoke_step.dependOn(&arrow_heads_fixture.step);
+        home_runtime_smoke_step.dependOn(&arrow_heads_fixture.step);
         b.step("home-tool-arrow-head-smoke", "Execute object-leading arrow bodies after JS and TypeScript emission").dependOn(&arrow_heads_fixture.step);
-        const conditional_arms_fixture = b.addRunArtifact(home_tool_exe);
+        const conditional_arms_fixture = b.addRunArtifact(exe);
         conditional_arms_fixture.addArg("run");
         conditional_arms_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/conditional_arms.mts"));
         conditional_arms_fixture.expectStdOutEqual("CONDITIONAL ARM 18 CHECKS OK\nTYPED CONDITIONAL ARROW 4 CHECKS OK\n");
-        home_tool_smoke_step.dependOn(&conditional_arms_fixture.step);
+        home_runtime_smoke_step.dependOn(&conditional_arms_fixture.step);
         b.step("home-tool-conditional-arms-smoke", "Execute ternary expressions and typed arrows without borrowing later blocks").dependOn(&conditional_arms_fixture.step);
-        const compact_types_fixture = b.addRunArtifact(home_tool_exe);
+        const compact_types_fixture = b.addRunArtifact(exe);
         compact_types_fixture.addArg("run");
         compact_types_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/compact_type_closers.mts"));
         compact_types_fixture.expectStdOutEqual("COMPACT TYPE CLOSER 12 CHECKS OK\n");
-        home_tool_smoke_step.dependOn(&compact_types_fixture.step);
+        home_runtime_smoke_step.dependOn(&compact_types_fixture.step);
         b.step("home-tool-compact-types-smoke", "Execute compact generic return arrows and preserve assignments and shifts").dependOn(&compact_types_fixture.step);
         const vm_step = b.step("home-tool-vm-smoke", "Verify actual global Scripts and explicit VM capability refusals");
         inline for (.{ .{ "vm_script.mjs", "VM SCRIPT 20 CHECKS OK\n" }, .{ "vm_refusals.mjs", "VM REFUSAL 12 CHECKS OK\n" } }) |fixture| {
-            const run_vm = b.addRunArtifact(home_tool_exe);
+            const run_vm = b.addRunArtifact(exe);
             run_vm.addArg("run");
             run_vm.addFileArg(b.path("packages/runtime/test/tool_modules/" ++ fixture[0]));
             run_vm.expectStdOutEqual(fixture[1]);
-            home_tool_smoke_step.dependOn(&run_vm.step);
+            home_runtime_smoke_step.dependOn(&run_vm.step);
             vm_step.dependOn(&run_vm.step);
         }
         const net_fixture = b.addSystemCommand(&.{"python3"});
         net_fixture.addFileArg(b.path("packages/runtime/test/tool_net_fixture.py"));
-        net_fixture.addArtifactArg(home_tool_exe);
+        net_fixture.addArtifactArg(exe);
         net_fixture.addDirectoryArg(b.path("packages/runtime/test/tool_modules"));
-        home_tool_smoke_step.dependOn(&net_fixture.step);
+        home_runtime_smoke_step.dependOn(&net_fixture.step);
         b.step("home-tool-net-addresses-smoke", "Verify numeric IP and BlockList operations against independent address oracles").dependOn(&net_fixture.step);
-        const run_home_tool_assertion_failure = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_assertion_failure = b.addRunArtifact(exe);
         run_home_tool_assertion_failure.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_assertion_failure.addArgs(&.{ "run", "assert_failure.cjs" });
         run_home_tool_assertion_failure.expectExitCode(1);
-        home_tool_smoke_step.dependOn(&run_home_tool_assertion_failure.step);
-        const run_home_tool_tmpdir = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_assertion_failure.step);
+        const run_home_tool_tmpdir = b.addRunArtifact(exe);
         run_home_tool_tmpdir.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_tmpdir.addArgs(&.{ "run", "os_tmpdir.mjs" });
         run_home_tool_tmpdir.expectStdOutEqual("OK POSIX os.tmpdir 14 environment, precedence, lexical and repeated-call cases\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_tmpdir.step);
-        const run_home_tool_constants = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_tmpdir.step);
+        const run_home_tool_constants = b.addRunArtifact(exe);
         run_home_tool_constants.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_constants.addArgs(&.{ "run", "fs_constants.mjs" });
         run_home_tool_constants.expectStdOutEqual("OK native POSIX filesystem constants, aliases, descriptors, platform flags and actual metadata\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_constants.step);
-        const run_home_tool_global_alias = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_constants.step);
+        const run_home_tool_global_alias = b.addRunArtifact(exe);
         run_home_tool_global_alias.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_global_alias.addArgs(&.{ "run", "node_global.cjs" });
         run_home_tool_global_alias.expectStdOutEqual("OK actual Node global alias, descriptor, shared mutations, eval and deletion\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_global_alias.step);
-        const run_home_tool_path_url = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_global_alias.step);
+        const run_home_tool_path_url = b.addRunArtifact(exe);
         run_home_tool_path_url.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_path_url.addArgs(&.{ "run", "node_path_url_entry.cjs" });
         run_home_tool_path_url.expectStdOutEqual("OK home-tool POSIX path and file URL operations\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_path_url.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_path_url.step);
         const file_url_step = b.step("home-tool-file-url-smoke", "Verify actual provider-backed POSIX file URLs and explicit unsupported options");
-        const run_file_url_fs = b.addRunArtifact(home_tool_exe);
+        const run_file_url_fs = b.addRunArtifact(exe);
         run_file_url_fs.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_file_url_fs.addArgs(&.{ "run", "node_file_url_fs.mjs" });
         // The script checks its inventory and throws on any failed operation.
         // Inherit stdout so CI retains the actual executed check count.
         file_url_step.dependOn(&run_file_url_fs.step);
-        const run_module_url = b.addRunArtifact(home_tool_exe);
+        const run_module_url = b.addRunArtifact(exe);
         run_module_url.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_module_url.addArgs(&.{ "run", "node_module_url.mjs" });
         file_url_step.dependOn(&run_module_url.step);
@@ -2211,66 +2166,65 @@ pub fn build(b: *std.Build) void {
             .{ "node_path_to_url.mjs", "OK Home provider-backed POSIX file URLs: 282 paths, 9 invalid paths, 6 relative paths, 3 runtime surrogate controls and retained constructor\n" },
             .{ "node_path_to_url_profile.mjs", "OK Home file URL options remain explicitly unsupported\n" },
         }) |case| {
-            const run_file_url = b.addRunArtifact(home_tool_exe);
+            const run_file_url = b.addRunArtifact(exe);
             run_file_url.setCwd(b.path("packages/runtime/test/tool_modules"));
             run_file_url.addArgs(&.{ "run", case[0] });
             run_file_url.expectStdOutEqual(case[1]);
             file_url_step.dependOn(&run_file_url.step);
         }
 
-        const run_home_tool_path_parse = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_path_parse = b.addRunArtifact(exe);
         run_home_tool_path_parse.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_path_parse.addArgs(&.{ "run", "path_parse.mjs" });
         run_home_tool_path_parse.expectStdOutEqual("OK POSIX path.parse lexical roots, directories, extensions, unicode and validation\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_path_parse.step);
-        const run_home_tool_path_relative = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_path_parse.step);
+        const run_home_tool_path_relative = b.addRunArtifact(exe);
         run_home_tool_path_relative.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_path_relative.addArgs(&.{ "run", "path_relative.mjs" });
         run_home_tool_path_relative.expectStdOutEqual("OK POSIX path.relative, segment boundaries, cwd, roots, unicode and validation\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_path_relative.step);
-        const run_home_tool_child = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_path_relative.step);
+        const run_home_tool_child = b.addRunArtifact(exe);
         run_home_tool_child.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_child.addArgs(&.{ "run", "node_child_entry.cjs" });
         run_home_tool_child.expectStdOutEqual("real inherited child output\nOK home-tool inherited child execution\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_child.step);
-        const run_home_tool_yaml = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_child.step);
+        const run_home_tool_yaml = b.addRunArtifact(exe);
         run_home_tool_yaml.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_yaml.addArgs(&.{ "run", "yaml_entry.cjs" });
         run_home_tool_yaml.expectStdOutEqual("OK home-tool native YAML parsing\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_yaml.step);
-        const run_home_tool_async = b.addRunArtifact(home_tool_exe);
+        home_runtime_smoke_step.dependOn(&run_home_tool_yaml.step);
+        const run_home_tool_async = b.addRunArtifact(exe);
         run_home_tool_async.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_async.addArgs(&.{ "run", "async/order.mjs" });
         run_home_tool_async.expectStdOutEqual("OK home-tool async module evaluation\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_async.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_async.step);
         for ([_][2][]const u8{
             .{ "siblings.mjs", "OK home-tool independent async siblings\n" },
             .{ "for-await.mjs", "OK home-tool top-level for await\n" },
             .{ "await-precedence.mjs", "OK home-tool await result precedence\n" },
         }) |case| {
-            const positive = b.addRunArtifact(home_tool_exe);
+            const positive = b.addRunArtifact(exe);
             positive.setCwd(b.path("packages/runtime/test/tool_modules/async"));
             positive.addArgs(&.{ "run", case[0] });
             positive.expectStdOutEqual(case[1]);
-            home_tool_smoke_step.dependOn(&positive.step);
+            home_runtime_smoke_step.dependOn(&positive.step);
         }
-        const run_home_tool_sync_async = b.addRunArtifact(home_tool_exe);
+        const run_home_tool_sync_async = b.addRunArtifact(exe);
         run_home_tool_sync_async.setCwd(b.path("packages/runtime/test/tool_modules"));
         run_home_tool_sync_async.addArgs(&.{ "run", "async/sync-require.cjs" });
         run_home_tool_sync_async.expectStdOutEqual("OK home-tool rejects synchronous async graph\n");
-        home_tool_smoke_step.dependOn(&run_home_tool_sync_async.step);
+        home_runtime_smoke_step.dependOn(&run_home_tool_sync_async.step);
         for ([_][]const u8{ "rejected.mjs", "undefined.mjs", "pending.mjs", "dependency-rejected.mjs", "cycle-a.mjs", "cjs-await.cjs" }) |case| {
-            const negative = b.addRunArtifact(home_tool_exe);
+            const negative = b.addRunArtifact(exe);
             negative.setCwd(b.path("packages/runtime/test/tool_modules/async"));
             negative.addArgs(&.{ "run", case });
             negative.expectExitCode(1);
             negative.expectStdOutEqual("");
-            home_tool_smoke_step.dependOn(&negative.step);
+            home_runtime_smoke_step.dependOn(&negative.step);
         }
     } else {
-        const unsupported = b.addFail("home-tool requires zig-js on this platform; pass -Dtool-js-engine=zig-js -Dzig-js-root=/path/to/zig-js");
-        b.step("home-tool", "Build Home's native JS/TS repository-tool runner").dependOn(&unsupported.step);
-        b.step("home-tool-smoke", "Run Home's repository-tool runner smoke test").dependOn(&unsupported.step);
+        const unsupported = b.addFail("home JS/TS runtime requires zig-js on this platform; pass -Dtool-js-engine=zig-js -Dzig-js-root=/path/to/zig-js");
+        b.step("home-runtime-smoke", "Run Home's unified JS/TS runtime smoke test suite").dependOn(&unsupported.step);
     }
 
     // TS-parity Phase 4 — tsc-compatible diagnostic formatter.
@@ -2428,8 +2382,8 @@ pub fn build(b: *std.Build) void {
     if (tool_runtime_pkg_opt) |tool_rt| {
         tool_rt.addImport("ts_program", ts_program_pkg);
     }
-    if (home_tool_exe_opt) |exe_tool| {
-        exe_tool.root_module.addImport("tsc_main", tsc_main_pkg);
+    if (tool_runner_pkg_opt) |runner_pkg| {
+        runner_pkg.addImport("tsc_main", tsc_main_pkg);
     }
 
     const home_tsc_exe = b.addExecutable(.{
@@ -2613,7 +2567,41 @@ pub fn build(b: *std.Build) void {
     linter_pkg.addImport("config", config_pkg);
     memory_pkg.addImport("threading", threading_pkg);
 
-    // TypeScript HIR-to-native AOT compiler (#800, #815)
+    // Zero-JIT Modular AOT Runtime (`libhome-aot-rt`, Epic #1070 Phase 1: #1074-#1078)
+    const aot_rt_pkg = b.createModule(.{
+        .root_source_file = b.path("packages/runtime/src/aot_rt/aot_rt.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const home_aot_rt_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "home-aot-rt",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/runtime/src/aot_rt/aot_rt.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip_executables,
+            .link_libc = true,
+        }),
+    });
+    home_aot_rt_lib.link_function_sections = true;
+    home_aot_rt_lib.link_data_sections = true;
+    const home_aot_rt_step = b.step("home-aot-rt", "Build Home's zero-JIT modular AOT runtime static archive (libhome-aot-rt.a)");
+    home_aot_rt_step.dependOn(&b.addInstallArtifact(home_aot_rt_lib, .{}).step);
+    const run_home_aot_rt_smoke = b.addSystemCommand(&.{ "node", "--test", "tests/aot/e2e/aot-pipeline.test.mjs" });
+    run_home_aot_rt_smoke.step.dependOn(home_aot_rt_step);
+    const home_aot_rt_smoke_step = b.step("home-aot-rt-smoke", "Run Home's zero-JIT AOT runtime and end-to-end native compilation smoke test");
+    home_aot_rt_smoke_step.dependOn(&run_home_aot_rt_smoke.step);
+
+    // Lightweight emitter-only codegen module for ts_aot (zero AST/types/kernel compiler deps)
+    const codegen_emit_pkg = b.createModule(.{
+        .root_source_file = b.path("packages/codegen/src/emit.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // TypeScript HIR-to-native AOT compiler (#800, #815, #1070)
     const ts_aot_pkg = b.createModule(.{
         .root_source_file = b.path("packages/ts_aot/src/ts_aot.zig"),
         .target = target,
@@ -2624,25 +2612,10 @@ pub fn build(b: *std.Build) void {
     ts_aot_pkg.addImport("ts_lexer", ts_lexer_pkg);
     ts_aot_pkg.addImport("ts_parser", ts_parser_pkg);
     ts_aot_pkg.addImport("ts_diagnostics", ts_diagnostics_pkg);
-    ts_aot_pkg.addImport("codegen", codegen_pkg);
+    ts_aot_pkg.addImport("codegen", codegen_emit_pkg);
+    ts_aot_pkg.addImport("aot_rt", aot_rt_pkg);
 
-    // Main executable
-    const exe = b.addExecutable(.{
-        .name = "home",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .strip = strip_executables,
-            .optimize = optimize,
-        }),
-    });
-
-    // Link libc: the compiler itself uses the Zig std allocator +
-    // posix APIs that pull in _malloc, _posix_memalign, _sigaction,
-    // _realpath, _sysctlbyname, etc. on macOS.
-    exe.root_module.link_libc = true;
-
-    // Add package imports to main executable
+    // Add package imports to the main unified `home` executable (hoisted above)
     exe.root_module.addImport("lexer", lexer_pkg);
     exe.root_module.addImport("ast", ast_pkg);
     exe.root_module.addImport("parser", parser_pkg);
@@ -2718,11 +2691,14 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_sanitize_address", enable_sanitize_address);
     build_options.addOption(bool, "enable_sanitize_undefined", enable_sanitize_undefined);
     build_options.addOption(bool, "enable_sanitize_thread", enable_sanitize_thread);
+    const home_has_tool_runner = !enable_jsc and (tool_use_zig_js or target.result.os.tag == .macos);
+    const home_use_zig_js = home_has_tool_runner and tool_use_zig_js;
     build_options.addOption(bool, "enable_jsc", enable_jsc);
-    build_options.addOption(bool, "use_zig_js", false);
+    build_options.addOption(bool, "use_zig_js", home_use_zig_js);
+    build_options.addOption(bool, "has_tool_runner", home_has_tool_runner);
     build_options.addOption(bool, "use_bun_jsc", use_bun_jsc);
     build_options.addOption(bool, "use_mimalloc", use_bun_jsc);
-    build_options.addOption([]const u8, "js_engine", if (enable_jsc) "jsc" else "none");
+    build_options.addOption([]const u8, "js_engine", if (enable_jsc) "jsc" else if (home_has_tool_runner) tool_js_engine else "none");
     build_options.addOption(bool, "enable_macros", enable_macros);
     build_options.addOption(bool, "override_no_export_cpp_apis", false);
     build_options.addOption(bool, "zig_self_hosted_backend", false);
@@ -5837,7 +5813,12 @@ pub fn build(b: *std.Build) void {
     const run_http_server_tests = b.addRunArtifact(http_server_tests);
     dependOnTest(test_step, &run_http_server_tests.step, test_filter, "http");
 
-    // TypeScript HIR-to-native AOT compiler spike & hybrid runtime tests (#800, #815)
+    // Zero-JIT AOT runtime unit & 100k moving-nursery GC tests (#1074-#1078)
+    const aot_rt_tests = b.addTest(.{ .root_module = aot_rt_pkg });
+    const run_aot_rt_tests = b.addRunArtifact(aot_rt_tests);
+    dependOnTest(test_step, &run_aot_rt_tests.step, test_filter, "aot_rt");
+
+    // TypeScript HIR-to-native AOT compiler spike & hybrid runtime tests (#800, #815, #1070)
     const ts_aot_tests = b.addTest(.{ .root_module = ts_aot_pkg });
     const run_ts_aot_tests = b.addRunArtifact(ts_aot_tests);
     dependOnTest(test_step, &run_ts_aot_tests.step, test_filter, "ts_aot");

@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 const REPO_ROOT = resolve(import.meta.dir, '../..')
-const HOME_TOOL = resolve(REPO_ROOT, 'zig-out/bin/home-tool')
+const HOME_BIN = resolve(REPO_ROOT, 'zig-out/bin/home')
 
 function buildCompiled(args, cwd) {
-  const res = spawnSync(HOME_TOOL, ['build', ...args], {
+  const res = spawnSync(HOME_BIN, ['build', ...args], {
     cwd,
     encoding: 'utf8',
     timeout: 30000,
@@ -73,7 +73,7 @@ server.listen(0, '127.0.0.1', () => {
   chmodSync(isolatedServer, 0o755)
   rmSync(buildDir, { recursive: true, force: true })
 
-  // Run with empty PATH (proving zero dependency on `home`, `home-tool`, `bun`, or `node` on PATH).
+  // Run with empty PATH (proving zero dependency on `home`, `bun`, or `node` on PATH).
   const child = spawn(isolatedServer, [], {
     cwd: isolatedDir,
     env: { PATH: '' },

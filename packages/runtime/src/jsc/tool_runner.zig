@@ -1,4 +1,4 @@
-//! Home JS/TS repository-tool runner.
+//! Unified Home JS/TS zig-js runtime runner embedded directly in `home` (#1095, #1096).
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -14,7 +14,7 @@ const STANDALONE_FLAG_BYTECODE: u64 = 1;
 const BYTECODE_SECTION_MAGIC = "HOMEBC01";
 const BYTECODE_SECTION_HEADER_SIZE: usize = 8 + 4 + 32 + 8; // 52 bytes
 
-fn tryRunEmbeddedStandalone(
+pub fn tryRunEmbeddedStandalone(
     allocator: std.mem.Allocator,
     init: std.process.Init,
 ) !bool {
@@ -235,7 +235,7 @@ fn runBuildCompileCommand(
 
 fn usage() noreturn {
     std.debug.print(
-        "usage: home-tool [--conditions <name>]... [--check] [--sound] eval <typescript> [--print] | home-tool run [--check] [--sound] <file> [args...] | home-tool test <file> [files...]\n",
+        "usage: home [--conditions <name>]... [--check] [--sound] eval <typescript> [--print] | home-tool run [--check] [--sound] <file> [args...] | home-tool test <file> [files...]\n",
         .{},
     );
     std.process.exit(2);
@@ -427,7 +427,7 @@ fn runSource(
     return natural_exit.exit_code;
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn runUnifiedCli(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
     if (try tryRunEmbeddedStandalone(allocator, init)) return;
     var iterator = std.process.Args.Iterator.init(init.minimal.args);
@@ -484,7 +484,7 @@ pub fn main(init: std.process.Init) !void {
             );
             break :blk wrapped_eval.?;
         } else emitted;
-        const argv = [_][]const u8{ "home-tool", "eval" };
+        const argv = [_][]const u8{ "home", "eval" };
         // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
         const code = try runSource(allocator, eval_source, "home:tool-eval", &argv, should_print, false, conditions.items, !is_explicit_eval);
         if (code != 0) std.process.exit(code);
@@ -521,7 +521,7 @@ pub fn main(init: std.process.Init) !void {
         try maybeTypeCheckEntry(allocator, entry_path, check_cli, init.environ_map);
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
-        try argv.append(allocator, "home-tool");
+        try argv.append(allocator, "home");
         try argv.append(allocator, entry_path);
         while (iterator.next()) |arg| try argv.append(allocator, arg);
 
@@ -575,7 +575,7 @@ pub fn main(init: std.process.Init) !void {
         for (test_files.items) |path| {
             const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
             defer allocator.free(entry_path);
-            const argv = [_][]const u8{ "home-tool", entry_path };
+            const argv = [_][]const u8{ "home", entry_path };
             const code = try runSource(allocator, test_driver_js, entry_path, &argv, false, true, conditions.items, true);
             if (code != 0) any_failed = true;
         }
@@ -593,7 +593,7 @@ pub fn main(init: std.process.Init) !void {
         try maybeTypeCheckEntry(allocator, entry_path, check_cli, init.environ_map);
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
-        try argv.append(allocator, "home-tool");
+        try argv.append(allocator, "home");
         try argv.append(allocator, entry_path);
         while (iterator.next()) |arg| try argv.append(allocator, arg);
         const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, true);

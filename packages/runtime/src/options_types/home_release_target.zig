@@ -38,11 +38,8 @@ pub const TargetOs = enum {
         };
     }
 
-    pub fn runtimeAppFilename(self: TargetOs) []const u8 {
-        return switch (self) {
-            .windows => "home-app.exe",
-            else => "home-app",
-        };
+    pub fn formatAotRuntimeArchive(buf: []u8, self: TargetOs, arch: TargetArch) error{BufferTooSmall}![]const u8 {
+        return std.fmt.bufPrint(buf, "libhome-aot-rt-{s}-{s}.tar.gz", .{ self.releaseSlug(), arch.releaseSlug() }) catch return error.BufferTooSmall;
     }
 };
 
