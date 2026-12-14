@@ -174,14 +174,13 @@ function prepareLanes(buildDir, selected) {
   const want = (id) => !selected || selected.has(id);
   const jsServer = resolve(BENCH_DIR, "server.mjs");
 
-  const homeBin = [
+  const homeCandidates = [
     process.env.HOME_BIN,
-    resolve(REPO_ROOT, "zig-out/bin/home"),
     resolve(REPO_ROOT, "zig-out/bin/home-tool"),
+    resolve(REPO_ROOT, "zig-out/bin/home"),
     which("home"),
-  ]
-    .filter(Boolean)
-    .find((p) => existsSync(p));
+  ].filter((p) => p && existsSync(p));
+  const homeBin = homeCandidates[0];
 
   if (want("home-compile") && homeBin) {
     const out = join(buildDir, "server-home");

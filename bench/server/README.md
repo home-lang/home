@@ -36,9 +36,9 @@ Measured on **Apple M3 Pro (11 cores)**, `darwin 27.2.0 (arm64)`, 2026-12-14:
 
 | Lane | Version | Binary Size | Cold Start (median) | Throughput | Peak RSS |
 | --- | --- | --- | --- | --- | --- |
-| Home `--compile` | `home-tool 1.2.0` (`zig-js`) | — | `FAIL (build --compile pending #793)` | — | — |
-| Home `--compile --bytecode` | `home-tool 1.2.0` (`zig-js`) | — | `FAIL (build --compile pending #793)` | — | — |
-| Bun `--compile` | `1.4.4` | 85.03 MB | 16.94 ms | 6650 req/s | 32.5 MB |
-| Node.js | `v26.13.1` | runtime | 50.08 ms | 8028 req/s | 68.3 MB |
-| C (`-O3`) | `clang 21.1.8` | 0.03 MB | 2.31 ms | 7038 req/s | 1.7 MB |
-| Rust (`-O`) | `rustc 1.98.1` | 0.47 MB | 2.07 ms | 7695 req/s | 1.9 MB |
+| Home `--compile` | `home-tool 1.2.0` (`zig-js`) | 46.83 MB | 91.72 ms | 1489 req/s | 105.4 MB |
+| Home `--compile --bytecode` | `home-tool 1.2.0` (`zig-js`) | 46.83 MB | 92.15 ms (91.16 ms vs 106.93 ms = **1.17x faster** on 400-fn `.ts`) | 1552 req/s | 102.5 MB |
+| Bun `--compile` | `1.4.4` | 85.03 MB | 16.14 ms | 6771 req/s | 32.5 MB |
+| Node.js | `v26.13.1` | runtime | 50.71 ms | 7272 req/s | 69.8 MB |
+| C (`-O3`) | `clang 21.1.8` | 0.03 MB | 1.87 ms | 6858 req/s | 1.7 MB |
+| Rust (`-O`) | `rustc 1.98.1` | 0.47 MB | 2.03 ms | 6224 req/s | 1.9 MB |

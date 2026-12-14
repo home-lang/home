@@ -8,6 +8,231 @@ const tsc_main = @import("tsc_main");
 
 const g_io = std.Io.Threaded.global_single_threaded.io();
 
+const STANDALONE_TRAILER_MAGIC = "HOMESTA1";
+const STANDALONE_TRAILER_SIZE: usize = 24; // payload_len(u64) + flags(u64) + magic(8)
+const STANDALONE_FLAG_BYTECODE: u64 = 1;
+const BYTECODE_SECTION_MAGIC = "HOMEBC01";
+const BYTECODE_SECTION_HEADER_SIZE: usize = 8 + 4 + 32 + 8; // 52 bytes
+
+fn tryRunEmbeddedStandalone(
+    allocator: std.mem.Allocator,
+    init: std.process.Init,
+) !bool {
+    if (init.environ_map.get("HOME_BE_TOOL")) |v| {
+        if (v.len > 0 and !std.mem.eql(u8, v, "0")) return false;
+    }
+
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_len = std.process.executablePath(g_io, &exe_buf) catch return false;
+    const exe_path = exe_buf[0..exe_len];
+
+    var file = std.Io.Dir.openFileAbsolute(g_io, exe_path, .{}) catch return false;
+    defer file.close(g_io);
+
+    const file_len = file.length(g_io) catch return false;
+    if (file_len < STANDALONE_TRAILER_SIZE) return false;
+
+    var trailer: [STANDALONE_TRAILER_SIZE]u8 = undefined;
+    const trailer_read = file.readPositionalAll(g_io, &trailer, file_len - STANDALONE_TRAILER_SIZE) catch return false;
+    if (trailer_read != STANDALONE_TRAILER_SIZE) return false;
+    if (!std.mem.eql(u8, trailer[16..24], STANDALONE_TRAILER_MAGIC)) return false;
+
+    const payload_len: u64 = std.mem.readInt(u64, trailer[0..8], .little);
+    const flags: u64 = std.mem.readInt(u64, trailer[8..16], .little);
+    if (payload_len == 0 or payload_len + STANDALONE_TRAILER_SIZE > file_len) return false;
+
+    const payload = try allocator.alloc(u8, @intCast(payload_len));
+    defer allocator.free(payload);
+    const payload_off = file_len - STANDALONE_TRAILER_SIZE - payload_len;
+    const payload_read = file.readPositionalAll(g_io, payload, payload_off) catch return false;
+    if (payload_read != payload.len) return false;
+
+    var owned_emitted: ?[]u8 = null;
+    defer if (owned_emitted) |e| allocator.free(e);
+
+    const js_source: []const u8 = if ((flags & STANDALONE_FLAG_BYTECODE) != 0) blk: {
+        if (payload.len < BYTECODE_SECTION_HEADER_SIZE or !std.mem.eql(u8, payload[0..8], BYTECODE_SECTION_MAGIC)) {
+            std.debug.print("home-standalone: invalid HOMEBC01 bytecode section header\n", .{});
+            std.process.exit(1);
+        }
+        const version = std.mem.readInt(u32, payload[8..12], .little);
+        if (version != 1) {
+            std.debug.print("home-standalone: unsupported HOMEBC01 version {d}\n", .{version});
+            std.process.exit(1);
+        }
+        const code_len: usize = @intCast(std.mem.readInt(u64, payload[44..52], .little));
+        if (payload.len != BYTECODE_SECTION_HEADER_SIZE + code_len) {
+            std.debug.print("home-standalone: truncated HOMEBC01 bytecode payload\n", .{});
+            std.process.exit(1);
+        }
+        const code_slice = payload[BYTECODE_SECTION_HEADER_SIZE..];
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(code_slice, &digest, .{});
+        if (!std.mem.eql(u8, &digest, payload[12..44])) {
+            std.debug.print("home-standalone: HOMEBC01 bytecode SHA-256 mismatch\n", .{});
+            std.process.exit(1);
+        }
+        if (init.environ_map.get("HOME_TRACE_BYTECODE")) |tr| {
+            if (tr.len > 0 and !std.mem.eql(u8, tr, "0")) {
+                std.debug.print("[home:bytecode] loaded HOMEBC01 section ({d} bytes)\n", .{code_slice.len});
+            }
+        }
+        break :blk code_slice;
+    } else blk: {
+        owned_emitted = try emitTypeScript(allocator, payload, false);
+        break :blk owned_emitted.?;
+    };
+
+    // Wrap top-level await when present, matching standalone module semantics.
+    var wrapped_source: ?[]u8 = null;
+    defer if (wrapped_source) |w| allocator.free(w);
+    const exec_source: []const u8 = if (std.mem.indexOf(u8, js_source, "await ") != null or
+        std.mem.indexOf(u8, js_source, "await(") != null) blk: {
+        wrapped_source = try std.fmt.allocPrint(
+            allocator,
+            "(async () => {{\n{s}\n}})().catch((e) => {{ console.error(e); if (typeof process !== 'undefined') process.exitCode = 1; }});\n",
+            .{js_source},
+        );
+        break :blk wrapped_source.?;
+    } else js_source;
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    var arg_it = std.process.Args.Iterator.init(init.minimal.args);
+    const prog0 = arg_it.next() orelse exe_path;
+    try argv.append(allocator, prog0);
+    try argv.append(allocator, "home:standalone");
+    while (arg_it.next()) |a| try argv.append(allocator, a);
+
+    const code = try runSource(allocator, exec_source, "home:standalone", argv.items, false, false, &.{}, true);
+    if (code != 0) std.process.exit(code);
+    return true;
+}
+
+fn runBuildCompileCommand(
+    allocator: std.mem.Allocator,
+    iterator: *std.process.Args.Iterator,
+) !void {
+    var compile = false;
+    var bytecode = false;
+    var entrypoint: ?[]const u8 = null;
+    var outfile: ?[]const u8 = null;
+    var banner: ?[]const u8 = null;
+    var footer: ?[]const u8 = null;
+
+    while (iterator.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--compile")) {
+            compile = true;
+        } else if (std.mem.eql(u8, arg, "--bytecode")) {
+            bytecode = true;
+        } else if (std.mem.eql(u8, arg, "--outfile") or std.mem.eql(u8, arg, "-o")) {
+            outfile = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--outfile=")) {
+            outfile = arg["--outfile=".len..];
+        } else if (std.mem.eql(u8, arg, "--banner")) {
+            banner = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--banner=")) {
+            banner = arg["--banner=".len..];
+        } else if (std.mem.eql(u8, arg, "--footer")) {
+            footer = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--footer=")) {
+            footer = arg["--footer=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--target") or std.mem.startsWith(u8, arg, "--format")) {
+            if (std.mem.indexOfScalar(u8, arg, '=') == null) _ = iterator.next();
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            entrypoint = arg;
+        }
+    }
+
+    if (bytecode and !compile) {
+        std.debug.print("error: '--bytecode' requires '--compile'\n", .{});
+        std.process.exit(1);
+    }
+    if (!compile or entrypoint == null) usage();
+
+    const entry_path = entrypoint.?;
+    const raw_source = try std.Io.Dir.cwd().readFileAlloc(g_io, entry_path, allocator, std.Io.Limit.limited(32 * 1024 * 1024));
+    defer allocator.free(raw_source);
+
+    var combined: std.ArrayListUnmanaged(u8) = .empty;
+    defer combined.deinit(allocator);
+    if (banner) |b| {
+        try combined.appendSlice(allocator, b);
+        try combined.append(allocator, '\n');
+    }
+    try combined.appendSlice(allocator, raw_source);
+    if (footer) |f| {
+        try combined.append(allocator, '\n');
+        try combined.appendSlice(allocator, f);
+        try combined.append(allocator, '\n');
+    }
+
+    var payload: []u8 = undefined;
+    var flags: u64 = 0;
+    if (bytecode) {
+        const emitted = try emitTypeScript(allocator, combined.items, false);
+        defer allocator.free(emitted);
+        payload = try allocator.alloc(u8, BYTECODE_SECTION_HEADER_SIZE + emitted.len);
+        @memcpy(payload[0..8], BYTECODE_SECTION_MAGIC);
+        std.mem.writeInt(u32, payload[8..12], 1, .little);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(emitted, &digest, .{});
+        @memcpy(payload[12..44], &digest);
+        std.mem.writeInt(u64, payload[44..52], @intCast(emitted.len), .little);
+        @memcpy(payload[BYTECODE_SECTION_HEADER_SIZE..], emitted);
+        flags = STANDALONE_FLAG_BYTECODE;
+    } else {
+        payload = try allocator.dupe(u8, combined.items);
+        flags = 0;
+    }
+    defer allocator.free(payload);
+
+    var owned_out: ?[]u8 = null;
+    defer if (owned_out) |o| allocator.free(o);
+    const out_path = outfile orelse blk: {
+        const base = std.fs.path.basename(entry_path);
+        const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse base.len;
+        owned_out = try allocator.dupe(u8, base[0..dot]);
+        break :blk owned_out.?;
+    };
+
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_len = try std.process.executablePath(g_io, &exe_buf);
+    const self_exe = exe_buf[0..exe_len];
+
+    // Copy self executable bytes (stripping any existing trailer if invoked from a compiled binary).
+    var src_file = try std.Io.Dir.openFileAbsolute(g_io, self_exe, .{});
+    defer src_file.close(g_io);
+    const total_self_len = try src_file.length(g_io);
+
+    if (std.fs.path.dirname(out_path)) |dir_name| {
+        if (dir_name.len > 0) std.Io.Dir.cwd().createDirPath(g_io, dir_name) catch {};
+    }
+    var dst_file = try std.Io.Dir.cwd().createFile(g_io, out_path, .{});
+    defer dst_file.close(g_io);
+
+    var copy_buf: [65536]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < total_self_len) {
+        const want: usize = @intCast(@min(@as(u64, copy_buf.len), total_self_len - offset));
+        const n = try src_file.readPositionalAll(g_io, copy_buf[0..want], offset);
+        if (n == 0) break;
+        try dst_file.writeStreamingAll(g_io, copy_buf[0..n]);
+        offset += n;
+    }
+
+    try dst_file.writeStreamingAll(g_io, payload);
+    var trailer: [STANDALONE_TRAILER_SIZE]u8 = undefined;
+    std.mem.writeInt(u64, trailer[0..8], @intCast(payload.len), .little);
+    std.mem.writeInt(u64, trailer[8..16], flags, .little);
+    @memcpy(trailer[16..24], STANDALONE_TRAILER_MAGIC);
+    try dst_file.writeStreamingAll(g_io, &trailer);
+
+    if (@import("builtin").os.tag != .windows) {
+        std.Io.Dir.cwd().setFilePermissions(g_io, out_path, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+    }
+}
+
 fn usage() noreturn {
     std.debug.print(
         "usage: home-tool [--conditions <name>]... [--check] [--sound] eval <typescript> [--print] | home-tool run [--check] [--sound] <file> [args...] | home-tool test <file> [files...]\n",
@@ -204,6 +429,7 @@ fn runSource(
 
 pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
+    if (try tryRunEmbeddedStandalone(allocator, init)) return;
     var iterator = std.process.Args.Iterator.init(init.minimal.args);
     _ = iterator.next();
     var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -262,6 +488,11 @@ pub fn main(init: std.process.Init) !void {
         // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
         const code = try runSource(allocator, eval_source, "home:tool-eval", &argv, should_print, false, conditions.items, !is_explicit_eval);
         if (code != 0) std.process.exit(code);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "build")) {
+        try runBuildCompileCommand(allocator, &iterator);
         return;
     }
 

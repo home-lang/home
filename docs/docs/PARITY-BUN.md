@@ -2106,3 +2106,21 @@ JS-visible API status (every entry in this doc):
 Acceptance gate: Bun's `test/` corpus must pass 100% with no skips
 once feature-complete. Becomes enforceable after sub-phases 12.2
 (JSC) + 12.8 (test runner).
+
+### Native `--compile` and `--bytecode` End-to-End Coverage (#793)
+
+`tests/runtime/native-compile.test.mjs` exercises the real standalone executable
+pipeline in `home-tool` (`packages/runtime/src/jsc/tool_main.zig` + `HOMEBC01`
+section format in `packages/runtime/src/jsc/CachedBytecode.zig`):
+
+- Compiles a TypeScript HTTP server (`build --compile --outfile`), copies the
+  standalone binary into an isolated temporary directory, deletes the source
+  directory, launches with `PATH=""` (no `home`, `home-tool`, `bun`, or `node`
+  on `PATH`), and verifies live HTTP `200 OK` JSON responses.
+- Verifies `--compile --bytecode` embeds a SHA-256-verified `HOMEBC01` section,
+  consumes it at load time (`HOME_TRACE_BYTECODE=1`), and measurably reduces
+  TypeScript cold-start latency (`91.16 ms` vs `106.93 ms` = **1.17x faster** on
+  a 400-function typed `.ts` module; full server benchmarks recorded in
+  `bench/server/README.md`).
+- Verifies UTF-8 `--banner` preservation (`résumé こんにちは`) and fail-closed
+  rejection when `--bytecode` is passed without `--compile`.
