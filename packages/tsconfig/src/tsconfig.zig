@@ -449,9 +449,15 @@ pub fn projectInputPriorityRelation(
 /// requested. Every field is optional to preserve inheritance semantics:
 /// an unset child value inherits its parent, while an explicit `false`
 /// disables a parent setting.
+pub const OverloadDiagnosticStrategy = enum {
+    legacy_5x,
+    native_7x,
+};
+
 pub const HomeOptions = struct {
     sound: ?bool = null,
     list_unmodeled_any: ?bool = null,
+    overload_diagnostics: ?OverloadDiagnosticStrategy = null,
 };
 
 /// Named to avoid anonymous-struct identity issues across functions.
@@ -2145,11 +2151,19 @@ pub fn parseString(
     if (root.get("home")) |home_v| {
         const home = home_v.asObject() orelse return error.InvalidHomeOptions;
         for (home.keys, 0..) |key, i| {
-            const value = home.values[i].asBool() orelse return error.InvalidHomeOptions;
             if (std.mem.eql(u8, key, "sound")) {
-                cfg.home_options.sound = value;
+                cfg.home_options.sound = home.values[i].asBool() orelse return error.InvalidHomeOptions;
             } else if (std.mem.eql(u8, key, "listUnmodeledAny")) {
-                cfg.home_options.list_unmodeled_any = value;
+                cfg.home_options.list_unmodeled_any = home.values[i].asBool() orelse return error.InvalidHomeOptions;
+            } else if (std.mem.eql(u8, key, "overloadDiagnostics")) {
+                const s = home.values[i].asString() orelse return error.InvalidHomeOptions;
+                if (std.ascii.eqlIgnoreCase(s, "legacy") or std.ascii.eqlIgnoreCase(s, "legacy_5x") or std.ascii.eqlIgnoreCase(s, "5x")) {
+                    cfg.home_options.overload_diagnostics = .legacy_5x;
+                } else if (std.ascii.eqlIgnoreCase(s, "native") or std.ascii.eqlIgnoreCase(s, "native_7x") or std.ascii.eqlIgnoreCase(s, "7x")) {
+                    cfg.home_options.overload_diagnostics = .native_7x;
+                } else {
+                    return error.InvalidHomeOptions;
+                }
             } else {
                 return error.InvalidHomeOptions;
             }

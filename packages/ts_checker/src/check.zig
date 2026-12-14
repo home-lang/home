@@ -183,9 +183,18 @@ pub const Diagnostic = struct {
 /// Runtime switches for Home-only checker rules. The driver translates the
 /// public tsconfig/CLI options into this checker-local shape so `ts_checker`
 /// stays independent of `tsconfig`.
+pub const OverloadDiagnosticStrategy = enum {
+    /// TypeScript 5.x strategy: 2-3 candidate chain anchored at call when spans differ.
+    legacy_5x,
+    /// Native TypeScript 7.x (`typescript-go`) strategy: report against the last
+    /// failed argument candidate and anchor at its failed argument node (#982).
+    native_7x,
+};
+
 pub const HomeRuleOptions = struct {
     sound: bool = false,
     list_unmodeled_any: bool = false,
+    overload_diagnostics: OverloadDiagnosticStrategy = .legacy_5x,
 };
 
 pub const HomeRuleGate = enum {
@@ -139687,8 +139696,8 @@ pub const Checker = struct {
         else
             call_node;
         var related: []const RelatedInfo = &.{};
-        if (chain.len != 0 and !(chain[0].children.len != 0 and
-            chain[0].children[0].code == TsCodes.type_not_assignable))
+        if (chain.len != 0 and (self.home_rule_options.overload_diagnostics == .native_7x or
+            !(chain[0].children.len != 0 and chain[0].children[0].code == TsCodes.type_not_assignable)))
         {
             const decl = self.signatureDeclNode(last_sig);
             if (decl != hir_mod.none_node_id) {
@@ -139719,6 +139728,15 @@ pub const Checker = struct {
         var last_arity_compatible: ?TypeId = null;
         for (overloads) |sig| {
             if (self.callArityFitsSignature(call_node, sig, args)) last_arity_compatible = sig;
+        }
+        if (self.home_rule_options.overload_diagnostics == .native_7x) {
+            try self.reportNoOverloadMatchesWithLastOverload(
+                call_node,
+                args,
+                arg_types,
+                last_arity_compatible orelse overloads[overloads.len - 1],
+            );
+            return;
         }
         if (last_arity_compatible) |sig| {
             // Keep the per-candidate chain for two or three public overloads

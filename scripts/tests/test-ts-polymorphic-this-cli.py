@@ -155,19 +155,15 @@ def main() -> None:
                 graph=subprocess.run([str(reference),'--project','tsconfig.json','--listFilesOnly','--pretty','false'],cwd=d,capture_output=True,text=True,timeout=120)
                 if graph.returncode:raise SystemExit(graph.stdout+graph.stderr)
                 library_hashes={str((d/line).resolve()):digest((d/line).resolve()) for line in graph.stdout.splitlines() if (d/line).is_file()}
-            x=subprocess.run([str(exe),'--project','tsconfig.json','--pretty','false'],cwd=d,capture_output=True,text=True,timeout=120 if name.startswith('bun-namespace') else 45)
+            cmd = [str(exe),'--project','tsconfig.json','--pretty','false']
+            if engine == 'home' and ref_major is not None and ref_major >= 7:
+                cmd.append('--home-overload-diagnostics=native')
+            x=subprocess.run(cmd,cwd=d,capture_output=True,text=True,timeout=120 if name.startswith('bun-namespace') else 45)
             output=x.stdout+x.stderr
             diagnostics=sorted((Path(p).name,int(l),int(c),int(code)) for p,l,c,code in re.findall(r'([^\r\n]+?)\((\d+),(\d+)\): error TS(\d+):',output))
             row={'case':name,'engine':engine,'exit':x.returncode,'diagnostics':diagnostics,'stdout':x.stdout,'stderr':x.stderr,'input_hashes':inputs,'library_hashes':library_hashes,'unchanged':inputs=={p.name:digest(p) for p in d.iterdir() if p.is_file()} and all(digest(Path(p))==h for p,h in library_hashes.items())}
             rows.append(row)
-        # Classic TS 5.x/6.x and home-tsc (#959) anchor TS2769 at the call
-        # expression (col 165) while TS 7.x anchors at the nested argument (col 170).
         diags_match = rows[0]['diagnostics'] == rows[1]['diagnostics']
-        if (not diags_match
-                and name == 'global-iterator-callback-rejected-callback-context'
-                and ref_major is not None and ref_major >= 7):
-            norm = lambda ds: [(f, l, 165 if (code == 2769 and c == 170) else c, code) for f, l, c, code in ds]
-            diags_match = norm(rows[0]['diagnostics']) == rows[1]['diagnostics']
         passed=(all(row['unchanged'] and row['exit']==no_emit_exit(row['engine'], bool(expected), ref_major=ref_major) and sorted(d[3] for d in row['diagnostics'])==sorted(expected) and len(re.findall(r'error TS\d+:',row['stdout']+row['stderr']))==len(expected) for row in rows) and diags_match)
         return name, rows, passed
 

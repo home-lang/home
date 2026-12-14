@@ -233,7 +233,7 @@ test "CLI: incremental and tsBuildInfoFile options override config (#1065)" {
     try T.expectEqualStrings("cache/custom.tsbuildinfo", opts.ts_buildinfo_file.?);
 
     var config = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
-    applyConfigOverrides(&config, opts);
+    try applyConfigOverrides(arena.allocator(), &config, opts);
     try T.expectEqual(@as(?bool, true), config.compiler_options.incremental);
     try T.expectEqualStrings("cache/custom.tsbuildinfo", config.compiler_options.ts_buildinfo_file.?);
 
@@ -296,6 +296,9 @@ pub fn applyCompileOptions(compile_opts: *ts_driver.CompileOptions, opts: Option
     if (opts.home_options.list_unmodeled_any) |value| {
         compile_opts.home_options.list_unmodeled_any = value;
     }
+    if (opts.home_options.overload_diagnostics) |value| {
+        compile_opts.home_options.overload_diagnostics = value;
+    }
 }
 
 /// Merge command-line compiler options into the parsed config before any
@@ -353,6 +356,7 @@ pub fn applyConfigOverrides(allocator: std.mem.Allocator, config: *tsconfig_mod.
     if (opts.ts_buildinfo_file) |value| compiler_options.ts_buildinfo_file = value;
     if (opts.home_options.sound) |value| config.home_options.sound = value;
     if (opts.home_options.list_unmodeled_any) |value| config.home_options.list_unmodeled_any = value;
+    if (opts.home_options.overload_diagnostics) |value| config.home_options.overload_diagnostics = value;
 }
 
 /// Effective JavaScript admission for command-line-only programs. Parsed
@@ -495,6 +499,31 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
             opts.home_options.list_unmodeled_any = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--no-home-list-unmodeled-any")) {
             opts.home_options.list_unmodeled_any = false;
+        } else if (optionIs(a, "--home-overload-diagnostics") or optionIs(a, "--overloadDiagnosticMode")) {
+            i += 1;
+            if (i >= args.len) {
+                ctx.missing_value_option = "home-overload-diagnostics";
+                return error.MissingValue;
+            }
+            if (std.ascii.eqlIgnoreCase(args[i], "legacy") or std.ascii.eqlIgnoreCase(args[i], "5x")) {
+                opts.home_options.overload_diagnostics = .legacy_5x;
+            } else if (std.ascii.eqlIgnoreCase(args[i], "native") or std.ascii.eqlIgnoreCase(args[i], "7x")) {
+                opts.home_options.overload_diagnostics = .native_7x;
+            } else {
+                ctx.enum_option = "home-overload-diagnostics";
+                ctx.enum_allowed_values = "legacy, native";
+                return error.InvalidEnumOption;
+            }
+        } else if (parseEqFlag(a, "--home-overload-diagnostics=") orelse parseEqFlag(a, "--overloadDiagnosticMode=")) |v| {
+            if (std.ascii.eqlIgnoreCase(v, "legacy") or std.ascii.eqlIgnoreCase(v, "5x")) {
+                opts.home_options.overload_diagnostics = .legacy_5x;
+            } else if (std.ascii.eqlIgnoreCase(v, "native") or std.ascii.eqlIgnoreCase(v, "7x")) {
+                opts.home_options.overload_diagnostics = .native_7x;
+            } else {
+                ctx.enum_option = "home-overload-diagnostics";
+                ctx.enum_allowed_values = "legacy, native";
+                return error.InvalidEnumOption;
+            }
         } else if (optionIs(a, "--project")) {
             i += 1;
             if (i >= args.len) {

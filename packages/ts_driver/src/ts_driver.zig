@@ -2620,6 +2620,10 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     checker.setHomeRuleOptions(.{
         .sound = options.home_options.sound orelse false,
         .list_unmodeled_any = options.home_options.list_unmodeled_any orelse false,
+        .overload_diagnostics = switch (options.home_options.overload_diagnostics orelse .legacy_5x) {
+            .legacy_5x => .legacy_5x,
+            .native_7x => .native_7x,
+        },
     });
     checker.setTargetEmitEs5(options.emit.es_target == .es5);
     checker.setTargetEs5Baseline(options.report_deprecated_target_es5);
