@@ -62,6 +62,11 @@ def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int 
         env["NODE_TEST_TMPDIR"] = tmpdir
         env["TEST_SERIAL_ID"] = str(os.getpid())
         rc, stdout, stderr = run_process_group(cmd, timeout=timeout, env=env)
+        if rc == -9:
+            # External host OOM guard SIGKILL during transient memory pressure;
+            # retry once after a short pause without masking real test failures.
+            time.sleep(1.0)
+            rc, stdout, stderr = run_process_group(cmd, timeout=timeout, env=env)
         dt = time.monotonic() - t0
         out = (stdout + "\n" + stderr).strip().splitlines()
         summary = out[-1] if out else ""
@@ -73,7 +78,7 @@ def main() -> None:
     parser.add_argument("--home-tool", type=Path, default=Path("zig-out/bin/home-tool"))
     parser.add_argument("--fast", action="store_true", help="Run fast subset (first-party + smoke + core upstream)")
     parser.add_argument("--skip-bun-cross-check", action="store_true")
-    parser.add_argument("--jobs", type=int, default=min(2, max(1, os.cpu_count() or 1)))
+    parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent

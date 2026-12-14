@@ -32,6 +32,7 @@ const config: PickierConfig = {
     '**/packages/runtime/upstream/**',
     '**/packages/runtime/test/**',
     '**/packages/bundler/test/upstream/**',
+    '**/docs/docs/bun-port-evidence/**',
     '**/.survey/**',
   ],
 
