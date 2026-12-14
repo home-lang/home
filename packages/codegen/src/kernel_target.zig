@@ -149,6 +149,8 @@ pub const BinOp = enum {
     mul,
     div,
     rem,
+    udiv,
+    urem,
     bit_and,
     bit_or,
     bit_xor,
@@ -1142,6 +1144,12 @@ pub const Emitter = struct {
                     try self.insn("idivq %rcx", .{});
                     try self.insn("movq %rdx, %rax", .{});
                 },
+                .udiv, .urem => {
+                    // divq consumes the entire unsigned RDX:RAX dividend.
+                    try self.insn("xorq %rdx, %rdx", .{});
+                    try self.insn("divq %rcx", .{});
+                    if (op == .urem) try self.insn("movq %rdx, %rax", .{});
+                },
                 .bit_and => try self.insn("andq %rcx, %rax", .{}),
                 .bit_or => try self.insn("orq %rcx, %rax", .{}),
                 .bit_xor => try self.insn("xorq %rcx, %rax", .{}),
@@ -1154,10 +1162,11 @@ pub const Emitter = struct {
                 .sub => try self.insn("sub x0, x0, x1", .{}),
                 .mul => try self.insn("mul x0, x0, x1", .{}),
                 .div => try self.insn("sdiv x0, x0, x1", .{}),
-                .rem => {
+                .udiv => try self.insn("udiv x0, x0, x1", .{}),
+                .rem, .urem => {
                     // No remainder instruction: quotient, then
                     // `x0 - quotient*divisor` in one multiply-subtract.
-                    try self.insn("sdiv x9, x0, x1", .{});
+                    try self.insn("{s} x9, x0, x1", .{if (op == .urem) "udiv" else "sdiv"});
                     try self.insn("msub x0, x9, x1, x0", .{});
                 },
                 .bit_and => try self.insn("and x0, x0, x1", .{}),
@@ -1185,7 +1194,7 @@ pub const Emitter = struct {
                     .bit_and => "andq",
                     .bit_or => "orq",
                     .bit_xor => "xorq",
-                    .div, .rem, .shl, .shr_arith, .shr_logical => unreachable,
+                    .div, .rem, .udiv, .urem, .shl, .shr_arith, .shr_logical => unreachable,
                 };
                 try self.insn("{s} {s}, {s}", .{ mnemonic, self.reg(src), self.reg(dst) });
             },
@@ -1197,7 +1206,7 @@ pub const Emitter = struct {
                     .bit_and => "and",
                     .bit_or => "orr",
                     .bit_xor => "eor",
-                    .div, .rem, .shl, .shr_arith, .shr_logical => unreachable,
+                    .div, .rem, .udiv, .urem, .shl, .shr_arith, .shr_logical => unreachable,
                 };
                 try self.insn("{s} {s}, {s}, {s}", .{
                     mnemonic, self.reg(dst), self.reg(dst), self.reg(src),

@@ -532,3 +532,41 @@ test "codegen: native module symbols keep same-named helpers distinct" {
     try testing.expect(x64_calls_left);
     try testing.expect(x64_calls_right);
 }
+
+test "kernel word arithmetic respects unsigned and signed operands on both targets" {
+    const allocator = testing.allocator;
+    const source =
+        \\fn unsigned_digits(value: u64): u64 {
+        \\    var n: u64 = value
+        \\    if n > 0 { return (n / 10) + (n % 10) }
+        \\    return 0
+        \\}
+        \\fn signed_digits(value: i64): i64 {
+        \\    if value > 0 { return (value / 10) + (value % 10) }
+        \\    return 0
+        \\}
+        \\fn limit(value: usize): bool { return 1 <= (value + 1) }
+    ;
+    var lexer = Lexer.init(allocator, source);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(allocator);
+    var parser = try Parser.init(allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(allocator);
+    inline for (.{ false, true }) |arm| {
+        var table = SymbolTable.init(allocator);
+        defer table.deinit();
+        var resolver = try ModuleResolver.init(allocator, null);
+        defer resolver.deinit();
+        var generator = codegen.HomeKernelCodegen.init(allocator, &table, &resolver);
+        defer generator.deinit();
+        generator.arch = if (arm) .aarch64 else .x86_64;
+        const assembly = try generator.generate(program);
+        const instructions = if (arm)
+            [_][]const u8{ "cset x0, hi", "cset x0, ls", "udiv x0, x0, x1", "udiv x9, x0, x1", "cset x0, gt", "sdiv x0, x0, x1", "sdiv x9, x0, x1" }
+        else
+            [_][]const u8{ "seta %al", "setbe %al", "xorq %rdx, %rdx", "    divq %rcx", "setg %al", "cqto", "idivq %rcx" };
+        for (instructions) |insn| try testing.expect(std.mem.indexOf(u8, assembly, insn) != null);
+    }
+}

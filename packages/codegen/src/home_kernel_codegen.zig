@@ -3933,6 +3933,28 @@ pub const HomeKernelCodegen = struct {
         return true;
     }
 
+    // A small integer literal adopts its typed sibling's signedness. Preserve
+    // that information through arithmetic, including a nested dividend.
+    fn integerUnsigned(self: *HomeKernelCodegen, expr: *const ast.Expr) ?bool {
+        switch (expr.*) {
+            .IntegerLiteral => |n| return if (n.value > std.math.maxInt(i64)) true else null,
+            .BinaryExpr => |b| switch (b.op) {
+                .Add, .Sub, .Mul, .Div, .IntDiv, .Mod, .CheckedAdd, .CheckedSub, .CheckedMul, .CheckedDiv,
+                .BitAnd, .BitOr, .BitXor,
+                => return self.integerUnsigned(b.left) orelse self.integerUnsigned(b.right),
+                .LeftShift, .RightShift => return self.integerUnsigned(b.left),
+                else => return null,
+            },
+            else => {},
+        }
+        const name = splitAlign(self.typeOfLValue(expr) orelse return null).bare;
+        const primitive = self.resolveAlias(name) orelse name;
+        if (std.mem.eql(u8, primitive, "usize")) return true;
+        if (std.mem.eql(u8, primitive, "isize") or std.mem.eql(u8, primitive, "int")) return false;
+        if (bitWidthOfType(primitive) == null or primitive[0] == 'b') return null;
+        return primitive[0] == 'u';
+    }
+
     /// Emit a comparison of the accumulator against `tmp`, leaving 0 or 1 in
     /// the accumulator.
     fn emitCompare(self: *HomeKernelCodegen, cond: Cond) !void {
@@ -4938,12 +4960,17 @@ pub const HomeKernelCodegen = struct {
                 try self.emit().movReg(.tmp, .acc);
                 try self.emit().pop(.acc);
 
+                const unsigned = switch (binary.op) {
+                    .Div, .IntDiv, .CheckedDiv, .Mod, .Less, .LessEq, .Greater, .GreaterEq =>
+                        self.integerUnsigned(binary.left) orelse self.integerUnsigned(binary.right) orelse false,
+                    else => false,
+                };
                 switch (binary.op) {
                     .Add, .CheckedAdd => try self.emit().binOp(.add),
                     .Sub, .CheckedSub => try self.emit().binOp(.sub),
                     .Mul, .CheckedMul => try self.emit().binOp(.mul),
-                    .Div, .IntDiv, .CheckedDiv => try self.emit().binOp(.div),
-                    .Mod => try self.emit().binOp(.rem),
+                    .Div, .IntDiv, .CheckedDiv => try self.emit().binOp(if (unsigned) .udiv else .div),
+                    .Mod => try self.emit().binOp(if (unsigned) .urem else .rem),
                     .BitAnd => try self.emit().binOp(.bit_and),
                     .BitOr => try self.emit().binOp(.bit_or),
                     .BitXor => try self.emit().binOp(.bit_xor),
@@ -4983,10 +5010,10 @@ pub const HomeKernelCodegen = struct {
                     },
                     .Equal => try self.emitCompare(.eq),
                     .NotEqual => try self.emitCompare(.ne),
-                    .Less => try self.emitCompare(.lt),
-                    .LessEq => try self.emitCompare(.le),
-                    .Greater => try self.emitCompare(.gt),
-                    .GreaterEq => try self.emitCompare(.ge),
+                    .Less => try self.emitCompare(if (unsigned) .ult else .lt),
+                    .LessEq => try self.emitCompare(if (unsigned) .ule else .le),
+                    .Greater => try self.emitCompare(if (unsigned) .ugt else .gt),
+                    .GreaterEq => try self.emitCompare(if (unsigned) .uge else .ge),
                     else => {
                         try self.print("    # unsupported binary operator: {s}\n", .{@tagName(binary.op)});
                     },
