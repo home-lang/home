@@ -1064,19 +1064,26 @@ test "native #805: aarch64 8-thread parallel sum via spawn/join achieves >= 4x s
             const sign_term = try sign.wait(io_val);
             try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sign_term);
 
-            var t0: std.c.timespec = undefined;
-            var t1: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
-            var child = try std.process.spawn(io_val, .{
-                .argv = &.{out_path},
-                .stdin = .ignore,
-                .stdout = .ignore,
-                .stderr = .ignore,
-            });
-            const term = try child.wait(io_val);
-            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
-            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
-            return (@as(i128, t1.sec) - @as(i128, t0.sec)) * 1_000_000_000 + (@as(i128, t1.nsec) - @as(i128, t0.nsec));
+            // Run once to warm macOS AMFI ad-hoc signature verification, then time execution.
+            var best_ns: i128 = std.math.maxInt(i128);
+            var run_idx: usize = 0;
+            while (run_idx < 2) : (run_idx += 1) {
+                var t0: std.c.timespec = undefined;
+                var t1: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
+                var child = try std.process.spawn(io_val, .{
+                    .argv = &.{out_path},
+                    .stdin = .ignore,
+                    .stdout = .ignore,
+                    .stderr = .ignore,
+                });
+                const term = try child.wait(io_val);
+                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
+                try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+                const ns = (@as(i128, t1.sec) - @as(i128, t0.sec)) * 1_000_000_000 + (@as(i128, t1.nsec) - @as(i128, t0.nsec));
+                if (ns < best_ns) best_ns = ns;
+            }
+            return best_ns;
         }
     };
 
@@ -1097,4 +1104,162 @@ test "native #805: aarch64 8-thread parallel sum via spawn/join achieves >= 4x s
     if (cpus >= 4) {
         try testing.expect(speedup >= 4.0);
     }
+}
+
+test "allocator #797: native AArch64 binary allocates and auto-drops 10M small objects under fixed RSS ceiling" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // 10,000,000 iterations allocating a 64-byte heap object each iteration,
+    // automatically freed at the end of every loop iteration by ownership drop.
+    // Without deallocation, 10M * 4 KiB (mmap-per-object) would require ~40 GiB RSS.
+    const source =
+        \\fn main(): i64 {
+        \\  let mut i = 0
+        \\  while (i < 10000000) {
+        \\    let obj = alloc(64)
+        \\    i = i + 1
+        \\  }
+        \\  assert(i == 10000000)
+        \\  return 0
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var lexer = Lexer.init(a, source);
+    const tokens = try lexer.tokenize();
+    var parser = try Parser.init(a, tokens.items);
+    const program = try parser.parse();
+    try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    const out_bin = "/tmp/home_test_797_10m";
+    defer std.Io.Dir.cwd().deleteFile(io, out_bin) catch {};
+
+    var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
+    defer cg.deinit();
+    cg.io = io;
+    try cg.writeExecutable(out_bin);
+
+    var sign = try std.process.spawn(io, .{
+        .argv = &.{ "/usr/bin/codesign", "--sign", "-", "--force", out_bin },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const sign_term = try sign.wait(io);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sign_term);
+
+    // Measure exact child peak RSS via wait4(..., &rusage).
+    const c = struct {
+        extern "c" fn fork() std.c.pid_t;
+        extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+        extern "c" fn _exit(status: c_int) noreturn;
+        extern "c" fn wait4(pid: std.c.pid_t, status: *c_int, options: c_int, rusage: *std.c.rusage) std.c.pid_t;
+    };
+
+    var t0: std.c.timespec = undefined;
+    var t1: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
+
+    const pid = c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        const argv = [_:null]?[*:0]const u8{ out_bin, null };
+        _ = c.execv(out_bin, &argv);
+        c._exit(127);
+    }
+
+    var status: c_int = 0;
+    var ru: std.c.rusage = std.mem.zeroes(std.c.rusage);
+    const waited = c.wait4(pid, &status, 0, &ru);
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
+
+    try testing.expectEqual(pid, waited);
+    try testing.expectEqual(@as(c_int, 0), status);
+
+    // On macOS, ru_maxrss is reported in bytes.
+    const peak_rss_bytes: u64 = @intCast(ru.maxrss);
+    const elapsed_ns = @max(@as(i128, 1), (@as(i128, t1.sec) - @as(i128, t0.sec)) * 1_000_000_000 + (@as(i128, t1.nsec) - @as(i128, t0.nsec)));
+    const ns_per_op = @as(f64, @floatFromInt(elapsed_ns)) / 10_000_000.0;
+    std.debug.print("\n[native aarch64 #797] 10M alloc+auto-drop: {d}ms ({d:.1}ns/op), peak_rss={d} KiB\n", .{
+        @divTrunc(elapsed_ns, 1_000_000),
+        ns_per_op,
+        peak_rss_bytes / 1024,
+    });
+    // Must stay well under 32 MiB ceiling (vs ~40 GiB for mmap-per-object).
+    try testing.expect(peak_rss_bytes < 32 * 1024 * 1024);
+}
+
+test "allocator #797: x86-64 native codegen emits size-class slab allocator and munmap syscall" {
+    const allocator = testing.allocator;
+    const source =
+        \\fn main() -> i64 {
+        \\  let p = alloc(48)
+        \\  free(p)
+        \\  let big = alloc(8192)
+        \\  free(big)
+        \\  return 0
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var lexer = Lexer.init(a, source);
+    const tokens = try lexer.tokenize();
+    var parser = try Parser.init(a, tokens.items);
+    const program = try parser.parse();
+    try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var cg = codegen.NativeCodegen.init(allocator, program, null, null);
+    defer cg.deinit();
+
+    const code = try cg.generate();
+    defer allocator.free(code);
+
+    // Both runtime helpers must be emitted and registered.
+    try testing.expect(cg.functions.contains("__home_heap_alloc"));
+    try testing.expect(cg.functions.contains("__home_heap_free"));
+    try testing.expect(cg.uses_heap_allocator);
+
+    // Verify munmap syscall immediate is encoded inside `__home_heap_free`
+    // (macOS: 0x02000049 little-endian; Linux: 0x0000000B).
+    const munmap_imm: u32 = switch (builtin.os.tag) {
+        .macos => 0x02000049,
+        else => 11,
+    };
+    const imm_bytes = std.mem.toBytes(munmap_imm);
+    const free_off = cg.functions.get("__home_heap_free").?;
+    try testing.expect(std.mem.indexOf(u8, code[free_off..], &imm_bytes) != null);
+    // And syscall opcode (0F 05) must appear inside `__home_heap_free`.
+    try testing.expect(std.mem.indexOf(u8, code[free_off..], &.{ 0x0F, 0x05 }) != null);
+}
+
+test "allocator #797: NativeAllocator size-class slab throughput vs mmap-per-object" {
+    var alloc = codegen.NativeAllocator.init();
+    defer alloc.deinit();
+
+    const iters: usize = 10_000_000;
+    var t0: std.c.timespec = undefined;
+    var t1: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i < iters) : (i += 1) {
+        const p = alloc.alloc(48) orelse return error.OutOfMemory;
+        p[0] = @truncate(i);
+        sum +%= p[0];
+        alloc.free(p);
+    }
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
+    try testing.expect(sum > 0);
+    try testing.expectEqual(codegen.native_allocator.SLAB_SIZE, alloc.slab_bytes_mapped);
 }

@@ -648,6 +648,12 @@ pub const NativeCodegen = struct {
     data_literals: std.ArrayList([]const u8),
     /// Current offset for binary data (starts after strings end)
     data_literals_offset: usize,
+    /// Set when any heap allocation/deallocation is emitted; reserves a 64-byte
+    /// 8-class freelist table at the tail of `__DATA` and emits `__home_heap_alloc`
+    /// and `__home_heap_free` helpers.
+    uses_heap_allocator: bool = false,
+    /// Positions of RIP-relative LEA displacements referencing the heap freelist table.
+    heap_freelist_fixups: std.ArrayList(usize),
 
     // Trait vtables (per (trait, type) pair). Each vtable is a contiguous
     // array of function pointers placed in the data section. Method calls on
@@ -768,6 +774,8 @@ pub const NativeCodegen = struct {
             .string_fixups = std.ArrayList(StringFixup).empty,
             .data_literals = std.ArrayList([]const u8).empty,
             .data_literals_offset = 0,
+            .uses_heap_allocator = false,
+            .heap_freelist_fixups = std.ArrayList(usize).empty,
             .trait_vtables = std.StringHashMap(VtableInfo).init(allocator),
             .trait_decls = std.StringHashMap(*ast.TraitDecl).init(allocator),
             .impl_set = std.StringHashMap(void).init(allocator),
@@ -946,6 +954,7 @@ pub const NativeCodegen = struct {
             self.allocator.free(data);
         }
         self.data_literals.deinit(self.allocator);
+        self.heap_freelist_fixups.deinit(self.allocator);
 
         // Free trait_vtables (keys are owned, values hold an inner hashmap).
         var vt_it = self.trait_vtables.iterator();
@@ -1182,6 +1191,9 @@ pub const NativeCodegen = struct {
             size += str.len + 1;
         }
         size += self.data_literals_offset;
+        if (self.uses_heap_allocator) {
+            size += 64; // 8 size-class freelist heads (16..2048 bytes)
+        }
         return size;
     }
 
@@ -2959,6 +2971,12 @@ pub const NativeCodegen = struct {
             offset += blob.len;
         }
 
+        // 3) Zero-initialized 8-class freelist heads for the native slab allocator.
+        if (self.uses_heap_allocator) {
+            @memset(data[offset..][0..64], 0);
+            offset += 64;
+        }
+
         return data;
     }
 
@@ -3006,6 +3024,16 @@ pub const NativeCodegen = struct {
             // Patch the displacement in the code
             try self.assembler.patchLeaRipRel(fixup.code_pos, displacement);
         }
+
+        if (self.uses_heap_allocator and self.heap_freelist_fixups.items.len > 0) {
+            const freelist_data_offset = self.getDataSectionSize() - 64;
+            const target_address = data_section_file_offset + freelist_data_offset;
+            for (self.heap_freelist_fixups.items) |code_pos| {
+                const rip_after_lea = text_section_base + code_pos + 4;
+                const displacement = @as(i32, @intCast(@as(i64, @intCast(target_address)) - @as(i64, @intCast(rip_after_lea))));
+                try self.assembler.patchLeaRipRel(code_pos, displacement);
+            }
+        }
     }
 
     pub fn generate(self: *NativeCodegen) ![]const u8 {
@@ -3031,6 +3059,9 @@ pub const NativeCodegen = struct {
             .ImportDecl => {},
             else => try self.generateStmt(stmt),
         };
+        if (self.uses_heap_allocator) {
+            try self.emitHeapAllocatorHelpers();
+        }
         try self.resolvePendingFunctionCalls();
 
         return try self.assembler.getCode();
@@ -3339,6 +3370,9 @@ pub const NativeCodegen = struct {
             .ImportDecl => {},
             else => try self.generateStmt(stmt),
         };
+        if (self.uses_heap_allocator) {
+            try self.emitHeapAllocatorHelpers();
+        }
         try self.resolvePendingFunctionCalls();
 
         // Calculate data section file offset (after code + padding)
@@ -5477,47 +5511,247 @@ pub const NativeCodegen = struct {
     /// them later from a different stack frame). Stack-bump would point at
     /// freed memory.
     ///
+    /// Allocate `rdi` bytes from the native size-class slab allocator.
+    ///
+    /// Small blocks (`size + 8 <= 2048`) are served in O(1) from per-class
+    /// freelists backed by 64 KiB `mmap` slabs (zero syscalls in steady state).
+    /// Large blocks (`size + 8 > 2048`) use page-rounded `mmap` and are unmapped
+    /// via `munmap` when passed to `heapFree()`.
+    ///
     /// Calling convention:
     ///   in:  rdi = size in bytes
-    ///   out: rax = page-aligned pointer (always at least `size` bytes)
+    ///   out: rax = 8-byte aligned user pointer (at least `size` bytes)
     ///   clobbers: rdi, rsi, rdx, r10, r8, r9, rcx, r11
     fn heapAlloc(self: *NativeCodegen) !void {
-        // Round size up to a page (4096) so mmap accepts it cleanly.
-        //   rsi = (rdi + 4095) & ~4095
-        // x64 lacks an immediate-mask form we can reach with the current
-        // assembler helpers, so we materialize ~4095 in rcx and use and.
+        self.uses_heap_allocator = true;
+        const call_pos = self.assembler.getPosition();
+        try self.assembler.callRel32(0);
+        const owned = try self.allocator.dupe(u8, "__home_heap_alloc");
+        errdefer self.allocator.free(owned);
+        try self.pending_function_calls.append(self.allocator, .{
+            .rel32_pos = call_pos + 1,
+            .callee = owned,
+        });
+    }
+
+    /// Release a pointer previously returned by `heapAlloc()`.
+    ///
+    /// Small blocks are pushed back onto their size-class freelist in O(1);
+    /// large blocks issue a real `munmap` syscall to return pages to the OS.
+    ///
+    /// Calling convention:
+    ///   in:  rdi = user pointer (0 / null is a safe no-op)
+    ///   clobbers: rax, rcx, rdx, rsi, rdi, r8, r11
+    fn heapFree(self: *NativeCodegen) !void {
+        self.uses_heap_allocator = true;
+        const call_pos = self.assembler.getPosition();
+        try self.assembler.callRel32(0);
+        const owned = try self.allocator.dupe(u8, "__home_heap_free");
+        errdefer self.allocator.free(owned);
+        try self.pending_function_calls.append(self.allocator, .{
+            .rel32_pos = call_pos + 1,
+            .callee = owned,
+        });
+    }
+
+    /// Emit the shared `__home_heap_alloc` and `__home_heap_free` runtime
+    /// helpers into `__TEXT` (once per binary, only when heap ops are used).
+    fn emitHeapAllocatorHelpers(self: *NativeCodegen) !void {
+        if (self.functions.contains("__home_heap_alloc")) return;
+
+        const mmap_syscall: u64 = switch (builtin.os.tag) {
+            .macos => 0x20000C5,
+            .linux => 9,
+            else => 9,
+        };
+        const munmap_syscall: u64 = switch (builtin.os.tag) {
+            .macos => 0x2000049,
+            .linux => 11,
+            else => 11,
+        };
+        const mmap_flags: u64 = switch (builtin.os.tag) {
+            .macos => 0x1002, // MAP_ANON | MAP_PRIVATE
+            .linux => 0x22, // MAP_ANONYMOUS | MAP_PRIVATE
+            else => 0x22,
+        };
+
+        // ------------------------------------------------------------
+        // __home_heap_alloc(rdi = requested_size) -> rax = user_ptr
+        // ------------------------------------------------------------
+        const alloc_pos = self.assembler.getPosition();
+        const alloc_key = try self.allocator.dupe(u8, "__home_heap_alloc");
+        errdefer self.allocator.free(alloc_key);
+        try self.functions.put(alloc_key, alloc_pos);
+
+        // total = rdi + 8 (8-byte hidden header at [user_ptr - 8])
+        try self.assembler.addRegImm(.rdi, 8);
+        try self.assembler.cmpRegImm(.rdi, 2048);
+        const jg_large = self.assembler.getPosition();
+        try self.assembler.jgRel32(0);
+
+        // Small size-class selection: rcx = class_idx (0..7), rdx = block_size (16 << rcx)
+        try self.assembler.xorRegReg(.rcx, .rcx);
+        try self.assembler.movRegImm64(.rdx, 16);
+        const class_loop = self.assembler.getPosition();
+        try self.assembler.cmpRegReg(.rdx, .rdi);
+        const jge_found_class = self.assembler.getPosition();
+        try self.assembler.jgeRel32(0);
+        try self.assembler.shlRegImm8(.rdx, 1);
+        try self.assembler.addRegImm(.rcx, 1);
+        const jmp_class = self.assembler.getPosition();
+        try self.assembler.jmpRel32(0);
+        try self.assembler.patchJmpRel32(jmp_class, @as(i32, @intCast(class_loop)) - @as(i32, @intCast(jmp_class + 5)));
+
+        const found_class_pos = self.assembler.getPosition();
+        try self.assembler.patchJgeRel32(jge_found_class, @as(i32, @intCast(found_class_pos)) - @as(i32, @intCast(jge_found_class + 6)));
+
+        // r8 = &freelist[rcx]
+        const lea_alloc_disp = try self.assembler.leaRipRel(.r8, 0);
+        try self.heap_freelist_fixups.append(self.allocator, lea_alloc_disp);
+        try self.assembler.movRegReg(.r9, .rcx);
+        try self.assembler.shlRegImm8(.r9, 3);
+        try self.assembler.addRegReg(.r8, .r9);
+
+        // rax = freelist[rcx]; if non-null, pop head in O(1) without syscall!
+        try self.assembler.movRegMem(.rax, .r8, 0);
+        try self.assembler.testRegReg(.rax, .rax);
+        const jz_refill = self.assembler.getPosition();
+        try self.assembler.jeRel32(0);
+
+        // Fast path pop:
+        try self.assembler.movRegMem(.r10, .rax, 0); // r10 = node->next
+        try self.assembler.movMemReg(.r8, 0, .r10); // freelist[rcx] = next
+        try self.assembler.movMemReg(.rax, 0, .rcx); // header = class_idx
+        try self.assembler.addRegImm(.rax, 8); // return user_ptr = base + 8
+        try self.assembler.ret();
+
+        // Slow path: refill class `rcx` (block_size = `rdx`) with a 64 KiB slab.
+        const refill_pos = self.assembler.getPosition();
+        try self.assembler.patchJeRel32(jz_refill, @as(i32, @intCast(refill_pos)) - @as(i32, @intCast(jz_refill + 6)));
+        try self.assembler.pushReg(.rcx); // save class_idx
+        try self.assembler.pushReg(.rdx); // save block_size
+        try self.assembler.pushReg(.r8); // save &freelist[rcx]
+
+        try self.assembler.movRegImm64(.rdi, 0);
+        try self.assembler.movRegImm64(.rsi, 65536); // 64 KiB slab
+        try self.assembler.movRegImm64(.rdx, 3); // PROT_READ | PROT_WRITE
+        try self.assembler.movRegImm64(.r10, mmap_flags);
+        try self.assembler.movRegImm64(.r8, @bitCast(@as(i64, -1)));
+        try self.assembler.movRegImm64(.r9, 0);
+        try self.assembler.movRegImm64(.rax, mmap_syscall);
+        try self.assembler.syscall();
+
+        try self.assembler.cmpRegImm(.rax, -1);
+        const jne_slab_ok = self.assembler.getPosition();
+        try self.assembler.jneRel32(0);
+        try self.emitRuntimePanic("panic: out of memory (slab mmap failed)");
+        const slab_ok = self.assembler.getPosition();
+        try self.assembler.patchJneRel32(jne_slab_ok, @as(i32, @intCast(slab_ok)) - @as(i32, @intCast(jne_slab_ok + 6)));
+
+        try self.assembler.popReg(.r8); // &freelist[rcx]
+        try self.assembler.popReg(.rdx); // block_size
+        try self.assembler.popReg(.rcx); // class_idx
+
+        // Carve blocks [1 .. N-1] onto freelist[rcx]; keep block 0 in rax.
+        // r9 = cur = rax + block_size; r10 = end = rax + 65536; r11 = head = 0
+        try self.assembler.movRegReg(.r9, .rax);
+        try self.assembler.addRegReg(.r9, .rdx);
+        try self.assembler.movRegReg(.r10, .rax);
+        try self.assembler.addRegImm(.r10, 65536);
+        try self.assembler.xorRegReg(.r11, .r11);
+
+        const carve_loop = self.assembler.getPosition();
+        try self.assembler.cmpRegReg(.r9, .r10);
+        const jge_carve_done = self.assembler.getPosition();
+        try self.assembler.jgeRel32(0);
+        try self.assembler.movMemReg(.r9, 0, .r11); // cur->next = head
+        try self.assembler.movRegReg(.r11, .r9); // head = cur
+        try self.assembler.addRegReg(.r9, .rdx); // cur += block_size
+        const jmp_carve = self.assembler.getPosition();
+        try self.assembler.jmpRel32(0);
+        try self.assembler.patchJmpRel32(jmp_carve, @as(i32, @intCast(carve_loop)) - @as(i32, @intCast(jmp_carve + 5)));
+
+        const carve_done = self.assembler.getPosition();
+        try self.assembler.patchJgeRel32(jge_carve_done, @as(i32, @intCast(carve_done)) - @as(i32, @intCast(jge_carve_done + 6)));
+
+        try self.assembler.movMemReg(.r8, 0, .r11); // freelist[rcx] = head
+        try self.assembler.movMemReg(.rax, 0, .rcx); // block0.header = class_idx
+        try self.assembler.addRegImm(.rax, 8); // return block0 + 8
+        try self.assembler.ret();
+
+        // Large allocation (> 2048 bytes): page-rounded mmap with LARGE_FLAG | mapped_len header.
+        const large_pos = self.assembler.getPosition();
+        try self.assembler.patchJgRel32(jg_large, @as(i32, @intCast(large_pos)) - @as(i32, @intCast(jg_large + 6)));
         try self.assembler.movRegReg(.rsi, .rdi);
         try self.assembler.addRegImm(.rsi, 4095);
         try self.assembler.movRegImm64(.rcx, @bitCast(@as(i64, -4096)));
-        try self.assembler.andRegReg(.rsi, .rcx);
+        try self.assembler.andRegReg(.rsi, .rcx); // rsi = mapped_len
+        try self.assembler.pushReg(.rsi); // save mapped_len
 
-        // mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE, -1, 0)
-        try self.assembler.movRegImm64(.rdi, 0); // addr = NULL
-        try self.assembler.movRegImm64(.rdx, 3); // PROT_READ|PROT_WRITE
-        try self.assembler.movRegImm64(.r10, 0x1002); // MAP_ANON|MAP_PRIVATE
-        try self.assembler.movRegImm64(.r8, @bitCast(@as(i64, -1))); // fd = -1
-        try self.assembler.movRegImm64(.r9, 0); // offset = 0
-        // syscall number: macOS uses 0x20000C5 for mmap (BSD syscall class).
-        const mmap_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x20000C5,
-            .linux => 9, // mmap on linux x86-64
-            else => 9,
-        };
+        try self.assembler.movRegImm64(.rdi, 0);
+        try self.assembler.movRegImm64(.rdx, 3);
+        try self.assembler.movRegImm64(.r10, mmap_flags);
+        try self.assembler.movRegImm64(.r8, @bitCast(@as(i64, -1)));
+        try self.assembler.movRegImm64(.r9, 0);
         try self.assembler.movRegImm64(.rax, mmap_syscall);
         try self.assembler.syscall();
-        // Check for MAP_FAILED: mmap returns -1 (or small negative
-        // -errno on macOS) on failure. Without this guard a failed
-        // allocation silently hands -1 to every caller as a "valid"
-        // pointer, causing writes to 0xFFFFFFFFFFFFFFFF.
+
         try self.assembler.cmpRegImm(.rax, -1);
-        const jne_ok = self.assembler.getPosition();
+        const jne_large_ok = self.assembler.getPosition();
         try self.assembler.jneRel32(0);
         try self.emitRuntimePanic("panic: out of memory (mmap failed)");
-        const ok_target = self.assembler.getPosition();
-        try self.assembler.patchJneRel32(
-            jne_ok,
-            @as(i32, @intCast(ok_target)) - @as(i32, @intCast(jne_ok + 6)),
-        );
+        const large_ok = self.assembler.getPosition();
+        try self.assembler.patchJneRel32(jne_large_ok, @as(i32, @intCast(large_ok)) - @as(i32, @intCast(jne_large_ok + 6)));
+
+        try self.assembler.popReg(.rsi); // mapped_len
+        try self.assembler.movRegImm64(.rcx, std.math.minInt(i64)); // bit 63 = LARGE_FLAG
+        try self.assembler.orRegReg(.rsi, .rcx); // tag = LARGE_FLAG | mapped_len
+        try self.assembler.movMemReg(.rax, 0, .rsi);
+        try self.assembler.addRegImm(.rax, 8);
+        try self.assembler.ret();
+
+        // ------------------------------------------------------------
+        // __home_heap_free(rdi = user_ptr)
+        // ------------------------------------------------------------
+        const free_pos = self.assembler.getPosition();
+        const free_key = try self.allocator.dupe(u8, "__home_heap_free");
+        errdefer self.allocator.free(free_key);
+        try self.functions.put(free_key, free_pos);
+
+        // Null pointer check
+        try self.assembler.testRegReg(.rdi, .rdi);
+        const jne_nonnull = self.assembler.getPosition();
+        try self.assembler.jneRel32(0);
+        try self.assembler.ret();
+        const nonnull_pos = self.assembler.getPosition();
+        try self.assembler.patchJneRel32(jne_nonnull, @as(i32, @intCast(nonnull_pos)) - @as(i32, @intCast(jne_nonnull + 6)));
+
+        // base = user_ptr - 8; rax = header tag
+        try self.assembler.subRegImm(.rdi, 8);
+        try self.assembler.movRegMem(.rax, .rdi, 0);
+        try self.assembler.testRegReg(.rax, .rax);
+        const jl_large_free = self.assembler.getPosition();
+        try self.assembler.jlRel32(0); // bit 63 set (signed < 0) => large mmap block
+
+        // Small block: push base onto freelist[rax] in O(1)
+        const lea_free_disp = try self.assembler.leaRipRel(.r8, 0);
+        try self.heap_freelist_fixups.append(self.allocator, lea_free_disp);
+        try self.assembler.shlRegImm8(.rax, 3);
+        try self.assembler.addRegReg(.r8, .rax); // r8 = &freelist[class_idx]
+        try self.assembler.movRegMem(.rdx, .r8, 0); // rdx = old_head
+        try self.assembler.movMemReg(.rdi, 0, .rdx); // base->next = old_head
+        try self.assembler.movMemReg(.r8, 0, .rdi); // freelist[class_idx] = base
+        try self.assembler.ret();
+
+        // Large block: munmap(base, tag & ~LARGE_FLAG)
+        const large_free_pos = self.assembler.getPosition();
+        try self.assembler.patchJlRel32(jl_large_free, @as(i32, @intCast(large_free_pos)) - @as(i32, @intCast(jl_large_free + 6)));
+        try self.assembler.movRegReg(.rsi, .rax);
+        try self.assembler.movRegImm64(.rcx, std.math.maxInt(i64)); // ~LARGE_FLAG
+        try self.assembler.andRegReg(.rsi, .rcx); // rsi = mapped_len
+        try self.assembler.movRegImm64(.rax, munmap_syscall);
+        try self.assembler.syscall();
+        try self.assembler.ret();
     }
 
     /// Emit a silent bounds-check panic: exit(101) without printing a
@@ -8394,8 +8628,8 @@ pub const NativeCodegen = struct {
                     }
 
                     // string.upper() and string.lower() - ASCII case conversion.
-                    // Allocates a new heap buffer (via heapAlloc, currently a stack
-                    // native heap) and copies the string with case applied.
+                    // Allocates a new heap buffer via the native size-class
+                    // allocator and copies the string with case applied.
                     if (std.mem.eql(u8, method_name, "upper") or std.mem.eql(u8, method_name, "lower")) {
                         const to_upper = std.mem.eql(u8, method_name, "upper");
                         try self.generateExpr(member.object); // rax = string ptr
@@ -8583,9 +8817,12 @@ pub const NativeCodegen = struct {
                         try self.assembler.movRegReg(.rdi, .rax);
                         try self.assembler.movRegReg(.rsi, .r9);
                         // rep movsb (F3 A4) — copies rcx bytes from
-                        // [rsi] to [rdi], incrementing both.
+                        // [rsi] to [rdi], incrementing both (r9 still holds old_data).
                         try self.assembler.code.append(self.allocator, 0xF3);
                         try self.assembler.code.append(self.allocator, 0xA4);
+                        // Release old backing buffer to prevent unbounded growth.
+                        try self.assembler.movRegReg(.rdi, .r9);
+                        try self.heapFree();
                         // Reload len/cap for the happy path below.
                         try self.assembler.movRegMem(.rax, .rsp, 0); // header (top of stack)
                         try self.assembler.movRegMem(.rcx, .rax, 0); // len
@@ -8857,6 +9094,21 @@ pub const NativeCodegen = struct {
 
                     // Handle built-in functions
                     if (try self.tryEmitAtomicBuiltin(func_name, call)) return;
+                    if (std.mem.eql(u8, func_name, "alloc") or std.mem.eql(u8, func_name, "heap_alloc")) {
+                        if (call.args.len != 1) return error.UnsupportedFeature;
+                        try self.generateExpr(call.args[0]);
+                        try self.assembler.movRegReg(.rdi, .rax);
+                        try self.heapAlloc();
+                        return;
+                    }
+                    if (std.mem.eql(u8, func_name, "free") or std.mem.eql(u8, func_name, "heap_free") or std.mem.eql(u8, func_name, "drop")) {
+                        if (call.args.len != 1) return error.UnsupportedFeature;
+                        try self.generateExpr(call.args[0]);
+                        try self.assembler.movRegReg(.rdi, .rax);
+                        try self.heapFree();
+                        try self.assembler.movRegImm64(.rax, 0);
+                        return;
+                    }
                     if (std.mem.eql(u8, func_name, "panic")) {
                         if (call.args.len != 1) return error.UnsupportedFeature;
                         try self.generateExpr(call.args[0]);

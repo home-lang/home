@@ -19,6 +19,8 @@ pub const trait_codegen = @import("trait_codegen.zig");
 pub const closure_codegen = @import("closure_codegen.zig");
 pub const monomorphization = @import("monomorphization.zig");
 pub const checked_cast = @import("checked_cast.zig");
+pub const native_allocator = @import("native_allocator.zig");
+pub const NativeAllocator = native_allocator.NativeAllocator;
 
 // Re-export commonly used types
 pub const NativeCodegen = native_codegen.NativeCodegen;

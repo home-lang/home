@@ -19,6 +19,7 @@ const Formatter = @import("formatter").Formatter;
 const threading_mod = @import("threading");
 comptime {
     _ = threading_mod.c_abi;
+    _ = codegen_mod.native_allocator;
 }
 const DiagnosticReporter = @import("diagnostics").DiagnosticReporter;
 const EnhancedReporter = @import("diagnostics").enhanced_reporter.EnhancedReporter;

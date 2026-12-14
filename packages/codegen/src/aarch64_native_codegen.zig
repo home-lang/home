@@ -97,6 +97,12 @@ const ExternStubFixup = struct {
     adrp_pos: usize,
 };
 
+const OwnedHeapLocal = struct {
+    name: []const u8,
+    slot: u32,
+    freed: bool = false,
+};
+
 const THREADING_IMPORTS = [_][]const u8{
     "_malloc",
     "_free",
@@ -179,12 +185,15 @@ pub const Aarch64NativeCodegen = struct {
     /// take a register pair) and return types (so let-decl can spill
     /// returned 16-byte enums correctly).
     fn_decls: std.StringHashMap(*const ast.FnDecl),
-    /// Set when the program uses `spawn` or `.join()`, triggering emission of
-    /// pthread trampolines and PIE GOT stubs bound to `libSystem.B.dylib`.
+    /// Set when the program uses `spawn`, `.join()`, `alloc`, or `free`,
+    /// triggering emission of pthread trampolines and PIE GOT stubs bound to `libSystem.B.dylib`.
     uses_threading: bool = false,
     spawn_thunks: std.ArrayList(SpawnThunk),
     thunk_adr_fixups: std.ArrayList(ThunkAdrFixup),
     extern_stub_adrp_fixups: std.ArrayList(ExternStubFixup),
+    /// Stack of heap-allocated locals owned by the current function/block scope
+    /// that must be automatically freed at ownership drop points (unless moved/returned).
+    owned_heap_locals: std.ArrayList(OwnedHeapLocal),
 
     pub fn init(allocator: std.mem.Allocator, program: *const ast.Program) Aarch64NativeCodegen {
         return .{
@@ -210,6 +219,7 @@ pub const Aarch64NativeCodegen = struct {
             .spawn_thunks = std.ArrayList(SpawnThunk).empty,
             .thunk_adr_fixups = std.ArrayList(ThunkAdrFixup).empty,
             .extern_stub_adrp_fixups = std.ArrayList(ExternStubFixup).empty,
+            .owned_heap_locals = std.ArrayList(OwnedHeapLocal).empty,
         };
     }
 
@@ -266,6 +276,7 @@ pub const Aarch64NativeCodegen = struct {
         self.spawn_thunks.deinit(self.allocator);
         self.thunk_adr_fixups.deinit(self.allocator);
         self.extern_stub_adrp_fixups.deinit(self.allocator);
+        self.owned_heap_locals.deinit(self.allocator);
     }
 
     fn qualify(self: *Aarch64NativeCodegen, prefix: []const u8, name: []const u8) ![]u8 {
@@ -535,9 +546,13 @@ pub const Aarch64NativeCodegen = struct {
         const exit_branch_pos = self.assembler.getPosition();
         try self.assembler.bcond(.eq, 0); // placeholder
 
+        const heap_mark = self.owned_heap_locals.items.len;
         for (while_stmt.body.statements) |stmt| {
             try self.generateStmt(stmt);
         }
+        // Automatically free any heap locals owned by this loop iteration before looping.
+        try self.emitDropHeapLocals(heap_mark, null);
+        self.owned_heap_locals.items.len = heap_mark;
 
         // Zig-style continue-expression: `while (cond) : (cexpr) { body }`
         // runs `cexpr` after each iteration, immediately before the back-edge.
@@ -564,9 +579,12 @@ pub const Aarch64NativeCodegen = struct {
         try self.assembler.bcond(.eq, 0); // placeholder, patched below
 
         // Then block.
+        const then_heap_mark = self.owned_heap_locals.items.len;
         for (if_stmt.then_block.statements) |stmt| {
             try self.generateStmt(stmt);
         }
+        try self.emitDropHeapLocals(then_heap_mark, null);
+        self.owned_heap_locals.items.len = then_heap_mark;
 
         if (if_stmt.else_block) |else_block| {
             // After the then block, branch unconditionally over the else block.
@@ -576,9 +594,12 @@ pub const Aarch64NativeCodegen = struct {
             // Patch the b.eq to land here (start of else).
             try self.assembler.patchBcond(skip_then_pos, .eq, self.assembler.getPosition());
 
+            const else_heap_mark = self.owned_heap_locals.items.len;
             for (else_block.statements) |stmt| {
                 try self.generateStmt(stmt);
             }
+            try self.emitDropHeapLocals(else_heap_mark, null);
+            self.owned_heap_locals.items.len = else_heap_mark;
 
             // Patch the unconditional jump to land after the else block.
             try self.assembler.patchB(skip_else_pos, self.assembler.getPosition());
@@ -665,9 +686,12 @@ pub const Aarch64NativeCodegen = struct {
             self.next_slot = slot_off;
         }
 
+        self.owned_heap_locals.clearRetainingCapacity();
         for (func.body.statements) |stmt| {
             try self.generateStmt(stmt);
         }
+        try self.emitDropHeapLocals(0, null);
+        self.owned_heap_locals.clearRetainingCapacity();
 
         // Implicit return-0 / fall-through-ret at the end of the function so
         // bodies that don't end in an explicit `return` still exit cleanly
@@ -780,6 +804,16 @@ pub const Aarch64NativeCodegen = struct {
 
         // delta is 0 here — top-level statement, no expr in flight.
         try self.assembler.strRegMem(.x0, .sp, @intCast(slot));
+
+        // Track heap allocations (`let p = alloc(...)` / `heap_alloc(...)`) so
+        // they are automatically freed at scope/loop-iteration exit.
+        if (isHeapAllocExpr(decl.value.?)) {
+            try self.owned_heap_locals.append(self.allocator, .{
+                .name = decl.name,
+                .slot = slot,
+                .freed = false,
+            });
+        }
     }
 
     /// Lay down a payload-bearing enum value into a fresh 16-byte local
@@ -885,6 +919,19 @@ pub const Aarch64NativeCodegen = struct {
             }
         } else {
             try self.assembler.movRegImm64(.x0, 0);
+        }
+
+        // Drop all owned heap locals in reverse order, skipping any returned local.
+        const returned_ident: ?[]const u8 = if (ret.value) |v| switch (v.*) {
+            .Identifier => |id| id.name,
+            else => null,
+        } else null;
+        if (self.hasUnfreedHeapLocals(0, returned_ident)) {
+            try self.assembler.pushReg(.x0);
+            self.stack_delta += 16;
+            try self.emitDropHeapLocals(0, returned_ident);
+            try self.assembler.popReg(.x0);
+            self.stack_delta -= 16;
         }
 
         const is_main = if (self.current_function_name) |name|
@@ -1411,6 +1458,35 @@ pub const Aarch64NativeCodegen = struct {
         if (std.mem.eql(u8, callee_name, "assert")) {
             return self.emitAssertBuiltin(call);
         }
+        if (std.mem.eql(u8, callee_name, "alloc") or std.mem.eql(u8, callee_name, "heap_alloc")) {
+            if (call.args.len != 1) return error.NotImplemented;
+            if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
+            self.uses_threading = true;
+            try self.generateExpr(call.args[0]);
+            try self.emitPendingBl("__ext__malloc");
+            return;
+        }
+        if (std.mem.eql(u8, callee_name, "free") or std.mem.eql(u8, callee_name, "heap_free") or std.mem.eql(u8, callee_name, "drop")) {
+            if (call.args.len != 1) return error.NotImplemented;
+            if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
+            self.uses_threading = true;
+            try self.generateExpr(call.args[0]);
+            try self.emitPendingBl("__ext__free");
+            // Mark matching local as explicitly freed so scope-exit drop won't double-free.
+            if (call.args[0].* == .Identifier) {
+                const freed_name = call.args[0].Identifier.name;
+                var idx = self.owned_heap_locals.items.len;
+                while (idx > 0) {
+                    idx -= 1;
+                    if (!self.owned_heap_locals.items[idx].freed and std.mem.eql(u8, self.owned_heap_locals.items[idx].name, freed_name)) {
+                        self.owned_heap_locals.items[idx].freed = true;
+                        break;
+                    }
+                }
+            }
+            try self.assembler.movRegImm64(.x0, 0);
+            return;
+        }
         if (try self.tryEmitAtomicBuiltin(callee_name, call)) {
             return;
         }
@@ -1572,6 +1648,43 @@ pub const Aarch64NativeCodegen = struct {
     fn emitCompare(self: *Aarch64NativeCodegen, cond: arm64.Assembler.Cond) !void {
         try self.assembler.cmpRegReg(.x1, .x0);
         try self.assembler.cset(.x0, cond);
+    }
+
+    fn isHeapAllocExpr(expr: *const ast.Expr) bool {
+        if (expr.* != .CallExpr) return false;
+        const call = expr.CallExpr;
+        if (call.callee.* != .Identifier) return false;
+        const name = call.callee.Identifier.name;
+        return std.mem.eql(u8, name, "alloc") or std.mem.eql(u8, name, "heap_alloc");
+    }
+
+    fn hasUnfreedHeapLocals(self: *const Aarch64NativeCodegen, mark: usize, skip_name: ?[]const u8) bool {
+        var idx = self.owned_heap_locals.items.len;
+        while (idx > mark) {
+            idx -= 1;
+            const item = self.owned_heap_locals.items[idx];
+            if (item.freed) continue;
+            if (skip_name) |sn| {
+                if (std.mem.eql(u8, item.name, sn)) continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn emitDropHeapLocals(self: *Aarch64NativeCodegen, mark: usize, skip_name: ?[]const u8) CodegenError!void {
+        var idx = self.owned_heap_locals.items.len;
+        while (idx > mark) {
+            idx -= 1;
+            const item = self.owned_heap_locals.items[idx];
+            if (item.freed) continue;
+            if (skip_name) |sn| {
+                if (std.mem.eql(u8, item.name, sn)) continue;
+            }
+            self.uses_threading = true;
+            try self.assembler.ldrRegMem(.x0, .sp, @intCast(item.slot + self.stack_delta));
+            try self.emitPendingBl("__ext__free");
+        }
     }
 
     fn emitAssertCond(self: *Aarch64NativeCodegen, cond: *ast.Expr) CodegenError!void {
