@@ -815,6 +815,76 @@ In hybrid execution (`home run` with AOT-compiled sound-typed modules registered
 
 ---
 
+### D017: Whole-Program JS/TS AOT Architecture (`zig-js` Zero-JIT `libhome-aot-rt`, Unified SSA AOT IR, & Single-Binary `home`)
+
+**Status**: Decided (Epic `#1070`, Tracking `#1071`)  
+**Priority**: HIGH  
+**Decided**: 2026-12-14  
+**Tracking**: #1070, #1071
+
+**Context**:
+Epic `#814` delivered an initial HIR-to-AArch64 spike (`packages/ts_aot/src/ts_aot.zig`, `#800`) for a small integer/fixed-class subset and an FFI hybrid runner (`#815`, `D016`), while standalone JS/TS apps still append source text onto `home-tool` (`47 MB`, `HOMESTA1`/`HOMEBC01`) or `home-app` (`~5 MB`, bytecode interpreter eagerly evaluating 29 JS builtin shims on startup).
+
+To compile arbitrary real-world multi-megabyte TypeScript/JavaScript applications and `node_modules` (CLI tools, TUI agents such as Claude Code, HTTP servers, desktop apps) ahead-of-time to native machine code—targeting **≥ 40% lower memory**, **≥ 40% lower CPU**, **≥ 30% faster cold startup**, and **≥ 25% smaller binaries**—while retiring both `home-tool` and `home-app` into a single `home` binary, Home adopts the following architecture.
+
+**Options Considered**:
+
+1. **Fork/patch C++ WebKit/JavaScriptCore (Bun-style `Source/JavaScriptCore/aot`)**
+   - *Pros*: Reuses JSC `Structure`/GC directly.
+   - *Cons*: Heavy C++ fork maintenance, multi-hour builds, ~40–50 MB baseline binary footprint, external WebKit checkout coupling, harder cross-compilation to Windows/Linux.
+2. **Pure zero-runtime native subset only (extending `#800` without JS runtime)**
+   - *Pros*: Sub-100 KB binaries, C/Rust speed.
+   - *Cons*: Cannot compile dynamic npm packages, `JSON.parse`, closures/prototypes/exceptions/async, or real-world TypeScript applications.
+3. **`zig-js` Zero-JIT Modular AOT Runtime (`libhome-aot-rt`) + Dual-Tier SSA AOT IR + Single Unified `home` Binary**
+   - *Pros*: 100% Zig stack end-to-end (`ts_lexer` → `ts_parser` → `hir` → `ts_checker` → `bundler` → `ts_aot` → `codegen` → `zig-js`), 53,175/53,175 Test262 conformance, 2.3–2.5× faster than JSC, ~1.5–5 MB trimmed native binaries, zero `MAP_JIT` (App Store / sandbox safe), native macOS/Linux/Windows cross-compilation via bundled LLD, and retires `home-tool` & `home-app` completely.
+
+**Chosen**: **Option 3 (`zig-js` Zero-JIT `libhome-aot-rt` + Unified SSA AOT IR + Single-Binary `home`)**
+
+**Architectural Specification**:
+
+1. **Zero-JIT Modular Runtime (`libhome-aot-rt`)**:
+   - Compiled from `pantry/zig-js` with comptime switches `-Denable-jit=false`, `-Denable-parser=false`, `-Denable-vm=false`, and `-Daot-runtime=true` (emitting `-ffunction-sections -fdata-sections` archives so `--gc-sections` / `-dead_strip` / `/OPT:REF` strips every unreachable builtin).
+   - Two prebuilt variants per target (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `windows-x64`, `windows-arm64`): `libhome-aot-rt-noeval.a` (zero JIT, zero parser, zero VM) and `libhome-aot-rt-eval.a` (zero JIT, slim bytecode VM retained only when `eval`/`new Function` is statically reachable).
+   - The 29 embedded JS builtin shims in `packages/runtime/src/jsc/tool_builtins.zig` are AOT-precompiled into modular, lazily initialized `.o` archive members—eliminating all 29 runtime `evalBuiltin()` parse/compile passes at startup.
+
+2. **Dual-Tier Whole-Program Native Lowering (100% Reachable Functions Native)**:
+   - Every reachable JS/TS function (app + `node_modules` + used built-in shims) lowers through a target-independent block-argument **SSA AOT IR** (`packages/ts_aot/src/ir.zig`, aligned with `D007`) to native AArch64 and x86-64 `.o`/`.obj` object files:
+     - **Tier A (Unboxed / Direct-Offset Fast Path)**: Statically proven types/shapes (`ts_checker`, `home.sound`, RFC `#817` machine types, closed-world shape inference) compile to unboxed `i32`/`i64`/`f64`/`bool` registers, single-instruction fixed-offset `AotObject` loads (`ldr`/`mov [base + off]`), stack-promoted non-escaping objects (SROA), and devirtualized static `BL`/`CALL`.
+     - **Tier B (NaN-Boxed Native JS Path)**: Dynamic/untyped JS & npm code compiles to native machine code operating on `zig-js`'s 64-bit `NanBox` `Value` (`0xFFF8_...`, `nanbox.zig`) calling `__home_rt_*` helpers—zero bytecode interpreter dispatch, zero JIT threads, zero source text in RAM.
+   - `--pure-native` / `--no-runtime` preserves `#800`'s zero-runtime path (`libSystem`/`libc` only) for sound-mode systems modules.
+
+3. **`AotObject` & `.rodata` `CompiledShape` Memory Layout**:
+   ```text
+   AotObjectHeader (GC-managed cell, NanBox Tag.object = 1):
+     +0x00: gc_header: u64            // zig-js GC mark/age/kind header
+     +0x08: shape: *const CompiledShape // immutable .rodata pointer (zero heap alloc)
+     +0x10: flags: u32                // sealed | frozen | extensible | has_overflow
+     +0x14: prop_count: u32           // inline fixed slot count
+     +0x18: inline_slots: [N]u64      // fixed-offset fields (unboxed scalar OR NanBox)
+     +0x18+8N: overflow: ?*OverflowMap // null unless dynamic expando property added
+
+   CompiledShape (.rodata constant):
+     shape_id: u32 | flags: u32 | slot_count: u16 | unboxed_bitmap: u16
+     keys: [*]const StaticAtom | fields: [*]const FieldDesc
+     vtable: ?*const VTable | proto: ?*const CompiledShape
+   ```
+   - `unboxed_bitmap` tells `zig-js`'s moving generational GC (`gc.zig`) which inline slots hold unboxed scalars vs GC-traced `NanBox` pointers (zero write-barrier cost on numeric mutations; full interop with `Object.keys`, `JSON.stringify`, `for..in`, prototypes, and dynamic overflow promotion).
+
+4. **Precise AOT GC Safepoint Stack Maps (`.home_stackmaps`)**:
+   - Read-only binary table keyed by return PC (`{ return_pc_rel: i32, frame_size: u32, reg_bitmap: u32, stack_slot_bitmap_offset: u32 }`) emitted at every call & allocation safepoint.
+   - Zero instruction overhead when GC does not trigger; exact relocation of live `NanBox` roots in AOT frames and callee-saved registers during moving-nursery compaction.
+
+5. **`--eval` and `--trim` Contracts**:
+   - `--eval=auto` (default): Static reachability scans for `eval`, `new Function`, `node:vm`, and dynamic `import(expr)`. When unreachable, links `libhome-aot-rt-noeval.a` (zero parser/VM). `--no-eval` fails closed if dynamic evaluation is reachable.
+   - `--trim[=auto|aggressive|off]`: Static API reachability produces a `RuntimeFeatureManifest` bitmask; unreachable `node:*`/`bun:*`/`home:*`/`Intl`/`Temporal`/`Wasm`/`SQLite`/`TLS` objects are dead-stripped by the linker and bound to compact `ERR_FEATURE_REMOVED` stubs (overridable via `--keep=<feature>`).
+   - `--explain[=text|json]` (`HM9103`–`HM9115`): Impact-ranked deoptimization report sorted from highest hot-path/size penalty to lowest with actionable TypeScript fix hints.
+
+6. **Single-Binary Consolidation (Retire `home-tool` & `home-app`)**:
+   - `home` (`src/main.zig`) links `pantry/zig-js` directly (`use_zig_js = true` default across macOS, Linux, Windows), absorbing `tool_runtime` (`home run`/`eval`/`test`/`check`/`build`/`compile`) and retiring `home-tool`.
+   - `home compile --aot --trim [--windows-gui] [--macos-app]` replaces `home-app` trailer-appended stubs completely, retiring `app_main.zig`, `tool_app_runtime.zig`, and `build-home-app-binaries` CI jobs so **only `home`** ships.
+
+---
+
 ## Decision Process
 
 **How to make decisions**:

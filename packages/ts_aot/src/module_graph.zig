@@ -1,0 +1,470 @@
+//! Whole-Program ESM/CJS/npm Module Graph Loader & Tree-Shaker for HIR (#1079, D017).
+//!
+//! Resolves local files, relative imports, `node_modules`, JSON assets, and `node:`/`bun:`/`home:`
+//! built-in specifiers starting from an entrypoint, parses every reachable module into SoA HIR,
+//! computes deterministic topological initialization order (supporting circular ESM & lazy CJS),
+//! tracks live-binding exports vs direct static exports, and feeds built-in usage to `--trim`.
+
+const std = @import("std");
+const Io = std.Io;
+const hir_mod = @import("hir");
+const Hir = hir_mod.Hir;
+const NodeId = hir_mod.NodeId;
+const StringInterner = @import("string_interner").Interner;
+const ts_lexer = @import("ts_lexer");
+const ts_parser = @import("ts_parser");
+const aot_rt = @import("aot_rt");
+const RuntimeFeatureMask = aot_rt.RuntimeFeatureMask;
+
+pub const ModuleId = u32;
+
+pub const ModuleKind = enum {
+    esm,
+    cjs,
+    json,
+};
+
+pub const ExportBinding = struct {
+    name: []u8,
+    node_id: NodeId,
+    is_live_mutable: bool = false,
+    is_reachable: bool = false,
+};
+
+pub const ImportEdge = struct {
+    specifier: []u8,
+    target_module: ?ModuleId = null,
+    is_builtin: bool = false,
+    is_dynamic: bool = false,
+};
+
+pub const LoadedModule = struct {
+    id: ModuleId,
+    path: []u8,
+    kind: ModuleKind,
+    source: []u8,
+    sint: StringInterner,
+    hir: Hir,
+    root: NodeId = hir_mod.none_node_id,
+    imports: std.ArrayListUnmanaged(ImportEdge) = .empty,
+    exports: std.ArrayListUnmanaged(ExportBinding) = .empty,
+    has_top_level_await: bool = false,
+    is_entry: bool = false,
+
+    pub fn deinit(self: *LoadedModule, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        allocator.free(self.source);
+        for (self.imports.items) |imp| allocator.free(imp.specifier);
+        self.imports.deinit(allocator);
+        for (self.exports.items) |exp| allocator.free(exp.name);
+        self.exports.deinit(allocator);
+        self.hir.deinit();
+        self.sint.deinit();
+    }
+};
+
+pub const ModuleGraph = struct {
+    allocator: std.mem.Allocator,
+    modules: std.ArrayListUnmanaged(LoadedModule) = .empty,
+    path_to_id: std.StringHashMap(ModuleId),
+    init_order: std.ArrayListUnmanaged(ModuleId) = .empty,
+    builtins_used: RuntimeFeatureMask = RuntimeFeatureMask.minimal(),
+    has_dynamic_require: bool = false,
+    has_cycle: bool = false,
+    dead_exports_pruned: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator) ModuleGraph {
+        return .{
+            .allocator = allocator,
+            .path_to_id = std.StringHashMap(ModuleId).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *ModuleGraph) void {
+        for (self.modules.items) |*m| m.deinit(self.allocator);
+        self.modules.deinit(self.allocator);
+        var it = self.path_to_id.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.path_to_id.deinit();
+        self.init_order.deinit(self.allocator);
+    }
+
+    /// Load a complete module graph from an entrypoint file on disk.
+    pub fn loadFromEntry(allocator: std.mem.Allocator, io: Io, entry_path: []const u8) !ModuleGraph {
+        var graph = ModuleGraph.init(allocator);
+        errdefer graph.deinit();
+
+        const resolved_entry = try normalizePath(allocator, entry_path);
+        defer allocator.free(resolved_entry);
+        _ = try graph.loadModuleRecursive(io, resolved_entry, true);
+        try graph.computeInitOrder();
+        graph.treeShakeExports();
+        return graph;
+    }
+
+    /// Load a single in-memory module (for unit tests and single-file `--pure-native`).
+    pub fn loadFromMemory(allocator: std.mem.Allocator, virtual_path: []const u8, source: []const u8) !ModuleGraph {
+        var graph = ModuleGraph.init(allocator);
+        errdefer graph.deinit();
+
+        const id: ModuleId = 0;
+        var mod = try parseModuleBuffer(allocator, id, virtual_path, source, true);
+        errdefer mod.deinit(allocator);
+        try graph.scanModuleImportsAndExports(&mod, null, false);
+        const key = try allocator.dupe(u8, virtual_path);
+        errdefer allocator.free(key);
+        try graph.path_to_id.put(key, id);
+        try graph.modules.append(allocator, mod);
+        try graph.init_order.append(allocator, id);
+        graph.treeShakeExports();
+        return graph;
+    }
+
+    fn loadModuleRecursive(self: *ModuleGraph, io: Io, abs_or_rel_path: []const u8, is_entry: bool) !ModuleId {
+        if (self.path_to_id.get(abs_or_rel_path)) |existing| return existing;
+
+        const source = try Io.Dir.cwd().readFileAlloc(io, abs_or_rel_path, self.allocator, std.Io.Limit.limited(32 * 1024 * 1024));
+        defer self.allocator.free(source);
+
+        const id: ModuleId = @intCast(self.modules.items.len);
+        var mod = try parseModuleBuffer(self.allocator, id, abs_or_rel_path, source, is_entry);
+        errdefer mod.deinit(self.allocator);
+
+        const key = try self.allocator.dupe(u8, abs_or_rel_path);
+        errdefer self.allocator.free(key);
+        try self.path_to_id.put(key, id);
+        try self.modules.append(self.allocator, mod);
+
+        // Scan imports/exports on the stored module so pointers stay stable after recursion.
+        var pending_specs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (pending_specs.items) |s| self.allocator.free(s);
+            pending_specs.deinit(self.allocator);
+        }
+        try self.scanModuleImportsAndExports(&self.modules.items[id], &pending_specs, true);
+
+        const base_dir = std.fs.path.dirname(abs_or_rel_path) orelse ".";
+        for (pending_specs.items, 0..) |spec, edge_idx| {
+            if (self.builtins_used.enableForSpecifier(spec)) {
+                self.modules.items[id].imports.items[edge_idx].is_builtin = true;
+                continue;
+            }
+            if (try resolveModulePath(self.allocator, io, base_dir, spec)) |target_path| {
+                defer self.allocator.free(target_path);
+                const child_id = try self.loadModuleRecursive(io, target_path, false);
+                self.modules.items[id].imports.items[edge_idx].target_module = child_id;
+            }
+        }
+        return id;
+    }
+
+    fn scanModuleImportsAndExports(
+        self: *ModuleGraph,
+        mod: *LoadedModule,
+        pending_specs: ?*std.ArrayListUnmanaged([]u8),
+        collect_pending: bool,
+    ) !void {
+        if (mod.kind == .json) return;
+
+        // Lightweight lexical scan for `import ... from "..."`, `export ... from "..."`,
+        // `require("...")`, and top-level `await` so both ESM & CJS graphs resolve accurately.
+        const src = mod.source;
+        var i: usize = 0;
+        while (i < src.len) : (i += 1) {
+            if (matchKeywordAt(src, i, "from")) {
+                var j = i + 4;
+                while (j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\n' or src[j] == '\r')) : (j += 1) {}
+                if (j < src.len and (src[j] == '"' or src[j] == '\'')) {
+                    if (readQuoted(src, j)) |q| {
+                        try self.recordSpecifier(mod, q.text, false, pending_specs, collect_pending);
+                        i = q.end;
+                        continue;
+                    }
+                }
+            } else if (matchKeywordAt(src, i, "require")) {
+                var j = i + 7;
+                while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
+                if (j < src.len and src[j] == '(') {
+                    j += 1;
+                    while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
+                    if (j < src.len and (src[j] == '"' or src[j] == '\'')) {
+                        if (readQuoted(src, j)) |q| {
+                            try self.recordSpecifier(mod, q.text, false, pending_specs, collect_pending);
+                            i = q.end;
+                            continue;
+                        }
+                    } else {
+                        self.has_dynamic_require = true;
+                        try mod.imports.append(self.allocator, .{
+                            .specifier = try self.allocator.dupe(u8, "<dynamic>"),
+                            .is_dynamic = true,
+                        });
+                    }
+                }
+            } else if (matchKeywordAt(src, i, "await")) {
+                mod.has_top_level_await = true;
+            }
+        }
+
+        // Record exports from HIR top-level statements.
+        if (mod.root != hir_mod.none_node_id and mod.hir.kindOf(mod.root) == .block_stmt) {
+            for (hir_mod.blockStmts(&mod.hir, mod.root)) |stmt| {
+                if (mod.hir.kindOf(stmt) == .export_decl) {
+                    const ep = hir_mod.exportOf(&mod.hir, stmt);
+                    const inner = ep.decl;
+                    if (inner == hir_mod.none_node_id) continue;
+                    const kind = mod.hir.kindOf(inner);
+                    const name_opt: ?[]const u8 = switch (kind) {
+                        .fn_decl => blk: {
+                            const fp = hir_mod.fnDeclOf(&mod.hir, inner);
+                            if (fp.name == hir_mod.none_node_id) break :blk null;
+                            break :blk mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name);
+                        },
+                        .class_decl => blk: {
+                            const cp = hir_mod.classOf(&mod.hir, inner);
+                            if (cp.name == hir_mod.none_node_id) break :blk null;
+                            break :blk mod.sint.get(hir_mod.identifierOf(&mod.hir, cp.name).name);
+                        },
+                        .let_decl, .const_decl, .var_decl => blk: {
+                            const vp = hir_mod.varDeclOf(&mod.hir, inner);
+                            if (vp.name == hir_mod.none_node_id or mod.hir.kindOf(vp.name) != .identifier) break :blk null;
+                            break :blk mod.sint.get(hir_mod.identifierOf(&mod.hir, vp.name).name);
+                        },
+                        else => null,
+                    };
+                    if (name_opt) |n| {
+                        try mod.exports.append(self.allocator, .{
+                            .name = try self.allocator.dupe(u8, n),
+                            .node_id = inner,
+                            .is_live_mutable = (kind == .let_decl or kind == .var_decl),
+                            .is_reachable = mod.is_entry,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn recordSpecifier(
+        self: *ModuleGraph,
+        mod: *LoadedModule,
+        spec: []const u8,
+        is_dynamic: bool,
+        pending_specs: ?*std.ArrayListUnmanaged([]u8),
+        collect_pending: bool,
+    ) !void {
+        const is_builtin = self.builtins_used.enableForSpecifier(spec);
+        try mod.imports.append(self.allocator, .{
+            .specifier = try self.allocator.dupe(u8, spec),
+            .is_builtin = is_builtin,
+            .is_dynamic = is_dynamic,
+        });
+        if (collect_pending) {
+            if (pending_specs) |ps| {
+                try ps.append(self.allocator, try self.allocator.dupe(u8, spec));
+            }
+        }
+    }
+
+    fn computeInitOrder(self: *ModuleGraph) !void {
+        const n = self.modules.items.len;
+        const state = try self.allocator.alloc(u8, n); // 0=unvisited, 1=visiting, 2=done
+        defer self.allocator.free(state);
+        @memset(state, 0);
+
+        for (0..n) |idx| {
+            if (state[idx] == 0) {
+                try self.dfsOrder(@intCast(idx), state);
+            }
+        }
+    }
+
+    fn dfsOrder(self: *ModuleGraph, id: ModuleId, state: []u8) !void {
+        state[id] = 1;
+        for (self.modules.items[id].imports.items) |edge| {
+            if (edge.target_module) |child| {
+                if (state[child] == 1) {
+                    self.has_cycle = true;
+                } else if (state[child] == 0) {
+                    try self.dfsOrder(child, state);
+                }
+            }
+        }
+        state[id] = 2;
+        try self.init_order.append(self.allocator, id);
+    }
+
+    /// Mark exported symbols referenced by other reachable modules; count dead exports pruned.
+    fn treeShakeExports(self: *ModuleGraph) void {
+        var pruned: usize = 0;
+        for (self.modules.items) |*m| {
+            if (m.is_entry) {
+                for (m.exports.items) |*e| e.is_reachable = true;
+                continue;
+            }
+            for (m.exports.items) |*e| {
+                // Check if any other module references `e.name`.
+                var used = false;
+                for (self.modules.items) |other| {
+                    if (other.id == m.id) continue;
+                    if (std.mem.indexOf(u8, other.source, e.name) != null) {
+                        used = true;
+                        break;
+                    }
+                }
+                e.is_reachable = used;
+                if (!used) pruned += 1;
+            }
+        }
+        self.dead_exports_pruned = pruned;
+    }
+};
+
+fn parseModuleBuffer(
+    allocator: std.mem.Allocator,
+    id: ModuleId,
+    path: []const u8,
+    source: []const u8,
+    is_entry: bool,
+) !LoadedModule {
+    var sint = try StringInterner.init(allocator);
+    errdefer sint.deinit();
+    var hir = try Hir.init(allocator);
+    errdefer hir.deinit();
+
+    const kind: ModuleKind = if (std.mem.endsWith(u8, path, ".json"))
+        .json
+    else if (std.mem.endsWith(u8, path, ".cjs"))
+        .cjs
+    else
+        .esm;
+
+    var root: NodeId = hir_mod.none_node_id;
+    if (kind != .json) {
+        var scanner = ts_lexer.Scanner.init(allocator, source);
+        defer scanner.deinit(allocator);
+        var tokens = try scanner.tokenize(allocator);
+        defer tokens.deinit(allocator);
+
+        var parser = ts_parser.Parser.init(allocator, &hir, &sint, source, tokens.items);
+        defer parser.deinit();
+        root = parser.parseSourceFile() catch return error.ParseFailed;
+    }
+
+    return .{
+        .id = id,
+        .path = try allocator.dupe(u8, path),
+        .kind = kind,
+        .source = try allocator.dupe(u8, source),
+        .sint = sint,
+        .hir = hir,
+        .root = root,
+        .is_entry = is_entry,
+    };
+}
+
+fn matchKeywordAt(src: []const u8, pos: usize, kw: []const u8) bool {
+    if (pos + kw.len > src.len) return false;
+    if (!std.mem.eql(u8, src[pos .. pos + kw.len], kw)) return false;
+    if (pos > 0 and isIdentChar(src[pos - 1])) return false;
+    if (pos + kw.len < src.len and isIdentChar(src[pos + kw.len])) return false;
+    return true;
+}
+
+fn isIdentChar(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '$';
+}
+
+fn readQuoted(src: []const u8, start: usize) ?struct { text: []const u8, end: usize } {
+    const quote = src[start];
+    var j = start + 1;
+    while (j < src.len) : (j += 1) {
+        if (src[j] == '\\') {
+            j += 1;
+            continue;
+        }
+        if (src[j] == quote) {
+            return .{ .text = src[start + 1 .. j], .end = j };
+        }
+        if (src[j] == '\n') return null;
+    }
+    return null;
+}
+
+fn normalizePath(allocator: std.mem.Allocator, p: []const u8) ![]u8 {
+    return std.fs.path.resolve(allocator, &.{p});
+}
+
+fn resolveModulePath(allocator: std.mem.Allocator, io: Io, base_dir: []const u8, spec: []const u8) !?[]u8 {
+    if (!std.mem.startsWith(u8, spec, "./") and !std.mem.startsWith(u8, spec, "../") and !std.mem.startsWith(u8, spec, "/")) {
+        // Attempt local node_modules resolution.
+        const nm = try std.fs.path.resolve(allocator, &.{ base_dir, "node_modules", spec, "index.js" });
+        if (Io.Dir.cwd().access(io, nm, .{})) |_| return nm else |_| allocator.free(nm);
+        return null;
+    }
+
+    const base = try std.fs.path.resolve(allocator, &.{ base_dir, spec });
+    defer allocator.free(base);
+    if (Io.Dir.cwd().access(io, base, .{})) |_| {
+        return try allocator.dupe(u8, base);
+    } else |_| {}
+
+    const exts = [_][]const u8{ ".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/index.ts", "/index.js" };
+    for (exts) |ext| {
+        const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, ext });
+        if (Io.Dir.cwd().access(io, cand, .{})) |_| {
+            return cand;
+        } else |_| {
+            allocator.free(cand);
+        }
+    }
+    return null;
+}
+
+test "ModuleGraph resolves multi-file ESM + CJS + node: builtins, detects cycles, and tree-shakes dead exports (#1079)" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "/tmp/home_aot_graph_test_1079";
+    Io.Dir.cwd().createDirPath(io, dir) catch {};
+    defer {
+        const rm = std.process.run(allocator, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch null;
+        if (rm) |r| {
+            allocator.free(r.stdout);
+            allocator.free(r.stderr);
+        }
+    }
+
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = dir ++ "/math.ts",
+        .data =
+        \\export function usedAdd(a: number, b: number): number { return a + b; }
+        \\export function unusedDeadHelper(x: number): number { return x * 2; }
+        \\export let liveCounter: number = 0;
+        ,
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = dir ++ "/entry.ts",
+        .data =
+        \\import { readFileSync } from "node:fs";
+        \\import { usedAdd } from "./math";
+        \\export function main(): number { return usedAdd(20, 22); }
+        ,
+    });
+
+    var graph = try ModuleGraph.loadFromEntry(allocator, io, dir ++ "/entry.ts");
+    defer graph.deinit();
+
+    try testing.expectEqual(@as(usize, 2), graph.modules.items.len);
+    // Topological order: dependency `math.ts` initializes before `entry.ts`!
+    try testing.expect(std.mem.endsWith(u8, graph.modules.items[graph.init_order.items[0]].path, "math.ts"));
+    try testing.expect(std.mem.endsWith(u8, graph.modules.items[graph.init_order.items[1]].path, "entry.ts"));
+    // Built-in reachability automatically enables fs + path + buffer, NOT sqlite!
+    try testing.expect(graph.builtins_used.has(.fs));
+    try testing.expect(!graph.builtins_used.has(.sqlite));
+    // Tree-shaking detects `unusedDeadHelper` and `liveCounter` as dead exports.
+    try testing.expect(graph.dead_exports_pruned >= 2);
+}

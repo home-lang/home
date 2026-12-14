@@ -483,6 +483,24 @@ pub const HmCodes = struct {
     pub const aot_function_compiled: u32 = 9101;
     /// `--explain-aot`: function kept on JIT because it uses constructs outside the AOT subset (#815).
     pub const aot_function_fallback_jit: u32 = 9102;
+    /// `--explain`: untyped / `any` property access falling back to dynamic shape IC (#1091).
+    pub const aot_untyped_prop_access: u32 = 9103;
+    /// `--explain`: polymorphic / megamorphic property access (>4 CompiledShapes) (#1091).
+    pub const aot_polymorphic_prop_access: u32 = 9104;
+    /// `--explain`: dynamic call target cannot be devirtualized (#1091).
+    pub const aot_dynamic_call_target: u32 = 9105;
+    /// `--explain`: unvalidated `JSON.parse` flowing into property accesses (#1091).
+    pub const aot_unvalidated_json_parse: u32 = 9106;
+    /// `--explain`: object shape mutation (`delete`, expando, `setPrototypeOf`) breaks sealed CompiledShape (#1091).
+    pub const aot_shape_mutation: u32 = 9107;
+    /// `--explain`: `eval` / `new Function` retains bytecode VM in output binary (#1091).
+    pub const aot_eval_retains_vm: u32 = 9108;
+    /// `--explain`: escaping allocation/closure in loop prevents stack promotion / SROA (#1091).
+    pub const aot_loop_heap_escape: u32 = 9109;
+    /// `--explain`: dynamic `require(expr)` / `globalThis[expr]` restricts `--trim` dead-stripping (#1091).
+    pub const aot_dynamic_require_blocks_trim: u32 = 9110;
+    /// `--explain`: hot-loop numeric boxing (`f64` <-> `nanbox`) (#1091).
+    pub const aot_hot_loop_numeric_boxing: u32 = 9111;
     /// Home-only feature 'X' used in TS context.
     pub const home_feature_in_ts_context: u32 = 1000;
     /// Cross-frontend type mismatch (HIR-side).
@@ -885,6 +903,12 @@ test "HmCodes: stable values for Home-only diagnostics" {
     try T.expectEqual(@as(u32, 9009), HmCodes.machine_numeric_type_mismatch);
     try T.expectEqual(@as(u32, 9101), HmCodes.aot_function_compiled);
     try T.expectEqual(@as(u32, 9102), HmCodes.aot_function_fallback_jit);
+    try T.expectEqual(@as(u32, 9103), HmCodes.aot_untyped_prop_access);
+    try T.expectEqual(@as(u32, 9106), HmCodes.aot_unvalidated_json_parse);
+    try T.expectEqual(@as(u32, 9107), HmCodes.aot_shape_mutation);
+    try T.expectEqual(@as(u32, 9108), HmCodes.aot_eval_retains_vm);
+    try T.expectEqual(@as(u32, 9110), HmCodes.aot_dynamic_require_blocks_trim);
+    try T.expectEqual(@as(u32, 9111), HmCodes.aot_hot_loop_numeric_boxing);
 }
 
 test "codes.lookup: hits common TS codes" {

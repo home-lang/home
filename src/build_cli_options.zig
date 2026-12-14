@@ -7,6 +7,35 @@ pub const EmitMode = enum {
     @"asm",
 };
 
+pub const TrimMode = enum {
+    auto,
+    aggressive,
+    off,
+};
+
+pub const ExplainMode = enum {
+    none,
+    text,
+    json,
+};
+
+pub const EvalMode = enum {
+    auto,
+    allow,
+    disabled,
+};
+
+pub const OptLevel = enum {
+    O0,
+    O1,
+    O2,
+    O3,
+    Os,
+    Oz,
+};
+
+pub const max_keep_features: usize = 16;
+
 pub const Options = struct {
     entrypoint: []const u8,
     output_path: ?[]const u8 = null,
@@ -19,6 +48,26 @@ pub const Options = struct {
     compile: bool = false,
     bytecode: bool = false,
     allow_type_errors: bool = false,
+    aot: bool = false,
+    no_aot: bool = false,
+    pure_native: bool = false,
+    trim: TrimMode = .off,
+    trim_explicit: bool = false,
+    trim_report: bool = false,
+    keep_features: [max_keep_features][]const u8 = @splat(""),
+    keep_count: usize = 0,
+    explain: ExplainMode = .none,
+    eval_mode: EvalMode = .auto,
+    eval_explicit: bool = false,
+    opt_level: OptLevel = .O2,
+    lto: bool = true,
+    windows_gui: bool = false,
+    macos_app: bool = false,
+    dump_ir: bool = false,
+
+    pub fn keepSlice(self: *const Options) []const []const u8 {
+        return self.keep_features[0..self.keep_count];
+    }
 };
 
 pub const ErrorKind = enum {
@@ -32,8 +81,16 @@ pub const ErrorKind = enum {
     unsupported_kernel_target,
     unsupported_sourcemap,
     unsupported_emit,
+    unsupported_trim,
+    unsupported_explain,
+    unsupported_eval,
+    unsupported_opt_level,
     output_path_conflicts_with_outdir,
     bytecode_requires_compile,
+    trim_requires_compile,
+    aot_conflicts_with_no_aot,
+    pure_native_conflicts_with_eval,
+    too_many_keep_features,
 };
 
 pub const ParseError = struct {
@@ -61,7 +118,66 @@ pub fn typeCheckOutcome(options: Options, type_check_passed: bool) TypeCheckOutc
     return if (options.allow_type_errors) .continue_by_request else .fail;
 }
 
+pub fn isWindowsTargetTriple(value: []const u8) bool {
+    const triples = [_][]const u8{
+        "x86_64-windows",
+        "x86_64-windows-msvc",
+        "x86_64-windows-gnu",
+        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
+        "aarch64-windows",
+        "aarch64-windows-msvc",
+        "aarch64-windows-gnu",
+        "arm64-windows",
+        "arm64-windows-msvc",
+    };
+    for (triples) |t| {
+        if (std.mem.eql(u8, value, t)) return true;
+    }
+    return false;
+}
+
+fn parseTrimMode(value: []const u8) ?TrimMode {
+    if (std.mem.eql(u8, value, "auto")) return .auto;
+    if (std.mem.eql(u8, value, "aggressive")) return .aggressive;
+    if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "none")) return .off;
+    return null;
+}
+
+fn parseExplainMode(value: []const u8) ?ExplainMode {
+    if (std.mem.eql(u8, value, "text")) return .text;
+    if (std.mem.eql(u8, value, "json")) return .json;
+    if (std.mem.eql(u8, value, "none") or std.mem.eql(u8, value, "off")) return .none;
+    return null;
+}
+
+fn parseEvalMode(value: []const u8) ?EvalMode {
+    if (std.mem.eql(u8, value, "auto")) return .auto;
+    if (std.mem.eql(u8, value, "allow")) return .allow;
+    if (std.mem.eql(u8, value, "disabled") or std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "none")) return .disabled;
+    return null;
+}
+
+fn parseOptLevel(value: []const u8) ?OptLevel {
+    if (std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "O0")) return .O0;
+    if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "O1")) return .O1;
+    if (std.mem.eql(u8, value, "2") or std.mem.eql(u8, value, "O2")) return .O2;
+    if (std.mem.eql(u8, value, "3") or std.mem.eql(u8, value, "O3")) return .O3;
+    if (std.mem.eql(u8, value, "s") or std.mem.eql(u8, value, "Os")) return .Os;
+    if (std.mem.eql(u8, value, "z") or std.mem.eql(u8, value, "Oz")) return .Oz;
+    return null;
+}
+
+/// Parse options for `home compile <entry> [options]` (implies `--compile --aot` unless `--no-aot` is passed).
+pub fn parseCompile(args: []const [:0]const u8) ParseResult {
+    return parseImpl(args, true);
+}
+
 pub fn parse(args: []const [:0]const u8) ParseResult {
+    return parseImpl(args, false);
+}
+
+fn parseImpl(args: []const [:0]const u8, default_compile_aot: bool) ParseResult {
     var entrypoint: ?[]const u8 = null;
     var output_path: ?[]const u8 = null;
     var outdir: ?[]const u8 = null;
@@ -70,9 +186,26 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     var sourcemap: ?[]const u8 = null;
     var emit_raw: ?[]const u8 = null;
     var kernel_mode = false;
-    var compile = false;
+    var compile = default_compile_aot;
     var bytecode = false;
     var allow_type_errors = false;
+    var aot = default_compile_aot;
+    var aot_explicit = false;
+    var no_aot = false;
+    var pure_native = false;
+    var trim: TrimMode = if (default_compile_aot) .auto else .off;
+    var trim_explicit = false;
+    var trim_report = false;
+    var keep_features: [max_keep_features][]const u8 = @splat("");
+    var keep_count: usize = 0;
+    var explain: ExplainMode = .none;
+    var eval_mode: EvalMode = .auto;
+    var eval_explicit = false;
+    var opt_level: OptLevel = .O2;
+    var lto = true;
+    var windows_gui = false;
+    var macos_app = false;
+    var dump_ir = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -85,6 +218,72 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
             bytecode = true;
         } else if (std.mem.eql(u8, arg, "--allow-type-errors")) {
             allow_type_errors = true;
+        } else if (std.mem.eql(u8, arg, "--aot")) {
+            aot = true;
+            aot_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--no-aot")) {
+            aot = false;
+            no_aot = true;
+        } else if (std.mem.eql(u8, arg, "--pure-native") or std.mem.eql(u8, arg, "--no-runtime")) {
+            pure_native = true;
+            aot = true;
+            compile = true;
+        } else if (std.mem.eql(u8, arg, "--trim")) {
+            trim = .auto;
+            trim_explicit = true;
+        } else if (std.mem.startsWith(u8, arg, "--trim=")) {
+            const value = arg["--trim=".len..];
+            if (value.len == 0) return .{ .err = .{ .kind = .empty_value, .argument = "--trim" } };
+            trim = parseTrimMode(value) orelse return .{ .err = .{ .kind = .unsupported_trim, .argument = value } };
+            trim_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--trim-report")) {
+            trim_report = true;
+            trim_explicit = true;
+            if (trim == .off) trim = .auto;
+        } else if (std.mem.eql(u8, arg, "--keep")) {
+            if (i + 1 >= args.len) return .{ .err = .{ .kind = .missing_value, .argument = arg } };
+            i += 1;
+            if (args[i].len == 0) return .{ .err = .{ .kind = .empty_value, .argument = arg } };
+            if (keep_count >= max_keep_features) return .{ .err = .{ .kind = .too_many_keep_features, .argument = args[i] } };
+            keep_features[keep_count] = args[i];
+            keep_count += 1;
+        } else if (std.mem.startsWith(u8, arg, "--keep=")) {
+            const value = arg["--keep=".len..];
+            if (value.len == 0) return .{ .err = .{ .kind = .empty_value, .argument = "--keep" } };
+            if (keep_count >= max_keep_features) return .{ .err = .{ .kind = .too_many_keep_features, .argument = value } };
+            keep_features[keep_count] = value;
+            keep_count += 1;
+        } else if (std.mem.eql(u8, arg, "--explain") or std.mem.eql(u8, arg, "--explain-aot")) {
+            explain = .text;
+        } else if (std.mem.startsWith(u8, arg, "--explain=")) {
+            const value = arg["--explain=".len..];
+            if (value.len == 0) return .{ .err = .{ .kind = .empty_value, .argument = "--explain" } };
+            explain = parseExplainMode(value) orelse return .{ .err = .{ .kind = .unsupported_explain, .argument = value } };
+        } else if (std.mem.eql(u8, arg, "--no-eval")) {
+            eval_mode = .disabled;
+            eval_explicit = true;
+        } else if (std.mem.startsWith(u8, arg, "--eval=")) {
+            const value = arg["--eval=".len..];
+            if (value.len == 0) return .{ .err = .{ .kind = .empty_value, .argument = "--eval" } };
+            eval_mode = parseEvalMode(value) orelse return .{ .err = .{ .kind = .unsupported_eval, .argument = value } };
+            eval_explicit = true;
+        } else if (std.mem.eql(u8, arg, "-O0") or std.mem.eql(u8, arg, "-O1") or
+            std.mem.eql(u8, arg, "-O2") or std.mem.eql(u8, arg, "-O3") or
+            std.mem.eql(u8, arg, "-Os") or std.mem.eql(u8, arg, "-Oz"))
+        {
+            opt_level = parseOptLevel(arg[1..]).?;
+        } else if (std.mem.startsWith(u8, arg, "-O") and arg.len > 2) {
+            return .{ .err = .{ .kind = .unsupported_opt_level, .argument = arg } };
+        } else if (std.mem.eql(u8, arg, "--lto")) {
+            lto = true;
+        } else if (std.mem.eql(u8, arg, "--no-lto")) {
+            lto = false;
+        } else if (std.mem.eql(u8, arg, "--windows-gui")) {
+            windows_gui = true;
+        } else if (std.mem.eql(u8, arg, "--macos-app")) {
+            macos_app = true;
+        } else if (std.mem.eql(u8, arg, "--dump-ir")) {
+            dump_ir = true;
         } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--outfile")) {
             if (i + 1 >= args.len) return .{ .err = .{ .kind = .missing_value, .argument = arg } };
             i += 1;
@@ -158,7 +357,8 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
         } else if (!std.mem.eql(u8, value, "browser") and
             !std.mem.eql(u8, value, "bun") and
             !std.mem.eql(u8, value, "node") and
-            codegen.NativeTarget.parse(value) == null)
+            codegen.NativeTarget.parse(value) == null and
+            !isWindowsTargetTriple(value))
         {
             return .{ .err = .{ .kind = .unsupported_target, .argument = value } };
         }
@@ -186,6 +386,11 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
     }
     if (output_path != null and outdir != null) return .{ .err = .{ .kind = .output_path_conflicts_with_outdir } };
     if (bytecode and !compile) return .{ .err = .{ .kind = .bytecode_requires_compile, .argument = "--bytecode" } };
+    if (trim_explicit and !compile) return .{ .err = .{ .kind = .trim_requires_compile, .argument = "--trim" } };
+    if (aot_explicit and no_aot) return .{ .err = .{ .kind = .aot_conflicts_with_no_aot, .argument = "--no-aot" } };
+    if (pure_native and eval_explicit and eval_mode == .allow) {
+        return .{ .err = .{ .kind = .pure_native_conflicts_with_eval, .argument = "--eval=allow" } };
+    }
 
     return .{ .ok = .{
         .entrypoint = entrypoint.?,
@@ -199,6 +404,22 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
         .compile = compile,
         .bytecode = bytecode,
         .allow_type_errors = allow_type_errors,
+        .aot = aot,
+        .no_aot = no_aot,
+        .pure_native = pure_native,
+        .trim = trim,
+        .trim_explicit = trim_explicit,
+        .trim_report = trim_report,
+        .keep_features = keep_features,
+        .keep_count = keep_count,
+        .explain = explain,
+        .eval_mode = eval_mode,
+        .eval_explicit = eval_explicit,
+        .opt_level = opt_level,
+        .lto = lto,
+        .windows_gui = windows_gui,
+        .macos_app = macos_app,
+        .dump_ir = dump_ir,
     } };
 }
 
@@ -360,5 +581,63 @@ test "build options accept native cross-compilation --target triples (#795)" {
     switch (parse(&bad_target)) {
         .err => |e| try std.testing.expectEqual(ErrorKind.unsupported_target, e.kind),
         .ok => return error.ExpectedBuildParseError,
+    }
+}
+
+test "compile options enable AOT by default and accept full #1072 flag surface" {
+    const args = [_][:0]const u8{
+        "cli.ts",
+        "-o",
+        "dist/cli",
+        "--trim=aggressive",
+        "--trim-report",
+        "--keep=sqlite",
+        "--keep",
+        "tls",
+        "--explain=json",
+        "--no-eval",
+        "-O3",
+        "--no-lto",
+        "--windows-gui",
+        "--target=x86_64-windows-msvc",
+    };
+    const opts = switch (parseCompile(&args)) {
+        .ok => |v| v,
+        .err => return error.ExpectedBuildOptions,
+    };
+    try std.testing.expect(opts.compile);
+    try std.testing.expect(opts.aot);
+    try std.testing.expect(!opts.no_aot);
+    try std.testing.expectEqual(TrimMode.aggressive, opts.trim);
+    try std.testing.expect(opts.trim_report);
+    try std.testing.expectEqual(@as(usize, 2), opts.keepSlice().len);
+    try std.testing.expectEqualStrings("sqlite", opts.keepSlice()[0]);
+    try std.testing.expectEqualStrings("tls", opts.keepSlice()[1]);
+    try std.testing.expectEqual(ExplainMode.json, opts.explain);
+    try std.testing.expectEqual(EvalMode.disabled, opts.eval_mode);
+    try std.testing.expectEqual(OptLevel.O3, opts.opt_level);
+    try std.testing.expect(!opts.lto);
+    try std.testing.expect(opts.windows_gui);
+    try std.testing.expectEqualStrings("x86_64-windows-msvc", opts.target.?);
+}
+
+test "build/compile options reject conflicting AOT/trim/eval combinations (#1072)" {
+    const cases = [_]struct {
+        args: []const [:0]const u8,
+        kind: ErrorKind,
+    }{
+        .{ .args = &.{ "app.ts", "--trim" }, .kind = .trim_requires_compile },
+        .{ .args = &.{ "app.ts", "--compile", "--aot", "--no-aot" }, .kind = .aot_conflicts_with_no_aot },
+        .{ .args = &.{ "app.ts", "--pure-native", "--eval=allow" }, .kind = .pure_native_conflicts_with_eval },
+        .{ .args = &.{ "app.ts", "--compile", "--trim=invalid" }, .kind = .unsupported_trim },
+        .{ .args = &.{ "app.ts", "--compile", "--explain=xml" }, .kind = .unsupported_explain },
+        .{ .args = &.{ "app.ts", "--compile", "--eval=wat" }, .kind = .unsupported_eval },
+        .{ .args = &.{ "app.ts", "--compile", "-O9" }, .kind = .unsupported_opt_level },
+    };
+    for (cases) |c| {
+        switch (parse(c.args)) {
+            .err => |e| try std.testing.expectEqual(c.kind, e.kind),
+            .ok => return error.ExpectedBuildParseError,
+        }
     }
 }

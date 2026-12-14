@@ -1,0 +1,120 @@
+{
+  "timestamp": "2026-12-14T19:28:25.944Z",
+  "platform": "darwin-arm64",
+  "runs": 5,
+  "cliAgentModules": 250,
+  "workloads": {
+    "cli_agent": [
+      {
+        "label": "home-run (baseline VM)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 167.08,
+        "startupP95Ms": 242.65,
+        "footprintMedianMiB": 95.48,
+        "rssMedianMiB": 108.09,
+        "cpuMedianMs": 140,
+        "binarySizeMiB": 46.85,
+        "sampleStdout": "CLI_AGENT_OK modules=250 acc=3032967"
+      },
+      {
+        "label": "home-build --compile --bytecode (legacy)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 154.6,
+        "startupP95Ms": 465,
+        "footprintMedianMiB": 109.97,
+        "rssMedianMiB": 119.55,
+        "cpuMedianMs": 130,
+        "binarySizeMiB": 46.96,
+        "sampleStdout": "CLI_AGENT_OK modules=250 acc=3032967"
+      },
+      {
+        "label": "node (reference)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 103.2,
+        "startupP95Ms": 108.32,
+        "footprintMedianMiB": 52.21,
+        "rssMedianMiB": 100.42,
+        "cpuMedianMs": 170,
+        "binarySizeMiB": null,
+        "sampleStdout": "CLI_AGENT_OK modules=250 acc=3032967"
+      },
+      {
+        "label": "bun run (reference)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 26.46,
+        "startupP95Ms": 27.13,
+        "footprintMedianMiB": 6.81,
+        "rssMedianMiB": 14.28,
+        "cpuMedianMs": 10,
+        "binarySizeMiB": null,
+        "sampleStdout": "CLI_AGENT_OK modules=250 acc=3032967"
+      }
+    ],
+    "ast_transform": [
+      {
+        "label": "home-run (baseline VM)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 242.81,
+        "startupP95Ms": 256.3,
+        "footprintMedianMiB": 86.59,
+        "rssMedianMiB": 99.23,
+        "cpuMedianMs": 220,
+        "binarySizeMiB": 46.85,
+        "sampleStdout": "AST_TRANSFORM_OK checksum=-2899659 rounds=6"
+      },
+      {
+        "label": "home-build --compile --bytecode (legacy)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 261.5,
+        "startupP95Ms": 586.77,
+        "footprintMedianMiB": 106.05,
+        "rssMedianMiB": 115.64,
+        "cpuMedianMs": 240,
+        "binarySizeMiB": 46.85,
+        "sampleStdout": "AST_TRANSFORM_OK checksum=-2899659 rounds=6"
+      },
+      {
+        "label": "home compile --aot --trim (libhome-aot-rt)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 5.76,
+        "startupP95Ms": 217.15,
+        "footprintMedianMiB": 3.69,
+        "rssMedianMiB": 4.22,
+        "cpuMedianMs": 0,
+        "binarySizeMiB": 0.03,
+        "sampleStdout": "AST_TRANSFORM_OK checksum=-2899659 rounds=6"
+      },
+      {
+        "label": "node (reference)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 64.55,
+        "startupP95Ms": 67.25,
+        "footprintMedianMiB": 41.63,
+        "rssMedianMiB": 88.06,
+        "cpuMedianMs": 70,
+        "binarySizeMiB": null,
+        "sampleStdout": "AST_TRANSFORM_OK checksum=-2899659 rounds=6"
+      },
+      {
+        "label": "bun run (reference)",
+        "status": "ok",
+        "runs": 5,
+        "startupMedianMs": 14.82,
+        "startupP95Ms": 15.54,
+        "footprintMedianMiB": 11.05,
+        "rssMedianMiB": 22.53,
+        "cpuMedianMs": 0,
+        "binarySizeMiB": null,
+        "sampleStdout": "AST_TRANSFORM_OK checksum=-2899659 rounds=6"
+      }
+    ]
+  }
+}

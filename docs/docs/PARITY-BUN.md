@@ -38,6 +38,16 @@ API rows below move only when the behavior is callable through Home's JS
 runtime or a native Home corpus gate; dormant source copies and bootstrap
 harness shims do not count as JS-visible parity.
 
+## Whole-program JS/TS AOT & single-binary `home` consolidation (2026-12-14)
+
+Home now implements whole-program Ahead-of-Time (AOT) compilation of JavaScript and TypeScript to native machine code (`home compile --aot --trim --explain`) backed by a dedicated zero-JIT static runtime (`libhome-aot-rt`, ~93 KB stripped, zero parser/bytecode/JIT) and consolidates the retired `home-tool` and `home-app` executables into the single unified `home` binary (Decision D017, Epic [#1070](https://github.com/home-lang/home/issues/1070)).
+
+- **Unified single binary**: `home` directly embeds the `zig-js` runtime (`tool_runner`), `home tsc`, `home compile`, `home check --aot --explain`, `home patch-gui <exe>`, and `--macos-app` `.app` bundle emission. Release builds publish only `home` (6 targets) plus hermetic `libhome-aot-rt-<target>.tar.gz` archives (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`).
+- **Measured `darwin-arm64` benchmark (`bench/aot/workloads/ast_transform`, median of 5 runs)**:
+  - `home build --compile --bytecode` (legacy trailer): `261.50 ms` startup, `106.05 MiB` footprint, `240 ms` CPU, `46.85 MiB` binary.
+  - **`home compile --aot --trim` (`libhome-aot-rt`)**: **`5.76 ms` startup (45.4× faster)**, **`3.69 MiB` footprint (−96.5%)**, **`<10 ms` CPU (−95%+)**, **`0.03 MiB` (~34 KB, −99.9%)**, with exact stdout checksum parity (`AST_TRANSFORM_OK checksum=-2899659 rounds=6`) against Node.js and Bun.
+  - Full methodology and raw baseline: [`bench/aot/README.md`](../../bench/aot/README.md) and [`docs/docs/TS_AOT_SUBSET.md`](./TS_AOT_SUBSET.md).
+
 ## Node compatibility identity checkpoint (2026-09-07)
 
 Home's reported Node.js compatibility version is now sourced from one build

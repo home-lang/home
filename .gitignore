@@ -130,3 +130,6 @@ packages/home-sdk/release-manifest.json
 # Python CLI test helpers
 __pycache__/
 *.pyc
+
+# Generated AOT benchmark scratch artifacts
+bench/aot/.generated/

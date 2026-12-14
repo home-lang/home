@@ -2,11 +2,14 @@
 description: "Specification for the statically resolvable TypeScript subset lowered ahead-of-time from type-checked HIR to native code without a JS runtime."
 ---
 
-# TypeScript AOT Subset Specification
+# TypeScript AOT Compilation & Pure-Native Subset Specification
 
-Home compiles type-checked TypeScript HIR (`packages/hir`) directly to native executables (`packages/ts_aot`) for the statically resolvable subset below, linking only against the platform C library (`/usr/lib/libSystem.B.dylib` on macOS, POSIX/libc on Linux) with zero JavaScriptCore/WebKit dependency.
+Home supports two unified Ahead-of-Time (AOT) compilation modes for TypeScript and JavaScript (see [DECISIONS.md (D017)](./DECISIONS.md#d017-whole-program-jsts-aot-architecture-zig-js-zero-jit-libhome-aot-rt-unified-ssa-aot-ir--single-binary-home), Epic `#1070`):
 
-See [DECISIONS.md (D015)](./DECISIONS.md#d015-memory-management-for-aot-compiled-typescript-rc--escape-analysis-vs-tracing-gc) for the memory-management decision record and [RFC-MACHINE-NUMBER-TYPES.md](./RFC-MACHINE-NUMBER-TYPES.md) for machine number types and fixed-layout structs.
+1. **Whole-Program JS/TS AOT (`home compile` / `home build --compile --aot [--trim] [--explain]`)**: Compiles **100% of reachable JS/TS modules and `node_modules`** via Home's typed SSA AOT IR into native AArch64 / x86-64 machine code linked against `libhome-aot-rt` (zero-JIT, optional-parser/VM, tree-shakeable `zig-js` runtime). Statically proven code lowers to **Tier A** (unboxed scalars + fixed-offset `.rodata` `CompiledShape`/`AotObject` loads); dynamic JS lowers to **Tier B** (NaN-boxed native machine code with zero bytecode interpreter loop and zero JIT).
+2. **Pure-Native Zero-Runtime Subset (`home compile --pure-native` / `--no-runtime`)**: Compiles the statically resolvable TypeScript subset below (`packages/ts_aot`, `#800`) directly to standalone native executables linking only against the platform C library (`/usr/lib/libSystem.B.dylib` on macOS, POSIX/libc on Linux) with zero JS runtime dependency.
+
+See [DECISIONS.md (D015)](./DECISIONS.md#d015-memory-management-for-aot-compiled-typescript-rc--escape-analysis-vs-tracing-gc) for the pure-native RC + escape-analysis memory model, [DECISIONS.md (D017)](./DECISIONS.md#d017-whole-program-jsts-aot-architecture-zig-js-zero-jit-libhome-aot-rt-unified-ssa-aot-ir--single-binary-home) for the whole-program `libhome-aot-rt` architecture, and [RFC-MACHINE-NUMBER-TYPES.md](./RFC-MACHINE-NUMBER-TYPES.md) for machine number types and fixed-layout structs.
 
 ## 1. Pipeline
 

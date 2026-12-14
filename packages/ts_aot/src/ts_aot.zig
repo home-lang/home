@@ -31,6 +31,21 @@ const elf = codegen.elf;
 const dwarf = codegen.dwarf;
 const NativeTarget = codegen.NativeTarget;
 
+// Whole-program JS/TS AOT compiler pipeline modules (Epic #1070, Phases 2–5).
+pub const module_graph = @import("module_graph.zig");
+pub const sema = @import("sema.zig");
+pub const const_pool = @import("const_pool.zig");
+pub const ir = @import("ir.zig");
+pub const lower = @import("lower.zig");
+pub const coroutine_lower = @import("coroutine_lower.zig");
+pub const opt = @import("opt.zig");
+pub const coff = @import("coff.zig");
+pub const backend_arm64 = @import("backend_arm64.zig");
+pub const backend_x64 = @import("backend_x64.zig");
+pub const linker_driver = @import("linker_driver.zig");
+pub const trim = @import("trim.zig");
+pub const explain = @import("explain.zig");
+
 pub const CompileError = error{
     ParseFailed,
     TypeCheckFailed,
@@ -2025,4 +2040,21 @@ test "ts_aot #815: hybrid AOT + JIT in one process — report, content-hash cach
     }
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, bun_run.term);
     try testing.expect(std.mem.indexOf(u8, bun_run.stdout, "HYBRID_OK aotSum=333833500 aotFib=832040") != null);
+}
+
+test {
+    // Pull in all Phase 2–5 whole-program AOT compiler test suites (#1079–#1091).
+    _ = module_graph;
+    _ = sema;
+    _ = const_pool;
+    _ = ir;
+    _ = lower;
+    _ = coroutine_lower;
+    _ = opt;
+    _ = coff;
+    _ = backend_arm64;
+    _ = backend_x64;
+    _ = linker_driver;
+    _ = trim;
+    _ = explain;
 }
