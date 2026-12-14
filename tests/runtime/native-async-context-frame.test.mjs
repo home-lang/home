@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
+import { setImmediate as immediate } from 'node:timers/promises'
+import { Worker } from 'node:worker_threads'
+
+const require = createRequire(import.meta.url)
+const Frame = require('internal/async_context_frame')
+assert.equal(typeof Frame, 'function')
+assert.equal(Frame.enabled, true)
+const initial = Frame.current()
+const key = Symbol('frame key')
+const first = new Frame(key, 'first')
+assert.equal(Frame.current(), initial)
+assert.equal(Frame.exchange(first), initial)
+assert.equal(Frame.current(), first)
+assert.equal(first.get(key), 'first')
+assert.equal(first.has(key), true)
+assert.deepEqual([...first], [[key, 'first']])
+assert.equal(first.set(NaN, 'nan'), first)
+assert.equal(first.get(NaN), 'nan')
+assert.equal(first.set(-0, 'zero'), first)
+assert.equal(first.get(0), 'zero')
+assert.equal(first.size, 3)
+const child = new Frame(key, 'child')
+assert.equal(child.get(NaN), 'nan')
+assert.equal(child.get(key), 'child')
+assert.equal(first.get(key), 'first')
+assert.equal(Frame.exchange(child), first)
+assert.equal(Frame.exchange(first), child)
+assert.equal(Frame.current(), first)
+const iterator = first.keys()
+assert.equal(iterator.next().value, key)
+first.set(key, 'changed')
+first.delete(NaN)
+first.set('tail', 'tail')
+assert.deepEqual([...iterator], [0, 'tail'])
+const seen = []
+first.forEach(function(value, entryKey, owner) {
+  assert.equal(this, seen)
+  assert.equal(owner, first)
+  seen.push([entryKey, value])
+}, seen)
+assert.deepEqual(seen, [...first.entries()])
+Frame.disable(key)
+assert.equal(first.has(key), false)
+first.clear()
+assert.equal(first.size, 0)
+assert.equal(Frame.current(), first)
+Frame.set(initial)
+assert.equal(Frame.current(), initial)
+
+const storage = new AsyncLocalStorage()
+const other = new AsyncLocalStorage()
+const pending = storage.run('outer', () => other.run('other', async () => {
+  const entered = Frame.current()
+  assert.equal(Frame.current(), entered)
+  assert.equal(entered.get(storage), 'outer')
+  assert.equal(entered.get(other), 'other')
+  storage.run('inner', () => {
+    const inner = Frame.current()
+    assert.notEqual(inner, entered)
+    assert.equal(inner.get(storage), 'inner')
+    assert.equal(inner.get(other), 'other')
+  })
+  const outer = Frame.current()
+  assert.equal(outer.get(storage), 'outer')
+  assert.equal(outer.get(other), 'other')
+  const snapshot = AsyncLocalStorage.snapshot()
+  const resource = new AsyncResource('frame ownership', { requireManualDestroy: true })
+  await Promise.resolve()
+  assert.equal(Frame.current(), outer)
+  await immediate()
+  assert.equal(Frame.current(), outer)
+  assert.equal(snapshot(() => Frame.current()), outer)
+  assert.equal(resource.runInAsyncScope(() => Frame.current()), outer)
+  const keys = outer.keys()
+  assert.equal(keys.next().value, storage)
+  other.disable()
+  assert.equal(outer.has(other), false)
+  assert.deepEqual([...keys], [])
+  assert.equal(storage.getStore(), 'outer')
+  assert.equal(other.getStore(), undefined)
+  resource.emitDestroy()
+}))
+await pending
+assert.equal(storage.getStore(), undefined)
+assert.equal(other.getStore(), undefined)
+Frame.set(initial)
+
+const installed = new Frame(storage, 'manual')
+Frame.set(installed)
+assert.equal(storage.getStore(), 'manual')
+storage.run('nested', () => assert.equal(storage.getStore(), 'nested'))
+assert.equal(Frame.current().get(storage), 'manual')
+assert.equal(storage.getStore(), 'manual')
+storage.exit(() => assert.equal(storage.getStore(), undefined))
+assert.equal(Frame.current().get(storage), 'manual')
+Frame.set(initial)
+const ordinary = new Map([[storage, 'plain map']])
+Frame.set(ordinary)
+assert.equal(Frame.current(), ordinary)
+assert.equal(storage.getStore(), 'plain map')
+await Promise.resolve()
+assert.equal(Frame.current(), ordinary)
+ordinary.set(storage, 'live map')
+assert.equal(storage.getStore(), 'live map')
+storage.run('nested map', () => assert.equal(storage.getStore(), 'nested map'))
+assert.equal(Frame.current().get(storage), 'live map')
+assert.equal(storage.getStore(), 'live map')
+Frame.set(initial)
+
+const marker = new Error('frame restoration')
+assert.throws(() => storage.run('throwing', () => { throw marker }), error => error === marker)
+assert.equal(storage.getStore(), undefined)
+Frame.set(initial)
+assert.equal(Frame.current(), initial)
+Frame.set(installed)
+const worker = new Worker(`
+  const { parentPort } = require('node:worker_threads');
+  const Frame = require('internal/async_context_frame');
+  const enabled = Frame.enabled;
+  const initial = Frame.current();
+  const frame = new Frame('worker', 42);
+  Frame.set(frame);
+  Promise.resolve().then(() => {
+    const captured = Frame.current();
+    Frame.set(initial);
+    parentPort.postMessage([enabled, initial === undefined, captured === frame, captured.get('worker'), Frame.current() === initial]);
+  });
+`, { eval: true })
+const exited = new Promise((resolve, reject) => { worker.once('exit', code => code === 0 ? resolve() : reject(new Error('worker exit ' + code))) })
+const result = await new Promise((resolve, reject) => { worker.once('message', resolve); worker.once('error', reject) })
+assert.deepEqual(result, [true, true, true, 42, true])
+assert.equal(Frame.current(), installed)
+await exited
+assert.equal(Frame.current(), installed)
+Frame.set(initial)
+assert.equal(Frame.current(), initial)
+console.log('native frame identity, Map mutations, restoration, storage integration, continuations, resources and worker ownership passed')

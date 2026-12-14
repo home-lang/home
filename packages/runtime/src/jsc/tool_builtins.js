@@ -1488,6 +1488,9 @@
     const asyncHooks = asyncHooksFactory(getAsyncContext, swapAsyncContext);
     builtins.async_hooks = asyncHooks;
     builtins['node:async_hooks'] = asyncHooks;
+    if (asyncHooks.AsyncContextFrame) {
+      builtins['internal/async_context_frame'] = asyncHooks.AsyncContextFrame;
+    }
   }
   builtins.stream = streamsApi;
   builtins['node:stream'] = streamsApi;

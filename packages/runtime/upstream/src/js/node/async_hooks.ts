@@ -18,9 +18,8 @@
 // other checks to ensure that AsyncLocalStorage has virtually no impact on performance when not in
 // use. But the nature of this approach makes the implementation *itself* very low-impact on performance.
 //
-// AsyncContextData is an immutable array managed in here, formatted [key, value, key, value] where
-// each key is an AsyncLocalStorage object and the value is the associated value. There are a ton of
-// calls to $assert which will verify this invariant (only during bun-debug)
+// AsyncContextData uses native key/value pair arrays. Materialized internal
+// frames also support arbitrary Map keys and explicit Map continuation values.
 //
 const setAsyncHooksEnabled = $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1);
 const cleanupLater = $newCppFunction("NodeAsyncHooks.cpp", "jsCleanupLater", 0);
@@ -29,7 +28,7 @@ const { validateFunction, validateString, validateObject } = require("internal/v
 // Only run during debug
 function assertValidAsyncContextArray(array: unknown): array is ReadonlyArray<any> | undefined {
   // undefined is OK
-  if (array === undefined) return true;
+  if (array === undefined || array === null) return true;
   // Otherwise, it must be an array
   $assert(
     Array.isArray(array),
@@ -38,25 +37,18 @@ function assertValidAsyncContextArray(array: unknown): array is ReadonlyArray<an
   );
   // the array has to be even
   $assert(array.length % 2 === 0, "AsyncContextData should be even-length, got", Bun.inspect(array, { depth: 1 }));
-  // if it is zero-length, use undefined instead
-  $assert(array.length > 0, "AsyncContextData should be undefined if empty, got", Bun.inspect(array, { depth: 1 }));
-  for (var i = 0; i < array.length; i += 2) {
-    $assert(
-      array[i] instanceof AsyncLocalStorage,
-      `Odd indexes in AsyncContextData should be an array of AsyncLocalStorage\nIndex %s was %s`,
-      i,
-      array[i],
-    );
-  }
+  // Materialized internal frames also use the native pair representation.
+  // Map keys can be arbitrary, and explicit empty frames are valid contexts.
   return true;
 }
 
 // Only run during debug
 function debugFormatContextValue(value: ReadonlyArray<any> | undefined) {
-  if (value === undefined) return "undefined";
+  if (value === undefined || value === null) return String(value);
+  if (!Array.isArray(value)) return Bun.inspect(value, { depth: 0 });
   let str = "{\n";
   for (var i = 0; i < value.length; i += 2) {
-    str += `  ${value[i].__id__}: typeof = ${typeof value[i + 1]}\n`;
+    str += `  ${value[i]?.__id__}: typeof = ${typeof value[i + 1]}\n`;
   }
   str += "}";
   return str;
@@ -64,13 +56,24 @@ function debugFormatContextValue(value: ReadonlyArray<any> | undefined) {
 
 function get(): ReadonlyArray<any> | undefined {
   $debug("get", debugFormatContextValue($getInternalField($asyncContext, 0)));
-  return $getInternalField($asyncContext, 0);
+  return require("internal/async_context_frame").getContext();
 }
 
 function set(contextValue: ReadonlyArray<any> | undefined) {
-  $assert(assertValidAsyncContextArray(contextValue));
+  const Frame = require("internal/async_context_frame");
+  Frame.setContext(contextValue);
+  $assert(assertValidAsyncContextArray($getInternalField($asyncContext, 0)));
   $debug("set", debugFormatContextValue(contextValue));
-  return $putInternalField($asyncContext, 0, contextValue);
+}
+
+// Explicit Maps are valid native continuation values. Storage updates clone
+// their entries while retaining the original object for scope restoration.
+function cloneContext(context) {
+  if (!context) return [];
+  if (Array.isArray(context)) return context.slice();
+  const result = [];
+  for (const [key, value] of context) result.push(key, value);
+  return result;
 }
 
 class AsyncLocalStorage {
@@ -105,6 +108,7 @@ class AsyncLocalStorage {
     // we must renable it when asyncLocalStorage.enterWith() is called https://nodejs.org/api/async_context.html#asynclocalstoragedisable
     this.#disabled = false;
     var context = get();
+    if (context && !Array.isArray(context)) context = cloneContext(context);
     if (!context) {
       set([this, store]);
       return;
@@ -129,7 +133,7 @@ class AsyncLocalStorage {
     validateFunction(callback, "callback");
     if (this.#disabled) return callback.$apply(null, args);
     const previous = get();
-    const outside = previous ? previous.slice() : [];
+    const outside = cloneContext(previous);
     const index = outside.indexOf(this);
     if (index >= 0) outside.splice(index, 2);
     this.#disabled = true;
@@ -146,7 +150,7 @@ class AsyncLocalStorage {
     validateFunction(callback, "callback");
     const previous = get();
     this.#disabled = false;
-    const context = previous ? previous.slice() : [];
+    const context = cloneContext(previous);
     const index = context.indexOf(this);
     if (index >= 0) {
       context[index + 1] = store_value;
@@ -173,7 +177,9 @@ class AsyncLocalStorage {
       var { length } = context;
       for (var i = 0; i < length; i += 2) {
         if (context[i] === this) {
-          context.splice(i, 2);
+          // Retire the entry in the materialized view too, preserving live
+          // Map iterators alongside the native continuation snapshot.
+          require("internal/async_context_frame").current().disable(this);
           set(context.length ? context : undefined);
           break;
         }
@@ -187,6 +193,7 @@ class AsyncLocalStorage {
     if (this.#disabled) return;
     var context = get();
     if (!context) return;
+    if (!Array.isArray(context)) return context.get(this);
     var { length } = context;
     for (var i = 0; i < length; i += 2) {
       if (context[i] === this) return context[i + 1];
