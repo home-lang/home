@@ -479,6 +479,10 @@ pub const HmCodes = struct {
     pub const unverified_type_predicate_in_sound_mode: u32 = 9008;
     /// Mixing incompatible machine numeric types (`i8`..`i64`, `u8`..`u64`, `f32`, `f64`) under Home sound mode (#817).
     pub const machine_numeric_type_mismatch: u32 = 9009;
+    /// `--explain-aot`: function compiled ahead-of-time to native code (#815).
+    pub const aot_function_compiled: u32 = 9101;
+    /// `--explain-aot`: function kept on JIT because it uses constructs outside the AOT subset (#815).
+    pub const aot_function_fallback_jit: u32 = 9102;
     /// Home-only feature 'X' used in TS context.
     pub const home_feature_in_ts_context: u32 = 1000;
     /// Cross-frontend type mismatch (HIR-side).
@@ -879,6 +883,8 @@ test "HmCodes: stable values for Home-only diagnostics" {
     try T.expectEqual(@as(u32, 3000), HmCodes.ffi_signature_mismatch);
     try T.expectEqual(@as(u32, 5000), HmCodes.native_codegen_unsupported);
     try T.expectEqual(@as(u32, 9009), HmCodes.machine_numeric_type_mismatch);
+    try T.expectEqual(@as(u32, 9101), HmCodes.aot_function_compiled);
+    try T.expectEqual(@as(u32, 9102), HmCodes.aot_function_fallback_jit);
 }
 
 test "codes.lookup: hits common TS codes" {

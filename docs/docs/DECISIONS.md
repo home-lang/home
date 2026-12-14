@@ -783,6 +783,38 @@ AOT-compiled TypeScript (`packages/ts_aot`, see [TS_AOT_SUBSET.md](./TS_AOT_SUBS
 
 ---
 
+### D016: Hybrid AOT + JIT Boundary Rule for JSC GC Heap Objects
+
+**Status**: Decided: Pinned External Handles + Unboxed Value Crossing (Option B)
+**Priority**: HIGH
+**Decided**: 2026-12-14
+**Tracking**: #815
+
+**Context**:
+In hybrid execution (`home run` with AOT-compiled sound-typed modules registered alongside JSC JIT code in one process), values cross between native AOT functions (registered through FFI call stubs) and JSC's garbage-collected heap. AOT machine code does not emit JSC GC write barriers or conservative stack maps for moving objects, so a clear ownership and pinning rule is required.
+
+**Options**:
+
+**A) Allocate AOT Objects Directly Inside the JSC GC Heap**
+
+- *Pros*: Direct property access from JS without wrapper indirection.
+- *Cons*: Forces AOT code to emit JSC GC write barriers, safepoints, and precise stack maps on every call and allocation, coupling native codegen to WebKit internal ABI changes.
+
+**B) Unboxed Scalars + Pinned External Handle Table / Typed Backing Buffers**
+
+- *Pros*: Scalars (`number`/`i64`/`f64`/`boolean`) cross unboxed in registers via C ABI FFI stubs; fixed-layout structs and typed arrays cross via pinned backing pointers (`TypedArray`/`SharedArrayBuffer` pinned across the FFI frame, or `SharedHeader` refcounted handles per D014) whose addresses never move while AOT code executes; dynamic JS objects remain inside the JSC heap and cross only via validated boundary copies (`validate<T>`, #789) or explicit host callbacks. Zero JSC GC stack-map coupling; safe under aggressive GC cycles.
+- *Cons*: Dynamic JS objects cannot be mutated in-place by AOT code without crossing a validated boundary or handle accessor.
+
+**Chosen**: **Option B (Unboxed Scalars + Pinned External Handle Table / Typed Backing Buffers)**
+
+**Rationale**:
+
+1. Keeps AOT codegen completely decoupled from WebKit/JSC GC internals while preserving C-level loop performance.
+2. Reuses D014's `SharedHeader` refcounting and D015's RC + `NativeAllocator` model across both standalone and hybrid execution.
+3. Under GC stress (`Bun.gc(true)` during bidirectional boundary traffic), pinned buffers and refcounted handles cannot be collected or relocated mid-call.
+
+---
+
 ## Decision Process
 
 **How to make decisions**:

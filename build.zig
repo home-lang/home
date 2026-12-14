@@ -2555,6 +2555,19 @@ pub fn build(b: *std.Build) void {
     linter_pkg.addImport("config", config_pkg);
     memory_pkg.addImport("threading", threading_pkg);
 
+    // TypeScript HIR-to-native AOT compiler (#800, #815)
+    const ts_aot_pkg = b.createModule(.{
+        .root_source_file = b.path("packages/ts_aot/src/ts_aot.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ts_aot_pkg.addImport("hir", hir_pkg);
+    ts_aot_pkg.addImport("string_interner", string_interner_pkg);
+    ts_aot_pkg.addImport("ts_lexer", ts_lexer_pkg);
+    ts_aot_pkg.addImport("ts_parser", ts_parser_pkg);
+    ts_aot_pkg.addImport("ts_diagnostics", ts_diagnostics_pkg);
+    ts_aot_pkg.addImport("codegen", codegen_pkg);
+
     // Main executable
     const exe = b.addExecutable(.{
         .name = "home",
@@ -2600,6 +2613,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("home_test", home_test_pkg);
     exe.root_module.addImport("tsc_main", tsc_main_pkg);
     exe.root_module.addImport("ts_lsp_server", ts_lsp_server_pkg);
+    exe.root_module.addImport("ts_aot", ts_aot_pkg);
     // `home eval`/`home run` reach the native JSC runtime through home_rt.
     // JSC itself is linked into `exe` below, gated on `enable_jsc`.
     exe.root_module.addImport("home", home_rt_pkg);
@@ -5755,18 +5769,8 @@ pub fn build(b: *std.Build) void {
     const run_http_server_tests = b.addRunArtifact(http_server_tests);
     dependOnTest(test_step, &run_http_server_tests.step, test_filter, "http");
 
-    // TypeScript HIR-to-native AOT compiler spike tests (#800)
-    const ts_aot_mod = b.createModule(.{
-        .root_source_file = b.path("packages/ts_aot/src/ts_aot.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    ts_aot_mod.addImport("hir", hir_pkg);
-    ts_aot_mod.addImport("string_interner", string_interner_pkg);
-    ts_aot_mod.addImport("ts_lexer", ts_lexer_pkg);
-    ts_aot_mod.addImport("ts_parser", ts_parser_pkg);
-    ts_aot_mod.addImport("codegen", codegen_pkg);
-    const ts_aot_tests = b.addTest(.{ .root_module = ts_aot_mod });
+    // TypeScript HIR-to-native AOT compiler spike & hybrid runtime tests (#800, #815)
+    const ts_aot_tests = b.addTest(.{ .root_module = ts_aot_pkg });
     const run_ts_aot_tests = b.addRunArtifact(ts_aot_tests);
     dependOnTest(test_step, &run_ts_aot_tests.step, test_filter, "ts_aot");
 

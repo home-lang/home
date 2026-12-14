@@ -44,6 +44,7 @@ const home_test = @import("home_test");
 const tsc_main = @import("tsc_main");
 // `home lsp` serves TypeScript documents through the ts_lsp_server dispatcher.
 const ts_lsp_server = @import("ts_lsp_server");
+const ts_aot = @import("ts_aot");
 const home_rt = if (build_options.enable_jsc) @import("home_rt") else @import("home_rt_no_jsc.zig");
 
 const Io = std.Io;
@@ -3073,12 +3074,17 @@ fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, envir
     // was hard-coded to `args[2]`, so `run --bun x` treated `--bun` as the
     // module and failed with "Module not found '--bun'".
     var experimental_stream_iter = false;
+    var explain_aot = false;
     var check_cli: tsc_main.run_check.CliOverrides = .{};
     var ri: usize = 2;
     while (ri < args.len) : (ri += 1) {
         const a = args[ri];
         if (std.mem.eql(u8, a, "--experimental-stream-iter")) {
             experimental_stream_iter = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--explain-aot")) {
+            explain_aot = true;
             continue;
         }
         if (parseRunCheckFlag(a, &check_cli)) continue;
@@ -3108,6 +3114,15 @@ fn runCliCommand(allocator: std.mem.Allocator, args: []const [:0]const u8, envir
     }
 
     try maybeTypeCheckRunEntry(allocator, args[ri], check_cli, environ);
+    if (explain_aot) {
+        if (Io.Dir.cwd().readFileAlloc(g_io, args[ri], allocator, std.Io.Limit.limited(4 * 1024 * 1024))) |src| {
+            defer allocator.free(src);
+            if (ts_aot.explainModule(allocator, src, args[ri])) |report| {
+                defer allocator.free(report);
+                std.debug.print("{s}", .{report});
+            } else |_| {}
+        } else |_| {}
+    }
     if (comptime build_options.enable_jsc) {
         if (experimental_stream_iter) {
             home_rt.jsc.ModuleLoader.HardcodedModule.setStreamIterEnabled(true);
