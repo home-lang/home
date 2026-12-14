@@ -88,15 +88,23 @@ pub const OwnershipTracker = struct {
 
     /// Register a new variable as owned
     pub fn define(self: *OwnershipTracker, name: []const u8, typ: Type, loc: ast.SourceLocation) !void {
-        const name_copy = try self.allocator.dupe(u8, name);
-        try self.variables.put(name_copy, .{
-            .name = name_copy,
+        // A repeated declaration replaces the facts, but the map still owns
+        // its original key. Keep the value's name tied to that same storage.
+        const entry = try self.variables.getOrPut(name);
+        if (entry.found_existing) {
+            entry.value_ptr.borrows.deinit(self.allocator);
+        } else {
+            errdefer _ = self.variables.remove(name);
+            entry.key_ptr.* = try self.allocator.dupe(u8, name);
+        }
+        entry.value_ptr.* = .{
+            .name = entry.key_ptr.*,
             .state = .Owned,
             .type = typ,
             .location = loc,
             .borrows = std.ArrayList(BorrowRecord).empty,
             .scope_depth = self.current_scope,
-        });
+        };
     }
 
     /// Enter a new scope (e.g., function, if block, loop)

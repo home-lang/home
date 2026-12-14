@@ -945,3 +945,15 @@ test "callback annotations retain argument and result types" {
         "fn bad() { var f: fn(Missing): void = undefined }",
     }) |source| try std.testing.expect(!try checkSource(source));
 }
+
+test "reusing a loop local releases the previous ownership entry" {
+    try std.testing.expect(try checkSource(
+        \\fn scan(active: bool) {
+        \\    while active {
+        \\        var col: u32 = 0
+        \\        let ref = &col
+        \\    }
+        \\    var col: u32 = 1
+        \\}
+    ));
+}
