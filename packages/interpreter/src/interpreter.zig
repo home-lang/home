@@ -12,6 +12,8 @@ const EnumTypeValue = value_mod.EnumTypeValue;
 const MapValue = value_mod.MapValue;
 const Environment = @import("environment.zig").Environment;
 pub const Debugger = @import("debugger.zig").Debugger;
+const concurrency = @import("concurrency.zig");
+const threading = @import("threading");
 
 // Module-level PRNG for random number generation (Zig 0.16: std.crypto.random removed)
 var g_prng = std.Random.DefaultPrng.init(0x853c49e6748fea9b);
@@ -29,6 +31,7 @@ pub const InterpreterError = error{
     Continue, // Used for continue statements
     LabelNotFound, // Used for labeled break/continue
     AssertionFailed, // Used for assertion failures in tests
+    PendingFuture, // Awaiting an unresolved future with no driving task
 } || std.mem.Allocator.Error;
 
 /// Target for break/continue with label
@@ -94,6 +97,9 @@ pub const Interpreter = struct {
     /// Home call expands to several native frames, so this deliberately has
     /// a lower limit than expression nesting.
     call_depth: u32 = 0,
+    /// Background OS-thread tasks spawned by this interpreter instance,
+    /// joined and cleaned up on `deinit()` so no worker outlives the AST.
+    spawned_tasks: std.ArrayListUnmanaged(*concurrency.SpawnedTask) = .empty,
 
     const MAX_EXPRESSION_DEPTH: u32 = 256;
     const MAX_CALL_DEPTH: u32 = 64;
@@ -132,6 +138,7 @@ pub const Interpreter = struct {
         interpreter.verbose_tests = true; // Default to verbose for backward compatibility
         interpreter.current_span = null;
         interpreter.tracing_baggage = std.StringHashMap([]const u8).init(arena_allocator);
+        interpreter.spawned_tasks = .empty;
 
         return interpreter;
     }
@@ -191,6 +198,13 @@ pub const Interpreter = struct {
     }
 
     pub fn deinit(self: *Interpreter) void {
+        // Join and destroy any OS threads spawned during this session so no
+        // worker thread can outlive the AST or leak memory.
+        for (self.spawned_tasks.items) |task| {
+            task.joinAndDestroy();
+        }
+        self.spawned_tasks.deinit(self.allocator);
+
         // Arena allocator frees all allocated memory at once
         // This includes all strings, arrays, struct fields, AND the environment's HashMap
         // We don't need to call global_env.deinit() because the arena owns everything
@@ -1265,6 +1279,8 @@ pub const Interpreter = struct {
                     "RateLimit", "OAuth", "Workers", "Migrate", "Health", "Markdown",
                     "JSON", "Crypto", "FS", "HTTP", "Regex", "Path", "URL", "Base64",
                     "FFI", "Env", "Net", "Metrics", "Reflect",
+                    // Concurrency types
+                    "Mutex", "RwLock", "Semaphore", "Runtime", "Thread",
                     // Metrics-specific types
                     "Counter", "Gauge", "Histogram", "Summary", "Registry", "Collector", "MetricGroup",
                     // Also support lowercase for backwards compatibility
@@ -1834,7 +1850,8 @@ pub const Interpreter = struct {
                 // Evaluate the awaited expression
                 const awaited_value = try self.evaluateExpression(await_expr.expression, env);
 
-                // If it's a Future, resolve it
+                // If it's a Future, block on its background task or return its resolved value.
+                // Never quietly return Void for an unresolved pending future.
                 if (awaited_value == .Future) {
                     const future = awaited_value.Future;
                     if (future.is_resolved) {
@@ -1843,12 +1860,36 @@ pub const Interpreter = struct {
                         }
                         return Value.Void;
                     }
-                    // Pending future - in synchronous interpreter, just return void
-                    return Value.Void;
+                    if (future.task) |task_raw| {
+                        const task: *concurrency.SpawnedTask = @ptrCast(@alignCast(task_raw));
+                        return task.joinAndClone(self.arena.allocator()) catch return error.RuntimeError;
+                    }
+                    return error.PendingFuture;
                 }
 
-                // Not a future - just return the value (synchronous await)
+                // If it's a JoinHandle or Future struct backed by a real OS thread task,
+                // block until the task completes and return its result.
+                if (awaited_value == .Struct) {
+                    const sv = awaited_value.Struct;
+                    if (std.mem.eql(u8, sv.type_name, "JoinHandle") or std.mem.eql(u8, sv.type_name, "Future")) {
+                        if (sv.fields.get("__task_ptr")) |ptr_val| {
+                            if (ptr_val == .Int and ptr_val.Int != 0) {
+                                const task: *concurrency.SpawnedTask = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+                                return task.joinAndClone(self.arena.allocator()) catch return error.RuntimeError;
+                            }
+                        }
+                        if (sv.fields.get("result")) |res| return res;
+                    }
+                }
+
+                // Not a future - return the value directly
                 return awaited_value;
+            },
+            .SpawnExpr => |spawn_expr| {
+                const task = try self.spawnBackgroundExpr(spawn_expr.expression, env);
+                var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                try fields.put("__task_ptr", Value{ .Int = @intCast(@intFromPtr(task)) });
+                return Value{ .Struct = .{ .type_name = "JoinHandle", .fields = fields } };
             },
             .ElvisExpr => |elvis| {
                 // Elvis operator: left ?: right
@@ -2613,7 +2654,12 @@ pub const Interpreter = struct {
         // Handle method calls (obj.method()) and enum variant construction
         if (call.callee.* == .MemberExpr) {
             const member = call.callee.MemberExpr;
-            const obj_value = try self.evaluateExpression(member.object, env);
+            var obj_value = try self.evaluateExpression(member.object, env);
+            if (obj_value == .Reference) {
+                if (env.get(obj_value.Reference.var_name)) |deref| {
+                    obj_value = deref;
+                }
+            }
 
             // Handle enum variant construction (e.g., Option.Some(42))
             if (obj_value == .EnumType) {
@@ -2699,7 +2745,57 @@ pub const Interpreter = struct {
                     break :blk buf[0..i];
                 };
 
-                if (std.mem.eql(u8, lower_module, "html")) {
+                if (std.mem.eql(u8, lower_module, "mutex")) {
+                    if (std.mem.eql(u8, method_name, "new")) {
+                        const init_val = if (args.len >= 1) args[0] else Value.Void;
+                        const sm = try concurrency.SharedMutex.create(init_val);
+                        var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                        try fields.put("__ptr", Value{ .Int = @intCast(@intFromPtr(sm)) });
+                        return Value{ .Struct = .{ .type_name = "Mutex", .fields = fields } };
+                    }
+                    return error.UndefinedFunction;
+                } else if (std.mem.eql(u8, lower_module, "rwlock")) {
+                    if (std.mem.eql(u8, method_name, "new")) {
+                        const init_val = if (args.len >= 1) args[0] else Value.Void;
+                        const sm = try concurrency.SharedMutex.create(init_val);
+                        var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                        try fields.put("__ptr", Value{ .Int = @intCast(@intFromPtr(sm)) });
+                        return Value{ .Struct = .{ .type_name = "RwLock", .fields = fields } };
+                    }
+                    return error.UndefinedFunction;
+                } else if (std.mem.eql(u8, lower_module, "semaphore")) {
+                    if (std.mem.eql(u8, method_name, "new")) {
+                        const permits: u32 = if (args.len >= 1 and args[0] == .Int and args[0].Int > 0) @intCast(args[0].Int) else 1;
+                        const ss = try concurrency.SharedSemaphore.create(permits);
+                        var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                        try fields.put("__ptr", Value{ .Int = @intCast(@intFromPtr(ss)) });
+                        return Value{ .Struct = .{ .type_name = "Semaphore", .fields = fields } };
+                    }
+                    return error.UndefinedFunction;
+                } else if (std.mem.eql(u8, lower_module, "runtime")) {
+                    if (std.mem.eql(u8, method_name, "new")) {
+                        const workers: i64 = if (args.len >= 1 and args[0] == .Int) args[0].Int else 4;
+                        const rt = try concurrency.SharedRuntime.create(workers);
+                        var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                        try fields.put("__ptr", Value{ .Int = @intCast(@intFromPtr(rt)) });
+                        try fields.put("workers", Value{ .Int = workers });
+                        return Value{ .Struct = .{ .type_name = "Runtime", .fields = fields } };
+                    }
+                    return error.UndefinedFunction;
+                } else if (std.mem.eql(u8, lower_module, "thread")) {
+                    if (std.mem.eql(u8, method_name, "sleep_ms") or std.mem.eql(u8, method_name, "sleepMs")) {
+                        if (args.len >= 1 and args[0] == .Int and args[0].Int > 0) {
+                            threading.Thread.sleep(@as(u64, @intCast(args[0].Int)) * std.time.ns_per_ms);
+                        }
+                        return Value.Void;
+                    } else if (std.mem.eql(u8, method_name, "yield")) {
+                        threading.Thread.yield();
+                        return Value.Void;
+                    } else if (std.mem.eql(u8, method_name, "current")) {
+                        return Value{ .Int = @intCast(threading.Thread.getCurrentId()) };
+                    }
+                    return error.UndefinedFunction;
+                } else if (std.mem.eql(u8, lower_module, "html")) {
                     return try self.evalHtmlModule(method_name, args, named_args, env);
                 } else if (std.mem.eql(u8, lower_module, "health")) {
                     return try self.evalHealthModule(method_name, args, env);
@@ -3114,6 +3210,87 @@ pub const Interpreter = struct {
             // Handle built-in functions (only if not shadowed by user-defined)
             if (std.mem.eql(u8, func_name, "print")) {
                 return try self.builtinPrint(call.args, env);
+            } else if (std.mem.eql(u8, func_name, "println")) {
+                _ = try self.builtinPrint(call.args, env);
+                std.debug.print("\n", .{});
+                return Value.Void;
+            } else if (std.mem.eql(u8, func_name, "channel")) {
+                const ch = try concurrency.SharedChannel.create();
+                const ptr_int: i64 = @intCast(@intFromPtr(ch));
+                var tx_fields = std.StringHashMap(Value).init(self.arena.allocator());
+                try tx_fields.put("__ptr", Value{ .Int = ptr_int });
+                var rx_fields = std.StringHashMap(Value).init(self.arena.allocator());
+                try rx_fields.put("__ptr", Value{ .Int = ptr_int });
+                const pair = try self.arena.allocator().alloc(Value, 2);
+                pair[0] = Value{ .Struct = .{ .type_name = "Sender", .fields = tx_fields } };
+                pair[1] = Value{ .Struct = .{ .type_name = "Receiver", .fields = rx_fields } };
+                return Value{ .Array = pair };
+            } else if (std.mem.eql(u8, func_name, "sleep")) {
+                if (call.args.len >= 1) {
+                    const dur = try self.evaluateExpression(call.args[0], env);
+                    var ns: u64 = 0;
+                    if (dur == .Int and dur.Int > 0) {
+                        ns = @as(u64, @intCast(dur.Int)) * std.time.ns_per_ms;
+                    } else if (dur == .Struct) {
+                        if (dur.Struct.fields.get("nanoseconds")) |n| {
+                            if (n == .Int and n.Int > 0) ns = @intCast(n.Int);
+                        }
+                    }
+                    if (ns > 0) threading.Thread.sleep(ns);
+                }
+                return Value.Void;
+            } else if (std.mem.eql(u8, func_name, "join") or std.mem.eql(u8, func_name, "join3")) {
+                const results = try self.arena.allocator().alloc(Value, call.args.len);
+                for (call.args, 0..) |arg, idx| {
+                    const v = try self.evaluateExpression(arg, env);
+                    results[idx] = try self.resolveAsyncValue(v);
+                }
+                return Value{ .Array = results };
+            } else if (std.mem.eql(u8, func_name, "joinAll")) {
+                if (call.args.len != 1) return error.InvalidArguments;
+                const list = try self.evaluateExpression(call.args[0], env);
+                if (list != .Array) return list;
+                const results = try self.arena.allocator().alloc(Value, list.Array.len);
+                for (list.Array, 0..) |item, idx| {
+                    results[idx] = try self.resolveAsyncValue(item);
+                }
+                return Value{ .Array = results };
+            } else if (std.mem.eql(u8, func_name, "timeout")) {
+                if (call.args.len < 2) return error.InvalidArguments;
+                _ = try self.evaluateExpression(call.args[0], env);
+                const inner = try self.evaluateExpression(call.args[1], env);
+                const resolved = try self.resolveAsyncValue(inner);
+                return resolved;
+            } else if (std.mem.eql(u8, func_name, "scoped_spawn")) {
+                if (call.args.len < 1) return error.InvalidArguments;
+                const task = try self.spawnBackgroundExpr(@constCast(call.args[0]), env);
+                var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                try fields.put("__task_ptr", Value{ .Int = @intCast(@intFromPtr(task)) });
+                return Value{ .Struct = .{ .type_name = "JoinHandle", .fields = fields } };
+            } else if (std.mem.eql(u8, func_name, "thread_scope")) {
+                if (call.args.len < 1) return error.InvalidArguments;
+                const tasks_before = self.spawned_tasks.items.len;
+                const arg_val = try self.evaluateExpression(call.args[0], env);
+                var result: Value = Value.Void;
+                if (arg_val == .Closure) {
+                    var cl_env = Environment.init(self.arena.allocator(), env);
+                    for (arg_val.Closure.captured_names, 0..) |cname, i| {
+                        try cl_env.define(cname, arg_val.Closure.captured_values[i]);
+                    }
+                    result = try self.evaluateClosureBody(arg_val.Closure, &cl_env);
+                } else {
+                    result = arg_val;
+                }
+                // Scoped threads MUST complete before `thread_scope` returns.
+                for (self.spawned_tasks.items[tasks_before..]) |task| {
+                    _ = task.joinAndClone(self.arena.allocator()) catch {};
+                }
+                return result;
+            } else if (std.mem.eql(u8, func_name, "now_ms")) {
+                var ts: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+                const ms: i64 = @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+                return Value{ .Int = ms };
             } else if (std.mem.eql(u8, func_name, "assert")) {
                 return try self.builtinAssert(call.args, env);
             } else if (std.mem.eql(u8, func_name, "Ok")) {
@@ -3808,6 +3985,51 @@ pub const Interpreter = struct {
         } else if (std.mem.eql(u8, type_name, "HashMap") or std.mem.eql(u8, type_name, "Map")) {
             if (std.mem.eql(u8, method_name, "new")) {
                 return Value{ .Map = .{ .entries = std.StringHashMap(Value).init(self.arena.allocator()) } };
+            }
+        } else if (std.mem.eql(u8, type_name, "Mutex")) {
+            if (std.mem.eql(u8, method_name, "new")) {
+                const init_val = if (args.len >= 1) args[0] else Value.Void;
+                const sm = try concurrency.SharedMutex.create(init_val);
+                var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                try fields.put("__ptr", Value{ .Int = @intCast(@intFromPtr(sm)) });
+                return Value{ .Struct = .{ .type_name = "Mutex", .fields = fields } };
+            }
+        } else if (std.mem.eql(u8, type_name, "RwLock")) {
+            if (std.mem.eql(u8, method_name, "new")) {
+                const init_val = if (args.len >= 1) args[0] else Value.Void;
+                const sm = try concurrency.SharedMutex.create(init_val);
+                var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                try fields.put("__ptr", Value{ .Int = @intCast(@intFromPtr(sm)) });
+                return Value{ .Struct = .{ .type_name = "RwLock", .fields = fields } };
+            }
+        } else if (std.mem.eql(u8, type_name, "Semaphore")) {
+            if (std.mem.eql(u8, method_name, "new")) {
+                const permits: u32 = if (args.len >= 1 and args[0] == .Int and args[0].Int > 0) @intCast(args[0].Int) else 1;
+                const ss = try concurrency.SharedSemaphore.create(permits);
+                var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                try fields.put("__ptr", Value{ .Int = @intCast(@intFromPtr(ss)) });
+                return Value{ .Struct = .{ .type_name = "Semaphore", .fields = fields } };
+            }
+        } else if (std.mem.eql(u8, type_name, "Runtime")) {
+            if (std.mem.eql(u8, method_name, "new")) {
+                const workers: i64 = if (args.len >= 1 and args[0] == .Int) args[0].Int else 4;
+                const rt = try concurrency.SharedRuntime.create(workers);
+                var fields = std.StringHashMap(Value).init(self.arena.allocator());
+                try fields.put("__ptr", Value{ .Int = @intCast(@intFromPtr(rt)) });
+                try fields.put("workers", Value{ .Int = workers });
+                return Value{ .Struct = .{ .type_name = "Runtime", .fields = fields } };
+            }
+        } else if (std.mem.eql(u8, type_name, "Thread")) {
+            if (std.mem.eql(u8, method_name, "sleep_ms") or std.mem.eql(u8, method_name, "sleepMs")) {
+                if (args.len >= 1 and args[0] == .Int and args[0].Int > 0) {
+                    threading.Thread.sleep(@as(u64, @intCast(args[0].Int)) * std.time.ns_per_ms);
+                }
+                return Value.Void;
+            } else if (std.mem.eql(u8, method_name, "yield")) {
+                threading.Thread.yield();
+                return Value.Void;
+            } else if (std.mem.eql(u8, method_name, "current")) {
+                return Value{ .Int = @intCast(threading.Thread.getCurrentId()) };
             }
         } else if (std.mem.eql(u8, type_name, "Counter")) {
             if (std.mem.eql(u8, method_name, "new")) {
@@ -6533,6 +6755,31 @@ pub const Interpreter = struct {
             return try self.evalTokenStorageMethod(struct_val, method, args, env);
         }
 
+        // JoinHandle methods (real OS thread handles)
+        if (std.mem.eql(u8, type_name, "JoinHandle")) {
+            return try self.evalJoinHandleMethod(struct_val, method, args, env);
+        }
+
+        // Thread-safe Mutex / MutexGuard / RwLock / Semaphore / Channel / Runtime methods
+        if (std.mem.eql(u8, type_name, "Mutex") or std.mem.eql(u8, type_name, "RwLock")) {
+            return try self.evalSyncMutexMethod(struct_val, method, args, env);
+        }
+        if (std.mem.eql(u8, type_name, "MutexGuard") or std.mem.eql(u8, type_name, "RwLockGuard")) {
+            return try self.evalSyncGuardMethod(struct_val, method, args, env);
+        }
+        if (std.mem.eql(u8, type_name, "Semaphore")) {
+            return try self.evalSemaphoreMethod(struct_val, method, args, env);
+        }
+        if (std.mem.eql(u8, type_name, "Sender")) {
+            return try self.evalSenderMethod(struct_val, method, args, env);
+        }
+        if (std.mem.eql(u8, type_name, "Receiver")) {
+            return try self.evalReceiverMethod(struct_val, method, args, env);
+        }
+        if (std.mem.eql(u8, type_name, "Runtime")) {
+            return try self.evalRuntimeMethod(struct_val, method, args, env);
+        }
+
         // WorkerPool methods (and related pool types)
         if (std.mem.eql(u8, type_name, "WorkerPool") or
             std.mem.eql(u8, type_name, "ScheduledPool") or
@@ -8038,27 +8285,12 @@ pub const Interpreter = struct {
         if (std.mem.eql(u8, method, "size")) {
             return Value{ .Int = pool_size };
         } else if (std.mem.eql(u8, method, "submit") or std.mem.eql(u8, method, "spawn")) {
-            // Submit returns a Future
+            // Submit executes the task concurrently on a real OS thread and returns a Future.
             var future_fields = std.StringHashMap(Value).init(allocator);
-            // Execute the task if it's a closure
             if (args.len > 0) {
-                const task_val = try self.evaluateExpression(args[0], env);
-                if (task_val == .Closure) {
-                    const closure = task_val.Closure;
-                    // Create closure environment
-                    var closure_env = Environment.init(allocator, env);
-                    // Bind captured variables
-                    for (closure.captured_names, 0..) |name, i| {
-                        try closure_env.define(name, closure.captured_values[i]);
-                    }
-                    // Execute closure body (no parameters for tasks)
-                    const result = try self.evaluateClosureBody(closure, &closure_env);
-                    try future_fields.put("result", result);
-                    try future_fields.put("is_complete", Value{ .Bool = true });
-                } else {
-                    try future_fields.put("result", Value.Void);
-                    try future_fields.put("is_complete", Value{ .Bool = true });
-                }
+                const task = try self.spawnBackgroundExpr(@constCast(args[0]), env);
+                try future_fields.put("__task_ptr", Value{ .Int = @intCast(@intFromPtr(task)) });
+                try future_fields.put("is_complete", Value{ .Bool = false });
             } else {
                 try future_fields.put("result", Value.Void);
                 try future_fields.put("is_complete", Value{ .Bool = true });
@@ -8066,24 +8298,15 @@ pub const Interpreter = struct {
             try future_fields.put("is_cancelled", Value{ .Bool = false });
             return Value{ .Struct = .{ .type_name = "Future", .fields = future_fields } };
         } else if (std.mem.eql(u8, method, "submit_with_priority") or std.mem.eql(u8, method, "submitWithPriority")) {
-            // Same as submit, ignore priority for now
             var future_fields = std.StringHashMap(Value).init(allocator);
             if (args.len > 0) {
-                const task_val = try self.evaluateExpression(args[0], env);
-                if (task_val == .Closure) {
-                    const closure = task_val.Closure;
-                    // Create closure environment
-                    var closure_env = Environment.init(allocator, env);
-                    // Bind captured variables
-                    for (closure.captured_names, 0..) |name, i| {
-                        try closure_env.define(name, closure.captured_values[i]);
-                    }
-                    // Execute closure body (no parameters for tasks)
-                    const result = try self.evaluateClosureBody(closure, &closure_env);
-                    try future_fields.put("result", result);
-                }
+                const task = try self.spawnBackgroundExpr(@constCast(args[0]), env);
+                try future_fields.put("__task_ptr", Value{ .Int = @intCast(@intFromPtr(task)) });
+                try future_fields.put("is_complete", Value{ .Bool = false });
+            } else {
+                try future_fields.put("result", Value.Void);
+                try future_fields.put("is_complete", Value{ .Bool = true });
             }
-            try future_fields.put("is_complete", Value{ .Bool = true });
             try future_fields.put("is_cancelled", Value{ .Bool = false });
             return Value{ .Struct = .{ .type_name = "Future", .fields = future_fields } };
         } else if (std.mem.eql(u8, method, "map") or std.mem.eql(u8, method, "parallel_map") or std.mem.eql(u8, method, "parallelMap")) {
@@ -8287,22 +8510,40 @@ pub const Interpreter = struct {
         _ = env;
         const allocator = self.arena.allocator();
 
-        if (std.mem.eql(u8, method, "get")) {
-            // Return the result stored in the future
+        const maybe_task: ?*concurrency.SpawnedTask = blk: {
+            if (struct_val.fields.get("__task_ptr")) |ptr_val| {
+                if (ptr_val == .Int and ptr_val.Int != 0) {
+                    break :blk @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+                }
+            }
+            break :blk null;
+        };
+
+        if (std.mem.eql(u8, method, "get") or std.mem.eql(u8, method, "join")) {
+            if (maybe_task) |task| {
+                return task.joinAndClone(allocator) catch return error.RuntimeError;
+            }
             if (struct_val.fields.get("result")) |result| {
                 return result;
             }
             return Value.Void;
         } else if (std.mem.eql(u8, method, "get_timeout") or std.mem.eql(u8, method, "getTimeout")) {
-            // Return result or null on timeout (simplified: always return result)
+            if (maybe_task) |task| {
+                return task.joinAndClone(allocator) catch return error.RuntimeError;
+            }
             if (struct_val.fields.get("result")) |result| {
                 return result;
             }
             return Value.Void;
         } else if (std.mem.eql(u8, method, "wait")) {
-            // Wait is a no-op in our synchronous implementation
+            if (maybe_task) |task| {
+                _ = task.joinAndClone(allocator) catch return error.RuntimeError;
+            }
             return Value.Void;
         } else if (std.mem.eql(u8, method, "is_complete") or std.mem.eql(u8, method, "isComplete")) {
+            if (maybe_task) |task| {
+                return Value{ .Bool = task.isComplete() };
+            }
             if (struct_val.fields.get("is_complete")) |complete| {
                 return complete;
             }
@@ -8321,6 +8562,363 @@ pub const Interpreter = struct {
             try stats_fields.put("wait_time", Value{ .Int = 0 });
             try stats_fields.put("waitTime", Value{ .Int = 0 });
             return Value{ .Struct = .{ .type_name = "TaskStats", .fields = stats_fields } };
+        }
+        return error.UndefinedFunction;
+    }
+
+    const SpawnWorkerPayload = struct {
+        program: *const ast.Program,
+        expr: *ast.Expr,
+        task: *concurrency.SpawnedTask,
+        capture_arena: *std.heap.ArenaAllocator,
+        capture_names: [][]const u8,
+        capture_values: []Value,
+    };
+
+    fn prepareDeclarationsOnly(self: *Interpreter) InterpreterError!void {
+        for (self.program.statements) |stmt| {
+            switch (stmt) {
+                .FnDecl,
+                .StructDecl,
+                .EnumDecl,
+                .ImplDecl,
+                .TraitDecl,
+                .ExtendDecl,
+                .TypeAliasDecl,
+                .UnionDecl,
+                .ConstDecl,
+                => try self.executeStatement(stmt, &self.global_env),
+                else => {},
+            }
+        }
+    }
+
+    fn workerRunExpr(payload: *SpawnWorkerPayload) void {
+        defer {
+            payload.capture_arena.deinit();
+            concurrency.page_alloc.destroy(payload.capture_arena);
+            concurrency.page_alloc.destroy(payload);
+        }
+
+        const worker = Interpreter.init(concurrency.page_alloc, payload.program) catch {
+            const dummy_arena = concurrency.page_alloc.create(std.heap.ArenaAllocator) catch return;
+            dummy_arena.* = std.heap.ArenaAllocator.init(concurrency.page_alloc);
+            payload.task.complete(Value.Void, dummy_arena, true);
+            return;
+        };
+
+        var failed = false;
+        var result: Value = Value.Void;
+
+        blk: {
+            worker.prepareDeclarationsOnly() catch {
+                failed = true;
+                break :blk;
+            };
+
+            var local_env = Environment.init(worker.arena.allocator(), &worker.global_env);
+            for (payload.capture_names, 0..) |name, i| {
+                const cloned = concurrency.cloneValue(payload.capture_values[i], worker.arena.allocator()) catch {
+                    failed = true;
+                    break :blk;
+                };
+                local_env.define(name, cloned) catch {
+                    failed = true;
+                    break :blk;
+                };
+            }
+
+            const eval_val = worker.evaluateExpression(payload.expr, &local_env) catch |err| {
+                if (err == error.Return) {
+                    result = worker.return_value orelse Value.Void;
+                    worker.return_value = null;
+                    break :blk;
+                }
+                failed = true;
+                break :blk;
+            };
+
+            // If a closure was spawned directly (`spawn || { ... }` or `pool.spawn(|| { ... })`),
+            // execute its body immediately on this worker thread.
+            if (eval_val == .Closure) {
+                const cl = eval_val.Closure;
+                var cl_env = Environment.init(worker.arena.allocator(), &local_env);
+                for (cl.captured_names, 0..) |cname, i| {
+                    cl_env.define(cname, cl.captured_values[i]) catch {};
+                }
+                result = worker.evaluateClosureBody(cl, &cl_env) catch |err| blk2: {
+                    if (err == error.Return) {
+                        const rv = worker.return_value orelse Value.Void;
+                        worker.return_value = null;
+                        break :blk2 rv;
+                    }
+                    failed = true;
+                    break :blk2 Value.Void;
+                };
+            } else {
+                result = eval_val;
+            }
+        }
+
+        // Join any nested tasks spawned by this worker before completing.
+        for (worker.spawned_tasks.items) |child_task| {
+            child_task.joinAndDestroy();
+        }
+        worker.spawned_tasks.deinit(worker.allocator);
+        worker.loop_labels.deinit(worker.allocator);
+
+        // Hand off the worker's arena to `SpawnedTask` so `result` stays valid until joined.
+        const handed_arena = concurrency.page_alloc.create(std.heap.ArenaAllocator) catch {
+            worker.arena.deinit();
+            concurrency.page_alloc.destroy(worker);
+            return;
+        };
+        handed_arena.* = worker.arena;
+        concurrency.page_alloc.destroy(worker);
+
+        payload.task.complete(result, handed_arena, failed);
+    }
+
+    fn spawnBackgroundExpr(self: *Interpreter, expr: *ast.Expr, env: *Environment) InterpreterError!*concurrency.SpawnedTask {
+        const task = try concurrency.SpawnedTask.create();
+        errdefer task.joinAndDestroy();
+
+        const cap_arena = try concurrency.page_alloc.create(std.heap.ArenaAllocator);
+        errdefer concurrency.page_alloc.destroy(cap_arena);
+        cap_arena.* = std.heap.ArenaAllocator.init(concurrency.page_alloc);
+        errdefer cap_arena.deinit();
+        const cap_alloc = cap_arena.allocator();
+
+        // Snapshot lexical scopes from innermost to outermost (innermost wins).
+        var seen = std.StringHashMap(void).init(cap_alloc);
+        var names = std.ArrayListUnmanaged([]const u8).empty;
+        var vals = std.ArrayListUnmanaged(Value).empty;
+
+        var cur: ?*Environment = env;
+        while (cur) |scope| : (cur = scope.parent) {
+            var it = scope.bindings.iterator();
+            while (it.next()) |entry| {
+                const name = entry.key_ptr.*;
+                if (seen.contains(name)) continue;
+                var v = entry.value_ptr.*;
+                if (v == .Function or v == .EnumType) continue;
+                // Dereference shared sync handles passed as references (`&counter`).
+                if (v == .Reference) {
+                    if (env.get(v.Reference.var_name)) |target| {
+                        v = target;
+                    }
+                }
+                const dup_name = try cap_alloc.dupe(u8, name);
+                const cloned_val = try concurrency.cloneValue(v, cap_alloc);
+                try seen.put(dup_name, {});
+                try names.append(cap_alloc, dup_name);
+                try vals.append(cap_alloc, cloned_val);
+            }
+        }
+
+        const payload = try concurrency.page_alloc.create(SpawnWorkerPayload);
+        payload.* = .{
+            .program = self.program,
+            .expr = expr,
+            .task = task,
+            .capture_arena = cap_arena,
+            .capture_names = names.items,
+            .capture_values = vals.items,
+        };
+
+        const thread = threading.Thread.spawn(concurrency.page_alloc, workerRunExpr, .{payload}) catch {
+            cap_arena.deinit();
+            concurrency.page_alloc.destroy(cap_arena);
+            concurrency.page_alloc.destroy(payload);
+            return error.RuntimeError;
+        };
+        task.thread = thread;
+        try self.spawned_tasks.append(self.allocator, task);
+        return task;
+    }
+
+    fn resolveAsyncValue(self: *Interpreter, val: Value) InterpreterError!Value {
+        if (val == .Future) {
+            if (val.Future.is_resolved) {
+                return if (val.Future.resolved) |rp| rp.* else Value.Void;
+            }
+            if (val.Future.task) |raw| {
+                const task: *concurrency.SpawnedTask = @ptrCast(@alignCast(raw));
+                return task.joinAndClone(self.arena.allocator()) catch return error.RuntimeError;
+            }
+            return error.PendingFuture;
+        }
+        if (val == .Struct) {
+            if (std.mem.eql(u8, val.Struct.type_name, "JoinHandle") or std.mem.eql(u8, val.Struct.type_name, "Future")) {
+                if (val.Struct.fields.get("__task_ptr")) |ptr_val| {
+                    if (ptr_val == .Int and ptr_val.Int != 0) {
+                        const task: *concurrency.SpawnedTask = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+                        return task.joinAndClone(self.arena.allocator()) catch return error.RuntimeError;
+                    }
+                }
+                if (val.Struct.fields.get("result")) |r| return r;
+            }
+        }
+        return val;
+    }
+
+    fn evalJoinHandleMethod(self: *Interpreter, struct_val: value_mod.StructValue, method: []const u8, args: []const *const ast.Expr, env: *Environment) InterpreterError!Value {
+        _ = args;
+        _ = env;
+        const ptr_val = struct_val.fields.get("__task_ptr") orelse return error.RuntimeError;
+        if (ptr_val != .Int or ptr_val.Int == 0) return error.RuntimeError;
+        const task: *concurrency.SpawnedTask = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+        if (std.mem.eql(u8, method, "join") or std.mem.eql(u8, method, "get") or std.mem.eql(u8, method, "wait")) {
+            return task.joinAndClone(self.arena.allocator()) catch return error.RuntimeError;
+        } else if (std.mem.eql(u8, method, "detach")) {
+            task.detach();
+            return Value.Void;
+        } else if (std.mem.eql(u8, method, "is_finished") or std.mem.eql(u8, method, "isFinished")) {
+            return Value{ .Bool = task.isComplete() };
+        }
+        return error.UndefinedFunction;
+    }
+
+    fn evalSyncMutexMethod(self: *Interpreter, struct_val: value_mod.StructValue, method: []const u8, args: []const *const ast.Expr, env: *Environment) InterpreterError!Value {
+        const ptr_val = struct_val.fields.get("__ptr") orelse return error.RuntimeError;
+        if (ptr_val != .Int or ptr_val.Int == 0) return error.RuntimeError;
+        const sm: *concurrency.SharedMutex = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+
+        if (std.mem.eql(u8, method, "lock") or std.mem.eql(u8, method, "read") or std.mem.eql(u8, method, "write")) {
+            var gfields = std.StringHashMap(Value).init(self.arena.allocator());
+            try gfields.put("__ptr", ptr_val);
+            return Value{ .Struct = .{ .type_name = "MutexGuard", .fields = gfields } };
+        } else if (std.mem.eql(u8, method, "get")) {
+            return try sm.getCloned(self.arena.allocator());
+        } else if (std.mem.eql(u8, method, "set")) {
+            if (args.len >= 1) {
+                const v = try self.evaluateExpression(args[0], env);
+                try sm.setValue(v);
+            }
+            return Value.Void;
+        } else if (std.mem.eql(u8, method, "add")) {
+            if (args.len >= 1) {
+                const v = try self.evaluateExpression(args[0], env);
+                if (v == .Int) return Value{ .Int = sm.addInt(v.Int) };
+            }
+            return Value.Void;
+        } else if (std.mem.eql(u8, method, "unlock")) {
+            return Value.Void;
+        }
+        return error.UndefinedFunction;
+    }
+
+    fn evalSyncGuardMethod(self: *Interpreter, struct_val: value_mod.StructValue, method: []const u8, args: []const *const ast.Expr, env: *Environment) InterpreterError!Value {
+        const ptr_val = struct_val.fields.get("__ptr") orelse return error.RuntimeError;
+        if (ptr_val != .Int or ptr_val.Int == 0) return error.RuntimeError;
+        const sm: *concurrency.SharedMutex = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+
+        if (std.mem.eql(u8, method, "get")) {
+            return try sm.getCloned(self.arena.allocator());
+        } else if (std.mem.eql(u8, method, "set")) {
+            if (args.len >= 1) {
+                const v = try self.evaluateExpression(args[0], env);
+                try sm.setValue(v);
+            }
+            return Value.Void;
+        } else if (std.mem.eql(u8, method, "add")) {
+            if (args.len >= 1) {
+                const v = try self.evaluateExpression(args[0], env);
+                if (v == .Int) return Value{ .Int = sm.addInt(v.Int) };
+            }
+            return Value.Void;
+        } else if (std.mem.eql(u8, method, "push")) {
+            if (args.len >= 1) {
+                const v = try self.evaluateExpression(args[0], env);
+                try sm.pushArray(v);
+            }
+            return Value.Void;
+        } else if (std.mem.eql(u8, method, "unlock")) {
+            return Value.Void;
+        }
+        return error.UndefinedFunction;
+    }
+
+    fn evalSemaphoreMethod(self: *Interpreter, struct_val: value_mod.StructValue, method: []const u8, args: []const *const ast.Expr, env: *Environment) InterpreterError!Value {
+        _ = self;
+        _ = args;
+        _ = env;
+        const ptr_val = struct_val.fields.get("__ptr") orelse return error.RuntimeError;
+        if (ptr_val != .Int or ptr_val.Int == 0) return error.RuntimeError;
+        const ss: *concurrency.SharedSemaphore = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+        if (std.mem.eql(u8, method, "acquire") or std.mem.eql(u8, method, "wait")) {
+            ss.acquire();
+            return Value.Void;
+        } else if (std.mem.eql(u8, method, "release") or std.mem.eql(u8, method, "post")) {
+            ss.release();
+            return Value.Void;
+        }
+        return error.UndefinedFunction;
+    }
+
+    fn evalSenderMethod(self: *Interpreter, struct_val: value_mod.StructValue, method: []const u8, args: []const *const ast.Expr, env: *Environment) InterpreterError!Value {
+        const ptr_val = struct_val.fields.get("__ptr") orelse return error.RuntimeError;
+        if (ptr_val != .Int or ptr_val.Int == 0) return error.RuntimeError;
+        const ch: *concurrency.SharedChannel = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+        if (std.mem.eql(u8, method, "send")) {
+            if (args.len < 1) return error.InvalidArguments;
+            const v = try self.evaluateExpression(args[0], env);
+            const sent = try ch.send(v);
+            var fields = std.StringHashMap(Value).init(self.arena.allocator());
+            if (sent) {
+                try fields.put("value", Value.Void);
+                try fields.put("0", Value.Void);
+                return Value{ .Struct = .{ .type_name = "Ok", .fields = fields } };
+            }
+            try fields.put("value", Value{ .String = "ChannelClosed" });
+            try fields.put("0", Value{ .String = "ChannelClosed" });
+            return Value{ .Struct = .{ .type_name = "Err", .fields = fields } };
+        } else if (std.mem.eql(u8, method, "close")) {
+            ch.close();
+            return Value.Void;
+        }
+        return error.UndefinedFunction;
+    }
+
+    fn evalReceiverMethod(self: *Interpreter, struct_val: value_mod.StructValue, method: []const u8, args: []const *const ast.Expr, env: *Environment) InterpreterError!Value {
+        _ = args;
+        _ = env;
+        const ptr_val = struct_val.fields.get("__ptr") orelse return error.RuntimeError;
+        if (ptr_val != .Int or ptr_val.Int == 0) return error.RuntimeError;
+        const ch: *concurrency.SharedChannel = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+        if (std.mem.eql(u8, method, "recv")) {
+            const received = try ch.recv(self.arena.allocator());
+            var fields = std.StringHashMap(Value).init(self.arena.allocator());
+            if (received) |val| {
+                try fields.put("value", val);
+                try fields.put("0", val);
+                return Value{ .Struct = .{ .type_name = "Ok", .fields = fields } };
+            }
+            try fields.put("value", Value{ .String = "ChannelClosed" });
+            try fields.put("0", Value{ .String = "ChannelClosed" });
+            return Value{ .Struct = .{ .type_name = "Err", .fields = fields } };
+        }
+        return error.UndefinedFunction;
+    }
+
+    fn evalRuntimeMethod(self: *Interpreter, struct_val: value_mod.StructValue, method: []const u8, args: []const *const ast.Expr, env: *Environment) InterpreterError!Value {
+        const ptr_val = struct_val.fields.get("__ptr") orelse return error.RuntimeError;
+        if (ptr_val != .Int or ptr_val.Int == 0) return error.RuntimeError;
+        const rt: *concurrency.SharedRuntime = @ptrFromInt(@as(usize, @intCast(ptr_val.Int)));
+        if (std.mem.eql(u8, method, "blockOn") or std.mem.eql(u8, method, "block_on")) {
+            if (args.len < 1) return error.InvalidArguments;
+            const v = try self.evaluateExpression(args[0], env);
+            return try self.resolveAsyncValue(v);
+        } else if (std.mem.eql(u8, method, "spawn")) {
+            if (args.len < 1) return error.InvalidArguments;
+            const task = try self.spawnBackgroundExpr(@constCast(args[0]), env);
+            try rt.addTask(task);
+            var fields = std.StringHashMap(Value).init(self.arena.allocator());
+            try fields.put("__task_ptr", Value{ .Int = @intCast(@intFromPtr(task)) });
+            return Value{ .Struct = .{ .type_name = "JoinHandle", .fields = fields } };
+        } else if (std.mem.eql(u8, method, "run")) {
+            rt.joinAll(self.arena.allocator()) catch return error.RuntimeError;
+            return Value.Void;
         }
         return error.UndefinedFunction;
     }
@@ -10988,7 +11586,14 @@ pub const Interpreter = struct {
                 std.debug.print("Too many positional arguments for function {s}\n", .{func.name});
                 return error.InvalidArguments;
             }
-            const arg_value = try self.evaluateExpression(arg, parent_env);
+            var arg_value = try self.evaluateExpression(arg, parent_env);
+            if (arg_value == .Reference) {
+                if (parent_env.get(arg_value.Reference.var_name)) |target| {
+                    if (target == .Struct and target.Struct.fields.contains("__ptr")) {
+                        arg_value = target;
+                    }
+                }
+            }
             try func_env.define(func.params[i].name, arg_value);
             bound[i] = true;
         }

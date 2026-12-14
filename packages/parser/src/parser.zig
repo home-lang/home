@@ -1356,6 +1356,8 @@ pub const Parser = struct {
             self.advance()
         else if (self.check(.Test))
             self.advance()
+        else if (self.check(.Spawn))
+            self.advance()
         else {
             try self.reportError("Expected function name");
             return error.UnexpectedToken;
@@ -1432,7 +1434,7 @@ pub const Parser = struct {
                 const param_name = if (self.match(&.{
                     .Identifier, .SelfValue, .SelfType, .Type,     .Fn,      .Struct, .Enum,  .Trait,   .Impl,
                     .Let,        .Mut,       .Const,    .If,       .Else,    .Match,  .For,   .While,   .Loop,
-                    .Do,         .Break,     .Continue, .Return,   .Import,  .Export, .Pub,   .Async,   .Await,
+                    .Do,         .Break,     .Continue, .Return,   .Import,  .Export, .Pub,   .Async,   .Await, .Spawn,
                     .Try,        .Catch,     .Defer,    .Comptime, .Static,  .Unsafe, .Var,   .Assert,  .True,
                     .False,      .Null,      .Test,     .It,       .Finally, .Guard,  .Union, .Default, .In,
                     .Is,         .As,        .Where,    .Switch,   .Case,    .Not,    .And,   .Or,      .Asm,
@@ -1982,7 +1984,7 @@ pub const Parser = struct {
                 if (self.match(&.{
                     .Identifier, .SelfValue, .SelfType, .Type,     .Fn,      .Struct, .Enum,  .Trait,   .Impl,
                     .Let,        .Mut,       .Const,    .If,       .Else,    .Match,  .For,   .While,   .Loop,
-                    .Do,         .Break,     .Continue, .Return,   .Import,  .Export, .Pub,   .Async,   .Await,
+                    .Do,         .Break,     .Continue, .Return,   .Import,  .Export, .Pub,   .Async,   .Await, .Spawn,
                     .Try,        .Catch,     .Defer,    .Comptime, .Static,  .Unsafe, .Var,   .Assert,  .True,
                     .False,      .Null,      .Test,     .It,       .Finally, .Guard,  .Union, .Default, .In,
                     .Is,         .As,        .Where,    .Switch,   .Case,    .Not,    .And,   .Or,      .Asm,
@@ -6627,6 +6629,8 @@ pub const Parser = struct {
             self.previous()
         else if (self.match(&.{.Await}))
             self.previous()
+        else if (self.match(&.{.Spawn}))
+            self.previous()
         else if (self.match(&.{.Try}))
             self.previous()
         else if (self.match(&.{.Catch}))
@@ -7827,6 +7831,20 @@ pub const Parser = struct {
             return expr;
         }
 
+        // Spawn expression: `spawn expr`, `spawn(expr)`, `spawn { ... }`, `spawn async { ... }`
+        if (self.match(&.{.Spawn})) {
+            const spawn_token = self.previous();
+            const spawned_expr = try self.expression();
+            const spawn_expr = try ast.SpawnExpr.init(
+                self.allocator,
+                spawned_expr,
+                ast.SourceLocation.fromToken(spawn_token),
+            );
+            const expr = try self.allocator.create(ast.Expr);
+            expr.* = ast.Expr{ .SpawnExpr = spawn_expr };
+            return expr;
+        }
+
         // Comptime expression
         if (self.match(&.{.Comptime})) {
             const comptime_token = self.previous();
@@ -7946,6 +7964,13 @@ pub const Parser = struct {
             const expr = try self.allocator.create(ast.Expr);
             expr.* = .{ .ClosureExpr = closure };
             return expr;
+        }
+
+        // Expression-position async blocks (`async { ... }`)
+        if (self.check(.Async) and self.peekNext().type == .LeftBrace) {
+            _ = self.advance(); // consume `async`
+            _ = self.advance(); // consume `{`
+            return try self.blockExprParse();
         }
 
         // Expression-position unsafe blocks retain the same semantic marker

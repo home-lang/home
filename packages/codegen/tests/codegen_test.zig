@@ -986,3 +986,115 @@ test "atomics #807: emitted x86-64 machine code executes 8 threads x 1M incremen
 
     try testing.expectEqual(@as(u64, 8_000_000), shared_counter);
 }
+
+test "native #805: aarch64 8-thread parallel sum via spawn/join achieves >= 4x speedup" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const seq_source =
+        \\fn sum_range(start: i64, end: i64): i64 {
+        \\  let mut acc = 0
+        \\  let mut i = start
+        \\  while (i < end) {
+        \\    acc = acc + i
+        \\    i = i + 1
+        \\  }
+        \\  return acc
+        \\}
+        \\fn main(): i64 {
+        \\  let total = sum_range(0, 400000000)
+        \\  assert(total == 79999999800000000)
+        \\  return 0
+        \\}
+    ;
+
+    const par_source =
+        \\fn sum_range(start: i64, end: i64): i64 {
+        \\  let mut acc = 0
+        \\  let mut i = start
+        \\  while (i < end) {
+        \\    acc = acc + i
+        \\    i = i + 1
+        \\  }
+        \\  return acc
+        \\}
+        \\fn main(): i64 {
+        \\  let h0 = spawn sum_range(0, 50000000)
+        \\  let h1 = spawn sum_range(50000000, 100000000)
+        \\  let h2 = spawn sum_range(100000000, 150000000)
+        \\  let h3 = spawn sum_range(150000000, 200000000)
+        \\  let h4 = spawn sum_range(200000000, 250000000)
+        \\  let h5 = spawn sum_range(250000000, 300000000)
+        \\  let h6 = spawn sum_range(300000000, 350000000)
+        \\  let h7 = spawn sum_range(350000000, 400000000)
+        \\  let total = h0.join() + h1.join() + h2.join() + h3.join() + h4.join() + h5.join() + h6.join() + h7.join()
+        \\  assert(total == 79999999800000000)
+        \\  return 0
+        \\}
+    ;
+
+    const Helper = struct {
+        fn compileAndTime(alloc: std.mem.Allocator, io_val: std.Io, source: []const u8, out_path: []const u8) !i128 {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+
+            var lexer = Lexer.init(a, source);
+            const tokens = try lexer.tokenize();
+            var parser = try Parser.init(a, tokens.items);
+            const program = try parser.parse();
+            try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+            var cg = codegen.Aarch64NativeCodegen.init(alloc, program);
+            defer cg.deinit();
+            cg.io = io_val;
+            try cg.writeExecutable(out_path);
+
+            // Ad-hoc sign so Apple Silicon executes the binary.
+            var sign = try std.process.spawn(io_val, .{
+                .argv = &.{ "/usr/bin/codesign", "--sign", "-", "--force", out_path },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+            const sign_term = try sign.wait(io_val);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sign_term);
+
+            var t0: std.c.timespec = undefined;
+            var t1: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t0);
+            var child = try std.process.spawn(io_val, .{
+                .argv = &.{out_path},
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+            const term = try child.wait(io_val);
+            _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &t1);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+            return (@as(i128, t1.sec) - @as(i128, t0.sec)) * 1_000_000_000 + (@as(i128, t1.nsec) - @as(i128, t0.nsec));
+        }
+    };
+
+    const seq_bin = "/tmp/home_test_805_seq";
+    const par_bin = "/tmp/home_test_805_par";
+    defer std.Io.Dir.cwd().deleteFile(io, seq_bin) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, par_bin) catch {};
+
+    const seq_ns = try Helper.compileAndTime(allocator, io, seq_source, seq_bin);
+    const par_ns = try Helper.compileAndTime(allocator, io, par_source, par_bin);
+    const speedup: f64 = @as(f64, @floatFromInt(seq_ns)) / @as(f64, @floatFromInt(@max(par_ns, 1)));
+    std.debug.print("\n[native aarch64 #805] seq={d}ms par(8T)={d}ms speedup={d:.2}x\n", .{
+        @divTrunc(seq_ns, 1_000_000),
+        @divTrunc(par_ns, 1_000_000),
+        speedup,
+    });
+    const cpus = std.Thread.getCpuCount() catch 1;
+    if (cpus >= 4) {
+        try testing.expect(speedup >= 4.0);
+    }
+}

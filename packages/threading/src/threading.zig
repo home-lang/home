@@ -37,6 +37,9 @@ pub const TLS = @import("tls.zig");
 // Advanced synchronization primitives
 pub const sync = @import("sync.zig");
 
+// C ABI runtime exports matching `bindings/sync.home` + channels/Arc/executor
+pub const c_abi = @import("c_abi.zig");
+
 // Scheduling
 const sched = @import("sched.zig");
 pub const SchedPolicy = sched.SchedPolicy;
@@ -108,6 +111,8 @@ test "threading module imports" {
     _ = Semaphore;
     _ = CondVar;
     _ = RwLock;
+    _ = c_abi;
+    std.testing.refAllDecls(c_abi);
 }
 
 test "thread priority conversion" {

@@ -449,7 +449,12 @@ pub const BorrowCheckPass = struct {
 
     fn checkSpawnCall(self: *BorrowCheckPass, call: *const ast.CallExpr, is_scoped: bool) anyerror!void {
         for (call.args) |arg| {
-            switch (arg.*) {
+            try self.checkSpawnArg(arg, is_scoped);
+        }
+    }
+
+    fn checkSpawnArg(self: *BorrowCheckPass, arg: *const ast.Expr, is_scoped: bool) anyerror!void {
+        switch (arg.*) {
                 .ClosureExpr => |closure| {
                     var local_params = std.StringHashMap(void).init(self.allocator);
                     defer local_params.deinit();
@@ -506,9 +511,20 @@ pub const BorrowCheckPass = struct {
                         try self.checkThreadTransferType(id.name, tn, id.node.loc, is_scoped);
                     }
                 },
+                .BlockExpr => |blk| {
+                    var local_params = std.StringHashMap(void).init(self.allocator);
+                    defer local_params.deinit();
+                    var checked_vars = std.StringHashMap(void).init(self.allocator);
+                    defer checked_vars.deinit();
+                    try self.checkSpawnClosureBlock(blk.statements, &local_params, &checked_vars, is_scoped);
+                },
+                .CallExpr => |inner_call| {
+                    for (inner_call.args) |inner_arg| {
+                        try self.checkSpawnArg(inner_arg, is_scoped);
+                    }
+                },
                 else => {},
             }
-        }
     }
 
     /// Check expression for borrow and thread-safety violations
@@ -553,6 +569,10 @@ pub const BorrowCheckPass = struct {
                     .Expression => |e| try self.checkExpression(e),
                     .Block => |b| try self.checkBlock(b),
                 }
+            },
+            .SpawnExpr => |sp| {
+                try self.checkSpawnArg(sp.expression, false);
+                try self.checkExpression(sp.expression);
             },
             .CallExpr => |call| {
                 try self.checkExpression(call.callee);

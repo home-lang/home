@@ -149,6 +149,7 @@ pub const NodeType = enum {
     TupleExpr,
     GenericTypeExpr,
     AwaitExpr,
+    SpawnExpr,
     ComptimeExpr,
     ReflectExpr,
     MacroExpr,
@@ -1286,6 +1287,22 @@ pub const AwaitExpr = struct {
     }
 };
 
+/// Spawn expression (`spawn expr`, `spawn(expr)`, `spawn { ... }`)
+/// Spawns a concurrent thread or executor task and returns a `JoinHandle<T>`.
+pub const SpawnExpr = struct {
+    node: Node,
+    expression: *Expr,
+
+    pub fn init(allocator: std.mem.Allocator, expression: *Expr, loc: SourceLocation) !*SpawnExpr {
+        const expr = try allocator.create(SpawnExpr);
+        expr.* = .{
+            .node = .{ .type = .SpawnExpr, .loc = loc },
+            .expression = expression,
+        };
+        return expr;
+    }
+};
+
 /// Comptime expression (comptime expr)
 /// Evaluates expression at compile time
 pub const ComptimeExpr = struct {
@@ -1447,6 +1464,7 @@ pub const Expr = union(NodeType) {
     TupleExpr: *TupleExpr,
     GenericTypeExpr: *GenericTypeExpr,
     AwaitExpr: *AwaitExpr,
+    SpawnExpr: *SpawnExpr,
     ComptimeExpr: *ComptimeExpr,
     ReflectExpr: *ReflectExpr,
     MacroExpr: *MacroExpr,
@@ -1534,6 +1552,7 @@ pub const Expr = union(NodeType) {
             .TupleExpr => |expr| expr.node.loc,
             .GenericTypeExpr => |expr| expr.node.loc,
             .AwaitExpr => |expr| expr.node.loc,
+            .SpawnExpr => |expr| expr.node.loc,
             .ClosureExpr => |expr| expr.node.loc,
             .BlockExpr => |expr| expr.node.loc,
             .InterpolatedString => |expr| expr.node.loc,
@@ -2138,6 +2157,7 @@ pub const Stmt = union(NodeType) {
     TupleExpr: void,
     GenericTypeExpr: void,
     AwaitExpr: void,
+    SpawnExpr: void,
     ComptimeExpr: void,
     ReflectExpr: void,
     MacroExpr: void,
@@ -2820,6 +2840,10 @@ pub const Program = struct {
             .AwaitExpr => |aw| {
                 deinitExpr(aw.expression, allocator);
                 allocator.destroy(aw);
+            },
+            .SpawnExpr => |sp| {
+                deinitExpr(sp.expression, allocator);
+                allocator.destroy(sp);
             },
             .ReturnExpr => |ret| {
                 if (ret.value) |v| deinitExpr(v, allocator);

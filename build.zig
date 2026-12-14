@@ -630,7 +630,7 @@ pub fn build(b: *std.Build) void {
     const cache_driver_pkg = createPackage(b, "packages/cache/src/cache.zig", target, optimize, zig_test_framework);
     const incremental_cache_pkg = createPackage(b, "packages/cache/src/incremental.zig", target, optimize, zig_test_framework);
     const dependency_tracker_pkg = createPackage(b, "packages/cache/src/dependency_tracker.zig", target, optimize, zig_test_framework);
-    const threading_futex_pkg = createPackage(b, "packages/runtime/src/threading/Futex.zig", target, optimize, zig_test_framework);
+    const threading_futex_pkg = createPackage(b, "packages/threading/src/futex.zig", target, optimize, zig_test_framework);
     const threading_pkg = createPackage(b, "packages/threading/src/threading.zig", target, optimize, zig_test_framework);
     threading_pkg.addImport("threading_futex", threading_futex_pkg);
     const async_pkg = createPackage(b, "packages/async/src/async.zig", target, optimize, zig_test_framework);
@@ -2525,6 +2525,7 @@ pub fn build(b: *std.Build) void {
     types_pkg.addImport("d_hm", d_hm_pkg);
     traits_pkg.addImport("ast", ast_pkg);
     interpreter_pkg.addImport("ast", ast_pkg);
+    interpreter_pkg.addImport("threading", threading_pkg);
     comptime_pkg.addImport("ast", ast_pkg);
     types_pkg.addImport("comptime", comptime_pkg);
     type_inference_pkg.addImport("ast", ast_pkg);
@@ -2583,6 +2584,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("linter", linter_pkg);
     exe.root_module.addImport("macros", macros_pkg);
     exe.root_module.addImport("traits", traits_pkg);
+    exe.root_module.addImport("threading", threading_pkg);
     exe.root_module.addImport("diagnostics", diagnostics_pkg);
     exe.root_module.addImport("comptime", comptime_pkg);
     exe.root_module.addImport("pkg_manager", pkg_manager_pkg);
@@ -6125,6 +6127,7 @@ pub fn build(b: *std.Build) void {
     debug_exe.root_module.addImport("linter", linter_pkg);
     debug_exe.root_module.addImport("macros", macros_pkg);
     debug_exe.root_module.addImport("traits", traits_pkg);
+    debug_exe.root_module.addImport("threading", threading_pkg);
     debug_exe.root_module.addImport("diagnostics", diagnostics_pkg);
     debug_exe.root_module.addImport("comptime", comptime_pkg);
     debug_exe.root_module.addImport("pkg_manager", pkg_manager_pkg);
@@ -6196,6 +6199,7 @@ pub fn build(b: *std.Build) void {
     release_safe_exe.root_module.addImport("formatter", formatter_pkg);
     release_safe_exe.root_module.addImport("linter", linter_pkg);
     release_safe_exe.root_module.addImport("traits", traits_pkg);
+    release_safe_exe.root_module.addImport("threading", threading_pkg);
     release_safe_exe.root_module.addImport("diagnostics", diagnostics_pkg);
     release_safe_exe.root_module.addImport("comptime", comptime_pkg);
     release_safe_exe.root_module.addImport("pkg_manager", pkg_manager_pkg);
@@ -6241,6 +6245,7 @@ pub fn build(b: *std.Build) void {
     release_small_exe.root_module.addImport("formatter", formatter_pkg);
     release_small_exe.root_module.addImport("linter", linter_pkg);
     release_small_exe.root_module.addImport("traits", traits_pkg);
+    release_small_exe.root_module.addImport("threading", threading_pkg);
     release_small_exe.root_module.addImport("diagnostics", diagnostics_pkg);
     release_small_exe.root_module.addImport("comptime", comptime_pkg);
     release_small_exe.root_module.addImport("pkg_manager", pkg_manager_pkg);
@@ -6291,6 +6296,7 @@ pub fn build(b: *std.Build) void {
     release_fast_exe.root_module.addImport("formatter", formatter_pkg);
     release_fast_exe.root_module.addImport("linter", linter_pkg);
     release_fast_exe.root_module.addImport("traits", traits_pkg);
+    release_fast_exe.root_module.addImport("threading", threading_pkg);
     release_fast_exe.root_module.addImport("diagnostics", diagnostics_pkg);
     release_fast_exe.root_module.addImport("comptime", comptime_pkg);
     release_fast_exe.root_module.addImport("pkg_manager", pkg_manager_pkg);

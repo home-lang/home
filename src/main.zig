@@ -16,6 +16,10 @@ const TypeChecker = @import("types").TypeChecker;
 const comptime_mod = @import("comptime");
 const ComptimeValueStore = comptime_mod.integration.ComptimeValueStore;
 const Formatter = @import("formatter").Formatter;
+const threading_mod = @import("threading");
+comptime {
+    _ = threading_mod.c_abi;
+}
 const DiagnosticReporter = @import("diagnostics").DiagnosticReporter;
 const EnhancedReporter = @import("diagnostics").enhanced_reporter.EnhancedReporter;
 const BorrowCheckPass = @import("compiler").BorrowCheckPass;

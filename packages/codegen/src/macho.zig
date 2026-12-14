@@ -9,6 +9,10 @@ pub const MachOWriter = struct {
     entry_point: u64,
     io: ?Io = null,
     target_arch: Arch = .x86_64,
+    /// Optional C symbol names (e.g. `"_pthread_create"`) to dynamically bind from
+    /// `/usr/lib/libSystem.B.dylib` into consecutive 8-byte GOT slots at the start
+    /// of `__DATA` via `LC_DYLD_INFO_ONLY`.
+    imports: []const []const u8 = &.{},
 
     pub const Arch = enum { x86_64, aarch64 };
 
@@ -26,6 +30,7 @@ pub const MachOWriter = struct {
     const LC_LOAD_DYLINKER: u32 = 0xE;
     const LC_SYMTAB: u32 = 0x2;
     const LC_DYSYMTAB: u32 = 0xB;
+    const LC_DYLD_INFO_ONLY: u32 = 0x80000022;
     const VM_PROT_READ: u32 = 1;
     const VM_PROT_WRITE: u32 = 2;
     const VM_PROT_EXECUTE: u32 = 4;
@@ -78,10 +83,36 @@ pub const MachOWriter = struct {
         const file = try Io.Dir.cwd().createFile(io_val, path, .{});
         defer file.close(io_val);
 
+        // Build dyld bind opcodes if dynamic libSystem imports were requested.
+        var bind_bytes = std.ArrayList(u8).empty;
+        defer bind_bytes.deinit(self.allocator);
+        if (self.imports.len > 0) {
+            // Segment indices: 0=__PAGEZERO, 1=__TEXT, 2=__DATA, 3=__LINKEDIT.
+            try bind_bytes.append(self.allocator, 0x11); // BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | 1 (libSystem)
+            try bind_bytes.append(self.allocator, 0x51); // BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER
+            try bind_bytes.append(self.allocator, 0x72); // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 2 (__DATA)
+            try bind_bytes.append(self.allocator, 0x00); // offset = 0
+            for (self.imports) |sym| {
+                try bind_bytes.append(self.allocator, 0x40); // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM | 0
+                try bind_bytes.appendSlice(self.allocator, sym);
+                try bind_bytes.append(self.allocator, 0x00);
+                try bind_bytes.append(self.allocator, 0x90); // BIND_OPCODE_DO_BIND (advances offset by 8)
+            }
+            try bind_bytes.append(self.allocator, 0x00); // BIND_OPCODE_DONE
+            while (bind_bytes.items.len % 8 != 0) {
+                try bind_bytes.append(self.allocator, 0x00);
+            }
+        }
+
+        const got_size: u64 = @as(u64, self.imports.len) * 8;
+        const total_data_len: u64 = got_size + self.data.len;
+        const has_data = total_data_len > 0;
+        const has_dyld_info = self.imports.len > 0;
+
         // Calculate sizes
         const code_size_aligned = std.mem.alignForward(u64, self.code.len, page_size);
-        const data_size_aligned = if (self.data.len > 0)
-            std.mem.alignForward(u64, self.data.len, page_size)
+        const data_size_aligned = if (has_data)
+            std.mem.alignForward(u64, total_data_len, page_size)
         else
             0;
 
@@ -89,9 +120,11 @@ pub const MachOWriter = struct {
         const text_file_offset: u64 = page_size; // __TEXT at page 1
         const data_file_offset: u64 = text_file_offset + code_size_aligned; // __DATA after __TEXT
         const linkedit_offset: u64 = data_file_offset + data_size_aligned; // __LINKEDIT after __DATA
+        const strtab_offset: u64 = linkedit_offset + bind_bytes.items.len;
+        const linkedit_filesize: u64 = bind_bytes.items.len + 1;
 
         // Write Mach-O header
-        try self.writeMachHeader(io_val, file, self.data.len > 0);
+        try self.writeMachHeader(io_val, file, has_data, has_dyld_info);
 
         // Write __PAGEZERO segment (required by modern macOS)
         try self.writePageZeroSegment(io_val, file);
@@ -99,13 +132,18 @@ pub const MachOWriter = struct {
         // Write segment command for __TEXT segment
         try self.writeTextSegment(io_val, file, code_size_aligned);
 
-        // Write __DATA segment (if we have data)
-        if (self.data.len > 0) {
+        // Write __DATA segment (if we have data or GOT import slots)
+        if (has_data) {
             try self.writeDataSegment(io_val, file, data_file_offset, data_size_aligned);
         }
 
-        // Write __LINKEDIT segment (for symbol tables)
-        try self.writeLinkedItSegment(io_val, file, linkedit_offset);
+        // Write __LINKEDIT segment (for bind info + symbol tables)
+        try self.writeLinkedItSegment(io_val, file, linkedit_offset, linkedit_filesize);
+
+        // Write LC_DYLD_INFO_ONLY when importing C symbols from libSystem
+        if (has_dyld_info) {
+            try self.writeDyldInfoCommand(io_val, file, @intCast(linkedit_offset), @intCast(bind_bytes.items.len));
+        }
 
         // Write LC_LOAD_DYLINKER command (required to specify dyld)
         try self.writeLoadDylinker(io_val, file);
@@ -117,7 +155,7 @@ pub const MachOWriter = struct {
         try self.writeLoadDylib(io_val, file);
 
         // Write symbol table command
-        try self.writeSymtabCommand(io_val, file, linkedit_offset);
+        try self.writeSymtabCommand(io_val, file, strtab_offset);
 
         // Write dynamic symbol table command
         try self.writeDysymtabCommand(io_val, file);
@@ -136,29 +174,29 @@ pub const MachOWriter = struct {
             current_offset += text_padding_size;
         }
 
-        // Write data section (if we have data)
-        if (self.data.len > 0) {
-            try file.writePositionalAll(io_val, self.data, data_file_offset);
-
-            // Pad __DATA to page boundary
-            const data_padding_size = data_size_aligned - self.data.len;
-            if (data_padding_size > 0) {
-                const padding = try self.allocator.alloc(u8, data_padding_size);
-                defer self.allocator.free(padding);
-                @memset(padding, 0);
-                try file.writePositionalAll(io_val, padding, data_file_offset + self.data.len);
+        // Write __DATA section (zero-initialized GOT slots + data + page padding)
+        if (has_data) {
+            const data_buf = try self.allocator.alloc(u8, data_size_aligned);
+            defer self.allocator.free(data_buf);
+            @memset(data_buf, 0);
+            if (self.data.len > 0) {
+                @memcpy(data_buf[got_size .. got_size + self.data.len], self.data);
             }
+            try file.writePositionalAll(io_val, data_buf, data_file_offset);
         }
 
-        // Write LINKEDIT data (minimal symbol table)
+        // Write LINKEDIT data (dyld bind opcodes + minimal 1-byte string table)
+        if (bind_bytes.items.len > 0) {
+            try file.writePositionalAll(io_val, bind_bytes.items, linkedit_offset);
+        }
         const null_byte: [1]u8 = .{0};
-        try file.writePositionalAll(io_val, &null_byte, linkedit_offset);
+        try file.writePositionalAll(io_val, &null_byte, strtab_offset);
 
         // Make executable
         try file.setPermissions(io_val, Io.File.Permissions.fromMode(0o755));
     }
 
-    fn writeMachHeader(self: *MachOWriter, io_val: Io, file: Io.File, has_data: bool) !void {
+    fn writeMachHeader(self: *MachOWriter, io_val: Io, file: Io.File, has_data: bool, has_dyld_info: bool) !void {
         var header: [32]u8 = undefined;
         @memset(&header, 0);
 
@@ -181,8 +219,10 @@ pub const MachOWriter = struct {
         std.mem.writeInt(u32, header[12..16], MH_EXECUTE, .little);
 
         // ncmds - number of load commands
-        // PAGEZERO + TEXT + [DATA] + LINKEDIT + LOAD_DYLINKER + MAIN + LOAD_DYLIB + SYMTAB + DYSYMTAB
-        const num_cmds: u32 = if (has_data) 9 else 8;
+        // PAGEZERO + TEXT + [DATA] + LINKEDIT + [DYLD_INFO_ONLY] + LOAD_DYLINKER + MAIN + LOAD_DYLIB + SYMTAB + DYSYMTAB
+        var num_cmds: u32 = 8;
+        if (has_data) num_cmds += 1;
+        if (has_dyld_info) num_cmds += 1;
         std.mem.writeInt(u32, header[16..20], num_cmds, .little);
 
         // sizeofcmds - total size of load commands
@@ -190,6 +230,7 @@ pub const MachOWriter = struct {
         const text_segment_size: u32 = 152; // Includes __text section (72 + 80)
         const data_segment_size: u32 = 152; // Includes __data section (72 + 80)
         const linkedit_size: u32 = 72;
+        const dyld_info_size: u32 = 48;
         const dylinker_cmd_size: u32 = 32; // LC_LOAD_DYLINKER for /usr/lib/dyld
         const main_cmd_size: u32 = 24;
         const dylib_cmd_size: u32 = 56; // Includes path string
@@ -199,6 +240,9 @@ pub const MachOWriter = struct {
                                dylinker_cmd_size + main_cmd_size + dylib_cmd_size + symtab_size + dysymtab_size;
         if (has_data) {
             total_cmd_size += data_segment_size;
+        }
+        if (has_dyld_info) {
+            total_cmd_size += dyld_info_size;
         }
         std.mem.writeInt(u32, header[20..24], total_cmd_size, .little);
 
@@ -314,21 +358,36 @@ pub const MachOWriter = struct {
         try file.writeStreamingAll(io_val, &cmd);
     }
 
-    fn writeLinkedItSegment(self: *MachOWriter, io_val: Io, file: Io.File, linkedit_offset: u64) !void {
+    fn writeLinkedItSegment(self: *MachOWriter, io_val: Io, file: Io.File, linkedit_offset: u64, filesize: u64) !void {
         var cmd: [72]u8 = undefined;
         @memset(&cmd, 0);
+
+        const vmsize = std.mem.alignForward(u64, @max(filesize, 1), self.pageSize());
 
         std.mem.writeInt(u32, cmd[0..4], LC_SEGMENT_64, .little);
         std.mem.writeInt(u32, cmd[4..8], 72, .little);
         @memcpy(cmd[8..18], "__LINKEDIT");
         std.mem.writeInt(u64, cmd[24..32], 0x100000000 + linkedit_offset, .little); // vmaddr
-        // vmsize must be page-aligned; filesize is the actual on-disk
-        // bytes (1 null byte). The loader zero-fills the difference.
-        std.mem.writeInt(u64, cmd[32..40], self.pageSize(), .little); // vmsize
+        std.mem.writeInt(u64, cmd[32..40], vmsize, .little); // vmsize
         std.mem.writeInt(u64, cmd[40..48], linkedit_offset, .little); // fileoff
-        std.mem.writeInt(u64, cmd[48..56], 1, .little); // filesize (1 null byte)
+        std.mem.writeInt(u64, cmd[48..56], filesize, .little); // filesize
         std.mem.writeInt(i32, cmd[56..60], @as(i32, @intCast(VM_PROT_READ)), .little); // maxprot
         std.mem.writeInt(i32, cmd[60..64], @as(i32, @intCast(VM_PROT_READ)), .little); // initprot
+
+        try file.writeStreamingAll(io_val, &cmd);
+    }
+
+    fn writeDyldInfoCommand(self: *MachOWriter, io_val: Io, file: Io.File, bind_off: u32, bind_size: u32) !void {
+        _ = self;
+        var cmd: [48]u8 = undefined;
+        @memset(&cmd, 0);
+
+        std.mem.writeInt(u32, cmd[0..4], LC_DYLD_INFO_ONLY, .little);
+        std.mem.writeInt(u32, cmd[4..8], 48, .little); // cmdsize
+        // rebase_off (8..12) = 0, rebase_size (12..16) = 0
+        std.mem.writeInt(u32, cmd[16..20], bind_off, .little); // bind_off
+        std.mem.writeInt(u32, cmd[20..24], bind_size, .little); // bind_size
+        // weak_bind, lazy_bind, export all 0
 
         try file.writeStreamingAll(io_val, &cmd);
     }

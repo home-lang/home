@@ -30,6 +30,9 @@ pub const FutureValue = struct {
     resolved: ?*const Value,
     /// Whether the future has been resolved
     is_resolved: bool,
+    /// Optional handle to a running background OS-thread task (`*concurrency.SpawnedTask`).
+    /// When non-null, `await` blocks on the task until completion instead of returning Void.
+    task: ?*anyopaque = null,
 };
 
 /// Closure value representation with captured environment.

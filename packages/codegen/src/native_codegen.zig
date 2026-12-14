@@ -6137,19 +6137,17 @@ pub const NativeCodegen = struct {
     // Async / Future runtime
     // ----------------------------------------------------------------
     //
-    // We don't yet have an executor, so the runtime model is the simplest
-    // possible: an `async fn` returns a Future header that's already in the
-    // Ready state, and `await` immediately extracts the result. The header
-    // layout is:
+    // Async functions lower to a state-machine coroutine with the header:
     //
-    //     offset 0 (8 bytes): state    -- 0=Pending, 2=Ready
-    //     offset 8 (8 bytes): result   -- the value (or 0 if void)
+    //     offset  0 (8 bytes): ready     -- 0=Pending, 1=Ready
+    //     offset  8 (8 bytes): poll_fn   -- fn(*State) -> void
+    //     offset 16 (8 bytes): resume_pt -- state-machine resume index
+    //     offset 24 (8 bytes): result    -- resolved value (or 0 if void)
     //
-    // This is a degenerate state machine — one state, no suspension — but it
-    // is a real coroutine: the calling convention round-trips through a heap
-    // (currently stack-bump) struct, and `await` actually does an indirect
-    // memory load. When a real executor lands, the same wrapper site grows
-    // into a multi-state poll function and `await` becomes a poll loop.
+    // Sync callers drive a future with `emitBlockOn` (which yields to the OS
+    // scheduler via `sched_yield` / `swtch_pri` whenever `ready == 0` instead
+    // of busy-spinning) or via the C ABI multi-core executor
+    // (`home_executor_block_on` in `packages/threading/src/c_abi.zig`).
     //
     // Crucially, this means user code MUST write `await` to extract the
     // value of an async call. Direct call sites yield a Future pointer.
@@ -6547,11 +6545,9 @@ pub const NativeCodegen = struct {
     }
 
     /// Emit a `block_on` loop: poll the future in rax until it reports Ready,
-    /// then load its result into rax. Used to bridge async results into sync
-    /// code (top-level main, or any sync fn calling an async fn).
-    /// Emit a `block_on` loop: poll the future in rax until it reports Ready,
-    /// then load its result into rax. Used to bridge async results into sync
-    /// code (top-level main, or any sync fn calling an async fn).
+    /// yielding the CPU to the OS scheduler when Pending instead of spinning
+    /// 100% CPU, then load its result into rax. Used to bridge async results
+    /// into sync code (top-level main, or any sync fn calling an async fn).
     ///
     /// Codegen layout:
     ///   push  rdi          ; save future pointer across the loop
@@ -6562,7 +6558,11 @@ pub const NativeCodegen = struct {
     ///   mov   rdi, [rsp]
     ///   mov   rax, [rdi]   ; ready
     ///   test  rax, rax
-    ///   jz    loop         ; ready==0 -> still pending, retry
+    ///   jnz   done         ; ready != 0 -> load result
+    ///   ; Pending: yield timeslice via OS scheduler syscall instead of busy-spin
+    ///   <sched_yield / swtch_pri syscall>
+    ///   jmp   loop
+    /// done:
     ///   mov   rdi, [rsp]
     ///   mov   rax, [rdi+24]; load result
     ///   pop   rdi
@@ -6581,11 +6581,31 @@ pub const NativeCodegen = struct {
         try self.assembler.movRegMem(.rax, .rdi, STATE_OFF_READY);
         try self.assembler.testRegReg(.rax, .rax);
 
-        // ready == 0 → still Pending → loop. Backward je takes the jump.
-        const jz_pos = self.assembler.getPosition();
-        try self.assembler.jeRel32(0);
-        const after_jz = self.assembler.getPosition();
-        try self.assembler.patchJeRel32(jz_pos, @as(i32, @intCast(loop_start)) - @as(i32, @intCast(after_jz)));
+        // ready != 0 → done (jump over OS yield).
+        const jnz_done = self.assembler.getPosition();
+        try self.assembler.jneRel32(0);
+
+        // Pending: yield to the OS scheduler instead of 100% CPU busy-polling.
+        switch (builtin.os.tag) {
+            .macos => {
+                // Mach trap swtch_pri(0): rdi=0, rax=0x100003b, syscall
+                try self.assembler.movRegImm64(.rdi, 0);
+                try self.assembler.movRegImm64(.rax, 0x100003b);
+                try self.assembler.syscall();
+            },
+            else => {
+                // Linux x86-64 __NR_sched_yield = 24
+                try self.assembler.movRegImm64(.rax, 24);
+                try self.assembler.syscall();
+            },
+        }
+        const jmp_back = self.assembler.getPosition();
+        try self.assembler.jmpRel32(0);
+        const after_jmp = self.assembler.getPosition();
+        try self.assembler.patchJmpRel32(jmp_back, @as(i32, @intCast(loop_start)) - @as(i32, @intCast(after_jmp)));
+
+        const done_pos = self.assembler.getPosition();
+        try self.assembler.patchJneRel32(jnz_done, @as(i32, @intCast(done_pos)) - @as(i32, @intCast(jnz_done + 6)));
 
         // Ready: load result into rax.
         try self.assembler.movRegMem(.rdi, .rsp, 0);
@@ -9582,17 +9602,16 @@ pub const NativeCodegen = struct {
                 //        and either re-suspend or load the result.
                 //
                 // 2. OUTSIDE an async fn (sync context, e.g. main):
-                //    Eager block-on. We evaluate the operand and then call
-                //    emitBlockOn which spins polling the future until it
-                //    reports Ready, then loads the result. This bridges
-                //    async results back into sync code without giving up
-                //    the strict semantics that `await` returns the value.
+                //    Eager block-on with OS scheduler yield when Pending.
                 try self.generateExpr(await_expr.expression);
                 if (self.async_ctx) |ctx| {
                     try self.emitAwaitSuspend(ctx);
                 } else {
                     try self.emitBlockOn();
                 }
+            },
+            .SpawnExpr => |spawn_expr| {
+                try self.generateExpr(spawn_expr.expression);
             },
 
             .ComptimeExpr => |comptime_expr| {

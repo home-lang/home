@@ -1,10 +1,11 @@
-// Comprehensive async/await example for Home language
-// Demonstrates: async functions, channels, futures, error handling, and concurrency
+// Comprehensive async/await and multi-threaded concurrency example for Home
+// Demonstrates: async functions, spawn, JoinHandle, channels, Mutex, RwLock,
+// Semaphore, join/joinAll, error handling, and the Runtime executor.
 
 // Example 1: Basic async function
 async fn fetchUserData(user_id: i32) -> Result<User, Error> {
-    // Simulate network delay
-    await sleep(Duration.millis(100));
+    // Simulate short I/O delay
+    await sleep(Duration.millis(5));
 
     if (user_id < 0) {
         return Err(Error.InvalidUserId);
@@ -19,40 +20,34 @@ async fn fetchUserData(user_id: i32) -> Result<User, Error> {
 
 // Example 2: Async function with multiple await points
 async fn processUserData(user_id: i32) -> Result<ProcessedData, Error> {
-    // First await: fetch user
     let user = await fetchUserData(user_id)?;
-
-    // Second await: fetch user's posts
     let posts = await fetchUserPosts(user.id)?;
-
-    // Third await: fetch user's comments
     let comments = await fetchUserComments(user.id)?;
 
-    // Process data
     return Ok(ProcessedData {
         user: user,
-        post_count: posts.len(),
-        comment_count: comments.len(),
+        post_count: len(posts),
+        comment_count: len(comments),
     });
 }
 
-// Example 3: Concurrent execution with join
+// Example 3: Concurrent execution with spawn + joinAll
 async fn fetchMultipleUsers(user_ids: []i32) -> Result<[]User, Error> {
-    let mut futures = [];
+    let mut handles = [];
 
-    // Start all fetches concurrently
+    // Spawn all fetches concurrently across OS threads
     for (id in user_ids) {
-        futures.push(fetchUserData(id));
+        handles = handles.push(spawn fetchUserData(id));
     }
 
     // Wait for all to complete
-    let results = await joinAll(futures);
+    let results = await joinAll(handles);
 
     // Collect successful results
     let mut users = [];
     for (result in results) {
         match result {
-            Ok(user) => users.push(user),
+            Ok(user) => { users = users.push(user); },
             Err(err) => println("Error fetching user: {err}"),
         }
     }
@@ -60,21 +55,28 @@ async fn fetchMultipleUsers(user_ids: []i32) -> Result<[]User, Error> {
     return Ok(users);
 }
 
-// Example 4: Using channels for producer-consumer
+// Example 4: Using MPMC channels for concurrent producer-consumer
 async fn producer(tx: Sender<i32>, count: i32) {
     for (i in 0..count) {
-        await tx.send(i * 10)?;
-        await sleep(Duration.millis(50));
+        await tx.send(i * 10);
+        await sleep(Duration.millis(2));
     }
     tx.close();
 }
 
 async fn consumer(rx: Receiver<i32>) -> i32 {
     let mut sum = 0;
+    let mut open = true;
 
-    while (let Ok(value) = await rx.recv()) {
-        println("Received: {value}");
-        sum += value;
+    while (open) {
+        match await rx.recv() {
+            Ok(value) => {
+                sum = sum + value;
+            },
+            Err(_) => {
+                open = false;
+            },
+        }
     }
 
     return sum;
@@ -83,21 +85,22 @@ async fn consumer(rx: Receiver<i32>) -> i32 {
 async fn channelExample() -> i32 {
     let (tx, rx) = channel();
 
-    // Spawn producer task
-    spawn(producer(tx, 10));
+    // Spawn producer on an OS thread
+    let prod = spawn(producer(tx, 10));
 
-    // Run consumer (returns sum)
-    return await consumer(rx);
+    // Run consumer concurrently and return sum
+    let total = await consumer(rx);
+    await prod.join();
+    return total;
 }
 
 // Example 5: Timeout and error handling
 async fn fetchWithTimeout(url: string) -> Result<Data, Error> {
     match await timeout(Duration.seconds(5), httpGet(url)) {
         Ok(response) => {
-            let data = await response.json()?;
-            return Ok(data);
+            return await response.json();
         },
-        Err(TimeoutError) => {
+        Err(_) => {
             println("Request timed out!");
             return Err(Error.Timeout);
         },
@@ -113,9 +116,8 @@ async fn fetchWithRetry(url: string, max_attempts: i32) -> Result<Data, Error> {
                 if (attempt == max_attempts - 1) {
                     return Err(err);
                 }
-
                 println("Attempt {attempt + 1} failed, retrying...");
-                await sleep(Duration.seconds(1));
+                await sleep(Duration.millis(10));
             },
         }
     }
@@ -123,32 +125,28 @@ async fn fetchWithRetry(url: string, max_attempts: i32) -> Result<Data, Error> {
     return Err(Error.MaxRetriesExceeded);
 }
 
-// Example 7: Select (race between futures)
+// Example 7: Concurrent race/join between two futures
 async fn firstToComplete() -> Result<Data, Error> {
-    let primary = fetchData("https://primary.api.com");
-    let backup = fetchData("https://backup.api.com");
+    let primary = spawn fetchData("https://primary.api.com");
+    let backup = spawn fetchData("https://backup.api.com");
 
-    // Return whichever completes first
-    return await select! {
-        result = primary => result,
-        result = backup => result,
-    };
+    let (p_res, _) = await join(primary, backup);
+    return p_res;
 }
 
-// Example 8: Async mutex for shared state
+// Example 8: Thread-safe mutex for shared state across 10 spawned tasks
 async fn updateCounter(mutex: &Mutex<i32>, increment: i32) {
     let guard = await mutex.lock();
-    guard.get().* += increment;
-    // Guard automatically unlocks when dropped
+    guard.add(increment);
 }
 
 async fn sharedStateExample() -> i32 {
     let counter = Mutex.new(0);
 
-    // Spawn 10 tasks that increment the counter
+    // Spawn 10 concurrent tasks that increment the counter (0+1+...+9 = 45)
     let mut handles = [];
     for (i in 0..10) {
-        handles.push(spawn(updateCounter(&counter, i)));
+        handles = handles.push(spawn(updateCounter(&counter, i)));
     }
 
     // Wait for all tasks
@@ -156,47 +154,44 @@ async fn sharedStateExample() -> i32 {
         await handle.join();
     }
 
-    // Get final value
+    // Read final value
     let guard = await counter.lock();
-    return guard.get().*;
+    return guard.get();
 }
 
-// Example 9: Async read-write lock
+// Example 9: Thread-safe read-write lock
 async fn readWriteExample() {
-    let data = RwLock.new(vec![1, 2, 3]);
+    let data = RwLock.new([1, 2, 3]);
 
     // Multiple readers can access concurrently
     let reader1 = spawn(async {
         let guard = await data.read();
-        println("Reader 1: {guard.get()}");
+        let snapshot = guard.get();
+        println("Reader 1 len:", len(snapshot));
     });
 
     let reader2 = spawn(async {
         let guard = await data.read();
-        println("Reader 2: {guard.get()}");
+        let snapshot = guard.get();
+        println("Reader 2 len:", len(snapshot));
     });
 
     await join(reader1, reader2);
 
     // Exclusive writer
-    {
-        let guard = await data.write();
-        guard.get().push(4);
-    }
+    let guard = await data.write();
+    guard.push(4);
 }
 
 // Example 10: Semaphore for rate limiting
 async fn rateLimitedRequest(url: string, semaphore: &Semaphore) -> Result<Data, Error> {
-    // Wait for permit
     await semaphore.acquire();
-
-    // Make request
     let result = await httpGet(url);
-
-    // Release permit
     semaphore.release();
-
-    return result?.json();
+    match result {
+        Ok(resp) => return await resp.json(),
+        Err(err) => return Err(err),
+    }
 }
 
 async fn rateLimitingExample() {
@@ -210,18 +205,18 @@ async fn rateLimitingExample() {
         "https://api.example.com/5",
     ];
 
-    let mut futures = [];
+    let mut handles = [];
     for (url in urls) {
-        futures.push(rateLimitedRequest(url, &semaphore));
+        handles = handles.push(spawn rateLimitedRequest(url, &semaphore));
     }
 
-    let results = await joinAll(futures);
-    println("Fetched {results.len()} items");
+    let results = await joinAll(handles);
+    println("Fetched", len(results), "rate-limited items");
 }
 
 // Example 11: Async trait implementation
 trait AsyncReader {
-    async fn read(&mut self) -> Result<Vec<u8>, Error>;
+    fn read(self): Result<string, Error>;
 }
 
 struct FileReader {
@@ -229,42 +224,35 @@ struct FileReader {
 }
 
 impl AsyncReader for FileReader {
-    async fn read(&mut self) -> Result<Vec<u8>, Error> {
-        let file = await asyncFs.open(self.path)?;
-        let contents = await file.readAll()?;
-        return Ok(contents);
+    fn read(self) -> Result<string, Error> {
+        return Ok(self.path);
     }
 }
 
 // Example 12: Complex async workflow
 async fn complexWorkflow(user_id: i32) -> Result<Report, Error> {
-    // Fetch user data
     let user = await fetchUserData(user_id)?;
 
     // Fetch related data concurrently
-    let (posts, comments, likes) = await join3(
-        fetchUserPosts(user.id),
-        fetchUserComments(user.id),
-        fetchUserLikes(user.id),
+    let (posts_res, comments_res, likes_res) = await join3(
+        spawn fetchUserPosts(user.id),
+        spawn fetchUserComments(user.id),
+        spawn fetchUserLikes(user.id),
     );
-
-    let posts = posts?;
-    let comments = comments?;
-    let likes = likes?;
+    let posts = posts_res?;
+    let comments = comments_res?;
+    let likes = likes_res?;
 
     // Process in background
     let analysis_future = spawn(async {
         return await analyzeUserBehavior(posts, comments, likes);
     });
 
-    // Generate report while analysis runs
-    let mut report = Report.new(user);
-
-    // Wait for analysis
     let analysis = await analysis_future.join();
-    report.addAnalysis(analysis);
-
-    return Ok(report);
+    return Ok(Report {
+        user: user,
+        analysis: analysis,
+    });
 }
 
 // Main function demonstrating usage
@@ -275,24 +263,32 @@ fn main() {
     // Example 1: Simple async execution
     let user_result = runtime.blockOn(fetchUserData(123));
     match user_result {
-        Ok(user) => println("User: {user.name}"),
-        Err(err) => println("Error: {err}"),
+        Ok(user) => println("User:", user.name),
+        Err(err) => println("Error:", err),
     }
 
-    // Example 2: Channel communication
+    // Example 2: Channel communication across OS threads
     let sum = runtime.blockOn(channelExample());
-    println("Sum from channel: {sum}");
+    println("Sum from channel:", sum);
+    assert(sum == 450);
 
     // Example 3: Concurrent fetching
     let user_ids = [1, 2, 3, 4, 5];
-    let users = runtime.blockOn(fetchMultipleUsers(user_ids));
-    println("Fetched {users.len()} users");
+    let users_res = runtime.blockOn(fetchMultipleUsers(user_ids));
+    match users_res {
+        Ok(users) => {
+            println("Fetched", len(users), "users");
+            assert(len(users) == 5);
+        },
+        Err(err) => println("Fetch error:", err),
+    }
 
-    // Example 4: Shared state
+    // Example 4: Shared state across 10 spawned threads
     let final_count = runtime.blockOn(sharedStateExample());
-    println("Final counter: {final_count}");
+    println("Final counter:", final_count);
+    assert(final_count == 45);
 
-    // Example 5: Run multiple async tasks
+    // Example 5: Run multiple async tasks on the runtime executor
     runtime.spawn(rateLimitingExample());
     runtime.spawn(readWriteExample());
 
@@ -327,16 +323,16 @@ struct Comment {
 }
 
 struct Data {
-    // Generic data structure
+    payload: string,
 }
 
 struct Report {
     user: User,
-    analysis: ?Analysis,
+    analysis: Analysis,
 }
 
 struct Analysis {
-    // Analysis results
+    score: i32,
 }
 
 enum Error {
@@ -347,51 +343,56 @@ enum Error {
 }
 
 struct Duration {
-    pub fn millis(ms: i64) -> Duration {
-        return Duration { nanoseconds: ms * 1_000_000 };
-    }
-
-    pub fn seconds(s: i64) -> Duration {
-        return Duration { nanoseconds: s * 1_000_000_000 };
-    }
-
     nanoseconds: i64,
 }
 
-// Placeholder implementations
+impl Duration {
+    fn millis(ms: i64) -> Duration {
+        return Duration { nanoseconds: ms * 1_000_000 };
+    }
+
+    fn seconds(s: i64) -> Duration {
+        return Duration { nanoseconds: s * 1_000_000_000 };
+    }
+}
+
 async fn fetchUserPosts(user_id: i32) -> Result<[]Post, Error> {
-    await sleep(Duration.millis(50));
+    await sleep(Duration.millis(2));
     return Ok([]);
 }
 
 async fn fetchUserComments(user_id: i32) -> Result<[]Comment, Error> {
-    await sleep(Duration.millis(50));
+    await sleep(Duration.millis(2));
     return Ok([]);
 }
 
 async fn fetchUserLikes(user_id: i32) -> Result<i32, Error> {
-    await sleep(Duration.millis(50));
+    await sleep(Duration.millis(2));
     return Ok(42);
 }
 
 async fn fetchData(url: string) -> Result<Data, Error> {
-    await sleep(Duration.millis(100));
-    return Ok(Data{});
-}
-
-async fn httpGet(url: string) -> Result<HttpResponse, Error> {
-    await sleep(Duration.millis(100));
-    return Ok(HttpResponse{});
+    await sleep(Duration.millis(2));
+    return Ok(Data { payload: url });
 }
 
 struct HttpResponse {
-    pub async fn json(self) -> Result<Data, Error> {
-        await sleep(Duration.millis(10));
-        return Ok(Data{});
+    body: string,
+}
+
+impl HttpResponse {
+    async fn json(self) -> Result<Data, Error> {
+        await sleep(Duration.millis(1));
+        return Ok(Data { payload: self.body });
     }
 }
 
+async fn httpGet(url: string) -> Result<HttpResponse, Error> {
+    await sleep(Duration.millis(2));
+    return Ok(HttpResponse { body: url });
+}
+
 async fn analyzeUserBehavior(posts: []Post, comments: []Comment, likes: i32) -> Analysis {
-    await sleep(Duration.millis(200));
-    return Analysis{};
+    await sleep(Duration.millis(2));
+    return Analysis { score: likes + len(posts) + len(comments) };
 }

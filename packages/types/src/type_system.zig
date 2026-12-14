@@ -2680,6 +2680,7 @@ pub const TypeChecker = struct {
             .TupleExpr,
             .GenericTypeExpr,
             .AwaitExpr,
+            .SpawnExpr,
             .ComptimeExpr,
             .ReflectExpr,
             .MacroExpr,
@@ -4181,6 +4182,7 @@ pub const TypeChecker = struct {
             .BlockExpr => |block| try self.inferBlockExpression(block, null),
             .ComptimeExpr => |comptime_expr| try self.inferExpression(comptime_expr.expression),
             .AwaitExpr => |await_expr| try self.inferAwaitExpression(await_expr),
+            .SpawnExpr => |spawn_expr| try self.inferSpawnExpression(spawn_expr),
             else => Type.Void,
         };
     }
@@ -4195,11 +4197,52 @@ pub const TypeChecker = struct {
     fn inferAwaitExpression(self: *TypeChecker, await_expr: *const ast.AwaitExpr) TypeError!Type {
         const operand_type = try self.inferExpression(await_expr.expression);
         if (operand_type == .Unknown) return Type.Unknown;
-        if (operand_type != .Future) {
-            try self.addError("await requires an async value", await_expr.node.loc);
-            return error.TypeMismatch;
+        if (operand_type == .Future) {
+            return operand_type.Future.*;
         }
-        return operand_type.Future.*;
+        if (operand_type == .Struct and std.mem.eql(u8, operand_type.Struct.name, "JoinHandle")) {
+            for (operand_type.Struct.methods) |m| {
+                if (std.mem.eql(u8, m.name, "join") and m.type == .Function) {
+                    return m.type.Function.return_type.*;
+                }
+            }
+            return Type.Void;
+        }
+        try self.addError("await requires an async value", await_expr.node.loc);
+        return error.TypeMismatch;
+    }
+
+    fn inferSpawnExpression(self: *TypeChecker, spawn_expr: *const ast.SpawnExpr) TypeError!Type {
+        const operand_type = try self.inferExpression(spawn_expr.expression);
+        const result_type: Type = switch (operand_type) {
+            .Future => |inner| inner.*,
+            .Function => |func| func.return_type.*,
+            else => operand_type,
+        };
+
+        const inner_ptr = try self.allocator.create(Type);
+        errdefer self.allocator.destroy(inner_ptr);
+        inner_ptr.* = result_type;
+        try self.allocated_types.append(self.allocator, inner_ptr);
+
+        const void_ptr = try self.allocator.create(Type);
+        errdefer self.allocator.destroy(void_ptr);
+        void_ptr.* = Type.Void;
+        try self.allocated_types.append(self.allocator, void_ptr);
+
+        const empty_params = try self.allocator.alloc(Type, 0);
+        try self.allocated_slices.append(self.allocator, empty_params);
+
+        const methods = try self.allocator.alloc(Type.StructType.Field, 2);
+        methods[0] = .{ .name = "join", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
+        methods[1] = .{ .name = "detach", .type = .{ .Function = .{ .params = empty_params, .return_type = void_ptr, .required_params = 0 } } };
+        try self.allocated_field_slices.append(self.allocator, methods);
+
+        return Type{ .Struct = .{
+            .name = "JoinHandle",
+            .fields = &.{},
+            .methods = methods,
+        } };
     }
 
     fn inferBinaryExpression(self: *TypeChecker, binary: *const ast.BinaryExpr) TypeError!Type {

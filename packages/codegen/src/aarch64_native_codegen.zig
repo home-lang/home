@@ -82,6 +82,37 @@ const StringFixup = struct {
     string_index: usize,
 };
 
+const SpawnThunk = struct {
+    callee: []u8,
+    arg_count: u32,
+    code_offset: usize = 0,
+};
+
+const ThunkAdrFixup = struct {
+    adr_pos: usize,
+    thunk_index: usize,
+};
+
+const ExternStubFixup = struct {
+    adrp_pos: usize,
+};
+
+const THREADING_IMPORTS = [_][]const u8{
+    "_malloc",
+    "_free",
+    "_pthread_create",
+    "_pthread_join",
+    "_sched_yield",
+};
+
+const THREADING_STUB_NAMES = [_][]const u8{
+    "__ext__malloc",
+    "__ext__free",
+    "__ext__pthread_create",
+    "__ext__pthread_join",
+    "__ext__sched_yield",
+};
+
 pub const Aarch64NativeCodegen = struct {
     allocator: std.mem.Allocator,
     program: *const ast.Program,
@@ -148,6 +179,12 @@ pub const Aarch64NativeCodegen = struct {
     /// take a register pair) and return types (so let-decl can spill
     /// returned 16-byte enums correctly).
     fn_decls: std.StringHashMap(*const ast.FnDecl),
+    /// Set when the program uses `spawn` or `.join()`, triggering emission of
+    /// pthread trampolines and PIE GOT stubs bound to `libSystem.B.dylib`.
+    uses_threading: bool = false,
+    spawn_thunks: std.ArrayList(SpawnThunk),
+    thunk_adr_fixups: std.ArrayList(ThunkAdrFixup),
+    extern_stub_adrp_fixups: std.ArrayList(ExternStubFixup),
 
     pub fn init(allocator: std.mem.Allocator, program: *const ast.Program) Aarch64NativeCodegen {
         return .{
@@ -169,6 +206,10 @@ pub const Aarch64NativeCodegen = struct {
             .module_aliases = std.StringHashMap([]const u8).init(allocator),
             .module_sources = std.ArrayList([]const u8).empty,
             .module_arenas = std.ArrayList(*std.heap.ArenaAllocator).empty,
+            .uses_threading = false,
+            .spawn_thunks = std.ArrayList(SpawnThunk).empty,
+            .thunk_adr_fixups = std.ArrayList(ThunkAdrFixup).empty,
+            .extern_stub_adrp_fixups = std.ArrayList(ExternStubFixup).empty,
         };
     }
 
@@ -221,6 +262,10 @@ pub const Aarch64NativeCodegen = struct {
         self.module_arenas.deinit(self.allocator);
         for (self.module_sources.items) |source| self.allocator.free(source);
         self.module_sources.deinit(self.allocator);
+        for (self.spawn_thunks.items) |thunk| self.allocator.free(thunk.callee);
+        self.spawn_thunks.deinit(self.allocator);
+        self.thunk_adr_fixups.deinit(self.allocator);
+        self.extern_stub_adrp_fixups.deinit(self.allocator);
     }
 
     fn qualify(self: *Aarch64NativeCodegen, prefix: []const u8, name: []const u8) ![]u8 {
@@ -394,11 +439,22 @@ pub const Aarch64NativeCodegen = struct {
             }
         }
 
+        // Emit pthread trampolines and libSystem GOT stubs if `spawn`/`join` were used.
+        if (self.uses_threading) {
+            try self.emitSpawnThunksAndExternStubs();
+        }
+
         // Resolve any forward / recursive BL calls now that all addresses
-        // are known.
+        // are known (including calls into `__ext__*` stubs and spawn thunks).
         for (self.pending_calls.items) |pc| {
             const target = self.functions.get(pc.callee) orelse return error.UndefinedFunction;
             try self.assembler.patchBl(pc.pos, target);
+        }
+
+        // Patch ADR fixups targeting spawn thunks.
+        for (self.thunk_adr_fixups.items) |tf| {
+            const target = self.spawn_thunks.items[tf.thunk_index].code_offset;
+            try self.assembler.patchAdr(tf.adr_pos, .x2, target);
         }
 
         // Append string literals to the code buffer (still inside the
@@ -406,6 +462,18 @@ pub const Aarch64NativeCodegen = struct {
         // offset. ADR has a ±1 MiB range — easy reach for the modest
         // programs we currently compile.
         try self.appendStringsAndPatch();
+
+        // Patch ADRP instructions in extern GOT stubs once final code size is known.
+        if (self.uses_threading and self.extern_stub_adrp_fixups.items.len > 0) {
+            const page_size: u64 = 0x4000;
+            const code_size_aligned = std.mem.alignForward(u64, self.assembler.code.items.len, page_size);
+            const data_vaddr: u64 = 0x100000000 + page_size + code_size_aligned;
+            for (self.extern_stub_adrp_fixups.items) |ef| {
+                const stub_vaddr: u64 = 0x100000000 + page_size + ef.adrp_pos;
+                const page_delta: i32 = @intCast(@as(i64, @intCast(data_vaddr >> 12)) - @as(i64, @intCast(stub_vaddr >> 12)));
+                try self.assembler.patchAdrp(ef.adrp_pos, .x16, page_delta);
+            }
+        }
 
         const code = self.assembler.code.items;
         const data: []const u8 = &.{};
@@ -415,6 +483,9 @@ pub const Aarch64NativeCodegen = struct {
             .macos => {
                 var writer = macho.MachOWriter.initArm64(self.allocator, code, data);
                 writer.io = self.io;
+                if (self.uses_threading) {
+                    writer.imports = &THREADING_IMPORTS;
+                }
                 try writer.writeWithEntryPoint(path, main_offset);
             },
             .linux => {
@@ -441,6 +512,7 @@ pub const Aarch64NativeCodegen = struct {
             .IfStmt => |if_stmt| try self.generateIfStmt(if_stmt),
             .WhileStmt => |while_stmt| try self.generateWhileStmt(while_stmt),
             .ReturnStmt => |ret| try self.generateReturn(ret),
+            .AssertStmt => |as| try self.emitAssertCond(as.condition),
             .ExprStmt => |expr| try self.generateExpr(expr),
             else => return error.NotImplemented,
         }
@@ -886,6 +958,8 @@ pub const Aarch64NativeCodegen = struct {
             .MemberExpr => |member| try self.generateMemberRead(member),
             .IndexExpr => |idx| try self.generateIndexRead(idx),
             .MatchExpr => |match| try self.generateMatchExpr(match),
+            .SpawnExpr => |sp| try self.generateSpawnExpr(sp),
+            .AwaitExpr => |aw| try self.generateExpr(aw.expression),
             else => return error.NotImplemented,
         }
     }
@@ -1289,6 +1363,12 @@ pub const Aarch64NativeCodegen = struct {
     fn generateCallExpr(self: *Aarch64NativeCodegen, call: *ast.CallExpr) CodegenError!void {
         if (call.named_args.len != 0) return error.NotImplemented;
 
+        // `handle.join()` on a `JoinHandle` returned by `spawn`:
+        // calls `_pthread_join`, extracts the result from the packet, and frees the packet.
+        if (call.callee.* == .MemberExpr and std.mem.eql(u8, call.callee.MemberExpr.member, "join") and call.args.len == 0) {
+            return self.generateJoinCall(call.callee.MemberExpr.object);
+        }
+
         var owned_callee: ?[]u8 = null;
         defer if (owned_callee) |name| self.allocator.free(name);
         const callee_name: []const u8 = switch (call.callee.*) {
@@ -1327,6 +1407,9 @@ pub const Aarch64NativeCodegen = struct {
         }
         if (std.mem.eql(u8, callee_name, "panic")) {
             return self.emitPanicBuiltin(call);
+        }
+        if (std.mem.eql(u8, callee_name, "assert")) {
+            return self.emitAssertBuiltin(call);
         }
         if (try self.tryEmitAtomicBuiltin(callee_name, call)) {
             return;
@@ -1489,6 +1572,184 @@ pub const Aarch64NativeCodegen = struct {
     fn emitCompare(self: *Aarch64NativeCodegen, cond: arm64.Assembler.Cond) !void {
         try self.assembler.cmpRegReg(.x1, .x0);
         try self.assembler.cset(.x0, cond);
+    }
+
+    fn emitAssertCond(self: *Aarch64NativeCodegen, cond: *ast.Expr) CodegenError!void {
+        try self.generateExpr(cond);
+        try self.assembler.cmpRegImm(.x0, 0);
+        const ok_branch = self.assembler.getPosition();
+        try self.assembler.bcond(.ne, 0);
+        // Assertion failed: exit(1) via OS exit syscall.
+        try self.assembler.movRegImm64(.x0, 1);
+        switch (builtin.os.tag) {
+            .macos => {
+                try self.assembler.movRegImm64(.x16, 1);
+                try self.assembler.svc(0x80);
+            },
+            .linux => {
+                try self.assembler.movRegImm64(.x8, 93);
+                try self.assembler.svc(0);
+            },
+            else => return error.UnsupportedPlatform,
+        }
+        const ok_target = self.assembler.getPosition();
+        try self.assembler.patchBcond(ok_branch, .ne, ok_target);
+        try self.assembler.movRegImm64(.x0, 0);
+    }
+
+    fn emitAssertBuiltin(self: *Aarch64NativeCodegen, call: *ast.CallExpr) CodegenError!void {
+        if (call.args.len != 1) return error.NotImplemented;
+        return self.emitAssertCond(call.args[0]);
+    }
+
+    fn emitPendingBl(self: *Aarch64NativeCodegen, name: []const u8) CodegenError!void {
+        const call_pos = self.assembler.getPosition();
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        try self.pending_calls.append(self.allocator, .{
+            .pos = call_pos,
+            .callee = owned,
+        });
+        try self.assembler.bl(0);
+    }
+
+    /// Lower `spawn func(a0, ..., aN)` to a real OS thread via `malloc` + `pthread_create`.
+    /// Packet layout (80 bytes):
+    ///   [+0]  pthread_t handle
+    ///   [+8]  i64 return value
+    ///   [+16] i64 arg0 .. [+72] i64 arg7
+    fn generateSpawnExpr(self: *Aarch64NativeCodegen, sp: *ast.SpawnExpr) CodegenError!void {
+        if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
+        const call = switch (sp.expression.*) {
+            .CallExpr => |c| c,
+            else => return error.NotImplemented,
+        };
+        if (call.named_args.len != 0 or call.args.len > 8) return error.TooManyArguments;
+
+        const callee_name = switch (call.callee.*) {
+            .Identifier => |id| id.name,
+            else => return error.InvalidCallTarget,
+        };
+
+        self.uses_threading = true;
+
+        // Register trampoline thunk for this (callee, arg_count).
+        const thunk_idx = self.spawn_thunks.items.len;
+        const owned_callee = try self.allocator.dupe(u8, callee_name);
+        errdefer self.allocator.free(owned_callee);
+        try self.spawn_thunks.append(self.allocator, .{
+            .callee = owned_callee,
+            .arg_count = @intCast(call.args.len),
+        });
+
+        // 1. Evaluate all arguments and spill them onto the stack.
+        for (call.args) |arg| {
+            try self.generateExpr(arg);
+            try self.assembler.pushReg(.x0);
+            self.stack_delta += 16;
+        }
+
+        // 2. Allocate 80-byte packet via `_malloc(80)`.
+        try self.assembler.movRegImm64(.x0, 80);
+        try self.emitPendingBl("__ext__malloc");
+        try self.assembler.movRegReg(.x9, .x0); // x9 = pkt
+
+        // 3. Pop evaluated args in reverse order into pkt[16 + i*8].
+        var i: usize = call.args.len;
+        while (i > 0) {
+            i -= 1;
+            try self.assembler.popReg(.x10);
+            self.stack_delta -= 16;
+            try self.assembler.strRegMem(.x10, .x9, @intCast(16 + i * 8));
+        }
+
+        // 4. Zero result slot and save pkt across `_pthread_create`.
+        try self.assembler.movRegImm64(.x10, 0);
+        try self.assembler.strRegMem(.x10, .x9, 8);
+        try self.assembler.pushReg(.x9);
+        self.stack_delta += 16;
+
+        // 5. Call `_pthread_create(&pkt[0], NULL, thunk, pkt)`.
+        try self.assembler.movRegReg(.x0, .x9); // &pkt.pthread_t (offset 0)
+        try self.assembler.movRegImm64(.x1, 0); // attr = NULL
+        const adr_pos = self.assembler.getPosition();
+        try self.assembler.adr(.x2, 0); // patched to thunk address
+        try self.thunk_adr_fixups.append(self.allocator, .{
+            .adr_pos = adr_pos,
+            .thunk_index = thunk_idx,
+        });
+        try self.assembler.movRegReg(.x3, .x9); // arg = pkt
+        try self.emitPendingBl("__ext__pthread_create");
+
+        // 6. Restore pkt into x0 as the returned JoinHandle.
+        try self.assembler.popReg(.x0);
+        self.stack_delta -= 16;
+    }
+
+    /// Lower `handle.join()` to `_pthread_join` + result load + `_free`.
+    fn generateJoinCall(self: *Aarch64NativeCodegen, handle_expr: *ast.Expr) CodegenError!void {
+        if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
+        self.uses_threading = true;
+
+        try self.generateExpr(handle_expr); // x0 = pkt
+        try self.assembler.pushReg(.x0);
+        self.stack_delta += 16;
+
+        // pthread_join(pkt->tid, NULL)
+        try self.assembler.ldrRegMem(.x0, .x0, 0);
+        try self.assembler.movRegImm64(.x1, 0);
+        try self.emitPendingBl("__ext__pthread_join");
+
+        // Reload pkt, extract pkt->result into [sp, #0], then free(pkt).
+        try self.assembler.ldrRegMem(.x0, .sp, 0);
+        try self.assembler.ldrRegMem(.x1, .x0, 8);
+        try self.assembler.strRegMem(.x1, .sp, 0);
+        try self.emitPendingBl("__ext__free");
+
+        // Pop saved result into x0.
+        try self.assembler.popReg(.x0);
+        self.stack_delta -= 16;
+    }
+
+    fn emitSpawnThunksAndExternStubs(self: *Aarch64NativeCodegen) CodegenError!void {
+        // 1. Emit each pthread trampoline thunk.
+        for (self.spawn_thunks.items) |*thunk| {
+            thunk.code_offset = self.assembler.getPosition();
+            // Frame: 32 bytes (x29, x30 at [sp,#0..#15], callee-saved x19 at [sp,#16]).
+            try self.assembler.stpPreIndex(.x29, .x30, .sp, -32);
+            try self.assembler.movRegReg(.x29, .sp);
+            try self.assembler.strRegMem(.x19, .sp, 16);
+            try self.assembler.movRegReg(.x19, .x0); // x19 = pkt
+
+            // Load arguments from pkt[16 + i*8] into x0..x(N-1).
+            var idx: u32 = 0;
+            while (idx < thunk.arg_count) : (idx += 1) {
+                try self.assembler.ldrRegMem(argRegister(idx), .x19, @intCast(16 + idx * 8));
+            }
+
+            // Call target Home function.
+            try self.emitPendingBl(thunk.callee);
+
+            // Store return value in pkt[8] and return NULL to pthread runtime.
+            try self.assembler.strRegMem(.x0, .x19, 8);
+            try self.assembler.movRegImm64(.x0, 0);
+            try self.assembler.ldrRegMem(.x19, .sp, 16);
+            try self.assembler.ldpPostIndex(.x29, .x30, .sp, 32);
+            try self.assembler.ret();
+        }
+
+        // 2. Emit PIE GOT stubs for each libSystem import.
+        for (THREADING_STUB_NAMES, 0..) |stub_name, slot| {
+            const stub_pos = self.assembler.getPosition();
+            const owned_name = try self.allocator.dupe(u8, stub_name);
+            errdefer self.allocator.free(owned_name);
+            try self.functions.put(owned_name, stub_pos);
+
+            try self.extern_stub_adrp_fixups.append(self.allocator, .{ .adrp_pos = stub_pos });
+            try self.assembler.adrp(.x16, 0); // patched once code_size_aligned is known
+            try self.assembler.ldrRegMem(.x16, .x16, @intCast(slot * 8));
+            try self.assembler.br(.x16);
+        }
     }
 
     fn emitPrintBuiltin(self: *Aarch64NativeCodegen, call: *ast.CallExpr, append_newline: bool) CodegenError!void {

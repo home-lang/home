@@ -425,6 +425,41 @@ pub const Assembler = struct {
         @memcpy(self.code.items[position .. position + 4], &buf);
     }
 
+    /// ADRP Xd, #page_delta - PC-relative 4 KiB page address (signed 21-bit page delta, ±4 GiB).
+    pub fn adrp(self: *Assembler, dest: Register, page_delta: i32) !void {
+        const imm_u: u32 = @as(u32, @bitCast(page_delta)) & 0x1FFFFF;
+        const immlo: u32 = imm_u & 0x3;
+        const immhi: u32 = (imm_u >> 2) & 0x7FFFF;
+        const rd = @intFromEnum(dest);
+        const instr = 0x90000000 | (immlo << 29) | (immhi << 5) | rd;
+        try self.emitU32(instr);
+    }
+
+    /// Patch a previously-emitted ADRP at `position` with a signed 4 KiB `page_delta`.
+    pub fn patchAdrp(self: *Assembler, position: usize, dest: Register, page_delta: i32) !void {
+        const imm_u: u32 = @as(u32, @bitCast(page_delta)) & 0x1FFFFF;
+        const immlo: u32 = imm_u & 0x3;
+        const immhi: u32 = (imm_u >> 2) & 0x7FFFF;
+        const rd = @intFromEnum(dest);
+        const instr = 0x90000000 | (immlo << 29) | (immhi << 5) | rd;
+        const buf = std.mem.toBytes(instr);
+        @memcpy(self.code.items[position .. position + 4], &buf);
+    }
+
+    /// BR Xn - Unconditional branch to register (used for PIE PLT/GOT stubs).
+    pub fn br(self: *Assembler, target: Register) !void {
+        const rn = @intFromEnum(target);
+        const instr: u32 = 0xD61F0000 | (@as(u32, rn) << 5);
+        try self.emitU32(instr);
+    }
+
+    /// BLR Xn - Indirect call to address in register.
+    pub fn blr(self: *Assembler, target: Register) !void {
+        const rn = @intFromEnum(target);
+        const instr: u32 = 0xD63F0000 | (@as(u32, rn) << 5);
+        try self.emitU32(instr);
+    }
+
     /// CSET Xd, cond - Conditional set: writes 1 if `cond` is true after the
     /// most recent flag-setting instruction, else 0. Aliases CSINC with the
     /// low bit of the condition inverted (CSET Xd, eq → CSINC Xd, XZR, XZR, ne).
