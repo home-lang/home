@@ -107,6 +107,28 @@ function requireHomeUrl(value, label, file, violations) {
   }
 }
 
+function readPngDimensions(filePath) {
+  const bytes = readFileSync(filePath);
+  if (bytes.length < 24) return null;
+  if (
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
+  ) {
+    return null;
+  }
+  if (bytes.toString("ascii", 12, 16) !== "IHDR") return null;
+  return {
+    height: bytes.readUInt32BE(20),
+    width: bytes.readUInt32BE(16),
+  };
+}
+
 export function auditDocsMetadata(directory) {
   const root = resolve(directory);
   const files = htmlFilesBelow(root).sort();
@@ -114,6 +136,7 @@ export function auditDocsMetadata(directory) {
   const titles = new Map();
   const canonicals = new Map();
   const descriptions = new Map();
+  const ogImages = new Map();
 
   if (files.length === 0) {
     violations.push({
@@ -163,6 +186,12 @@ export function auditDocsMetadata(directory) {
       display,
       violations,
     );
+    const ogImageAlt = requireOne(
+      metaValues(html, "property", "og:image:alt"),
+      "og:image:alt",
+      display,
+      violations,
+    );
     const twitterCard = requireOne(
       metaValues(html, "name", "twitter:card"),
       "twitter:card",
@@ -184,6 +213,12 @@ export function auditDocsMetadata(directory) {
     const twitterImage = requireOne(
       metaValues(html, "name", "twitter:image"),
       "twitter:image",
+      display,
+      violations,
+    );
+    const twitterImageAlt = requireOne(
+      metaValues(html, "name", "twitter:image:alt"),
+      "twitter:image:alt",
       display,
       violations,
     );
@@ -214,6 +249,9 @@ export function auditDocsMetadata(directory) {
     }
     if (ogImage !== null && twitterImage !== null && ogImage !== twitterImage) {
       violations.push({ file: display, message: "Open Graph and Twitter images differ" });
+    }
+    if (ogImageAlt !== null && twitterImageAlt !== null && ogImageAlt !== twitterImageAlt) {
+      violations.push({ file: display, message: "Open Graph and Twitter image alt text differ" });
     }
     if (ogType !== null && ogType !== "website") {
       violations.push({ file: display, message: `og:type must be website, found ${ogType}` });
@@ -257,12 +295,49 @@ export function auditDocsMetadata(directory) {
         descriptions.set(description, display);
       }
     }
+
+    if (ogImage !== null) {
+      const existing = ogImages.get(ogImage);
+      if (existing) {
+        violations.push({
+          file: display,
+          message: `og:image duplicates ${existing}: ${ogImage}`,
+        });
+      } else {
+        ogImages.set(ogImage, display);
+      }
+
+      try {
+        const parsed = new URL(ogImage);
+        if (parsed.protocol === "https:" && parsed.hostname === "home-lang.org") {
+          const relAsset = parsed.pathname.replace(/^\/+/, "");
+          const assetPath = resolve(root, relAsset);
+          if (!existsSync(assetPath)) {
+            violations.push({
+              file: display,
+              message: `og:image asset is missing from build output: ${relAsset}`,
+            });
+          } else {
+            const dims = readPngDimensions(assetPath);
+            if (!dims || dims.width !== 1200 || dims.height !== 630) {
+              violations.push({
+                file: display,
+                message: `og:image asset must be a 1200x630 PNG: ${relAsset}`,
+              });
+            }
+          }
+        }
+      } catch {
+        // Invalid URL is already reported by requireHomeUrl.
+      }
+    }
   }
 
   return {
     canonicals,
     descriptions,
     files,
+    ogImages,
     titles,
     violations,
   };
@@ -285,6 +360,7 @@ if (import.meta.main) {
   console.log(
     `Documentation metadata is complete (${result.files.length} pages, ` +
       `${result.titles.size} unique titles, ${result.canonicals.size} unique canonicals, ` +
-      `${result.descriptions.size} distinct descriptions).`,
+      `${result.descriptions.size} distinct descriptions, ` +
+      `${result.ogImages.size} unique 1200x630 OG images).`,
   );
 }

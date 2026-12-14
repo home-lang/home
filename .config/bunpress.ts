@@ -41,6 +41,25 @@ export default {
     baseUrl: 'https://home-lang.org',
   },
 
+  // AnalyticsHQ (privacy-first cookie-free analytics) across marketing and docs
+  // pages. Activated whenever ANALYTICSHQ_SITE_ID is provided at build time.
+  ...(process.env.ANALYTICSHQ_SITE_ID
+    ? {
+        analytics: {
+          enabled: true,
+          siteId: process.env.ANALYTICSHQ_SITE_ID,
+          ...(process.env.ANALYTICSHQ_SCRIPT_SRC
+            ? { scriptSrc: process.env.ANALYTICSHQ_SCRIPT_SRC }
+            : {}),
+          ...(process.env.ANALYTICSHQ_API_ENDPOINT
+            ? { apiEndpoint: process.env.ANALYTICSHQ_API_ENDPOINT }
+            : {}),
+          honorDNT: true,
+          trackOutboundLinks: true,
+        },
+      }
+    : {}),
+
   markdown: {
     // Home has no grammar in the highlighter yet. Rust is the closest fit for
     // its fn/struct/enum/match surface, so ```home fences get real tokens

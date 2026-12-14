@@ -26,8 +26,8 @@
   "scripts": {
     "dev": "bunx bunpress dev",
     "dev:docs": "bunx bunpress dev",
-    "build": "bunx bunpress build",
-    "build:docs": "bunx bunpress build",
+    "build": "bunx bunpress build && bun scripts/generate-docs-og.mjs",
+    "build:docs": "bunx bunpress build && bun scripts/generate-docs-og.mjs",
     "build:compiler": "./pantry/.bin/zig build",
     "build:zig-js": "bash scripts/build-zig-js.sh",
     "preview": "bunx bunpress preview",
