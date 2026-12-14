@@ -1,8 +1,9 @@
 const std = @import("std");
 const ast = @import("ast");
 
-// Export operator overloading traits
+// Export operator overloading traits and Send/Sync auto-traits
 pub const operator_traits = @import("operator_traits.zig");
+pub const auto_traits = @import("auto_traits.zig");
 pub const OperatorTraits = struct {
     pub const Add = operator_traits.Add;
     pub const Sub = operator_traits.Sub;

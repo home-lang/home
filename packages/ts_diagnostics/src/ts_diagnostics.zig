@@ -485,6 +485,14 @@ pub const HmCodes = struct {
     pub const pattern_non_exhaustive: u32 = 2000;
     /// Borrow-checker violation.
     pub const borrow_checker_violation: u32 = 2001;
+    /// Non-`Send` value moved/captured across a thread boundary via `spawn` (#806).
+    pub const not_send_across_thread: u32 = 2002;
+    /// Reference to non-`Sync` value shared across a thread boundary (#806).
+    pub const not_sync_across_thread: u32 = 2003;
+    /// Mutable reference `&mut` shared across a thread boundary (#806).
+    pub const mut_borrow_across_thread: u32 = 2004;
+    /// Borrow of a stack local escaping into an unscoped `spawn` (#806).
+    pub const unscoped_borrow_across_thread: u32 = 2005;
     /// FFI signature mismatch.
     pub const ffi_signature_mismatch: u32 = 3000;
     /// Native codegen unsupported subset.
@@ -862,6 +870,10 @@ test "HmCodes: stable values for Home-only diagnostics" {
     try T.expectEqual(@as(u32, 1001), HmCodes.cross_frontend_type_mismatch);
     try T.expectEqual(@as(u32, 2000), HmCodes.pattern_non_exhaustive);
     try T.expectEqual(@as(u32, 2001), HmCodes.borrow_checker_violation);
+    try T.expectEqual(@as(u32, 2002), HmCodes.not_send_across_thread);
+    try T.expectEqual(@as(u32, 2003), HmCodes.not_sync_across_thread);
+    try T.expectEqual(@as(u32, 2004), HmCodes.mut_borrow_across_thread);
+    try T.expectEqual(@as(u32, 2005), HmCodes.unscoped_borrow_across_thread);
     try T.expectEqual(@as(u32, 3000), HmCodes.ffi_signature_mismatch);
     try T.expectEqual(@as(u32, 5000), HmCodes.native_codegen_unsupported);
 }

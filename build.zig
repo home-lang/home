@@ -2543,6 +2543,7 @@ pub fn build(b: *std.Build) void {
     compiler_pkg.addImport("ast", ast_pkg);
     compiler_pkg.addImport("types", types_pkg);
     compiler_pkg.addImport("diagnostics", diagnostics_pkg);
+    compiler_pkg.addImport("traits", traits_pkg);
     optimizer_pkg.addImport("ast", ast_pkg);
     formatter_pkg.addImport("ast", ast_pkg);
     formatter_pkg.addImport("lexer", lexer_pkg);
@@ -3271,6 +3272,19 @@ pub fn build(b: *std.Build) void {
 
     const build_cli_options_tests = b.addTest(.{ .root_module = build_cli_options_pkg });
     const run_build_cli_options_tests = b.addRunArtifact(build_cli_options_tests);
+
+    const borrow_check_thread_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/compiler/tests/borrow_check_thread_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    borrow_check_thread_tests.root_module.addImport("lexer", lexer_pkg);
+    borrow_check_thread_tests.root_module.addImport("parser", parser_pkg);
+    borrow_check_thread_tests.root_module.addImport("diagnostics", diagnostics_pkg);
+    borrow_check_thread_tests.root_module.addImport("compiler", compiler_pkg);
+    const run_borrow_check_thread_tests = b.addRunArtifact(borrow_check_thread_tests);
 
     const crypto_compat_tests = b.addTest(.{ .root_module = crypto_compat_pkg });
     const run_crypto_compat_tests = b.addRunArtifact(crypto_compat_tests);
@@ -5225,6 +5239,7 @@ pub fn build(b: *std.Build) void {
     dependOnTest(test_step, &run_linker_tests.step, test_filter, "linker");
     dependOnTest(test_step, &run_linker_integration_tests.step, test_filter, "linker_integration");
     dependOnTest(test_step, &run_build_cli_options_tests.step, test_filter, "build_cli_options");
+    dependOnTest(test_step, &run_borrow_check_thread_tests.step, test_filter, "borrow_check");
     dependOnTest(test_step, &run_crypto_compat_tests.step, test_filter, "crypto_compat");
     dependOnTest(test_step, &run_lto_tests.step, test_filter, "lto");
     dependOnTest(test_step, &run_home_rt_no_jsc_tests.step, test_filter, "home_rt_no_jsc");

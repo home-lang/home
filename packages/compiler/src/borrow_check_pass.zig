@@ -1,18 +1,27 @@
 const std = @import("std");
 const ast = @import("ast");
 const types = @import("types");
+const traits = @import("traits");
 const OwnershipTracker = types.OwnershipTracker;
 const OwnershipState = types.OwnershipState;
 const diagnostics = @import("diagnostics");
 const EnhancedReporter = diagnostics.enhanced_reporter.EnhancedReporter;
 
 /// Borrow checking compiler pass
-/// Validates ownership and borrowing rules at compile time
+/// Validates ownership, borrowing, and Send/Sync thread-safety rules at compile time.
 pub const BorrowCheckPass = struct {
     allocator: std.mem.Allocator,
     tracker: OwnershipTracker,
     reporter: *EnhancedReporter,
     errors: std.ArrayList(BorrowError),
+    /// Struct declarations in the program for structural Send/Sync derivation.
+    struct_defs: std.StringHashMap(*const ast.StructDecl),
+    /// Declared or inferred type-name strings for variables in scope.
+    var_type_names: std.StringHashMap([]const u8),
+    /// Owned synthesized type-name strings (e.g. `&mut i32` inferred from `&mut x`).
+    owned_type_names: std.ArrayList([]u8),
+    /// Nesting depth inside `thread_scope` / `scoped_spawn` where stack borrows are bounded.
+    scoped_thread_depth: usize = 0,
 
     pub const BorrowError = struct {
         kind: ErrorKind,
@@ -28,8 +37,36 @@ pub const BorrowCheckPass = struct {
             MoveWhileBorrowed,
             InvalidLifetime,
             UseAfterScopeClosed,
+            /// HM2002: value whose type does not implement `Send` sent into `spawn`.
+            NotSendCapture,
+            /// HM2003: shared reference `&T` where `T` is not `Sync` shared across threads.
+            NotSyncShare,
+            /// HM2004: mutable reference `&mut T` shared across threads.
+            MutBorrowAcrossThread,
+            /// HM2005: stack borrow escaping into an unscoped `spawn`.
+            UnscopedBorrowAcrossThread,
         };
+
+        pub fn diagnosticCode(self: BorrowError) []const u8 {
+            return codeForKind(self.kind);
+        }
     };
+
+    pub fn codeForKind(kind: BorrowError.ErrorKind) []const u8 {
+        return switch (kind) {
+            .UseAfterMove => "E0382",
+            .MultipleMutableBorrows => "E0499",
+            .BorrowWhileMutablyBorrowed => "E0502",
+            .MutBorrowWhileBorrowed => "E0502",
+            .MoveWhileBorrowed => "E0505",
+            .InvalidLifetime => "E0621",
+            .UseAfterScopeClosed => "E0597",
+            .NotSendCapture => "HM2002",
+            .NotSyncShare => "HM2003",
+            .MutBorrowAcrossThread => "HM2004",
+            .UnscopedBorrowAcrossThread => "HM2005",
+        };
+    }
 
     pub fn init(allocator: std.mem.Allocator, reporter: *EnhancedReporter) BorrowCheckPass {
         return .{
@@ -37,11 +74,21 @@ pub const BorrowCheckPass = struct {
             .tracker = OwnershipTracker.init(allocator),
             .reporter = reporter,
             .errors = .empty,
+            .struct_defs = std.StringHashMap(*const ast.StructDecl).init(allocator),
+            .var_type_names = std.StringHashMap([]const u8).init(allocator),
+            .owned_type_names = .empty,
+            .scoped_thread_depth = 0,
         };
     }
 
     pub fn deinit(self: *BorrowCheckPass) void {
         self.tracker.deinit();
+        self.struct_defs.deinit();
+        self.var_type_names.deinit();
+        for (self.owned_type_names.items) |s| {
+            self.allocator.free(s);
+        }
+        self.owned_type_names.deinit(self.allocator);
         for (self.errors.items) |err| {
             if (err.additional_info) |info| {
                 self.allocator.free(info);
@@ -52,6 +99,13 @@ pub const BorrowCheckPass = struct {
 
     /// Run borrow check on entire program
     pub fn check(self: *BorrowCheckPass, program: *ast.Program) !bool {
+        // First pass: index struct definitions for structural Send/Sync derivation.
+        for (program.statements) |*stmt| {
+            if (stmt.* == .StructDecl) {
+                try self.struct_defs.put(stmt.StructDecl.name, stmt.StructDecl);
+            }
+        }
+
         for (program.statements) |*stmt| {
             try self.checkStatement(stmt);
         }
@@ -64,9 +118,45 @@ pub const BorrowCheckPass = struct {
         return self.errors.items.len == 0;
     }
 
+    fn ownTypeName(self: *BorrowCheckPass, text: []const u8) ![]const u8 {
+        const copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(copy);
+        try self.owned_type_names.append(self.allocator, copy);
+        return copy;
+    }
+
+    fn inferExprTypeName(self: *BorrowCheckPass, expr: *const ast.Expr) !?[]const u8 {
+        return switch (expr.*) {
+            .Identifier => |id| self.var_type_names.get(id.name),
+            .UnaryExpr => |un| blk: {
+                const inner_opt = try self.inferExprTypeName(un.operand);
+                const inner = inner_opt orelse "int";
+                if (un.op == .BorrowMut) {
+                    const combined = try std.fmt.allocPrint(self.allocator, "&mut {s}", .{inner});
+                    defer self.allocator.free(combined);
+                    break :blk try self.ownTypeName(combined);
+                }
+                if (un.op == .AddressOf or un.op == .Borrow) {
+                    const combined = try std.fmt.allocPrint(self.allocator, "&{s}", .{inner});
+                    defer self.allocator.free(combined);
+                    break :blk try self.ownTypeName(combined);
+                }
+                break :blk inner_opt;
+            },
+            .IntegerLiteral => "int",
+            .FloatLiteral => "f64",
+            .BooleanLiteral => "bool",
+            .StringLiteral => "string",
+            else => null,
+        };
+    }
+
     /// Check a single statement
     fn checkStatement(self: *BorrowCheckPass, stmt: *const ast.Stmt) anyerror!void {
         switch (stmt.*) {
+            .StructDecl => |struct_decl| {
+                try self.struct_defs.put(struct_decl.name, struct_decl);
+            },
             .FnDecl => |func_decl| {
                 try self.checkFunction(func_decl);
             },
@@ -74,10 +164,19 @@ pub const BorrowCheckPass = struct {
                 if (let_decl.value) |val| {
                     try self.checkExpression(val);
                 }
+                const declared_or_inferred: ?[]const u8 = if (let_decl.type_name) |tn|
+                    tn
+                else if (let_decl.value) |val|
+                    try self.inferExprTypeName(val)
+                else
+                    null;
+
+                if (declared_or_inferred) |tn| {
+                    try self.var_type_names.put(let_decl.name, tn);
+                }
+
                 // Derive the ownership type from the declared type_name
-                // instead of hardcoding everything as Int. Primitives
-                // (int, bool, float, str) are Copy types; anything else
-                // is a move type.
+                // instead of hardcoding everything as Int.
                 const owner_type: types.Type = if (let_decl.type_name) |tn| blk: {
                     if (std.mem.eql(u8, tn, "bool")) break :blk .Bool;
                     if (std.mem.eql(u8, tn, "float") or std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32")) break :blk .Float;
@@ -87,7 +186,6 @@ pub const BorrowCheckPass = struct {
                 try self.tracker.define(let_decl.name, owner_type, let_decl.node.loc);
             },
             .ExprStmt => |expr| {
-                // Check if it's an assignment expression
                 switch (expr.*) {
                     .AssignmentExpr => |assign| {
                         try self.checkExpression(assign.target);
@@ -121,17 +219,37 @@ pub const BorrowCheckPass = struct {
                 try self.checkBlock(while_stmt.body);
                 self.tracker.exitScope();
             },
+            .BlockStmt => |block| {
+                self.tracker.enterScope();
+                try self.checkBlock(block);
+                self.tracker.exitScope();
+            },
             else => {},
         }
     }
 
     /// Check function body
     fn checkFunction(self: *BorrowCheckPass, func: *ast.FnDecl) anyerror!void {
-        // Enter function scope
         self.tracker.enterScope();
+        var saved_types = std.StringHashMap([]const u8).init(self.allocator);
+        defer saved_types.deinit();
+        var it = self.var_type_names.iterator();
+        while (it.next()) |entry| {
+            try saved_types.put(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        defer {
+            self.var_type_names.clearRetainingCapacity();
+            var sit = saved_types.iterator();
+            while (sit.next()) |entry| {
+                self.var_type_names.put(entry.key_ptr.*, entry.value_ptr.*) catch {};
+            }
+        }
 
-        // Register parameters — derive type from the declared type name.
+        // Register parameters — preserve full type_name for Send/Sync checks.
         for (func.params) |param| {
+            if (param.type_name.len > 0) {
+                try self.var_type_names.put(param.name, param.type_name);
+            }
             const param_type: types.Type = if (param.type_name.len > 0) blk: {
                 if (std.mem.eql(u8, param.type_name, "bool")) break :blk .Bool;
                 if (std.mem.eql(u8, param.type_name, "float") or
@@ -144,10 +262,7 @@ pub const BorrowCheckPass = struct {
             try self.tracker.define(param.name, param_type, param.loc);
         }
 
-        // Check body
         try self.checkBlock(func.body);
-
-        // Exit function scope
         self.tracker.exitScope();
     }
 
@@ -158,11 +273,248 @@ pub const BorrowCheckPass = struct {
         }
     }
 
-    /// Check expression for borrow violations
+    fn isUnscopedSpawnName(name: []const u8) bool {
+        return std.mem.eql(u8, name, "spawn") or std.mem.eql(u8, name, "thread_spawn");
+    }
+
+    fn isScopedSpawnName(name: []const u8) bool {
+        return std.mem.eql(u8, name, "scoped_spawn");
+    }
+
+    fn isThreadScopeName(name: []const u8) bool {
+        return std.mem.eql(u8, name, "thread_scope") or std.mem.eql(u8, name, "scope");
+    }
+
+    /// Validate a single value or reference crossing into a spawned thread.
+    fn checkThreadTransferType(
+        self: *BorrowCheckPass,
+        var_name: []const u8,
+        type_name: []const u8,
+        loc: ast.SourceLocation,
+        is_scoped: bool,
+    ) !void {
+        const trimmed = std.mem.trim(u8, type_name, " \t\r\n");
+        if (trimmed.len == 0) return;
+
+        // Rule 1: `&mut T` cannot be shared across threads (mutable aliasing / data race).
+        if (std.mem.startsWith(u8, trimmed, "&mut ")) {
+            try self.errors.append(self.allocator, .{
+                .kind = .MutBorrowAcrossThread,
+                .location = loc,
+                .variable = var_name,
+                .additional_info = try self.allocator.dupe(u8, trimmed),
+            });
+            return;
+        }
+
+        // Rule 2: shared reference `&T` requires `T: Sync` AND a scoped thread boundary.
+        if (trimmed[0] == '&') {
+            const inner = std.mem.trim(u8, trimmed[1..], " \t\r\n");
+            if (!traits.auto_traits.isSync(inner, &self.struct_defs)) {
+                try self.errors.append(self.allocator, .{
+                    .kind = .NotSyncShare,
+                    .location = loc,
+                    .variable = var_name,
+                    .additional_info = try self.allocator.dupe(u8, trimmed),
+                });
+                return;
+            }
+            if (!is_scoped and self.scoped_thread_depth == 0) {
+                try self.errors.append(self.allocator, .{
+                    .kind = .UnscopedBorrowAcrossThread,
+                    .location = loc,
+                    .variable = var_name,
+                    .additional_info = try self.allocator.dupe(u8, trimmed),
+                });
+            }
+            return;
+        }
+
+        // Rule 3: owned/captured value must implement `Send`.
+        if (!traits.auto_traits.isSend(trimmed, &self.struct_defs)) {
+            try self.errors.append(self.allocator, .{
+                .kind = .NotSendCapture,
+                .location = loc,
+                .variable = var_name,
+                .additional_info = try self.allocator.dupe(u8, trimmed),
+            });
+        }
+    }
+
+    /// Check all expressions and captured variables inside a spawned closure body.
+    fn checkSpawnClosureBody(
+        self: *BorrowCheckPass,
+        expr: *const ast.Expr,
+        local_params: *const std.StringHashMap(void),
+        checked_vars: *std.StringHashMap(void),
+        is_scoped: bool,
+    ) anyerror!void {
+        switch (expr.*) {
+            .Identifier => |id| {
+                if (local_params.contains(id.name)) return;
+                if (checked_vars.contains(id.name)) return;
+                if (self.var_type_names.get(id.name)) |tn| {
+                    try checked_vars.put(id.name, {});
+                    try self.checkThreadTransferType(id.name, tn, id.node.loc, is_scoped);
+                }
+            },
+            .UnaryExpr => |un| {
+                if (un.op == .BorrowMut and un.operand.* == .Identifier) {
+                    const name = un.operand.Identifier.name;
+                    if (!local_params.contains(name)) {
+                        try checked_vars.put(name, {});
+                        const inner = self.var_type_names.get(name) orelse "int";
+                        const mut_ty = try std.fmt.allocPrint(self.allocator, "&mut {s}", .{inner});
+                        defer self.allocator.free(mut_ty);
+                        try self.checkThreadTransferType(name, mut_ty, un.node.loc, is_scoped);
+                        return;
+                    }
+                }
+                if ((un.op == .AddressOf or un.op == .Borrow) and un.operand.* == .Identifier) {
+                    const name = un.operand.Identifier.name;
+                    if (!local_params.contains(name)) {
+                        try checked_vars.put(name, {});
+                        const inner = self.var_type_names.get(name) orelse "int";
+                        const ref_ty = try std.fmt.allocPrint(self.allocator, "&{s}", .{inner});
+                        defer self.allocator.free(ref_ty);
+                        try self.checkThreadTransferType(name, ref_ty, un.node.loc, is_scoped);
+                        return;
+                    }
+                }
+                try self.checkSpawnClosureBody(un.operand, local_params, checked_vars, is_scoped);
+            },
+            .BinaryExpr => |bin| {
+                try self.checkSpawnClosureBody(bin.left, local_params, checked_vars, is_scoped);
+                try self.checkSpawnClosureBody(bin.right, local_params, checked_vars, is_scoped);
+            },
+            .AssignmentExpr => |assign| {
+                try self.checkSpawnClosureBody(assign.target, local_params, checked_vars, is_scoped);
+                try self.checkSpawnClosureBody(assign.value, local_params, checked_vars, is_scoped);
+            },
+            .CallExpr => |call| {
+                try self.checkSpawnClosureBody(call.callee, local_params, checked_vars, is_scoped);
+                for (call.args) |arg| {
+                    try self.checkSpawnClosureBody(arg, local_params, checked_vars, is_scoped);
+                }
+            },
+            .MemberExpr => |member| {
+                try self.checkSpawnClosureBody(member.object, local_params, checked_vars, is_scoped);
+            },
+            .IndexExpr => |index| {
+                try self.checkSpawnClosureBody(index.array, local_params, checked_vars, is_scoped);
+                try self.checkSpawnClosureBody(index.index, local_params, checked_vars, is_scoped);
+            },
+            .BlockExpr => |blk| {
+                try self.checkSpawnClosureBlock(blk.statements, local_params, checked_vars, is_scoped);
+            },
+            .ArrayLiteral => |arr| {
+                for (arr.elements) |elem| {
+                    try self.checkSpawnClosureBody(elem, local_params, checked_vars, is_scoped);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn checkSpawnClosureBlock(
+        self: *BorrowCheckPass,
+        stmts: []const ast.Stmt,
+        local_params: *const std.StringHashMap(void),
+        checked_vars: *std.StringHashMap(void),
+        is_scoped: bool,
+    ) anyerror!void {
+        for (stmts) |stmt| {
+            switch (stmt) {
+                .LetDecl => |ld| {
+                    if (ld.value) |v| try self.checkSpawnClosureBody(v, local_params, checked_vars, is_scoped);
+                },
+                .ExprStmt => |e| try self.checkSpawnClosureBody(e, local_params, checked_vars, is_scoped),
+                .ReturnStmt => |r| {
+                    if (r.value) |v| try self.checkSpawnClosureBody(v, local_params, checked_vars, is_scoped);
+                },
+                .IfStmt => |i| {
+                    try self.checkSpawnClosureBody(i.condition, local_params, checked_vars, is_scoped);
+                    try self.checkSpawnClosureBlock(i.then_block.statements, local_params, checked_vars, is_scoped);
+                    if (i.else_block) |eb| try self.checkSpawnClosureBlock(eb.statements, local_params, checked_vars, is_scoped);
+                },
+                .WhileStmt => |w| {
+                    try self.checkSpawnClosureBody(w.condition, local_params, checked_vars, is_scoped);
+                    try self.checkSpawnClosureBlock(w.body.statements, local_params, checked_vars, is_scoped);
+                },
+                .BlockStmt => |b| try self.checkSpawnClosureBlock(b.statements, local_params, checked_vars, is_scoped),
+                else => {},
+            }
+        }
+    }
+
+    fn checkSpawnCall(self: *BorrowCheckPass, call: *const ast.CallExpr, is_scoped: bool) anyerror!void {
+        for (call.args) |arg| {
+            switch (arg.*) {
+                .ClosureExpr => |closure| {
+                    var local_params = std.StringHashMap(void).init(self.allocator);
+                    defer local_params.deinit();
+                    for (closure.params) |p| try local_params.put(p.name, {});
+
+                    var checked_vars = std.StringHashMap(void).init(self.allocator);
+                    defer checked_vars.deinit();
+
+                    // Check explicit captures first.
+                    for (closure.captures) |cap| {
+                        try checked_vars.put(cap.name, {});
+                        if (self.var_type_names.get(cap.name)) |tn| {
+                            switch (cap.mode) {
+                                .ByMutRef => {
+                                    const mut_ty = try std.fmt.allocPrint(self.allocator, "&mut {s}", .{tn});
+                                    defer self.allocator.free(mut_ty);
+                                    try self.checkThreadTransferType(cap.name, mut_ty, cap.source_location, is_scoped);
+                                },
+                                .ByRef => {
+                                    const ref_ty = try std.fmt.allocPrint(self.allocator, "&{s}", .{tn});
+                                    defer self.allocator.free(ref_ty);
+                                    try self.checkThreadTransferType(cap.name, ref_ty, cap.source_location, is_scoped);
+                                },
+                                .ByValue, .ByMove => {
+                                    try self.checkThreadTransferType(cap.name, tn, cap.source_location, is_scoped);
+                                },
+                            }
+                        }
+                    }
+
+                    // Walk body to catch implicit captures and `&mut`/`&` borrows across threads.
+                    switch (closure.body) {
+                        .Expression => |e| try self.checkSpawnClosureBody(e, &local_params, &checked_vars, is_scoped),
+                        .Block => |b| try self.checkSpawnClosureBlock(b.statements, &local_params, &checked_vars, is_scoped),
+                    }
+                },
+                .UnaryExpr => |un| {
+                    if (un.op == .BorrowMut) {
+                        const name = if (un.operand.* == .Identifier) un.operand.Identifier.name else "<expr>";
+                        const inner = (try self.inferExprTypeName(un.operand)) orelse "int";
+                        const mut_ty = try std.fmt.allocPrint(self.allocator, "&mut {s}", .{inner});
+                        defer self.allocator.free(mut_ty);
+                        try self.checkThreadTransferType(name, mut_ty, un.node.loc, is_scoped);
+                    } else if (un.op == .AddressOf or un.op == .Borrow) {
+                        const name = if (un.operand.* == .Identifier) un.operand.Identifier.name else "<expr>";
+                        const inner = (try self.inferExprTypeName(un.operand)) orelse "int";
+                        const ref_ty = try std.fmt.allocPrint(self.allocator, "&{s}", .{inner});
+                        defer self.allocator.free(ref_ty);
+                        try self.checkThreadTransferType(name, ref_ty, un.node.loc, is_scoped);
+                    }
+                },
+                .Identifier => |id| {
+                    if (self.var_type_names.get(id.name)) |tn| {
+                        try self.checkThreadTransferType(id.name, tn, id.node.loc, is_scoped);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Check expression for borrow and thread-safety violations
     fn checkExpression(self: *BorrowCheckPass, expr: *ast.Expr) anyerror!void {
         switch (expr.*) {
             .Identifier => |id| {
-                // Check if variable has been moved
                 if (self.tracker.variables.get(id.name)) |info| {
                     if (info.state == .Moved) {
                         try self.errors.append(self.allocator, .{
@@ -174,8 +526,7 @@ pub const BorrowCheckPass = struct {
                 }
             },
             .UnaryExpr => |un| {
-                if (un.op == .AddressOf) {
-                    // Immutable borrow: &x
+                if (un.op == .AddressOf or un.op == .Borrow) {
                     if (un.operand.* == .Identifier) {
                         const var_name = un.operand.Identifier.name;
                         self.tracker.borrow(var_name, false, un.operand.Identifier.node.loc) catch |err| {
@@ -183,7 +534,6 @@ pub const BorrowCheckPass = struct {
                         };
                     }
                 } else if (un.op == .BorrowMut) {
-                    // Mutable borrow: &mut x
                     if (un.operand.* == .Identifier) {
                         const var_name = un.operand.Identifier.name;
                         self.tracker.borrow(var_name, true, un.operand.Identifier.node.loc) catch |err| {
@@ -198,15 +548,44 @@ pub const BorrowCheckPass = struct {
                 try self.checkExpression(bin.left);
                 try self.checkExpression(bin.right);
             },
+            .ClosureExpr => |closure| {
+                switch (closure.body) {
+                    .Expression => |e| try self.checkExpression(e),
+                    .Block => |b| try self.checkBlock(b),
+                }
+            },
             .CallExpr => |call| {
                 try self.checkExpression(call.callee);
+
+                const callee_name: ?[]const u8 = switch (call.callee.*) {
+                    .Identifier => |id| id.name,
+                    .MemberExpr => |m| m.member,
+                    else => null,
+                };
+
+                if (callee_name) |name| {
+                    if (isThreadScopeName(name)) {
+                        self.scoped_thread_depth += 1;
+                        defer self.scoped_thread_depth -= 1;
+                        for (call.args) |arg| {
+                            try self.checkExpression(arg);
+                        }
+                        return;
+                    }
+                    if (isUnscopedSpawnName(name) or isScopedSpawnName(name)) {
+                        try self.checkSpawnCall(call, isScopedSpawnName(name));
+                        for (call.args) |arg| {
+                            try self.checkExpression(arg);
+                        }
+                        return;
+                    }
+                }
+
                 for (call.args) |arg| {
                     try self.checkExpression(arg);
 
-                    // Check if argument is moved (passed by value)
                     if (arg.* == .Identifier) {
                         const var_name = arg.Identifier.name;
-                        // For simplicity, assume non-Copy types are moved
                         self.tracker.move(var_name, arg.Identifier.node.loc) catch |err| {
                             try self.handleBorrowError(err, var_name, arg.Identifier.node.loc);
                         };
@@ -246,57 +625,47 @@ pub const BorrowCheckPass = struct {
         });
     }
 
-    /// Report a borrow error using enhanced diagnostics
+    /// Report a borrow error using enhanced diagnostics (zero leaked allocations).
     fn reportError(self: *BorrowCheckPass, err: BorrowError) !void {
-        const code = switch (err.kind) {
-            .UseAfterMove => "E0382",
-            .MultipleMutableBorrows => "E0499",
-            .BorrowWhileMutablyBorrowed => "E0502",
-            .MutBorrowWhileBorrowed => "E0502",
-            .MoveWhileBorrowed => "E0505",
-            .InvalidLifetime => "E0621",
-            .UseAfterScopeClosed => "E0597",
-        };
+        const code = codeForKind(err.kind);
+        const msg = try self.formatErrorMessage(err.kind, err.variable, err.additional_info);
+        defer self.allocator.free(msg);
 
-        const message = try std.fmt.allocPrint(
-            self.allocator,
-            "{s}",
-            .{self.getErrorMessage(err.kind, err.variable)},
-        );
-        defer self.allocator.free(message);
+        const help = try self.formatHelpText(err.kind, err.variable);
+        defer self.allocator.free(help);
 
-        var labels: std.ArrayList(EnhancedReporter.EnhancedDiagnostic.Label) = .empty;
-        defer labels.deinit(self.allocator);
-
-        try labels.append(self.allocator, .{
+        var labels = [_]EnhancedReporter.EnhancedDiagnostic.Label{.{
             .location = err.location,
-            .message = try self.allocator.dupe(u8, self.getLabelMessage(err.kind)),
+            .message = self.getLabelMessage(err.kind),
             .style = .primary,
-        });
-
-        const help = try self.allocator.dupe(u8, self.getHelpText(err.kind, err.variable));
+        }};
 
         const diagnostic = EnhancedReporter.EnhancedDiagnostic{
             .severity = .Error,
-            .code = try self.allocator.dupe(u8, code),
-            .message = try self.allocator.dupe(u8, message),
+            .code = code,
+            .message = msg,
             .location = err.location,
-            .labels = try labels.toOwnedSlice(self.allocator),
+            .labels = &labels,
             .help = help,
         };
 
         try self.reporter.report(diagnostic, "source.home");
     }
 
-    fn getErrorMessage(self: *BorrowCheckPass, kind: BorrowError.ErrorKind, var_name: []const u8) []const u8 {
+    fn formatErrorMessage(self: *BorrowCheckPass, kind: BorrowError.ErrorKind, var_name: []const u8, type_info: ?[]const u8) ![]u8 {
+        const ty = type_info orelse "value";
         return switch (kind) {
-            .UseAfterMove => std.fmt.allocPrint(self.allocator, "use of moved value: `{s}`", .{var_name}) catch "use of moved value",
-            .MultipleMutableBorrows => std.fmt.allocPrint(self.allocator, "cannot borrow `{s}` as mutable more than once at a time", .{var_name}) catch "multiple mutable borrows",
-            .BorrowWhileMutablyBorrowed => std.fmt.allocPrint(self.allocator, "cannot borrow `{s}` as immutable because it is also borrowed as mutable", .{var_name}) catch "borrow while mutably borrowed",
-            .MutBorrowWhileBorrowed => std.fmt.allocPrint(self.allocator, "cannot borrow `{s}` as mutable because it is also borrowed as immutable", .{var_name}) catch "mutable borrow while borrowed",
-            .MoveWhileBorrowed => std.fmt.allocPrint(self.allocator, "cannot move out of `{s}` because it is borrowed", .{var_name}) catch "move while borrowed",
-            .InvalidLifetime => "lifetime parameter mismatch",
-            .UseAfterScopeClosed => std.fmt.allocPrint(self.allocator, "`{s}` does not live long enough", .{var_name}) catch "value does not live long enough",
+            .UseAfterMove => std.fmt.allocPrint(self.allocator, "use of moved value: `{s}`", .{var_name}),
+            .MultipleMutableBorrows => std.fmt.allocPrint(self.allocator, "cannot borrow `{s}` as mutable more than once at a time", .{var_name}),
+            .BorrowWhileMutablyBorrowed => std.fmt.allocPrint(self.allocator, "cannot borrow `{s}` as immutable because it is also borrowed as mutable", .{var_name}),
+            .MutBorrowWhileBorrowed => std.fmt.allocPrint(self.allocator, "cannot borrow `{s}` as mutable because it is also borrowed as immutable", .{var_name}),
+            .MoveWhileBorrowed => std.fmt.allocPrint(self.allocator, "cannot move out of `{s}` because it is borrowed", .{var_name}),
+            .InvalidLifetime => self.allocator.dupe(u8, "lifetime parameter mismatch"),
+            .UseAfterScopeClosed => std.fmt.allocPrint(self.allocator, "`{s}` does not live long enough", .{var_name}),
+            .NotSendCapture => std.fmt.allocPrint(self.allocator, "[HM2002] cannot send `{s}` of type `{s}` across threads: `{s}` does not implement `Send`", .{ var_name, ty, ty }),
+            .NotSyncShare => std.fmt.allocPrint(self.allocator, "[HM2003] cannot share `{s}` of type `{s}` across threads: inner type does not implement `Sync`", .{ var_name, ty }),
+            .MutBorrowAcrossThread => std.fmt.allocPrint(self.allocator, "[HM2004] cannot share mutable borrow `{s}` (`{s}`) across threads", .{ var_name, ty }),
+            .UnscopedBorrowAcrossThread => std.fmt.allocPrint(self.allocator, "[HM2005] borrowed value `{s}` (`{s}`) cannot escape into unscoped `spawn`", .{ var_name, ty }),
         };
     }
 
@@ -310,18 +679,26 @@ pub const BorrowCheckPass = struct {
             .MoveWhileBorrowed => "move out of borrowed content",
             .InvalidLifetime => "lifetime parameter does not match",
             .UseAfterScopeClosed => "borrowed value does not live long enough",
+            .NotSendCapture => "non-Send value captured by spawned thread",
+            .NotSyncShare => "reference to non-Sync value shared across threads",
+            .MutBorrowAcrossThread => "mutable reference cannot be shared across threads",
+            .UnscopedBorrowAcrossThread => "borrowed value does not outlive unscoped thread",
         };
     }
 
-    fn getHelpText(self: *BorrowCheckPass, kind: BorrowError.ErrorKind, var_name: []const u8) []const u8 {
+    fn formatHelpText(self: *BorrowCheckPass, kind: BorrowError.ErrorKind, var_name: []const u8) ![]u8 {
         return switch (kind) {
-            .UseAfterMove => std.fmt.allocPrint(self.allocator, "consider cloning the value before moving: `{s}.clone()`", .{var_name}) catch "consider cloning the value before moving",
-            .MultipleMutableBorrows => "mutable borrows cannot exist simultaneously; consider restructuring your code",
-            .BorrowWhileMutablyBorrowed => "immutable and mutable borrows cannot coexist; end the mutable borrow first",
-            .MutBorrowWhileBorrowed => "mutable borrows cannot occur while immutable borrows exist; end all borrows first",
-            .MoveWhileBorrowed => "cannot move borrowed data; consider cloning or restructuring",
-            .InvalidLifetime => "ensure all lifetime parameters are properly annotated",
-            .UseAfterScopeClosed => "extend the lifetime of the borrowed value or move it to outer scope",
+            .UseAfterMove => std.fmt.allocPrint(self.allocator, "consider cloning the value before moving: `{s}.clone()`", .{var_name}),
+            .MultipleMutableBorrows => self.allocator.dupe(u8, "mutable borrows cannot exist simultaneously; consider restructuring your code"),
+            .BorrowWhileMutablyBorrowed => self.allocator.dupe(u8, "immutable and mutable borrows cannot coexist; end the mutable borrow first"),
+            .MutBorrowWhileBorrowed => self.allocator.dupe(u8, "mutable borrows cannot occur while immutable borrows exist; end all borrows first"),
+            .MoveWhileBorrowed => self.allocator.dupe(u8, "cannot move borrowed data; consider cloning or restructuring"),
+            .InvalidLifetime => self.allocator.dupe(u8, "ensure all lifetime parameters are properly annotated"),
+            .UseAfterScopeClosed => self.allocator.dupe(u8, "extend the lifetime of the borrowed value or move it to outer scope"),
+            .NotSendCapture => self.allocator.dupe(u8, "use a `Send` type such as `Arc<Mutex<T>>` or `Atomic<T>` instead of raw pointers or `Rc<T>`"),
+            .NotSyncShare => self.allocator.dupe(u8, "wrap shared state in `Mutex<T>`, `RwLock<T>`, or `Atomic<T>` to satisfy `Sync`"),
+            .MutBorrowAcrossThread => self.allocator.dupe(u8, "wrap shared mutable state in `Arc<Mutex<T>>` instead of passing `&mut` across threads"),
+            .UnscopedBorrowAcrossThread => self.allocator.dupe(u8, "use `thread_scope` / `scoped_spawn` to borrow stack locals, or move an `Arc<T>`"),
         };
     }
 };

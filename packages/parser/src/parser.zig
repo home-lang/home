@@ -3421,7 +3421,7 @@ pub const Parser = struct {
                 };
                 try args.append(self.allocator, arg_type);
 
-                if (!self.match(&.{.Comma})) break;
+                if (self.pending_greater > 0 or !self.match(&.{.Comma})) break;
             }
 
             // Handle >, >>, and pending > from previous >> splits.

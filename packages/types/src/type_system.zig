@@ -5987,6 +5987,46 @@ pub const TypeChecker = struct {
                 } };
             }
 
+            if (std.mem.eql(u8, base_name, "Arc") or
+                std.mem.eql(u8, base_name, "Mutex") or
+                std.mem.eql(u8, base_name, "RwLock") or
+                std.mem.eql(u8, base_name, "Rc") or
+                std.mem.eql(u8, base_name, "Cell") or
+                std.mem.eql(u8, base_name, "RefCell") or
+                std.mem.eql(u8, base_name, "JoinHandle"))
+            {
+                const inner_name = std.mem.trim(u8, type_params, " \t\n");
+                const inner_type = try self.parseTypeName(inner_name);
+                if (inner_type == .Unknown) return Type.Unknown;
+                const inner_ptr = try self.allocator.create(Type);
+                errdefer self.allocator.destroy(inner_ptr);
+                inner_ptr.* = inner_type;
+                try self.allocated_types.append(self.allocator, inner_ptr);
+
+                const empty_params = try self.allocator.alloc(Type, 0);
+                try self.allocated_slices.append(self.allocator, empty_params);
+
+                const methods = try self.allocator.alloc(Type.StructType.Field, 2);
+                if (std.mem.eql(u8, base_name, "Mutex") or std.mem.eql(u8, base_name, "RwLock")) {
+                    methods[0] = .{ .name = "lock", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
+                    methods[1] = .{ .name = "unlock", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
+                } else if (std.mem.eql(u8, base_name, "JoinHandle")) {
+                    methods[0] = .{ .name = "join", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
+                    methods[1] = .{ .name = "detach", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
+                } else {
+                    methods[0] = .{ .name = "clone", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
+                    methods[1] = .{ .name = "get", .type = .{ .Function = .{ .params = empty_params, .return_type = inner_ptr, .required_params = 0 } } };
+                }
+                try self.allocated_field_slices.append(self.allocator, methods);
+
+                const owned_base = try self.ownString(base_name);
+                return Type{ .Struct = .{
+                    .name = owned_base,
+                    .fields = &.{},
+                    .methods = methods,
+                } };
+            }
+
             return Type.Unknown;
         }
 

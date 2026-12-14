@@ -216,6 +216,18 @@ pub const TraitSystem = struct {
             .auto_derive = true,
             .marker_trait = false,
         });
+
+        try self.builtin_traits.put("Send", .{
+            .name = "Send",
+            .auto_derive = true,
+            .marker_trait = true,
+        });
+
+        try self.builtin_traits.put("Sync", .{
+            .name = "Sync",
+            .auto_derive = true,
+            .marker_trait = true,
+        });
     }
 
     /// Register a new trait definition
@@ -387,6 +399,13 @@ pub const TraitSystem = struct {
     /// Check if a type can automatically derive a builtin trait
     fn canAutoDeriveBuiltin(self: *TraitSystem, typ: types.Type, trait_name: []const u8) bool {
         _ = self;
+
+        if (std.mem.eql(u8, trait_name, "Send") or std.mem.eql(u8, trait_name, "Sync")) {
+            return switch (typ) {
+                .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128, .Float, .F32, .F64, .Bool, .String, .Void, .Never => true,
+                else => false,
+            };
+        }
 
         // Primitives can derive Copy, Debug, Eq, Ord, Hash, Default
         switch (typ) {
