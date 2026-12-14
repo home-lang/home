@@ -16322,16 +16322,17 @@ pub const Parser = struct {
                 self.function_depth -= 1;
                 if (is_async) self.async_function_depth -= 1;
             }
+            const body_start = self.peek().span.start;
             const body = try self.parseArrowBody();
             const sp: Span = .{ .start = start_tok.span.start, .end = self.hir.spanOf(body).end };
-            return try self.builder.addFnDecl(
+            return self.recordArrowBodyStart(try self.builder.addFnDecl(
                 sp,
                 hir_mod.none_node_id,
                 &.{param},
                 hir_mod.none_node_id,
                 body,
                 .{ .is_arrow = true, .is_async = is_async },
-            );
+            ), body_start);
         }
 
         // Generic arrow: `<T>(…) => …`
@@ -16616,6 +16617,7 @@ pub const Parser = struct {
             self.function_depth -= 1;
             if (is_async) self.async_function_depth -= 1;
         }
+        const body_start = if (body == hir_mod.none_node_id) self.peek().span.start else self.hir.spanOf(body).start;
         if (body == hir_mod.none_node_id) body = try self.parseArrowBody();
         if (recover_numeric_param) try self.reportNumericArrowRecoveryBodyDiagnostics(body);
         // TS parity (parserArrowFunctionExpression8/9/10/11/12): when
@@ -16635,7 +16637,7 @@ pub const Parser = struct {
             .is_arrow = true,
             .is_async = is_async,
         };
-        return try self.builder.addFnDeclGeneric(sp, hir_mod.none_node_id, type_params, params, return_type, body, flags);
+        return self.recordArrowBodyStart(try self.builder.addFnDeclGeneric(sp, hir_mod.none_node_id, type_params, params, return_type, body, flags), body_start);
     }
 
     fn parenArrowStartsWithExpressionOnlyToken(self: *Parser, open_paren_idx: u32) bool {
@@ -16813,6 +16815,7 @@ pub const Parser = struct {
             self.function_depth -= 1;
             if (is_async) self.async_function_depth -= 1;
         }
+        const body_start = self.peek().span.start;
         const body = try self.parseArrowBody();
         const close = self.peek();
         try self.reportCodeAtWithMatchedPair(
@@ -16826,14 +16829,14 @@ pub const Parser = struct {
         );
         const sp: Span = .{ .start = start_tok.span.start, .end = self.hir.spanOf(body).end };
         _ = type_params;
-        return try self.builder.addFnDecl(
+        return self.recordArrowBodyStart(try self.builder.addFnDecl(
             sp,
             hir_mod.none_node_id,
             params,
             hir_mod.none_node_id,
             body,
             .{ .is_arrow = true, .is_async = is_async },
-        );
+        ), body_start);
     }
 
     /// Speculative: cursor points at `<` after a callee. Walk
@@ -18725,6 +18728,11 @@ pub const Parser = struct {
         if (at.kind != .eof or self.diagnostics.items.len == 0) return false;
         const last = self.diagnostics.items[self.diagnostics.items.len - 1];
         return last.code == 1005 and std.mem.eql(u8, last.message, "'>' expected.");
+    }
+
+    fn recordArrowBodyStart(self: *Parser, node: NodeId, start: u32) NodeId {
+        self.hir.fn_decl_payloads.items[self.hir.payloads.items[node]].body_start = start;
+        return node;
     }
 
     fn parseArrowBody(self: *Parser) ParseError!NodeId {

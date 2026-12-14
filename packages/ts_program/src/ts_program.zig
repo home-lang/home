@@ -26458,3 +26458,253 @@ test "Program: ambient module global augmentation retains direct lexical ownersh
         }
     }
 }
+
+test "Program: optional callback return diagnostics retain call ownership" {
+    const Expected = struct { code: u32, pos: u32 };
+    const globals_source = "interface Array<T>{} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{}\ninterface Promise<T>{}\n";
+    const cases = [_]struct { source: []const u8, expected: []const Expected, strict_null_checks: bool = true }{
+        .{ .source = "declare function visit(cb:(a:{id:number},b:{id:number})=>number):void;visit((a,b)=>\"bad\");", .expected = &.{.{ .code = 2322, .pos = 83 }} },
+        .{ .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b)=>\"bad\");", .expected = &.{.{ .code = 2345, .pos = 78 }} },
+        .{ .source = "declare function visit(cb: ((a:{id:number},b:{id:number})=>number)|undefined):void;visit((a,b)=>\"bad\");", .expected = &.{.{ .code = 2345, .pos = 89 }} },
+        .{ .source = "declare const rows:{order(cb?:(a:{id:number},b:{id:number})=>number):void};rows.order((a,b)=>\"bad\");", .expected = &.{.{ .code = 2345, .pos = 86 }} },
+        .{ .source = "interface Array<T>{order(cb?:(a:T,b:T)=>number):T[]}declare const rows:{id:number}[];rows.order((a,b)=>\"bad\");", .expected = &.{.{ .code = 2345, .pos = 96 }} },
+        .{ .source = "interface Array<T>{order(cb:(a:T,b:T)=>number):T[]}declare const rows:{id:number}[];rows.order((a,b)=>\"bad\");", .expected = &.{.{ .code = 2322, .pos = 102 }} },
+        .{ .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b)=>a.id-b.id);", .expected = &.{} },
+        .{ .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b)=>{return \"bad\";});", .expected = &.{.{ .code = 2345, .pos = 78 }} },
+        .{ .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b)=>{const bad:string=a.id;return 1;});", .expected = &.{.{ .code = 2322, .pos = 92 }} },
+        .{ .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b)=>a.missing?\"bad\":\"bad\");", .expected = &.{ .{ .code = 2345, .pos = 78 }, .{ .code = 2339, .pos = 87 } } },
+        .{ .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b):number=>\"bad\");", .expected = &.{.{ .code = 2322, .pos = 92 }} },
+        .{ .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b)=>\"bad\");", .expected = &.{.{ .code = 2322, .pos = 85 }}, .strict_null_checks = false },
+        .{ .source = "declare function visit(cb: ((a:{id:number},b:{id:number})=>number)|null):void;visit((a,b)=>\"bad\");", .expected = &.{.{ .code = 2345, .pos = 84 }} },
+        .{ .source = "type Callback<T>=((value:T)=>number)|undefined;declare function visit(cb:Callback<{id:number}>):void;visit(value=>\"bad\");", .expected = &.{.{ .code = 2345, .pos = 107 }} },
+        .{ .source = "declare function visit(cb?:()=>number):void;visit(()=>\"bad\");", .expected = &.{.{ .code = 2345, .pos = 50 }} },
+        .{ .source = "declare function visit(cb:()=>number):void;visit(()=>\"bad\");", .expected = &.{.{ .code = 2322, .pos = 53 }} },
+        .{ .source = "declare function visit(cb?:()=>number):void;visit(()=>{return \"bad\";});", .expected = &.{.{ .code = 2345, .pos = 50 }} },
+    };
+    for (cases) |case| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        _ = try p.add("/globals.d.ts", globals_source);
+        const app = try p.add("/main.ts", case.source);
+        var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true, .skip_lib_check = true };
+        if (!case.strict_null_checks) {
+            options.strict_flags = .{
+                .no_implicit_any = true,
+                .strict_null_checks = false,
+                .strict_function_types = true,
+                .strict_bind_call_apply = true,
+                .strict_property_initialization = true,
+                .no_implicit_this = true,
+                .always_strict = true,
+                .use_unknown_in_catch_variables = true,
+            };
+        }
+        ts_driver.applyTargetOption(&options, .esnext);
+        try p.compileAll(options);
+        const c = p.fileById(app).compilation.?;
+        errdefer std.debug.print("callback ownership: {s}\n", .{case.source});
+        try T.expectEqual(case.expected.len, c.diagnostics.items.len);
+        for (case.expected, c.diagnostics.items) |expected, diagnostic| {
+            try T.expectEqual(expected.code, diagnostic.code);
+            try T.expectEqual(expected.pos, diagnostic.pos);
+        }
+    }
+}
+
+test "Program: contextual callback signatures preserve provenance and widening in TS2345 (#986)" {
+    const globals_source = "interface Array<T>{} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{}\n";
+    const Case = struct {
+        source: []const u8,
+        must_contain: []const []const u8,
+        must_not_contain: []const []const u8 = &.{},
+    };
+    const cases = [_]Case{
+        .{
+            .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b)=>\"bad\");",
+            .must_contain = &.{ "a: { id: number; }", "b: { id: number; }", "=> string" },
+            .must_not_contain = &.{"a: any"},
+        },
+        .{
+            .source = "declare function visit(cb: ((a:{id:number})=>number)|null):void;visit(a=>\"bad\");",
+            .must_contain = &.{ "a: { id: number; }", "=> string" },
+            .must_not_contain = &.{"a: any"},
+        },
+        .{
+            .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a:string,b)=>\"bad\");",
+            .must_contain = &.{ "a: string", "b: { id: number; }" },
+            .must_not_contain = &.{"b: any"},
+        },
+        .{
+            .source = "declare function visit(cb?: (a:{id:number},b:{id:number})=>number):void;visit((a,b)=>a.id>0?\"bad\":\"bad\");",
+            .must_contain = &.{ "a: { id: number; }", "=> string" },
+            .must_not_contain = &.{"=> \"bad\""},
+        },
+    };
+    for (cases) |case| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        _ = try p.add("/globals.d.ts", globals_source);
+        const app = try p.add("/main.ts", case.source);
+        var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true, .skip_lib_check = true };
+        ts_driver.applyTargetOption(&options, .esnext);
+        try p.compileAll(options);
+        const c = p.fileById(app).compilation.?;
+        try T.expectEqual(@as(usize, 1), c.diagnostics.items.len);
+        try T.expectEqual(@as(u32, 2345), c.diagnostics.items[0].code);
+        const msg = c.diagnostics.items[0].message;
+        errdefer std.debug.print("TS2345 message: {s}\n", .{msg});
+        for (case.must_contain) |needle| try T.expect(std.mem.indexOf(u8, msg, needle) != null);
+        for (case.must_not_contain) |needle| try T.expect(std.mem.indexOf(u8, msg, needle) == null);
+    }
+}
+
+test "Program: callable targets elaborate arrow return mismatches" {
+    const Expected = struct { code: u32, pos: u32, message: ?[]const u8 = null };
+    const globals_source = "interface Array<T>{} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{}\ninterface Promise<T>{}\n";
+    const cases = [_]struct { source: []const u8, expected: []const Expected }{
+        .{ .source = "type Choice=((value:{id:number})=>number)|((value:{id:number})=>string);declare function select(cb:Choice):void;select(value=>false);", .expected = &.{.{ .code = 2322, .pos = 126, .message = "Type 'boolean' is not assignable to type 'string | number'." }} },
+        .{ .source = "type Choice=((value:{id:number})=>number)|((value:{label:string})=>string);declare function select(cb:Choice):void;select(value=>false);", .expected = &.{ .{ .code = 7006, .pos = 122, .message = "Parameter 'value' implicitly has an 'any' type." }, .{ .code = 2322, .pos = 129, .message = "Type 'boolean' is not assignable to type 'string | number'." } } },
+        .{ .source = "type Choice=((value:{id:number})=>number)|((value:{id:number})=>string);declare function select(cb:Choice):void;select(value=>{return false;});", .expected = &.{.{ .code = 2345, .pos = 119 }} },
+        .{ .source = "type Choice=((value:{id:number})=>number)|((value:{id:number})=>string);declare function select(cb:Choice):void;select((value:{id:number})=>false);", .expected = &.{.{ .code = 2345, .pos = 119 }} },
+        .{ .source = "declare function visit(cb?: (value:{id:number})=>number):void;visit(value=>\"bad\");", .expected = &.{.{ .code = 2345, .pos = 68 }} },
+        .{ .source = "declare function visit(cb:(a:{id:number},b:{id:number})=>number):void;visit((a,b):string=>\"bad\");", .expected = &.{.{ .code = 2322, .pos = 90, .message = "Type 'string' is not assignable to type 'number'." }} },
+        .{ .source = "declare function visit(cb:(a:{id:number},b:{id:number})=>number):void;visit((a,b)=>{return \"bad\";});", .expected = &.{.{ .code = 2345, .pos = 76 }} },
+        .{ .source = "type Choice=((value:{id:number})=>number)|{tag:string};declare function select(cb:Choice):void;select(value=>false);", .expected = &.{.{ .code = 2345, .pos = 102 }} },
+        .{ .source = "type Choice=((value:{id:number})=>number)|((value:{id:number})=>string);declare function select(cb:Choice):void;select(value=>\"text\");", .expected = &.{} },
+        .{ .source = "type Choice=((value:{id:number})=>number)|((value:{id:number})=>string);declare function select(cb:Choice):void;select(value=>value.id?1:\"text\");", .expected = &.{.{ .code = 2345, .pos = 119 }} },
+        .{ .source = "type Choice=((value:number)=>{id:number})|((value:number)=>{label:string});declare function select(cb:Choice):void;select(value=>({id:\"bad\"}));", .expected = &.{.{ .code = 2322, .pos = 131, .message = "Type 'string' is not assignable to type 'number'." }} },
+        .{ .source = "type Choice=((value:{id:number})=>number)|((value:{id:number})=>string);declare function select(cb:Choice):void;select(value=>value.id?false:true);", .expected = &.{.{ .code = 2322, .pos = 126, .message = "Type 'boolean' is not assignable to type 'string | number'." }} },
+        .{ .source = "type Choice=((value:number)=>{id:number})|((value:number)=>{id:string});declare function select(cb:Choice):void;select(value=>({id:false}));", .expected = &.{.{ .code = 2322, .pos = 128, .message = "Type 'boolean' is not assignable to type 'string | number'." }} },
+        .{ .source = "type Choice=((value:number)=>{kind:\"left\",id:number})|((value:number)=>{kind:\"right\",id:string});declare function select(cb:Choice):void;select(value=>({kind:\"left\",id:false}));", .expected = &.{.{ .code = 2322, .pos = 165, .message = "Type 'boolean' is not assignable to type 'string | number'." }} },
+        .{ .source = "type Choice=((value:number)=>{id:number,label:number})|((value:number)=>{label:string,other:number});declare function select(cb:Choice):void;select(value=>({label:false,id:\"bad\"}));", .expected = &.{ .{ .code = 2322, .pos = 157, .message = "Type 'boolean' is not assignable to type 'string | number'." }, .{ .code = 2322, .pos = 169, .message = "Type 'string' is not assignable to type 'number'." } } },
+        .{ .source = "type Choice=((value:number)=>{box:{id:number}})|((value:number)=>{box:{id:string}});declare function select(cb:Choice):void;select(value=>({box:{id:false}}));", .expected = &.{.{ .code = 2322, .pos = 145, .message = "Type 'boolean' is not assignable to type 'string | number'." }} },
+        .{ .source = "type Choice=((value:number)=>{id:number})|((value:number)=>{label:string});declare function select(cb:Choice):void;select(value=>({other:false}));", .expected = &.{.{ .code = 2322, .pos = 129, .message = "Type '{ other: boolean; }' is not assignable to type '{ id: number; } | { label: string; }'." }} },
+        .{ .source = "declare function visit(cb:(value:number)=>{id:number,label:string}):void;visit(value=>({id:1}));", .expected = &.{.{ .code = 2741, .pos = 86, .message = "Property 'label' is missing in type '{ id: number; }' but required in type '{ id: number; label: string; }'." }} },
+        .{ .source = "declare function visit(cb:()=>number):void;visit(():string=>1);", .expected = &.{ .{ .code = 2322, .pos = 60, .message = "Type 'number' is not assignable to type 'string'." }, .{ .code = 2322, .pos = 60, .message = "Type 'string' is not assignable to type 'number'." } } },
+        .{ .source = "type Choice=((value:number)=>number)|((value:number)=>string);declare function select(cb:Choice):void;select(value=>({id:((bad:string)=>false)(value)}));", .expected = &.{ .{ .code = 2322, .pos = 116, .message = "Type '{ id: boolean; }' is not assignable to type 'string | number'." }, .{ .code = 2345, .pos = 143 } } },
+        .{ .source = "type Choice=((value:number)=>{id:number})|((value:number)=>{label:string});declare function select(cb:Choice):void;select(value=> /*before*/ ( /*inside*/ ({other:false})));", .expected = &.{.{ .code = 2322, .pos = 141, .message = "Type '{ other: boolean; }' is not assignable to type '{ id: number; } | { label: string; }'." }} },
+        .{ .source = "type Choice=((value:number)=>{id:number})|((value:number)=>{label:string});declare function select(cb:Choice):void;select((value)=>({other:false}));", .expected = &.{.{ .code = 2322, .pos = 131, .message = "Type '{ other: boolean; }' is not assignable to type '{ id: number; } | { label: string; }'." }} },
+        .{ .source = "type Choice=((value:number)=>{id:number})|((value:number)=>{label:string});declare function select(cb:Choice):void;select(<T>(value:T)=>({other:false}));", .expected = &.{.{ .code = 2345, .pos = 122 }} },
+        .{ .source = "declare function visit(cb:()=>number):void;visit(()=>(\"bad\"));", .expected = &.{.{ .code = 2322, .pos = 53, .message = "Type 'string' is not assignable to type 'number'." }} },
+        .{ .source = "declare let result:number;declare function visit(cb:()=>boolean):void;visit(()=>result=\"bad\");", .expected = &.{ .{ .code = 2322, .pos = 80, .message = "Type 'string' is not assignable to type 'number'." }, .{ .code = 2322, .pos = 80, .message = "Type 'string' is not assignable to type 'boolean'." } } },
+        .{ .source = "function foo(f: (x: string) => string) { return f(\"\"); }\nvar g = (x: string) => x + \"blah\";\nvar x = () => g;\nfoo(g);\nfoo(() => g);\nfoo(x);\n", .expected = &.{ .{ .code = 2345, .pos = 121 }, .{ .code = 2345, .pos = 135 } } },
+    };
+    for (cases) |case| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        _ = try p.add("/globals.d.ts", globals_source);
+        const app = try p.add("/main.ts", case.source);
+        var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true, .skip_lib_check = true };
+        ts_driver.applyTargetOption(&options, .esnext);
+        try p.compileAll(options);
+        const c = p.fileById(app).compilation.?;
+        errdefer {
+            std.debug.print("arrow elaboration: {s}\n", .{case.source});
+            for (c.diagnostics.items) |diagnostic| std.debug.print("TS{d} at {d}: {s}\n", .{ diagnostic.code, diagnostic.pos, diagnostic.message });
+        }
+        try T.expectEqual(case.expected.len, c.diagnostics.items.len);
+        for (case.expected, c.diagnostics.items) |expected, diagnostic| {
+            try T.expectEqual(expected.code, diagnostic.code);
+            try T.expectEqual(expected.pos, diagnostic.pos);
+            if (expected.message) |message| try T.expectEqualStrings(message, diagnostic.message);
+        }
+    }
+}
+
+test "Program: arrow return elaboration retains source declaration ownership" {
+    const Expected = struct { code: u32, pos: u32, message: ?[]const u8 = null, span_len: ?u32 = null };
+    const globals_source = "interface Array<T>{length:number;[index:number]:T;} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{}\ninterface Promise<T>{}\n";
+    const cases = [_]struct { source: []const u8, expected: []const Expected }{
+        .{ .source = "declare let result:number;declare function visit(cb:()=>number):void;visit(()=>result=\"bad\");\n", .expected = &.{ .{ .code = 2322, .pos = 79, .span_len = 6, .message = "Type 'string' is not assignable to type 'number'." }, .{ .code = 2322, .pos = 79, .span_len = 12, .message = "Type 'string' is not assignable to type 'number'." } } },
+        .{ .source = "declare function visit(cb:()=>{a:number}):void;visit(():{a:string}=>({a:1}));\n", .expected = &.{ .{ .code = 2322, .pos = 70, .message = "Type 'number' is not assignable to type 'string'." }, .{ .code = 2322, .pos = 70, .message = "Type 'string' is not assignable to type 'number'." } } },
+        .{ .source = "declare function visit(cb:()=>{a:number,b:number}):void;visit(():{a:string,b:boolean}=>({a:1,b:false}));\n", .expected = &.{ .{ .code = 2322, .pos = 89, .message = "Type 'number' is not assignable to type 'string'." }, .{ .code = 2322, .pos = 89, .message = "Type 'string' is not assignable to type 'number'." }, .{ .code = 2322, .pos = 93, .message = "Type 'boolean' is not assignable to type 'number'." } } },
+        .{ .source = "declare function visit(cb:()=>{a:number[]}):void;visit(():{a:string[]}=>({a:[false]}));\n", .expected = &.{ .{ .code = 2322, .pos = 77, .message = "Type 'boolean' is not assignable to type 'number'." }, .{ .code = 2322, .pos = 77, .message = "Type 'boolean' is not assignable to type 'string'." } } },
+        .{ .source = "declare function visit(cb:()=>{a:number[]}):void;visit(():{a:string[]}=>({a:[1]}));\n", .expected = &.{ .{ .code = 2322, .pos = 74, .message = "Type 'string[]' is not assignable to type 'number[]'." }, .{ .code = 2322, .pos = 77, .message = "Type 'number' is not assignable to type 'string'." } } },
+    };
+    for (cases) |case| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        _ = try p.add("/globals.d.ts", globals_source);
+        const app = try p.add("/main.ts", case.source);
+        var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true, .skip_lib_check = true };
+        ts_driver.applyTargetOption(&options, .esnext);
+        try p.compileAll(options);
+        const c = p.fileById(app).compilation.?;
+        errdefer {
+            std.debug.print("arrow elaboration: {s}\n", .{case.source});
+            for (c.diagnostics.items) |diagnostic| std.debug.print("TS{d} at {d}: {s}\n", .{ diagnostic.code, diagnostic.pos, diagnostic.message });
+        }
+        try T.expectEqual(case.expected.len, c.diagnostics.items.len);
+        for (case.expected, c.diagnostics.items) |expected, diagnostic| {
+            try T.expectEqual(expected.code, diagnostic.code);
+            try T.expectEqual(expected.pos, diagnostic.pos);
+            if (expected.message) |message| try T.expectEqualStrings(message, diagnostic.message);
+            if (expected.span_len) |span_len| try T.expectEqual(span_len, diagnostic.span_len);
+        }
+    }
+}
+
+test "Program: deferred conditional callback targets own return mismatches" {
+    const Expected = struct { code: u32, pos: u32, message: ?[]const u8 = null };
+    const globals_source = "interface Array<T>{} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{} interface Promise<T>{} interface PromiseConstructor{} interface SymbolConstructor{}";
+    // Native TypeScript 7.0.2 and 5.7.3 agree on these codes and byte anchors.
+    const cases = [_]struct { source: []const u8, expected: []const Expected }{
+        .{ .source = "type C<T>=((x:number)=>number)&(T extends string?{a?:1}:{b?:1}); declare function take<T>(c:C<T>):void; function test<T>(){take<T>(x=>false);}", .expected = &.{.{ .code = 2345, .pos = 131 }} },
+        .{ .source = "declare function take(c:((x:number)=>number)&{a?:1}):void; take(x=>false);", .expected = &.{.{ .code = 2322, .pos = 67, .message = "Type 'boolean' is not assignable to type 'number'." }} },
+        .{ .source = "type C<T>=((x:number)=>number)&{a?:T}; declare function take<T>(c:C<T>):void; function test<T>(){take<T>(x=>false);}", .expected = &.{.{ .code = 2322, .pos = 108, .message = "Type 'boolean' is not assignable to type 'number'." }} },
+        .{ .source = "type C<T>=(()=>number)&(T extends string?{a?:1}:{b?:1}); declare function take<T>(c:C<T>):void; function test<T>(){take<T>(()=>false);}", .expected = &.{.{ .code = 2345, .pos = 123 }} },
+        .{ .source = "type C<T>=((x:number)=>number)&(T extends string?{a?:1}:{b?:1}); declare function take<T>(c:C<T>):void; take<string>(x=>false);", .expected = &.{.{ .code = 2322, .pos = 120, .message = "Type 'boolean' is not assignable to type 'number'." }} },
+        .{ .source = "type C<T>=T extends string?(x:number)=>number:(x:number)=>number; declare function take<T>(c:C<T>):void; function test<T>(){take<T>(x=>false);}", .expected = &.{.{ .code = 2345, .pos = 132 }} },
+        .{ .source = "type C<T>=((x:number)=>number)&(T extends string?{a?:1}:{b?:1}); declare function take<T>(c:C<T>):void; function test<T>(){take<T>(x=>1);}", .expected = &.{} },
+        .{ .source = "type C<T>=((x:number)=>number)&(T extends string?{a?:1}:{b?:1}); declare function take<T>(c:C<T>):void; function test<T>(){take<T>(x=>x.missing);}", .expected = &.{.{ .code = 2339, .pos = 136, .message = "Property 'missing' does not exist on type 'number'." }} },
+        .{ .source = "type C<T>=((x:number)=>number)&(T extends string?{a?:1}:{b?:1}); declare function take<T>(c:C<T>):void; declare let result:number; function test<T>(){take<T>(x=>result=\"bad\");}", .expected = &.{ .{ .code = 2345, .pos = 158 }, .{ .code = 2322, .pos = 161, .message = "Type 'string' is not assignable to type 'number'." } } },
+        .{ .source = "type C<T>=(()=>number)&(T extends string?{a?:1}:{b?:1}); declare function take<T>(c:C<T>):void; declare let result:number; function test<T>(){take<T>(()=>result=\"bad\");}", .expected = &.{ .{ .code = 2345, .pos = 150 }, .{ .code = 2322, .pos = 154, .message = "Type 'string' is not assignable to type 'number'." } } },
+        .{ .source = "type C<T>=((x:number)=>number)&(T extends string?{a?:1}:{b?:1}); declare function take<T>(c:C<T>):void; declare let result:number; function test<T>(){take<T>((x:number)=>result=\"bad\");}", .expected = &.{ .{ .code = 2345, .pos = 158 }, .{ .code = 2322, .pos = 170, .message = "Type 'string' is not assignable to type 'number'." } } },
+        .{ .source = "type C<T> = (((T extends string ? {a?: 1} : {b?: 1}) | {c?: 1}) & ((x: number) => number)); declare function take<T>(cb: C<T>): void; function test<T>() { take<T>(x => false); }", .expected = &.{.{ .code = 2322, .pos = 168, .message = "Type 'boolean' is not assignable to type 'number'." }} },
+        .{ .source = "type C<T> = (T extends string ? any : (x: number) => number) | ((x: string) => number); declare function take<T>(cb: C<T>): void; function test<T>() { take<T>(x => x.missing); }", .expected = &.{.{ .code = 7006, .pos = 159, .message = "Parameter 'x' implicitly has an 'any' type." }} },
+        .{ .source = "declare function take(cb:()=>number):void; take(()=>(\"bad\" satisfies string));", .expected = &.{.{ .code = 2322, .pos = 52, .message = "Type 'string' is not assignable to type 'number'." }} },
+        .{ .source = "type C<T>=T extends string?any:(x:number)=>number; declare function take<T>(c:C<T>):void; function test<T>(){take<T>(x=>x.missing);}", .expected = &.{.{ .code = 2339, .pos = 122, .message = "Property 'missing' does not exist on type 'number'." }} },
+        .{ .source = "type C<T>=T extends string?(x:number)=>number:any; declare function take<T>(c:C<T>):void; function test<T>(){take<T>(x=>x.missing);}", .expected = &.{.{ .code = 2339, .pos = 122, .message = "Property 'missing' does not exist on type 'number'." }} },
+        .{ .source = "type C<T>=T extends string?(x:number)=>number:(x:string)=>number; declare function take<T>(c:C<T>):void; function test<T>(){take<T>(x=>false);}", .expected = &.{ .{ .code = 7006, .pos = 132, .message = "Parameter 'x' implicitly has an 'any' type." }, .{ .code = 2345, .pos = 132 } } },
+    };
+    for (cases) |case| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        _ = try p.add("/globals.d.ts", globals_source);
+        const app = try p.add("/main.ts", case.source);
+        var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true, .skip_lib_check = true };
+        ts_driver.applyTargetOption(&options, .esnext);
+        try p.compileAll(options);
+        const c = p.fileById(app).compilation.?;
+        errdefer {
+            std.debug.print("conditional callback: {s}\n", .{case.source});
+            for (c.diagnostics.items) |diagnostic| std.debug.print("TS{d} at {d}: {s}\n", .{ diagnostic.code, diagnostic.pos, diagnostic.message });
+        }
+        try T.expectEqual(case.expected.len, c.diagnostics.items.len);
+        for (case.expected, c.diagnostics.items) |expected, diagnostic| {
+            try T.expectEqual(expected.code, diagnostic.code);
+            try T.expectEqual(expected.pos, diagnostic.pos);
+            if (expected.message) |message| try T.expectEqualStrings(message, diagnostic.message);
+        }
+    }
+}

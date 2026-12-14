@@ -2644,7 +2644,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         // them when `include_suggestions` set the corresponding flag.
         const is_suggestion = d.category == .suggestion;
         if (is_suggestion and !options.include_suggestions) continue;
-        const diag_span_len = diagnosticSpanLen(&c.hir, d.node, diag_pos, d.code);
+        const diag_span_len = diagnosticSpanLen(&c.hir, d.node, diag_pos, d.code, d.return_relation_owner != hir_mod.none_node_id);
 
         // TS2300 (parser) vs TS2451 (checker) coalesce: tsc emits ONLY
         // TS2451 for `let`/`const` destructuring duplicate-binding
@@ -2750,9 +2750,11 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     c.check_state = .checked;
 }
 
-fn diagnosticSpanLen(hir: *const Hir, node: NodeId, pos: u32, code: u32) u32 {
+fn diagnosticSpanLen(hir: *const Hir, node: NodeId, pos: u32, code: u32, is_return_relation: bool) u32 {
     if (node == hir_mod.none_node_id) return 0;
-    if (code == ts_checker.check.TsCodes.type_not_assignable and hir.kindOf(node) == .assignment) {
+    // Assignment errors own the left-hand side. A return relation against
+    // that assignment owns the complete returned expression instead.
+    if (!is_return_relation and code == ts_checker.check.TsCodes.type_not_assignable and hir.kindOf(node) == .assignment) {
         const target = hir_mod.assignmentOf(hir, node).target;
         const target_span = hir.spanOf(target);
         if (pos == target_span.start and target_span.end > target_span.start) {
@@ -2896,7 +2898,10 @@ fn sortDiagnosticsBySourceOrder(diags: []Diagnostic) void {
             if (a.span_len != 0 and b.span_len != 0 and a.span_len != b.span_len) {
                 return a.span_len < b.span_len;
             }
-            return a.code < b.code;
+            if (a.code != b.code) return a.code < b.code;
+            // Equal-span diagnostics must not inherit the order in which
+            // contextual and declared return relations happened to run.
+            return std.mem.order(u8, a.message, b.message) == .lt;
         }
     }.lt;
     std.mem.sort(Diagnostic, diags, {}, lessThan);

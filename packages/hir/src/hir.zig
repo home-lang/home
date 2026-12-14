@@ -535,6 +535,8 @@ pub const FnDeclPayload = struct {
     return_type: NodeId,
     /// Body block, or `none_node_id` for ambient declarations.
     body: NodeId,
+    /// Authored arrow body token, before expression parentheses are erased.
+    body_start: ?u32 = null,
     flags: FnFlags,
 };
 

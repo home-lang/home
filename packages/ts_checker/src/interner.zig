@@ -1651,7 +1651,9 @@ pub const Interner = struct {
 
     pub fn conditionalPayloadOrNull(self: *const Interner, id: TypeId) ?types.ConditionalPayload {
         if (id >= self.pool.typeCount()) return null;
-        if (!self.pool.flagsOf(id).is_conditional) return null;
+        const flags = self.pool.flagsOf(id);
+        // A union aggregates constituent flags but owns a union payload.
+        if (!flags.is_conditional or flags.is_union or flags.is_intersection) return null;
         const idx: usize = self.pool.payloadOf(id);
         if (idx >= self.pool.conditional_payloads.items.len) return null;
         return self.pool.conditional_payloads.items[idx];
@@ -2276,4 +2278,19 @@ test "Interner: compound object payloads never alias direct object storage" {
     }
     try T.expectEqual(Primitive.number_t, i.objectNumberIndex(left));
     try T.expectEqual(@as(usize, 1), i.objectMembers(left).len);
+}
+
+test "Interner: conditional metadata lookup rejects aggregate union flags" {
+    var i = try Interner.init(T.allocator);
+    defer i.deinit();
+    const conditional = try i.internConditional(Primitive.string_t, Primitive.string_t, Primitive.number_t, Primitive.boolean_t);
+    const union_t = try i.internUnion(&.{ conditional, Primitive.undefined_t });
+    const intersection = try i.internIntersection(&.{ conditional, Primitive.object_t });
+    // The union's payload index is valid in both tables, so bounds checks
+    // alone cannot establish which table owns this payload.
+    try T.expect(i.pool.payloadOf(union_t) < i.pool.conditional_payloads.items.len);
+    try T.expect(i.pool.flagsOf(union_t).is_conditional);
+    try T.expect(i.conditionalPayloadOrNull(conditional) != null);
+    try T.expect(i.conditionalPayloadOrNull(union_t) == null);
+    try T.expect(i.conditionalPayloadOrNull(intersection) == null);
 }

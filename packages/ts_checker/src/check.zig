@@ -135,6 +135,9 @@ pub const RelatedInfo = struct {
 
 pub const Diagnostic = struct {
     node: NodeId,
+    /// Function whose return relation produced this report. An assignment
+    /// inside that body can independently fail at the same node and position.
+    return_relation_owner: NodeId = hir_mod.none_node_id,
     /// Optional absolute source byte offset for diagnostics that
     /// belong to trivia rather than an HIR node, such as an unused
     /// `// @ts-expect-error` directive.
@@ -21675,7 +21678,7 @@ pub const Checker = struct {
                 // return incompatibilities are owned by overload resolution
                 // (TS2345 at the argument), not by an eager TS2322 inside the
                 // callback body.
-                const candidate_sig = if (self.functionContextReturnDiagnosticOwnedByOuterExpression(node))
+                const candidate_sig = if (try self.functionContextReturnDiagnosticOwnedByOuterExpression(node))
                     null
                 else
                     self.contextualReturnSignatureForFunction(node);
@@ -21760,7 +21763,14 @@ pub const Checker = struct {
                     !(try self.literalExpressionAssignableToTarget(f.body, declared)) and
                     !(try self.checkerAssignableTo(body_expr_t, declared)))
                 {
-                    try self.reportTypeNotAssignable(f.body, body_expr_t, declared, "Type is not assignable to function return type.");
+                    if (!try self.tryReportObjectLiteralReturnMismatch(f.body, body_expr_t, declared, .{ .owner = node, .expression_source = true })) {
+                        const before_return = self.diagnostics.items.len;
+                        try self.reportTypeNotAssignable(f.body, body_expr_t, declared, "Type is not assignable to function return type.");
+                        for (self.diagnostics.items[before_return..]) |*diagnostic| {
+                            diagnostic.return_relation_owner = node;
+                            if (f.flags.is_arrow) diagnostic.pos = f.body_start;
+                        }
+                    }
                     if (self.current_function_return_sig) |sig| {
                         try self.attachExpectedTypeFromSignatureReturnRelated(sig);
                     }
@@ -21800,7 +21810,7 @@ pub const Checker = struct {
             !self.current_function_return_from_jsdoc and
             (!has_contextual_return_value_body or f.flags.is_generator or
                 jsdoc_owner_checks_signature or
-                self.functionContextReturnDiagnosticOwnedByOuterExpression(node)))
+                try self.functionContextReturnDiagnosticOwnedByOuterExpression(node)))
         {
             if (f.flags.is_generator) {
                 const gen_t = try self.inferredGeneratorTypeForFunction(node, f, true);
@@ -32685,7 +32695,7 @@ pub const Checker = struct {
         return if (self.typeIsBuiltinFunctionObject(apparent_t)) null else apparent_t;
     }
 
-    fn functionContextReturnDiagnosticOwnedByOuterExpression(self: *Checker, fn_node: NodeId) bool {
+    fn functionContextReturnDiagnosticOwnedByOuterExpression(self: *Checker, fn_node: NodeId) CheckError!bool {
         var child = fn_node;
         var parent = self.hir.parentOf(child);
         while (parent != hir_mod.none_node_id) {
@@ -32714,6 +32724,12 @@ pub const Checker = struct {
                             const function = hir_mod.fnDeclOf(self.hir, fn_node);
                             if (function.body != hir_mod.none_node_id and
                                 self.hir.kindOf(function.body) == .block_stmt) return true;
+                            // A union callback target is checked as a complete
+                            // argument, retaining the callback's inferred return.
+                            if (self.contextualTargetTypeForExpression(child)) |target_t| {
+                                if (try self.contextualTargetIsUnion(target_t)) return true;
+                                if (self.typeIsOrIntersectsDeferredConditional(target_t)) return true;
+                            }
                             return self.contextualCallOwnsReturnDiagnostic(parent);
                         }
                     }
@@ -32748,6 +32764,15 @@ pub const Checker = struct {
             saw_signature = true;
         }
         return false;
+    }
+
+    fn contextualTargetIsUnion(self: *Checker, target_t: TypeId) CheckError!bool {
+        const effective_target = if (self.strict_flags.strict_null_checks)
+            target_t
+        else
+            try self.subtractNullUndefined(target_t);
+        return effective_target < self.interner.pool.typeCount() and
+            self.interner.pool.flagsOf(effective_target).is_union;
     }
 
     fn contextualCallOwnsReturnDiagnostic(self: *Checker, call_node: NodeId) bool {
@@ -34405,7 +34430,7 @@ pub const Checker = struct {
         return self.typeIsAnyLike(prop_t) or self.firstSignatureType(prop_t) != null;
     }
 
-    fn parameterHasContextualType(self: *Checker, fn_node: NodeId, param_node: NodeId) bool {
+    fn parameterHasContextualType(self: *Checker, fn_node: NodeId, param_node: NodeId) CheckError!bool {
         if (self.functionIsAccessorSetter(fn_node)) return true;
         if (self.checkJsPrototypeObjectLiteralAssignmentOwnerNameForFunction(fn_node) != null) return false;
         var cur = self.hir.parentOf(fn_node);
@@ -34429,38 +34454,38 @@ pub const Checker = struct {
                     if (self.callHasDirectFunctionCallee(cur)) return false;
                     if (self.callCalleeRootHasInvalidContextualType(c.callee)) return false;
                     const target_t = self.contextualTargetTypeForFunction(fn_node) orelse return false;
-                    return self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t) != null;
+                    return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                 },
                 .var_decl, .let_decl, .const_decl => {
                     const v = hir_mod.varDeclOf(self.hir, cur);
                     if (v.init != prev) return false;
                     if (contextual_member_name) |member_name| {
                         if (self.hir.kindOf(prev) == .object_literal) {
-                            if ((self.jsDocSatisfiesTypeForExpression(prev) catch null)) |target_t| {
-                                const member_t = (self.contextualObjectLiteralMemberTarget(target_t, member_name) catch null) orelse return false;
-                                return self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t) != null;
+                            if ((try self.jsDocSatisfiesTypeForExpression(prev))) |target_t| {
+                                const member_t = (try self.contextualObjectLiteralMemberTarget(target_t, member_name)) orelse return false;
+                                return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t)) != null;
                             }
                         }
                     }
                     if (v.type_annotation != hir_mod.none_node_id) {
                         const target_t = self.hir.typeOf(cur);
-                        if ((self.contextualArrayLiteralFunctionElementTarget(fn_node, v.init) catch null)) |element_target_t| {
-                            return self.contextualParameterTypeForFunctionParam(fn_node, param_node, element_target_t) != null;
+                        if ((try self.contextualArrayLiteralFunctionElementTarget(fn_node, v.init))) |element_target_t| {
+                            return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, element_target_t)) != null;
                         }
                         if (contextual_member_name) |member_name| {
                             if (self.hir.kindOf(prev) == .array_literal) {
                                 const element_t = self.contextualArrayElementType(target_t) catch return false;
                                 if (element_t != types.Primitive.none) {
-                                    if ((self.contextualObjectLiteralMemberTarget(element_t, member_name) catch null)) |member_t| {
-                                        return self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t) != null;
+                                    if ((try self.contextualObjectLiteralMemberTarget(element_t, member_name))) |member_t| {
+                                        return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t)) != null;
                                     }
                                 }
                             }
-                            if ((self.contextualObjectLiteralMemberTarget(target_t, member_name) catch null)) |member_t| {
-                                return self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t) != null;
+                            if ((try self.contextualObjectLiteralMemberTarget(target_t, member_name))) |member_t| {
+                                return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t)) != null;
                             }
                         }
-                        return self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t) != null;
+                        return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                     }
                     // In `.js` files a leading `/** @type {T} */` on
                     // the var-decl supplies a contextual signature for
@@ -34480,13 +34505,13 @@ pub const Checker = struct {
                     if (a.value != prev or a.target == hir_mod.none_node_id) return false;
                     if (self.sourceHasCheckJsDirective() and self.assignmentTargetIsPrototypeMember(a.target)) return false;
                     const target_t = self.contextualTargetTypeForFunction(fn_node) orelse return false;
-                    return self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t) != null;
+                    return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                 },
                 .return_stmt => return self.returnedFunctionContextualParameterType(cur, fn_node, param_node) != null,
                 .arrow_fn => {
                     if (hir_mod.fnDeclOf(self.hir, cur).body != prev) return false;
                     const target_t = self.contextualTargetTypeForFunction(fn_node) orelse return false;
-                    return self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t) != null;
+                    return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                 },
                 .object_property => {
                     const op = hir_mod.objectPropertyOf(self.hir, cur);
@@ -34501,7 +34526,7 @@ pub const Checker = struct {
                     if (assertion.type_node == hir_mod.none_node_id) return false;
                     const asserted_t = self.lowererLowerWithTypeParams(assertion.type_node) catch return false;
                     if (self.typeIsAnyLike(asserted_t)) return false;
-                    return self.contextualParameterTypeForFunctionParam(fn_node, param_node, asserted_t) != null;
+                    return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, asserted_t)) != null;
                 },
                 .class_expr, .class_decl => {
                     const member_name = contextual_member_name orelse return false;
@@ -34513,8 +34538,8 @@ pub const Checker = struct {
                     const field_is_static_context = op.is_static or
                         self.classMemberSourceHasModifierBeforeKey(prev, op.key, "static");
                     if (!field_is_static_context) return false;
-                    const member_t = (self.contextualClassExpressionStaticMemberTarget(cur, member_name) catch null) orelse return false;
-                    return self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t) != null;
+                    const member_t = (try self.contextualClassExpressionStaticMemberTarget(cur, member_name)) orelse return false;
+                    return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t)) != null;
                 },
                 .satisfies_expr => return self.satisfiesProvidesContextualType(cur, fn_node),
                 .logical_op => {
@@ -34636,9 +34661,9 @@ pub const Checker = struct {
         sig: TypeId,
         param_index: usize,
         source_is_rest: bool,
-    ) ?TypeId {
+    ) CheckError!?TypeId {
         const raw = self.contextualParameterTypeForSignatureRaw(sig, param_index, source_is_rest) orelse return null;
-        if ((self.concreteIndexedContextObject(raw) catch null)) |concrete| {
+        if ((try self.concreteIndexedContextObject(raw))) |concrete| {
             // A concrete object can retain polymorphic-this members exactly;
             // do not discard its unrelated data members as receiver-dependent.
             // A standalone callable/this leaf keeps the existing deferred path.
@@ -34647,7 +34672,7 @@ pub const Checker = struct {
                 !self.objectHasCallOrConstructSignature(concrete)) return concrete;
             if (!self.containsThisTypeParameter(concrete)) return concrete;
         }
-        return self.resolveGenericType(raw) catch raw;
+        return try self.resolveGenericType(raw);
     }
 
     fn contextualParameterTypeForSignatureRaw(
@@ -34835,7 +34860,7 @@ pub const Checker = struct {
                 const index = self.functionValueParameterIndex(fn_node, param_node) orelse return null;
                 const source_is_rest = self.hir.kindOf(param_node) == .parameter and
                     hir_mod.parameterOf(self.hir, param_node).flags.is_rest;
-                if (self.contextualParameterTypeForSignature(signature, index, source_is_rest)) |parameter_t| {
+                if ((try self.contextualParameterTypeForSignature(signature, index, source_is_rest))) |parameter_t| {
                     return parameter_t;
                 }
             }
@@ -34884,16 +34909,19 @@ pub const Checker = struct {
         return if (saw_value_param) true else null;
     }
 
-    fn mergeContextualParameterType(self: *Checker, current: *TypeId, candidate: TypeId) bool {
+    fn mergeContextualParameterType(self: *Checker, current: *TypeId, candidate: TypeId) CheckError!bool {
         if (current.* == types.Primitive.none) {
             current.* = candidate;
             return true;
         }
         if (current.* == candidate) return true;
-        return self.engine.isIdenticalTo(current.*, candidate) catch false;
+        return self.engine.isIdenticalTo(current.*, candidate) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        };
     }
 
-    fn functionExceedsContextualSignatureArity(self: *Checker, fn_node: NodeId, target_t: TypeId) bool {
+    fn functionExceedsContextualSignatureArity(self: *Checker, fn_node: NodeId, target_t: TypeId) CheckError!bool {
         var required: usize = 0;
         for (hir_mod.fnParams(self.hir, fn_node)) |param| {
             if (self.hir.kindOf(param) != .parameter) {
@@ -34908,7 +34936,7 @@ pub const Checker = struct {
         }
         var sigs: std.ArrayListUnmanaged(TypeId) = .empty;
         defer sigs.deinit(self.gpa);
-        self.collectCallSignatures(target_t, &sigs) catch return false;
+        try self.collectCallSignatures(target_t, &sigs);
         if (sigs.items.len == 0) return false;
         for (sigs.items) |sig| {
             if (self.rest_signatures.contains(sig) or self.interner.signatureParams(sig).len >= required) {
@@ -34927,7 +34955,7 @@ pub const Checker = struct {
         try self.collectCallSignatures(target_t, &signatures);
         var combined: ?TypeId = null;
         for (signatures.items) |signature| {
-            if (self.functionExceedsContextualSignatureArity(fn_node, signature)) continue;
+            if (try self.functionExceedsContextualSignatureArity(fn_node, signature)) continue;
             if (combined) |previous| {
                 if (!try self.unionSignatureTypeParametersIdentical(previous, signature)) return null;
                 combined = try self.combineIntersectionSignaturePair(previous, signature);
@@ -34938,8 +34966,34 @@ pub const Checker = struct {
         return combined;
     }
 
-    fn contextualParameterTypeForFunctionParam(self: *Checker, fn_node: NodeId, param_node: NodeId, target_t: TypeId) ?TypeId {
-        if (self.functionExceedsContextualSignatureArity(fn_node, target_t)) return null;
+    fn contextualParameterApparentType(self: *Checker, target_t: TypeId) CheckError!TypeId {
+        if (self.interner.conditionalPayloadOrNull(target_t)) |conditional| {
+            // Context uses the conditional's possible branches while the
+            // enclosing relation retains the deferred conditional itself.
+            // As with the native default constraint, `any` contributes no
+            // additional context when the other branch is informative.
+            const apparent = if (conditional.true_branch == types.Primitive.any)
+                conditional.false_branch
+            else if (conditional.false_branch == types.Primitive.any)
+                conditional.true_branch
+            else
+                try self.unionOrAny(&.{ conditional.true_branch, conditional.false_branch });
+            return self.contextualParameterApparentType(apparent);
+        }
+        if (target_t >= self.interner.pool.typeCount()) return target_t;
+        const flags = self.interner.pool.flagsOf(target_t);
+        if (!flags.is_union or !flags.is_conditional) return target_t;
+        // Recursive interning can relocate the shared member pool.
+        const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(target_t));
+        defer self.gpa.free(members);
+        for (members) |*member| member.* = try self.contextualParameterApparentType(member.*);
+        return self.unionOrAny(members);
+    }
+
+    fn contextualParameterTypeForFunctionParam(self: *Checker, fn_node: NodeId, param_node: NodeId, target_t: TypeId) CheckError!?TypeId {
+        const apparent = try self.contextualParameterApparentType(target_t);
+        if (apparent != target_t) return self.contextualParameterTypeForFunctionParam(fn_node, param_node, apparent);
+        if (try self.functionExceedsContextualSignatureArity(fn_node, target_t)) return null;
         const param_index = self.functionValueParameterIndex(fn_node, param_node) orelse return null;
         const source_is_rest = self.hir.kindOf(param_node) == .parameter and
             hir_mod.parameterOf(self.hir, param_node).flags.is_rest;
@@ -34950,23 +35004,23 @@ pub const Checker = struct {
             for (self.interner.unionMembers(target_t)) |member| {
                 var sigs: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer sigs.deinit(self.gpa);
-                self.collectCallSignatures(member, &sigs) catch return null;
+                try self.collectCallSignatures(member, &sigs);
                 if (sigs.items.len == 0) continue;
                 if (sigs.items.len > 1) return null;
-                const candidate = self.contextualParameterTypeForSignature(sigs.items[0], param_index, source_is_rest) orelse return null;
-                if (!self.mergeContextualParameterType(&found, candidate)) return null;
+                const candidate = (try self.contextualParameterTypeForSignature(sigs.items[0], param_index, source_is_rest)) orelse return null;
+                if (!try self.mergeContextualParameterType(&found, candidate)) return null;
             }
             return if (found == types.Primitive.none) null else found;
         }
 
         var sigs: std.ArrayListUnmanaged(TypeId) = .empty;
         defer sigs.deinit(self.gpa);
-        self.collectCallSignatures(target_t, &sigs) catch return null;
+        try self.collectCallSignatures(target_t, &sigs);
         for (sigs.items) |sig| {
-            const candidate = self.contextualParameterTypeForSignature(sig, param_index, source_is_rest) orelse return null;
+            const candidate = (try self.contextualParameterTypeForSignature(sig, param_index, source_is_rest)) orelse return null;
             if (flags.is_intersection and self.strict_flags.no_implicit_any and found != types.Primitive.none) {
-                found = self.unionOrAny(&.{ found, candidate }) catch return null;
-            } else if (!self.mergeContextualParameterType(&found, candidate)) return null;
+                found = try self.unionOrAny(&.{ found, candidate });
+            } else if (!try self.mergeContextualParameterType(&found, candidate)) return null;
         }
         return if (found == types.Primitive.none) null else found;
     }
@@ -34989,7 +35043,7 @@ pub const Checker = struct {
             self.lowererLowerWithTypeParams(f.return_type) catch return null
         else
             self.contextualReturnTypeForFunction(fn_node) orelse return null;
-        return self.contextualParameterTypeForFunctionParam(returned_fn, param_node, return_t);
+        return self.contextualParameterTypeForFunctionParam(returned_fn, param_node, return_t) catch null;
     }
 
     fn decoratorExpressionHasContextualType(self: *Checker, decorator_node: NodeId, expr_node: NodeId) bool {
@@ -39439,7 +39493,7 @@ pub const Checker = struct {
                     break :blk syntax_t;
                 }
                 const target_t = (self.contextualTupleElementTargetForFunction(node) catch null) orelse break :blk null;
-                break :blk self.contextualParameterTypeForFunctionParam(node, p, target_t);
+                break :blk try self.contextualParameterTypeForFunctionParam(node, p, target_t);
             } else null;
             const returned_function_context_t: ?TypeId = if (!has_anno and !has_jsdoc_param_type and !is_this_param) blk: {
                 const parent = self.hir.parentOf(node);
@@ -39492,7 +39546,7 @@ pub const Checker = struct {
                 else
                     self.contextualTargetTypeForFunction(node) orelse break :blk null;
                 if (target_t >= self.interner.pool.typeCount()) break :blk null;
-                const parameter_t = self.contextualParameterTypeForFunctionParam(node, p, target_t) orelse break :blk null;
+                const parameter_t = (try self.contextualParameterTypeForFunctionParam(node, p, target_t)) orelse break :blk null;
                 // An unresolved return type does not prevent contextual typing
                 // of a parameter whose type is already known.
                 if (self.containsEscapingContextualTypeParameterAtNode(target_t, node) and
@@ -39503,7 +39557,7 @@ pub const Checker = struct {
                 pp.default_value != hir_mod.none_node_id)
             blk: {
                 const target_t = self.contextualTargetTypeForFunction(node) orelse break :blk null;
-                const context_t = self.contextualParameterTypeForFunctionParam(node, p, target_t) orelse break :blk null;
+                const context_t = (try self.contextualParameterTypeForFunctionParam(node, p, target_t)) orelse break :blk null;
                 if (self.typeIncludesUndefined(context_t)) {
                     const without_undefined = self.subtractType(context_t, types.Primitive.undefined_t) catch context_t;
                     if (without_undefined != types.Primitive.never and without_undefined != types.Primitive.none) {
@@ -39803,7 +39857,7 @@ pub const Checker = struct {
                 !self.functionIsPrivateAmbientClassMember(node) and
                 !rest_has_contextual_signature and
                 !self.resolved_contextual_parameters.contains(p) and
-                (!self.parameterHasContextualType(node, p) or
+                (!try self.parameterHasContextualType(node, p) or
                     malformed_closure_jsdoc_type or
                     invalid_jsdoc_template_type))
             {
@@ -95317,6 +95371,34 @@ pub const Checker = struct {
         type: TypeId,
     };
 
+    fn objectPropertyOverlapCount(self: *Checker, source: TypeId, target: TypeId) usize {
+        var count: usize = 0;
+        for (self.interner.objectMembers(target)) |member| {
+            if (self.interner.objectMember(source, member.name) != null) count += 1;
+        }
+        return count;
+    }
+
+    fn mostOverlappingObjectUnionMember(self: *Checker, source: TypeId, target: TypeId) ?TypeId {
+        if (source >= self.interner.pool.typeCount() or target >= self.interner.pool.typeCount()) return null;
+        const source_flags = self.interner.pool.flagsOf(source);
+        if (!source_flags.is_object_type or source_flags.is_union or source_flags.is_intersection or
+            !self.interner.pool.flagsOf(target).is_union) return null;
+        var best: ?TypeId = null;
+        var best_overlap: usize = 0;
+        for (self.interner.unionMembers(target)) |member| {
+            if (member >= self.interner.pool.typeCount()) continue;
+            const flags = self.interner.pool.flagsOf(member);
+            if (!flags.is_object_type or flags.is_union or flags.is_intersection) continue;
+            const overlap = self.objectPropertyOverlapCount(source, member);
+            if (overlap != 0 and overlap >= best_overlap) {
+                best = member;
+                best_overlap = overlap;
+            }
+        }
+        return best;
+    }
+
     fn bestObjectUnionDiagnosticTarget(
         self: *Checker,
         source: TypeId,
@@ -95329,10 +95411,7 @@ pub const Checker = struct {
         for (hir_mod.unionTypeMembers(self.hir, annotation)) |member_node| {
             const member_t = try self.lowererLowerWithTypeParams(member_node);
             if (member_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(member_t).is_object_type) continue;
-            var overlap: usize = 0;
-            for (self.interner.objectMembers(member_t)) |member| {
-                if (self.interner.objectMember(source, member.name) != null) overlap += 1;
-            }
+            const overlap = self.objectPropertyOverlapCount(source, member_t);
             if (best == null or overlap >= best_overlap) {
                 best = .{ .node = member_node, .type = member_t };
                 best_overlap = overlap;
@@ -100782,7 +100861,16 @@ pub const Checker = struct {
     }
 
     fn typeIsDeferredConditional(self: *Checker, t: TypeId) bool {
-        return t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(t).is_conditional;
+        return self.interner.conditionalPayloadOrNull(t) != null;
+    }
+
+    fn typeIsOrIntersectsDeferredConditional(self: *Checker, t: TypeId) bool {
+        if (self.typeIsDeferredConditional(t)) return true;
+        if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_intersection) return false;
+        for (self.interner.intersectionMembers(t)) |member| {
+            if (self.typeIsOrIntersectsDeferredConditional(member)) return true;
+        }
+        return false;
     }
 
     fn sourceAssignableToDeferredConditionalTarget(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!?bool {
@@ -111796,7 +111884,6 @@ pub const Checker = struct {
             is_abstract_construct = is_abstract_construct or self.signatureIsAbstractConstruct(signature);
         }
         const return_t = try self.unionOrAny(returns.items);
-        try self.registerDiagnosticUnionDisplayName(return_t, returns.items);
         // Matching selected the parameter contract accepted by every
         // branch. Substituting a longer branch here can make required
         // parameters optional or allow calls rejected by another branch.
@@ -111936,7 +112023,6 @@ pub const Checker = struct {
             &right_to_left,
         );
         const return_t = try self.unionOrAny(&.{ left_return, right_return });
-        try self.registerDiagnosticUnionDisplayName(return_t, &.{ left_return, right_return });
         const is_abstract_construct = self.signatureIsAbstractConstruct(left) or
             self.signatureIsAbstractConstruct(right);
         const result = self.interner.internSignatureWithAbstract(
@@ -131982,7 +132068,7 @@ pub const Checker = struct {
         try self.checkFunctionWithContextualSignatureMode(fn_node, sig, true, null);
     }
 
-    fn functionSignatureMatchesContext(self: *Checker, fn_node: NodeId, target_sig: TypeId) bool {
+    fn functionSignatureMatchesContext(self: *Checker, fn_node: NodeId, target_sig: TypeId) CheckError!bool {
         const source_sig = self.hir.typeOf(fn_node);
         if (!self.interner.isSignature(source_sig) or !self.interner.isSignature(target_sig)) return false;
         if (self.interner.signatureReturn(source_sig) != self.interner.signatureReturn(target_sig) or
@@ -131994,7 +132080,7 @@ pub const Checker = struct {
             if (index >= source_param_count) return false;
             const source_param = self.interner.signatureParams(source_sig)[index];
             const param = hir_mod.parameterOf(self.hir, param_node);
-            const target_param = self.contextualParameterTypeForSignature(target_sig, index, param.flags.is_rest) orelse return false;
+            const target_param = (try self.contextualParameterTypeForSignature(target_sig, index, param.flags.is_rest)) orelse return false;
             if (source_param != target_param and
                 !(self.engine.isIdenticalTo(source_param, target_param) catch false)) return false;
             index += 1;
@@ -132039,7 +132125,7 @@ pub const Checker = struct {
         self.removePriorDiagnosticsInNodeSpan(fn_node, TsCodes.yield_star_not_iterable);
         self.removeImplicitAnyDiagnosticsWithin(fn_node);
         self.removeUntypedCallsForContextualCallableParameters(fn_node, params, param_ts);
-        self.removeContextualParameterUnknownDiagnostics(fn_node, params, sig);
+        try self.removeContextualParameterUnknownDiagnostics(fn_node, params, sig);
         try self.pushNarrowScope();
         defer self.popNarrowScope();
         try self.recordFunctionSelfBinding(fn_node, sig);
@@ -132061,7 +132147,7 @@ pub const Checker = struct {
         defer self.gpa.free(effective_param_ts);
         for (0..n) |i| {
             const pp = hir_mod.parameterOf(self.hir, params[i]);
-            const contextual_param_t = self.contextualParameterTypeForSignature(sig, i, pp.flags.is_rest);
+            const contextual_param_t = (try self.contextualParameterTypeForSignature(sig, i, pp.flags.is_rest));
             var effective_param_t = contextual_param_t orelse types.Primitive.any;
             effective_param_ts[i] = effective_param_t;
             if (contextual_param_t != null and
@@ -132180,7 +132266,8 @@ pub const Checker = struct {
                 body_t != types.Primitive.unknown and
                 !body_assignable)
             {
-                const src_text = (try self.simpleDiagnosticTypeName(body_t)) orelse "type";
+                const diagnostic_source = try self.diagnosticExpressionSourceTypeForTarget(f.body, body_t, ret_t);
+                const src_text = (try self.simpleDiagnosticTypeName(diagnostic_source)) orelse "type";
                 const target_text = (try self.simpleDiagnosticTypeName(ret_t)) orelse "type";
                 const msg = try std.fmt.allocPrint(
                     self.diag_arena.allocator(),
@@ -132201,6 +132288,7 @@ pub const Checker = struct {
                     try self.diagnostics.append(self.gpa, .{
                         .node = f.body,
                         .pos = diagnostic_pos,
+                        .return_relation_owner = fn_node,
                         .code = TsCodes.type_not_assignable,
                         .message = msg,
                     });
@@ -132311,7 +132399,7 @@ pub const Checker = struct {
         fn_node: NodeId,
         params: []const NodeId,
         sig: TypeId,
-    ) void {
+    ) CheckError!void {
         var write_i: usize = 0;
         for (self.diagnostics.items) |diagnostic| {
             var remove = false;
@@ -132322,11 +132410,11 @@ pub const Checker = struct {
                     for (params, 0..) |param_node, param_index| {
                         if (self.hir.kindOf(param_node) != .parameter) continue;
                         const param = hir_mod.parameterOf(self.hir, param_node);
-                        const param_t = self.contextualParameterTypeForSignature(
+                        const param_t = (try self.contextualParameterTypeForSignature(
                             sig,
                             param_index,
                             param.flags.is_rest,
-                        ) orelse continue;
+                        )) orelse continue;
                         if (param_t == types.Primitive.unknown or param_t == types.Primitive.any) continue;
                         if (param.name == hir_mod.none_node_id or self.hir.kindOf(param.name) != .identifier) continue;
                         if (hir_mod.identifierOf(self.hir, param.name).name == diagnostic_name) {
@@ -180533,7 +180621,7 @@ pub const Checker = struct {
                     // Recheck only when inference changes the callback's
                     // context; an identical context already has body types
                     // and diagnostics from its first check.
-                    if (!self.functionSignatureMatchesContext(args[i], contextual_sig)) {
+                    if (!try self.functionSignatureMatchesContext(args[i], contextual_sig)) {
                         self.removePriorDiagnosticsInNodeSpan(args[i], TsCodes.property_does_not_exist);
                         var inferred_sig: TypeId = types.Primitive.none;
                         try self.checkFunctionWithContextualSignatureMode(args[i], contextual_sig, true, &inferred_sig);
@@ -180571,7 +180659,12 @@ pub const Checker = struct {
                     else
                         types.Primitive.any;
                     if (source_param_count == 0 and
+                        hir_mod.fnDeclOf(self.hir, args[i]).return_type == hir_mod.none_node_id and
+                        (!hir_mod.fnDeclOf(self.hir, args[i]).flags.is_async or
+                            self.typeContainsPromisePayload(contextual_return)) and
                         self.interner.signatureParams(contextual_sig).len == 0 and
+                        !try self.contextualTargetIsUnion(param_t) and
+                        !self.typeIsOrIntersectsDeferredConditional(param_t) and
                         contextual_return != types.Primitive.void_t and
                         contextual_return != types.Primitive.any and
                         contextual_return != types.Primitive.unknown and
@@ -180625,8 +180718,14 @@ pub const Checker = struct {
                         if (apparent != arg_t and try self.genericConstraintAssignable(apparent, key_target)) break :blk true;
                     }
                 }
-                break :blk self.isArgumentAssignableToParam(args[i], arg_t, key_target) catch true;
-            } else self.isArgumentAssignableToParam(args[i], arg_t, param_t) catch true;
+                break :blk self.isArgumentAssignableToParam(args[i], arg_t, key_target) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => true,
+                };
+            } else self.isArgumentAssignableToParam(args[i], arg_t, param_t) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => true,
+            };
             const predicate_assignable = if (declared_param_predicate) |target_pred|
                 try self.signaturePredicateAnnotationsAssignable(
                     try self.assignmentExpressionPredicate(args[i], arg_t),
@@ -180814,7 +180913,7 @@ pub const Checker = struct {
                         }
                     }
                 }
-                if (!emitted and try self.tryReportContextualFunctionReturnMissingProperty(args[i], param_t)) {
+                if (!emitted and try self.tryReportArrowFunctionReturnMismatch(args[i], arg_t, param_t)) {
                     emitted = true;
                     stop_after_arg_mismatch = true;
                 }
@@ -189789,6 +189888,31 @@ pub const Checker = struct {
         }
     }
 
+    fn diagnosticChainsEqual(left: []const DiagnosticChainEntry, right: []const DiagnosticChainEntry) bool {
+        if (left.len != right.len) return false;
+        for (left, right) |a, b| {
+            if (a.code != b.code or a.code_prefix != b.code_prefix or
+                !std.mem.eql(u8, a.message, b.message) or !diagnosticChainsEqual(a.children, b.children)) return false;
+        }
+        return true;
+    }
+
+    fn diagnosticsEqual(a: Diagnostic, b: Diagnostic) bool {
+        if (a.node != b.node or a.return_relation_owner != b.return_relation_owner or
+            a.pos != b.pos or a.code != b.code or a.code_prefix != b.code_prefix or
+            a.category != b.category or a.is_global != b.is_global or
+            !std.mem.eql(u8, a.message, b.message) or !diagnosticChainsEqual(a.chain, b.chain) or
+            a.related.len != b.related.len) return false;
+        for (a.related, b.related) |left, right| {
+            if (left.node != right.node or left.pos != right.pos or left.code != right.code or
+                left.code_prefix != right.code_prefix or !std.mem.eql(u8, left.message, right.message)) return false;
+            if (left.file) |file| {
+                if (!std.mem.eql(u8, file, right.file orelse return false)) return false;
+            } else if (right.file != null) return false;
+        }
+        return true;
+    }
+
     fn dedupeExactDiagnostics(self: *Checker) void {
         var keep: usize = 0;
         outer: for (self.diagnostics.items) |d| {
@@ -189830,7 +189954,9 @@ pub const Checker = struct {
                 const prev_rank = diagnosticTieRank(prev);
                 break :blk prev_pos > current_pos or
                     (prev_pos == current_pos and prev_rank > current_rank) or
-                    (prev_pos == current_pos and prev_rank == current_rank and prev.code > current.code);
+                    (prev_pos == current_pos and prev_rank == current_rank and prev.code > current.code) or
+                    (prev_pos == current_pos and prev_rank == current_rank and prev.code == current.code and
+                        prev.node == current.node and std.mem.order(u8, prev.message, current.message) == .gt);
             }) : (j -= 1) {
                 self.diagnostics.items[j] = self.diagnostics.items[j - 1];
             }
@@ -191811,11 +191937,11 @@ pub const Checker = struct {
             if (self.hir.kindOf(param_node) != .parameter or self.isThisParameter(param_node)) continue;
             if (value_index >= inferred_params.len) return false;
             const parameter = hir_mod.parameterOf(self.hir, param_node);
-            const contextual_t = self.contextualParameterTypeForSignature(
+            const contextual_t = (try self.contextualParameterTypeForSignature(
                 target_sig,
                 value_index,
                 parameter.flags.is_rest,
-            ) orelse return false;
+            )) orelse return false;
             if (!try self.contextualTargetParamAssignableToSource(contextual_t, inferred_params[value_index])) return false;
             value_index += 1;
         }
@@ -192131,6 +192257,22 @@ pub const Checker = struct {
         }
         if (f.body == hir_mod.none_node_id) return null;
 
+        // A relation to one union member cannot supply parameter context
+        // that the complete callback target left ambiguous.
+        if (self.functionExpressionHasContextSensitiveParameters(arg_node)) {
+            if (self.contextualTargetTypeForFunction(arg_node)) |context| {
+                const apparent = try self.contextualParameterApparentType(context);
+                if (apparent < self.interner.pool.typeCount() and self.interner.pool.flagsOf(apparent).is_union) {
+                    for (hir_mod.fnParams(self.hir, arg_node)) |parameter| {
+                        if (self.hir.kindOf(parameter) != .parameter or self.isThisParameter(parameter)) continue;
+                        const payload = hir_mod.parameterOf(self.hir, parameter);
+                        if (payload.type_annotation != hir_mod.none_node_id or payload.default_value != hir_mod.none_node_id) continue;
+                        if ((try self.contextualParameterTypeForFunctionParam(arg_node, parameter, apparent)) == null) return null;
+                    }
+                }
+            }
+        }
+
         try self.checkFunctionWithContextualSignature(arg_node, target_t);
 
         var ret_t: TypeId = types.Primitive.void_t;
@@ -192273,10 +192415,77 @@ pub const Checker = struct {
         target_t: TypeId,
     ) CheckError!?TypeId {
         if (!self.isContextualFunctionExpressionLike(arg_node)) return null;
-        if (target_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(target_t).is_signature) return null;
-        try self.recordFunctionAnnotationDisplaysAgainstSignature(arg_node, target_t);
+        if (target_t >= self.interner.pool.typeCount()) return null;
         const f = hir_mod.fnDeclOf(self.hir, arg_node);
         if (f.body == hir_mod.none_node_id) return null;
+
+        // Handle non-signature targets (such as optional/nullable/aliased
+        // callback unions `((a: T) => R) | undefined`) by resolving each
+        // unannotated source parameter through the real contextual parameter
+        // query while preserving explicit source annotations and names (#986).
+        if (!self.interner.isSignature(target_t)) {
+            const fn_params = hir_mod.fnParams(self.hir, arg_node);
+            var params: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer params.deinit(self.gpa);
+            var resolved_any_context = false;
+            for (fn_params) |param_node| {
+                if (self.hir.kindOf(param_node) != .parameter or self.isThisParameter(param_node)) continue;
+                const param = hir_mod.parameterOf(self.hir, param_node);
+                const checked_t = self.hir.typeOf(param_node);
+                if (param.type_annotation != hir_mod.none_node_id) {
+                    try params.append(self.gpa, if (checked_t != types.Primitive.none) checked_t else types.Primitive.any);
+                    continue;
+                }
+                if (try self.contextualParameterTypeForFunctionParam(arg_node, param_node, target_t)) |ctx_t| {
+                    try params.append(self.gpa, ctx_t);
+                    resolved_any_context = true;
+                } else {
+                    try params.append(self.gpa, if (checked_t != types.Primitive.none) checked_t else types.Primitive.any);
+                }
+            }
+            var ret_t: TypeId = if (f.return_type != hir_mod.none_node_id or f.flags.is_generator)
+                self.interner.signatureReturn(source_t) orelse types.Primitive.none
+            else if (self.hir.kindOf(f.body) == .block_stmt) blk: {
+                var ret_types: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer ret_types.deinit(self.gpa);
+                try self.collectReturnTypes(f.body, &ret_types);
+                break :blk if (ret_types.items.len == 0)
+                    types.Primitive.void_t
+                else if (ret_types.items.len == 1)
+                    ret_types.items[0]
+                else
+                    self.interner.internUnion(ret_types.items) catch return error.OutOfMemory;
+            } else blk: {
+                var body_t = self.hir.typeOf(f.body);
+                if (body_t == types.Primitive.none) body_t = try self.checkExpression(f.body);
+                if (self.isContextualFunctionExpressionLike(f.body) and self.interner.isSignature(body_t)) {
+                    body_t = try self.functionExpressionInferenceSignature(f.body, body_t, true);
+                }
+                break :blk body_t;
+            };
+            const target_ret_t: ?TypeId = self.contextualCallableReturnType(target_t);
+            if (f.return_type == hir_mod.none_node_id and !f.flags.is_generator and !f.flags.is_async and
+                self.hir.kindOf(f.body) != .as_expr and self.hir.kindOf(f.body) != .type_assertion and
+                (target_ret_t == null or !self.typeCouldHaveTopLevelSingletonTypes(target_ret_t.?, 0)))
+            {
+                ret_t = self.widenLiteralType(ret_t);
+            }
+            if (f.flags.is_async and !f.flags.is_generator) {
+                const source_ret = self.interner.signatureReturn(source_t) orelse types.Primitive.none;
+                ret_t = if (self.promisePayloadType(source_ret) != null)
+                    source_ret
+                else
+                    try self.buildStructuralPromise(self.evalAwaited(ret_t));
+            }
+            if (!resolved_any_context and ret_t == (self.interner.signatureReturn(source_t) orelse types.Primitive.none)) return null;
+            if (ret_t == types.Primitive.none) return null;
+            const sig = self.interner.internSignature(params.items, ret_t, false) catch return null;
+            if (source_t < self.interner.pool.typeCount() and self.interner.isSignature(source_t)) {
+                try self.copySignatureParameterMetadata(sig, source_t);
+            }
+            return sig;
+        }
+        try self.recordFunctionAnnotationDisplaysAgainstSignature(arg_node, target_t);
         var source_value_param_count: usize = 0;
         for (hir_mod.fnParams(self.hir, arg_node)) |param_node| {
             if (self.hir.kindOf(param_node) != .parameter or self.isThisParameter(param_node)) continue;
@@ -192311,6 +192520,13 @@ pub const Checker = struct {
                 ret_t = try self.functionExpressionInferenceSignature(f.body, ret_t, true);
             }
         }
+        const target_ret_t: ?TypeId = self.interner.signatureReturn(target_t);
+        if (f.return_type == hir_mod.none_node_id and !f.flags.is_generator and !f.flags.is_async and
+            self.hir.kindOf(f.body) != .as_expr and self.hir.kindOf(f.body) != .type_assertion and
+            (target_ret_t == null or !self.typeCouldHaveTopLevelSingletonTypes(target_ret_t.?, 0)))
+        {
+            ret_t = self.widenLiteralType(ret_t);
+        }
         if (f.flags.is_async and !f.flags.is_generator) {
             const source_ret = self.interner.signatureReturn(source_t) orelse types.Primitive.none;
             ret_t = if (self.promisePayloadType(source_ret) != null)
@@ -192321,10 +192537,31 @@ pub const Checker = struct {
         if (ret_t == types.Primitive.none or ret_t == types.Primitive.any or ret_t == types.Primitive.unknown) return null;
         const diagnostic_params: []const TypeId = if (source_value_param_count == 0) &.{} else target_params;
         const sig = self.interner.internSignature(diagnostic_params, ret_t, false) catch return null;
-        if (source_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(source_t).is_signature) {
+        if (source_t < self.interner.pool.typeCount() and self.interner.isSignature(source_t)) {
             try self.copySignatureParameterMetadata(sig, source_t);
         }
         return sig;
+    }
+
+    fn contextualCallableReturnType(self: *Checker, target_t: TypeId) ?TypeId {
+        if (target_t >= self.interner.pool.typeCount()) return null;
+        if (self.interner.isSignature(target_t)) return self.interner.signatureReturn(target_t);
+        if (self.interner.pool.flagsOf(target_t).is_union) {
+            var rets: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer rets.deinit(self.gpa);
+            for (self.interner.unionMembers(target_t)) |member| {
+                if (member == types.Primitive.null_t or member == types.Primitive.undefined_t) continue;
+                if (self.interner.isSignature(member)) {
+                    if (self.interner.signatureReturn(member)) |r| {
+                        rets.append(self.gpa, r) catch return null;
+                    }
+                }
+            }
+            if (rets.items.len == 0) return null;
+            if (rets.items.len == 1) return rets.items[0];
+            return self.interner.internUnion(rets.items) catch null;
+        }
+        return null;
     }
 
     fn recordFunctionAnnotationDisplaysAgainstSignature(self: *Checker, fn_node: NodeId, target_t: TypeId) CheckError!void {
@@ -192441,11 +192678,8 @@ pub const Checker = struct {
 
     fn contextualFunctionReturnDiagnosticAlreadyEmitted(self: *Checker, arg_node: NodeId) bool {
         if (!self.isContextualFunctionExpressionLike(arg_node)) return false;
-        const span = self.hir.spanOf(arg_node);
         for (self.diagnostics.items) |d| {
-            if (d.code != TsCodes.type_not_assignable) continue;
-            const start = self.diagnosticStart(d);
-            if (start >= span.start and start < span.end) return true;
+            if (d.code == TsCodes.type_not_assignable and d.return_relation_owner == arg_node) return true;
         }
         return false;
     }
@@ -192480,6 +192714,7 @@ pub const Checker = struct {
         for (self.diagnostics.items) |diagnostic| {
             const start = self.diagnosticStart(diagnostic);
             if (diagnostic.code == TsCodes.type_not_assignable and
+                diagnostic.return_relation_owner == arg_node and
                 start >= span.start and
                 start < span.end)
             {
@@ -192493,23 +192728,174 @@ pub const Checker = struct {
         return removed_return_mismatch;
     }
 
-    fn tryReportContextualFunctionReturnMissingProperty(
+    fn tryReportArrowFunctionReturnMismatch(
         self: *Checker,
         arg_node: NodeId,
+        source_t: TypeId,
         target_t: TypeId,
     ) CheckError!bool {
-        if (!self.isContextualFunctionExpressionLike(arg_node)) return false;
-        if (target_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(target_t).is_signature) return false;
-        const target_ret = self.interner.signatureReturn(target_t) orelse return false;
-        const f = hir_mod.fnDeclOf(self.hir, arg_node);
-        if (f.body == hir_mod.none_node_id or self.hir.kindOf(f.body) == .block_stmt) return false;
-        const source_ret = if (self.hir.typeOf(f.body) != types.Primitive.none)
-            self.hir.typeOf(f.body)
+        if (self.hir.kindOf(arg_node) != .arrow_fn or
+            self.functionExpressionHasAnnotatedValueParameter(arg_node)) return false;
+        // A deferred conditional owns the full relation, including when an
+        // intersection exposes an otherwise concrete callable signature.
+        if (self.typeIsOrIntersectsDeferredConditional(target_t)) return false;
+        const function = hir_mod.fnDeclOf(self.hir, arg_node);
+        if (function.body == hir_mod.none_node_id or self.hir.kindOf(function.body) == .block_stmt) return false;
+        const source_return = self.interner.signatureReturn(source_t) orelse return false;
+        // TypeScript tries its call suggestion before arrow elaboration.
+        // Calling this arrow can itself produce the required callback, so
+        // preserve the argument relation rather than diagnosing its body.
+        if (source_return != types.Primitive.any and source_return != types.Primitive.never and
+            try self.checkerAssignableTo(source_return, target_t)) return false;
+
+        const effective_target = if (self.strict_flags.strict_null_checks)
+            target_t
         else
-            try self.checkExpression(f.body);
-        const reported = try self.tryReportSinglePropertyMissing(f.body, f.body, source_ret, target_ret);
-        if (reported) self.removePriorDiagnosticsInNodeSpan(arg_node, TsCodes.type_not_assignable);
-        return reported;
+            try self.subtractNullUndefined(target_t);
+        var signatures: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer signatures.deinit(self.gpa);
+        if (!try self.collectResolvedUnionSignatures(effective_target, false, &signatures)) {
+            try self.collectCallSignatures(effective_target, &signatures);
+        }
+        if (signatures.items.len == 0) return false;
+        var returns: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer returns.deinit(self.gpa);
+        for (signatures.items) |signature| {
+            if (self.interner.signatureReturn(signature)) |return_t| try self.appendUniqueTypeId(&returns, return_t);
+        }
+        if (returns.items.len == 0) return false;
+        const target_return = try self.unionOrAny(returns.items);
+        if (try self.checkerAssignableTo(source_return, target_return)) return false;
+        if (try self.tryReportObjectLiteralReturnMismatch(function.body, source_return, target_return, .{
+            .owner = arg_node,
+            .expression_source = function.return_type == hir_mod.none_node_id,
+        })) return true;
+        if (try self.tryReportSinglePropertyMissing(function.body, function.body, source_return, target_return)) {
+            // A missing return property refines the whole-object contextual
+            // relation. Errors on individual properties or nested expressions
+            // retain their own nodes and must survive this replacement.
+            var index: usize = 0;
+            while (index < self.diagnostics.items.len) {
+                const prior = self.diagnostics.items[index];
+                if (prior.node == function.body and prior.return_relation_owner == arg_node and
+                    prior.code == TsCodes.type_not_assignable and function.return_type == hir_mod.none_node_id)
+                {
+                    _ = self.diagnostics.orderedRemove(index);
+                } else index += 1;
+            }
+            self.diagnostics.items[self.diagnostics.items.len - 1].pos = function.body_start;
+            self.diagnostics.items[self.diagnostics.items.len - 1].return_relation_owner = arg_node;
+            return true;
+        }
+        const before = self.diagnostics.items.len;
+        const diagnostic_source = (try self.widenLiteralUnionForArgDiagnostic(source_return, target_return)) orelse if (target_return < self.interner.pool.typeCount() and
+            self.interner.pool.flagsOf(target_return).is_literal)
+            source_return
+        else
+            self.widenLiteralType(source_return);
+        try self.reportTypeNotAssignable(function.body, diagnostic_source, target_return, "Type is not assignable to function return type.");
+        if (self.diagnostics.items.len == before) return false;
+        for (self.diagnostics.items[before..]) |*diagnostic| {
+            diagnostic.pos = function.body_start;
+            diagnostic.return_relation_owner = arg_node;
+        }
+        // Parameterless contextual checking may already have reported this
+        // same relation. Preserve distinct errors at the body, including a
+        // failed explicit annotation or assignment inside the expression.
+        if (self.diagnostics.items.len == before + 1) {
+            const added = self.diagnostics.items[before];
+            for (self.diagnostics.items[0..before]) |*prior| {
+                if (prior.node == added.node and prior.return_relation_owner == arg_node and
+                    prior.code == added.code and prior.code_prefix == added.code_prefix and
+                    prior.category == added.category and prior.is_global == added.is_global and
+                    std.mem.eql(u8, prior.message, added.message) and diagnosticChainsEqual(prior.chain, added.chain))
+                {
+                    // Keep its declaration provenance, but restore the
+                    // authored expression span for parenthesized bodies.
+                    prior.pos = function.body_start;
+                    self.diagnostics.shrinkRetainingCapacity(before);
+                    return true;
+                }
+            }
+        }
+        if (self.interner.isSignature(target_t)) try self.attachExpectedTypeFromSignatureReturnRelated(target_t);
+        return true;
+    }
+
+    fn diagnosticIndexedPropertyType(self: *Checker, target: TypeId, name: hir_mod.StringId) CheckError!?TypeId {
+        if (target >= self.interner.pool.typeCount()) return null;
+        if (self.interner.pool.flagsOf(target).is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(target));
+            defer self.gpa.free(members);
+            var values: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer values.deinit(self.gpa);
+            for (members) |member| {
+                // Indexed access on a union requires the property on every
+                // constituent. Partial overlap is handled by best matching.
+                const value = try self.diagnosticIndexedPropertyType(member, name) orelse return null;
+                try self.appendUniqueTypeId(&values, value);
+            }
+            if (values.items.len == 0) return null;
+            return try self.unionOrAny(values.items);
+        }
+        if (self.interner.objectMemberInfo(target, name)) |member| return try self.objectMemberWriteType(member);
+        return try self.excessPropertyTargetMemberType(target, name);
+    }
+
+    const ReturnDiagnosticContext = struct {
+        owner: NodeId,
+        expression_source: bool,
+    };
+
+    fn tryReportObjectLiteralReturnMismatch(self: *Checker, node: NodeId, source: TypeId, target: TypeId, context: ReturnDiagnosticContext) CheckError!bool {
+        if (self.hir.kindOf(node) != .object_literal or target >= self.interner.pool.typeCount()) return false;
+        if (!self.interner.pool.flagsOf(target).is_object_type) return false;
+        var emitted = false;
+        for (hir_mod.objectLiteralProps(self.hir, node)) |prop_node| {
+            if (self.hir.kindOf(prop_node) != .object_property) continue;
+            const property = hir_mod.objectPropertyOf(self.hir, prop_node);
+            if (property.value == hir_mod.none_node_id) continue;
+            const name = self.propertyNameFromKeyNode(property.key) orelse continue;
+            const target_property = (try self.diagnosticIndexedPropertyType(target, name)) orelse blk: {
+                const candidate = (try self.uniqueObjectLiteralCompatibleUnionMember(node, target)) orelse
+                    (try self.diagnosticObjectTypeFromMaybeOptional(target, 0)) orelse
+                    self.mostOverlappingObjectUnionMember(source, target) orelse continue;
+                break :blk (try self.diagnosticIndexedPropertyType(candidate, name)) orelse continue;
+            };
+            const source_property = (try self.diagnosticIndexedPropertyType(source, name)) orelse continue;
+            if (try self.checkerAssignableTo(source_property, target_property)) continue;
+            if (context.expression_source and
+                try self.checkerAssignableExpressionTo(property.value, source_property, target_property)) continue;
+            if (try self.tryReportObjectLiteralReturnMismatch(property.value, source_property, target_property, context)) {
+                emitted = true;
+                continue;
+            }
+            const before_property = self.diagnostics.items.len;
+            if (self.hir.kindOf(property.value) == .array_literal and
+                try self.tryReportArrayLiteralArrayElementMismatch(property.value, target_property))
+            {
+                for (self.diagnostics.items[before_property..]) |*diagnostic| diagnostic.return_relation_owner = context.owner;
+                emitted = true;
+                continue;
+            }
+            const raw_source = self.hir.typeOf(property.value);
+            var specific_source = if (raw_source != types.Primitive.none)
+                try self.diagnosticExpressionSourceTypeForTarget(property.value, raw_source, target_property)
+            else
+                source_property;
+            // A body value can fit the destination while contradicting its
+            // own return annotation. The declared source still owns the
+            // callback relation, so retain that independent mismatch.
+            if (try self.checkerAssignableTo(specific_source, target_property)) specific_source = source_property;
+            const anchor = if (property.key != hir_mod.none_node_id) property.key else property.value;
+            if (!try self.tryReportSinglePropertyMissing(anchor, property.value, specific_source, target_property)) {
+                try self.reportTypeNotAssignable(anchor, specific_source, target_property, "Type is not assignable to property type.");
+                if (self.interner.objectMemberInfo(target, name)) |member| try self.attachExpectedTypeFromPropertyRelated(target, member);
+            }
+            for (self.diagnostics.items[before_property..]) |*diagnostic| diagnostic.return_relation_owner = context.owner;
+            emitted = true;
+        }
+        return emitted;
     }
 
     fn contextualFunctionSignatureAssignable(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!bool {
@@ -307117,9 +307503,9 @@ test "checker: exact nested indexed context ignores polymorphic this in an unrel
     const clone_access = try s.ti.internIndexedAccess(state_access, clone_key);
     try T.expect((try s.checker.resolveExactIndexedAccessForArgument(clone_access, 0)) == null);
     const contextual_signature = try s.ti.internSignature(&.{state_access}, types.Primitive.void_t, false);
-    try T.expectEqual(@as(?TypeId, state), s.checker.contextualParameterTypeForSignature(contextual_signature, 0, false));
+    try T.expectEqual(@as(?TypeId, state), (try s.checker.contextualParameterTypeForSignature(contextual_signature, 0, false)));
     const callable_signature = try s.ti.internSignature(&.{clone_access}, types.Primitive.void_t, false);
-    try T.expectEqual(@as(?TypeId, clone_access), s.checker.contextualParameterTypeForSignature(callable_signature, 0, false));
+    try T.expectEqual(@as(?TypeId, clone_access), (try s.checker.contextualParameterTypeForSignature(callable_signature, 0, false)));
     const parameter = try s.ti.internFreshTypeParameterWithFlags(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant, false);
     const generic_state = try s.ti.internIndexedAccess(parameter, state_key);
     const generic_def = try s.ti.internIndexedAccess(generic_state, def_key);
@@ -310144,4 +310530,30 @@ test "checker: object literal preserves literal properties for constrained index
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+fn testConditionalContextParameterAllocationFailures(allocator: std.mem.Allocator, ambiguous: bool) !void {
+    const s = try newSetup("const callback = value => value;");
+    defer destroySetup(s);
+    var ti = try interner.Interner.init(allocator);
+    defer ti.deinit();
+    var engine = try relation.Engine.init(allocator, &ti);
+    defer engine.deinit();
+    var checker = Checker.init(allocator, &s.hir, &ti, &s.sint, &engine);
+    defer checker.deinit();
+    const left = try ti.internSignature(&.{types.Primitive.number_t}, types.Primitive.number_t, false);
+    const right_parameter = if (ambiguous) types.Primitive.string_t else types.Primitive.number_t;
+    const right = try ti.internSignature(&.{right_parameter}, types.Primitive.string_t, false);
+    const target = try ti.internConditional(types.Primitive.string_t, types.Primitive.string_t, left, right);
+    const callback = hir_mod.varDeclOf(&s.hir, firstStatement(s)).init;
+    const parameter = hir_mod.fnParams(&s.hir, callback)[0];
+    const actual = try checker.contextualParameterTypeForFunctionParam(callback, parameter, target);
+    const expected: ?TypeId = if (ambiguous) null else types.Primitive.number_t;
+    try T.expectEqual(expected, actual);
+}
+
+test "checker: conditional metadata parameter queries propagate allocation failures" {
+    for ([_]bool{ false, true }) |ambiguous| {
+        try T.checkAllAllocationFailures(T.allocator, testConditionalContextParameterAllocationFailures, .{ambiguous});
+    }
 }
