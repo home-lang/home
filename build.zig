@@ -5770,6 +5770,29 @@ pub fn build(b: *std.Build) void {
     const run_ts_aot_tests = b.addRunArtifact(ts_aot_tests);
     dependOnTest(test_step, &run_ts_aot_tests.step, test_filter, "ts_aot");
 
+    // Trust-boundary type validator & real regex engine tests (#789)
+    const validation_type_mod = b.createModule(.{
+        .root_source_file = b.path("packages/validation/src/type_validator.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    validation_type_mod.addImport("hir", hir_pkg);
+    validation_type_mod.addImport("string_interner", string_interner_pkg);
+    validation_type_mod.addImport("ts_lexer", ts_lexer_pkg);
+    validation_type_mod.addImport("ts_parser", ts_parser_pkg);
+    const validation_type_tests = b.addTest(.{ .root_module = validation_type_mod });
+    const run_validation_type_tests = b.addRunArtifact(validation_type_tests);
+    dependOnTest(test_step, &run_validation_type_tests.step, test_filter, "validation");
+
+    const validation_rules_mod = b.createModule(.{
+        .root_source_file = b.path("packages/validation/src/rules.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const validation_rules_tests = b.addTest(.{ .root_module = validation_rules_mod });
+    const run_validation_rules_tests = b.addRunArtifact(validation_rules_tests);
+    dependOnTest(test_step, &run_validation_rules_tests.step, test_filter, "validation");
+
     // ════════════════════════════════════════════════════════════════
     // Diagnostic snapshot tests
     // ════════════════════════════════════════════════════════════════

@@ -133,23 +133,361 @@ pub fn inList(value: []const u8, list: []const []const u8) bool {
     return false;
 }
 
-/// Check if value matches pattern (simple wildcard matching)
-pub fn matchesRegex(value: []const u8, pattern: []const u8) bool {
-    // Simple pattern matching - support * as wildcard
-    // For real regex, would need external library
+/// Simple glob matching (`*` matches any prefix/suffix).
+pub fn matchesGlob(value: []const u8, pattern: []const u8) bool {
     if (std.mem.eql(u8, pattern, "*")) return true;
-
     if (std.mem.startsWith(u8, pattern, "*")) {
-        const suffix = pattern[1..];
-        return std.mem.endsWith(u8, value, suffix);
+        return std.mem.endsWith(u8, value, pattern[1..]);
     }
-
     if (std.mem.endsWith(u8, pattern, "*")) {
-        const prefix = pattern[0 .. pattern.len - 1];
-        return std.mem.startsWith(u8, value, prefix);
+        return std.mem.startsWith(u8, value, pattern[0 .. pattern.len - 1]);
+    }
+    return std.mem.eql(u8, value, pattern);
+}
+
+/// Real regular expression matcher supporting:
+/// - Anchors `^` and `$`
+/// - Wildcard `.`
+/// - Character classes `[a-z]`, `[^0-9]`, `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, escaped literals
+/// - Quantifiers `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`
+/// - Grouping `(...)` and alternation `a|b`
+/// Unanchored patterns search anywhere in `value` (matching JS/POSIX regex semantics).
+pub fn matchesRegex(value: []const u8, pattern: []const u8) bool {
+    if (pattern.len == 0) return true;
+    const anchored_start = pattern[0] == '^' and !hasTopLevelAlt(pattern);
+    if (anchored_start) {
+        return regexMatchBranch(value, 0, pattern[1..], 0) != null;
+    }
+    var pos: usize = 0;
+    while (pos <= value.len) : (pos += 1) {
+        if (regexMatchBranch(value, pos, pattern, 0) != null) return true;
+        if (pos == value.len) break;
+    }
+    return false;
+}
+
+fn hasTopLevelAlt(pat: []const u8) bool {
+    var depth: usize = 0;
+    var in_class = false;
+    var i: usize = 0;
+    while (i < pat.len) : (i += 1) {
+        if (pat[i] == '\\' and i + 1 < pat.len) {
+            i += 1;
+            continue;
+        }
+        if (in_class) {
+            if (pat[i] == ']') in_class = false;
+            continue;
+        }
+        if (pat[i] == '[') {
+            in_class = true;
+        } else if (pat[i] == '(') {
+            depth += 1;
+        } else if (pat[i] == ')' and depth > 0) {
+            depth -= 1;
+        } else if (pat[i] == '|' and depth == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn findGroupEnd(pat: []const u8, open_idx: usize) ?usize {
+    var depth: usize = 0;
+    var in_class = false;
+    var i: usize = open_idx;
+    while (i < pat.len) : (i += 1) {
+        if (pat[i] == '\\' and i + 1 < pat.len) {
+            i += 1;
+            continue;
+        }
+        if (in_class) {
+            if (pat[i] == ']') in_class = false;
+            continue;
+        }
+        if (pat[i] == '[') {
+            in_class = true;
+        } else if (pat[i] == '(') {
+            depth += 1;
+        } else if (pat[i] == ')') {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
+fn findClassEnd(pat: []const u8, open_idx: usize) ?usize {
+    var i: usize = open_idx + 1;
+    if (i < pat.len and pat[i] == '^') i += 1;
+    if (i < pat.len and pat[i] == ']') i += 1;
+    while (i < pat.len) : (i += 1) {
+        if (pat[i] == '\\' and i + 1 < pat.len) {
+            i += 1;
+            continue;
+        }
+        if (pat[i] == ']') return i;
+    }
+    return null;
+}
+
+fn matchEscape(ch: u8, esc: u8) bool {
+    return switch (esc) {
+        'd' => ch >= '0' and ch <= '9',
+        'D' => !(ch >= '0' and ch <= '9'),
+        'w' => (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_',
+        'W' => !((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_'),
+        's' => ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r',
+        'S' => !(ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r'),
+        'n' => ch == '\n',
+        'r' => ch == '\r',
+        't' => ch == '\t',
+        else => ch == esc,
+    };
+}
+
+fn matchCharClass(ch: u8, body: []const u8) bool {
+    var negate = false;
+    var i: usize = 0;
+    if (i < body.len and body[i] == '^') {
+        negate = true;
+        i += 1;
+    }
+    var matched = false;
+    while (i < body.len) {
+        if (body[i] == '\\' and i + 1 < body.len) {
+            if (matchEscape(ch, body[i + 1])) matched = true;
+            i += 2;
+            continue;
+        }
+        if (i + 2 < body.len and body[i + 1] == '-') {
+            if (ch >= body[i] and ch <= body[i + 2]) matched = true;
+            i += 3;
+            continue;
+        }
+        if (ch == body[i]) matched = true;
+        i += 1;
+    }
+    return if (negate) !matched else matched;
+}
+
+const Quantifier = struct {
+    min: usize,
+    max: usize,
+    next_pat_idx: usize,
+};
+
+fn parseQuantifier(pat: []const u8, idx: usize) Quantifier {
+    if (idx >= pat.len) return .{ .min = 1, .max = 1, .next_pat_idx = idx };
+    return switch (pat[idx]) {
+        '*' => .{ .min = 0, .max = std.math.maxInt(usize), .next_pat_idx = idx + 1 },
+        '+' => .{ .min = 1, .max = std.math.maxInt(usize), .next_pat_idx = idx + 1 },
+        '?' => .{ .min = 0, .max = 1, .next_pat_idx = idx + 1 },
+        '{' => blk: {
+            const close = std.mem.indexOfScalarPos(u8, pat, idx + 1, '}') orelse break :blk .{ .min = 1, .max = 1, .next_pat_idx = idx };
+            const inner = pat[idx + 1 .. close];
+            if (std.mem.indexOfScalar(u8, inner, ',')) |comma| {
+                const min_val = std.fmt.parseInt(usize, inner[0..comma], 10) catch break :blk .{ .min = 1, .max = 1, .next_pat_idx = idx };
+                const max_str = inner[comma + 1 ..];
+                const max_val = if (max_str.len == 0)
+                    std.math.maxInt(usize)
+                else
+                    std.fmt.parseInt(usize, max_str, 10) catch break :blk .{ .min = 1, .max = 1, .next_pat_idx = idx };
+                break :blk .{ .min = min_val, .max = max_val, .next_pat_idx = close + 1 };
+            } else {
+                const exact = std.fmt.parseInt(usize, inner, 10) catch break :blk .{ .min = 1, .max = 1, .next_pat_idx = idx };
+                break :blk .{ .min = exact, .max = exact, .next_pat_idx = close + 1 };
+            }
+        },
+        else => .{ .min = 1, .max = 1, .next_pat_idx = idx },
+    };
+}
+
+fn regexMatchBranch(value: []const u8, pos: usize, pat: []const u8, depth: usize) ?usize {
+    if (depth > 64) return null;
+    // Split on top-level `|` alternations.
+    var alt_start: usize = 0;
+    var paren_depth: usize = 0;
+    var in_class = false;
+    var i: usize = 0;
+    var saw_alt = false;
+    while (i <= pat.len) : (i += 1) {
+        if (i < pat.len) {
+            if (pat[i] == '\\' and i + 1 < pat.len) {
+                i += 1;
+                continue;
+            }
+            if (in_class) {
+                if (pat[i] == ']') in_class = false;
+                continue;
+            }
+            if (pat[i] == '[') {
+                in_class = true;
+                continue;
+            }
+            if (pat[i] == '(') {
+                paren_depth += 1;
+                continue;
+            }
+            if (pat[i] == ')' and paren_depth > 0) {
+                paren_depth -= 1;
+                continue;
+            }
+        }
+        if (i == pat.len or (pat[i] == '|' and paren_depth == 0)) {
+            if (i < pat.len) saw_alt = true;
+            if (saw_alt) {
+                if (regexMatchSeq(value, pos, pat[alt_start..i], 0, depth + 1)) |end_pos| {
+                    return end_pos;
+                }
+                alt_start = i + 1;
+            }
+        }
+    }
+    if (saw_alt) return null;
+    return regexMatchSeq(value, pos, pat, 0, depth + 1);
+}
+
+fn regexMatchSeq(value: []const u8, pos: usize, pat: []const u8, pi: usize, depth: usize) ?usize {
+    if (depth > 128) return null;
+    if (pi >= pat.len) return pos;
+
+    if (pat[pi] == '^') {
+        if (pos != 0) return null;
+        return regexMatchSeq(value, pos, pat, pi + 1, depth + 1);
+    }
+    if (pat[pi] == '$') {
+        if (pos != value.len) return null;
+        return regexMatchSeq(value, pos, pat, pi + 1, depth + 1);
     }
 
-    return std.mem.eql(u8, value, pattern);
+    // Parse single atom at pat[pi].
+    const Atom = union(enum) {
+        any,
+        literal: u8,
+        escape: u8,
+        class: []const u8,
+        group: []const u8,
+    };
+
+    var atom: Atom = undefined;
+    var atom_end: usize = pi + 1;
+
+    if (pat[pi] == '(') {
+        const close = findGroupEnd(pat, pi) orelse return null;
+        var inner = pat[pi + 1 .. close];
+        if (std.mem.startsWith(u8, inner, "?:")) inner = inner[2..];
+        atom = .{ .group = inner };
+        atom_end = close + 1;
+    } else if (pat[pi] == '[') {
+        const close = findClassEnd(pat, pi) orelse return null;
+        atom = .{ .class = pat[pi + 1 .. close] };
+        atom_end = close + 1;
+    } else if (pat[pi] == '\\' and pi + 1 < pat.len) {
+        atom = .{ .escape = pat[pi + 1] };
+        atom_end = pi + 2;
+    } else if (pat[pi] == '.') {
+        atom = .any;
+    } else {
+        atom = .{ .literal = pat[pi] };
+    }
+
+    const q = parseQuantifier(pat, atom_end);
+    const next_pi = q.next_pat_idx;
+
+    switch (atom) {
+        .group => |inner| {
+            return matchGroupRepeat(value, pos, inner, q.min, q.max, 0, pat, next_pi, depth + 1);
+        },
+        else => {
+            // Collect greedy single-char positions up to q.max, then backtrack down to q.min.
+            var count: usize = 0;
+            var cur = pos;
+            while (count < q.max and cur < value.len) {
+                const ch = value[cur];
+                const ok = switch (atom) {
+                    .any => ch != '\n',
+                    .literal => |lit| ch == lit,
+                    .escape => |esc| matchEscape(ch, esc),
+                    .class => |cls| matchCharClass(ch, cls),
+                    .group => unreachable,
+                };
+                if (!ok) break;
+                cur += 1;
+                count += 1;
+            }
+            if (count < q.min) return null;
+            var try_count: usize = count;
+            while (true) {
+                if (regexMatchSeq(value, pos + try_count, pat, next_pi, depth + 1)) |end_pos| {
+                    return end_pos;
+                }
+                if (try_count == q.min) break;
+                try_count -= 1;
+            }
+            return null;
+        },
+    }
+}
+
+fn matchGroupRepeat(
+    value: []const u8,
+    pos: usize,
+    inner: []const u8,
+    min: usize,
+    max: usize,
+    matched: usize,
+    pat: []const u8,
+    next_pi: usize,
+    depth: usize,
+) ?usize {
+    if (depth > 128) return null;
+    // Try each top-level alternation branch of `inner` with full backtracking into the remainder.
+    if (matched < max) {
+        var alt_start: usize = 0;
+        var pdepth: usize = 0;
+        var in_class = false;
+        var i: usize = 0;
+        while (i <= inner.len) : (i += 1) {
+            if (i < inner.len) {
+                if (inner[i] == '\\' and i + 1 < inner.len) {
+                    i += 1;
+                    continue;
+                }
+                if (in_class) {
+                    if (inner[i] == ']') in_class = false;
+                    continue;
+                }
+                if (inner[i] == '[') {
+                    in_class = true;
+                    continue;
+                }
+                if (inner[i] == '(') {
+                    pdepth += 1;
+                    continue;
+                }
+                if (inner[i] == ')' and pdepth > 0) {
+                    pdepth -= 1;
+                    continue;
+                }
+            }
+            if (i == inner.len or (inner[i] == '|' and pdepth == 0)) {
+                const branch = inner[alt_start..i];
+                if (regexMatchSeq(value, pos, branch, 0, depth + 1)) |next_pos| {
+                    if (next_pos > pos) {
+                        if (matchGroupRepeat(value, next_pos, inner, min, max, matched + 1, pat, next_pi, depth + 1)) |end_pos| {
+                            return end_pos;
+                        }
+                    }
+                }
+                alt_start = i + 1;
+            }
+        }
+    }
+    if (matched >= min) {
+        return regexMatchSeq(value, pos, pat, next_pi, depth + 1);
+    }
+    return null;
 }
 
 /// Check if value is a valid UUID
@@ -371,4 +709,24 @@ test "isAccepted" {
     try std.testing.expect(isAccepted("1"));
     try std.testing.expect(!isAccepted("false"));
     try std.testing.expect(!isAccepted("no"));
+}
+
+test "matchesRegex real regex engine (#789)" {
+    // Anchors, character classes, quantifiers
+    try std.testing.expect(matchesRegex("2026-12-14", "^\\d{4}-\\d{2}-\\d{2}$"));
+    try std.testing.expect(!matchesRegex("2026-12-140", "^\\d{4}-\\d{2}-\\d{2}$"));
+    try std.testing.expect(matchesRegex("user_42@home.dev", "^[a-zA-Z0-9_]+@[a-z]+\\.[a-z]{2,4}$"));
+    try std.testing.expect(!matchesRegex("user@home.toolong", "^[a-zA-Z0-9_]+@[a-z]+\\.[a-z]{2,4}$"));
+    // Grouping and alternation
+    try std.testing.expect(matchesRegex("https://home-lang.org", "^(http|https)://[a-z-]+\\.(org|dev)$"));
+    try std.testing.expect(!matchesRegex("ftp://home-lang.org", "^(http|https)://[a-z-]+\\.(org|dev)$"));
+    try std.testing.expect(matchesRegex("ababab", "^(ab)+$"));
+    try std.testing.expect(!matchesRegex("ababa", "^(ab)+$"));
+    // Unanchored search and negated character classes
+    try std.testing.expect(matchesRegex("order #9912 confirmed", "#\\d+"));
+    try std.testing.expect(matchesRegex("hello", "^[^0-9]+$"));
+    try std.testing.expect(!matchesRegex("hell0", "^[^0-9]+$"));
+    // Dedicated glob helper still works
+    try std.testing.expect(matchesGlob("hello.home", "*.home"));
+    try std.testing.expect(!matchesGlob("hello.ts", "*.home"));
 }
