@@ -273,6 +273,19 @@ pub const Options = struct {
     rewrite_sound_imports: bool = false,
     /// Module specifier or label reported in blame `TypeError` messages (#816).
     sound_module_name: []const u8 = "<sound-module>",
+    /// Sound-JIT transform #1 (#819): pre-initialize all declared public
+    /// instance fields in declaration order inside the constructor
+    /// (`this.x = undefined;` for uninitialized fields) so instances share a
+    /// single stable JSC hidden-class `Structure` from construction.
+    sound_jit_preinit_class_fields: bool = false,
+    /// Sound-JIT transform #2 (#819): emit Int32 arithmetic hints (`(a + b) | 0`,
+    /// `(a - b) | 0`, `Math.imul(a, b)`) on `i32` / `int32` typed bindings and
+    /// return expressions so JSC keeps arithmetic unboxed in Int32 speculation.
+    sound_jit_int_arith_hints: bool = false,
+    /// Sound-JIT transform #3 (#819): lower proven numeric-literal array
+    /// initializers annotated as `readonly number[]` / `ReadonlyArray<number>` /
+    /// `f64[]` to `new Float64Array([...])` for contiguous unboxed numeric storage.
+    sound_jit_typed_array_numeric: bool = false,
 };
 
 const source_map_mod = @import("source_map.zig");
@@ -371,6 +384,9 @@ pub const Printer = struct {
     /// Optional function name override used while emitting the unguarded
     /// `__home_sound_<name>` body for sound-boundary guards (#816).
     fn_name_override: ?[]const u8 = null,
+    /// True while emitting a function whose declared return type is `i32`/`int32`
+    /// with `sound_jit_int_arith_hints` enabled (#819).
+    current_fn_returns_int32: bool = false,
     /// While a generator/async state machine is being lowered, its rewritten
     /// control-flow (guarded `if (cond) return [3, N];` jumps, etc.) is emitted
     /// in tsc's compact single-line style rather than Bun's break-onto-own-line
@@ -1456,7 +1472,20 @@ pub const Printer = struct {
         // `.comma` so a top-level sequence wraps (`x = (a, b)`).
         if (v.init != hir_mod.none_node_id) {
             try self.write(" = ");
-            try self.printExpr(v.init, .comma);
+            if (self.options.sound_jit_typed_array_numeric and
+                self.isSoundNumericTypedArrayAnnotation(v.type_annotation) and
+                self.isPureNumericLiteralArray(v.init))
+            {
+                try self.write("new Float64Array(");
+                try self.printExpr(v.init, .comma);
+                try self.write(")");
+            } else if (self.options.sound_jit_int_arith_hints and
+                self.isSoundInt32TypeNode(v.type_annotation))
+            {
+                try self.printSoundInt32Expr(v.init);
+            } else {
+                try self.printExpr(v.init, .comma);
+            }
         }
         try self.writeSemi();
     }
@@ -2159,7 +2188,11 @@ pub const Printer = struct {
         try self.write("return");
         if (r.value != hir_mod.none_node_id) {
             try self.write(" ");
-            try self.printExpression(r.value);
+            if (self.options.sound_jit_int_arith_hints and self.current_fn_returns_int32) {
+                try self.printSoundInt32Expr(r.value);
+            } else {
+                try self.printExpression(r.value);
+            }
         }
         try self.writeSemi();
     }
@@ -2295,6 +2328,10 @@ pub const Printer = struct {
         const prev_downlevel = self.in_async_downlevel;
         self.in_async_downlevel = false;
         defer self.in_async_downlevel = prev_downlevel;
+        const prev_returns_int32 = self.current_fn_returns_int32;
+        self.current_fn_returns_int32 = self.options.sound_jit_int_arith_hints and
+            self.isSoundInt32TypeNode(f.return_type);
+        defer self.current_fn_returns_int32 = prev_returns_int32;
         // Track function-nesting depth so `await_expr` at module scope
         // (depth 0) can be distinguished from `await` inside a function.
         self.fn_depth += 1;
@@ -6444,9 +6481,12 @@ pub const Printer = struct {
         // matching tsc's downlevel shape. We also force the same lowering
         // when `useDefineForClassFields: false` so emitted JS uses the
         // legacy assignment semantics rather than ES2022 [[Define]].
-        const downlevel_fields = (!self.options.es_target.supportsNativeClassFields() or
-            !self.options.use_define_for_class_fields) and
-            (self.classHasPublicFieldInit(node) or self.classHasPrivateFieldInit(node));
+        const sound_preinit_fields = self.options.sound_jit_preinit_class_fields and
+            self.classHasAnyPublicInstanceField(node);
+        const downlevel_fields = sound_preinit_fields or
+            ((!self.options.es_target.supportsNativeClassFields() or
+                !self.options.use_define_for_class_fields) and
+                (self.classHasPublicFieldInit(node) or self.classHasPrivateFieldInit(node)));
         try self.write("class");
         if (c.name != hir_mod.none_node_id) {
             try self.write(" ");
@@ -6559,7 +6599,7 @@ pub const Printer = struct {
             // that mustn't be hoisted away.
             if (downlevel_fields and self.hir.kindOf(m) == .object_property) {
                 const op = hir_mod.objectPropertyOf(self.hir, m);
-                if (op.value != hir_mod.none_node_id and
+                if ((op.value != hir_mod.none_node_id or (sound_preinit_fields and !op.is_static)) and
                     self.privateFieldName(op.key) == null and
                     !op.is_accessor)
                 {
@@ -6783,7 +6823,17 @@ pub const Printer = struct {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
             if (op.is_static) continue;
-            if (op.value == hir_mod.none_node_id) continue;
+            if (op.value == hir_mod.none_node_id) {
+                if (self.options.sound_jit_preinit_class_fields and
+                    self.privateFieldName(op.key) == null and
+                    !op.is_accessor)
+                {
+                    try self.write("this.");
+                    try self.printExpression(op.key);
+                    try self.write(" = undefined; ");
+                }
+                continue;
+            }
             // §4.A.7 v2 — private field initializer hoist. Below ES2022
             // private fields lower through per-class WeakMap instances;
             // the field's `<init>` expression needs to land in the
@@ -7753,7 +7803,17 @@ pub const Printer = struct {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
             if (op.is_static) continue;
-            if (op.value == hir_mod.none_node_id) continue;
+            if (op.value == hir_mod.none_node_id) {
+                if (self.options.sound_jit_preinit_class_fields and
+                    self.privateFieldName(op.key) == null and
+                    !op.is_accessor)
+                {
+                    try self.write("this.");
+                    try self.printExpression(op.key);
+                    try self.write(" = undefined; ");
+                }
+                continue;
+            }
             if (self.privateFieldName(op.key)) |pf| {
                 // §4.A.7 / item 33 — private field init routes through the
                 // per-class WeakMap: `#f = v` -> `_<C>_f.set(this, v);`.
@@ -8837,6 +8897,102 @@ pub const Printer = struct {
         self.depth -= 1;
         try self.writeNewlineIndent();
         try self.write("}");
+    }
+
+    fn classHasAnyPublicInstanceField(self: *Printer, class_node: NodeId) bool {
+        for (hir_mod.classMembers(self.hir, class_node)) |m| {
+            if (self.hir.kindOf(m) != .object_property) continue;
+            const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_static or op.is_accessor) continue;
+            if (self.privateFieldName(op.key) != null) continue;
+            return true;
+        }
+        return false;
+    }
+
+    fn isSoundInt32TypeNode(self: *const Printer, type_node: NodeId) bool {
+        if (type_node == hir_mod.none_node_id or self.hir.kindOf(type_node) != .type_ref) return false;
+        const tr = hir_mod.typeRefOf(self.hir, type_node);
+        if (tr.qualifier_len != 0 or tr.args_len != 0) return false;
+        const name = self.interner.get(tr.name);
+        return std.mem.eql(u8, name, "i32") or std.mem.eql(u8, name, "int32");
+    }
+
+    fn isSoundNumericTypedArrayAnnotation(self: *const Printer, type_node: NodeId) bool {
+        if (type_node == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(type_node)) {
+            .readonly_type => blk: {
+                const inner = hir_mod.readonlyTypeOf(self.hir, type_node).operand;
+                if (inner == hir_mod.none_node_id or self.hir.kindOf(inner) != .array_type) break :blk false;
+                break :blk self.isNumericElementTypeNode(hir_mod.arrayTypeOf(self.hir, inner).element);
+            },
+            .array_type => blk: {
+                const elem = hir_mod.arrayTypeOf(self.hir, type_node).element;
+                if (elem == hir_mod.none_node_id or self.hir.kindOf(elem) != .type_ref) break :blk false;
+                const name = self.interner.get(hir_mod.typeRefOf(self.hir, elem).name);
+                break :blk std.mem.eql(u8, name, "f64");
+            },
+            .type_ref => blk: {
+                const tr = hir_mod.typeRefOf(self.hir, type_node);
+                if (tr.qualifier_len != 0) break :blk false;
+                const name = self.interner.get(tr.name);
+                if (!std.mem.eql(u8, name, "ReadonlyArray")) break :blk false;
+                const args = hir_mod.typeRefArgs(self.hir, type_node);
+                break :blk args.len == 1 and self.isNumericElementTypeNode(args[0]);
+            },
+            else => false,
+        };
+    }
+
+    fn isNumericElementTypeNode(self: *const Printer, type_node: NodeId) bool {
+        if (type_node == hir_mod.none_node_id or self.hir.kindOf(type_node) != .type_ref) return false;
+        const tr = hir_mod.typeRefOf(self.hir, type_node);
+        if (tr.qualifier_len != 0 or tr.args_len != 0) return false;
+        const name = self.interner.get(tr.name);
+        return std.mem.eql(u8, name, "number") or std.mem.eql(u8, name, "f64");
+    }
+
+    fn isPureNumericLiteralArray(self: *const Printer, expr_node: NodeId) bool {
+        if (expr_node == hir_mod.none_node_id or self.hir.kindOf(expr_node) != .array_literal) return false;
+        const elems = hir_mod.arrayLiteralElements(self.hir, expr_node);
+        if (elems.len == 0) return false;
+        for (elems) |el| {
+            if (el == hir_mod.none_node_id) return false;
+            switch (self.hir.kindOf(el)) {
+                .literal_number => {},
+                .unary_op => {
+                    const u = hir_mod.unaryOf(self.hir, el);
+                    if ((u.op != .neg and u.op != .plus) or u.operand == hir_mod.none_node_id or self.hir.kindOf(u.operand) != .literal_number) {
+                        return false;
+                    }
+                },
+                else => return false,
+            }
+        }
+        return true;
+    }
+
+    fn printSoundInt32Expr(self: *Printer, expr_node: NodeId) anyerror!void {
+        if (self.hir.kindOf(expr_node) == .binary_op) {
+            const b = hir_mod.binopOf(self.hir, expr_node);
+            if (b.op == .mul) {
+                try self.write("Math.imul(");
+                try self.printExpr(b.lhs, .comma);
+                try self.write(", ");
+                try self.printExpr(b.rhs, .comma);
+                try self.write(")");
+                return;
+            }
+            if (b.op == .add or b.op == .sub) {
+                try self.write("((");
+                try self.printExpr(expr_node, .comma);
+                try self.write(") | 0)");
+                return;
+            }
+        }
+        try self.write("((");
+        try self.printExpr(expr_node, .comma);
+        try self.write(") | 0)");
     }
 
     fn printExportCjs(self: *Printer, node: NodeId, ex: hir_mod.ExportPayload) !void {
@@ -17520,4 +17676,66 @@ test "emit: sound-to-sound import rewrite routes directly to unguarded __home_so
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "import { __home_sound_add as add, __home_sound_scale as mul } from \"./math.js\";") != null);
     try T.expect(std.mem.indexOf(u8, out, "export function __home_sound_run(x)") != null);
+}
+
+test "emit: sound JIT pre-initializes class fields in declaration order (#819)" {
+    const source =
+        \\class Point {
+        \\  x: number;
+        \\  y: number = 0;
+        \\  z: number;
+        \\  constructor(x: number, flag: boolean) {
+        \\    if (flag) this.z = 1;
+        \\    this.x = x;
+        \\  }
+        \\}
+    ;
+    const default_out = try emitWithOpts(source, .{});
+    defer T.allocator.free(default_out);
+    try T.expect(std.mem.indexOf(u8, default_out, "this.x = undefined;") == null);
+
+    const jit_out = try emitWithOpts(source, .{ .sound_jit_preinit_class_fields = true });
+    defer T.allocator.free(jit_out);
+    const ix = std.mem.indexOf(u8, jit_out, "this.x = undefined;") orelse return error.TestUnexpectedResult;
+    const iy = std.mem.indexOf(u8, jit_out, "this.y = 0;") orelse return error.TestUnexpectedResult;
+    const iz = std.mem.indexOf(u8, jit_out, "this.z = undefined;") orelse return error.TestUnexpectedResult;
+    try T.expect(ix < iy and iy < iz);
+}
+
+test "emit: sound JIT emits Int32 arithmetic hints for i32 bindings and returns (#819)" {
+    const source =
+        \\function step(a: i32, b: i32): i32 {
+        \\  const sum: i32 = a + b;
+        \\  const prod: i32 = sum * b;
+        \\  return prod - a;
+        \\}
+    ;
+    const default_out = try emitWithOpts(source, .{});
+    defer T.allocator.free(default_out);
+    try T.expect(std.mem.indexOf(u8, default_out, "Math.imul") == null);
+    try T.expect(std.mem.indexOf(u8, default_out, "| 0") == null);
+
+    const jit_out = try emitWithOpts(source, .{ .sound_jit_int_arith_hints = true });
+    defer T.allocator.free(jit_out);
+    try T.expect(std.mem.indexOf(u8, jit_out, "const sum = ((a + b) | 0);") != null);
+    try T.expect(std.mem.indexOf(u8, jit_out, "const prod = Math.imul(sum, b);") != null);
+    try T.expect(std.mem.indexOf(u8, jit_out, "return ((prod - a) | 0);") != null);
+}
+
+test "emit: sound JIT lowers readonly numeric arrays to Float64Array (#819)" {
+    const source =
+        \\const weights: readonly number[] = [1.5, -2.25, 3];
+        \\const vec: f64[] = [0, 1, 2];
+        \\const dynamic: number[] = [1, 2, 3];
+    ;
+    const default_out = try emitWithOpts(source, .{});
+    defer T.allocator.free(default_out);
+    try T.expect(std.mem.indexOf(u8, default_out, "Float64Array") == null);
+
+    const jit_out = try emitWithOpts(source, .{ .sound_jit_typed_array_numeric = true });
+    defer T.allocator.free(jit_out);
+    try T.expect(std.mem.indexOf(u8, jit_out, "const weights = new Float64Array([1.5, -2.25, 3]);") != null);
+    try T.expect(std.mem.indexOf(u8, jit_out, "const vec = new Float64Array([0, 1, 2]);") != null);
+    // Plain mutable `number[]` stays an Array so `.push()` etc. preserve semantics.
+    try T.expect(std.mem.indexOf(u8, jit_out, "const dynamic = [1, 2, 3];") != null);
 }
