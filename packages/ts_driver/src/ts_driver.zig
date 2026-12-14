@@ -31,6 +31,7 @@ pub const SourceMarkerMatcher = ts_checker.SourceMarkerMatcher;
 pub const SourceMarkerIndex = ts_checker.SourceMarkerIndex;
 pub const ExternalResolver = ts_checker.ExternalResolver;
 pub const source_owners = @import("source_owners.zig");
+pub const source_edit = ts_parser.source_edit;
 pub const StringInterner = string_interner.Interner;
 pub const ScriptObjectExpando = ts_checker.ScriptObjectExpando;
 pub const interface_merge = ts_checker.interface_merge;

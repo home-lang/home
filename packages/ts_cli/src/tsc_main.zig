@@ -3767,6 +3767,72 @@ const CheckerResolverAdapter = struct {
 };
 
 /// Standalone entry, kept for the `zig build home-tsc` benchmark target.
+const EditConfigSourceRequest = struct {
+    source: []const u8,
+    path: []const []const u8,
+    value: []const u8,
+    exportName: ?[]const u8 = null,
+};
+
+const EditConfigSourceResponse = struct {
+    ok: bool,
+    source: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
+};
+
+fn editConfigSourceJson(gpa: std.mem.Allocator, raw_json: []const u8) !struct { ok: bool, payload: []u8 } {
+    var parsed = std.json.parseFromSlice(EditConfigSourceRequest, gpa, raw_json, .{ .ignore_unknown_fields = true }) catch |err| {
+        const resp = try std.json.Stringify.valueAlloc(gpa, EditConfigSourceResponse{
+            .ok = false,
+            .@"error" = @errorName(err),
+        }, .{ .emit_null_optional_fields = false });
+        return .{ .ok = false, .payload = resp };
+    };
+    defer parsed.deinit();
+
+    const edited = ts_driver.source_edit.setNamedExportedString(
+        gpa,
+        parsed.value.source,
+        parsed.value.exportName,
+        parsed.value.path,
+        parsed.value.value,
+    ) catch |err| {
+        const resp = try std.json.Stringify.valueAlloc(gpa, EditConfigSourceResponse{
+            .ok = false,
+            .@"error" = @errorName(err),
+        }, .{ .emit_null_optional_fields = false });
+        return .{ .ok = false, .payload = resp };
+    };
+    defer gpa.free(edited);
+
+    const resp = try std.json.Stringify.valueAlloc(gpa, EditConfigSourceResponse{
+        .ok = true,
+        .source = edited,
+    }, .{ .emit_null_optional_fields = false });
+    return .{ .ok = true, .payload = resp };
+}
+
+fn runEditConfigSource(gpa: std.mem.Allocator) void {
+    const io = std.Options.debug_io;
+    var read_buf: [4096]u8 = undefined;
+    var reader = std.Io.File.stdin().readerStreaming(io, &read_buf);
+    const input = reader.interface.allocRemaining(gpa, std.Io.Limit.limited(16 * 1024 * 1024)) catch |err| {
+        const resp = std.json.Stringify.valueAlloc(gpa, EditConfigSourceResponse{
+            .ok = false,
+            .@"error" = @errorName(err),
+        }, .{ .emit_null_optional_fields = false }) catch std.process.exit(1);
+        defer gpa.free(resp);
+        printStdout("{s}\n", .{resp});
+        std.process.exit(1);
+    };
+    defer gpa.free(input);
+
+    const result = editConfigSourceJson(gpa, input) catch std.process.exit(1);
+    defer gpa.free(result.payload);
+    printStdout("{s}\n", .{result.payload});
+    if (!result.ok) std.process.exit(1);
+}
+
 /// Users reach the same code through `home tsc`.
 pub fn main(init: std.process.Init) !void {
     var args_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -3795,6 +3861,11 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         // Expand `@response-file` args (TS5083 / TS6045 on failure) before
         // option parsing, the way tsc does.
         expandResponseFiles(gpa, args_arena.allocator(), args, &argv, 0);
+    }
+
+    if (argv.items.len > 0 and std.mem.eql(u8, argv.items[0], "--edit-config-source")) {
+        runEditConfigSource(gpa);
+        return;
     }
 
     // `tsc -b` / `tsc --build` (build mode) must be the FIRST argument.
@@ -9716,4 +9787,22 @@ test "tsc_main: resolver JSON policy preserves configured false and resolution d
         cfg.compiler_options.resolve_json_module = false;
         try std.testing.expect(!resolverConfigFromConfig(arena.allocator(), cfg, null).resolve_json);
     }
+}
+
+test "tsc_main: editConfigSourceJson preserves source and fails closed on dynamic exports (#977)" {
+    const ok_req =
+        \\{"source":"const cfg = defineConfig({ dependencies: { redis: '^7.2.0' } })\nexport default cfg\n","path":["dependencies","redis"],"value":"^7.4.0"}
+    ;
+    const ok_res = try editConfigSourceJson(std.testing.allocator, ok_req);
+    defer std.testing.allocator.free(ok_res.payload);
+    try std.testing.expect(ok_res.ok);
+    try std.testing.expect(std.mem.indexOf(u8, ok_res.payload, "redis: '^7.4.0'") != null);
+
+    const err_req =
+        \\{"source":"let cfg = { dependencies: { redis: '^7.2.0' } }; export default cfg","path":["dependencies","redis"],"value":"^7.4.0"}
+    ;
+    const err_res = try editConfigSourceJson(std.testing.allocator, err_req);
+    defer std.testing.allocator.free(err_res.payload);
+    try std.testing.expect(!err_res.ok);
+    try std.testing.expect(std.mem.indexOf(u8, err_res.payload, "DynamicSourceExport") != null);
 }

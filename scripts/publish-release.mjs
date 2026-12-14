@@ -261,11 +261,12 @@ export function verifyAndPrepareRelease(options) {
     mkdirSync(consumerDir, { recursive: true })
     runChecked('tar', ['-xzf', tarballPath, '-C', consumerDir])
     const consumerScript = [
-      `import { readReleaseManifest, resolveHostTarget, getPackageVersion } from ${JSON.stringify(join(consumerDir, 'package/dist/index.js'))};`,
+      `import { readReleaseManifest, resolveHostTarget, getPackageVersion, editConfigSource } from ${JSON.stringify(join(consumerDir, 'package/dist/index.js'))};`,
       `const m = readReleaseManifest();`,
       `if (m.version !== ${JSON.stringify(version)}) throw new Error('version mismatch');`,
       `if (m.sourceSha !== ${JSON.stringify(headSha)}) throw new Error('sha mismatch');`,
       `if (getPackageVersion() !== ${JSON.stringify(version)}) throw new Error('pkg version mismatch');`,
+      `if (typeof editConfigSource !== 'function') throw new Error('missing editConfigSource export');`,
       `resolveHostTarget();`,
       `console.log(JSON.stringify({ ok: true, version: m.version, tag: m.tag, artifacts: m.artifacts.length }));`,
     ].join('\n')

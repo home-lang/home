@@ -181,3 +181,67 @@ export function runHome(args: readonly string[], options: { binaryPath?: string,
     stderr: result.stderr ?? '',
   }
 }
+
+export interface EditConfigSourceOptions {
+  source: string
+  path: readonly string[]
+  value: string
+  exportName?: string
+  binaryPath?: string
+}
+
+export interface EditConfigSourceResult {
+  source: string
+  changed: boolean
+}
+
+export function resolveHomeTscBinary(options: { binaryPath?: string } = {}): { bin: string, prefixArgs: string[] } {
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  const tscCandidates = [
+    options.binaryPath,
+    process.env.HOME_TSC_BIN_PATH,
+    process.env.HOME_BIN_DIR ? join(process.env.HOME_BIN_DIR, `home-tsc${ext}`) : undefined,
+    process.env.HOME ? join(process.env.HOME, '.home', 'bin', `home-tsc${ext}`) : undefined,
+  ].filter((value): value is string => Boolean(value))
+
+  for (const candidate of tscCandidates) {
+    if (existsSync(candidate)) {
+      return { bin: candidate, prefixArgs: [] }
+    }
+  }
+
+  return { bin: resolveHomeBinary(), prefixArgs: ['tsc'] }
+}
+
+/**
+ * Source-preserving TypeScript configuration edit via Home's native frontend (#977).
+ * Performs no file I/O and evaluates no user modules; callers own atomic persistence.
+ */
+export function editConfigSource(options: EditConfigSourceOptions): EditConfigSourceResult {
+  const { bin, prefixArgs } = resolveHomeTscBinary({ binaryPath: options.binaryPath })
+  const payload = JSON.stringify({
+    source: options.source,
+    path: options.path,
+    value: options.value,
+    ...(options.exportName ? { exportName: options.exportName } : {}),
+  })
+  const result = spawnSync(bin, [...prefixArgs, '--edit-config-source'], {
+    input: payload,
+    encoding: 'utf8',
+  })
+  if (result.error) {
+    throw result.error
+  }
+  const stdout = (result.stdout ?? '').trim()
+  if (!stdout) {
+    throw new Error(`Native config editor returned no output (exit ${result.status ?? 1}): ${result.stderr ?? ''}`)
+  }
+  const parsed = JSON.parse(stdout) as { ok: boolean, source?: string, error?: string }
+  if (!parsed.ok || typeof parsed.source !== 'string') {
+    throw new Error(`Config source edit failed: ${parsed.error ?? `exit ${result.status ?? 1}`}`)
+  }
+  return {
+    source: parsed.source,
+    changed: parsed.source !== options.source,
+  }
+}
