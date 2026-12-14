@@ -15,9 +15,14 @@ fn freePathList(allocator: std.mem.Allocator, paths: []const []const u8) void {
 // Build Configuration
 // ============================================================================
 
+const opt_debug: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "debug")) .debug else .Debug;
+const opt_safe: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "safe")) .safe else .ReleaseSafe;
+const opt_fast: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "fast")) .fast else .ReleaseFast;
+const opt_small: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "small")) .small else .ReleaseSmall;
+
 pub const BuildConfig = struct {
     /// Optimization mode
-    optimize: std.builtin.OptimizeMode = .debug,
+    optimize: std.builtin.OptimizeMode = opt_debug,
     /// Target architecture
     target: std.Target,
     /// Output executable path
@@ -103,7 +108,7 @@ pub const BuildPipeline = struct {
         // Phase 2: Link-time optimization (if enabled)
         var optimized_files: ?[]const []const u8 = null;
         defer if (optimized_files) |paths| freePathList(self.allocator, paths);
-        if (self.config.lto_enabled and self.config.optimize != .debug) {
+        if (self.config.lto_enabled and self.config.optimize != opt_debug) {
             if (self.config.verbose) {
                 std.debug.print("\n=== Phase 2: Link-Time Optimization ===\n", .{});
             }
@@ -262,8 +267,8 @@ pub const BuildPipeline = struct {
             .script_path = script_path,
             .output_path = self.config.output_path,
             .object_files = object_files,
-            .gc_sections = self.config.optimize != .debug,
-            .strip = self.config.optimize == .small,
+            .gc_sections = self.config.optimize != opt_debug,
+            .strip = self.config.optimize == opt_small,
             .verbose = self.config.verbose,
         };
 
@@ -395,7 +400,7 @@ pub const BuildProfile = struct {
     pub fn dev(allocator: std.mem.Allocator, sources: []const []const u8, output: []const u8) BuildConfig {
         _ = allocator;
         return .{
-            .optimize = .debug,
+            .optimize = opt_debug,
             .target = @import("builtin").target,
             .output_path = output,
             .sources = sources,
@@ -408,7 +413,7 @@ pub const BuildProfile = struct {
     pub fn release(allocator: std.mem.Allocator, sources: []const []const u8, output: []const u8) BuildConfig {
         _ = allocator;
         return .{
-            .optimize = .fast,
+            .optimize = opt_fast,
             .target = @import("builtin").target,
             .output_path = output,
             .sources = sources,
@@ -430,7 +435,7 @@ pub const BuildProfile = struct {
     pub fn releaseSmall(allocator: std.mem.Allocator, sources: []const []const u8, output: []const u8) BuildConfig {
         _ = allocator;
         return .{
-            .optimize = .small,
+            .optimize = opt_small,
             .target = @import("builtin").target,
             .output_path = output,
             .sources = sources,
@@ -452,7 +457,7 @@ pub const BuildProfile = struct {
     pub fn armCortexM(allocator: std.mem.Allocator, sources: []const []const u8, output: []const u8) BuildConfig {
         _ = allocator;
         return .{
-            .optimize = .small,
+            .optimize = opt_small,
             .target = std.Target{
                 .cpu = std.Target.Cpu{
                     .arch = .thumb,
@@ -479,7 +484,7 @@ pub const BuildProfile = struct {
     pub fn x86_64Kernel(allocator: std.mem.Allocator, sources: []const []const u8, output: []const u8) BuildConfig {
         _ = allocator;
         return .{
-            .optimize = .fast,
+            .optimize = opt_fast,
             .target = std.Target{
                 .cpu = std.Target.Cpu{
                     .arch = .x86_64,
@@ -516,7 +521,7 @@ test "build pipeline creation" {
     var pipeline = try BuildPipeline.init(allocator, std.testing.io, config);
     defer pipeline.deinit();
 
-    try std.testing.expectEqual(std.builtin.OptimizeMode.debug, pipeline.config.optimize);
+    try std.testing.expectEqual(opt_debug, pipeline.config.optimize);
     try std.testing.expect(!pipeline.config.lto_enabled);
 }
 
@@ -525,11 +530,11 @@ test "build profiles" {
     const sources = [_][]const u8{"main.home"};
 
     const dev = BuildProfile.dev(allocator, &sources, "dev_output");
-    try std.testing.expectEqual(std.builtin.OptimizeMode.debug, dev.optimize);
+    try std.testing.expectEqual(opt_debug, dev.optimize);
     try std.testing.expect(!dev.lto_enabled);
 
     const release = BuildProfile.release(allocator, &sources, "release_output");
-    try std.testing.expectEqual(std.builtin.OptimizeMode.fast, release.optimize);
+    try std.testing.expectEqual(opt_fast, release.optimize);
     try std.testing.expect(release.lto_enabled);
     try std.testing.expectEqual(lto.LtoLevel.Fat, release.lto_config.level);
 }

@@ -176,8 +176,9 @@ pub fn generateJsonReport(
     result: CoverageResult,
     output_path: []const u8,
 ) !void {
-    const file = try std.fs.cwd().createFile(output_path, .{});
-    defer file.close();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = try std.Io.Dir.cwd().createFile(io, output_path, .{});
+    defer file.close(io);
 
     const json = try std.fmt.allocPrint(allocator,
         \\{{
@@ -195,7 +196,7 @@ pub fn generateJsonReport(
         \\}}
         \\
     , .{
-        std.time.timestamp(),
+        std.Io.Clock.real.now(io).toSeconds(),
         result.total_lines,
         result.covered_lines,
         result.linePercentage(),
@@ -209,7 +210,7 @@ pub fn generateJsonReport(
     });
     defer allocator.free(json);
 
-    try file.writeAll(json);
+    try file.writeStreamingAll(io, json);
 }
 
 /// Generate LCOV coverage report for CI integration
@@ -218,8 +219,9 @@ pub fn generateLcovReport(
     result: CoverageResult,
     output_path: []const u8,
 ) !void {
-    const file = try std.fs.cwd().createFile(output_path, .{});
-    defer file.close();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = try std.Io.Dir.cwd().createFile(io, output_path, .{});
+    defer file.close(io);
 
     const lcov = try std.fmt.allocPrint(allocator,
         \\TN:
@@ -243,7 +245,7 @@ pub fn generateLcovReport(
     });
     defer allocator.free(lcov);
 
-    try file.writeAll(lcov);
+    try file.writeStreamingAll(io, lcov);
 }
 
 // ============================================================================

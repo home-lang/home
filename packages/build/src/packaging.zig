@@ -153,8 +153,15 @@ pub const PackageBuilder = struct {
 
     /// Build the package
     pub fn build(self: *PackageBuilder) ![]const u8 {
+        var threaded = std.Io.Threaded.init(self.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+
         // Ensure output directory exists
-        try std.fs.cwd().makePath(self.output_dir);
+        try std.Io.Dir.cwd().createDirPath(io, self.output_dir);
+
+        const target_str = try self.target.toString(self.allocator);
+        defer self.allocator.free(target_str);
 
         const package_name = try std.fmt.allocPrint(
             self.allocator,
@@ -162,7 +169,7 @@ pub const PackageBuilder = struct {
             .{
                 self.metadata.name,
                 self.metadata.version,
-                try self.target.toString(self.allocator),
+                target_str,
                 self.format.extension(),
             },
         );
@@ -172,33 +179,63 @@ pub const PackageBuilder = struct {
             self.allocator,
             &.{ self.output_dir, package_name },
         );
+        errdefer self.allocator.free(output_path);
 
         switch (self.format) {
-            .tarball => try self.buildTarball(output_path),
-            .zip => try self.buildZip(output_path),
-            .deb => try self.buildDeb(output_path),
-            .rpm => try self.buildRpm(output_path),
-            .dmg => try self.buildDmg(output_path),
-            .msi => try self.buildMsi(output_path),
-            .appimage => try self.buildAppImage(output_path),
-            .flatpak => try self.buildFlatpak(output_path),
-            .snap => try self.buildSnap(output_path),
+            .tarball => try self.buildTarball(io, output_path),
+            .zip => try self.buildZip(io, output_path),
+            .deb => try self.buildDeb(io, output_path),
+            .rpm => try self.buildRpm(io, output_path),
+            .dmg => try self.buildDmg(io, output_path),
+            .msi => try self.buildMsi(io, output_path),
+            .appimage => try self.buildAppImage(io, output_path),
+            .flatpak => try self.buildFlatpak(io, output_path),
+            .snap => try self.buildSnap(io, output_path),
         }
 
         return output_path;
     }
 
-    fn buildTarball(self: *PackageBuilder, output_path: []const u8) !void {
+    fn nowSeconds(io: std.Io) i64 {
+        return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+    }
+
+    fn writeFileAll(io: std.Io, path: []const u8, content: []const u8) !void {
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, content);
+    }
+
+    fn setFileMode(io: std.Io, path: []const u8, mode: u32) void {
+        if (!@hasDecl(std.Io.File.Permissions, "fromMode")) return;
+        const f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write }) catch return;
+        defer f.close(io);
+        f.setPermissions(io, std.Io.File.Permissions.fromMode(@intCast(mode))) catch {};
+    }
+
+    fn copyCwdFile(io: std.Io, src: []const u8, dst: []const u8) !void {
+        const cwd = std.Io.Dir.cwd();
+        try cwd.copyFile(src, cwd, dst, io, .{});
+    }
+
+    fn runTool(self: *PackageBuilder, io: std.Io, argv: []const []const u8, cwd_path: ?[]const u8) !std.process.RunResult {
+        return std.process.run(self.allocator, io, .{
+            .argv = argv,
+            .cwd = if (cwd_path) |p| .{ .path = p } else .inherit,
+        });
+    }
+
+    fn buildTarball(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Create temporary directory for staging
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-pkg-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         // Copy files to staging directory
         for (self.files.items) |file| {
@@ -206,48 +243,42 @@ pub const PackageBuilder = struct {
             defer self.allocator.free(dest_path);
 
             const dest_dir = std.fs.path.dirname(dest_path) orelse temp_dir;
-            try std.fs.cwd().makePath(dest_dir);
+            try std.Io.Dir.cwd().createDirPath(io, dest_dir);
 
-            try std.fs.cwd().copyFile(file.source, std.fs.cwd(), dest_path, .{});
+            try copyCwdFile(io, file.source, dest_path);
 
             // Set permissions
-            if (std.fs.cwd().openFile(dest_path, .{})) |f| {
-                defer f.close();
-                try f.chmod(file.mode);
-            } else |_| {}
+            setFileMode(io, dest_path, file.mode);
         }
 
         // Create tarball using tar command
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{
-                "tar",
-                "-czf",
-                output_path,
-                "-C",
-                temp_dir,
-                ".",
-            },
-        });
+        const result = try self.runTool(io, &.{
+            "tar",
+            "-czf",
+            output_path,
+            "-C",
+            temp_dir,
+            ".",
+        }, null);
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
 
-        if (result.term.Exited != 0) {
+        if (!result.term.success()) {
             return error.TarFailed;
         }
     }
 
-    fn buildZip(self: *PackageBuilder, output_path: []const u8) !void {
+    fn buildZip(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Similar to tarball but uses zip
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-pkg-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         // Copy files
         for (self.files.items) |file| {
@@ -255,46 +286,42 @@ pub const PackageBuilder = struct {
             defer self.allocator.free(dest_path);
 
             const dest_dir = std.fs.path.dirname(dest_path) orelse temp_dir;
-            try std.fs.cwd().makePath(dest_dir);
+            try std.Io.Dir.cwd().createDirPath(io, dest_dir);
 
-            try std.fs.cwd().copyFile(file.source, std.fs.cwd(), dest_path, .{});
+            try copyCwdFile(io, file.source, dest_path);
         }
 
         // Create zip using zip command
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{
-                "zip",
-                "-r",
-                output_path,
-                ".",
-            },
-            .cwd = temp_dir,
-        });
+        const result = try self.runTool(io, &.{
+            "zip",
+            "-r",
+            output_path,
+            ".",
+        }, temp_dir);
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
 
-        if (result.term.Exited != 0) {
+        if (!result.term.success()) {
             return error.ZipFailed;
         }
     }
 
-    fn buildDeb(self: *PackageBuilder, output_path: []const u8) !void {
+    fn buildDeb(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Create Debian package structure
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-deb-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         // Create DEBIAN directory
         const debian_dir = try std.fs.path.join(self.allocator, &.{ temp_dir, "DEBIAN" });
         defer self.allocator.free(debian_dir);
-        try std.fs.cwd().makePath(debian_dir);
+        try std.Io.Dir.cwd().createDirPath(io, debian_dir);
 
         // Create control file
         const control_path = try std.fs.path.join(self.allocator, &.{ debian_dir, "control" });
@@ -322,14 +349,12 @@ pub const PackageBuilder = struct {
         );
         defer self.allocator.free(control_content);
 
-        const control_file = try std.fs.cwd().createFile(control_path, .{});
-        defer control_file.close();
-        try control_file.writeAll(control_content);
+        try writeFileAll(io, control_path, control_content);
 
         // Create usr/local/bin directory for executables
         const bin_dir = try std.fs.path.join(self.allocator, &.{ temp_dir, "usr", "local", "bin" });
         defer self.allocator.free(bin_dir);
-        try std.fs.cwd().makePath(bin_dir);
+        try std.Io.Dir.cwd().createDirPath(io, bin_dir);
 
         // Copy files to package structure
         for (self.files.items) |file| {
@@ -340,54 +365,48 @@ pub const PackageBuilder = struct {
             defer self.allocator.free(dest_path);
 
             const dest_dir = std.fs.path.dirname(dest_path) orelse temp_dir;
-            try std.fs.cwd().makePath(dest_dir);
-            try std.fs.cwd().copyFile(file.source, std.fs.cwd(), dest_path, .{});
+            try std.Io.Dir.cwd().createDirPath(io, dest_dir);
+            try copyCwdFile(io, file.source, dest_path);
 
             // Set permissions
-            if (std.fs.cwd().openFile(dest_path, .{ .mode = .read_write })) |f| {
-                defer f.close();
-                try f.chmod(file.mode);
-            } else |_| {}
+            setFileMode(io, dest_path, file.mode);
         }
 
         // Build deb package using dpkg-deb
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{
-                "dpkg-deb",
-                "--build",
-                "--root-owner-group",
-                temp_dir,
-                output_path,
-            },
-        });
+        const result = try self.runTool(io, &.{
+            "dpkg-deb",
+            "--build",
+            "--root-owner-group",
+            temp_dir,
+            output_path,
+        }, null);
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
 
-        if (result.term.Exited != 0) {
+        if (!result.term.success()) {
             std.debug.print("dpkg-deb error: {s}\n", .{result.stderr});
             return error.DebBuildFailed;
         }
     }
 
-    fn buildRpm(self: *PackageBuilder, output_path: []const u8) !void {
+    fn buildRpm(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Create RPM spec file and build
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-rpm-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         // Create rpmbuild directory structure
         const dirs = [_][]const u8{ "BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS", "BUILDROOT" };
         for (dirs) |dir| {
             const dir_path = try std.fs.path.join(self.allocator, &.{ temp_dir, dir });
             defer self.allocator.free(dir_path);
-            try std.fs.cwd().makePath(dir_path);
+            try std.Io.Dir.cwd().createDirPath(io, dir_path);
         }
 
         // Create spec file
@@ -445,14 +464,14 @@ pub const PackageBuilder = struct {
         );
         defer self.allocator.free(spec_content);
 
-        const spec_file = try std.fs.cwd().createFile(spec_path, .{});
-        defer spec_file.close();
-        try spec_file.writeAll(spec_content);
+        try writeFileAll(io, spec_path, spec_content);
 
         // Copy source files to BUILDROOT
-        const buildroot = try std.fs.path.join(self.allocator, &.{ temp_dir, "BUILDROOT", try std.fmt.allocPrint(self.allocator, "{s}-{s}-1.{s}", .{ self.metadata.name, self.metadata.version, arch_str }) });
+        const buildroot_leaf = try std.fmt.allocPrint(self.allocator, "{s}-{s}-1.{s}", .{ self.metadata.name, self.metadata.version, arch_str });
+        defer self.allocator.free(buildroot_leaf);
+        const buildroot = try std.fs.path.join(self.allocator, &.{ temp_dir, "BUILDROOT", buildroot_leaf });
         defer self.allocator.free(buildroot);
-        try std.fs.cwd().makePath(buildroot);
+        try std.Io.Dir.cwd().createDirPath(io, buildroot);
 
         for (self.files.items) |file| {
             const dest_path = if (std.mem.startsWith(u8, file.destination, "bin/"))
@@ -462,25 +481,24 @@ pub const PackageBuilder = struct {
             defer self.allocator.free(dest_path);
 
             const dest_dir = std.fs.path.dirname(dest_path) orelse buildroot;
-            try std.fs.cwd().makePath(dest_dir);
-            try std.fs.cwd().copyFile(file.source, std.fs.cwd(), dest_path, .{});
+            try std.Io.Dir.cwd().createDirPath(io, dest_dir);
+            try copyCwdFile(io, file.source, dest_path);
         }
 
         // Build RPM
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{
-                "rpmbuild",
-                "-bb",
-                "--define",
-                try std.fmt.allocPrint(self.allocator, "_topdir {s}", .{temp_dir}),
-                spec_path,
-            },
-        });
+        const topdir_def = try std.fmt.allocPrint(self.allocator, "_topdir {s}", .{temp_dir});
+        defer self.allocator.free(topdir_def);
+        const result = try self.runTool(io, &.{
+            "rpmbuild",
+            "-bb",
+            "--define",
+            topdir_def,
+            spec_path,
+        }, null);
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
 
-        if (result.term.Exited != 0) {
+        if (!result.term.success()) {
             std.debug.print("rpmbuild error: {s}\n", .{result.stderr});
             return error.RpmBuildFailed;
         }
@@ -489,31 +507,31 @@ pub const PackageBuilder = struct {
         const rpm_dir = try std.fs.path.join(self.allocator, &.{ temp_dir, "RPMS", arch_str });
         defer self.allocator.free(rpm_dir);
 
-        var dir = try std.fs.cwd().openDir(rpm_dir, .{ .iterate = true });
-        defer dir.close();
+        var dir = try std.Io.Dir.cwd().openDir(io, rpm_dir, .{ .iterate = true });
+        defer dir.close(io);
 
         var iter = dir.iterate();
-        while (try iter.next()) |entry| {
+        while (try iter.next(io)) |entry| {
             if (std.mem.endsWith(u8, entry.name, ".rpm")) {
                 const rpm_path = try std.fs.path.join(self.allocator, &.{ rpm_dir, entry.name });
                 defer self.allocator.free(rpm_path);
-                try std.fs.cwd().copyFile(rpm_path, std.fs.cwd(), output_path, .{});
+                try copyCwdFile(io, rpm_path, output_path);
                 break;
             }
         }
     }
 
-    fn buildDmg(self: *PackageBuilder, output_path: []const u8) !void {
+    fn buildDmg(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Create macOS DMG disk image
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-dmg-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         // Create .app bundle structure
         const app_name = try std.fmt.allocPrint(self.allocator, "{s}.app", .{self.metadata.name});
@@ -531,8 +549,8 @@ pub const PackageBuilder = struct {
         const resources_dir = try std.fs.path.join(self.allocator, &.{ contents_dir, "Resources" });
         defer self.allocator.free(resources_dir);
 
-        try std.fs.cwd().makePath(macos_dir);
-        try std.fs.cwd().makePath(resources_dir);
+        try std.Io.Dir.cwd().createDirPath(io, macos_dir);
+        try std.Io.Dir.cwd().createDirPath(io, resources_dir);
 
         // Create Info.plist
         const plist_path = try std.fs.path.join(self.allocator, &.{ contents_dir, "Info.plist" });
@@ -581,9 +599,7 @@ pub const PackageBuilder = struct {
         );
         defer self.allocator.free(plist_content);
 
-        const plist_file = try std.fs.cwd().createFile(plist_path, .{});
-        defer plist_file.close();
-        try plist_file.writeAll(plist_content);
+        try writeFileAll(io, plist_path, plist_content);
 
         // Copy files to app bundle
         for (self.files.items) |file| {
@@ -594,15 +610,12 @@ pub const PackageBuilder = struct {
             defer self.allocator.free(dest_path);
 
             const dest_dir = std.fs.path.dirname(dest_path) orelse macos_dir;
-            try std.fs.cwd().makePath(dest_dir);
-            try std.fs.cwd().copyFile(file.source, std.fs.cwd(), dest_path, .{});
+            try std.Io.Dir.cwd().createDirPath(io, dest_dir);
+            try copyCwdFile(io, file.source, dest_path);
 
             // Set executable permissions for binaries
             if (std.mem.startsWith(u8, file.destination, "bin/")) {
-                if (std.fs.cwd().openFile(dest_path, .{ .mode = .read_write })) |f| {
-                    defer f.close();
-                    try f.chmod(0o755);
-                } else |_| {}
+                setFileMode(io, dest_path, 0o755);
             }
         }
 
@@ -611,47 +624,43 @@ pub const PackageBuilder = struct {
         defer self.allocator.free(apps_link);
 
         // Use ln -s for symlink (more portable)
-        _ = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "ln", "-s", "/Applications", apps_link },
-        });
+        const ln_res = try self.runTool(io, &.{ "ln", "-s", "/Applications", apps_link }, null);
+        self.allocator.free(ln_res.stdout);
+        self.allocator.free(ln_res.stderr);
 
         // Create DMG using hdiutil
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{
-                "hdiutil",
-                "create",
-                "-volname",
-                self.metadata.name,
-                "-srcfolder",
-                temp_dir,
-                "-ov",
-                "-format",
-                "UDZO",
-                output_path,
-            },
-        });
+        const result = try self.runTool(io, &.{
+            "hdiutil",
+            "create",
+            "-volname",
+            self.metadata.name,
+            "-srcfolder",
+            temp_dir,
+            "-ov",
+            "-format",
+            "UDZO",
+            output_path,
+        }, null);
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
 
-        if (result.term.Exited != 0) {
+        if (!result.term.success()) {
             std.debug.print("hdiutil error: {s}\n", .{result.stderr});
             return error.DmgBuildFailed;
         }
     }
 
-    fn buildMsi(self: *PackageBuilder, output_path: []const u8) !void {
+    fn buildMsi(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Create Windows MSI installer using WiX or native tools
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-msi-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         // Generate a UUID for the product (deterministic based on name+version)
         const product_uuid = try generateUuid(self.allocator, self.metadata.name, self.metadata.version);
@@ -731,26 +740,21 @@ pub const PackageBuilder = struct {
         );
         defer self.allocator.free(wxs_content);
 
-        const wxs_file = try std.fs.cwd().createFile(wxs_path, .{});
-        defer wxs_file.close();
-        try wxs_file.writeAll(wxs_content);
+        try writeFileAll(io, wxs_path, wxs_content);
 
         // Check if WiX tools are available
-        const candle_result = std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "which", "candle" },
-        }) catch {
+        const candle_result = self.runTool(io, &.{ "which", "candle" }, null) catch {
             // WiX not available, create simple zip as fallback for Windows
             std.debug.print("WiX toolset not found, creating zip package for Windows instead\n", .{});
-            try self.buildZip(output_path);
+            try self.buildZip(io, output_path);
             return;
         };
         defer self.allocator.free(candle_result.stdout);
         defer self.allocator.free(candle_result.stderr);
 
-        if (candle_result.term.Exited != 0) {
+        if (!candle_result.term.success()) {
             std.debug.print("WiX toolset not found, creating zip package for Windows instead\n", .{});
-            try self.buildZip(output_path);
+            try self.buildZip(io, output_path);
             return;
         }
 
@@ -758,43 +762,37 @@ pub const PackageBuilder = struct {
         const wixobj_path = try std.fs.path.join(self.allocator, &.{ temp_dir, "installer.wixobj" });
         defer self.allocator.free(wixobj_path);
 
-        const candle = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "candle", "-o", wixobj_path, wxs_path },
-        });
+        const candle = try self.runTool(io, &.{ "candle", "-o", wixobj_path, wxs_path }, null);
         defer self.allocator.free(candle.stdout);
         defer self.allocator.free(candle.stderr);
 
-        if (candle.term.Exited != 0) {
+        if (!candle.term.success()) {
             std.debug.print("candle error: {s}\n", .{candle.stderr});
             return error.MsiBuildFailed;
         }
 
         // Link with light
-        const light = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "light", "-o", output_path, wixobj_path },
-        });
+        const light = try self.runTool(io, &.{ "light", "-o", output_path, wixobj_path }, null);
         defer self.allocator.free(light.stdout);
         defer self.allocator.free(light.stderr);
 
-        if (light.term.Exited != 0) {
+        if (!light.term.success()) {
             std.debug.print("light error: {s}\n", .{light.stderr});
             return error.MsiBuildFailed;
         }
     }
 
-    fn buildAppImage(self: *PackageBuilder, output_path: []const u8) !void {
+    fn buildAppImage(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Create Linux AppImage
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-appimage-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         // Create AppDir structure
         const appdir = try std.fs.path.join(self.allocator, &.{ temp_dir, "AppDir" });
@@ -809,9 +807,9 @@ pub const PackageBuilder = struct {
         const usr_icons = try std.fs.path.join(self.allocator, &.{ appdir, "usr", "share", "icons", "hicolor", "256x256", "apps" });
         defer self.allocator.free(usr_icons);
 
-        try std.fs.cwd().makePath(usr_bin);
-        try std.fs.cwd().makePath(usr_share);
-        try std.fs.cwd().makePath(usr_icons);
+        try std.Io.Dir.cwd().createDirPath(io, usr_bin);
+        try std.Io.Dir.cwd().createDirPath(io, usr_share);
+        try std.Io.Dir.cwd().createDirPath(io, usr_icons);
 
         // Copy files
         for (self.files.items) |file| {
@@ -822,19 +820,18 @@ pub const PackageBuilder = struct {
             defer self.allocator.free(dest_path);
 
             const dest_dir = std.fs.path.dirname(dest_path) orelse usr_bin;
-            try std.fs.cwd().makePath(dest_dir);
-            try std.fs.cwd().copyFile(file.source, std.fs.cwd(), dest_path, .{});
+            try std.Io.Dir.cwd().createDirPath(io, dest_dir);
+            try copyCwdFile(io, file.source, dest_path);
 
             if (std.mem.startsWith(u8, file.destination, "bin/")) {
-                if (std.fs.cwd().openFile(dest_path, .{ .mode = .read_write })) |f| {
-                    defer f.close();
-                    try f.chmod(0o755);
-                } else |_| {}
+                setFileMode(io, dest_path, 0o755);
             }
         }
 
         // Create .desktop file
-        const desktop_path = try std.fs.path.join(self.allocator, &.{ usr_share, try std.fmt.allocPrint(self.allocator, "{s}.desktop", .{self.metadata.name}) });
+        const desktop_filename = try std.fmt.allocPrint(self.allocator, "{s}.desktop", .{self.metadata.name});
+        defer self.allocator.free(desktop_filename);
+        const desktop_path = try std.fs.path.join(self.allocator, &.{ usr_share, desktop_filename });
         defer self.allocator.free(desktop_path);
 
         const desktop_content = try std.fmt.allocPrint(
@@ -853,9 +850,7 @@ pub const PackageBuilder = struct {
         );
         defer self.allocator.free(desktop_content);
 
-        const desktop_file = try std.fs.cwd().createFile(desktop_path, .{});
-        defer desktop_file.close();
-        try desktop_file.writeAll(desktop_content);
+        try writeFileAll(io, desktop_path, desktop_content);
 
         // Create AppRun script
         const apprun_path = try std.fs.path.join(self.allocator, &.{ appdir, "AppRun" });
@@ -872,71 +867,63 @@ pub const PackageBuilder = struct {
         );
         defer self.allocator.free(apprun_content);
 
-        const apprun_file = try std.fs.cwd().createFile(apprun_path, .{});
-        defer apprun_file.close();
-        try apprun_file.writeAll(apprun_content);
-        try apprun_file.chmod(0o755);
+        try writeFileAll(io, apprun_path, apprun_content);
+        setFileMode(io, apprun_path, 0o755);
 
         // Create symlinks at AppDir root
-        const desktop_link = try std.fs.path.join(self.allocator, &.{ appdir, try std.fmt.allocPrint(self.allocator, "{s}.desktop", .{self.metadata.name}) });
+        const desktop_link = try std.fs.path.join(self.allocator, &.{ appdir, desktop_filename });
         defer self.allocator.free(desktop_link);
+        const desktop_target = try std.fmt.allocPrint(self.allocator, "usr/share/applications/{s}", .{desktop_filename});
+        defer self.allocator.free(desktop_target);
 
-        _ = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "ln", "-sf", try std.fmt.allocPrint(self.allocator, "usr/share/applications/{s}.desktop", .{self.metadata.name}), desktop_link },
-        });
+        const ln_res = try self.runTool(io, &.{ "ln", "-sf", desktop_target, desktop_link }, null);
+        self.allocator.free(ln_res.stdout);
+        self.allocator.free(ln_res.stderr);
 
         // Check for appimagetool
-        const tool_check = std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "which", "appimagetool" },
-        }) catch {
+        const tool_check = self.runTool(io, &.{ "which", "appimagetool" }, null) catch {
             std.debug.print("appimagetool not found. Install from https://appimage.github.io/\n", .{});
             std.debug.print("Creating tarball instead...\n", .{});
-            try self.buildTarball(output_path);
+            try self.buildTarball(io, output_path);
             return;
         };
         defer self.allocator.free(tool_check.stdout);
         defer self.allocator.free(tool_check.stderr);
 
-        if (tool_check.term.Exited != 0) {
+        if (!tool_check.term.success()) {
             std.debug.print("appimagetool not found, creating tarball instead\n", .{});
-            try self.buildTarball(output_path);
+            try self.buildTarball(io, output_path);
             return;
         }
 
         // Create AppImage
-        const arch_str = switch (self.target.arch) {
-            .x86_64 => "x86_64",
-            .aarch64 => "aarch64",
-            else => "x86_64",
+        const arch_env = switch (self.target.arch) {
+            .x86_64 => "ARCH=x86_64",
+            .aarch64 => "ARCH=aarch64",
+            else => "ARCH=x86_64",
         };
 
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "appimagetool", "--comp", "gzip", appdir, output_path },
-            .env_map = &.{.{ "ARCH", arch_str }},
-        });
+        const result = try self.runTool(io, &.{ "env", arch_env, "appimagetool", "--comp", "gzip", appdir, output_path }, null);
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
 
-        if (result.term.Exited != 0) {
+        if (!result.term.success()) {
             std.debug.print("appimagetool error: {s}\n", .{result.stderr});
             return error.AppImageBuildFailed;
         }
     }
 
-    fn buildFlatpak(self: *PackageBuilder, output_path: []const u8) !void {
+    fn buildFlatpak(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Create Flatpak bundle
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-flatpak-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         const app_id = try std.fmt.allocPrint(self.allocator, "org.home.{s}", .{self.metadata.name});
         defer self.allocator.free(app_id);
@@ -971,38 +958,33 @@ pub const PackageBuilder = struct {
         );
         defer self.allocator.free(manifest_content);
 
-        const manifest_file = try std.fs.cwd().createFile(manifest_path, .{});
-        defer manifest_file.close();
-        try manifest_file.writeAll(manifest_content);
+        try writeFileAll(io, manifest_path, manifest_content);
 
         // Copy binary
         const bin_dir = try std.fs.path.join(self.allocator, &.{ temp_dir, "bin" });
         defer self.allocator.free(bin_dir);
-        try std.fs.cwd().makePath(bin_dir);
+        try std.Io.Dir.cwd().createDirPath(io, bin_dir);
 
         for (self.files.items) |file| {
             if (std.mem.startsWith(u8, file.destination, "bin/")) {
                 const dest_path = try std.fs.path.join(self.allocator, &.{ bin_dir, std.fs.path.basename(file.destination) });
                 defer self.allocator.free(dest_path);
-                try std.fs.cwd().copyFile(file.source, std.fs.cwd(), dest_path, .{});
+                try copyCwdFile(io, file.source, dest_path);
             }
         }
 
         // Check for flatpak-builder
-        const tool_check = std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "which", "flatpak-builder" },
-        }) catch {
+        const tool_check = self.runTool(io, &.{ "which", "flatpak-builder" }, null) catch {
             std.debug.print("flatpak-builder not found, creating tarball instead\n", .{});
-            try self.buildTarball(output_path);
+            try self.buildTarball(io, output_path);
             return;
         };
         defer self.allocator.free(tool_check.stdout);
         defer self.allocator.free(tool_check.stderr);
 
-        if (tool_check.term.Exited != 0) {
+        if (!tool_check.term.success()) {
             std.debug.print("flatpak-builder not found, creating tarball instead\n", .{});
-            try self.buildTarball(output_path);
+            try self.buildTarball(io, output_path);
             return;
         }
 
@@ -1010,60 +992,53 @@ pub const PackageBuilder = struct {
         const build_dir = try std.fs.path.join(self.allocator, &.{ temp_dir, "build" });
         defer self.allocator.free(build_dir);
 
-        const build_result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{
-                "flatpak-builder",
-                "--force-clean",
-                build_dir,
-                manifest_path,
-            },
-            .cwd = temp_dir,
-        });
+        const build_result = try self.runTool(io, &.{
+            "flatpak-builder",
+            "--force-clean",
+            build_dir,
+            manifest_path,
+        }, temp_dir);
         defer self.allocator.free(build_result.stdout);
         defer self.allocator.free(build_result.stderr);
 
-        if (build_result.term.Exited != 0) {
+        if (!build_result.term.success()) {
             std.debug.print("flatpak-builder error: {s}\n", .{build_result.stderr});
             return error.FlatpakBuildFailed;
         }
 
         // Export to bundle
-        const bundle_result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{
-                "flatpak",
-                "build-bundle",
-                build_dir,
-                output_path,
-                app_id,
-            },
-        });
+        const bundle_result = try self.runTool(io, &.{
+            "flatpak",
+            "build-bundle",
+            build_dir,
+            output_path,
+            app_id,
+        }, null);
         defer self.allocator.free(bundle_result.stdout);
         defer self.allocator.free(bundle_result.stderr);
 
-        if (bundle_result.term.Exited != 0) {
+        if (!bundle_result.term.success()) {
             std.debug.print("flatpak bundle error: {s}\n", .{bundle_result.stderr});
             return error.FlatpakBuildFailed;
         }
     }
 
-    fn buildSnap(self: *PackageBuilder, output_path: []const u8) !void {
+    fn buildSnap(self: *PackageBuilder, io: std.Io, output_path: []const u8) !void {
         // Create Snap package
         const temp_dir = try std.fmt.allocPrint(
             self.allocator,
             "/tmp/home-snap-{s}-{d}",
-            .{ self.metadata.name, std.time.timestamp() },
+            .{ self.metadata.name, nowSeconds(io) },
         );
         defer self.allocator.free(temp_dir);
 
-        try std.fs.cwd().makePath(temp_dir);
-        defer std.fs.cwd().deleteTree(temp_dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, temp_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
 
         // Create snap directory
         const snap_dir = try std.fs.path.join(self.allocator, &.{ temp_dir, "snap" });
         defer self.allocator.free(snap_dir);
-        try std.fs.cwd().makePath(snap_dir);
+        try std.Io.Dir.cwd().createDirPath(io, snap_dir);
 
         // Create snapcraft.yaml
         const snapcraft_path = try std.fs.path.join(self.allocator, &.{ snap_dir, "snapcraft.yaml" });
@@ -1112,61 +1087,52 @@ pub const PackageBuilder = struct {
         );
         defer self.allocator.free(snapcraft_content);
 
-        const snapcraft_file = try std.fs.cwd().createFile(snapcraft_path, .{});
-        defer snapcraft_file.close();
-        try snapcraft_file.writeAll(snapcraft_content);
+        try writeFileAll(io, snapcraft_path, snapcraft_content);
 
         // Copy binary to temp dir
         for (self.files.items) |file| {
             if (std.mem.startsWith(u8, file.destination, "bin/")) {
                 const dest_path = try std.fs.path.join(self.allocator, &.{ temp_dir, std.fs.path.basename(file.destination) });
                 defer self.allocator.free(dest_path);
-                try std.fs.cwd().copyFile(file.source, std.fs.cwd(), dest_path, .{});
+                try copyCwdFile(io, file.source, dest_path);
             }
         }
 
         // Check for snapcraft
-        const tool_check = std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "which", "snapcraft" },
-        }) catch {
+        const tool_check = self.runTool(io, &.{ "which", "snapcraft" }, null) catch {
             std.debug.print("snapcraft not found, creating tarball instead\n", .{});
-            try self.buildTarball(output_path);
+            try self.buildTarball(io, output_path);
             return;
         };
         defer self.allocator.free(tool_check.stdout);
         defer self.allocator.free(tool_check.stderr);
 
-        if (tool_check.term.Exited != 0) {
+        if (!tool_check.term.success()) {
             std.debug.print("snapcraft not found, creating tarball instead\n", .{});
-            try self.buildTarball(output_path);
+            try self.buildTarball(io, output_path);
             return;
         }
 
         // Build snap
-        const result = try std.process.Child.run(.{
-            .allocator = self.allocator,
-            .argv = &.{ "snapcraft", "--destructive-mode" },
-            .cwd = temp_dir,
-        });
+        const result = try self.runTool(io, &.{ "snapcraft", "--destructive-mode" }, temp_dir);
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
 
-        if (result.term.Exited != 0) {
+        if (!result.term.success()) {
             std.debug.print("snapcraft error: {s}\n", .{result.stderr});
             return error.SnapBuildFailed;
         }
 
         // Find and copy the snap file
-        var dir = try std.fs.cwd().openDir(temp_dir, .{ .iterate = true });
-        defer dir.close();
+        var dir = try std.Io.Dir.cwd().openDir(io, temp_dir, .{ .iterate = true });
+        defer dir.close(io);
 
         var iter = dir.iterate();
-        while (try iter.next()) |entry| {
+        while (try iter.next(io)) |entry| {
             if (std.mem.endsWith(u8, entry.name, ".snap")) {
                 const snap_path = try std.fs.path.join(self.allocator, &.{ temp_dir, entry.name });
                 defer self.allocator.free(snap_path);
-                try std.fs.cwd().copyFile(snap_path, std.fs.cwd(), output_path, .{});
+                try copyCwdFile(io, snap_path, output_path);
                 break;
             }
         }

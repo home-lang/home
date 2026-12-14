@@ -28,7 +28,8 @@ pub const FileWatcher = struct {
 
     /// Add a file to watch
     pub fn watch(self: *FileWatcher, path: []const u8) !void {
-        const stat = try std.fs.cwd().statFile(path);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
 
         const key_copy = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(key_copy);
@@ -38,7 +39,7 @@ pub const FileWatcher = struct {
 
         try self.watched_files.put(key_copy, .{
             .path = path_copy,
-            .last_modified = stat.mtime,
+            .last_modified = stat.mtime.nanoseconds,
             .size = stat.size,
         });
     }
@@ -58,9 +59,10 @@ pub const FileWatcher = struct {
         std.debug.print("🔍 Watching {d} files for changes...\n", .{self.watched_files.count()});
         std.debug.print("   Press Ctrl+C to stop\n\n", .{});
 
+        const io = std.Io.Threaded.global_single_threaded.io();
         while (self.running) {
             try self.checkForChanges();
-            std.time.sleep(self.poll_interval_ms * std.time.ns_per_ms);
+            try std.Io.sleep(io, .fromMilliseconds(@intCast(self.poll_interval_ms)), .awake);
         }
     }
 
@@ -71,11 +73,12 @@ pub const FileWatcher = struct {
 
     /// Check all watched files for changes
     fn checkForChanges(self: *FileWatcher) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         var iter = self.watched_files.iterator();
         while (iter.next()) |entry| {
             const file_info = entry.value_ptr;
 
-            const stat = std.fs.cwd().statFile(file_info.path) catch |err| {
+            const stat = std.Io.Dir.cwd().statFile(io, file_info.path, .{}) catch |err| {
                 if (err == error.FileNotFound) {
                     std.debug.print("⚠️  File deleted: {s}\n", .{file_info.path});
                     self.unwatch(file_info.path);
@@ -83,11 +86,11 @@ pub const FileWatcher = struct {
                 continue;
             };
 
-            if (stat.mtime != file_info.last_modified or stat.size != file_info.size) {
+            if (stat.mtime.nanoseconds != file_info.last_modified or stat.size != file_info.size) {
                 std.debug.print("📝 File changed: {s}\n", .{file_info.path});
 
                 // Update file info
-                file_info.last_modified = stat.mtime;
+                file_info.last_modified = stat.mtime.nanoseconds;
                 file_info.size = stat.size;
 
                 // Trigger rebuild
@@ -158,16 +161,20 @@ pub const WatchBuilder = struct {
     fn rebuild(self: *WatchBuilder, changed_file: []const u8) !void {
         _ = changed_file;
 
-        const start_time = std.time.nanoTimestamp();
+        var threaded = std.Io.Threaded.init(self.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+
+        const start_time = std.Io.Clock.awake.now(io).nanoseconds;
 
         self.build_count += 1;
         std.debug.print("\n🔨 Build #{d} started...\n", .{self.build_count});
 
         // Perform build (simplified - would use actual build system)
         // For now, just parse and type-check
-        std.time.sleep(100 * std.time.ns_per_ms); // Simulate build
+        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {}; // Simulate build
 
-        const end_time = std.time.nanoTimestamp();
+        const end_time = std.Io.Clock.awake.now(io).nanoseconds;
         const duration_ms = @divTrunc(end_time - start_time, std.time.ns_per_ms);
 
         std.debug.print("✅ Build #{d} completed in {d}ms\n", .{ self.build_count, duration_ms });
@@ -220,11 +227,13 @@ pub const HotReloadServer = struct {
 
         std.debug.print("▶️  Starting: {s}\n", .{self.executable_path});
 
-        var child = std.process.Child.init(&[_][]const u8{self.executable_path}, self.allocator);
-        child.stdout_behavior = .Inherit;
-        child.stderr_behavior = .Inherit;
-
-        try child.spawn();
+        var threaded = std.Io.Threaded.init(self.allocator, .{});
+        defer threaded.deinit();
+        const child = try std.process.spawn(threaded.io(), .{
+            .argv = &[_][]const u8{self.executable_path},
+            .stdout = .inherit,
+            .stderr = .inherit,
+        });
 
         self.process = child;
         self.running = true;
@@ -234,7 +243,9 @@ pub const HotReloadServer = struct {
     pub fn stop(self: *HotReloadServer) void {
         if (self.process) |*proc| {
             std.debug.print("⏹️  Stopping process...\n", .{});
-            _ = proc.kill() catch {};
+            var threaded = std.Io.Threaded.init(self.allocator, .{});
+            defer threaded.deinit();
+            proc.kill(threaded.io());
             self.process = null;
             self.running = false;
         }
@@ -244,7 +255,9 @@ pub const HotReloadServer = struct {
     pub fn restart(self: *HotReloadServer) !void {
         std.debug.print("🔄 Restarting...\n", .{});
         self.stop();
-        std.time.sleep(100 * std.time.ns_per_ms); // Brief pause
+        var threaded = std.Io.Threaded.init(self.allocator, .{});
+        defer threaded.deinit();
+        std.Io.sleep(threaded.io(), .fromMilliseconds(100), .awake) catch {}; // Brief pause
         try self.start();
     }
 };

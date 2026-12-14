@@ -138,10 +138,14 @@ pub const CoverageBuilder = struct {
         try argv.append(self.allocator, "-fno-emit-bin");
         try argv.append(self.allocator, "--test-no-exec");
 
-        var child = std.process.Child.init(argv.items, self.allocator);
-        const term = try child.spawnAndWait();
+        var threaded = std.Io.Threaded.init(self.allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
 
-        if (term != .Exited or term.Exited != 0) {
+        var child = try std.process.spawn(io, .{ .argv = argv.items });
+        const term = try child.wait(io);
+
+        if (!term.success()) {
             return error.TestBuildFailed;
         }
 

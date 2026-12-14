@@ -2,6 +2,11 @@
 // Whole-program optimization across compilation units
 
 const std = @import("std");
+
+const opt_debug: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "debug")) .debug else .Debug;
+const opt_safe: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "safe")) .safe else .ReleaseSafe;
+const opt_fast: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "fast")) .fast else .ReleaseFast;
+const opt_small: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "small")) .small else .ReleaseSmall;
 const builtin = @import("builtin");
 
 const max_ir_size = 10 * 1024 * 1024;
@@ -30,12 +35,10 @@ pub const LtoLevel = enum {
     Auto,
 
     pub fn fromBuildMode(mode: std.builtin.OptimizeMode) LtoLevel {
-        return switch (mode) {
-            std.builtin.OptimizeMode.debug => .None,
-            std.builtin.OptimizeMode.safe => .Thin,
-            std.builtin.OptimizeMode.fast => .Fat,
-            std.builtin.OptimizeMode.small => .Fat,
-        };
+        if (mode == opt_debug) return .None;
+        if (mode == opt_safe) return .Thin;
+        if (mode == opt_fast or mode == opt_small) return .Fat;
+        return .None;
     }
 };
 
@@ -1184,10 +1187,10 @@ test "LTO configuration" {
 }
 
 test "LTO level from build mode" {
-    try std.testing.expectEqual(LtoLevel.None, LtoLevel.fromBuildMode(.debug));
-    try std.testing.expectEqual(LtoLevel.Thin, LtoLevel.fromBuildMode(.safe));
-    try std.testing.expectEqual(LtoLevel.Fat, LtoLevel.fromBuildMode(.fast));
-    try std.testing.expectEqual(LtoLevel.Fat, LtoLevel.fromBuildMode(.small));
+    try std.testing.expectEqual(LtoLevel.None, LtoLevel.fromBuildMode(opt_debug));
+    try std.testing.expectEqual(LtoLevel.Thin, LtoLevel.fromBuildMode(opt_safe));
+    try std.testing.expectEqual(LtoLevel.Fat, LtoLevel.fromBuildMode(opt_fast));
+    try std.testing.expectEqual(LtoLevel.Fat, LtoLevel.fromBuildMode(opt_small));
 }
 
 test "IR module creation" {
