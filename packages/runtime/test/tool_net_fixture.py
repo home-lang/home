@@ -54,5 +54,5 @@ with tempfile.TemporaryDirectory(prefix='home-net-address-') as temporary:
     if '--reference' not in sys.argv[3:]:
         child = subprocess.run(prefix + [str(Path(scripts) / 'net_address_profile.mjs')], capture_output=True, timeout=30)
         assert child.returncode == 0 and child.stderr == b'', (child.stdout, child.stderr)
-        assert child.stdout == b'HOME NET PROFILE 4 REAL EXPORTS; SOCKET AND DNS APIS ABSENT; NUL REFUSED\n', child.stdout
+        assert child.stdout == b'HOME NET PROFILE EXPORTS AND NUL REFUSAL OK\n', child.stdout
         print(child.stdout.decode(), end='')

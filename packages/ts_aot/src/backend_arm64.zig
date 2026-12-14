@@ -209,6 +209,11 @@ pub const Arm64SsaBackend = struct {
         return @intCast(@as(usize, id) * 8);
     }
 
+    fn emitRaw32(self: *Arm64SsaBackend, insn: u32) !void {
+        const bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, insn));
+        try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &bytes);
+    }
+
     fn emitInst(
         self: *Arm64SsaBackend,
         f: *const ir.FunctionIr,
@@ -250,7 +255,20 @@ pub const Arm64SsaBackend = struct {
                 try self.asm_buf.movRegImm64(.x0, @bitCast(aot_rt.Value.nullVal().bits()));
                 try self.asm_buf.strRegMem(.x0, .sp, dst_off);
             },
-            .add_i64, .sub_i64, .mul_i64, .div_i64, .mod_i64 => {
+            .alloc_local => {
+                // Slot `dst_off` itself serves as the mutable 8-byte stack variable.
+                try self.asm_buf.movRegImm64(.x0, 0);
+                try self.asm_buf.strRegMem(.x0, .sp, dst_off);
+            },
+            .load_local => {
+                try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
+                try self.asm_buf.strRegMem(.x0, .sp, dst_off);
+            },
+            .store_local => {
+                try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.b));
+                try self.asm_buf.strRegMem(.x0, .sp, slotOff(inst.a));
+            },
+            .add_i64, .sub_i64, .mul_i64, .div_i64, .mod_i64, .bit_and, .bit_or, .bit_xor, .shl, .shr => {
                 try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
                 try self.asm_buf.ldrRegMem(.x1, .sp, slotOff(inst.b));
                 switch (inst.op) {
@@ -263,8 +281,47 @@ pub const Arm64SsaBackend = struct {
                         try self.asm_buf.mulRegReg(.x9, .x9, .x1);
                         try self.asm_buf.subRegReg(.x0, .x0, .x9);
                     },
+                    .bit_and => try self.asm_buf.andRegReg(.x0, .x0, .x1),
+                    .bit_or => try self.asm_buf.orrRegReg(.x0, .x0, .x1),
+                    .bit_xor => try self.asm_buf.eorRegReg(.x0, .x0, .x1),
+                    .shl => try self.emitRaw32(0x9AC12000), // lslv x0, x0, x1
+                    .shr => try self.emitRaw32(0x9AC12800), // asrv x0, x0, x1
                     else => unreachable,
                 }
+                try self.asm_buf.strRegMem(.x0, .sp, dst_off);
+            },
+            .add_f64, .sub_f64, .mul_f64, .div_f64 => {
+                try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
+                try self.asm_buf.ldrRegMem(.x1, .sp, slotOff(inst.b));
+                try self.emitRaw32(0x9E670000); // fmov d0, x0
+                try self.emitRaw32(0x9E670021); // fmov d1, x1
+                switch (inst.op) {
+                    .add_f64 => try self.emitRaw32(0x1E612800), // fadd d0, d0, d1
+                    .sub_f64 => try self.emitRaw32(0x1E613800), // fsub d0, d0, d1
+                    .mul_f64 => try self.emitRaw32(0x1E610800), // fmul d0, d0, d1
+                    .div_f64 => try self.emitRaw32(0x1E611800), // fdiv d0, d0, d1
+                    else => unreachable,
+                }
+                try self.emitRaw32(0x9E660000); // fmov x0, d0
+                try self.asm_buf.strRegMem(.x0, .sp, dst_off);
+            },
+            .neg_f64 => {
+                try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
+                try self.emitRaw32(0x9E670000); // fmov d0, x0
+                try self.emitRaw32(0x1E614000); // fneg d0, d0
+                try self.emitRaw32(0x9E660000); // fmov x0, d0
+                try self.asm_buf.strRegMem(.x0, .sp, dst_off);
+            },
+            .i64_to_f64 => {
+                try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
+                try self.emitRaw32(0x9E620000); // scvtf d0, x0
+                try self.emitRaw32(0x9E660000); // fmov x0, d0
+                try self.asm_buf.strRegMem(.x0, .sp, dst_off);
+            },
+            .f64_to_i64 => {
+                try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
+                try self.emitRaw32(0x9E670000); // fmov d0, x0
+                try self.emitRaw32(0x9E780000); // fcvtzs x0, d0
                 try self.asm_buf.strRegMem(.x0, .sp, dst_off);
             },
             .neg_i64 => {
@@ -274,9 +331,16 @@ pub const Arm64SsaBackend = struct {
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                 try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
+                const is_fp = f.insts.items[inst.a].ty == .f64_t;
                 if (inst.b != ir.NONE_VAL) {
                     try self.asm_buf.ldrRegMem(.x1, .sp, slotOff(inst.b));
-                    try self.asm_buf.cmpRegReg(.x0, .x1);
+                    if (is_fp) {
+                        try self.emitRaw32(0x9E670000); // fmov d0, x0
+                        try self.emitRaw32(0x9E670021); // fmov d1, x1
+                        try self.emitRaw32(0x1E612000); // fcmp d0, d1
+                    } else {
+                        try self.asm_buf.cmpRegReg(.x0, .x1);
+                    }
                 } else {
                     try self.asm_buf.cmpRegImm(.x0, 0);
                 }
@@ -292,6 +356,17 @@ pub const Arm64SsaBackend = struct {
                 try self.asm_buf.cset(.x0, cond);
                 try self.asm_buf.strRegMem(.x0, .sp, dst_off);
             },
+            .alloc_aot_obj, .alloc_stack_obj => {
+                const slots: i64 = if (inst.imm_i64 > 0) inst.imm_i64 else 4;
+                try self.asm_buf.movRegImm64(.x0, slots);
+                const call_pos = self.asm_buf.getPosition();
+                try self.pending_calls.append(self.allocator, .{
+                    .pos = call_pos,
+                    .symbol = try self.allocator.dupe(u8, "__home_rt_obj_alloc_simple"),
+                });
+                try self.asm_buf.bl(0);
+                try self.asm_buf.strRegMem(.x0, .sp, dst_off);
+            },
             .load_field => {
                 try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
                 const off: i32 = @intCast(aot_rt.AotObjectHeader.SLOTS_OFFSET + @as(usize, inst.slot_index) * 8);
@@ -304,10 +379,17 @@ pub const Arm64SsaBackend = struct {
                 const off: i32 = @intCast(aot_rt.AotObjectHeader.SLOTS_OFFSET + @as(usize, inst.slot_index) * 8);
                 try self.asm_buf.strRegMem(.x1, .x0, off);
             },
-            .print_i64, .print_val => {
+            .print_i64, .print_f64, .print_val => {
                 try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
+                if (inst.op == .print_f64) {
+                    try self.emitRaw32(0x9E670000); // fmov d0, x0 (AAPCS64 FP arg 0)
+                }
                 const call_pos = self.asm_buf.getPosition();
-                const sym = if (inst.op == .print_i64) "__home_rt_console_log_i64" else "__home_rt_console_log_val";
+                const sym = switch (inst.op) {
+                    .print_i64 => "__home_rt_console_log_i64",
+                    .print_f64 => "__home_rt_console_log_f64",
+                    else => "__home_rt_console_log_val",
+                };
                 try self.pending_calls.append(self.allocator, .{
                     .pos = call_pos,
                     .symbol = try self.allocator.dupe(u8, sym),

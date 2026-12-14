@@ -1,0 +1,164 @@
+// Real end-to-end native compilation & differential parity tests for `home compile` (#1070, #1092, #1095-#1098).
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import test from 'node:test'
+
+const REPO_ROOT = resolve(import.meta.dirname, '../../..')
+const HOME_BIN = resolve(REPO_ROOT, 'zig-out/bin/home')
+
+function runCmd(cmd, args, cwd, env = process.env) {
+  return spawnSync(cmd, args, {
+    cwd,
+    env,
+    encoding: 'utf8',
+    timeout: 60000,
+  })
+}
+
+function compileAndRunAot(entryPath, outPath, extraFlags = []) {
+  const cRes = runCmd(HOME_BIN, ['compile', entryPath, ...extraFlags, '-o', outPath], REPO_ROOT)
+  assert.equal(cRes.status, 0, `home compile failed (rc=${cRes.status}):\nstdout=${cRes.stdout}\nstderr=${cRes.stderr}`)
+  const rRes = runCmd(outPath, [], REPO_ROOT, { PATH: '' })
+  assert.equal(rRes.status, 0, `compiled binary exited ${rRes.status}: stderr=${rRes.stderr}`)
+  return { compile: cRes, run: rRes, size: statSync(outPath).size }
+}
+
+test('home compile AOT compiles loops, mutable let/i++/+=, bitwise ops, and recursive fib matching Node.js', () => {
+  assert.ok(existsSync(HOME_BIN), `unified home binary missing at ${HOME_BIN}`)
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-loops-'))
+  try {
+    const src = `
+function fib(n: number): number {
+  if (n <= 1) return n;
+  return fib(n - 1) + fib(n - 2);
+}
+
+function loopKernel(limit: number): number {
+  let sum: number = 0;
+  let hash: number = 17;
+  for (let i: number = 1; i <= limit; i++) {
+    sum += i;
+    hash = ((hash << 2) ^ (i * 3)) & 65535;
+  }
+  let k: number = 5;
+  while (k > 0) {
+    sum += k;
+    k--;
+  }
+  return sum + hash;
+}
+
+console.log(fib(20));
+console.log(loopKernel(100));
+`
+    const tsFile = join(dir, 'loops.ts')
+    const outBin = join(dir, 'loops_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { compile, run, size } = compileAndRunAot(tsFile, outBin, ['--trim-report', '--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, `AOT output must match Node byte-for-byte`)
+    assert.equal(run.stdout.trim(), '6765\n32497')
+    assert.match(compile.stderr + compile.stdout, /eval_vm=stripped/)
+    assert.ok(size < 256 * 1024, `expected compact AOT binary < 256 KB, got ${size} bytes`)
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('home compile AOT compiles multi-file ESM imports, closed-world classes with methods, and f64 arithmetic', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-multi-'))
+  try {
+    writeFileSync(
+      join(dir, 'math.ts'),
+      `export function usedAdd(a: number, b: number): number {
+  return a + b;
+}
+export function unusedDeadHelper(x: number): number {
+  return x * 999;
+}
+`,
+    )
+    const entry = join(dir, 'entry.ts')
+    writeFileSync(
+      entry,
+      `import { usedAdd } from "./math";
+
+class Vec2 {
+  x: number = 0;
+  y: number = 0;
+  constructor(x: number, y: number) {
+    this.x = x;
+    this.y = y;
+  }
+  sum(): number {
+    return usedAdd(this.x, this.y);
+  }
+}
+
+const v = new Vec2(10, 32);
+console.log(v.sum());
+const scaled = 1.5 * 4 + 0.5;
+console.log(scaled);
+`,
+    )
+    const outBin = join(dir, 'multi_aot')
+    const { run } = compileAndRunAot(entry, outBin, ['--no-eval'])
+    assert.equal(run.stdout.trim(), '42\n6.5')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('home compile enforces --no-eval, supports --explain=json, --macos-app, and home patch-gui', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-flags-'))
+  try {
+    const evalFile = join(dir, 'bad_eval.ts')
+    writeFileSync(evalFile, 'function f() { return eval("1+1"); }\n')
+    const badRes = runCmd(HOME_BIN, ['compile', evalFile, '--no-eval', '-o', join(dir, 'bad_out')], REPO_ROOT)
+    assert.notEqual(badRes.status, 0, '--no-eval must fail closed when eval() is reachable')
+    assert.match(badRes.stderr + badRes.stdout, /--no-eval/)
+
+    const explainRes = runCmd(HOME_BIN, ['check', '--aot', '--explain=json', evalFile], REPO_ROOT)
+    assert.equal(explainRes.status, 0, explainRes.stderr)
+    const parsed = JSON.parse((explainRes.stderr || explainRes.stdout).trim())
+    assert.equal(parsed.usesEval, true)
+    assert.ok(parsed.deopts.some(d => d.code === 'HM9108'))
+
+    const okFile = join(dir, 'ok.ts')
+    writeFileSync(okFile, 'console.log(12345);\n')
+    const appBase = join(dir, 'DemoApp')
+    const appRes = runCmd(HOME_BIN, ['compile', okFile, '--macos-app', '-o', appBase], REPO_ROOT)
+    assert.equal(appRes.status, 0, appRes.stderr)
+    assert.ok(existsSync(`${appBase}.app/Contents/Info.plist`))
+    const appRun = runCmd(`${appBase}.app/Contents/MacOS/DemoApp`, [], dir, { PATH: '' })
+    assert.equal(appRun.status, 0, appRun.stderr)
+    assert.equal(appRun.stdout.trim(), '12345')
+
+    const pePath = join(dir, 'win.exe')
+    const peOff = 0x80
+    const peBuf = Buffer.alloc(peOff + 24 + 96)
+    peBuf[0] = 0x4D
+    peBuf[1] = 0x5A
+    peBuf.writeUInt32LE(peOff, 0x3C)
+    peBuf[peOff] = 0x50
+    peBuf[peOff + 1] = 0x45
+    peBuf.writeUInt16LE(0x20B, peOff + 24)
+    peBuf.writeUInt16LE(3, peOff + 24 + 68)
+    writeFileSync(pePath, peBuf)
+
+    const patchRes = runCmd(HOME_BIN, ['patch-gui', pePath], REPO_ROOT)
+    assert.equal(patchRes.status, 0, patchRes.stderr)
+    assert.equal(readFileSync(pePath).readUInt16LE(peOff + 24 + 68), 2)
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

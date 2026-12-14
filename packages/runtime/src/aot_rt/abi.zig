@@ -456,12 +456,36 @@ pub export fn __home_rt_console_log_i64(n: i64) callconv(.c) void {
     _ = std.c.write(1, txt.ptr, txt.len);
 }
 
+pub export fn __home_rt_console_log_f64(v: f64) callconv(.c) void {
+    var buf: [64]u8 = undefined;
+    const txt = if (std.math.isNan(v))
+        "NaN\n"
+    else if (std.math.isPositiveInf(v))
+        "Infinity\n"
+    else if (std.math.isNegativeInf(v))
+        "-Infinity\n"
+    else if (@floor(v) == v and @abs(v) < 9007199254740992.0)
+        std.fmt.bufPrint(&buf, "{d}\n", .{@as(i64, @intFromFloat(v))}) catch return
+    else
+        std.fmt.bufPrint(&buf, "{d}\n", .{v}) catch return;
+    _ = std.c.write(1, txt.ptr, txt.len);
+}
+
 pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
     const txt = formatValueAlloc(std.heap.c_allocator, Value.fromBits(val_bits)) catch return;
     defer std.heap.c_allocator.free(txt);
     _ = std.c.write(1, txt.ptr, txt.len);
     const nl = "\n";
     _ = std.c.write(1, nl.ptr, 1);
+}
+
+/// Lightweight zero-initialized AotObject allocator for closed-world fixed-offset classes.
+pub export fn __home_rt_obj_alloc_simple(slot_count: u32) callconv(.c) ?*anyopaque {
+    const slots = @max(@as(usize, slot_count), 1);
+    const total = cs.AotObjectHeader.SLOTS_OFFSET + slots * @sizeOf(u64);
+    const mem = std.heap.c_allocator.alloc(u8, total) catch return null;
+    @memset(mem, 0);
+    return @ptrCast(mem.ptr);
 }
 
 pub export fn __home_rt_feature_removed(rt: *AotRuntime, feature_id: u32) callconv(.c) u64 {

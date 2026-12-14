@@ -23,6 +23,7 @@ pub const LowerContext = struct {
     sema: *const sema_mod.ProgramSema,
     const_pool: *cp_mod.ConstPool,
     module_ir: ir.ModuleIr,
+    class_has_ctor: std.StringHashMap(bool),
 
     pub fn lowerGraph(
         allocator: std.mem.Allocator,
@@ -36,8 +37,37 @@ pub const LowerContext = struct {
             .sema = sema,
             .const_pool = const_pool,
             .module_ir = ir.ModuleIr.init(allocator),
+            .class_has_ctor = std.StringHashMap(bool).init(allocator),
         };
+        defer ctx.class_has_ctor.deinit();
         errdefer ctx.module_ir.deinit();
+
+        // Pass 0: record which classes declare an explicit constructor.
+        for (graph.init_order.items) |mod_id| {
+            const mod = &graph.modules.items[mod_id];
+            if (mod.kind == .json or mod.root == hir_mod.none_node_id or mod.hir.kindOf(mod.root) != .block_stmt) continue;
+            for (hir_mod.blockStmts(&mod.hir, mod.root)) |raw_s| {
+                const s = unwrapExport(&mod.hir, raw_s);
+                if (s == hir_mod.none_node_id or mod.hir.kindOf(s) != .class_decl) continue;
+                const cp = hir_mod.classOf(&mod.hir, s);
+                const cname = identText(&mod.hir, &mod.sint, cp.name) orelse continue;
+                for (hir_mod.classMembers(&mod.hir, s)) |member| {
+                    const mk = mod.hir.kindOf(member);
+                    if ((mk == .fn_decl or mk == .fn_expr) and hir_mod.fnDeclOf(&mod.hir, member).flags.is_constructor) {
+                        try ctx.class_has_ctor.put(cname, true);
+                    } else if (mk == .object_property) {
+                        const op = hir_mod.objectPropertyOf(&mod.hir, member);
+                        if (op.is_method) {
+                            if (identText(&mod.hir, &mod.sint, op.key)) |kname| {
+                                if (std.mem.eql(u8, kname, "constructor")) {
+                                    try ctx.class_has_ctor.put(cname, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         for (graph.init_order.items) |mod_id| {
             const mod = &graph.modules.items[mod_id];
@@ -66,17 +96,19 @@ pub const LowerContext = struct {
                     const cp = hir_mod.classOf(&mod.hir, s);
                     const cname = identText(&mod.hir, &mod.sint, cp.name) orelse continue;
                     for (hir_mod.classMembers(&mod.hir, s)) |member| {
-                        if (mod.hir.kindOf(member) == .object_property) {
+                        const mk = mod.hir.kindOf(member);
+                        if (mk == .object_property) {
                             const op = hir_mod.objectPropertyOf(&mod.hir, member);
-                            if (op.is_method and op.value != hir_mod.none_node_id and mod.hir.kindOf(op.value) == .fn_decl) {
-                                const mname = identText(&mod.hir, &mod.sint, op.key) orelse continue;
+                            if (op.is_method and op.value != hir_mod.none_node_id and (mod.hir.kindOf(op.value) == .fn_decl or mod.hir.kindOf(op.value) == .fn_expr)) {
+                                const raw_mname = identText(&mod.hir, &mod.sint, op.key) orelse continue;
+                                const mname = if (std.mem.eql(u8, raw_mname, "constructor")) "ctor" else raw_mname;
                                 const sym = try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ cname, mname });
                                 defer self.allocator.free(sym);
                                 var f = try self.lowerFunction(mod, sym, op.value, cname);
                                 errdefer f.deinit();
                                 try self.module_ir.functions.append(self.allocator, f);
                             }
-                        } else if (mod.hir.kindOf(member) == .fn_decl) {
+                        } else if (mk == .fn_decl or mk == .fn_expr) {
                             const fp = hir_mod.fnDeclOf(&mod.hir, member);
                             const mname = if (fp.flags.is_constructor) "ctor" else (identText(&mod.hir, &mod.sint, fp.name) orelse continue);
                             const sym = try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ cname, mname });
@@ -109,7 +141,9 @@ pub const LowerContext = struct {
             .f = &init_fn,
             .cur_block = try init_fn.addBlock(),
             .env = std.StringHashMap(ir.ValueId).init(self.allocator),
+            .mutable_locals = std.StringHashMap(ir.ValueId).init(self.allocator),
             .local_shapes = std.StringHashMap(sema_mod.ShapeId).init(self.allocator),
+            .class_has_ctor = &self.class_has_ctor,
             .class_name = null,
         };
         defer builder.deinit();
@@ -152,7 +186,9 @@ pub const LowerContext = struct {
             .f = &f,
             .cur_block = entry,
             .env = std.StringHashMap(ir.ValueId).init(self.allocator),
+            .mutable_locals = std.StringHashMap(ir.ValueId).init(self.allocator),
             .local_shapes = std.StringHashMap(sema_mod.ShapeId).init(self.allocator),
+            .class_has_ctor = &self.class_has_ctor,
             .class_name = class_name,
         };
         defer builder.deinit();
@@ -198,12 +234,15 @@ const FnBuilder = struct {
     f: *ir.FunctionIr,
     cur_block: ir.BlockId,
     env: std.StringHashMap(ir.ValueId),
+    mutable_locals: std.StringHashMap(ir.ValueId),
     local_shapes: std.StringHashMap(sema_mod.ShapeId),
+    class_has_ctor: *const std.StringHashMap(bool),
     class_name: ?[]const u8,
     active_catch_block: ?ir.BlockId = null,
 
     fn deinit(self: *FnBuilder) void {
         self.env.deinit();
+        self.mutable_locals.deinit();
         self.local_shapes.deinit();
     }
 
@@ -226,7 +265,14 @@ const FnBuilder = struct {
                     try self.lowerExpr(vp.init)
                 else
                     try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
-                try self.env.put(vname, val);
+                if (self.hir.kindOf(id) == .let_decl or self.hir.kindOf(id) == .var_decl) {
+                    const slot_ty = self.f.insts.items[val].ty;
+                    const slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = slot_ty });
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = val });
+                    try self.mutable_locals.put(vname, slot);
+                } else {
+                    try self.env.put(vname, val);
+                }
                 if (typeRefName(self.hir, self.sint, vp.type_annotation)) |tn| {
                     if (self.sema.class_to_shape.get(tn)) |sid| try self.local_shapes.put(vname, sid);
                 } else if (vp.init != hir_mod.none_node_id and self.hir.kindOf(vp.init) == .new_expr) {
@@ -408,8 +454,33 @@ const FnBuilder = struct {
             },
             .identifier => {
                 const name = identText(self.hir, self.sint, id) orelse return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                if (self.mutable_locals.get(name)) |slot| {
+                    const ty = self.f.insts.items[slot].ty;
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = ty, .a = slot });
+                }
                 if (self.env.get(name)) |v| return v;
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+            },
+            .update_op => {
+                const up = self.hir.update_payloads.items[self.hir.payloads.items[id]];
+                const old_val = try self.lowerExpr(up.operand);
+                const one = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                const is_inc = (up.op == .pre_inc or up.op == .post_inc);
+                const new_val = try self.f.emit(self.cur_block, .{
+                    .id = 0,
+                    .op = if (is_inc) .add_i64 else .sub_i64,
+                    .ty = .i64_t,
+                    .a = old_val,
+                    .b = one,
+                });
+                if (identText(self.hir, self.sint, up.operand)) |vname| {
+                    if (self.mutable_locals.get(vname)) |slot| {
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = new_val });
+                    } else {
+                        try self.env.put(vname, new_val);
+                    }
+                }
+                return if (up.op == .post_inc or up.op == .post_dec) old_val else new_val;
             },
             .await_expr => {
                 const op_node = hir_mod.awaitExprOf(self.hir, id).expr;
@@ -448,14 +519,22 @@ const FnBuilder = struct {
             },
             .binary_op => {
                 const bp = hir_mod.binopOf(self.hir, id);
-                const lhs = try self.lowerExpr(bp.lhs);
-                const rhs = try self.lowerExpr(bp.rhs);
+                var lhs = try self.lowerExpr(bp.lhs);
+                var rhs = try self.lowerExpr(bp.rhs);
                 const lty = self.f.insts.items[lhs].ty;
                 const rty = self.f.insts.items[rhs].ty;
                 const is_float = (lty == .f64_t or rty == .f64_t);
 
                 if (bp.op == .add and (lty == .js_string_t or rty == .js_string_t)) {
                     return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = lhs, .b = rhs });
+                }
+                if (is_float) {
+                    if (lty != .f64_t) {
+                        lhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = lhs });
+                    }
+                    if (rty != .f64_t) {
+                        rhs = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = rhs });
+                    }
                 }
                 const op: ir.Opcode = switch (bp.op) {
                     .add => if (is_float) .add_f64 else .add_i64,
@@ -488,37 +567,44 @@ const FnBuilder = struct {
                 const cp = hir_mod.callOf(self.hir, id);
                 const cname = identText(self.hir, self.sint, cp.callee) orelse "Object";
                 const sid = self.sema.class_to_shape.get(cname) orelse 0;
+                const slot_count: i64 = if (sid > 0 and sid <= self.sema.shapes.items.len)
+                    @intCast(@max(self.sema.shapes.items[sid - 1].fields.items.len, 1))
+                else
+                    4;
                 const obj = try self.f.emit(self.cur_block, .{
                     .id = 0,
                     .op = .alloc_aot_obj,
                     .ty = .aot_obj_t,
                     .shape_id = sid,
+                    .imm_i64 = slot_count,
                 });
-                const args_hir = hir_mod.callArgs(self.hir, id);
-                var call_vals: std.ArrayListUnmanaged(ir.ValueId) = .empty;
-                defer call_vals.deinit(self.allocator);
-                try call_vals.append(self.allocator, obj);
-                for (args_hir) |a| try call_vals.append(self.allocator, try self.lowerExpr(a));
-                const arg_span = try self.f.emitCallArgs(call_vals.items);
-                const ctor_sym = try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{cname});
-                defer self.allocator.free(ctor_sym);
-                const interned = try self.f.internSymbol(ctor_sym);
-                _ = try self.f.emit(self.cur_block, .{
-                    .id = 0,
-                    .op = .call_static,
-                    .ty = .aot_obj_t,
-                    .symbol = interned,
-                    .args_start = arg_span.start,
-                    .args_len = arg_span.len,
-                    .catch_block = self.active_catch_block,
-                });
+                if (self.class_has_ctor.contains(cname)) {
+                    const args_hir = hir_mod.callArgs(self.hir, id);
+                    var call_vals: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+                    defer call_vals.deinit(self.allocator);
+                    try call_vals.append(self.allocator, obj);
+                    for (args_hir) |a| try call_vals.append(self.allocator, try self.lowerExpr(a));
+                    const arg_span = try self.f.emitCallArgs(call_vals.items);
+                    const ctor_sym = try std.fmt.allocPrint(self.allocator, "{s}__ctor", .{cname});
+                    defer self.allocator.free(ctor_sym);
+                    const interned = try self.f.internSymbol(ctor_sym);
+                    _ = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .call_static,
+                        .ty = .void_t,
+                        .symbol = interned,
+                        .args_start = arg_span.start,
+                        .args_len = arg_span.len,
+                        .catch_block = self.active_catch_block,
+                    });
+                }
                 return obj;
             },
             .member_access => {
                 const mp = hir_mod.memberOf(self.hir, id);
                 const obj = try self.lowerExpr(mp.object);
                 const fname = self.sint.get(mp.name);
-                if (identText(self.hir, self.sint, mp.object)) |oname| {
+                if (objBindingName(self.hir, self.sint, mp.object)) |oname| {
                     if (self.local_shapes.get(oname)) |sid| {
                         if (sid > 0 and sid <= self.sema.shapes.items.len) {
                             const shape = &self.sema.shapes.items[sid - 1];
@@ -546,10 +632,39 @@ const FnBuilder = struct {
             },
             .assignment => {
                 const ap = hir_mod.assignmentOf(self.hir, id);
-                const rhs = try self.lowerExpr(ap.value);
+                const raw_rhs = try self.lowerExpr(ap.value);
+                const rhs: ir.ValueId = if (ap.op) |compound_op| blk: {
+                    const cur = try self.lowerExpr(ap.target);
+                    const is_float = (self.f.insts.items[cur].ty == .f64_t or self.f.insts.items[raw_rhs].ty == .f64_t);
+                    const bin_op: ir.Opcode = switch (compound_op) {
+                        .add => if (is_float) .add_f64 else .add_i64,
+                        .sub => if (is_float) .sub_f64 else .sub_i64,
+                        .mul => if (is_float) .mul_f64 else .mul_i64,
+                        .div => if (is_float) .div_f64 else .div_i64,
+                        .mod => .mod_i64,
+                        .bit_and => .bit_and,
+                        .bit_or => .bit_or,
+                        .bit_xor => .bit_xor,
+                        .shl => .shl,
+                        .shr => .shr,
+                        else => .add_i64,
+                    };
+                    break :blk try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = bin_op,
+                        .ty = if (is_float) .f64_t else .i64_t,
+                        .a = cur,
+                        .b = raw_rhs,
+                    });
+                } else raw_rhs;
+
                 if (self.hir.kindOf(ap.target) == .identifier) {
                     if (identText(self.hir, self.sint, ap.target)) |vname| {
-                        try self.env.put(vname, rhs);
+                        if (self.mutable_locals.get(vname)) |slot| {
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = rhs });
+                        } else {
+                            try self.env.put(vname, rhs);
+                        }
                     }
                     return rhs;
                 }
@@ -557,7 +672,7 @@ const FnBuilder = struct {
                     const mp = hir_mod.memberOf(self.hir, ap.target);
                     const obj = try self.lowerExpr(mp.object);
                     const fname = self.sint.get(mp.name);
-                    if (identText(self.hir, self.sint, mp.object)) |oname| {
+                    if (objBindingName(self.hir, self.sint, mp.object)) |oname| {
                         if (self.local_shapes.get(oname)) |sid| {
                             if (sid > 0 and sid <= self.sema.shapes.items.len) {
                                 if (self.sema.shapes.items[sid - 1].findFieldSlot(fname)) |slot| {
@@ -596,18 +711,48 @@ const FnBuilder = struct {
 
                 if (self.hir.kindOf(cp.callee) == .member_access) {
                     const mp = hir_mod.memberOf(self.hir, cp.callee);
-                    if (identText(self.hir, self.sint, mp.object)) |oname| {
-                        if (std.mem.eql(u8, oname, "console") and std.mem.eql(u8, self.sint.get(mp.name), "log")) {
+                    const mname = self.sint.get(mp.name);
+                    if (objBindingName(self.hir, self.sint, mp.object)) |oname| {
+                        if (std.mem.eql(u8, oname, "console") and std.mem.eql(u8, mname, "log")) {
                             for (lowered_args.items) |av| {
                                 const aty = self.f.insts.items[av].ty;
+                                const pop: ir.Opcode = switch (aty) {
+                                    .i64_t, .i32_t, .bool_t => .print_i64,
+                                    .f64_t => .print_f64,
+                                    else => .print_val,
+                                };
                                 _ = try self.f.emit(self.cur_block, .{
                                     .id = 0,
-                                    .op = if (aty == .i64_t) .print_i64 else .print_val,
+                                    .op = pop,
                                     .ty = .void_t,
                                     .a = av,
                                 });
                             }
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                        }
+                        // Closed-world devirtualized method call: `obj.method(args)` -> `Class__method(obj, args)`.
+                        if (self.local_shapes.get(oname)) |sid| {
+                            if (sid > 0 and sid <= self.sema.shapes.items.len) {
+                                const shape = &self.sema.shapes.items[sid - 1];
+                                const recv = try self.lowerExpr(mp.object);
+                                var m_args: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+                                defer m_args.deinit(self.allocator);
+                                try m_args.append(self.allocator, recv);
+                                try m_args.appendSlice(self.allocator, lowered_args.items);
+                                const m_span = try self.f.emitCallArgs(m_args.items);
+                                const m_sym_owned = try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ shape.name, mname });
+                                defer self.allocator.free(m_sym_owned);
+                                const m_sym = try self.f.internSymbol(m_sym_owned);
+                                return self.f.emit(self.cur_block, .{
+                                    .id = 0,
+                                    .op = .call_static,
+                                    .ty = .i64_t,
+                                    .symbol = m_sym,
+                                    .args_start = m_span.start,
+                                    .args_len = m_span.len,
+                                    .catch_block = self.active_catch_block,
+                                });
+                            }
                         }
                     }
                 }
@@ -647,6 +792,12 @@ fn unwrapExport(hir: *const Hir, id: NodeId) NodeId {
 fn identText(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]const u8 {
     if (id == hir_mod.none_node_id or hir.kindOf(id) != .identifier) return null;
     return sint.get(hir_mod.identifierOf(hir, id).name);
+}
+
+fn objBindingName(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]const u8 {
+    if (id == hir_mod.none_node_id) return null;
+    if (hir.kindOf(id) == .this_expr) return "this";
+    return identText(hir, sint, id);
 }
 
 fn typeRefName(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]const u8 {

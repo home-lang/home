@@ -88,12 +88,19 @@ pub const Opcode = enum(u8) {
     cmp_ge,
 
     // Representation transitions (fused/eliminated by opt.zig)
+    i64_to_f64,
+    f64_to_i64,
     box_i64,
     box_f64,
     box_bool,
     unbox_i64,
     unbox_f64,
     unbox_bool,
+
+    // Mutable stack locals (mem2reg-ready loop/branch slots)
+    alloc_local,
+    load_local,
+    store_local,
 
     // AotObject & CompiledShape operations
     alloc_aot_obj,
@@ -119,6 +126,7 @@ pub const Opcode = enum(u8) {
     call_static,
     call_rt,
     print_i64,
+    print_f64,
     print_val,
     gc_safepoint,
 
@@ -138,6 +146,7 @@ pub const Opcode = enum(u8) {
 
     pub fn hasSideEffects(self: Opcode) bool {
         return switch (self) {
+            .store_local,
             .store_field,
             .set_prop_ic,
             .array_push,
@@ -146,6 +155,7 @@ pub const Opcode = enum(u8) {
             .call_static,
             .call_rt,
             .print_i64,
+            .print_f64,
             .print_val,
             .gc_safepoint,
             .throw_exc,

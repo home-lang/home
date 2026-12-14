@@ -596,7 +596,6 @@ pub fn build(b: *std.Build) void {
         }
         break :blk true;
     };
-    const legacy_enable_jsc = explicit_enable_jsc orelse has_bun_native_prereqs;
     const pantry_zig_js_root = "pantry/zig-js";
     const have_pantry_zig_js = blk: {
         std.Io.Dir.cwd().access(engine_io, "pantry/zig-js/zig-out/lib/libzig-js.a", .{}) catch break :blk false;
@@ -617,6 +616,7 @@ pub fn build(b: *std.Build) void {
             std.Io.Dir.cwd().access(engine_io, default_zig_js_archive, .{}) catch break :blk false;
             break :blk true;
         };
+    const legacy_enable_jsc = explicit_enable_jsc orelse (!have_zig_js and has_bun_native_prereqs);
     const tool_js_engine = b.option([]const u8, "tool-js-engine", "Repository-tool JavaScript engine: zig-js or jsc") orelse
         if (have_zig_js) "zig-js" else "jsc";
     const tool_use_zig_js = std.mem.eql(u8, tool_js_engine, "zig-js");
@@ -2611,8 +2611,9 @@ pub fn build(b: *std.Build) void {
     home_aot_rt_lib.link_data_sections = true;
     const home_aot_rt_step = b.step("home-aot-rt", "Build Home's zero-JIT modular AOT runtime static archive (libhome-aot-rt.a)");
     home_aot_rt_step.dependOn(&b.addInstallArtifact(home_aot_rt_lib, .{}).step);
-    const run_home_aot_rt_smoke = b.addSystemCommand(&.{ "node", "--test", "tests/aot/e2e/aot-pipeline.test.mjs" });
+    const run_home_aot_rt_smoke = b.addSystemCommand(&.{ "node", "--test", "tests/aot/e2e/aot-pipeline.test.mjs", "tests/aot/e2e/home-compile-e2e.test.mjs" });
     run_home_aot_rt_smoke.step.dependOn(home_aot_rt_step);
+    run_home_aot_rt_smoke.step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     const home_aot_rt_smoke_step = b.step("home-aot-rt-smoke", "Run Home's zero-JIT AOT runtime and end-to-end native compilation smoke test");
     home_aot_rt_smoke_step.dependOn(&run_home_aot_rt_smoke.step);
 

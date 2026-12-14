@@ -214,15 +214,71 @@ pub const X64SsaBackend = struct {
                 try self.asm_buf.movRegImm64(.rax, bits);
                 try self.asm_buf.movMemReg(.rbp, dst_off, .rax);
             },
-            .add_i64, .sub_i64, .mul_i64 => {
+            .alloc_local => {
+                try self.asm_buf.movRegImm64(.rax, 0);
+                try self.asm_buf.movMemReg(.rbp, dst_off, .rax);
+            },
+            .load_local => {
+                try self.asm_buf.movRegMem(.rax, .rbp, slotOff(inst.a));
+                try self.asm_buf.movMemReg(.rbp, dst_off, .rax);
+            },
+            .store_local => {
+                try self.asm_buf.movRegMem(.rax, .rbp, slotOff(inst.b));
+                try self.asm_buf.movMemReg(.rbp, slotOff(inst.a), .rax);
+            },
+            .add_i64, .sub_i64, .mul_i64, .bit_and, .bit_or, .bit_xor => {
                 try self.asm_buf.movRegMem(.rax, .rbp, slotOff(inst.a));
                 try self.asm_buf.movRegMem(.r10, .rbp, slotOff(inst.b));
                 switch (inst.op) {
                     .add_i64 => try self.asm_buf.addRegReg(.rax, .r10),
                     .sub_i64 => try self.asm_buf.subRegReg(.rax, .r10),
                     .mul_i64 => try self.asm_buf.imulRegReg(.rax, .r10),
+                    .bit_and => try self.asm_buf.andRegReg(.rax, .r10),
+                    .bit_or => try self.asm_buf.orRegReg(.rax, .r10),
+                    .bit_xor => try self.asm_buf.xorRegReg(.rax, .r10),
                     else => unreachable,
                 }
+                try self.asm_buf.movMemReg(.rbp, dst_off, .rax);
+            },
+            .add_f64, .sub_f64, .mul_f64, .div_f64 => {
+                try self.asm_buf.movRegMem(.rax, .rbp, slotOff(inst.a));
+                try self.asm_buf.movRegMem(.r10, .rbp, slotOff(inst.b));
+                // movq xmm0, rax (66 48 0F 6E C0); movq xmm1, r10 (66 49 0F 6E CA)
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x49, 0x0F, 0x6E, 0xCA });
+                switch (inst.op) {
+                    .add_f64 => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x58, 0xC1 }), // addsd xmm0, xmm1
+                    .sub_f64 => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x5C, 0xC1 }), // subsd xmm0, xmm1
+                    .mul_f64 => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x59, 0xC1 }), // mulsd xmm0, xmm1
+                    .div_f64 => try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x0F, 0x5E, 0xC1 }), // divsd xmm0, xmm1
+                    else => unreachable,
+                }
+                // movq rax, xmm0 (66 48 0F 7E C0)
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x7E, 0xC0 });
+                try self.asm_buf.movMemReg(.rbp, dst_off, .rax);
+            },
+            .i64_to_f64 => {
+                try self.asm_buf.movRegMem(.rax, .rbp, slotOff(inst.a));
+                // cvtsi2sd xmm0, rax (F2 48 0F 2A C0); movq rax, xmm0 (66 48 0F 7E C0)
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0xF2, 0x48, 0x0F, 0x2A, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0 });
+                try self.asm_buf.movMemReg(.rbp, dst_off, .rax);
+            },
+            .f64_to_i64 => {
+                try self.asm_buf.movRegMem(.rax, .rbp, slotOff(inst.a));
+                // movq xmm0, rax (66 48 0F 6E C0); cvttsd2si rax, xmm0 (F2 48 0F 2C C0)
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0xF2, 0x48, 0x0F, 0x2C, 0xC0 });
+                try self.asm_buf.movMemReg(.rbp, dst_off, .rax);
+            },
+            .alloc_aot_obj, .alloc_stack_obj => {
+                const slots: i64 = if (inst.imm_i64 > 0) inst.imm_i64 else 4;
+                try self.asm_buf.movRegImm64(self.argReg(0), slots);
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
+                const rel_pos = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
+                try self.pending_calls.append(self.allocator, .{
+                    .rel32_pos = rel_pos,
+                    .next_ip = self.asm_buf.code.items.len,
+                    .symbol = try self.allocator.dupe(u8, "__home_rt_obj_alloc_simple"),
+                });
                 try self.asm_buf.movMemReg(.rbp, dst_off, .rax);
             },
             .load_field => {
@@ -237,13 +293,22 @@ pub const X64SsaBackend = struct {
                 const off: i32 = @intCast(aot_rt.AotObjectHeader.SLOTS_OFFSET + @as(usize, inst.slot_index) * 8);
                 try self.asm_buf.movMemReg(.rax, off, .r10);
             },
-            .print_i64, .print_val => {
-                try self.asm_buf.movRegMem(self.argReg(0), .rbp, slotOff(inst.a));
+            .print_i64, .print_f64, .print_val => {
+                if (inst.op == .print_f64) {
+                    try self.asm_buf.movRegMem(.rax, .rbp, slotOff(inst.a));
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0 }); // movq xmm0, rax
+                } else {
+                    try self.asm_buf.movRegMem(self.argReg(0), .rbp, slotOff(inst.a));
+                }
                 try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
                 const rel_pos = self.asm_buf.code.items.len;
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
                 const next_ip = self.asm_buf.code.items.len;
-                const sym = if (inst.op == .print_i64) "__home_rt_console_log_i64" else "__home_rt_console_log_val";
+                const sym = switch (inst.op) {
+                    .print_i64 => "__home_rt_console_log_i64",
+                    .print_f64 => "__home_rt_console_log_f64",
+                    else => "__home_rt_console_log_val",
+                };
                 try self.pending_calls.append(self.allocator, .{
                     .rel32_pos = rel_pos,
                     .next_ip = next_ip,

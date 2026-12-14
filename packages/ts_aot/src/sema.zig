@@ -206,7 +206,7 @@ pub const ProgramSema = struct {
                                 .slot_index = @intCast(shape.fields.items.len),
                             });
                         }
-                    } else if (mod.hir.kindOf(member) == .fn_decl) {
+                    } else if (mod.hir.kindOf(member) == .fn_decl or mod.hir.kindOf(member) == .fn_expr) {
                         const fp = hir_mod.fnDeclOf(&mod.hir, member);
                         if (fp.name != hir_mod.none_node_id and mod.hir.kindOf(fp.name) == .identifier) {
                             const mname = mod.sint.get(hir_mod.identifierOf(&mod.hir, fp.name).name);
