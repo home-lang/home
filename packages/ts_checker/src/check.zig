@@ -20406,10 +20406,83 @@ pub const Checker = struct {
         }
     }
 
+    fn fnDeclHasEnclosingFunctionOrClass(self: *const Checker, node: NodeId) bool {
+        var cur = self.hir.parentOf(node);
+        var depth: u32 = 0;
+        while (cur != hir_mod.none_node_id and depth < 128) : (depth += 1) {
+            switch (self.hir.kindOf(cur)) {
+                .fn_decl, .fn_expr, .arrow_fn, .class_decl, .class_expr => return true,
+                .source_file => return false,
+                else => {},
+            }
+            cur = self.hir.parentOf(cur);
+        }
+        return false;
+    }
+
+    fn fnDeclBelongsToSiblingOverloadGroup(self: *Checker, node: NodeId) bool {
+        if (self.hir.kindOf(node) != .fn_decl) return false;
+        const f = hir_mod.fnDeclOf(self.hir, node);
+        if (f.name == hir_mod.none_node_id or self.hir.kindOf(f.name) != .identifier) return false;
+        const target_name = hir_mod.identifierOf(self.hir, f.name).name;
+
+        var container = self.hir.parentOf(node);
+        if (container != hir_mod.none_node_id and self.hir.kindOf(container) == .export_decl) {
+            container = self.hir.parentOf(container);
+        }
+        if (container == hir_mod.none_node_id) return false;
+
+        const stmts: []const NodeId = switch (self.hir.kindOf(container)) {
+            .source_file, .block_stmt => hir_mod.blockStmts(self.hir, container),
+            .namespace_decl, .module_decl => hir_mod.namespaceBody(self.hir, container),
+            else => return false,
+        };
+        var count: usize = 0;
+        for (stmts) |raw| {
+            const s = self.unwrapExportDecl(raw);
+            if (s == hir_mod.none_node_id or self.hir.kindOf(s) != .fn_decl) continue;
+            const sf = hir_mod.fnDeclOf(self.hir, s);
+            if (sf.name == hir_mod.none_node_id or self.hir.kindOf(sf.name) != .identifier) continue;
+            if (hir_mod.identifierOf(self.hir, sf.name).name == target_name) {
+                count += 1;
+                if (count > 1) return true;
+            }
+        }
+        return false;
+    }
+
     fn ensurePlainFunctionSignature(self: *Checker, node: NodeId) CheckError!?TypeId {
         const existing = self.hir.typeOf(node);
         if (existing != types.Primitive.none) return existing;
-        if (hir_mod.fnTypeParams(self.hir, node).len > 0 or self.fnHasJsDocTemplateTags(node)) return null;
+        if (self.resolving_function_signatures.contains(node)) return null;
+        if (self.fnHasJsDocTemplateTags(node)) return null;
+        if (self.fnDeclBelongsToSiblingOverloadGroup(node)) return null;
+
+        const type_params = hir_mod.fnTypeParams(self.hir, node);
+        if (!self.fnDeclHasEnclosingFunctionOrClass(node)) {
+            // Resolve top-level and namespace-level forward function declarations
+            // in a clean lexical scope so caller generic type parameters never
+            // pollute the callee signature (#765).
+            const saved_narrow = self.narrow_scopes;
+            const saved_member_narrow = self.member_narrow_scopes;
+            const saved_floor = self.narrow_lookup_floor;
+            self.narrow_scopes = .empty;
+            self.member_narrow_scopes = .empty;
+            self.narrow_lookup_floor = 0;
+            defer {
+                for (self.narrow_scopes.items) |*scope| scope.deinit(self.gpa);
+                self.narrow_scopes.deinit(self.gpa);
+                for (self.member_narrow_scopes.items) |*scope| scope.deinit(self.gpa);
+                self.member_narrow_scopes.deinit(self.gpa);
+                self.narrow_scopes = saved_narrow;
+                self.member_narrow_scopes = saved_member_narrow;
+                self.narrow_lookup_floor = saved_floor;
+            }
+            const sig = try self.checkFnSignatureOnly(node);
+            if (type_params.len > 0) self.popNarrowScope();
+            return sig;
+        }
+        if (type_params.len > 0) return null;
         return try self.checkFnSignatureOnly(node);
     }
 

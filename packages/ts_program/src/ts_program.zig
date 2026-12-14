@@ -26708,3 +26708,55 @@ test "Program: deferred conditional callback targets own return mismatches" {
         }
     }
 }
+
+test "Program: forward generic and lexical-owner function declarations (#765)" {
+    const globals_source = "interface Array<T>{} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{}\n";
+    const Case = struct {
+        source: []const u8,
+        expected_codes: []const u32,
+    };
+    const cases = [_]Case{
+        // 1. Forward generic identity: number inferred, string assignment rejected with TS2322
+        .{
+            .source = "const good: number = id(1);\nconst bad: string = id(1);\nfunction id<T>(x: T): T { return x; }\n",
+            .expected_codes = &.{2322},
+        },
+        // 2. Forward generic callback context (Zod _superRefine -> _check<T> pattern)
+        .{
+            .source = "function use<T>(fn: (x: T) => void) { return helper<T>((payload) => { fn(payload.value); }); }\nfunction helper<O>(cb: (p: { value: O }) => void): number { return 1; }\n",
+            .expected_codes = &.{},
+        },
+        // 3. Lexical-owner shadowing: caller's generic T must NOT pollute top-level g(x: T)
+        .{
+            .source = "type T = { tag: string };\nfunction f<T>() { g({ tag: \"x\" }); const bad: number = \"no\"; }\nfunction g(x: T) {}\n",
+            .expected_codes = &.{2322},
+        },
+        // 4. Forward generic overload group stays intact
+        .{
+            .source = "const good: number = pick(1);\nconst bad: string = pick(1);\nfunction pick<T>(x: T): T;\nfunction pick(x: unknown): unknown { return x; }\n",
+            .expected_codes = &.{2322},
+        },
+    };
+    for (cases) |case| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        _ = try p.add("/globals.d.ts", globals_source);
+        const app = try p.add("/main.ts", case.source);
+        var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true, .skip_lib_check = true };
+        ts_driver.applyTargetOption(&options, .esnext);
+        try p.compileAll(options);
+        const c = p.fileById(app).compilation.?;
+        errdefer {
+            std.debug.print("forward generic (#765): {s}\n", .{case.source});
+            for (c.diagnostics.items) |d| std.debug.print("  TS{d} at {d}: {s}\n", .{ d.code, d.pos, d.message });
+        }
+        try T.expectEqual(case.expected_codes.len, c.diagnostics.items.len);
+        for (case.expected_codes, c.diagnostics.items) |code, d| {
+            try T.expectEqual(code, d.code);
+        }
+    }
+}
