@@ -379,6 +379,9 @@ pub const ModuleResolver = struct {
     /// context is null so the resolver works during early parse before
     /// g_io is plumbed through.
     fn fileExists(self: *ModuleResolver, path: []const u8) !bool {
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            return false;
+        }
         if (self.io) |io| {
             Io.Dir.cwd().access(io, path, .{}) catch |err| {
                 if (err == error.FileNotFound) return false;
@@ -418,29 +421,33 @@ pub const ModuleResolver = struct {
 
     /// Auto-detect Home root directory
     fn getHomeRoot(allocator: std.mem.Allocator, io: Io) ![]const u8 {
-        // Try environment variable first (cross-platform)
-        if (comptime native_os != .windows and native_os != .linux) {
-            if (std.c.getenv("HOME_ROOT")) |home_root_c| {
-                return try allocator.dupe(u8, std.mem.span(home_root_c));
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            return try allocator.dupe(u8, ".");
+        } else {
+            // Try environment variable first (cross-platform)
+            if (comptime native_os != .windows and native_os != .linux) {
+                if (std.c.getenv("HOME_ROOT")) |home_root_c| {
+                    return try allocator.dupe(u8, std.mem.span(home_root_c));
+                }
             }
+
+            // Try to find it relative to the current executable
+            const self_exe_path = try std.process.executableDirPathAlloc(io, allocator);
+            defer allocator.free(self_exe_path);
+
+            // Assume Home executable is in ~/Code/home/zig-out/bin/home
+            // So go up to ~/Code/home
+            var path_buf = std.ArrayList(u8).empty;
+            try path_buf.appendSlice(allocator, self_exe_path);
+            try path_buf.appendSlice(allocator, "/../..");
+
+            // Resolve to absolute path
+            var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const n = try Io.Dir.realPathFileAbsolute(io, path_buf.items, &real_buf);
+            path_buf.deinit(allocator);
+
+            return try allocator.dupe(u8, real_buf[0..n]);
         }
-
-        // Try to find it relative to the current executable
-        const self_exe_path = try std.process.executableDirPathAlloc(io, allocator);
-        defer allocator.free(self_exe_path);
-
-        // Assume Home executable is in ~/Code/home/zig-out/bin/home
-        // So go up to ~/Code/home
-        var path_buf = std.ArrayList(u8).empty;
-        try path_buf.appendSlice(allocator, self_exe_path);
-        try path_buf.appendSlice(allocator, "/../..");
-
-        // Resolve to absolute path
-        var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const n = try Io.Dir.realPathFileAbsolute(io, path_buf.items, &real_buf);
-        path_buf.deinit(allocator);
-
-        return try allocator.dupe(u8, real_buf[0..n]);
     }
 };
 

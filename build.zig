@@ -5852,6 +5852,81 @@ pub fn build(b: *std.Build) void {
     const run_compile_target_tests = b.addRunArtifact(compile_target_tests);
     dependOnTest(test_step, &run_compile_target_tests.step, test_filter, "compile_target");
 
+    // WebAssembly (wasm32-wasi) backend unit tests & browser playground compiler (#12)
+    const wasm_codegen_test_mod = b.createModule(.{
+        .root_source_file = b.path("packages/codegen/src/wasm.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    wasm_codegen_test_mod.addImport("ast", ast_pkg);
+    const wasm_codegen_tests = b.addTest(.{ .root_module = wasm_codegen_test_mod });
+    const run_wasm_codegen_tests = b.addRunArtifact(wasm_codegen_tests);
+    dependOnTest(test_step, &run_wasm_codegen_tests.step, test_filter, "wasm_codegen");
+
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_opt: std.builtin.OptimizeMode = if (@hasField(std.builtin.OptimizeMode, "release_small")) .release_small else .ReleaseSmall;
+    const wasm_lexer_mod = b.createModule(.{
+        .root_source_file = b.path("packages/lexer/src/lexer.zig"),
+        .target = wasm_target,
+        .optimize = wasm_opt,
+    });
+    const wasm_ast_mod = b.createModule(.{
+        .root_source_file = b.path("packages/ast/src/ast.zig"),
+        .target = wasm_target,
+        .optimize = wasm_opt,
+    });
+    wasm_ast_mod.addImport("lexer", wasm_lexer_mod);
+    const wasm_diagnostics_mod = b.createModule(.{
+        .root_source_file = b.path("packages/diagnostics/src/diagnostics.zig"),
+        .target = wasm_target,
+        .optimize = wasm_opt,
+    });
+    wasm_diagnostics_mod.addImport("ast", wasm_ast_mod);
+    const wasm_macros_mod = b.createModule(.{
+        .root_source_file = b.path("packages/macros/src/macro_system.zig"),
+        .target = wasm_target,
+        .optimize = wasm_opt,
+    });
+    wasm_macros_mod.addImport("ast", wasm_ast_mod);
+    const wasm_parser_mod = b.createModule(.{
+        .root_source_file = b.path("packages/parser/src/parser.zig"),
+        .target = wasm_target,
+        .optimize = wasm_opt,
+    });
+    wasm_parser_mod.addImport("lexer", wasm_lexer_mod);
+    wasm_parser_mod.addImport("ast", wasm_ast_mod);
+    wasm_parser_mod.addImport("diagnostics", wasm_diagnostics_mod);
+    wasm_parser_mod.addImport("macros", wasm_macros_mod);
+    const wasm_backend_mod = b.createModule(.{
+        .root_source_file = b.path("packages/codegen/src/wasm.zig"),
+        .target = wasm_target,
+        .optimize = wasm_opt,
+    });
+    wasm_backend_mod.addImport("ast", wasm_ast_mod);
+    const playground_wasm_mod = b.createModule(.{
+        .root_source_file = b.path("packages/playground/src/playground_wasm.zig"),
+        .target = wasm_target,
+        .optimize = wasm_opt,
+    });
+    playground_wasm_mod.addImport("lexer", wasm_lexer_mod);
+    playground_wasm_mod.addImport("ast", wasm_ast_mod);
+    playground_wasm_mod.addImport("parser", wasm_parser_mod);
+    playground_wasm_mod.addImport("wasm_codegen", wasm_backend_mod);
+    const playground_wasm_exe = b.addExecutable(.{
+        .name = "home-compiler",
+        .root_module = playground_wasm_mod,
+    });
+    playground_wasm_exe.entry = .disabled;
+    playground_wasm_exe.rdynamic = true;
+    const install_playground_wasm = b.addInstallArtifact(playground_wasm_exe, .{
+        .dest_dir = .{ .override = .{ .custom = "playground" } },
+    });
+    const playground_wasm_step = b.step("playground-wasm", "Build the wasm32-freestanding Home compiler for the browser playground");
+    playground_wasm_step.dependOn(&install_playground_wasm.step);
+
     // Trust-boundary type validator & real regex engine tests (#789)
     const validation_type_mod = b.createModule(.{
         .root_source_file = b.path("packages/validation/src/type_validator.zig"),

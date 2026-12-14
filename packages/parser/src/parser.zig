@@ -831,13 +831,17 @@ pub const Parser = struct {
         );
         defer self.allocator.free(formatted);
 
-        std.debug.print("{s}", .{formatted});
+        if (comptime !@import("builtin").target.cpu.arch.isWasm()) {
+            std.debug.print("{s}", .{formatted});
+        }
 
         self.panic_mode = true;
 
         // Safety limit: stop parsing if we have too many errors (prevents infinite loops)
         if (self.errors.items.len >= 100) {
-            std.debug.print("\nToo many parse errors ({d}), stopping\n", .{self.errors.items.len});
+            if (comptime !@import("builtin").target.cpu.arch.isWasm()) {
+                std.debug.print("\nToo many parse errors ({d}), stopping\n", .{self.errors.items.len});
+            }
             return error.UnexpectedToken;
         }
     }
@@ -937,7 +941,9 @@ pub const Parser = struct {
         // If we collected any errors, report them but still return the AST
         // This allows partial parsing for better error messages
         if (self.errors.items.len > 0) {
-            std.debug.print("\n{d} parse error(s) found\n", .{self.errors.items.len});
+            if (comptime !@import("builtin").target.cpu.arch.isWasm()) {
+                std.debug.print("\n{d} parse error(s) found\n", .{self.errors.items.len});
+            }
         }
 
         return ast.Program.init(self.allocator, try statements.toOwnedSlice(self.allocator));

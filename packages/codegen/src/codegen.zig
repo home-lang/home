@@ -3,6 +3,8 @@
 
 pub const native_codegen = @import("native_codegen.zig");
 pub const aarch64_native_codegen = @import("aarch64_native_codegen.zig");
+pub const wasm = @import("wasm.zig");
+pub const WasmCodegen = wasm.WasmCodegen;
 pub const kernel_codegen = @import("kernel_codegen.zig");
 pub const home_kernel_codegen = @import("home_kernel_codegen.zig");
 pub const arm64 = @import("arm64.zig");

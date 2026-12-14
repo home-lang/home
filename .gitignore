@@ -1,6 +1,7 @@
 /.zig-cache
 /zig-out
 /.home-cache
+/playground/home-compiler.wasm
 node_modules
 
 # Home package manager

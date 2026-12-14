@@ -413,3 +413,5 @@ jobs:
           zig build test -Denable_jsc=false -Dfilter=io_package -j1
           zig build test -Denable_jsc=false -Dfilter=compile_target -j1
           zig build test -Denable_jsc=false -Dfilter=build_cli_options -j1
+          zig build test -Denable_jsc=false -Dfilter=wasm_codegen -j1
+          zig build playground-wasm -Denable_jsc=false -j1

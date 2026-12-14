@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Home Playground — Compile &amp; Run Home in WebAssembly</title>
+  <meta name="description" content="Interactive browser playground running the Home compiler compiled to wasm32-freestanding with live WASI WebAssembly execution.">
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #ea580c;
+      --accent-hover: #f97316;
+      --ok: #3fb950;
+      --err: #f85149;
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .brand-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(234, 88, 12, 0.16);
+      color: #fb923c;
+      border: 1px solid rgba(234, 88, 12, 0.35);
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+      flex-wrap: wrap;
+    }
+    select, button {
+      font-family: var(--sans);
+      font-size: 13px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      padding: 6px 12px;
+      cursor: pointer;
+    }
+    button:hover, select:hover {
+      border-color: #6e7681;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    button.primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: wait;
+    }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      min-height: 0;
+    }
+    @media (max-width: 820px) {
+      main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+    }
+    .pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .pane + .pane {
+      border-left: 1px solid var(--border);
+    }
+    .pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .tabs {
+      display: flex;
+      gap: 4px;
+    }
+    .tab {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 5px;
+    }
+    .tab.active {
+      color: var(--text);
+      background: var(--bg);
+      border-color: var(--border);
+    }
+    textarea#editor {
+      flex: 1;
+      width: 100%;
+      resize: none;
+      border: 0;
+      outline: none;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 14px;
+      line-height: 1.55;
+      tab-size: 4;
+    }
+    pre#output {
+      flex: 1;
+      margin: 0;
+      padding: 16px;
+      overflow: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .status-ok { color: var(--ok); }
+    .status-err { color: var(--err); }
+    footer {
+      display: flex;
+      justify-content: space-between;
+      padding: 6px 16px;
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+    }
+    footer a { color: #fb923c; text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Home Playground</span>
+      <span class="brand-badge">wasm32-freestanding</span>
+    </div>
+    <div class="controls">
+      <select id="examples" aria-label="Load example"></select>
+      <button id="compileBtn" disabled>Compile</button>
+      <button id="runBtn" class="primary" disabled>Run (⌘↵)</button>
+      <button id="shareBtn">Share URL</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="pane">
+      <div class="pane-head">
+        <span>main.home</span>
+        <span id="compilerStatus">Loading Home compiler WASM…</span>
+      </div>
+      <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+    </section>
+
+    <section class="pane">
+      <div class="pane-head">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="stdout" role="tab">Output</button>
+          <button class="tab" data-tab="wat" role="tab">WAT</button>
+          <button class="tab" data-tab="ast" role="tab">AST</button>
+          <button class="tab" data-tab="hex" role="tab">WASM Hex</button>
+        </div>
+        <span id="metrics"></span>
+      </div>
+      <pre id="output">Initializing Home WebAssembly compiler…</pre>
+    </section>
+  </main>
+
+  <footer>
+    <span>100% client-side — your code is compiled and executed inside WebAssembly in your browser.</span>
+    <span><a href="https://home-lang.org/docs/playground">Docs</a> · <a href="https://github.com/home-lang/home">GitHub</a></span>
+  </footer>
+
+  <script type="module">
+    import { PLAYGROUND_EXAMPLES } from "./examples.mjs";
+    import {
+      decodeShareCode,
+      encodeShareCode,
+      formatWasmHex,
+      HomeWasmCompiler,
+      runHomeWasm,
+    } from "./home-playground.mjs";
+
+    const editor = document.getElementById("editor");
+    const output = document.getElementById("output");
+    const examplesSelect = document.getElementById("examples");
+    const compileBtn = document.getElementById("compileBtn");
+    const runBtn = document.getElementById("runBtn");
+    const shareBtn = document.getElementById("shareBtn");
+    const compilerStatus = document.getElementById("compilerStatus");
+    const metrics = document.getElementById("metrics");
+    const tabButtons = Array.from(document.querySelectorAll(".tab"));
+
+    let compiler = null;
+    let activeTab = "stdout";
+    let lastState = { stdout: "", wat: "", ast: "", hex: "", error: "" };
+
+    for (const ex of PLAYGROUND_EXAMPLES) {
+      const opt = document.createElement("option");
+      opt.value = ex.id;
+      opt.textContent = ex.title;
+      examplesSelect.appendChild(opt);
+    }
+
+    function loadInitialCode() {
+      const hash = window.location.hash || "";
+      const match = hash.match(/code=([A-Za-z0-9_-]+)/);
+      if (match) {
+        try {
+          editor.value = decodeShareCode(match[1]);
+          return;
+        } catch {
+          // Fall back to default example.
+        }
+      }
+      editor.value = PLAYGROUND_EXAMPLES[0].code;
+    }
+
+    function renderTab() {
+      if (lastState.error) {
+        output.className = "status-err";
+        output.textContent = lastState.error;
+        return;
+      }
+      output.className = "";
+      output.textContent = lastState[activeTab] || "(empty)";
+    }
+
+    for (const btn of tabButtons) {
+      btn.addEventListener("click", () => {
+        activeTab = btn.dataset.tab;
+        for (const other of tabButtons) other.classList.toggle("active", other === btn);
+        renderTab();
+      });
+    }
+
+    examplesSelect.addEventListener("change", () => {
+      const ex = PLAYGROUND_EXAMPLES.find((e) => e.id === examplesSelect.value);
+      if (ex) {
+        editor.value = ex.code;
+        if (compiler) executeProgram(true);
+      }
+    });
+
+    async function executeProgram(shouldRun) {
+      if (!compiler) return;
+      const compiled = compiler.compile(editor.value);
+      if (!compiled.ok) {
+        lastState = { stdout: "", wat: "", ast: "", hex: "", error: compiled.error };
+        metrics.textContent = `failed in ${compiled.compileMs.toFixed(1)} ms`;
+        renderTab();
+        return;
+      }
+
+      lastState = {
+        stdout: "(compiled — click Run to execute)",
+        wat: compiled.wat,
+        ast: compiled.ast,
+        hex: formatWasmHex(compiled.wasm),
+        error: "",
+      };
+
+      if (shouldRun) {
+        try {
+          const ran = await runHomeWasm(compiled.wasm);
+          lastState.stdout = ran.stdout || "(program exited with no output)";
+          metrics.textContent = `${compiled.wasm.length} B wasm · compile ${compiled.compileMs.toFixed(1)} ms · run ${ran.runMs.toFixed(1)} ms`;
+        } catch (err) {
+          lastState.error = `WebAssembly runtime error: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      } else {
+        metrics.textContent = `${compiled.wasm.length} B wasm · compile ${compiled.compileMs.toFixed(1)} ms`;
+      }
+      renderTab();
+    }
+
+    compileBtn.addEventListener("click", () => executeProgram(false));
+    runBtn.addEventListener("click", () => executeProgram(true));
+
+    shareBtn.addEventListener("click", async () => {
+      const encoded = encodeShareCode(editor.value);
+      window.location.hash = `code=${encoded}`;
+      try {
+        await navigator.clipboard.writeText(window.location.href);
+        shareBtn.textContent = "Copied!";
+        setTimeout(() => { shareBtn.textContent = "Share URL"; }, 1500);
+      } catch {
+        shareBtn.textContent = "Hash Updated";
+        setTimeout(() => { shareBtn.textContent = "Share URL"; }, 1500);
+      }
+    });
+
+    editor.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        executeProgram(true);
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        editor.value = editor.value.slice(0, start) + "    " + editor.value.slice(end);
+        editor.selectionStart = editor.selectionEnd = start + 4;
+      }
+    });
+
+    loadInitialCode();
+
+    try {
+      const candidates = ["./home-compiler.wasm", "../zig-out/playground/home-compiler.wasm"];
+      let loaded = null;
+      for (const url of candidates) {
+        try {
+          loaded = await HomeWasmCompiler.fromUrl(url);
+          break;
+        } catch {
+          // Try next candidate path.
+        }
+      }
+      if (!loaded) {
+        throw new Error("Could not load home-compiler.wasm. Run `bun run build:playground` first.");
+      }
+      compiler = loaded;
+      compilerStatus.textContent = "Compiler ready";
+      compilerStatus.className = "status-ok";
+      compileBtn.disabled = false;
+      runBtn.disabled = false;
+      await executeProgram(true);
+    } catch (err) {
+      compilerStatus.textContent = "Compiler failed to load";
+      compilerStatus.className = "status-err";
+      output.className = "status-err";
+      output.textContent = err instanceof Error ? err.message : String(err);
+    }
+  </script>
+</body>
+</html>
