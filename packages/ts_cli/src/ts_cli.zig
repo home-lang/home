@@ -162,6 +162,10 @@ pub const Options = struct {
     /// emit a `.d.ts.map` (or `.d.hm.map`) alongside each `.d.ts` /
     /// `.d.hm`. Implies `--declaration` at emit time.
     declaration_map: ?bool = null,
+    /// `--incremental` / `-i`. `null` means defer to tsconfig.
+    incremental: ?bool = null,
+    /// `--tsBuildInfoFile=PATH`. `null` means defer to tsconfig.
+    ts_buildinfo_file: ?[]const u8 = null,
     /// Home-only checker controls. Optional values allow tsconfig settings to
     /// survive when the corresponding CLI flag was not supplied.
     home_options: tsconfig_mod.HomeOptions = .{},
@@ -213,6 +217,27 @@ test "CLI: isolatedModules boolean overrides config in both directions" {
         try T.expectEqual(@as(?bool, enabled), compiled.isolated_modules);
     }
     try T.expectEqual(@as(?bool, null), (Options{}).isolated_modules);
+}
+
+test "CLI: incremental and tsBuildInfoFile options override config (#1065)" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const args = [_][]const u8{ "-i", "--tsBuildInfoFile", "cache/custom.tsbuildinfo" };
+    const opts = try parseArgs(T.allocator, &args);
+    defer T.allocator.free(opts.files);
+    try T.expectEqual(@as(?bool, true), opts.incremental);
+    try T.expectEqualStrings("cache/custom.tsbuildinfo", opts.ts_buildinfo_file.?);
+
+    var config = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+    applyConfigOverrides(&config, opts);
+    try T.expectEqual(@as(?bool, true), config.compiler_options.incremental);
+    try T.expectEqualStrings("cache/custom.tsbuildinfo", config.compiler_options.ts_buildinfo_file.?);
+
+    const eq_args = [_][]const u8{ "--incremental", "false", "--tsBuildInfoFile=out.tsbuildinfo" };
+    const eq_opts = try parseArgs(T.allocator, &eq_args);
+    defer T.allocator.free(eq_opts.files);
+    try T.expectEqual(@as(?bool, false), eq_opts.incremental);
+    try T.expectEqualStrings("out.tsbuildinfo", eq_opts.ts_buildinfo_file.?);
 }
 
 /// Apply command-line compiler options after loading tsconfig. Command-line
@@ -303,6 +328,8 @@ pub fn applyConfigOverrides(config: *tsconfig_mod.TsConfig, opts: Options) void 
     if (opts.declaration_dir) |value| compiler_options.declaration_dir = value;
     if (opts.source_map) |value| compiler_options.source_map = value;
     if (opts.declaration_map) |value| compiler_options.declaration_map = value;
+    if (opts.incremental) |value| compiler_options.incremental = value;
+    if (opts.ts_buildinfo_file) |value| compiler_options.ts_buildinfo_file = value;
     if (opts.home_options.sound) |value| config.home_options.sound = value;
     if (opts.home_options.list_unmodeled_any) |value| config.home_options.list_unmodeled_any = value;
 }
@@ -357,6 +384,8 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
         const a = args[i];
         if (optionIs(a, "--noEmit")) {
             opts.no_emit = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--incremental") or std.mem.eql(u8, a, "-i")) {
+            opts.incremental = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--noEmitOnError")) {
             opts.no_emit_on_error = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--noLib")) {
@@ -463,6 +492,15 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
                 return error.MissingValue;
             }
             opts.out_dir = args[i];
+        } else if (parseEqFlag(a, "--tsBuildInfoFile=")) |v| {
+            opts.ts_buildinfo_file = v;
+        } else if (optionIs(a, "--tsBuildInfoFile")) {
+            i += 1;
+            if (i >= args.len) {
+                ctx.missing_value_option = "tsBuildInfoFile";
+                return error.MissingValue;
+            }
+            opts.ts_buildinfo_file = args[i];
         } else if (parseEqFlag(a, "--module=")) |v| {
             if (!tsconfig_mod.enumOptionValueIsValid("module", v)) {
                 ctx.enum_option = "module";

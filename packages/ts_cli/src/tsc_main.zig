@@ -906,7 +906,7 @@ fn buildOneProject(
     }
     const withheld_for_errors = cfg.compiler_options.no_emit_on_error == true and had_errors;
     if (compile_opts.no_emit or withheld_for_errors) {
-        writeProjectBuildInfo(gpa, arena, config_path, cfg, &program, had_errors, withheld_for_errors and !compile_opts.no_emit, emit_dts) catch |err| {
+        writeProjectBuildInfo(gpa, arena, config_path, cfg, &program, had_errors, withheld_for_errors or compile_opts.no_emit, emit_dts and !compile_opts.no_emit) catch |err| {
             std.debug.print("error writing build info for {s}: {s}\n", .{ config_path, @errorName(err) });
             return .errors_outputs_skipped;
         };
@@ -4367,40 +4367,6 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         return;
     }
 
-    // §4.A.12 — read-side of `.tsbuildinfo` round-trip. When
-    // `compilerOptions.incremental` is on and a prior buildinfo
-    // exists, parse it and surface a one-liner so callers can see
-    // the round-trip is wired. Actually skipping unchanged files
-    // is a follow-up — for now we just demonstrate the read path
-    // can be invoked without breaking the pipeline.
-    if (loaded_cfg) |cfg_ptr| {
-        const want_buildinfo = cfg_ptr.compiler_options.incremental orelse false;
-        if (want_buildinfo) {
-            const out_dir_for_read: ?[]const u8 = opts.out_dir orelse blk: {
-                if (cfg_ptr.compiler_options.out_dir) |d| break :blk d;
-                break :blk null;
-            };
-            const bi_path: ?[]u8 = blk: {
-                if (cfg_ptr.compiler_options.ts_buildinfo_file) |p| break :blk gpa.dupe(u8, p) catch null;
-                break :blk if (out_dir_for_read) |od|
-                    std.fs.path.join(gpa, &.{ od, "tsconfig.tsbuildinfo" }) catch null
-                else
-                    gpa.dupe(u8, "tsconfig.tsbuildinfo") catch null;
-            };
-            if (bi_path) |p| {
-                defer gpa.free(p);
-                if (RealFs.read(gpa, p)) |bi_src| {
-                    defer gpa.free(bi_src);
-                    if (ts_emit.tsbuildinfo.read(gpa, bi_src)) |info_const| {
-                        var info = info_const;
-                        defer info.deinit(gpa);
-                        std.debug.print("home tsc: loaded incremental info ({d} previously-compiled files)\n", .{info.file_names.len});
-                    } else |_| {}
-                } else |_| {}
-            }
-        }
-    }
-
     var resolver_fs = ResolverRealFs.init(gpa);
     defer resolver_fs.deinit();
     const resolver_config: ts_resolver.Config = if (loaded_cfg) |c|
@@ -4802,60 +4768,42 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     // result is not marked emitSkipped merely because ordinary JS/d.ts output
     // was disabled. Diagnostics therefore exit 2 unless an actual emit block
     // was reported (the `--listFilesOnly` path exits separately above).
-    if (!(no_emit_on_error and any_errors)) {
+    const outputs_withheld = no_emit_on_error and any_errors;
+    if (!outputs_withheld) {
         _ = try emitProgramOutputs(gpa, &program, compile_opts, out_dir, declaration_dir, emit_js, emit_dts, emit_source_map, emit_decl_map, blocked_outputs.items);
     }
 
-    // §4.A.12 — write `.tsbuildinfo` when `compilerOptions.incremental: true`.
-    if (loaded_cfg) |cfg_ptr| {
-        const want_buildinfo = cfg_ptr.compiler_options.incremental orelse false;
-        if (want_buildinfo) {
-            // File names + per-file content-version (sha-1 over source).
-            var file_names: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer file_names.deinit(gpa);
-            var file_infos: std.ArrayListUnmanaged(ts_emit.tsbuildinfo.FileInfo) = .empty;
-            defer {
-                for (file_infos.items) |fi| gpa.free(fi.version);
-                file_infos.deinit(gpa);
-            }
-            for (program.files.items) |f| {
-                try file_names.append(gpa, f.path);
-                var hasher = std.crypto.hash.Sha1.init(.{});
-                hasher.update(f.source);
-                var digest: [20]u8 = undefined;
-                hasher.final(&digest);
-                const hex = try gpa.alloc(u8, digest.len * 2);
-                const hex_chars = "0123456789abcdef";
-                for (digest, 0..) |b, i| {
-                    hex[i * 2] = hex_chars[b >> 4];
-                    hex[i * 2 + 1] = hex_chars[b & 0x0F];
-                }
-                try file_infos.append(gpa, .{ .version = hex });
-            }
-            const options_json = buildInfoOptionsJson(gpa, cfg_ptr) catch null;
-            defer if (options_json) |json| gpa.free(json);
-            const buildinfo = ts_emit.tsbuildinfo.emit(
-                gpa,
-                file_names.items,
-                file_infos.items,
-                options_json orelse "{}",
-                .{},
-            ) catch null;
-            if (buildinfo) |bi| {
-                defer gpa.free(bi);
-                const bi_path: []const u8 = blk: {
-                    if (cfg_ptr.compiler_options.ts_buildinfo_file) |p| break :blk p;
-                    break :blk if (out_dir) |od|
-                        try std.fs.path.join(gpa, &.{ od, "tsconfig.tsbuildinfo" })
-                    else
-                        try gpa.dupe(u8, "tsconfig.tsbuildinfo");
-                };
-                defer if (cfg_ptr.compiler_options.ts_buildinfo_file == null) gpa.free(bi_path);
-                RealFs.write(gpa, bi_path, bi) catch |err| {
-                    std.debug.print("warning: could not write {s}: {s}\n", .{ bi_path, @errorName(err) });
-                };
-            }
+    // One-shot incremental `.tsbuildinfo` publication (#1065): honors
+    // `--incremental` / `incremental: true` / `composite: true`, custom
+    // `tsBuildInfoFile` (resolved relative to config), `noEmit`, and
+    // `noEmitOnError` with full diagnostic and pending-emit retention.
+    const want_buildinfo = opts.incremental orelse blk: {
+        if (loaded_cfg) |cfg_ptr| {
+            break :blk (cfg_ptr.compiler_options.incremental orelse cfg_ptr.compiler_options.composite orelse false);
         }
+        break :blk false;
+    };
+    if (want_buildinfo) {
+        var effective_cfg: tsconfig_mod.TsConfig = if (loaded_cfg) |cfg_ptr|
+            cfg_ptr
+        else
+            try tsconfig_mod.parseString(gpa, cfg_arena.allocator(), "{}");
+        ts_cli.applyConfigOverrides(&effective_cfg, opts);
+        const bi_config_path: []const u8 = if (loaded_cfg) |cfg_ptr| cfg_ptr.file_path else "tsconfig.json";
+        const pending_emit = outputs_withheld or compile_opts.no_emit;
+        const effective_emit_dts = emit_dts and !compile_opts.no_emit;
+        writeProjectBuildInfo(
+            gpa,
+            cfg_arena.allocator(),
+            bi_config_path,
+            effective_cfg,
+            &program,
+            any_errors,
+            pending_emit,
+            effective_emit_dts,
+        ) catch |err| {
+            std.debug.print("warning: could not write build info for {s}: {s}\n", .{ bi_config_path, @errorName(err) });
+        };
     }
 
     if (opts.watch) {
@@ -9805,4 +9753,60 @@ test "tsc_main: editConfigSourceJson preserves source and fails closed on dynami
     defer std.testing.allocator.free(err_res.payload);
     try std.testing.expect(!err_res.ok);
     try std.testing.expect(std.mem.indexOf(u8, err_res.payload, "DynamicSourceExport") != null);
+}
+
+test "tsc_main: multi-file incremental build info retains errors, pending emit, and custom paths (#1065)" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var vfs = ts_resolver.VirtualFs.init(allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/ok.ts", "export const ok: number = 1;\n");
+    try vfs.addFile("/proj/bad.ts", "export const bad: number = \"wrong\";\n");
+
+    var resolver = ts_resolver.Resolver.init(allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = ts_program.Program.init(allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/proj/ok.ts", "export const ok: number = 1;\n");
+    _ = try program.add("/proj/bad.ts", "export const bad: number = \"wrong\";\n");
+    var compile_opts: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true };
+    ts_driver.applyTargetOption(&compile_opts, .esnext);
+    try program.compileAll(compile_opts);
+
+    const cfg = try tsconfig_mod.parseString(
+        allocator,
+        arena.allocator(),
+        \\{ "compilerOptions": { "incremental": true, "noEmit": true, "tsBuildInfoFile": "cache/custom.tsbuildinfo" } }
+    );
+    const bi_path = (try projectBuildInfoFilePath(arena.allocator(), "/proj/tsconfig.json", cfg)).?;
+    try std.testing.expectEqualStrings("/proj/cache/custom.tsbuildinfo", bi_path);
+
+    // 1. Errored / withheld declaration run retains real semantic diagnostics + pending emit + emitSignatures + errors:true
+    const bytes_err = try buildInfoBytesForProgram(allocator, &program, cfg, true, true, true);
+    defer allocator.free(bytes_err);
+    var parsed_err = try ts_emit.tsbuildinfo.read(allocator, bytes_err);
+    defer parsed_err.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), parsed_err.file_names.len);
+    try std.testing.expect(parsed_err.has_errors);
+    try std.testing.expect(parsed_err.has_pending_emit);
+    try std.testing.expect(std.mem.indexOf(u8, bytes_err, "\"semanticDiagnosticsPerFile\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes_err, "\"affectedFilesPendingEmit\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes_err, "\"emitSignatures\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes_err, "2322") != null);
+
+    // 2. Clean emitted run clears pending emit, emitSignatures, and errors
+    var clean_program = ts_program.Program.init(allocator, &resolver);
+    defer clean_program.deinit();
+    _ = try clean_program.add("/proj/ok.ts", "export const ok: number = 1;\n");
+    _ = try clean_program.add("/proj/bad.ts", "export const bad: number = 2;\n");
+    try clean_program.compileAll(compile_opts);
+    const bytes_clean = try buildInfoBytesForProgram(allocator, &clean_program, cfg, false, false, true);
+    defer allocator.free(bytes_clean);
+    var parsed_clean = try ts_emit.tsbuildinfo.read(allocator, bytes_clean);
+    defer parsed_clean.deinit(allocator);
+    try std.testing.expect(!parsed_clean.has_errors);
+    try std.testing.expect(!parsed_clean.has_pending_emit);
+    try std.testing.expect(std.mem.indexOf(u8, bytes_clean, "\"affectedFilesPendingEmit\"") == null);
 }
