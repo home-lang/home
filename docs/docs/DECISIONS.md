@@ -661,9 +661,9 @@ fn process(items: impl Iterator(int)) { }
 
 ### D014: Shared Objects Across JS Workers and Home-Native Threads
 
-**Status**: Proposed RFC (`#812`)  
-**Priority**: HIGH  
-**Proposed**: 2026-12-14
+**Status**: Decided (Prototype Verified, `#812`)
+**Priority**: HIGH
+**Decided**: 2026-12-14
 
 **Context**:
 JavaScript workers today can share only raw `SharedArrayBuffer` (SAB) byte ranges; structured objects sent via `postMessage` are cloned across realms. Home's runtime needs first-class shared objects that can be accessed concurrently from both JS workers and Home-native OS threads without serialization copies or GC hazards.
@@ -701,9 +701,9 @@ JavaScript workers today can share only raw `SharedArrayBuffer` (SAB) byte range
 - **No Unmanaged JS Pointers Inside Shared Structs**: Shared structs may contain only machine primitives (`i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `bool`), nested shared structs, fixed-length arrays, and atomic handles to other shared structs — never pointers into a worker's thread-local JS GC heap.
 - **Lifetime & GC Pinning**: Each shared allocation carries an atomic reference count. Every JS wrapper (`SharedArrayBuffer` backing store or `SharedStruct` host handle) holds one strong count released by its JS finalizer/backing-store deleter; every Home-native `Arc<Shared<T>>` holds one strong count. The shared memory block is freed only when the atomic count reaches zero, guaranteeing neither JS GC sweeps nor native thread exits can create dangling pointers.
 
-**Prototype Milestone (`#812`)**:
+**Prototype Milestone (`#812`, Verified)**:
 
-Two JS workers and one Home-native thread concurrently increment fields of one shared struct under an `Atomics.Mutex`/Home futex lock with zero lost updates (`#802`, `#807`, `#810`).
+Implemented in `packages/threading/src/shared_struct.zig` (canonical 16-byte `SharedHeader` + `SharedCounterStruct` with atomic acquire/release mutex word and C ABI thread exports) and verified end-to-end in `tests/shared_struct/shared-struct-prototype.test.ts`: two JS `Worker` threads and one Home-native OS thread concurrently execute 120,000 mutex-guarded mutations on the same `SharedArrayBuffer`-backed struct with zero lost updates (`#802`, `#807`).
 
 ---
 

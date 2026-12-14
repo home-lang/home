@@ -40,6 +40,9 @@ pub const sync = @import("sync.zig");
 // C ABI runtime exports matching `bindings/sync.home` + channels/Arc/executor
 pub const c_abi = @import("c_abi.zig");
 
+// Shared-struct ABI across JS workers and Home-native threads (D014 / #812)
+pub const shared_struct = @import("shared_struct.zig");
+
 // Scheduling
 const sched = @import("sched.zig");
 pub const SchedPolicy = sched.SchedPolicy;
