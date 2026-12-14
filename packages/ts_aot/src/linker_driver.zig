@@ -79,7 +79,7 @@ pub const CachedObjectResult = struct {
 /// Compute deterministic SHA-256 cache key for a module object.
 pub fn computeModuleHash(target: TargetTriple, level: opt_mod.OptLevel, source_bytes: []const u8) [64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("home-aot-v3\x00");
+    hasher.update("home-aot-v6\x00");
     hasher.update(target.zigTriple());
     hasher.update("\x00");
     hasher.update(@tagName(level));
