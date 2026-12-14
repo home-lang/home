@@ -59,6 +59,7 @@ FAST_SUITES = [
     "test-ts-recursive-interface-cli.py",
     "test-ts-buildinfo-no-emit-on-error.py",
     "test-ts-no-emit-on-error-cli.py",
+    "test-ts-sound-mode-cli.py",
 ]
 
 # Corpus survey controls run in conformance-gate.yml with its compiled test binary.

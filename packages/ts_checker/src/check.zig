@@ -211,6 +211,12 @@ pub const HomeRuleDefinition = struct {
 pub const HomeRule = enum {
     no_explicit_any,
     list_unmodeled_any,
+    no_readonly_to_mutable,
+    no_unsound_variance,
+    no_unchecked_as_cast,
+    no_non_null_assertion,
+    no_ts_suppression_directives,
+    no_unverified_type_predicate,
 
     pub fn definition(self: HomeRule) HomeRuleDefinition {
         return switch (self) {
@@ -226,6 +232,42 @@ pub const HomeRule = enum {
                 .gate = .list_unmodeled_any,
                 .message = "Home checker synthesized an unmodeled 'any' recovery type.",
             },
+            .no_readonly_to_mutable => .{
+                .code = 9003,
+                .default_severity = .error_,
+                .gate = .sound,
+                .message = "Assigning a 'readonly' value to a mutable target is not permitted in Home sound mode.",
+            },
+            .no_unsound_variance => .{
+                .code = 9004,
+                .default_severity = .error_,
+                .gate = .sound,
+                .message = "Method parameter bivariance and mutable array covariance are not permitted in Home sound mode.",
+            },
+            .no_unchecked_as_cast => .{
+                .code = 9005,
+                .default_severity = .error_,
+                .gate = .sound,
+                .message = "Unchecked 'as' downcast is not permitted in Home sound mode.",
+            },
+            .no_non_null_assertion => .{
+                .code = 9006,
+                .default_severity = .error_,
+                .gate = .sound,
+                .message = "Non-null assertion '!' is not permitted in Home sound mode.",
+            },
+            .no_ts_suppression_directives => .{
+                .code = 9007,
+                .default_severity = .error_,
+                .gate = .sound,
+                .message = "Type suppression directives ('@ts-ignore' / '@ts-expect-error') are not permitted in Home sound mode.",
+            },
+            .no_unverified_type_predicate => .{
+                .code = 9008,
+                .default_severity = .error_,
+                .gate = .sound,
+                .message = "Unverified user-defined type predicates are not permitted in Home sound mode.",
+            },
         };
     }
 
@@ -237,7 +279,16 @@ pub const HomeRule = enum {
     }
 };
 
-pub const home_rules = [_]HomeRule{ .no_explicit_any, .list_unmodeled_any };
+pub const home_rules = [_]HomeRule{
+    .no_explicit_any,
+    .list_unmodeled_any,
+    .no_readonly_to_mutable,
+    .no_unsound_variance,
+    .no_unchecked_as_cast,
+    .no_non_null_assertion,
+    .no_ts_suppression_directives,
+    .no_unverified_type_predicate,
+};
 
 /// External module-resolution hook the checker can delegate to.
 ///
@@ -6156,6 +6207,9 @@ pub const Checker = struct {
     /// The target line is still used for suppression; the directive
     /// line anchors unused TS2578 diagnostics.
     ts_expect_error_directive_lines: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Byte offsets of `// @ts-ignore` / `// @ts-expect-error` directives
+    /// scanned from `self.source`, used by sound-mode rule HM9007 (#784).
+    ts_suppression_directive_positions: std.ArrayListUnmanaged(u32) = .empty,
     /// True when a `// @ts-nocheck` directive appears anywhere in the
     /// source. Populated by `scanDirectives`; consulted by
     /// `applyDirectives` to drop all diagnostics for this file.
@@ -6537,14 +6591,30 @@ pub const Checker = struct {
 
     pub fn setStrictFlags(self: *Checker, flags: StrictFlags) void {
         self.strict_flags = flags;
+        if (self.home_rule_options.sound) {
+            self.strict_flags.strict_null_checks = true;
+            self.strict_flags.strict_function_types = true;
+            self.strict_flags.no_unchecked_indexed_access = true;
+            self.strict_flags.exact_optional_property_types = true;
+        }
         self.strict_flags_explicit = true;
-        self.engine.setStrictFunctionTypes(flags.strict_function_types);
-        self.engine.setStrictNullChecks(flags.strict_null_checks);
-        self.engine.setExactOptionalPropertyTypes(flags.exact_optional_property_types);
+        self.engine.setStrictFunctionTypes(self.strict_flags.strict_function_types);
+        self.engine.setStrictNullChecks(self.strict_flags.strict_null_checks);
+        self.engine.setExactOptionalPropertyTypes(self.strict_flags.exact_optional_property_types);
     }
 
     pub fn setHomeRuleOptions(self: *Checker, options: HomeRuleOptions) void {
         self.home_rule_options = options;
+        self.engine.setSoundMode(options.sound);
+        if (options.sound) {
+            self.strict_flags.strict_null_checks = true;
+            self.strict_flags.strict_function_types = true;
+            self.strict_flags.no_unchecked_indexed_access = true;
+            self.strict_flags.exact_optional_property_types = true;
+            self.engine.setStrictFunctionTypes(true);
+            self.engine.setStrictNullChecks(true);
+            self.engine.setExactOptionalPropertyTypes(true);
+        }
     }
 
     /// Attach the effective `compilerOptions.lib` / `noLib` selection.
@@ -7509,6 +7579,7 @@ pub const Checker = struct {
         self.ts_ignore_lines.deinit(self.gpa);
         self.ts_expect_error_lines.deinit(self.gpa);
         self.ts_expect_error_directive_lines.deinit(self.gpa);
+        self.ts_suppression_directive_positions.deinit(self.gpa);
         self.diag_arena.deinit();
     }
 
@@ -7855,7 +7926,80 @@ pub const Checker = struct {
             switch (rule) {
                 .no_explicit_any => try self.checkNoExplicitAnyRule(rule.definition()),
                 .list_unmodeled_any => try self.checkUnmodeledAnyRule(rule.definition()),
+                // HM9003 and HM9004 are enforced inline by `relation.Engine` during assignability.
+                .no_readonly_to_mutable, .no_unsound_variance => {},
+                .no_unchecked_as_cast => try self.checkNoUncheckedAsCastRule(rule.definition()),
+                .no_non_null_assertion => try self.checkNoNonNullAssertionRule(rule.definition()),
+                .no_ts_suppression_directives => try self.checkNoTsSuppressionDirectivesRule(rule.definition()),
+                .no_unverified_type_predicate => try self.checkNoUnverifiedTypePredicateRule(rule.definition()),
             }
+        }
+    }
+
+    fn appendHomeRuleDiagnostic(self: *Checker, node: NodeId, pos: ?u32, definition: HomeRuleDefinition) CheckError!void {
+        try self.diagnostics.append(self.gpa, .{
+            .node = node,
+            .pos = pos,
+            .code = definition.code,
+            .code_prefix = .HM,
+            .message = definition.message,
+            .category = switch (definition.default_severity) {
+                .error_ => .error_,
+                .warning => .warning,
+            },
+        });
+    }
+
+    /// HM9005: reject `expr as T` / `<T>expr` downcasts that are not already
+    /// statically sound upcasts. `as const` and safe upcasts remain allowed.
+    fn checkNoUncheckedAsCastRule(self: *Checker, definition: HomeRuleDefinition) CheckError!void {
+        const total = self.hir.nodeCount();
+        var node: NodeId = 1;
+        while (node < total) : (node += 1) {
+            const k = self.hir.kindOf(node);
+            if (k != .as_expr and k != .type_assertion) continue;
+            const span = self.hir.spanOf(node);
+            if (span.start >= span.end) continue;
+            const assertion = hir_mod.asExpressionOf(self.hir, node);
+            if (assertion.type_node != hir_mod.none_node_id and self.isAsConstMarker(assertion.type_node)) continue;
+            const expr_t = self.hir.typeOf(assertion.expr);
+            const target_t = self.hir.typeOf(node);
+            if (expr_t == types.Primitive.none or target_t == types.Primitive.none) continue;
+            // `as unknown` is a safe widening upcast; `as any` is already flagged by HM9001.
+            if (target_t == types.Primitive.unknown or types.Primitive.isAnyLike(target_t)) continue;
+            if (self.engine.isAssignableTo(expr_t, target_t) catch return error.OutOfMemory) continue;
+            try self.appendHomeRuleDiagnostic(node, null, definition);
+        }
+    }
+
+    /// HM9006: reject postfix non-null assertions (`expr!`) in sound mode.
+    fn checkNoNonNullAssertionRule(self: *Checker, definition: HomeRuleDefinition) CheckError!void {
+        const total = self.hir.nodeCount();
+        var node: NodeId = 1;
+        while (node < total) : (node += 1) {
+            if (self.hir.kindOf(node) != .non_null_expr) continue;
+            const span = self.hir.spanOf(node);
+            if (span.start >= span.end) continue;
+            try self.appendHomeRuleDiagnostic(node, null, definition);
+        }
+    }
+
+    /// HM9007: reject `@ts-ignore` / `@ts-expect-error` suppression directives in sound mode.
+    fn checkNoTsSuppressionDirectivesRule(self: *Checker, definition: HomeRuleDefinition) CheckError!void {
+        for (self.ts_suppression_directive_positions.items) |pos| {
+            try self.appendHomeRuleDiagnostic(0, pos, definition);
+        }
+    }
+
+    /// HM9008: reject unverified user-defined type predicates (`x is T`, `asserts x is T`) in sound mode.
+    fn checkNoUnverifiedTypePredicateRule(self: *Checker, definition: HomeRuleDefinition) CheckError!void {
+        const total = self.hir.nodeCount();
+        var node: NodeId = 1;
+        while (node < total) : (node += 1) {
+            if (self.hir.kindOf(node) != .type_predicate_type) continue;
+            const span = self.hir.spanOf(node);
+            if (span.start >= span.end) continue;
+            try self.appendHomeRuleDiagnostic(node, null, definition);
         }
     }
 
@@ -10578,6 +10722,7 @@ pub const Checker = struct {
         self.ts_ignore_lines.clearRetainingCapacity();
         self.ts_expect_error_lines.clearRetainingCapacity();
         self.ts_expect_error_directive_lines.clearRetainingCapacity();
+        self.ts_suppression_directive_positions.clearRetainingCapacity();
         self.nocheck_file = false;
 
         var line: u32 = 0;
@@ -10612,11 +10757,15 @@ pub const Checker = struct {
             const is_nocheck_directive = matchDirectiveText(directive_text, "@ts-nocheck");
             const is_directive = is_ignore_directive or is_expect_directive or is_nocheck_directive;
 
-            if (is_ignore_directive) pending_ignore = true;
+            if (is_ignore_directive) {
+                pending_ignore = true;
+                try self.ts_suppression_directive_positions.append(self.gpa, @intCast(line_start + t));
+            }
             if (is_expect_directive) {
                 pending_expect = true;
                 pending_expect_line = line;
                 pending_expect_reports_unused = !comment_is_jsdoc;
+                try self.ts_suppression_directive_positions.append(self.gpa, @intCast(line_start + t));
             }
             if (is_nocheck_directive) self.nocheck_file = true;
 
@@ -10653,6 +10802,9 @@ pub const Checker = struct {
     /// `@ts-expect-error` lines that didn't suppress at least one
     /// diagnostic, emit TS2578 ("Unused @ts-expect-error directive").
     fn applyDirectives(self: *Checker, root: NodeId) CheckError!void {
+        // Sound mode forbids suppression directives (HM9007) and never lets
+        // `@ts-ignore` / `@ts-expect-error` silence diagnostics (#784).
+        if (self.home_rule_options.sound) return;
         // `// @ts-nocheck` disables all diagnostics for the file ÃÂ¢ÃÂÃÂ
         // including any TS2578 we'd otherwise emit for unused
         // `@ts-expect-error` directives.
@@ -96779,7 +96931,9 @@ pub const Checker = struct {
                 if (try self.freshReadonlyArrayLiteralAssignableToTarget(v.init, declared_type)) break :blk true;
                 if (self.readonlyArrayLikeAssignmentShouldFail(v.init, init_type, declared_type)) break :blk false;
                 if (try self.varDeclSignaturePredicateAssignmentMismatches(v.init, v.type_annotation, init_type, declared_type)) break :blk false;
-                if (try self.arrayElementAssignmentResult(init_type, declared_type)) |array_ok| break :blk array_ok;
+                if (!self.home_rule_options.sound) {
+                    if (try self.arrayElementAssignmentResult(init_type, declared_type)) |array_ok| break :blk array_ok;
+                }
                 if (try self.elementAccessConstraintAssignableToTarget(v.init, init_type, declared_type)) break :blk true;
                 if (self.deeplyNestedConditionalMappedAliasAssignment(v.init, v.type_annotation)) break :blk true;
                 // Flow-narrowed unions and indexed accesses can carry a
@@ -96803,6 +96957,20 @@ pub const Checker = struct {
                 )) break :blk true;
                 break :blk try self.checkerAssignableTo(init_type, declared_type);
             };
+            const sound_violation = if (!ok and self.home_rule_options.sound)
+                self.engine.consumeSoundViolation()
+            else
+                relation.Engine.SoundViolation.none;
+            if (sound_violation != .none) {
+                const diag_node = if (v.name != hir_mod.none_node_id) v.name else node;
+                const rule = switch (sound_violation) {
+                    .readonly_to_mutable => HomeRule.no_readonly_to_mutable.definition(),
+                    .unsound_variance => HomeRule.no_unsound_variance.definition(),
+                    .none => unreachable,
+                };
+                try self.appendHomeRuleDiagnostic(diag_node, null, rule);
+                return;
+            }
             if (ok and
                 (self.hir.kindOf(v.init) == .arrow_fn or
                     self.hir.kindOf(v.init) == .fn_expr or
@@ -99832,7 +100000,7 @@ pub const Checker = struct {
             }
         }
         if (try self.arrayPrototypeAssignableToObject(source_t, target_t)) return true;
-        if (try self.coinductiveObjectMembersAssignable(source_t, target_t)) return true;
+        if (!self.home_rule_options.sound and try self.coinductiveObjectMembersAssignable(source_t, target_t)) return true;
         return self.engine.isAssignableTo(source_t, target_t) catch return error.OutOfMemory;
     }
 
@@ -202124,6 +202292,19 @@ pub const Checker = struct {
         target: TypeId,
         fallback: []const u8,
     ) !void {
+        if (self.home_rule_options.sound) {
+            switch (self.engine.consumeSoundViolation()) {
+                .none => {},
+                .readonly_to_mutable => {
+                    try self.appendHomeRuleDiagnostic(node, null, HomeRule.no_readonly_to_mutable.definition());
+                    return;
+                },
+                .unsound_variance => {
+                    try self.appendHomeRuleDiagnostic(node, null, HomeRule.no_unsound_variance.definition());
+                    return;
+                },
+            }
+        }
         if (try self.formatExactOptionalObjectNotAssignable(source, target)) |message| {
             try self.report(node, TsCodes.exact_optional_property, message);
             return;
@@ -211013,6 +211194,21 @@ pub const Checker = struct {
     }
 
     fn reportAt(self: *Checker, node: NodeId, pos: ?u32, code: u32, message: []const u8) !void {
+        if (self.home_rule_options.sound and
+            (code == TsCodes.type_not_assignable or code == TsCodes.argument_type_mismatch))
+        {
+            switch (self.engine.consumeSoundViolation()) {
+                .none => {},
+                .readonly_to_mutable => {
+                    try self.appendHomeRuleDiagnostic(node, pos, HomeRule.no_readonly_to_mutable.definition());
+                    return;
+                },
+                .unsound_variance => {
+                    try self.appendHomeRuleDiagnostic(node, pos, HomeRule.no_unsound_variance.definition());
+                    return;
+                },
+            }
+        }
         const msg = try self.diag_arena.allocator().dupe(u8, message);
         try self.diagnostics.append(self.gpa, .{
             .node = node,

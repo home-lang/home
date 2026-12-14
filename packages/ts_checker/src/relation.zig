@@ -372,6 +372,11 @@ pub const Engine = struct {
     /// `undefined` are assignable to every target except `never`.
     strict_null_checks: bool = false,
     exact_optional_property_types: bool = false,
+    /// Opt-in Home sound mode (#784): forbids `readonly` -> mutable aliasing,
+    /// method parameter bivariance, and mutable array covariance.
+    sound_mode: bool = false,
+    sound_violation: SoundViolation = .none,
+    sound_violations: std.AutoHashMapUnmanaged(u64, SoundViolation) = .empty,
     /// Interfaces/classes cannot acquire an implicit dictionary indexer.
     implicit_index_excluded_types: ?*const std.AutoHashMapUnmanaged(TypeId, void) = null,
     /// Optional string-interner reference. When set, structural
@@ -417,6 +422,12 @@ pub const Engine = struct {
     identity_source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
     identity_target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
 
+    pub const SoundViolation = enum {
+        none,
+        readonly_to_mutable,
+        unsound_variance,
+    };
+
     pub fn init(gpa: std.mem.Allocator, ti: *Interner) !Engine {
         return .{
             .gpa = gpa,
@@ -435,6 +446,18 @@ pub const Engine = struct {
 
     pub fn setExactOptionalPropertyTypes(self: *Engine, on: bool) void {
         self.exact_optional_property_types = on;
+    }
+
+    pub fn setSoundMode(self: *Engine, on: bool) void {
+        self.sound_mode = on;
+        self.sound_violation = .none;
+        self.sound_violations.clearRetainingCapacity();
+    }
+
+    pub fn consumeSoundViolation(self: *Engine) SoundViolation {
+        const v = self.sound_violation;
+        self.sound_violation = .none;
+        return v;
     }
 
     pub fn setStringInterner(self: *Engine, si: *const string_interner.Interner) void {
@@ -595,6 +618,7 @@ pub const Engine = struct {
         self.target_stack.deinit(self.gpa);
         self.identity_source_stack.deinit(self.gpa);
         self.identity_target_stack.deinit(self.gpa);
+        self.sound_violations.deinit(self.gpa);
     }
 
     fn pool(self: *const Engine) *const Pool {
@@ -798,6 +822,7 @@ pub const Engine = struct {
     /// True if `source` is assignable to `target`. Phase 3 implements
     /// the *fundamental* rules; conformance hardening lands in Phase 6.
     pub fn isAssignableTo(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        if (self.relate_depth == 0) self.sound_violation = .none;
         if (source == target) return true;
         if (self.relate_depth >= max_relate_depth) {
             self.relation_stack_depth_overflowed = true;
@@ -835,7 +860,13 @@ pub const Engine = struct {
 
         switch (self.cache.lookup(.assignable, source, target)) {
             .yes => return true,
-            .no => return false,
+            .no => {
+                if (self.sound_mode) {
+                    const key = (@as(u64, source) << 32) | @as(u64, target);
+                    if (self.sound_violations.get(key)) |v| self.sound_violation = v;
+                }
+                return false;
+            },
             .pending => return true, // cycle: optimistic
             .miss => {},
         }
@@ -866,6 +897,10 @@ pub const Engine = struct {
         self.relate_depth -= 1;
         _ = self.source_stack.pop();
         _ = self.target_stack.pop();
+        if (!result and self.sound_mode and self.sound_violation != .none) {
+            const key = (@as(u64, source) << 32) | @as(u64, target);
+            try self.sound_violations.put(self.gpa, key, self.sound_violation);
+        }
         try self.cache.put(.assignable, source, target, if (result) .yes else .no);
         return result;
     }
@@ -3232,6 +3267,19 @@ pub const Engine = struct {
                 }
             }
         }
+        // In Home sound mode (#784), mutable arrays (`T[]`) are invariant in
+        // their element type; `readonly T[]` targets remain covariant.
+        if (self.sound_mode and
+            source_num_idx != Primitive.none and
+            target_num_idx != Primitive.none and
+            self.interner.objectIsArrayType(source) and
+            self.interner.objectIsArrayType(target) and
+            !self.objectLengthIsReadonly(target) and
+            !try self.isAssignableTo(target_num_idx, source_num_idx))
+        {
+            self.sound_violation = .unsound_variance;
+            return false;
+        }
         for (target_members) |tm| {
             if (try self.someSourceMemberAssignableToTargetFromMembers(source_members, tm)) {
                 continue;
@@ -3634,6 +3682,15 @@ pub const Engine = struct {
         return self.someSourceMemberAssignableToTargetFromMembers(&.{source}, target);
     }
 
+    fn objectLengthIsReadonly(self: *const Engine, t: TypeId) bool {
+        const si = self.string_interner orelse return false;
+        for (self.interner.objectMembers(t)) |m| {
+            const name = si.getOptional(m.name) orelse continue;
+            if (std.mem.eql(u8, name, "length")) return m.is_readonly;
+        }
+        return false;
+    }
+
     fn someSourceMemberAssignableToTargetFromMembers(
         self: *Engine,
         source_members: []const types.ObjectMember,
@@ -3646,12 +3703,22 @@ pub const Engine = struct {
             if (!target_member.is_optional and sm.is_optional) return false;
             // readonly on target is fine even if source is mutable
             // (covariant). Mutable on target with readonly source is
-            // still allowed for now to match the current default flag
-            // surface.
+            // allowed in default TS mode, and rejected with HM9003 in sound mode (#784).
+            if (self.sound_mode and sm.is_readonly and !target_member.is_readonly and !target_member.is_method) {
+                self.sound_violation = .readonly_to_mutable;
+                return false;
+            }
             if (target_member.is_method and
                 self.interner.isSignature(sm.type) and
                 self.interner.isSignature(target_member.type))
             {
+                if (self.sound_mode) {
+                    if (try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .strict_params = true })) return true;
+                    if (try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .bivariant_params = true })) {
+                        self.sound_violation = .unsound_variance;
+                    }
+                    continue;
+                }
                 if (try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .bivariant_params = true })) return true;
                 continue;
             }
@@ -5434,4 +5501,80 @@ test "Engine: same-origin generated recursive chains short-circuit in identity c
     const rhs = try buildGeneratedNestedRecordLikeChain(&ti, &names, Primitive.string_t, origin);
 
     try T.expect(try e.isIdenticalTo(lhs, rhs));
+}
+
+test "Engine: sound mode rejects readonly-to-mutable aliasing (HM9003)" {
+    var ti = try Interner.init(T.allocator);
+    defer ti.deinit();
+    var e = try Engine.init(T.allocator, &ti);
+    defer e.deinit();
+    var sint = try string_interner.Interner.init(T.allocator);
+    defer sint.deinit();
+    e.setStringInterner(&sint);
+    const x = try sint.intern("x");
+
+    const ro_obj = try ti.internObjectType(&.{
+        .{ .name = x, .type = Primitive.number_t, .is_optional = false, .is_readonly = true, .is_method = false },
+    });
+    const mut_obj = try ti.internObjectType(&.{
+        .{ .name = x, .type = Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false },
+    });
+
+    // Default TS mode allows readonly -> mutable.
+    try T.expect(try e.isAssignableTo(ro_obj, mut_obj));
+
+    // Sound mode rejects readonly -> mutable with .readonly_to_mutable, while still allowing mutable -> readonly.
+    var e_sound = try Engine.init(T.allocator, &ti);
+    defer e_sound.deinit();
+    e_sound.setStringInterner(&sint);
+    e_sound.setSoundMode(true);
+    try T.expect(!try e_sound.isAssignableTo(ro_obj, mut_obj));
+    try T.expectEqual(Engine.SoundViolation.readonly_to_mutable, e_sound.consumeSoundViolation());
+    try T.expect(try e_sound.isAssignableTo(mut_obj, ro_obj));
+}
+
+test "Engine: sound mode rejects mutable array covariance and method bivariance (HM9004)" {
+    var ti = try Interner.init(T.allocator);
+    defer ti.deinit();
+    var e = try Engine.init(T.allocator, &ti);
+    defer e.deinit();
+    var sint = try string_interner.Interner.init(T.allocator);
+    defer sint.deinit();
+    e.setStringInterner(&sint);
+    const a_name = try sint.intern("a");
+    const b_name = try sint.intern("b");
+    const handle_name = try sint.intern("handle");
+
+    const base_obj = try ti.internObjectType(&.{
+        .{ .name = a_name, .type = Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false },
+    });
+    const sub_obj = try ti.internObjectType(&.{
+        .{ .name = a_name, .type = Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false },
+        .{ .name = b_name, .type = Primitive.string_t, .is_optional = false, .is_readonly = false, .is_method = false },
+    });
+
+    const sub_arr = try ti.internArrayType(&sint, sub_obj);
+    const base_arr = try ti.internArrayType(&sint, base_obj);
+    const sub_method_sig = try ti.internSignature(&.{sub_obj}, Primitive.void_t, false);
+    const base_method_sig = try ti.internSignature(&.{base_obj}, Primitive.void_t, false);
+    const sub_handler = try ti.internObjectType(&.{
+        .{ .name = handle_name, .type = sub_method_sig, .is_optional = false, .is_readonly = false, .is_method = true },
+    });
+    const base_handler = try ti.internObjectType(&.{
+        .{ .name = handle_name, .type = base_method_sig, .is_optional = false, .is_readonly = false, .is_method = true },
+    });
+
+    // Default TS mode allows both mutable array covariance and method bivariance.
+    try T.expect(try e.isAssignableTo(sub_arr, base_arr));
+    try T.expect(try e.isAssignableTo(sub_handler, base_handler));
+
+    // Sound mode rejects both with .unsound_variance.
+    var e_sound = try Engine.init(T.allocator, &ti);
+    defer e_sound.deinit();
+    e_sound.setStringInterner(&sint);
+    e_sound.setSoundMode(true);
+    try T.expect(!try e_sound.isAssignableTo(sub_arr, base_arr));
+    try T.expectEqual(Engine.SoundViolation.unsound_variance, e_sound.consumeSoundViolation());
+    try T.expect(!try e_sound.isAssignableTo(sub_handler, base_handler));
+    try T.expectEqual(Engine.SoundViolation.unsound_variance, e_sound.consumeSoundViolation());
 }

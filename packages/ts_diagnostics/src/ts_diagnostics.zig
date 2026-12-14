@@ -465,6 +465,18 @@ pub const HmCodes = struct {
     pub const explicit_any_in_sound_mode: u32 = 9001;
     /// Checker-synthesized any-like recovery exposed by the opt-in trace.
     pub const unmodeled_any_recovery: u32 = 9002;
+    /// `readonly` to mutable object/array assignment under Home sound mode (#784).
+    pub const readonly_to_mutable_in_sound_mode: u32 = 9003;
+    /// Method parameter bivariance or mutable array covariance under Home sound mode (#784).
+    pub const unsound_variance_in_sound_mode: u32 = 9004;
+    /// Unchecked `as` / `<T>` downcast under Home sound mode (#784).
+    pub const unchecked_as_cast_in_sound_mode: u32 = 9005;
+    /// Postfix non-null assertion `!` under Home sound mode (#784).
+    pub const non_null_assertion_in_sound_mode: u32 = 9006;
+    /// `@ts-ignore` / `@ts-expect-error` suppression directive under Home sound mode (#784).
+    pub const suppression_directive_in_sound_mode: u32 = 9007;
+    /// Unverified user type predicate (`x is T`) under Home sound mode (#784).
+    pub const unverified_type_predicate_in_sound_mode: u32 = 9008;
     /// Home-only feature 'X' used in TS context.
     pub const home_feature_in_ts_context: u32 = 1000;
     /// Cross-frontend type mismatch (HIR-side).
