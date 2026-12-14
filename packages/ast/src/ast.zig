@@ -2509,8 +2509,7 @@ pub const Program = struct {
                     if (param.type_name.len > 0) {
                         allocator.free(param.type_name);
                     }
-                    // Note: default_value expressions are not freed here to avoid double-free
-                    // They will be cleaned up by the arena allocator at the end
+                    if (param.default_value) |value| deinitExpr(value, allocator);
                 }
                 // Free return_type if allocated
                 if (decl.return_type) |ret_type| {
@@ -2791,6 +2790,7 @@ pub const Program = struct {
             },
             .TypeCastExpr => |cast| {
                 deinitExpr(cast.value, allocator);
+                allocator.free(cast.target_type);
                 allocator.destroy(cast);
             },
             .TernaryExpr => |tern| {

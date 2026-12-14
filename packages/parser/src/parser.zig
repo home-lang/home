@@ -6866,7 +6866,12 @@ pub const Parser = struct {
         if (block.* == .BlockExpr) {
             const stmts = block.BlockExpr.statements;
             if (stmts.len == 1 and stmts[0] == .ExprStmt) {
-                return stmts[0].ExprStmt;
+                // Transfer the expression to the branch and discard only its wrappers.
+                const branch = stmts[0].ExprStmt;
+                self.allocator.free(stmts);
+                self.allocator.destroy(block.BlockExpr);
+                self.allocator.destroy(block);
+                return branch;
             }
         }
         return block;

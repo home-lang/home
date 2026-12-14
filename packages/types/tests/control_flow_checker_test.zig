@@ -957,3 +957,12 @@ test "reusing a loop local releases the previous ownership entry" {
         \\}
     ));
 }
+
+test "parsed default arguments, casts and single-expression branches release their storage" {
+    try std.testing.expect(try checkSource(
+        \\fn choose(flag: bool, value: u32 = 42): u64 {
+        \\    return if flag { value as u64 } else { 0 }
+        \\}
+        \\fn run(): u64 { return choose(true) }
+    ));
+}
