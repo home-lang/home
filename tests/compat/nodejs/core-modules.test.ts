@@ -261,8 +261,33 @@ describe('Node.js compatibility: node:fs, node:zlib, node:os, node:module', () =
     expect(Array.isArray(builtinModules)).toBe(true);
     expect(isBuiltin('node:fs')).toBe(true);
     expect(isBuiltin('fs')).toBe(true);
+    expect(isBuiltin('node:worker_threads')).toBe(true);
+    expect(isBuiltin('worker_threads')).toBe(true);
     expect(isBuiltin('not-a-real-builtin-xyz')).toBe(false);
     expect(typeof createRequire).toBe('function');
     expect(Module.isBuiltin).toBe(isBuiltin);
+  });
+
+  test('worker_threads and node:worker_threads provide MessageChannel, envData, and Worker (#1040)', async () => {
+    const wtNode = await import('node:worker_threads');
+    const wtBare = await import('worker_threads');
+    expect(wtNode.isMainThread).toBe(true);
+    expect(wtBare.isMainThread).toBe(true);
+    expect(wtNode.threadId).toBe(0);
+    expect(typeof wtNode.Worker).toBe('function');
+    expect(typeof wtNode.MessageChannel).toBe('function');
+    expect(typeof wtNode.receiveMessageOnPort).toBe('function');
+
+    const channel = new wtNode.MessageChannel();
+    channel.port1.postMessage({ kind: 'ping', count: 42 });
+    const received = wtNode.receiveMessageOnPort(channel.port2);
+    expect(received?.message).toEqual({ kind: 'ping', count: 42 });
+    channel.port1.close();
+    channel.port2.close();
+
+    wtNode.setEnvironmentData('home-test-key', { ok: true });
+    expect(wtNode.getEnvironmentData('home-test-key')).toEqual({ ok: true });
+    wtNode.setEnvironmentData('home-test-key', undefined);
+    expect(wtNode.getEnvironmentData('home-test-key')).toBeUndefined();
   });
 });

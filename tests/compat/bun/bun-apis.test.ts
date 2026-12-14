@@ -224,4 +224,28 @@ describe('Bun compatibility: Bun.* utilities', () => {
     expect(one.qty).toBe(7);
     db.close();
   });
+
+  test('Bun.$ tagged shell template supports .cwd(), .env(), .quiet(), .nothrow(), and .text() (#1039)', async () => {
+    const bunMod = await import('bun');
+    expect(typeof bunMod.$).toBe('function');
+    expect(typeof Bun.$).toBe('function');
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'home-bun-shell-'));
+    try {
+      const greeting = 'hello world';
+      const out = await bunMod.$`echo ${greeting}`.cwd(dir).quiet().text();
+      expect(out.trim()).toBe('hello world');
+
+      const pwdOut = await Bun.$`pwd`.cwd(dir).quiet().text();
+      expect(fs.realpathSync(pwdOut.trim())).toBe(fs.realpathSync(dir));
+
+      const envOut = await Bun.$`printf %s "$HOME_SHELL_TEST_VAR"`.env({ ...process.env, HOME_SHELL_TEST_VAR: 'ok-1039' }).quiet().text();
+      expect(envOut).toBe('ok-1039');
+
+      const failed = await Bun.$`exit 7`.nothrow().quiet();
+      expect(failed.exitCode).toBe(7);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

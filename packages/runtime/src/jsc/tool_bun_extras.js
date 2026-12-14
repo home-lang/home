@@ -861,6 +861,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         if (i < values.length) {
           const v = values[i];
           if (v && typeof v === 'object' && typeof v.raw === 'string') out += v.raw;
+          else if (Buffer.isBuffer(v)) out += shellEscape(v.toString('utf8'));
+          else if (v instanceof Uint8Array) out += shellEscape(Buffer.from(v).toString('utf8'));
+          else if (v && typeof v === 'object' && Buffer.isBuffer(v.stdout) && typeof v.text === 'function') out += shellEscape(v.text());
           else if (Array.isArray(v)) out += v.map(shellEscape).join(' ');
           else if (v !== null && v !== undefined) out += shellEscape(v);
         }
@@ -879,7 +882,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       function execOnce() {
         if (state.ran) return state.result;
         state.ran = true;
-        const r = childProcess.spawnSync('/bin/sh', ['-c', cmd], {
+        const isWin = globalThis.process && globalThis.process.platform === 'win32';
+        const shellExe = isWin ? ((globalThis.process.env && globalThis.process.env.COMSPEC) || 'cmd.exe') : '/bin/sh';
+        const shellArgs = isWin ? ['/d', '/s', '/c', cmd] : ['-c', cmd];
+        const r = childProcess.spawnSync(shellExe, shellArgs, {
           cwd: state.cwd,
           env: state.env,
           stdio: 'pipe',
@@ -941,6 +947,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     $.cwd = function cwd(dir) { baseOpts.cwd = dir; return $; };
     $.env = function env(e) { baseOpts.env = e; return $; };
+    $.quiet = function quiet(q = true) { baseOpts.quiet = Boolean(q); return $; };
     $.nothrow = function nothrow() { baseOpts.throws = false; return $; };
     $.throws = function throws(t) { baseOpts.throws = Boolean(t); return $; };
     $.escape = shellEscape;

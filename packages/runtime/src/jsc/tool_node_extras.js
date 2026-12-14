@@ -2583,5 +2583,273 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     builtins['node:stream/consumers'] = streamConsumers;
   }
 
+  // ---- node:worker_threads & worker_threads (#1040) ----
+  if (!builtins['node:worker_threads'] || typeof builtins['node:worker_threads'].Worker !== 'function') {
+    const EventEmitterCls = eventsApi.EventEmitter;
+    const envDataMap = new Map();
+    const untransferable = new WeakSet();
+    const SHARE_ENV = Symbol.for('nodejs.worker_threads.SHARE_ENV');
+    const IPC_PREFIX = '__HOME_WT_MSG__:';
+    let nextThreadId = 1;
+
+    function cloneMessage(value) {
+      if (typeof globalThis.structuredClone === 'function') {
+        try { return globalThis.structuredClone(value); } catch {}
+      }
+      if (value === undefined || value === null || typeof value !== 'object') return value;
+      try { return JSON.parse(JSON.stringify(value)); } catch { return value; }
+    }
+
+    class WorkerMessagePort extends EventEmitterCls {
+      constructor(onSend) {
+        super();
+        this._peer = null;
+        this._onSend = typeof onSend === 'function' ? onSend : null;
+        this._queue = [];
+        this._closed = false;
+        this._started = false;
+        this._refd = true;
+        this.onmessage = null;
+        this.onmessageerror = null;
+      }
+      postMessage(value, _transferList) {
+        if (this._closed) return;
+        const cloned = cloneMessage(value);
+        if (this._onSend) {
+          this._onSend(cloned);
+          return;
+        }
+        if (!this._peer || this._peer._closed) return;
+        const peer = this._peer;
+        peer._queue.push(cloned);
+        if (peer._started || peer.listenerCount('message') > 0 || typeof peer.onmessage === 'function') {
+          queueMicrotask(() => peer._drain());
+        }
+      }
+      _enqueue(value) {
+        if (this._closed) return;
+        this._queue.push(value);
+        if (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function') {
+          queueMicrotask(() => this._drain());
+        }
+      }
+      _drain() {
+        if (this._closed) return;
+        while (this._queue.length > 0 && (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function')) {
+          const msg = this._queue.shift();
+          if (typeof this.onmessage === 'function') this.onmessage({ data: msg });
+          this.emit('message', msg);
+        }
+      }
+      start() {
+        this._started = true;
+        queueMicrotask(() => this._drain());
+      }
+      close() {
+        if (this._closed) return;
+        this._closed = true;
+        queueMicrotask(() => this.emit('close'));
+      }
+      ref() { this._refd = true; return this; }
+      unref() { this._refd = false; return this; }
+      on(ev, fn) {
+        super.on(ev, fn);
+        if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
+        return this;
+      }
+      once(ev, fn) {
+        super.once(ev, fn);
+        if (ev === 'message') { this._started = true; queueMicrotask(() => this._drain()); }
+        return this;
+      }
+      addListener(ev, fn) { return this.on(ev, fn); }
+    }
+
+    class WorkerMessageChannel {
+      constructor() {
+        this.port1 = new WorkerMessagePort();
+        this.port2 = new WorkerMessagePort();
+        this.port1._peer = this.port2;
+        this.port2._peer = this.port1;
+      }
+    }
+
+    function receiveMessageOnPort(port) {
+      if (!port || typeof port !== 'object') {
+        const err = new TypeError('The "port" argument must be an instance of MessagePort.');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      if (Array.isArray(port._queue)) {
+        if (port._queue.length === 0) return undefined;
+        return { message: port._queue.shift() };
+      }
+      return undefined;
+    }
+
+    class Worker extends EventEmitterCls {
+      constructor(filename, options = {}) {
+        super();
+        if (options !== undefined && (typeof options !== 'object' || options === null)) {
+          const err = new TypeError('The "options" argument must be of type object.');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
+        this.threadId = nextThreadId++;
+        this.resourceLimits = Object.assign({}, options.resourceLimits || {});
+        this.stdin = null;
+        this.stdout = null;
+        this.stderr = null;
+        this._terminated = false;
+        this._exitCode = null;
+        this._child = null;
+        this._pendingMessages = [];
+        this._started = false;
+
+        const isEval = Boolean(options.eval);
+        const target = filename instanceof URL ? urlApi.fileURLToPath(filename.href) : String(filename);
+        const childArgs = isEval ? ['eval', target] : ['run', target];
+        const env = Object.assign({}, globalThis.process.env, options.env && options.env !== SHARE_ENV ? options.env : {});
+        env.HOME_WORKER_THREAD_ID = String(this.threadId);
+        if (options.name !== undefined) env.HOME_WORKER_NAME = String(options.name);
+        if (options.workerData !== undefined) {
+          try { env.HOME_WORKER_DATA = JSON.stringify(options.workerData); } catch {}
+        }
+        if (envDataMap.size > 0) {
+          try { env.HOME_WORKER_ENV_DATA = JSON.stringify(Array.from(envDataMap.entries())); } catch {}
+        }
+
+        // Defer spawn to a microtask so synchronous worker.postMessage() calls
+        // right after `new Worker(...)` are delivered to parentPort in the child.
+        queueMicrotask(() => {
+          if (this._terminated) return;
+          this._started = true;
+          if (this._pendingMessages.length > 0) {
+            try { env.HOME_WORKER_INITIAL_MESSAGES = JSON.stringify(this._pendingMessages); } catch {}
+            this._pendingMessages.length = 0;
+          }
+          if (childProcess && typeof childProcess.spawn === 'function') {
+            const child = childProcess.spawn(globalThis.process.execPath, childArgs, { env });
+            this._child = child;
+            let stdoutBuf = '';
+            if (child.stdout && typeof child.stdout.on === 'function') {
+              child.stdout.on('data', (chunk) => {
+                stdoutBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+                let nl;
+                while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+                  const line = stdoutBuf.slice(0, nl);
+                  stdoutBuf = stdoutBuf.slice(nl + 1);
+                  if (line.startsWith(IPC_PREFIX)) {
+                    try {
+                      this.emit('message', JSON.parse(line.slice(IPC_PREFIX.length)));
+                    } catch (e) {
+                      this.emit('messageerror', e);
+                    }
+                  } else if (!options.stdout && line.length > 0 && globalThis.process && globalThis.process.stdout) {
+                    globalThis.process.stdout.write(line + '\n');
+                  }
+                }
+              });
+              child.stdout.on('end', () => {
+                if (stdoutBuf.startsWith(IPC_PREFIX)) {
+                  try { this.emit('message', JSON.parse(stdoutBuf.slice(IPC_PREFIX.length))); } catch {}
+                } else if (!options.stdout && stdoutBuf.length > 0 && globalThis.process && globalThis.process.stdout) {
+                  globalThis.process.stdout.write(stdoutBuf);
+                }
+                stdoutBuf = '';
+              });
+            }
+            if (child.stderr && typeof child.stderr.on === 'function' && !options.stderr) {
+              child.stderr.on('data', (chunk) => {
+                if (globalThis.process && globalThis.process.stderr) {
+                  globalThis.process.stderr.write(chunk);
+                }
+              });
+            }
+            this.emit('online');
+            child.on('exit', (code) => {
+              this._exitCode = code ?? 0;
+              this.emit('exit', this._exitCode);
+            });
+            child.on('error', (err) => this.emit('error', err));
+          } else {
+            this.emit('online');
+            this.emit('exit', 0);
+          }
+        });
+      }
+      postMessage(value, _transferList) {
+        if (this._terminated) return;
+        const cloned = cloneMessage(value);
+        if (!this._started) {
+          this._pendingMessages.push(cloned);
+        }
+      }
+      terminate() {
+        this._terminated = true;
+        if (this._child && typeof this._child.kill === 'function') {
+          try { this._child.kill(); } catch {}
+        }
+        return Promise.resolve(this._exitCode ?? 1);
+      }
+      ref() { return this; }
+      unref() { return this; }
+    }
+
+    const isSubWorker = Boolean(globalThis.process && globalThis.process.env && globalThis.process.env.HOME_WORKER_THREAD_ID);
+    let parsedWorkerData = null;
+    if (isSubWorker && globalThis.process.env.HOME_WORKER_DATA) {
+      try { parsedWorkerData = JSON.parse(globalThis.process.env.HOME_WORKER_DATA); } catch {}
+    }
+    if (isSubWorker && globalThis.process.env.HOME_WORKER_ENV_DATA) {
+      try {
+        for (const [k, v] of JSON.parse(globalThis.process.env.HOME_WORKER_ENV_DATA)) {
+          envDataMap.set(k, v);
+        }
+      } catch {}
+    }
+    let parentPort = null;
+    if (isSubWorker) {
+      parentPort = new WorkerMessagePort((msg) => {
+        if (globalThis.process && globalThis.process.stdout) {
+          globalThis.process.stdout.write(`\n${IPC_PREFIX}${JSON.stringify(msg)}\n`);
+        }
+      });
+      if (globalThis.process.env.HOME_WORKER_INITIAL_MESSAGES) {
+        try {
+          const initial = JSON.parse(globalThis.process.env.HOME_WORKER_INITIAL_MESSAGES);
+          if (Array.isArray(initial)) {
+            for (const msg of initial) parentPort._enqueue(msg);
+          }
+        } catch {}
+      }
+    }
+
+    const workerThreadsMod = {
+      isMainThread: !isSubWorker,
+      threadId: isSubWorker ? Number(globalThis.process.env.HOME_WORKER_THREAD_ID) : 0,
+      threadName: isSubWorker ? (globalThis.process.env.HOME_WORKER_NAME || '') : '',
+      parentPort,
+      workerData: parsedWorkerData,
+      SHARE_ENV,
+      resourceLimits: {},
+      MessageChannel: WorkerMessageChannel,
+      MessagePort: WorkerMessagePort,
+      BroadcastChannel: globalThis.BroadcastChannel,
+      Worker,
+      receiveMessageOnPort,
+      markAsUntransferable(obj) { if (obj && (typeof obj === 'object' || typeof obj === 'function')) untransferable.add(obj); },
+      isMarkedAsUntransferable(obj) { return Boolean(obj && (typeof obj === 'object' || typeof obj === 'function') && untransferable.has(obj)); },
+      moveMessagePortToContext(port) { return port; },
+      getEnvironmentData(key) { return envDataMap.get(key); },
+      setEnvironmentData(key, value) {
+        if (value === undefined) envDataMap.delete(key);
+        else envDataMap.set(key, value);
+      },
+    };
+    builtins.worker_threads = workerThreadsMod;
+    builtins['node:worker_threads'] = workerThreadsMod;
+  }
+
   return { isDeepStrictEqual, isDeepEqual, inspectValue, format, formatWithOptions };
 };
