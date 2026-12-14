@@ -217,6 +217,7 @@ pub const HomeRule = enum {
     no_non_null_assertion,
     no_ts_suppression_directives,
     no_unverified_type_predicate,
+    no_mixed_machine_numeric_types,
 
     pub fn definition(self: HomeRule) HomeRuleDefinition {
         return switch (self) {
@@ -268,6 +269,12 @@ pub const HomeRule = enum {
                 .gate = .sound,
                 .message = "Unverified user-defined type predicates are not permitted in Home sound mode.",
             },
+            .no_mixed_machine_numeric_types => .{
+                .code = 9009,
+                .default_severity = .error_,
+                .gate = .sound,
+                .message = "Cannot mix distinct machine numeric types in Home sound mode; convert explicitly.",
+            },
         };
     }
 
@@ -288,6 +295,7 @@ pub const home_rules = [_]HomeRule{
     .no_non_null_assertion,
     .no_ts_suppression_directives,
     .no_unverified_type_predicate,
+    .no_mixed_machine_numeric_types,
 };
 
 /// External module-resolution hook the checker can delegate to.
@@ -6605,6 +6613,7 @@ pub const Checker = struct {
 
     pub fn setHomeRuleOptions(self: *Checker, options: HomeRuleOptions) void {
         self.home_rule_options = options;
+        self.lowerer.sound_mode = options.sound;
         self.engine.setSoundMode(options.sound);
         if (options.sound) {
             self.strict_flags.strict_null_checks = true;
@@ -8027,6 +8036,7 @@ pub const Checker = struct {
                 .no_non_null_assertion => try self.checkNoNonNullAssertionRule(rule.definition()),
                 .no_ts_suppression_directives => try self.checkNoTsSuppressionDirectivesRule(rule.definition()),
                 .no_unverified_type_predicate => try self.checkNoUnverifiedTypePredicateRule(rule.definition()),
+                .no_mixed_machine_numeric_types => try self.checkMachineNumericTypesRule(rule.definition()),
             }
         }
     }
@@ -8102,6 +8112,175 @@ pub const Checker = struct {
     /// explicit `any` type references with a real source span are reported.
     /// This excludes comments/strings, qualified names such as `Types.any`,
     /// and zero-width recovery nodes synthesized by the parser.
+    fn machineNumericKindOfTypeNode(self: *const Checker, type_node: NodeId) ?lower.MachineNumericKind {
+        if (type_node == hir_mod.none_node_id or self.hir.kindOf(type_node) != .type_ref) return null;
+        const r = hir_mod.typeRefOf(self.hir, type_node);
+        if (r.qualifier_len != 0 or r.args_len != 0) return null;
+        return lower.MachineNumericKind.parse(self.string_interner.get(r.name));
+    }
+
+    fn machineNumericKindOfExpr(
+        self: *const Checker,
+        node: NodeId,
+        bindings: *const std.AutoHashMapUnmanaged(hir_mod.StringId, lower.MachineNumericKind),
+        fn_returns: *const std.AutoHashMapUnmanaged(hir_mod.StringId, lower.MachineNumericKind),
+    ) ?lower.MachineNumericKind {
+        if (node == hir_mod.none_node_id) return null;
+        return switch (self.hir.kindOf(node)) {
+            .identifier => bindings.get(hir_mod.identifierOf(self.hir, node).name),
+            .binary_op => blk: {
+                const b = hir_mod.binopOf(self.hir, node);
+                const lk = self.machineNumericKindOfExpr(b.lhs, bindings, fn_returns);
+                const rk = self.machineNumericKindOfExpr(b.rhs, bindings, fn_returns);
+                if (lk != null and rk != null) {
+                    break :blk if (lk.? == rk.?) lk else null;
+                }
+                break :blk lk orelse rk;
+            },
+            .unary_op => self.machineNumericKindOfExpr(hir_mod.unaryOf(self.hir, node).operand, bindings, fn_returns),
+            .call_expr => blk: {
+                const c = hir_mod.callOf(self.hir, node);
+                if (c.callee != hir_mod.none_node_id and self.hir.kindOf(c.callee) == .identifier) {
+                    break :blk fn_returns.get(hir_mod.identifierOf(self.hir, c.callee).name);
+                }
+                break :blk null;
+            },
+            else => null,
+        };
+    }
+
+    /// HM9009: enforce distinct machine numeric types (`i8`..`i64`, `u8`..`u64`,
+    /// `f32`, `f64`) under Home sound mode (#817).
+    fn checkMachineNumericTypesRule(self: *Checker, definition: HomeRuleDefinition) CheckError!void {
+        const total = self.hir.nodeCount();
+        var bindings: std.AutoHashMapUnmanaged(hir_mod.StringId, lower.MachineNumericKind) = .empty;
+        defer bindings.deinit(self.gpa);
+        var fn_returns: std.AutoHashMapUnmanaged(hir_mod.StringId, lower.MachineNumericKind) = .empty;
+        defer fn_returns.deinit(self.gpa);
+        var fn_param_kinds: std.AutoHashMapUnmanaged(hir_mod.StringId, []const ?lower.MachineNumericKind) = .empty;
+        defer {
+            var it = fn_param_kinds.valueIterator();
+            while (it.next()) |sl| self.gpa.free(sl.*);
+            fn_param_kinds.deinit(self.gpa);
+        }
+
+        // Pass 1: collect machine-numeric variable, parameter, and function annotations.
+        var node: NodeId = 1;
+        while (node < total) : (node += 1) {
+            switch (self.hir.kindOf(node)) {
+                .const_decl, .let_decl, .var_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, node);
+                    if (v.name != hir_mod.none_node_id and self.hir.kindOf(v.name) == .identifier) {
+                        if (self.machineNumericKindOfTypeNode(v.type_annotation)) |mk| {
+                            try bindings.put(self.gpa, hir_mod.identifierOf(self.hir, v.name).name, mk);
+                        }
+                    }
+                },
+                .parameter => {
+                    const p = hir_mod.parameterOf(self.hir, node);
+                    if (p.name != hir_mod.none_node_id and self.hir.kindOf(p.name) == .identifier) {
+                        if (self.machineNumericKindOfTypeNode(p.type_annotation)) |mk| {
+                            try bindings.put(self.gpa, hir_mod.identifierOf(self.hir, p.name).name, mk);
+                        }
+                    }
+                },
+                .fn_decl => {
+                    const f = hir_mod.fnDeclOf(self.hir, node);
+                    if (f.name != hir_mod.none_node_id and self.hir.kindOf(f.name) == .identifier) {
+                        const fn_id = hir_mod.identifierOf(self.hir, f.name).name;
+                        if (self.machineNumericKindOfTypeNode(f.return_type)) |rk| {
+                            try fn_returns.put(self.gpa, fn_id, rk);
+                        }
+                        const params = hir_mod.fnParams(self.hir, node);
+                        if (params.len > 0) {
+                            var any_machine = false;
+                            const kinds = try self.gpa.alloc(?lower.MachineNumericKind, params.len);
+                            errdefer self.gpa.free(kinds);
+                            for (params, 0..) |pnode, pi| {
+                                if (self.hir.kindOf(pnode) == .parameter) {
+                                    kinds[pi] = self.machineNumericKindOfTypeNode(hir_mod.parameterOf(self.hir, pnode).type_annotation);
+                                    if (kinds[pi] != null) any_machine = true;
+                                } else {
+                                    kinds[pi] = null;
+                                }
+                            }
+                            if (any_machine) {
+                                if (fn_param_kinds.getPtr(fn_id)) |old| {
+                                    self.gpa.free(old.*);
+                                    old.* = kinds;
+                                } else {
+                                    try fn_param_kinds.put(self.gpa, fn_id, kinds);
+                                }
+                            } else {
+                                self.gpa.free(kinds);
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        if (bindings.count() == 0 and fn_returns.count() == 0 and fn_param_kinds.count() == 0) return;
+
+        // Pass 2: validate initializers, binary ops, calls, and returns.
+        node = 1;
+        while (node < total) : (node += 1) {
+            switch (self.hir.kindOf(node)) {
+                .const_decl, .let_decl, .var_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, node);
+                    const target_k = self.machineNumericKindOfTypeNode(v.type_annotation) orelse continue;
+                    const init_k = self.machineNumericKindOfExpr(v.init, &bindings, &fn_returns) orelse continue;
+                    if (target_k != init_k) {
+                        try self.appendHomeRuleDiagnostic(v.init, null, definition);
+                    }
+                },
+                .binary_op => {
+                    const b = hir_mod.binopOf(self.hir, node);
+                    const lk = self.machineNumericKindOfExpr(b.lhs, &bindings, &fn_returns) orelse continue;
+                    const rk = self.machineNumericKindOfExpr(b.rhs, &bindings, &fn_returns) orelse continue;
+                    if (lk != rk) {
+                        try self.appendHomeRuleDiagnostic(node, null, definition);
+                    }
+                },
+                .call_expr => {
+                    const c = hir_mod.callOf(self.hir, node);
+                    if (c.callee == hir_mod.none_node_id or self.hir.kindOf(c.callee) != .identifier) continue;
+                    const fn_id = hir_mod.identifierOf(self.hir, c.callee).name;
+                    const param_kinds = fn_param_kinds.get(fn_id) orelse continue;
+                    const args = hir_mod.callArgs(self.hir, node);
+                    for (args, 0..) |arg, idx| {
+                        if (idx >= param_kinds.len) break;
+                        const expected_k = param_kinds[idx] orelse continue;
+                        const actual_k = self.machineNumericKindOfExpr(arg, &bindings, &fn_returns) orelse continue;
+                        if (expected_k != actual_k) {
+                            try self.appendHomeRuleDiagnostic(arg, null, definition);
+                        }
+                    }
+                },
+                .return_stmt => {
+                    const ret = hir_mod.returnOf(self.hir, node);
+                    const actual_k = self.machineNumericKindOfExpr(ret.value, &bindings, &fn_returns) orelse continue;
+                    var cur = self.hir.parentOf(node);
+                    var depth: usize = 0;
+                    while (cur != hir_mod.none_node_id and depth < 64) : (depth += 1) {
+                        if (self.hir.kindOf(cur) == .fn_decl) {
+                            const expected_k = self.machineNumericKindOfTypeNode(hir_mod.fnDeclOf(self.hir, cur).return_type);
+                            if (expected_k != null and expected_k.? != actual_k) {
+                                try self.appendHomeRuleDiagnostic(ret.value, null, definition);
+                            }
+                            break;
+                        }
+                        const p = self.hir.parentOf(cur);
+                        if (p == cur) break;
+                        cur = p;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
     fn checkNoExplicitAnyRule(self: *Checker, definition: HomeRuleDefinition) CheckError!void {
         const total = self.hir.nodeCount();
         var node: NodeId = 1;
@@ -40848,7 +41027,8 @@ pub const Checker = struct {
                     std.mem.eql(u8, raw, "SymbolConstructor") or
                     std.mem.eql(u8, raw, "PropertyKey") or
                     self.isBuiltinName(r.name) or
-                    self.isLibEs5TypeName(raw))
+                    self.isLibEs5TypeName(raw) or
+                    (self.home_rule_options.sound and lower.MachineNumericKind.parse(raw) != null))
                 {
                     return;
                 }
@@ -313628,4 +313808,43 @@ test "checker: phantom call parameters do not own returned or enclosing binders"
         try T.expectEqual(@as(u16, 2322), diagnostic.code);
         try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, anchor).?)), s.checker.diagnosticStart(diagnostic));
     }
+}
+
+test "checker sound mode #817: machine numeric types allow same-type ops and emit HM9009 on mixing" {
+    const ok_source =
+        \\function lcgStep(state: i32, inc: i32): i32 {
+        \\  const next: i32 = state * 1664525 + inc;
+        \\  return next;
+        \\}
+        \\const seed: i32 = 42;
+        \\const stepped: i32 = lcgStep(seed, 1013904223);
+        \\const widened: number = stepped;
+        \\const big: i64 = 10n;
+        \\const bigWidened: bigint = big;
+        \\void [widened, bigWidened];
+    ;
+    const s_ok = try newSetup(ok_source);
+    defer destroySetup(s_ok);
+    s_ok.checker.setHomeRuleOptions(.{ .sound = true });
+    try s_ok.checker.checkSourceFile(s_ok.root);
+    try T.expectEqual(@as(usize, 0), s_ok.checker.diagnostics.items.len);
+
+    const bad_source =
+        \\function takeU32(x: u32): u32 { return x; }
+        \\const a: i32 = 1;
+        \\const b: u32 = a;
+        \\const c: f64 = 2.5;
+        \\const mixed = a + c;
+        \\takeU32(a);
+        \\void [b, mixed];
+    ;
+    const s_bad = try newSetup(bad_source);
+    defer destroySetup(s_bad);
+    s_bad.checker.setHomeRuleOptions(.{ .sound = true });
+    try s_bad.checker.checkSourceFile(s_bad.root);
+    var hm9009_count: usize = 0;
+    for (s_bad.checker.diagnostics.items) |d| {
+        if (d.code_prefix == .HM and d.code == 9009) hm9009_count += 1;
+    }
+    try T.expectEqual(@as(usize, 3), hm9009_count);
 }

@@ -35,6 +35,7 @@ Enabling `home.sound` automatically enforces `strict`, `noUncheckedIndexedAccess
 | `HM9006` | Non-null assertion (`!`) | Rejects postfix `expr!` without narrowing proof. | Check `if (expr == null) throw ...` or use `??`. |
 | `HM9007` | Suppression directives | Rejects `@ts-ignore` and `@ts-expect-error` directives that silence type errors. | Fix the underlying type error or isolate behind a typed boundary. |
 | `HM9008` | Unverified user type predicate (`x is T`) | Requires user-defined type predicates to be structurally verified or backed by a generated validator. | Use `validate<T>` (`#789`) or exhaustive discriminant narrowing. |
+| `HM9009` | Mixed machine numeric types (`i8`–`i64`, `u8`–`u64`, `f32`, `f64`) | Rejects implicitly mixing distinct machine numeric types in assignments, arithmetic, calls, and returns. | Convert explicitly (`i32(x)`, `f64(x)`) or widen to `number`/`bigint`. See [RFC-MACHINE-NUMBER-TYPES.md](./RFC-MACHINE-NUMBER-TYPES.md). |
 
 ## Default Mode Compatibility
 

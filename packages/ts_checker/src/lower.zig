@@ -73,11 +73,47 @@ pub const LowerError = error{
     OutOfMemory,
 };
 
+pub const MachineNumericKind = enum {
+    i8,
+    i16,
+    i32,
+    i64,
+    u8,
+    u16,
+    u32,
+    u64,
+    f32,
+    f64,
+
+    pub fn parse(raw: []const u8) ?MachineNumericKind {
+        if (std.mem.eql(u8, raw, "i8")) return .i8;
+        if (std.mem.eql(u8, raw, "i16")) return .i16;
+        if (std.mem.eql(u8, raw, "i32")) return .i32;
+        if (std.mem.eql(u8, raw, "i64")) return .i64;
+        if (std.mem.eql(u8, raw, "u8")) return .u8;
+        if (std.mem.eql(u8, raw, "u16")) return .u16;
+        if (std.mem.eql(u8, raw, "u32")) return .u32;
+        if (std.mem.eql(u8, raw, "u64")) return .u64;
+        if (std.mem.eql(u8, raw, "f32")) return .f32;
+        if (std.mem.eql(u8, raw, "f64")) return .f64;
+        return null;
+    }
+
+    pub fn isBigIntSubtype(self: MachineNumericKind) bool {
+        return self == .i64 or self == .u64;
+    }
+
+    pub fn name(self: MachineNumericKind) []const u8 {
+        return @tagName(self);
+    }
+};
+
 pub const Lowerer = struct {
     gpa: std.mem.Allocator,
     hir: *const Hir,
     interner: *interner.Interner,
     string_interner: *string_interner.Interner,
+    sound_mode: bool = false,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -210,6 +246,11 @@ pub const Lowerer = struct {
         if (std.mem.eql(u8, name, "bigint")) return types.Primitive.bigint_t;
         if (std.mem.eql(u8, name, "symbol")) return types.Primitive.symbol_t;
         if (std.mem.eql(u8, name, "object")) return types.Primitive.object_t;
+        if (self.sound_mode and r.qualifier_len == 0 and r.args_len == 0) {
+            if (MachineNumericKind.parse(name)) |mk| {
+                return if (mk.isBigIntSubtype()) types.Primitive.bigint_t else types.Primitive.number_t;
+            }
+        }
         if (r.qualifier_len == 0 and r.args_len == 1 and
             (std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")))
         {
