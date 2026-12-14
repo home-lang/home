@@ -7038,7 +7038,7 @@ pub const Checker = struct {
         self.program_exported_values = values;
         self.program_has_ambient_const_enum_routes = false;
         for (values) |value| {
-            if (value.ambient_module_name.len != 0 and value.enum_members != null) {
+            if (value.enum_members != null) {
                 self.program_has_ambient_const_enum_routes = true;
                 break;
             }
@@ -75422,7 +75422,7 @@ pub const Checker = struct {
         const info = try self.localImportModuleInfo(chain[0], anchor) orelse return false;
         const import = hir_mod.importOf(self.hir, info.import_node);
         if (import.is_type_only) return false;
-        if (self.program_has_ambient_const_enum_routes and self.programImportedAmbientConstEnumForAccess(info, chain)) return true;
+        if (self.program_has_ambient_const_enum_routes and try self.programImportedAmbientConstEnumForAccess(info, chain)) return true;
         var specifier = self.string_interner.get(info.specifier);
         var enum_name = chain[chain.len - 2];
         var component: usize = 1;
@@ -75449,17 +75449,26 @@ pub const Checker = struct {
         return self.sourceHasVirtualFilenameSections() and try self.virtualBareModuleAmbientConstEnum(anchor, specifier, enum_name);
     }
 
-    fn programImportedAmbientConstEnumForAccess(self: *Checker, info: LocalImportModuleInfo, chain: []const hir_mod.StringId) bool {
-        return self.programImportedAmbientConstEnumRouteForAccess(info, chain) != null;
+    fn programImportedAmbientConstEnumForAccess(self: *Checker, info: LocalImportModuleInfo, chain: []const hir_mod.StringId) CheckError!bool {
+        return (try self.programImportedAmbientConstEnumRouteForAccess(info, chain)) != null;
     }
 
-    fn programImportedAmbientConstEnumRouteForAccess(self: *Checker, info: LocalImportModuleInfo, chain: []const hir_mod.StringId) ?*const ProgramExportedValue {
+    fn programImportedAmbientConstEnumRouteForAccess(self: *Checker, info: LocalImportModuleInfo, chain: []const hir_mod.StringId) CheckError!?*const ProgramExportedValue {
         const specifier = self.string_interner.get(info.specifier);
         const enum_name = self.string_interner.get(chain[chain.len - 2]);
         for (self.program_exported_values) |*value| {
-            if (value.enum_members == null or value.ambient_module_name.len == 0) continue;
-            if (!self.moduleNameMatchesSpecifier(value.ambient_module_name, specifier) or
-                !std.mem.eql(u8, value.export_name, enum_name)) continue;
+            if (value.enum_members == null or !std.mem.eql(u8, value.export_name, enum_name)) continue;
+            if (value.ambient_module_name.len != 0) {
+                if (!self.moduleNameMatchesSpecifier(value.ambient_module_name, specifier)) continue;
+            } else if (value.target_path.len != 0) {
+                if (!try self.programImportTargetsPath(info.import_node, specifier, value.target_path)) continue;
+            } else {
+                continue;
+            }
+            if (value.namespace_path.len == 0) {
+                if (info.exported_root != null or chain.len != 2) continue;
+                return value;
+            }
             var parts = std.mem.splitScalar(u8, value.namespace_path, '.');
             if (info.exported_root) |root| {
                 const first = parts.next() orelse continue;
@@ -75490,7 +75499,7 @@ pub const Checker = struct {
         if (chain.items[chain.items.len - 2] != member_info.enum_name or
             chain.items[chain.items.len - 1] != member_info.member_name) return false;
         const info = try self.localImportModuleInfo(chain.items[0], node) orelse return false;
-        const route = self.programImportedAmbientConstEnumRouteForAccess(info, chain.items) orelse return false;
+        const route = (try self.programImportedAmbientConstEnumRouteForAccess(info, chain.items)) orelse return false;
         const members = route.enum_members.?;
         for (members) |member| {
             if (!std.mem.eql(u8, member.name, self.string_interner.get(member_info.member_name))) continue;
