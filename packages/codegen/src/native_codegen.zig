@@ -16,6 +16,10 @@ const type_registry_mod = @import("type_registry.zig");
 pub const TypeRegistry = type_registry_mod.TypeRegistry;
 const checked_cast = @import("checked_cast.zig");
 const safeIntCast = checked_cast.safeIntCast;
+const regalloc_mod = @import("regalloc.zig");
+pub const LinearScanAllocator = regalloc_mod.LinearScanAllocator;
+pub const LinearInterval = regalloc_mod.LinearInterval;
+pub const RegisterAllocation = regalloc_mod.RegisterAllocation;
 
 /// Error set for code generation operations.
 ///
@@ -648,6 +652,11 @@ pub const NativeCodegen = struct {
     data_literals: std.ArrayList([]const u8),
     /// Current offset for binary data (starts after strings end)
     data_literals_offset: usize,
+    /// Linear-scan register allocator (from `regalloc.zig`) replacing the legacy
+    /// bitmask allocator for callee-saved GPR assignment (`rbx`, `r12`-`r15`).
+    regalloc: LinearScanAllocator,
+    /// Currently active function-local linear-scan register allocation.
+    current_reg_allocation: ?RegisterAllocation = null,
     /// Set when any heap allocation/deallocation is emitted; reserves a 64-byte
     /// 8-class freelist table at the tail of `__DATA` and emits `__home_heap_alloc`
     /// and `__home_heap_free` helpers.
@@ -794,6 +803,8 @@ pub const NativeCodegen = struct {
             .defer_stack = std.ArrayList(*const ast.Expr).empty,
             .current_function_name = null,
             .type_registry = type_registry,
+            .regalloc = LinearScanAllocator.init(allocator, .x64),
+            .current_reg_allocation = null,
         };
     }
 
@@ -955,6 +966,7 @@ pub const NativeCodegen = struct {
         }
         self.data_literals.deinit(self.allocator);
         self.heap_freelist_fixups.deinit(self.allocator);
+        if (self.current_reg_allocation) |*alloc| alloc.deinit();
 
         // Free trait_vtables (keys are owned, values hold an inner hashmap).
         var vt_it = self.trait_vtables.iterator();
@@ -3034,6 +3046,27 @@ pub const NativeCodegen = struct {
                 try self.assembler.patchLeaRipRel(code_pos, displacement);
             }
         }
+    }
+
+    /// Run linear-scan register allocation (backed by `regalloc.zig`) over
+    /// local variable live intervals and cache the physical register map for
+    /// the current function. Callee-saved x64 register mapping:
+    ///   0 -> rbx, 1 -> r12, 2 -> r13, 3 -> r14, 4 -> r15.
+    pub fn allocateLocalRegisters(self: *NativeCodegen, intervals: []const LinearInterval) !*const RegisterAllocation {
+        if (self.current_reg_allocation) |*prev| prev.deinit();
+        self.current_reg_allocation = try self.regalloc.allocate(intervals);
+        return &self.current_reg_allocation.?;
+    }
+
+    pub fn calleeSavedRegForSlot(phys_slot: u16) ?x64.Register {
+        return switch (phys_slot) {
+            0 => .rbx,
+            1 => .r12,
+            2 => .r13,
+            3 => .r14,
+            4 => .r15,
+            else => null,
+        };
     }
 
     pub fn generate(self: *NativeCodegen) ![]const u8 {

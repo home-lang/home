@@ -1263,3 +1263,35 @@ test "allocator #797: NativeAllocator size-class slab throughput vs mmap-per-obj
     try testing.expect(sum > 0);
     try testing.expectEqual(codegen.native_allocator.SLAB_SIZE, alloc.slab_bytes_mapped);
 }
+
+test "regalloc #801: NativeCodegen adopts LinearScanAllocator for callee-saved x64 GPR assignment" {
+    const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var lexer = Lexer.init(a, "fn main() -> i64 { return 0 }");
+    const tokens = try lexer.tokenize();
+    var parser = try Parser.init(a, tokens.items);
+    const program = try parser.parse();
+
+    var cg = codegen.NativeCodegen.init(allocator, program, null, null);
+    defer cg.deinit();
+
+    const intervals = [_]codegen.LinearInterval{
+        .{ .vreg = 0, .start = 0, .end = 3 },
+        .{ .vreg = 1, .start = 1, .end = 10 },
+        .{ .vreg = 2, .start = 1, .end = 12 },
+        .{ .vreg = 3, .start = 2, .end = 14 },
+        .{ .vreg = 4, .start = 2, .end = 20 },
+        .{ .vreg = 5, .start = 2, .end = 7 }, // spills vreg 4
+        .{ .vreg = 6, .start = 4, .end = 9 }, // reuses vreg 0's callee-saved register
+    };
+
+    const alloc = try cg.allocateLocalRegisters(&intervals);
+    try testing.expect(alloc.isSpilled(4));
+    const slot0 = alloc.getPhysicalRegister(0).?;
+    const slot6 = alloc.getPhysicalRegister(6).?;
+    try testing.expectEqual(slot0, slot6);
+    try testing.expect(codegen.NativeCodegen.calleeSavedRegForSlot(slot0) != null);
+}

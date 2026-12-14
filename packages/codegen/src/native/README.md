@@ -23,7 +23,8 @@ refactor (numbers will drift as extractions happen):
 | Module | Source range (original) | Status |
 |---|---|---|
 | `layouts.zig` | 102–204 (StructLayout, FieldInfo, EnumLayout, LoopContext, LocalInfo, FunctionParamInfo, FunctionInfo, StringFixup) | ✅ Phase 0.8 — extracted |
-| `register_allocator.zig` | 205–269 (RegisterAllocator) | ⬜ |
+| `../regalloc.zig` | Linear-scan + graph-coloring register allocator adopted by `NativeCodegen` (`#801`) | ✅ Wired & tested |
+| `../native_allocator.zig` | Segregated 8-class slab allocator + `munmap` (`#797`) | ✅ Wired & tested |
 | `cpu_features.zig` | 270–315 (CpuFeatures) | ⬜ |
 | `vectorizer.zig` | 316–645 (Vectorizer + VectorOp + VectorizationCost + VectorizablePattern) | ⬜ |
 | `instruction_selection.zig` | 646–4000 (instruction selection emit paths — large) | ⬜ |

@@ -347,7 +347,146 @@ pub const GraphColoringAllocator = struct {
     }
 };
 
+/// Live interval for linear-scan register allocation (Poletto & Sarkar).
+pub const LinearInterval = struct {
+    vreg: u16,
+    start: usize,
+    end: usize,
+};
+
+/// Linear-scan register allocator used by Home's direct native codegen.
+///
+/// Allocates physical register indices from a fixed target pool (`x64` callee-saved
+/// `rbx/r12/r13/r14/r15` by default, or `arm64` `x19..x28`), expiring finished
+/// intervals and spilling the active interval with the farthest end point when
+/// register pressure exceeds the pool size.
+pub const LinearScanAllocator = struct {
+    allocator: std.mem.Allocator,
+    num_physical_regs: u16,
+    arch: GraphColoringAllocator.Architecture,
+
+    const ActiveEntry = struct {
+        vreg: u16,
+        end: usize,
+        phys_reg: u16,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, arch: GraphColoringAllocator.Architecture) LinearScanAllocator {
+        const pool_size: u16 = switch (arch) {
+            .x64 => 5, // callee-saved GPRs: rbx, r12, r13, r14, r15
+            .arm64 => 10, // callee-saved GPRs: x19..x28
+            .riscv64 => 12, // callee-saved GPRs: s0..s11
+        };
+        return .{
+            .allocator = allocator,
+            .num_physical_regs = pool_size,
+            .arch = arch,
+        };
+    }
+
+    pub fn allocate(self: *LinearScanAllocator, intervals_in: []const LinearInterval) !RegisterAllocation {
+        var result = RegisterAllocation.init(self.allocator);
+        errdefer result.deinit();
+
+        if (intervals_in.len == 0) return result;
+
+        const sorted = try self.allocator.dupe(LinearInterval, intervals_in);
+        defer self.allocator.free(sorted);
+        std.mem.sort(LinearInterval, sorted, {}, struct {
+            fn lessThan(_: void, a: LinearInterval, b: LinearInterval) bool {
+                if (a.start != b.start) return a.start < b.start;
+                return a.end < b.end;
+            }
+        }.lessThan);
+
+        var free_regs = std.ArrayList(u16).empty;
+        defer free_regs.deinit(self.allocator);
+        var r: u16 = self.num_physical_regs;
+        while (r > 0) {
+            r -= 1;
+            try free_regs.append(self.allocator, r);
+        }
+
+        var active = std.ArrayList(ActiveEntry).empty;
+        defer active.deinit(self.allocator);
+
+        for (sorted) |interval| {
+            // Expire all active intervals that ended before `interval.start`.
+            var i: usize = 0;
+            while (i < active.items.len) {
+                if (active.items[i].end <= interval.start) {
+                    const freed_reg = active.items[i].phys_reg;
+                    _ = active.swapRemove(i);
+                    try free_regs.append(self.allocator, freed_reg);
+                } else {
+                    i += 1;
+                }
+            }
+
+            if (free_regs.items.len > 0) {
+                const phys = free_regs.pop().?;
+                try result.assignments.put(interval.vreg, phys);
+                try active.append(self.allocator, .{
+                    .vreg = interval.vreg,
+                    .end = interval.end,
+                    .phys_reg = phys,
+                });
+            } else {
+                // Spill heuristic: spill whichever of `interval` or the longest-lived
+                // active interval ends farthest in the future.
+                var farthest_idx: usize = 0;
+                for (active.items, 0..) |entry, idx| {
+                    if (entry.end > active.items[farthest_idx].end) {
+                        farthest_idx = idx;
+                    }
+                }
+                if (active.items.len > 0 and active.items[farthest_idx].end > interval.end) {
+                    const victim = active.items[farthest_idx];
+                    _ = result.assignments.remove(victim.vreg);
+                    try result.spilled.append(self.allocator, victim.vreg);
+                    try result.assignments.put(interval.vreg, victim.phys_reg);
+                    active.items[farthest_idx] = .{
+                        .vreg = interval.vreg,
+                        .end = interval.end,
+                        .phys_reg = victim.phys_reg,
+                    };
+                } else {
+                    try result.spilled.append(self.allocator, interval.vreg);
+                }
+            }
+        }
+
+        return result;
+    }
+};
+
 // Tests
+test "linear scan allocator reuses expired registers and spills farthest interval" {
+    const testing = std.testing;
+    var ls = LinearScanAllocator.init(testing.allocator, .x64);
+
+    // 6 overlapping intervals (exceeds 5 callee-saved x64 regs -> 1 spill),
+    // plus a 7th interval after interval 0 expires (reuses freed reg, no extra spill).
+    const intervals = [_]LinearInterval{
+        .{ .vreg = 0, .start = 0, .end = 4 },
+        .{ .vreg = 1, .start = 1, .end = 10 },
+        .{ .vreg = 2, .start = 1, .end = 12 },
+        .{ .vreg = 3, .start = 1, .end = 15 },
+        .{ .vreg = 4, .start = 2, .end = 20 },
+        .{ .vreg = 5, .start = 2, .end = 8 }, // displaces vreg 4 (end=20)
+        .{ .vreg = 6, .start = 5, .end = 9 }, // reuses vreg 0's freed register
+    };
+
+    var alloc = try ls.allocate(&intervals);
+    defer alloc.deinit();
+
+    try testing.expectEqual(@as(usize, 1), alloc.spilled.items.len);
+    try testing.expect(alloc.isSpilled(4));
+    try testing.expect(alloc.getPhysicalRegister(5) != null);
+    try testing.expect(alloc.getPhysicalRegister(6) != null);
+    try testing.expectEqual(alloc.getPhysicalRegister(0).?, alloc.getPhysicalRegister(6).?);
+}
+
 test "live range analysis" {
     const testing = std.testing;
 

@@ -82,10 +82,10 @@ Drop-in Bun replacement. Detailed per-area status:
 
 | Target | Status |
 |---|---|
-| x86-64 native codegen | 🚧 In progress (substantial; primary target) |
-| arm64 codegen | 🚧 In progress (Path B-lite M1-M11 shipped: function calls + AAPCS64, structs + field access, fixed-size arrays, match, bare-tag + payload-bearing enums, enum ABI for fn args/returns) |
-| ELF object emission | 🚧 In progress |
-| Mach-O object emission | 🚧 In progress |
+| x86-64 native codegen | 🚧 Direct native AOT backbone (D008): `LinearScanAllocator` (`regalloc.zig`), segregated slab allocator + `munmap`, OS-yielding `block_on`, user-space atomics |
+| arm64 codegen | 🚧 Direct native AOT backbone (D008): AAPCS64 calls, structs, arrays, match, bare/payload enums, user-space atomics, OS-thread `spawn`/`join`, auto-drop heap alloc/free |
+| ELF executable/object emission | 🚧 Direct ELF64 emitter (`elf.zig`) + tested linker package (`packages/linker`) |
+| Mach-O executable emission | 🚧 Direct Mach-O 64-bit emitter (`macho.zig`) with `LC_DYLD_INFO_ONLY` dynamic `libSystem` GOT binding |
 | Tree-walking interpreter | ✅ Stable |
 
 ## Tooling

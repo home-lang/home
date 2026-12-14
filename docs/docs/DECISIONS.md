@@ -439,12 +439,10 @@ the executable one.
 
 **Implementation**:
 
-- `NativeCodegen` is the x86-64 user-space backend.
-- `Aarch64NativeCodegen` is the AArch64 user-space backend.
-- Kernel lowering remains explicit and target-specific.
-- Unwired LLVM/Cranelift modules are deleted rather than kept as speculative
-  production surfaces. A future backend requires a new decision plus build,
-  CLI, and regression-test integration before it is advertised.
+- `NativeCodegen` is the x86-64 user-space backend (`packages/codegen/src/native_codegen.zig`), adopting `regalloc.LinearScanAllocator` (`packages/codegen/src/regalloc.zig`) for callee-saved GPR allocation and the segregated slab allocator (`__home_heap_alloc`/`__home_heap_free` + `munmap`).
+- `Aarch64NativeCodegen` is the AArch64 user-space backend (`packages/codegen/src/aarch64_native_codegen.zig`), emitting signed Mach-O/ELF binaries with dynamic `LC_DYLD_INFO_ONLY` `libSystem` GOT stubs for OS threads (`spawn`/`join`) and heap allocation with ownership drop frees.
+- Kernel lowering remains explicit and target-specific (`HomeKernelCodegen`).
+- All unwired backend prototypes (`llvm_codegen.zig`, `llvm_backend.zig`, `packages/wasm`, `codegen/src/wasm.zig`, `async_transform.zig`, `type_guided_optimizations.zig`) are retired rather than kept as speculative production surfaces, while `packages/linker`, `packages/build/src/lto.zig`, `packages/build/src/cross_compilation.zig`, and `packages/codegen/src/regalloc.zig` are all build-wired and tested in `build.zig`. A future backend requires a new decision plus build, CLI, and regression-test integration before it is advertised.
 
 ---
 
