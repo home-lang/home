@@ -11289,6 +11289,7 @@ fn moduleExportsTypeOnlyNamespaceNameFromCompilation(
 pub const ModuleExportFacts = struct {
     exported_type: bool = false,
     exported_value: bool = false,
+    direct_export: bool = false,
     namespace_meaning: ?bool = null,
     exported_value_readonly: bool = false,
     ambient_const_enum: bool = false,
@@ -11980,13 +11981,14 @@ fn evaluateModuleExportFacts(
         compilation.root,
         name,
     );
+    var has_direct_export = facts.exported_type or facts.exported_value;
     const queried_name = compilation.interner.lookup(name);
     for (hir_mod_ns.blockStmts(&compilation.hir, compilation.root)) |stmt| {
         if (compilation.hir.kindOf(stmt) != .export_decl) continue;
         const ex = hir_mod_ns.exportOf(&compilation.hir, stmt);
         const specifier = compilation.interner.get(ex.module);
         if (queried_name) |name_id| {
-            if (ex.decl != hir_mod_ns.none_node_id and compilation.hir.kindOf(ex.decl) == .fn_decl and
+            if (!ex.is_default and ex.decl != hir_mod_ns.none_node_id and compilation.hir.kindOf(ex.decl) == .fn_decl and
                 declarationName(&compilation.hir, ex.decl) == name_id and
                 hir_mod_ns.fnTypeParams(&compilation.hir, ex.decl).len > 0)
             {
@@ -11997,6 +11999,7 @@ fn evaluateModuleExportFacts(
                 ex.namespace_alias == name_id)
             {
                 facts.exported_type = true;
+                has_direct_export = true;
                 if (ex.is_type_only) {
                     if (facts.type_only_pos == null) facts.type_only_pos = compilation.hir.spanOf(stmt).start;
                 } else {
@@ -12017,6 +12020,7 @@ fn evaluateModuleExportFacts(
                             if (origins.complete and !origins.ambiguous) {
                                 facts.exported_type = facts.exported_type or origins.type != null or origins.namespace != null;
                                 facts.exported_value = facts.exported_value or origins.value != null or origins.type_only_value != null;
+                                if (facts.exported_type or facts.exported_value) has_direct_export = true;
                                 if (origins.value orelse origins.type_only_value) |origin| {
                                     facts.generic_function = facts.generic_function or origin.generic_function;
                                     facts.call_only_function = facts.call_only_function or origin.call_only_function;
@@ -12035,7 +12039,10 @@ fn evaluateModuleExportFacts(
                         &compilation.hir,
                         compilation.root,
                         export_spec.imported,
-                    )) facts.exported_value = true;
+                    )) {
+                        facts.exported_value = true;
+                        has_direct_export = true;
+                    }
                     if (moduleRootDeclaresGenericFunction(
                         &compilation.hir,
                         compilation.root,
@@ -12049,11 +12056,13 @@ fn evaluateModuleExportFacts(
                 if (ex.is_type_only or export_spec.is_type_only) {
                     if (nested.exported_type) {
                         facts.exported_type = true;
+                        has_direct_export = true;
                         if (facts.type_only_pos == null) facts.type_only_pos = compilation.hir.spanOf(spec_node).start;
                     }
                 } else {
                     facts.exported_type = facts.exported_type or nested.exported_type;
                     facts.exported_value = facts.exported_value or nested.exported_value;
+                    if (nested.exported_type or nested.exported_value) has_direct_export = true;
                     facts.ambient_const_enum = facts.ambient_const_enum or nested.ambient_const_enum;
                     facts.exported_value_readonly = facts.exported_value_readonly or nested.exported_value_readonly;
                     facts.generic_function = facts.generic_function or nested.generic_function;
@@ -12091,6 +12100,7 @@ fn evaluateModuleExportFacts(
             facts.type_only_import = nested.type_only_import;
         }
     }
+    facts.direct_export = has_direct_export;
     // Provenance comes from the complete origin worklist, not from which
     // dependency happened to publish its provisional facts first.
     if (resolved_origins.restriction) |restriction| {
@@ -12127,7 +12137,7 @@ fn moduleRootExportsCallOnlyFunction(
         }
         if (hir.kindOf(raw) != .export_decl) continue;
         const export_decl = hir_mod_ns.exportOf(hir, raw);
-        if (export_decl.decl != hir_mod_ns.none_node_id and
+        if (!export_decl.is_default and export_decl.decl != hir_mod_ns.none_node_id and
             declarationName(hir, export_decl.decl) == name_id and
             hir.kindOf(export_decl.decl) == .fn_decl)
         {
@@ -12809,7 +12819,7 @@ fn moduleRootHasExportedRuntimeValue(hir: *const hir_mod_ns.Hir, root: hir_mod_n
         if (hir.kindOf(stmt) != .export_decl) continue;
         const ex = hir_mod_ns.exportOf(hir, stmt);
         const decl = ex.decl;
-        if (decl != hir_mod_ns.none_node_id) {
+        if (!ex.is_default and decl != hir_mod_ns.none_node_id) {
             if (declarationName(hir, decl) == name and declCreatesRuntimeValue(hir, decl)) return true;
         }
         for (hir_mod_ns.exportNamed(hir, stmt)) |spec_node| {
@@ -22513,6 +22523,33 @@ test "module export facts retain default owner shape rather than leaf format" {
     const cjs = moduleExportFactsFromResolvedModule(T.allocator, &resolver, "/p/cjs.cjs", "default");
     try T.expect(cjs.default_import_info.?.is_javascript and !cjs.default_import_info.?.has_esm_syntax);
     try T.expect(cjs.default_import_info.?.node_format == .commonjs);
+}
+
+test "Program: default declarations do not export named bindings and star barrels are non-direct (#843, #845)" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/p/leaf-def.ts", "export default function greet() { return 1; }");
+    try vfs.addFile("/p/leaf-named.ts", "export function greet() { return 1; }");
+    try vfs.addFile("/p/barrel-def.ts", "export * from './leaf-def';");
+    try vfs.addFile("/p/barrel-named.ts", "export * from './leaf-named';");
+    try vfs.addFile("/p/reexport-named.ts", "export { greet } from './leaf-named';");
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+
+    const leaf_def = moduleExportFactsFromResolvedModule(T.allocator, &resolver, "/p/leaf-def.ts", "greet");
+    try T.expect(!leaf_def.exported_value and !leaf_def.direct_export);
+
+    const barrel_def = moduleExportFactsFromResolvedModule(T.allocator, &resolver, "/p/barrel-def.ts", "greet");
+    try T.expect(!barrel_def.exported_value and !barrel_def.direct_export);
+
+    const leaf_named = moduleExportFactsFromResolvedModule(T.allocator, &resolver, "/p/leaf-named.ts", "greet");
+    try T.expect(leaf_named.exported_value and leaf_named.direct_export);
+
+    const barrel_named = moduleExportFactsFromResolvedModule(T.allocator, &resolver, "/p/barrel-named.ts", "greet");
+    try T.expect(barrel_named.exported_value and !barrel_named.direct_export);
+
+    const reexport_named = moduleExportFactsFromResolvedModule(T.allocator, &resolver, "/p/reexport-named.ts", "greet");
+    try T.expect(reexport_named.exported_value and reexport_named.direct_export);
 }
 
 test "Program: qualified JSDoc typedef metadata stays separate from value expandos" {

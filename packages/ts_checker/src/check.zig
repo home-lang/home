@@ -338,6 +338,12 @@ pub const ExternalResolver = struct {
         // and enums are both type/value exports; interfaces and type
         // aliases are type-only declarations.
         exported_value: bool = false,
+        /// True when `name` is declared or explicitly named-exported directly
+        /// on the resolved module (rather than only forwarded through
+        /// `export * from ...`). TypeScript emits TS2613 (`Did you mean
+        /// 'import { X }'?`) only for direct exports and TS1192 for star-only
+        /// re-exports (#843, #845).
+        direct_export: bool = true,
         /// Namespace declaration-space meaning of the resolved target.
         /// Null means the resolver could not prove it. Runtime availability
         /// is separate: erased aliases can still carry namespace meaning.
@@ -65363,7 +65369,7 @@ pub const Checker = struct {
         if (self.hir.kindOf(imp.default_binding) == .identifier) {
             const local_name = self.string_interner.get(hir_mod.identifierOf(self.hir, imp.default_binding).name);
             if (resolver.moduleExport(spec, self.importer_path, local_name)) |named| {
-                if (named.exported_type or named.exported_value) {
+                if (named.direct_export and (named.exported_type or named.exported_value)) {
                     code = TsCodes.no_default_export_named_import_suggestion;
                     msg = try std.fmt.allocPrint(
                         self.diag_arena.allocator(),
