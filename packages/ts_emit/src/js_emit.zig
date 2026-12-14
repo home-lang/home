@@ -260,6 +260,19 @@ pub const Options = struct {
     /// false` shape. v0 only plumbs the option; downlevel ES targets
     /// already hoist fields into the ctor regardless of this flag.
     use_define_for_class_fields: bool = true,
+    /// Opt-in sound-boundary runtime entry checks (#816). When true, exported
+    /// functions in ESM mode emit an unguarded `__home_sound_<name>` export
+    /// (for zero-overhead sound-to-sound calls) and a guarded public `<name>`
+    /// export that validates incoming arguments from untyped JS callers and
+    /// throws a blame `TypeError` before the typed body executes. Default false
+    /// keeps standard TS->JS emit byte-identical.
+    emit_sound_boundary_guards: bool = false,
+    /// When true alongside `emit_sound_boundary_guards`, named ESM imports
+    /// rewrite `import { f } from "./m"` to `import { __home_sound_f as f } from "./m"`
+    /// so sound-to-sound calls skip entry guards with zero overhead (#816).
+    rewrite_sound_imports: bool = false,
+    /// Module specifier or label reported in blame `TypeError` messages (#816).
+    sound_module_name: []const u8 = "<sound-module>",
 };
 
 const source_map_mod = @import("source_map.zig");
@@ -355,6 +368,9 @@ pub const Printer = struct {
     /// FUNCTION body, so it opens its own temp-hoist scope (temps allocated
     /// inside splice at that function's top rather than module scope).
     next_block_is_fn_body: bool = false,
+    /// Optional function name override used while emitting the unguarded
+    /// `__home_sound_<name>` body for sound-boundary guards (#816).
+    fn_name_override: ?[]const u8 = null,
     /// While a generator/async state machine is being lowered, its rewritten
     /// control-flow (guarded `if (cond) return [3, N];` jumps, etc.) is emitted
     /// in tsc's compact single-line style rather than Bun's break-onto-own-line
@@ -2427,7 +2443,10 @@ pub const Printer = struct {
                 try self.write("*");
                 try self.write(" ");
             }
-            if (f.name != hir_mod.none_node_id) {
+            if (self.fn_name_override) |override_name| {
+                if (!native_gen) try self.write(" ");
+                try self.write(override_name);
+            } else if (f.name != hir_mod.none_node_id) {
                 if (!native_gen) try self.write(" ");
                 try self.printExpression(f.name);
             }
@@ -8203,10 +8222,22 @@ pub const Printer = struct {
                 if (i > 0) try self.write(", ");
                 if (self.hir.kindOf(spec) != .import_specifier) continue;
                 const sp = hir_mod.importSpecifierOf(self.hir, spec);
-                try self.write(self.interner.get(sp.imported));
-                if (sp.imported != sp.local) {
+                const imported_name = self.interner.get(sp.imported);
+                const local_name = self.interner.get(sp.local);
+                if (self.options.emit_sound_boundary_guards and self.options.rewrite_sound_imports and
+                    !std.mem.eql(u8, imported_name, "default") and
+                    !std.mem.startsWith(u8, imported_name, "__home_sound_"))
+                {
+                    try self.write("__home_sound_");
+                    try self.write(imported_name);
                     try self.write(" as ");
-                    try self.write(self.interner.get(sp.local));
+                    try self.write(local_name);
+                } else {
+                    try self.write(imported_name);
+                    if (sp.imported != sp.local) {
+                        try self.write(" as ");
+                        try self.write(local_name);
+                    }
                 }
             }
             try self.write(" }");
@@ -8387,6 +8418,14 @@ pub const Printer = struct {
             return;
         }
         if (ex.decl != hir_mod.none_node_id) {
+            if (self.options.emit_sound_boundary_guards and
+                !ex.is_default and
+                self.hir.kindOf(ex.decl) == .fn_decl and
+                self.fnNeedsSoundBoundaryGuard(ex.decl))
+            {
+                try self.printSoundGuardedExportFn(ex.decl);
+                return;
+            }
             try self.printNonIndentStatement(ex.decl);
             return;
         }
@@ -8437,6 +8476,367 @@ pub const Printer = struct {
     fn printCjsExportGetterEnd(self: *Printer) !void {
         try self.write("; } })");
         try self.writeSemi();
+    }
+
+    fn fnNeedsSoundBoundaryGuard(self: *const Printer, fn_node: NodeId) bool {
+        const f = hir_mod.fnDeclOf(self.hir, fn_node);
+        if (f.flags.is_arrow or f.flags.is_generator or f.flags.is_method or f.flags.is_constructor) return false;
+        if (f.body == hir_mod.none_node_id or f.name == hir_mod.none_node_id) return false;
+        if (self.hir.kindOf(f.name) != .identifier) return false;
+        for (hir_mod.fnParams(self.hir, fn_node)) |p| {
+            if (self.isThisParam(p)) continue;
+            const param = hir_mod.parameterOf(self.hir, p);
+            if (param.name == hir_mod.none_node_id or self.hir.kindOf(param.name) != .identifier) continue;
+            if (param.type_annotation != hir_mod.none_node_id and self.soundTypeHasRuntimeGuard(param.type_annotation)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn soundTypeHasRuntimeGuard(self: *const Printer, type_node: NodeId) bool {
+        if (type_node == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(type_node)) {
+            .type_ref => blk: {
+                const tr = hir_mod.typeRefOf(self.hir, type_node);
+                if (tr.qualifier_len != 0) break :blk false;
+                const name = self.interner.get(tr.name);
+                if (std.mem.eql(u8, name, "any") or std.mem.eql(u8, name, "unknown") or std.mem.eql(u8, name, "void")) break :blk false;
+                if (std.mem.eql(u8, name, "string") or
+                    std.mem.eql(u8, name, "number") or
+                    std.mem.eql(u8, name, "boolean") or
+                    std.mem.eql(u8, name, "bigint") or
+                    std.mem.eql(u8, name, "symbol") or
+                    std.mem.eql(u8, name, "undefined") or
+                    std.mem.eql(u8, name, "null") or
+                    std.mem.eql(u8, name, "object") or
+                    std.mem.eql(u8, name, "Array") or
+                    std.mem.eql(u8, name, "ReadonlyArray"))
+                {
+                    break :blk true;
+                }
+                break :blk false;
+            },
+            .array_type, .tuple_type, .object_type, .fn_type => true,
+            .readonly_type => self.soundTypeHasRuntimeGuard(hir_mod.readonlyTypeOf(self.hir, type_node).operand),
+            .union_type => blk: {
+                const members = hir_mod.unionTypeMembers(self.hir, type_node);
+                if (members.len == 0) break :blk false;
+                for (members) |m| {
+                    if (!self.soundTypeHasRuntimeGuard(m)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    fn writeSoundTypeLabel(self: *Printer, type_node: NodeId) anyerror!void {
+        if (type_node == hir_mod.none_node_id) {
+            try self.write("unknown");
+            return;
+        }
+        switch (self.hir.kindOf(type_node)) {
+            .type_ref => {
+                const tr = hir_mod.typeRefOf(self.hir, type_node);
+                const name = self.interner.get(tr.name);
+                try self.write(name);
+                const args = hir_mod.typeRefArgs(self.hir, type_node);
+                if (args.len > 0) {
+                    try self.write("<");
+                    for (args, 0..) |arg, i| {
+                        if (i > 0) try self.write(", ");
+                        try self.writeSoundTypeLabel(arg);
+                    }
+                    try self.write(">");
+                }
+            },
+            .array_type => {
+                try self.writeSoundTypeLabel(hir_mod.arrayTypeOf(self.hir, type_node).element);
+                try self.write("[]");
+            },
+            .readonly_type => {
+                try self.write("readonly ");
+                try self.writeSoundTypeLabel(hir_mod.readonlyTypeOf(self.hir, type_node).operand);
+            },
+            .tuple_type => {
+                try self.write("[");
+                for (hir_mod.tupleTypeElements(self.hir, type_node), 0..) |elem, i| {
+                    if (i > 0) try self.write(", ");
+                    try self.writeSoundTypeLabel(elem);
+                }
+                try self.write("]");
+            },
+            .union_type => {
+                for (hir_mod.unionTypeMembers(self.hir, type_node), 0..) |member, i| {
+                    if (i > 0) try self.write(" | ");
+                    try self.writeSoundTypeLabel(member);
+                }
+            },
+            .object_type => try self.write("object"),
+            .fn_type => try self.write("function"),
+            else => try self.write("unknown"),
+        }
+    }
+
+    fn writeSoundTypePredicateExpr(self: *Printer, expr: []const u8, type_node: NodeId, depth: u8) anyerror!void {
+        if (depth >= 8 or type_node == hir_mod.none_node_id) {
+            try self.write("true");
+            return;
+        }
+        switch (self.hir.kindOf(type_node)) {
+            .type_ref => {
+                const tr = hir_mod.typeRefOf(self.hir, type_node);
+                const name = self.interner.get(tr.name);
+                if (std.mem.eql(u8, name, "string") or
+                    std.mem.eql(u8, name, "number") or
+                    std.mem.eql(u8, name, "boolean") or
+                    std.mem.eql(u8, name, "bigint") or
+                    std.mem.eql(u8, name, "symbol") or
+                    std.mem.eql(u8, name, "undefined"))
+                {
+                    try self.write("(typeof ");
+                    try self.write(expr);
+                    try self.write(" === \"");
+                    try self.write(name);
+                    try self.write("\")");
+                } else if (std.mem.eql(u8, name, "null")) {
+                    try self.write("(");
+                    try self.write(expr);
+                    try self.write(" === null)");
+                } else if (std.mem.eql(u8, name, "object")) {
+                    try self.write("(");
+                    try self.write(expr);
+                    try self.write(" !== null && typeof ");
+                    try self.write(expr);
+                    try self.write(" === \"object\")");
+                } else if (std.mem.eql(u8, name, "Array") or std.mem.eql(u8, name, "ReadonlyArray")) {
+                    const args = hir_mod.typeRefArgs(self.hir, type_node);
+                    try self.write("(Array.isArray(");
+                    try self.write(expr);
+                    try self.write(")");
+                    if (args.len == 1 and self.soundTypeHasRuntimeGuard(args[0])) {
+                        try self.write(" && ");
+                        try self.write(expr);
+                        try self.write(".every((__el) => ");
+                        try self.writeSoundTypePredicateExpr("__el", args[0], depth + 1);
+                        try self.write(")");
+                    }
+                    try self.write(")");
+                } else {
+                    try self.write("true");
+                }
+            },
+            .array_type => {
+                const elem = hir_mod.arrayTypeOf(self.hir, type_node).element;
+                try self.write("(Array.isArray(");
+                try self.write(expr);
+                try self.write(")");
+                if (self.soundTypeHasRuntimeGuard(elem)) {
+                    try self.write(" && ");
+                    try self.write(expr);
+                    try self.write(".every((__el) => ");
+                    try self.writeSoundTypePredicateExpr("__el", elem, depth + 1);
+                    try self.write(")");
+                }
+                try self.write(")");
+            },
+            .readonly_type => try self.writeSoundTypePredicateExpr(expr, hir_mod.readonlyTypeOf(self.hir, type_node).operand, depth + 1),
+            .tuple_type => {
+                const elems = hir_mod.tupleTypeElements(self.hir, type_node);
+                try self.write("(Array.isArray(");
+                try self.write(expr);
+                try self.write(") && ");
+                try self.write(expr);
+                var len_buf: [24]u8 = undefined;
+                const len_str = std.fmt.bufPrint(&len_buf, ".length === {d}", .{elems.len}) catch unreachable;
+                try self.write(len_str);
+                for (elems, 0..) |elem, i| {
+                    if (!self.soundTypeHasRuntimeGuard(elem)) continue;
+                    const idx_expr = try std.fmt.allocPrint(self.gpa, "{s}[{d}]", .{ expr, i });
+                    defer self.gpa.free(idx_expr);
+                    try self.write(" && ");
+                    try self.writeSoundTypePredicateExpr(idx_expr, elem, depth + 1);
+                }
+                try self.write(")");
+            },
+            .union_type => {
+                const members = hir_mod.unionTypeMembers(self.hir, type_node);
+                try self.write("(");
+                for (members, 0..) |m, i| {
+                    if (i > 0) try self.write(" || ");
+                    try self.writeSoundTypePredicateExpr(expr, m, depth + 1);
+                }
+                try self.write(")");
+            },
+            .object_type => {
+                try self.write("(");
+                try self.write(expr);
+                try self.write(" !== null && typeof ");
+                try self.write(expr);
+                try self.write(" === \"object\" && !Array.isArray(");
+                try self.write(expr);
+                try self.write(")");
+                for (hir_mod.objectTypeMembers(self.hir, type_node)) |m| {
+                    if (self.hir.kindOf(m) != .interface_member) continue;
+                    const im = hir_mod.interfaceMemberOf(self.hir, m);
+                    if (im.name == 0 or im.type_node == hir_mod.none_node_id or !self.soundTypeHasRuntimeGuard(im.type_node)) continue;
+                    const prop_name = self.interner.get(im.name);
+                    if (!isValidPropertyIdentifier(prop_name)) continue;
+                    const prop_expr = try std.fmt.allocPrint(self.gpa, "{s}.{s}", .{ expr, prop_name });
+                    defer self.gpa.free(prop_expr);
+                    try self.write(" && ");
+                    if (im.is_optional) {
+                        try self.write("(");
+                        try self.write(prop_expr);
+                        try self.write(" === undefined || ");
+                        try self.writeSoundTypePredicateExpr(prop_expr, im.type_node, depth + 1);
+                        try self.write(")");
+                    } else {
+                        try self.writeSoundTypePredicateExpr(prop_expr, im.type_node, depth + 1);
+                    }
+                }
+                try self.write(")");
+            },
+            .fn_type => {
+                try self.write("(typeof ");
+                try self.write(expr);
+                try self.write(" === \"function\")");
+            },
+            else => try self.write("true"),
+        }
+    }
+
+    fn emitSoundBlameThrow(
+        self: *Printer,
+        expr: []const u8,
+        type_node: NodeId,
+        fn_name: []const u8,
+        subject: []const u8,
+        blame_side: []const u8,
+    ) anyerror!void {
+        try self.write("throw new TypeError(\"Sound boundary blame [");
+        try self.write(blame_side);
+        try self.write(" -> ");
+        try self.write(self.options.sound_module_name);
+        try self.write(".");
+        try self.write(fn_name);
+        try self.write("]: ");
+        try self.write(subject);
+        try self.write(" expected ");
+        try self.writeSoundTypeLabel(type_node);
+        try self.write(", got \" + (");
+        try self.write(expr);
+        try self.write(" === null ? \"null\" : Array.isArray(");
+        try self.write(expr);
+        try self.write(") ? \"array\" : typeof ");
+        try self.write(expr);
+        try self.write("));");
+    }
+
+    fn emitSoundGuardStmt(
+        self: *Printer,
+        expr: []const u8,
+        type_node: NodeId,
+        fn_name: []const u8,
+        subject: []const u8,
+        blame_side: []const u8,
+        is_optional: bool,
+    ) anyerror!void {
+        if (!self.soundTypeHasRuntimeGuard(type_node)) return;
+        try self.writeNewlineIndent();
+        try self.write("if (");
+        if (is_optional) {
+            try self.write(expr);
+            try self.write(" !== undefined && !");
+        } else {
+            try self.write("!");
+        }
+        try self.writeSoundTypePredicateExpr(expr, type_node, 0);
+        try self.write(") ");
+        try self.emitSoundBlameThrow(expr, type_node, fn_name, subject, blame_side);
+
+        // For callback parameters (`(x) => R`), wrap the callback so wrong-typed
+        // return values flowing back into sound code throw a callback-return blame error.
+        if (self.hir.kindOf(type_node) == .fn_type) {
+            const ret_type = hir_mod.fnTypeOf(self.hir, type_node).return_type;
+            if (self.soundTypeHasRuntimeGuard(ret_type)) {
+                const ret_subject = try std.fmt.allocPrint(self.gpa, "{s} return value", .{subject});
+                defer self.gpa.free(ret_subject);
+                try self.writeNewlineIndent();
+                if (is_optional) {
+                    try self.write("if (");
+                    try self.write(expr);
+                    try self.write(" !== undefined) ");
+                }
+                try self.write(expr);
+                try self.write(" = ((__fn) => function (...__args) { const __res = __fn.apply(this, __args); if (!");
+                try self.writeSoundTypePredicateExpr("__res", ret_type, 0);
+                try self.write(") ");
+                try self.emitSoundBlameThrow("__res", ret_type, fn_name, ret_subject, "callback return");
+                try self.write(" return __res; })(");
+                try self.write(expr);
+                try self.write(");");
+            }
+        }
+    }
+
+    fn printSoundGuardedExportFn(self: *Printer, fn_node: NodeId) anyerror!void {
+        const f = hir_mod.fnDeclOf(self.hir, fn_node);
+        const fn_name = self.interner.get(hir_mod.identifierOf(self.hir, f.name).name);
+        const internal_name = try std.fmt.allocPrint(self.gpa, "__home_sound_{s}", .{fn_name});
+        defer self.gpa.free(internal_name);
+
+        // 1. Unguarded sound-to-sound export (zero guard overhead).
+        const prev_override = self.fn_name_override;
+        self.fn_name_override = internal_name;
+        defer self.fn_name_override = prev_override;
+        try self.printNonIndentStatement(fn_node);
+        self.fn_name_override = prev_override;
+
+        // 2. Guarded public export for untyped JS callers.
+        try self.writeNewlineIndent();
+        try self.write("export ");
+        if (f.flags.is_async) try self.write("async ");
+        try self.write("function ");
+        try self.write(fn_name);
+        try self.write("(");
+        const params = hir_mod.fnParams(self.hir, fn_node);
+        try self.printRuntimeParams(params);
+        try self.write(") {");
+        self.depth += 1;
+
+        for (params) |p| {
+            if (self.isThisParam(p)) continue;
+            const param = hir_mod.parameterOf(self.hir, p);
+            if (param.name == hir_mod.none_node_id or self.hir.kindOf(param.name) != .identifier) continue;
+            if (param.type_annotation == hir_mod.none_node_id) continue;
+            const pname = self.interner.get(hir_mod.identifierOf(self.hir, param.name).name);
+            const subject = try std.fmt.allocPrint(self.gpa, "parameter '{s}'", .{pname});
+            defer self.gpa.free(subject);
+            const is_opt = param.flags.is_optional or param.default_value != hir_mod.none_node_id;
+            try self.emitSoundGuardStmt(pname, param.type_annotation, fn_name, subject, "caller", is_opt);
+        }
+
+        try self.writeNewlineIndent();
+        try self.write("return ");
+        try self.write(internal_name);
+        try self.write("(");
+        var first = true;
+        for (params) |p| {
+            if (self.isThisParam(p)) continue;
+            const param = hir_mod.parameterOf(self.hir, p);
+            if (param.name == hir_mod.none_node_id or self.hir.kindOf(param.name) != .identifier) continue;
+            if (!first) try self.write(", ");
+            if (param.flags.is_rest) try self.write("...");
+            try self.write(self.interner.get(hir_mod.identifierOf(self.hir, param.name).name));
+            first = false;
+        }
+        try self.write(")");
+        try self.writeSemi();
+        self.depth -= 1;
+        try self.writeNewlineIndent();
+        try self.write("}");
     }
 
     fn printExportCjs(self: *Printer, node: NodeId, ex: hir_mod.ExportPayload) !void {
@@ -17059,4 +17459,65 @@ test "emit: Unicode property identifiers use codepoints" {
     for ([_][]const u8{ "", "€", "😀", "£", "©", "a€", "\u{0301}start", "١first", "\u{2028}", "a-b", "a b", "\xED\xA0\x80" }) |name| {
         try T.expect(!isValidPropertyIdentifier(name));
     }
+}
+
+test "emit: sound boundary guards wrap exported functions and keep default emit unchanged (#816)" {
+    const source =
+        \\export function add(a: number, b: number): number {
+        \\  return a + b;
+        \\}
+    ;
+    const default_out = try emitWithOpts(source, .{});
+    defer T.allocator.free(default_out);
+    try T.expect(std.mem.indexOf(u8, default_out, "__home_sound_add") == null);
+    try T.expect(std.mem.indexOf(u8, default_out, "Sound boundary blame") == null);
+
+    const guarded = try emitWithOpts(source, .{
+        .emit_sound_boundary_guards = true,
+        .sound_module_name = "math.ts",
+    });
+    defer T.allocator.free(guarded);
+    try T.expect(std.mem.indexOf(u8, guarded, "export function __home_sound_add(a, b)") != null);
+    try T.expect(std.mem.indexOf(u8, guarded, "export function add(a, b)") != null);
+    try T.expect(std.mem.indexOf(u8, guarded, "Sound boundary blame [caller -> math.ts.add]: parameter 'a' expected number") != null);
+    try T.expect(std.mem.indexOf(u8, guarded, "Sound boundary blame [caller -> math.ts.add]: parameter 'b' expected number") != null);
+    try T.expect(std.mem.indexOf(u8, guarded, "return __home_sound_add(a, b);") != null);
+}
+
+test "emit: sound boundary guards check objects, arrays, unions, and callback returns (#816)" {
+    const source =
+        \\export function process(
+        \\  items: number[],
+        \\  cfg: { id: string; tag?: boolean },
+        \\  cb: (n: number) => string,
+        \\): string {
+        \\  return cb(items[0]) + cfg.id;
+        \\}
+    ;
+    const out = try emitWithOpts(source, .{
+        .emit_sound_boundary_guards = true,
+        .sound_module_name = "worker.ts",
+    });
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "Array.isArray(items) && items.every((__el) => (typeof __el === \"number\"))") != null);
+    try T.expect(std.mem.indexOf(u8, out, "(typeof cfg.id === \"string\")") != null);
+    try T.expect(std.mem.indexOf(u8, out, "(cfg.tag === undefined || (typeof cfg.tag === \"boolean\"))") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Sound boundary blame [callback return -> worker.ts.process]: parameter 'cb' return value expected string") != null);
+}
+
+test "emit: sound-to-sound import rewrite routes directly to unguarded __home_sound_ exports (#816)" {
+    const source =
+        \\import { add, scale as mul } from "./math.js";
+        \\export function run(x: number): number {
+        \\  return mul(add(x, 1), 2);
+        \\}
+    ;
+    const out = try emitWithOpts(source, .{
+        .emit_sound_boundary_guards = true,
+        .rewrite_sound_imports = true,
+        .sound_module_name = "app.ts",
+    });
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "import { __home_sound_add as add, __home_sound_scale as mul } from \"./math.js\";") != null);
+    try T.expect(std.mem.indexOf(u8, out, "export function __home_sound_run(x)") != null);
 }
