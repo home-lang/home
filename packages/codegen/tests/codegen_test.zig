@@ -602,3 +602,387 @@ test "kernel codegen: minimal aarch64 entry with extern decl shuts down without 
     try testing.expect(std.mem.indexOf(u8, assembly, ".global kernel_main") != null);
     try testing.expect(std.mem.indexOf(u8, assembly, "kernel_main:") != null);
 }
+
+test "atomics #807: x64 disassembly encodings across every memory ordering" {
+    const allocator = testing.allocator;
+    const x64 = codegen.x64;
+
+    // Fence ordering encodings: only seq_cst emits MFENCE (0F AE F0) under x86-64 TSO.
+    const fence_orders = [_]struct { ord: x64.Assembler.AtomicOrder, expected: []const u8 }{
+        .{ .ord = .relaxed, .expected = &.{} },
+        .{ .ord = .acquire, .expected = &.{} },
+        .{ .ord = .release, .expected = &.{} },
+        .{ .ord = .acq_rel, .expected = &.{} },
+        .{ .ord = .seq_cst, .expected = &.{ 0x0F, 0xAE, 0xF0 } },
+    };
+    for (fence_orders) |c| {
+        var asm_x64 = x64.Assembler.init(allocator);
+        defer asm_x64.deinit();
+        try asm_x64.atomicFence(c.ord);
+        const bytes = try asm_x64.getCode();
+        defer allocator.free(bytes);
+        try testing.expectEqualSlices(u8, c.expected, bytes);
+    }
+
+    // Store ordering: relaxed/release -> mov [rcx], rdx (48 89 11); seq_cst appends mfence (0F AE F0).
+    {
+        var relaxed_store = x64.Assembler.init(allocator);
+        defer relaxed_store.deinit();
+        try relaxed_store.atomicStore(.rcx, .rdx, .w64, .relaxed);
+        const rbytes = try relaxed_store.getCode();
+        defer allocator.free(rbytes);
+        try testing.expectEqualSlices(u8, &.{ 0x48, 0x89, 0x11 }, rbytes);
+
+        var seq_store = x64.Assembler.init(allocator);
+        defer seq_store.deinit();
+        try seq_store.atomicStore(.rcx, .rdx, .w64, .seq_cst);
+        const sbytes = try seq_store.getCode();
+        defer allocator.free(sbytes);
+        try testing.expectEqualSlices(u8, &.{ 0x48, 0x89, 0x11, 0x0F, 0xAE, 0xF0 }, sbytes);
+    }
+
+    // Load: mov rax, [rcx] -> 48 8B 01
+    {
+        var ld = x64.Assembler.init(allocator);
+        defer ld.deinit();
+        try ld.atomicLoad(.rax, .rcx, .w64, .acquire);
+        const bytes = try ld.getCode();
+        defer allocator.free(bytes);
+        try testing.expectEqualSlices(u8, &.{ 0x48, 0x8B, 0x01 }, bytes);
+    }
+
+    // Swap: xchg [rcx], rax -> 48 87 01 (implicit LOCK on memory)
+    {
+        var sw = x64.Assembler.init(allocator);
+        defer sw.deinit();
+        try sw.atomicSwap(.rcx, .rax, .w64, .acq_rel);
+        const bytes = try sw.getCode();
+        defer allocator.free(bytes);
+        try testing.expectEqualSlices(u8, &.{ 0x48, 0x87, 0x01 }, bytes);
+    }
+
+    // fetch_add: lock xadd [rcx], rax -> F0 48 0F C1 01 (64-bit), F0 0F C1 01 (32-bit), F0 0F C0 01 (8-bit)
+    {
+        var fa64 = x64.Assembler.init(allocator);
+        defer fa64.deinit();
+        try fa64.atomicFetchAdd(.rcx, .rax, .w64, .seq_cst);
+        const b64 = try fa64.getCode();
+        defer allocator.free(b64);
+        try testing.expectEqualSlices(u8, &.{ 0xF0, 0x48, 0x0F, 0xC1, 0x01 }, b64);
+
+        var fa32 = x64.Assembler.init(allocator);
+        defer fa32.deinit();
+        try fa32.atomicFetchAdd(.rcx, .rax, .w32, .acq_rel);
+        const b32 = try fa32.getCode();
+        defer allocator.free(b32);
+        try testing.expectEqualSlices(u8, &.{ 0xF0, 0x0F, 0xC1, 0x01 }, b32);
+
+        var fa8 = x64.Assembler.init(allocator);
+        defer fa8.deinit();
+        try fa8.atomicFetchAdd(.rcx, .rax, .w8, .relaxed);
+        const b8 = try fa8.getCode();
+        defer allocator.free(b8);
+        try testing.expectEqualSlices(u8, &.{ 0xF0, 0x0F, 0xC0, 0x01 }, b8);
+    }
+
+    // fetch_sub: neg rax (48 F7 D8) + lock xadd [rcx], rax (F0 48 0F C1 01)
+    {
+        var fs = x64.Assembler.init(allocator);
+        defer fs.deinit();
+        try fs.atomicFetchSub(.rcx, .rax, .w64, .acq_rel);
+        const bytes = try fs.getCode();
+        defer allocator.free(bytes);
+        try testing.expectEqualSlices(u8, &.{ 0x48, 0xF7, 0xD8, 0xF0, 0x48, 0x0F, 0xC1, 0x01 }, bytes);
+    }
+
+    // cas: lock cmpxchg [rcx], rdx -> F0 48 0F B1 11
+    {
+        var cas = x64.Assembler.init(allocator);
+        defer cas.deinit();
+        try cas.atomicCas(.rcx, .rdx, .w64, .seq_cst);
+        const bytes = try cas.getCode();
+        defer allocator.free(bytes);
+        try testing.expectEqualSlices(u8, &.{ 0xF0, 0x48, 0x0F, 0xB1, 0x11 }, bytes);
+    }
+
+    // fetch_and / fetch_or emit LOCK CMPXCHG (F0 4C 0F B1 01) + JNE retry loop (0x75)
+    {
+        var fand = x64.Assembler.init(allocator);
+        defer fand.deinit();
+        try fand.atomicFetchAnd(.rcx, .rdx, .r8, .w64, .acq_rel);
+        const b_and = try fand.getCode();
+        defer allocator.free(b_and);
+        try testing.expect(std.mem.indexOf(u8, b_and, &.{ 0xF0, 0x4C, 0x0F, 0xB1, 0x01 }) != null);
+        try testing.expectEqual(@as(u8, 0x75), b_and[b_and.len - 2]);
+
+        var for_ = x64.Assembler.init(allocator);
+        defer for_.deinit();
+        try for_.atomicFetchOr(.rcx, .rdx, .r8, .w64, .seq_cst);
+        const b_or = try for_.getCode();
+        defer allocator.free(b_or);
+        try testing.expect(std.mem.indexOf(u8, b_or, &.{ 0xF0, 0x4C, 0x0F, 0xB1, 0x01 }) != null);
+        try testing.expectEqual(@as(u8, 0x75), b_or[b_or.len - 2]);
+    }
+}
+
+test "atomics #807: aarch64 disassembly encodings across every memory ordering" {
+    const allocator = testing.allocator;
+    const arm64 = codegen.arm64;
+
+    const readWord = struct {
+        fn at(bytes: []const u8, idx: usize) u32 {
+            return std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little);
+        }
+    }.at;
+
+    // Fences: relaxed=empty, acquire=dmb ishld, release=dmb ishst, acq_rel/seq_cst=dmb ish
+    {
+        var a_rel = arm64.Assembler.init(allocator);
+        defer a_rel.deinit();
+        try a_rel.atomicFence(.relaxed);
+        try testing.expectEqual(@as(usize, 0), a_rel.getCode().len);
+
+        var a_acq = arm64.Assembler.init(allocator);
+        defer a_acq.deinit();
+        try a_acq.atomicFence(.acquire);
+        try testing.expectEqual(@as(u32, 0xD50339BF), readWord(a_acq.getCode(), 0));
+
+        var a_rls = arm64.Assembler.init(allocator);
+        defer a_rls.deinit();
+        try a_rls.atomicFence(.release);
+        try testing.expectEqual(@as(u32, 0xD5033ABF), readWord(a_rls.getCode(), 0));
+
+        var a_ar = arm64.Assembler.init(allocator);
+        defer a_ar.deinit();
+        try a_ar.atomicFence(.acq_rel);
+        try testing.expectEqual(@as(u32, 0xD5033BBF), readWord(a_ar.getCode(), 0));
+
+        var a_sc = arm64.Assembler.init(allocator);
+        defer a_sc.deinit();
+        try a_sc.atomicFence(.seq_cst);
+        try testing.expectEqual(@as(u32, 0xD5033BBF), readWord(a_sc.getCode(), 0));
+    }
+
+    // Load: relaxed -> LDR x0, [x9] (0xF9400120); acquire/seq_cst -> LDAR x0, [x9] (0xC8DFFD20)
+    {
+        var ld_rel = arm64.Assembler.init(allocator);
+        defer ld_rel.deinit();
+        try ld_rel.atomicLoad(.x0, .x9, .w64, .relaxed);
+        try testing.expectEqual(@as(u32, 0xF9400120), readWord(ld_rel.getCode(), 0));
+
+        var ld_acq = arm64.Assembler.init(allocator);
+        defer ld_acq.deinit();
+        try ld_acq.atomicLoad(.x0, .x9, .w64, .acquire);
+        try testing.expectEqual(@as(u32, 0xC8DFFD20), readWord(ld_acq.getCode(), 0));
+
+        var ld_sc8 = arm64.Assembler.init(allocator);
+        defer ld_sc8.deinit();
+        try ld_sc8.atomicLoad(.x0, .x9, .w8, .seq_cst);
+        try testing.expectEqual(@as(u32, 0x08DFFD20), readWord(ld_sc8.getCode(), 0));
+    }
+
+    // Store: relaxed -> STR x10, [x9] (0xF900012A); release/seq_cst -> STLR x10, [x9] (0xC89FFD2A)
+    {
+        var st_rel = arm64.Assembler.init(allocator);
+        defer st_rel.deinit();
+        try st_rel.atomicStore(.x10, .x9, .w64, .relaxed);
+        try testing.expectEqual(@as(u32, 0xF900012A), readWord(st_rel.getCode(), 0));
+
+        var st_rls = arm64.Assembler.init(allocator);
+        defer st_rls.deinit();
+        try st_rls.atomicStore(.x10, .x9, .w64, .release);
+        try testing.expectEqual(@as(u32, 0xC89FFD2A), readWord(st_rls.getCode(), 0));
+
+        var st_sc32 = arm64.Assembler.init(allocator);
+        defer st_sc32.deinit();
+        try st_sc32.atomicStore(.x10, .x9, .w32, .seq_cst);
+        try testing.expectEqual(@as(u32, 0x889FFD2A), readWord(st_sc32.getCode(), 0));
+    }
+
+    // RMW ordering matrix on fetch_add: verify exact LDXR/LDAXR + STXR/STLXR pairs
+    const rmw_cases = [_]struct { ord: arm64.Assembler.AtomicOrder, ldxr_word: u32, stxr_word: u32 }{
+        .{ .ord = .relaxed, .ldxr_word = 0xC85F7D20, .stxr_word = 0xC80C7D2B },
+        .{ .ord = .acquire, .ldxr_word = 0xC85FFD20, .stxr_word = 0xC80C7D2B },
+        .{ .ord = .release, .ldxr_word = 0xC85F7D20, .stxr_word = 0xC80CFD2B },
+        .{ .ord = .acq_rel, .ldxr_word = 0xC85FFD20, .stxr_word = 0xC80CFD2B },
+        .{ .ord = .seq_cst, .ldxr_word = 0xC85FFD20, .stxr_word = 0xC80CFD2B },
+    };
+    for (rmw_cases) |c| {
+        var fa = arm64.Assembler.init(allocator);
+        defer fa.deinit();
+        try fa.atomicFetchAdd(.x0, .x9, .x10, .x11, .x12, .w64, c.ord);
+        const bytes = fa.getCode();
+        try testing.expectEqual(@as(usize, 16), bytes.len);
+        try testing.expectEqual(c.ldxr_word, readWord(bytes, 0));
+        try testing.expectEqual(c.stxr_word, readWord(bytes, 2));
+        // word 3 is cbnz w12, #-12
+        try testing.expectEqual(@as(u32, 0x35FFFFAC), readWord(bytes, 3));
+    }
+}
+
+test "atomics #807: emitted aarch64 machine code executes 8 threads x 1M increments = 8M" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return;
+
+    const c = struct {
+        extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) ?*anyopaque;
+        extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
+        extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+        extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+    };
+
+    const PROT_READ: c_int = 0x01;
+    const PROT_WRITE: c_int = 0x02;
+    const PROT_EXEC: c_int = 0x04;
+    const MAP_PRIVATE: c_int = 0x0002;
+    const MAP_ANON: c_int = 0x1000;
+    const MAP_JIT: c_int = 0x0800;
+
+    const allocator = testing.allocator;
+    const arm64 = codegen.arm64;
+
+    // Build callable AArch64 ABI functions:
+    //   fn fetch_add(ptr: *u64 [x0], delta: u64 [x1]) callconv(.c) u64 [x0]
+    //   fn swap(ptr: *u64 [x0], val: u64 [x1]) callconv(.c) u64 [x0]
+    //   fn cas(ptr: *u64 [x0], exp: u64 [x1], des: u64 [x2]) callconv(.c) u64 [x0]
+    //   fn fetch_and(ptr: *u64 [x0], mask: u64 [x1]) callconv(.c) u64 [x0]
+    //   fn fetch_or(ptr: *u64 [x0], mask: u64 [x1]) callconv(.c) u64 [x0]
+    var a = arm64.Assembler.init(allocator);
+    defer a.deinit();
+
+    const off_fetch_add = a.getPosition();
+    try a.movRegReg(.x9, .x0);
+    try a.atomicFetchAdd(.x0, .x9, .x1, .x11, .x12, .w64, .acq_rel);
+    try a.ret();
+
+    const off_swap = a.getPosition();
+    try a.movRegReg(.x9, .x0);
+    try a.atomicSwap(.x0, .x9, .x1, .x12, .w64, .seq_cst);
+    try a.ret();
+
+    const off_cas = a.getPosition();
+    try a.movRegReg(.x9, .x0);
+    try a.atomicCas(.x0, .x9, .x1, .x2, .x12, .w64, .seq_cst);
+    try a.ret();
+
+    const off_and = a.getPosition();
+    try a.movRegReg(.x9, .x0);
+    try a.atomicFetchAnd(.x0, .x9, .x1, .x11, .x12, .w64, .acq_rel);
+    try a.ret();
+
+    const off_or = a.getPosition();
+    try a.movRegReg(.x9, .x0);
+    try a.atomicFetchOr(.x0, .x9, .x1, .x11, .x12, .w64, .acq_rel);
+    try a.ret();
+
+    const page_size: usize = 16384;
+    const mem = c.mmap(null, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0) orelse return error.OutOfMemory;
+    defer _ = c.munmap(mem, page_size);
+    const base_ptr: [*]u8 = @ptrCast(mem);
+
+    c.pthread_jit_write_protect_np(0);
+    @memcpy(base_ptr[0..a.getCode().len], a.getCode());
+    c.pthread_jit_write_protect_np(1);
+    c.sys_icache_invalidate(mem, a.getCode().len);
+
+    const BinaryFn = *const fn (*u64, u64) callconv(.c) u64;
+    const CasFn = *const fn (*u64, u64, u64) callconv(.c) u64;
+
+    const jit_fetch_add: BinaryFn = @ptrCast(@alignCast(base_ptr + off_fetch_add));
+    const jit_swap: BinaryFn = @ptrCast(@alignCast(base_ptr + off_swap));
+    const jit_cas: CasFn = @ptrCast(@alignCast(base_ptr + off_cas));
+    const jit_and: BinaryFn = @ptrCast(@alignCast(base_ptr + off_and));
+    const jit_or: BinaryFn = @ptrCast(@alignCast(base_ptr + off_or));
+
+    // Verify swap, cas, fetch_and, fetch_or on generated machine code
+    var val: u64 = 0x0F;
+    try testing.expectEqual(@as(u64, 0x0F), jit_or(&val, 0xF0));
+    try testing.expectEqual(@as(u64, 0xFF), val);
+    try testing.expectEqual(@as(u64, 0xFF), jit_and(&val, 0x3C));
+    try testing.expectEqual(@as(u64, 0x3C), val);
+    try testing.expectEqual(@as(u64, 0x3C), jit_cas(&val, 0x00, 0x99)); // mismatch keeps 0x3C
+    try testing.expectEqual(@as(u64, 0x3C), val);
+    try testing.expectEqual(@as(u64, 0x3C), jit_cas(&val, 0x3C, 0x99)); // match updates to 0x99
+    try testing.expectEqual(@as(u64, 0x99), val);
+    try testing.expectEqual(@as(u64, 0x99), jit_swap(&val, 0));
+    try testing.expectEqual(@as(u64, 0), val);
+
+    // 8 threads x 1,000,000 increments using our emitted AArch64 LDAXR/STLXR code -> exact 8,000,000
+    const WorkerCtx = struct {
+        counter: *u64,
+        func: BinaryFn,
+
+        fn run(ctx: *@This()) void {
+            var i: usize = 0;
+            while (i < 1_000_000) : (i += 1) {
+                _ = ctx.func(ctx.counter, 1);
+            }
+        }
+    };
+    var shared_counter: u64 = 0;
+    var ctx = WorkerCtx{ .counter = &shared_counter, .func = jit_fetch_add };
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx});
+    }
+    for (threads) |th| th.join();
+
+    try testing.expectEqual(@as(u64, 8_000_000), shared_counter);
+}
+
+test "atomics #807: emitted x86-64 machine code executes 8 threads x 1M increments = 8M on x86_64 hosts" {
+    if (builtin.cpu.arch != .x86_64 or (builtin.os.tag != .linux and builtin.os.tag != .macos)) return;
+
+    const c = struct {
+        extern "c" fn mmap(addr: ?*anyopaque, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) ?*anyopaque;
+        extern "c" fn munmap(addr: *anyopaque, len: usize) c_int;
+    };
+
+    const PROT_READ: c_int = 0x01;
+    const PROT_WRITE: c_int = 0x02;
+    const PROT_EXEC: c_int = 0x04;
+    const MAP_PRIVATE: c_int = 0x0002;
+    const MAP_ANON: c_int = if (builtin.os.tag == .macos) 0x1000 else 0x0020;
+
+    const allocator = testing.allocator;
+    const x64 = codegen.x64;
+
+    // System V AMD64 ABI: fn fetch_add(ptr: *u64 [rdi], delta: u64 [rsi]) callconv(.c) u64 [rax]
+    var a = x64.Assembler.init(allocator);
+    defer a.deinit();
+    try a.movRegReg(.rax, .rsi);
+    try a.atomicFetchAdd(.rdi, .rax, .w64, .acq_rel);
+    try a.ret();
+
+    const code = try a.getCode();
+    defer allocator.free(code);
+
+    const page_size: usize = 4096;
+    const mem = c.mmap(null, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0) orelse return error.OutOfMemory;
+    defer _ = c.munmap(mem, page_size);
+    const base_ptr: [*]u8 = @ptrCast(mem);
+    @memcpy(base_ptr[0..code.len], code);
+
+    const FetchAddFn = *const fn (*u64, u64) callconv(.c) u64;
+    const jit_fetch_add: FetchAddFn = @ptrCast(@alignCast(base_ptr));
+
+    const WorkerCtx = struct {
+        counter: *u64,
+        func: FetchAddFn,
+
+        fn run(ctx: *@This()) void {
+            var i: usize = 0;
+            while (i < 1_000_000) : (i += 1) {
+                _ = ctx.func(ctx.counter, 1);
+            }
+        }
+    };
+    var shared_counter: u64 = 0;
+    var ctx = WorkerCtx{ .counter = &shared_counter, .func = jit_fetch_add };
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx});
+    }
+    for (threads) |th| th.join();
+
+    try testing.expectEqual(@as(u64, 8_000_000), shared_counter);
+}

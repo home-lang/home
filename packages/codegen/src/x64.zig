@@ -2662,4 +2662,214 @@ pub const Assembler = struct {
         try self.code.append(self.allocator, 0x1E);
         try self.emitModRM(0b11, dst.encodeModRM(), src.encodeModRM());
     }
+
+    // =========================================================================
+    // User-space atomic operations & memory ordering (x86-64 LOCK + fences)
+    // =========================================================================
+
+    pub const AtomicOrder = enum {
+        relaxed,
+        acquire,
+        release,
+        acq_rel,
+        seq_cst,
+
+        pub fn parse(name: []const u8) ?AtomicOrder {
+            if (std.mem.eql(u8, name, "relaxed") or std.mem.eql(u8, name, "monotonic")) return .relaxed;
+            if (std.mem.eql(u8, name, "acquire")) return .acquire;
+            if (std.mem.eql(u8, name, "release")) return .release;
+            if (std.mem.eql(u8, name, "acq_rel")) return .acq_rel;
+            if (std.mem.eql(u8, name, "seq_cst")) return .seq_cst;
+            return null;
+        }
+    };
+
+    pub const AtomicWidth = enum {
+        w8,
+        w32,
+        w64,
+    };
+
+    fn emitAtomicRex(self: *Assembler, width: AtomicWidth, reg: Register, base: Register) !void {
+        switch (width) {
+            .w64 => try self.emitRex(true, reg.needsRexPrefix(), false, base.needsRexPrefix()),
+            .w32 => {
+                if (reg.needsRexPrefix() or base.needsRexPrefix()) {
+                    try self.emitRex(false, reg.needsRexPrefix(), false, base.needsRexPrefix());
+                }
+            },
+            .w8 => {
+                // Low-byte registers spl/bpl/sil/dil (4..7) require a REX prefix.
+                const reg_needs_rex = reg.needsRexPrefix() or (@intFromEnum(reg) >= 4 and @intFromEnum(reg) <= 7);
+                if (reg_needs_rex or base.needsRexPrefix()) {
+                    try self.emitRex(false, reg.needsRexPrefix(), false, base.needsRexPrefix());
+                }
+            },
+        }
+    }
+
+    /// Encode ModRM (+ optional SIB / disp8=0) for zero-displacement `[base]`.
+    fn emitZeroDispMem(self: *Assembler, reg_field: u8, base: Register) !void {
+        const rm = base.encodeModRM();
+        if (rm == 4) {
+            // rsp / r12 require SIB byte 0x24 ([base])
+            try self.emitModRM(0b00, reg_field, 0b100);
+            try self.code.append(self.allocator, 0x24);
+        } else if (rm == 5) {
+            // rbp / r13 with mod=00 is RIP-relative; use mod=01 + disp8=0
+            try self.emitModRM(0b01, reg_field, 0b101);
+            try self.code.append(self.allocator, 0x00);
+        } else {
+            try self.emitModRM(0b00, reg_field, rm);
+        }
+    }
+
+    /// MFENCE — full memory barrier (`0F AE F0`).
+    pub fn mfence(self: *Assembler) !void {
+        try self.code.appendSlice(self.allocator, &[_]u8{ 0x0F, 0xAE, 0xF0 });
+    }
+
+    /// LFENCE — load fence (`0F AE E8`).
+    pub fn lfence(self: *Assembler) !void {
+        try self.code.appendSlice(self.allocator, &[_]u8{ 0x0F, 0xAE, 0xE8 });
+    }
+
+    /// SFENCE — store fence (`0F AE F8`).
+    pub fn sfence(self: *Assembler) !void {
+        try self.code.appendSlice(self.allocator, &[_]u8{ 0x0F, 0xAE, 0xF8 });
+    }
+
+    /// Atomic memory fence for `ordering` under x86-64 TSO.
+    /// Loads and stores already preserve acquire/release on x86-64; only `seq_cst`
+    /// requires a hardware StoreLoad barrier (`mfence`).
+    pub fn atomicFence(self: *Assembler, ordering: AtomicOrder) !void {
+        switch (ordering) {
+            .relaxed, .acquire, .release, .acq_rel => {},
+            .seq_cst => try self.mfence(),
+        }
+    }
+
+    /// Atomic load from `[addr]` into `dst`.
+    /// On x86-64 TSO, aligned loads inherently provide acquire semantics and pair
+    /// with `seq_cst` stores (which emit `mfence` / `xchg`).
+    pub fn atomicLoad(self: *Assembler, dst: Register, addr: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        _ = ordering;
+        try self.emitAtomicRex(width, dst, addr);
+        try self.code.append(self.allocator, if (width == .w8) 0x8A else 0x8B);
+        try self.emitZeroDispMem(dst.encodeModRM(), addr);
+    }
+
+    /// Atomic store of `src` to `[addr]`.
+    /// `relaxed`/`acquire`/`release`/`acq_rel`: aligned `mov [addr], src`.
+    /// `seq_cst`: `mov [addr], src` followed by `mfence` for StoreLoad ordering.
+    pub fn atomicStore(self: *Assembler, addr: Register, src: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        try self.emitAtomicRex(width, src, addr);
+        try self.code.append(self.allocator, if (width == .w8) 0x88 else 0x89);
+        try self.emitZeroDispMem(src.encodeModRM(), addr);
+        if (ordering == .seq_cst) {
+            try self.mfence();
+        }
+    }
+
+    /// XCHG [addr], reg — atomic swap (implicit LOCK prefix on memory operand).
+    /// Writes `reg` to `[addr]` and returns the previous value in `reg`.
+    pub fn xchgMemReg(self: *Assembler, addr: Register, reg: Register, width: AtomicWidth) !void {
+        try self.emitAtomicRex(width, reg, addr);
+        try self.code.append(self.allocator, if (width == .w8) 0x86 else 0x87);
+        try self.emitZeroDispMem(reg.encodeModRM(), addr);
+    }
+
+    /// Atomic swap: swaps `[addr]` with `reg`, leaving previous value in `reg`.
+    pub fn atomicSwap(self: *Assembler, addr: Register, reg: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        _ = ordering; // XCHG with memory is always full seq_cst on x86-64.
+        try self.xchgMemReg(addr, reg, width);
+    }
+
+    /// LOCK XADD [addr], reg — atomically adds `reg` to `[addr]`, returning old value in `reg`.
+    pub fn lockXaddMemReg(self: *Assembler, addr: Register, reg: Register, width: AtomicWidth) !void {
+        try self.code.append(self.allocator, 0xF0); // LOCK prefix
+        try self.emitAtomicRex(width, reg, addr);
+        try self.code.append(self.allocator, 0x0F);
+        try self.code.append(self.allocator, if (width == .w8) 0xC0 else 0xC1);
+        try self.emitZeroDispMem(reg.encodeModRM(), addr);
+    }
+
+    /// LOCK CMPXCHG [addr], desired — compares `[addr]` against RAX/EAX/AL;
+    /// if equal writes `desired` to `[addr]` (ZF=1), else loads `[addr]` into RAX (ZF=0).
+    pub fn lockCmpxchgMemReg(self: *Assembler, addr: Register, desired: Register, width: AtomicWidth) !void {
+        try self.code.append(self.allocator, 0xF0); // LOCK prefix
+        try self.emitAtomicRex(width, desired, addr);
+        try self.code.append(self.allocator, 0x0F);
+        try self.code.append(self.allocator, if (width == .w8) 0xB0 else 0xB1);
+        try self.emitZeroDispMem(desired.encodeModRM(), addr);
+    }
+
+    /// Atomic fetch_add: atomically adds `delta` to `[addr]` and returns old value in `delta`.
+    pub fn atomicFetchAdd(self: *Assembler, addr: Register, delta: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        _ = ordering; // LOCK XADD is full seq_cst on x86-64.
+        try self.lockXaddMemReg(addr, delta, width);
+    }
+
+    /// Atomic fetch_sub: negates `delta` then executes `LOCK XADD [addr], delta` (old value in `delta`).
+    pub fn atomicFetchSub(self: *Assembler, addr: Register, delta: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        _ = ordering;
+        // NEG delta
+        try self.emitAtomicRex(width, .rax, delta);
+        try self.code.append(self.allocator, if (width == .w8) 0xF6 else 0xF7);
+        try self.emitModRM(0b11, 3, delta.encodeModRM());
+        try self.lockXaddMemReg(addr, delta, width);
+    }
+
+    /// Atomic CAS: expects `expected` in `rax`, writes `desired` to `[addr]` on match,
+    /// leaves observed previous value in `rax`.
+    pub fn atomicCas(self: *Assembler, addr: Register, desired: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        _ = ordering; // LOCK CMPXCHG is full seq_cst on x86-64.
+        try self.lockCmpxchgMemReg(addr, desired, width);
+    }
+
+    /// Atomic fetch_and via LOCK CMPXCHG loop.
+    /// `addr` and `mask` must not be `rax` or `scratch`; `scratch` must not be `rax`.
+    /// Leaves the previous value in `rax`.
+    pub fn atomicFetchAnd(self: *Assembler, addr: Register, mask: Register, scratch: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        _ = ordering;
+        try self.atomicLoad(.rax, addr, width, .relaxed);
+        const loop_pos = self.code.items.len;
+        // mov scratch, rax
+        try self.emitAtomicRex(width, .rax, scratch);
+        try self.code.append(self.allocator, if (width == .w8) 0x88 else 0x89);
+        try self.emitModRM(0b11, Register.rax.encodeModRM(), scratch.encodeModRM());
+        // and scratch, mask
+        try self.emitAtomicRex(width, mask, scratch);
+        try self.code.append(self.allocator, if (width == .w8) 0x20 else 0x21);
+        try self.emitModRM(0b11, mask.encodeModRM(), scratch.encodeModRM());
+        // lock cmpxchg [addr], scratch
+        try self.lockCmpxchgMemReg(addr, scratch, width);
+        // jne rel8 back to loop_pos
+        const rel: i8 = @intCast(@as(isize, @intCast(loop_pos)) - @as(isize, @intCast(self.code.items.len + 2)));
+        try self.code.append(self.allocator, 0x75);
+        try self.code.append(self.allocator, @bitCast(rel));
+    }
+
+    /// Atomic fetch_or via LOCK CMPXCHG loop.
+    /// `addr` and `mask` must not be `rax` or `scratch`; `scratch` must not be `rax`.
+    /// Leaves the previous value in `rax`.
+    pub fn atomicFetchOr(self: *Assembler, addr: Register, mask: Register, scratch: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        _ = ordering;
+        try self.atomicLoad(.rax, addr, width, .relaxed);
+        const loop_pos = self.code.items.len;
+        // mov scratch, rax
+        try self.emitAtomicRex(width, .rax, scratch);
+        try self.code.append(self.allocator, if (width == .w8) 0x88 else 0x89);
+        try self.emitModRM(0b11, Register.rax.encodeModRM(), scratch.encodeModRM());
+        // or scratch, mask
+        try self.emitAtomicRex(width, mask, scratch);
+        try self.code.append(self.allocator, if (width == .w8) 0x08 else 0x09);
+        try self.emitModRM(0b11, mask.encodeModRM(), scratch.encodeModRM());
+        // lock cmpxchg [addr], scratch
+        try self.lockCmpxchgMemReg(addr, scratch, width);
+        // jne rel8 back to loop_pos
+        const rel: i8 = @intCast(@as(isize, @intCast(loop_pos)) - @as(isize, @intCast(self.code.items.len + 2)));
+        try self.code.append(self.allocator, 0x75);
+        try self.code.append(self.allocator, @bitCast(rel));
+    }
 };

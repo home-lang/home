@@ -5754,6 +5754,120 @@ pub const NativeCodegen = struct {
     /// Emit a source-level `panic(message)`. The message pointer arrives in
     /// rax, so unlike compiler-generated diagnostics this path can report a
     /// runtime string expression rather than only a static byte slice.
+    fn parseAtomicOrderArg(args: []const *ast.Expr, idx: usize) x64.Assembler.AtomicOrder {
+        if (idx >= args.len) return .seq_cst;
+        if (args[idx].* == .StringLiteral) {
+            if (x64.Assembler.AtomicOrder.parse(args[idx].StringLiteral.value)) |ord| return ord;
+        }
+        return .seq_cst;
+    }
+
+    fn parseAtomicName(name: []const u8) ?struct { base: []const u8, width: x64.Assembler.AtomicWidth } {
+        if (!std.mem.startsWith(u8, name, "atomic_")) return null;
+        if (std.mem.endsWith(u8, name, "64")) return .{ .base = name[0 .. name.len - 2], .width = .w64 };
+        if (std.mem.endsWith(u8, name, "32")) return .{ .base = name[0 .. name.len - 2], .width = .w32 };
+        if (std.mem.endsWith(u8, name, "8")) return .{ .base = name[0 .. name.len - 1], .width = .w8 };
+        return .{ .base = name, .width = .w64 };
+    }
+
+    fn tryEmitAtomicBuiltin(self: *NativeCodegen, name: []const u8, call: *ast.CallExpr) !bool {
+        if (std.mem.eql(u8, name, "atomic_fence")) {
+            const ord = parseAtomicOrderArg(call.args, 0);
+            try self.assembler.atomicFence(ord);
+            return true;
+        }
+        const parsed = parseAtomicName(name) orelse return false;
+        const base = parsed.base;
+        const width = parsed.width;
+
+        if (std.mem.eql(u8, base, "atomic_load")) {
+            if (call.args.len < 1) return error.UnsupportedFeature;
+            const ord = parseAtomicOrderArg(call.args, 1);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.movRegReg(.rcx, .rax);
+            try self.assembler.atomicLoad(.rax, .rcx, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_store")) {
+            if (call.args.len < 2) return error.UnsupportedFeature;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.rax);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.movRegReg(.rdx, .rax);
+            try self.assembler.popReg(.rcx);
+            try self.assembler.atomicStore(.rcx, .rdx, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_swap")) {
+            if (call.args.len < 2) return error.UnsupportedFeature;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.rax);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.popReg(.rcx);
+            try self.assembler.atomicSwap(.rcx, .rax, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_cas")) {
+            if (call.args.len < 3) return error.UnsupportedFeature;
+            const ord = parseAtomicOrderArg(call.args, 3);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.rax);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.pushReg(.rax);
+            try self.generateExpr(call.args[2]);
+            try self.assembler.movRegReg(.rdx, .rax);
+            try self.assembler.popReg(.rax); // expected -> rax
+            try self.assembler.popReg(.rcx); // ptr -> rcx
+            try self.assembler.atomicCas(.rcx, .rdx, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_fetch_add")) {
+            if (call.args.len < 2) return error.UnsupportedFeature;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.rax);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.popReg(.rcx);
+            try self.assembler.atomicFetchAdd(.rcx, .rax, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_fetch_sub")) {
+            if (call.args.len < 2) return error.UnsupportedFeature;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.rax);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.popReg(.rcx);
+            try self.assembler.atomicFetchSub(.rcx, .rax, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_fetch_and")) {
+            if (call.args.len < 2) return error.UnsupportedFeature;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.rax);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.movRegReg(.rdx, .rax);
+            try self.assembler.popReg(.rcx);
+            try self.assembler.atomicFetchAnd(.rcx, .rdx, .r8, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_fetch_or")) {
+            if (call.args.len < 2) return error.UnsupportedFeature;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.rax);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.movRegReg(.rdx, .rax);
+            try self.assembler.popReg(.rcx);
+            try self.assembler.atomicFetchOr(.rcx, .rdx, .r8, width, ord);
+            return true;
+        }
+        return false;
+    }
+
     fn emitRuntimePanicValue(self: *NativeCodegen) !void {
         try self.emitWriteStderrCStr();
         try self.emitWriteStderrStatic("\n");
@@ -8722,6 +8836,7 @@ pub const NativeCodegen = struct {
                     if (try self.tryEmitFunctionCall(call, func_name)) return;
 
                     // Handle built-in functions
+                    if (try self.tryEmitAtomicBuiltin(func_name, call)) return;
                     if (std.mem.eql(u8, func_name, "panic")) {
                         if (call.args.len != 1) return error.UnsupportedFeature;
                         try self.generateExpr(call.args[0]);

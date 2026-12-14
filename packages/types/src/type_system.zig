@@ -1007,6 +1007,7 @@ pub const TypeChecker = struct {
     errors: std.ArrayList(TypeErrorInfo),
     allocated_types: std.ArrayList(*Type),
     allocated_slices: std.ArrayList([]Type),
+    allocated_field_slices: std.ArrayList([]Type.StructType.Field),
     owned_strings: std.ArrayList([]u8),
     comptime_store: ?*ComptimeValueStore,
     ownership_tracker: OwnershipTracker,
@@ -1079,6 +1080,7 @@ pub const TypeChecker = struct {
             .errors = std.ArrayList(TypeErrorInfo).empty,
             .allocated_types = std.ArrayList(*Type).empty,
             .allocated_slices = std.ArrayList([]Type).empty,
+            .allocated_field_slices = std.ArrayList([]Type.StructType.Field).empty,
             .owned_strings = std.ArrayList([]u8).empty,
             .comptime_store = null,
             .ownership_tracker = OwnershipTracker.init(allocator),
@@ -1138,6 +1140,11 @@ pub const TypeChecker = struct {
             self.allocator.free(slice);
         }
         self.allocated_slices.deinit(self.allocator);
+
+        for (self.allocated_field_slices.items) |slice| {
+            self.allocator.free(slice);
+        }
+        self.allocated_field_slices.deinit(self.allocator);
 
         for (self.owned_strings.items) |string| self.allocator.free(string);
         self.owned_strings.deinit(self.allocator);
@@ -1390,6 +1397,107 @@ pub const TypeChecker = struct {
             },
         };
         try self.env.define("panic", panic_type);
+
+        // User-space atomic intrinsics (#807)
+        try self.registerAtomicBuiltins();
+    }
+
+    fn registerAtomicBuiltin(
+        self: *TypeChecker,
+        name: []const u8,
+        param_slice: []const Type,
+        required_params: usize,
+        ret_type: Type,
+    ) !void {
+        const params = try self.allocator.alloc(Type, param_slice.len);
+        var params_tracked = false;
+        errdefer if (!params_tracked) self.allocator.free(params);
+        @memcpy(params, param_slice);
+
+        const ret_ptr = try self.allocator.create(Type);
+        var ret_tracked = false;
+        errdefer if (!ret_tracked) self.allocator.destroy(ret_ptr);
+        ret_ptr.* = ret_type;
+
+        try self.allocated_types.append(self.allocator, ret_ptr);
+        ret_tracked = true;
+        try self.allocated_slices.append(self.allocator, params);
+        params_tracked = true;
+
+        try self.env.define(name, Type{
+            .Function = .{
+                .params = params,
+                .return_type = ret_ptr,
+                .required_params = required_params,
+            },
+        });
+    }
+
+    fn registerAtomicBuiltins(self: *TypeChecker) !void {
+        const widths = [_]struct { suffix: []const u8, elem: Type }{
+            .{ .suffix = "", .elem = Type.U64 },
+            .{ .suffix = "64", .elem = Type.U64 },
+            .{ .suffix = "32", .elem = Type.U32 },
+            .{ .suffix = "8", .elem = Type.U8 },
+        };
+        var name_buf: [64]u8 = undefined;
+        for (widths) |w| {
+            const elem_ptr = try self.allocator.create(Type);
+            errdefer self.allocator.destroy(elem_ptr);
+            elem_ptr.* = w.elem;
+            try self.allocated_types.append(self.allocator, elem_ptr);
+            const ptr_ty = Type{ .Reference = elem_ptr };
+
+            try self.registerAtomicBuiltin(
+                std.fmt.bufPrint(&name_buf, "atomic_load{s}", .{w.suffix}) catch unreachable,
+                &.{ ptr_ty, Type.String },
+                1,
+                w.elem,
+            );
+            try self.registerAtomicBuiltin(
+                std.fmt.bufPrint(&name_buf, "atomic_store{s}", .{w.suffix}) catch unreachable,
+                &.{ ptr_ty, w.elem, Type.String },
+                2,
+                Type.Void,
+            );
+            try self.registerAtomicBuiltin(
+                std.fmt.bufPrint(&name_buf, "atomic_swap{s}", .{w.suffix}) catch unreachable,
+                &.{ ptr_ty, w.elem, Type.String },
+                2,
+                w.elem,
+            );
+            try self.registerAtomicBuiltin(
+                std.fmt.bufPrint(&name_buf, "atomic_cas{s}", .{w.suffix}) catch unreachable,
+                &.{ ptr_ty, w.elem, w.elem, Type.String },
+                3,
+                w.elem,
+            );
+            try self.registerAtomicBuiltin(
+                std.fmt.bufPrint(&name_buf, "atomic_fetch_add{s}", .{w.suffix}) catch unreachable,
+                &.{ ptr_ty, w.elem, Type.String },
+                2,
+                w.elem,
+            );
+            try self.registerAtomicBuiltin(
+                std.fmt.bufPrint(&name_buf, "atomic_fetch_sub{s}", .{w.suffix}) catch unreachable,
+                &.{ ptr_ty, w.elem, Type.String },
+                2,
+                w.elem,
+            );
+            try self.registerAtomicBuiltin(
+                std.fmt.bufPrint(&name_buf, "atomic_fetch_and{s}", .{w.suffix}) catch unreachable,
+                &.{ ptr_ty, w.elem, Type.String },
+                2,
+                w.elem,
+            );
+            try self.registerAtomicBuiltin(
+                std.fmt.bufPrint(&name_buf, "atomic_fetch_or{s}", .{w.suffix}) catch unreachable,
+                &.{ ptr_ty, w.elem, Type.String },
+                2,
+                w.elem,
+            );
+        }
+        try self.registerAtomicBuiltin("atomic_fence", &.{Type.String}, 0, Type.Void);
     }
 
     fn collectFunctionSignature(self: *TypeChecker, fn_decl: *const ast.FnDecl) !void {
@@ -5824,6 +5932,58 @@ pub const TypeChecker = struct {
                 return Type{ .Map = .{
                     .key_type = key_type,
                     .value_type = value_type,
+                } };
+            }
+
+            if (std.mem.eql(u8, base_name, "Atomic")) {
+                const elem_name = std.mem.trim(u8, type_params, " \t\n");
+                const elem_type = try self.parseTypeName(elem_name);
+                const valid_atomic_elem = isIntegerType(elem_type) or
+                    elem_type == .Bool or
+                    elem_type == .Reference or
+                    elem_type == .MutableReference;
+                if (!valid_atomic_elem) return Type.Unknown;
+
+                const ret_elem = try self.allocator.create(Type);
+                errdefer self.allocator.destroy(ret_elem);
+                ret_elem.* = elem_type;
+                try self.allocated_types.append(self.allocator, ret_elem);
+
+                const ret_void = try self.allocator.create(Type);
+                errdefer self.allocator.destroy(ret_void);
+                ret_void.* = Type.Void;
+                try self.allocated_types.append(self.allocator, ret_void);
+
+                const p_ord = try self.allocator.alloc(Type, 1);
+                p_ord[0] = Type.String;
+                try self.allocated_slices.append(self.allocator, p_ord);
+
+                const p_val_ord = try self.allocator.alloc(Type, 2);
+                p_val_ord[0] = elem_type;
+                p_val_ord[1] = Type.String;
+                try self.allocated_slices.append(self.allocator, p_val_ord);
+
+                const p_cas_ord = try self.allocator.alloc(Type, 3);
+                p_cas_ord[0] = elem_type;
+                p_cas_ord[1] = elem_type;
+                p_cas_ord[2] = Type.String;
+                try self.allocated_slices.append(self.allocator, p_cas_ord);
+
+                const methods = try self.allocator.alloc(Type.StructType.Field, 8);
+                methods[0] = .{ .name = "load", .type = .{ .Function = .{ .params = p_ord, .return_type = ret_elem, .required_params = 0 } } };
+                methods[1] = .{ .name = "store", .type = .{ .Function = .{ .params = p_val_ord, .return_type = ret_void, .required_params = 1 } } };
+                methods[2] = .{ .name = "swap", .type = .{ .Function = .{ .params = p_val_ord, .return_type = ret_elem, .required_params = 1 } } };
+                methods[3] = .{ .name = "cas", .type = .{ .Function = .{ .params = p_cas_ord, .return_type = ret_elem, .required_params = 2 } } };
+                methods[4] = .{ .name = "fetch_add", .type = .{ .Function = .{ .params = p_val_ord, .return_type = ret_elem, .required_params = 1 } } };
+                methods[5] = .{ .name = "fetch_sub", .type = .{ .Function = .{ .params = p_val_ord, .return_type = ret_elem, .required_params = 1 } } };
+                methods[6] = .{ .name = "fetch_and", .type = .{ .Function = .{ .params = p_val_ord, .return_type = ret_elem, .required_params = 1 } } };
+                methods[7] = .{ .name = "fetch_or", .type = .{ .Function = .{ .params = p_val_ord, .return_type = ret_elem, .required_params = 1 } } };
+                try self.allocated_field_slices.append(self.allocator, methods);
+
+                return Type{ .Struct = .{
+                    .name = "Atomic",
+                    .fields = &.{},
+                    .methods = methods,
                 } };
             }
 

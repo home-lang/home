@@ -5,6 +5,7 @@ const std = @import("std");
 
 pub const AtomicOrdering = enum {
     unordered,
+    relaxed,
     monotonic,
     acquire,
     release,
@@ -14,7 +15,7 @@ pub const AtomicOrdering = enum {
     pub fn toStdOrdering(self: AtomicOrdering) std.builtin.AtomicOrder {
         return switch (self) {
             .unordered => .unordered,
-            .monotonic => .monotonic,
+            .relaxed, .monotonic => .monotonic,
             .acquire => .acquire,
             .release => .release,
             .acq_rel => .acq_rel,
@@ -109,10 +110,29 @@ pub fn AtomicValue(comptime T: type) type {
     };
 }
 
-// Atomic fence operations
+// Atomic fence operations — emits real architectural barriers on aarch64 and x86_64.
 pub fn fence(comptime ordering: AtomicOrdering) void {
-    _ = ordering;
-    asm volatile ("" ::: .{ .memory = true });
+    const builtin = @import("builtin");
+    switch (ordering) {
+        .unordered, .relaxed, .monotonic => asm volatile ("" ::: .{ .memory = true }),
+        .acquire => switch (builtin.cpu.arch) {
+            .aarch64 => asm volatile ("dmb ishld" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        },
+        .release => switch (builtin.cpu.arch) {
+            .aarch64 => asm volatile ("dmb ishst" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        },
+        .acq_rel => switch (builtin.cpu.arch) {
+            .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        },
+        .seq_cst => switch (builtin.cpu.arch) {
+            .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
+            .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        },
+    }
 }
 
 pub fn compilerFence(comptime ordering: AtomicOrdering) void {
@@ -164,4 +184,28 @@ test "atomic compare and swap" {
     const result2 = atomic.compareAndSwapStrong(42, 200, .seq_cst, .seq_cst);
     try testing.expect(result2 != null);
     try testing.expectEqual(@as(u32, 100), atomic.load(.seq_cst));
+}
+
+test "atomic 8 threads x 1M increments reaches exactly 8M" {
+    const testing = std.testing;
+    const Context = struct {
+        counter: AtomicValue(u64),
+
+        fn worker(ctx: *@This()) void {
+            var i: usize = 0;
+            while (i < 1_000_000) : (i += 1) {
+                _ = ctx.counter.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+
+    var ctx = Context{ .counter = AtomicValue(u64).init(0) };
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, Context.worker, .{&ctx});
+    }
+    for (threads) |th| th.join();
+
+    fence(.seq_cst);
+    try testing.expectEqual(@as(u64, 8_000_000), ctx.counter.load(.seq_cst));
 }

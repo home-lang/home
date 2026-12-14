@@ -515,4 +515,259 @@ pub const Assembler = struct {
         const bytes = std.mem.toBytes(instr);
         @memcpy(self.code.items[position .. position + 4], &bytes);
     }
+
+    // =========================================================================
+    // User-space atomic operations & memory ordering (ARMv8 LL/SC + barriers)
+    // =========================================================================
+
+    pub const AtomicOrder = enum {
+        relaxed,
+        acquire,
+        release,
+        acq_rel,
+        seq_cst,
+
+        pub fn parse(name: []const u8) ?AtomicOrder {
+            if (std.mem.eql(u8, name, "relaxed") or std.mem.eql(u8, name, "monotonic")) return .relaxed;
+            if (std.mem.eql(u8, name, "acquire")) return .acquire;
+            if (std.mem.eql(u8, name, "release")) return .release;
+            if (std.mem.eql(u8, name, "acq_rel")) return .acq_rel;
+            if (std.mem.eql(u8, name, "seq_cst")) return .seq_cst;
+            return null;
+        }
+    };
+
+    pub const AtomicWidth = enum(u2) {
+        w8 = 0b00,
+        w32 = 0b10,
+        w64 = 0b11,
+    };
+
+    pub const BarrierOption = enum(u4) {
+        ishld = 0b1001,
+        ishst = 0b1010,
+        ish = 0b1011,
+        sy = 0b1111,
+    };
+
+    /// DMB <option> — Data Memory Barrier.
+    pub fn dmb(self: *Assembler, option: BarrierOption) !void {
+        const instr: u32 = 0xD50330BF | (@as(u32, @intFromEnum(option)) << 8);
+        try self.emitU32(instr);
+    }
+
+    /// DSB <option> — Data Synchronization Barrier.
+    pub fn dsb(self: *Assembler, option: BarrierOption) !void {
+        const instr: u32 = 0xD503309F | (@as(u32, @intFromEnum(option)) << 8);
+        try self.emitU32(instr);
+    }
+
+    /// ISB — Instruction Synchronization Barrier.
+    pub fn isb(self: *Assembler) !void {
+        try self.emitU32(0xD5033FDF);
+    }
+
+    /// CLREX — Clear Exclusive Monitor.
+    pub fn clrex(self: *Assembler) !void {
+        try self.emitU32(0xD5033F5F);
+    }
+
+    /// CBNZ Wt, #offset — branch if 32-bit register is non-zero (used for STXR/STLXR status).
+    pub fn cbnzW(self: *Assembler, reg: Register, offset: i32) !void {
+        const imm19 = @as(u32, @bitCast(offset >> 2)) & 0x7FFFF;
+        const instr: u32 = 0x35000000 | (imm19 << 5) | @intFromEnum(reg);
+        try self.emitU32(instr);
+    }
+
+    /// LDAR / LDAR W / LDARB — Load-Acquire register from [addr].
+    pub fn ldar(self: *Assembler, dst: Register, addr: Register, width: AtomicWidth) !void {
+        const size: u32 = @intFromEnum(width);
+        const instr: u32 = (size << 30) | 0x08DFFC00 | (@as(u32, @intFromEnum(addr)) << 5) | @intFromEnum(dst);
+        try self.emitU32(instr);
+    }
+
+    /// STLR / STLR W / STLRB — Store-Release register to [addr].
+    pub fn stlr(self: *Assembler, src: Register, addr: Register, width: AtomicWidth) !void {
+        const size: u32 = @intFromEnum(width);
+        const instr: u32 = (size << 30) | 0x089FFC00 | (@as(u32, @intFromEnum(addr)) << 5) | @intFromEnum(src);
+        try self.emitU32(instr);
+    }
+
+    /// LDXR / LDAXR (and 32-bit / 8-bit variants) — Load-Exclusive from [addr].
+    pub fn ldxr(self: *Assembler, dst: Register, addr: Register, width: AtomicWidth, acquire: bool) !void {
+        const size: u32 = @intFromEnum(width);
+        const acq_bit: u32 = if (acquire) 0x00008000 else 0;
+        const instr: u32 = (size << 30) | 0x085F7C00 | acq_bit | (@as(u32, @intFromEnum(addr)) << 5) | @intFromEnum(dst);
+        try self.emitU32(instr);
+    }
+
+    /// STXR / STLXR (and 32-bit / 8-bit variants) — Store-Exclusive src to [addr], status in Ws.
+    pub fn stxr(self: *Assembler, status: Register, src: Register, addr: Register, width: AtomicWidth, release: bool) !void {
+        const size: u32 = @intFromEnum(width);
+        const rel_bit: u32 = if (release) 0x00008000 else 0;
+        const instr: u32 = (size << 30) | 0x08007C00 | rel_bit |
+            (@as(u32, @intFromEnum(status)) << 16) |
+            (@as(u32, @intFromEnum(addr)) << 5) |
+            @intFromEnum(src);
+        try self.emitU32(instr);
+    }
+
+    /// Plain zero-offset load LDR/LDR W/LDRB dst, [addr] (for relaxed atomic load).
+    fn ldrBaseZero(self: *Assembler, dst: Register, addr: Register, width: AtomicWidth) !void {
+        const size: u32 = @intFromEnum(width);
+        const instr: u32 = (size << 30) | 0x39400000 | (@as(u32, @intFromEnum(addr)) << 5) | @intFromEnum(dst);
+        try self.emitU32(instr);
+    }
+
+    /// Plain zero-offset store STR/STR W/STRB src, [addr] (for relaxed atomic store).
+    fn strBaseZero(self: *Assembler, src: Register, addr: Register, width: AtomicWidth) !void {
+        const size: u32 = @intFromEnum(width);
+        const instr: u32 = (size << 30) | 0x39000000 | (@as(u32, @intFromEnum(addr)) << 5) | @intFromEnum(src);
+        try self.emitU32(instr);
+    }
+
+    /// Emit an atomic fence for `ordering`.
+    pub fn atomicFence(self: *Assembler, ordering: AtomicOrder) !void {
+        switch (ordering) {
+            .relaxed => {},
+            .acquire => try self.dmb(.ishld),
+            .release => try self.dmb(.ishst),
+            .acq_rel, .seq_cst => try self.dmb(.ish),
+        }
+    }
+
+    /// Atomic load from `[addr]` into `dst` with `ordering`.
+    pub fn atomicLoad(self: *Assembler, dst: Register, addr: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        switch (ordering) {
+            .relaxed, .release => try self.ldrBaseZero(dst, addr, width),
+            .acquire, .acq_rel, .seq_cst => try self.ldar(dst, addr, width),
+        }
+    }
+
+    /// Atomic store of `src` to `[addr]` with `ordering`.
+    pub fn atomicStore(self: *Assembler, src: Register, addr: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        switch (ordering) {
+            .relaxed, .acquire => try self.strBaseZero(src, addr, width),
+            .release, .acq_rel, .seq_cst => try self.stlr(src, addr, width),
+        }
+    }
+
+    fn orderHasAcquire(ordering: AtomicOrder) bool {
+        return ordering == .acquire or ordering == .acq_rel or ordering == .seq_cst;
+    }
+
+    fn orderHasRelease(ordering: AtomicOrder) bool {
+        return ordering == .release or ordering == .acq_rel or ordering == .seq_cst;
+    }
+
+    /// Atomic swap: atomically writes `new_val` to `[addr]` and returns the previous
+    /// value in `old_dst`. `status` is a scratch register distinct from `addr`, `new_val`, `old_dst`.
+    pub fn atomicSwap(
+        self: *Assembler,
+        old_dst: Register,
+        addr: Register,
+        new_val: Register,
+        status: Register,
+        width: AtomicWidth,
+        ordering: AtomicOrder,
+    ) !void {
+        const acq = orderHasAcquire(ordering);
+        const rel = orderHasRelease(ordering);
+        const loop_pos = self.getPosition();
+        try self.ldxr(old_dst, addr, width, acq);
+        try self.stxr(status, new_val, addr, width, rel);
+        const back_off = @as(i32, @intCast(loop_pos)) - @as(i32, @intCast(self.getPosition()));
+        try self.cbnzW(status, back_off);
+    }
+
+    /// Atomic compare-and-swap: if `[addr] == expected`, atomically stores `desired`.
+    /// Returns the observed previous value in `old_dst` (equal to `expected` on success).
+    pub fn atomicCas(
+        self: *Assembler,
+        old_dst: Register,
+        addr: Register,
+        expected: Register,
+        desired: Register,
+        status: Register,
+        width: AtomicWidth,
+        ordering: AtomicOrder,
+    ) !void {
+        const acq = orderHasAcquire(ordering);
+        const rel = orderHasRelease(ordering);
+        const loop_pos = self.getPosition();
+        try self.ldxr(old_dst, addr, width, acq);
+        switch (width) {
+            .w64 => try self.cmpRegReg(old_dst, expected),
+            .w32, .w8 => {
+                // CMP W(old_dst), W(expected)
+                const cmp_w: u32 = 0x6B00001F | (@as(u32, @intFromEnum(expected)) << 16) | (@as(u32, @intFromEnum(old_dst)) << 5);
+                try self.emitU32(cmp_w);
+            },
+        }
+        const bne_pos = self.getPosition();
+        // Placeholder B.NE -> fail (clrex + done)
+        try self.emitU32(0x54000001);
+        try self.stxr(status, desired, addr, width, rel);
+        const back_off = @as(i32, @intCast(loop_pos)) - @as(i32, @intCast(self.getPosition()));
+        try self.cbnzW(status, back_off);
+        const done_jmp_pos = self.getPosition();
+        try self.emitU32(0x14000000); // B -> done
+        const fail_pos = self.getPosition();
+        try self.patchBcond(bne_pos, .ne, fail_pos);
+        try self.clrex();
+        const done_pos = self.getPosition();
+        try self.patchB(done_jmp_pos, done_pos);
+    }
+
+    pub const AtomicRmwOp = enum {
+        add,
+        sub,
+        bit_and,
+        bit_or,
+    };
+
+    /// Atomic read-modify-write (`fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`).
+    /// Atomically applies `op(old, arg)` to `[addr]` and returns the previous value in `old_dst`.
+    /// `next_tmp` and `status` are scratch registers distinct from `addr`, `arg`, and `old_dst`.
+    pub fn atomicFetchOp(
+        self: *Assembler,
+        op: AtomicRmwOp,
+        old_dst: Register,
+        addr: Register,
+        arg: Register,
+        next_tmp: Register,
+        status: Register,
+        width: AtomicWidth,
+        ordering: AtomicOrder,
+    ) !void {
+        const acq = orderHasAcquire(ordering);
+        const rel = orderHasRelease(ordering);
+        const loop_pos = self.getPosition();
+        try self.ldxr(old_dst, addr, width, acq);
+        switch (op) {
+            .add => try self.addRegReg(next_tmp, old_dst, arg),
+            .sub => try self.subRegReg(next_tmp, old_dst, arg),
+            .bit_and => try self.andRegReg(next_tmp, old_dst, arg),
+            .bit_or => try self.orrRegReg(next_tmp, old_dst, arg),
+        }
+        try self.stxr(status, next_tmp, addr, width, rel);
+        const back_off = @as(i32, @intCast(loop_pos)) - @as(i32, @intCast(self.getPosition()));
+        try self.cbnzW(status, back_off);
+    }
+
+    pub fn atomicFetchAdd(self: *Assembler, old_dst: Register, addr: Register, arg: Register, next_tmp: Register, status: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        return self.atomicFetchOp(.add, old_dst, addr, arg, next_tmp, status, width, ordering);
+    }
+
+    pub fn atomicFetchSub(self: *Assembler, old_dst: Register, addr: Register, arg: Register, next_tmp: Register, status: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        return self.atomicFetchOp(.sub, old_dst, addr, arg, next_tmp, status, width, ordering);
+    }
+
+    pub fn atomicFetchAnd(self: *Assembler, old_dst: Register, addr: Register, arg: Register, next_tmp: Register, status: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        return self.atomicFetchOp(.bit_and, old_dst, addr, arg, next_tmp, status, width, ordering);
+    }
+
+    pub fn atomicFetchOr(self: *Assembler, old_dst: Register, addr: Register, arg: Register, next_tmp: Register, status: Register, width: AtomicWidth, ordering: AtomicOrder) !void {
+        return self.atomicFetchOp(.bit_or, old_dst, addr, arg, next_tmp, status, width, ordering);
+    }
 };

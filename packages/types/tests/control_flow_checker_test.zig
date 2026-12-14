@@ -1038,3 +1038,28 @@ test "interop #786: .home calling .ts and .d.ts exports checks types and emits H
     try std.testing.expect(!bad_dts.passed);
     try std.testing.expect(bad_dts.has_hm1001);
 }
+
+test "atomics #807: Atomic<T> and user-space atomic intrinsics type-check" {
+    try std.testing.expect(try checkSource(
+        \\fn inc(counter: Atomic<u64>, flag: Atomic<bool>, ptr: *u64): u64 {
+        \\    atomic_fence("seq_cst")
+        \\    let old = counter.fetch_add(1, "acq_rel")
+        \\    let cur = counter.load("acquire")
+        \\    counter.store(cur, "release")
+        \\    let prev = counter.swap(cur, "seq_cst")
+        \\    let cas_v = counter.cas(prev, cur, "seq_cst")
+        \\    let _a = counter.fetch_and(255, "relaxed")
+        \\    let _o = counter.fetch_or(1, "relaxed")
+        \\    let _b: bool = flag.load("acquire")
+        \\    flag.store(true, "release")
+        \\    let raw = atomic_fetch_add(ptr, 1, "acq_rel")
+        \\    let _r2 = atomic_cas(ptr, raw, raw + 1, "seq_cst")
+        \\    return old + cas_v
+        \\}
+    ));
+
+    // Non-atomic element type like Atomic<string> must be rejected.
+    try std.testing.expect(!try checkSource(
+        \\fn bad(x: Atomic<string>) {}
+    ));
+}

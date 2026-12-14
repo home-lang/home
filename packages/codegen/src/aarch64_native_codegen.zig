@@ -1328,6 +1328,9 @@ pub const Aarch64NativeCodegen = struct {
         if (std.mem.eql(u8, callee_name, "panic")) {
             return self.emitPanicBuiltin(call);
         }
+        if (try self.tryEmitAtomicBuiltin(callee_name, call)) {
+            return;
+        }
 
         // If we know the callee's signature, walk its params to determine
         // each arg's register footprint (1 or 2 slots). Unknown callees
@@ -1496,6 +1499,100 @@ pub const Aarch64NativeCodegen = struct {
         };
 
         try self.emitStaticWrite(lit.value, 1, append_newline);
+    }
+
+    fn parseAtomicOrderArg(args: []const *ast.Expr, idx: usize) arm64.Assembler.AtomicOrder {
+        if (idx >= args.len) return .seq_cst;
+        if (args[idx].* == .StringLiteral) {
+            if (arm64.Assembler.AtomicOrder.parse(args[idx].StringLiteral.value)) |ord| return ord;
+        }
+        return .seq_cst;
+    }
+
+    fn parseAtomicName(name: []const u8) ?struct { base: []const u8, width: arm64.Assembler.AtomicWidth } {
+        if (!std.mem.startsWith(u8, name, "atomic_")) return null;
+        if (std.mem.endsWith(u8, name, "64")) return .{ .base = name[0 .. name.len - 2], .width = .w64 };
+        if (std.mem.endsWith(u8, name, "32")) return .{ .base = name[0 .. name.len - 2], .width = .w32 };
+        if (std.mem.endsWith(u8, name, "8")) return .{ .base = name[0 .. name.len - 1], .width = .w8 };
+        return .{ .base = name, .width = .w64 };
+    }
+
+    fn tryEmitAtomicBuiltin(self: *Aarch64NativeCodegen, name: []const u8, call: *ast.CallExpr) CodegenError!bool {
+        if (std.mem.eql(u8, name, "atomic_fence")) {
+            const ord = parseAtomicOrderArg(call.args, 0);
+            try self.assembler.atomicFence(ord);
+            return true;
+        }
+        const parsed = parseAtomicName(name) orelse return false;
+        const base = parsed.base;
+        const width = parsed.width;
+
+        if (std.mem.eql(u8, base, "atomic_load")) {
+            if (call.args.len < 1) return error.NotImplemented;
+            const ord = parseAtomicOrderArg(call.args, 1);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.movRegReg(.x9, .x0);
+            try self.assembler.atomicLoad(.x0, .x9, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_store")) {
+            if (call.args.len < 2) return error.NotImplemented;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.x0);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.movRegReg(.x10, .x0);
+            try self.assembler.popReg(.x9);
+            try self.assembler.atomicStore(.x10, .x9, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_swap")) {
+            if (call.args.len < 2) return error.NotImplemented;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.x0);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.movRegReg(.x10, .x0);
+            try self.assembler.popReg(.x9);
+            try self.assembler.atomicSwap(.x0, .x9, .x10, .x12, width, ord);
+            return true;
+        }
+        if (std.mem.eql(u8, base, "atomic_cas")) {
+            if (call.args.len < 3) return error.NotImplemented;
+            const ord = parseAtomicOrderArg(call.args, 3);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.x0);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.pushReg(.x0);
+            try self.generateExpr(call.args[2]);
+            try self.assembler.movRegReg(.x11, .x0);
+            try self.assembler.popReg(.x10);
+            try self.assembler.popReg(.x9);
+            try self.assembler.atomicCas(.x0, .x9, .x10, .x11, .x12, width, ord);
+            return true;
+        }
+        const rmw_op: ?arm64.Assembler.AtomicRmwOp = if (std.mem.eql(u8, base, "atomic_fetch_add"))
+            .add
+        else if (std.mem.eql(u8, base, "atomic_fetch_sub"))
+            .sub
+        else if (std.mem.eql(u8, base, "atomic_fetch_and"))
+            .bit_and
+        else if (std.mem.eql(u8, base, "atomic_fetch_or"))
+            .bit_or
+        else
+            null;
+        if (rmw_op) |op| {
+            if (call.args.len < 2) return error.NotImplemented;
+            const ord = parseAtomicOrderArg(call.args, 2);
+            try self.generateExpr(call.args[0]);
+            try self.assembler.pushReg(.x0);
+            try self.generateExpr(call.args[1]);
+            try self.assembler.movRegReg(.x10, .x0);
+            try self.assembler.popReg(.x9);
+            try self.assembler.atomicFetchOp(op, .x0, .x9, .x10, .x11, .x12, width, ord);
+            return true;
+        }
+        return false;
     }
 
     fn emitPanicBuiltin(self: *Aarch64NativeCodegen, call: *ast.CallExpr) CodegenError!void {
