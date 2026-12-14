@@ -97,26 +97,68 @@ fn dependOnTest(
 // lacks Bun's custom `Bun__*`/`JSC__*` bindings), link Bun's own built C++
 // objects + the vendored WebKit static libs (+ Rust lib + macOS frameworks).
 // Paths point at a local Bun release build (`bun scripts/build.ts --profile=release`).
-// Gated: if the artifacts are absent we fall back to the system framework so the
-// non-native build still works. Only exercised once the home_rt module compiles.
-// Default locations for Bun's compiled C++ binding objects and the WebKit
-// static libs. Both live under $HOME in the layout Bun's own build system
-// produces, so a leading `~/` is expanded rather than naming one contributor's
-// machine. Override at build time with the HOME_BUN_OBJ_ROOT /
-// HOME_BUN_WEBKIT_LIB environment variables (see linkBunNative). When neither
-// the env var nor this path exists, the build falls back to the system
-// JavaScriptCore framework (no Bun bindings).
+// Gated: if the artifacts are absent we fall back to the system framework on macOS.
+// Hermetic native runtime artifacts live under `.native/runtime/<os>-<arch>/{obj,webkit/lib}`
+// (populated by `bun scripts/fetch-native-runtime-artifacts.mjs` from pinned, checksummed
+// releases). Override at build time with `-Dnative-runtime-root=<path>` or the
+// `HOME_NATIVE_RUNTIME_ROOT` / `HOME_BUN_OBJ_ROOT` / `HOME_BUN_WEBKIT_LIB` env vars.
+const native_runtime_root_default = ".native/runtime";
 const bun_obj_root_default = "~/Code/bun/build/release/obj";
 
-// Bun downloads a prebuilt WebKit keyed by the commit its checkout pins in
-// `scripts/build/deps/webkit.ts` (`WEBKIT_VERSION`), and names the cache
-// directory after it. JSC's ABI — the `JSType` enum table asserted in
-// `packages/runtime/src/native/jstype_abi.cpp` above all — is only valid for
-// that exact build, so this hash must track the native artifact source SHA
-// recorded in #66. A WebKit from a different Bun checkout has a different
-// JSType table and miscompiles rather than mislinking.
+// Pinned WebKit ABI version (`WEBKIT_VERSION`). JSC's ABI — the `JSType` enum table
+// asserted in `packages/runtime/src/native/jstype_abi.cpp` above all — is only valid
+// for this exact pinned build.
 const bun_webkit_version = "cd821fecca0d39c8";
 const link_bun_rust_archive = false;
+
+fn targetOsArchSlug(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+    const os = switch (target.result.os.tag) {
+        .linux => "linux",
+        .windows => "windows",
+        else => "macos",
+    };
+    const arch = switch (target.result.cpu.arch) {
+        .x86_64 => "x64",
+        else => "arm64",
+    };
+    return b.fmt("{s}-{s}", .{ os, arch });
+}
+
+fn resolveNativeRuntimePaths(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    cli_runtime_root: ?[]const u8,
+) struct { obj_root: []const u8, webkit_lib: []const u8 } {
+    const slug = targetOsArchSlug(b, target);
+    const root_override = cli_runtime_root orelse b.graph.environ_map.get("HOME_NATIVE_RUNTIME_ROOT");
+    if (root_override) |rt_root| {
+        const expanded = expandTilde(b, rt_root);
+        return .{
+            .obj_root = b.fmt("{s}/{s}/obj", .{ expanded, slug }),
+            .webkit_lib = b.fmt("{s}/{s}/webkit/lib", .{ expanded, slug }),
+        };
+    }
+
+    // Prefer repo-local hermetic `.native/runtime/<os>-<arch>/` over legacy developer paths.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const hermetic_obj = b.fmt("{s}/{s}/obj", .{ native_runtime_root_default, slug });
+    const hermetic_webkit_lib = b.fmt("{s}/{s}/webkit/lib", .{ native_runtime_root_default, slug });
+    const has_hermetic = blk: {
+        std.Io.Dir.cwd().access(io, b.fmt("{s}/{s}/webkit/include/JavaScriptCore/JSType.h", .{ native_runtime_root_default, slug }), .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (has_hermetic) {
+        return .{
+            .obj_root = hermetic_obj,
+            .webkit_lib = hermetic_webkit_lib,
+        };
+    }
+
+    return .{
+        .obj_root = expandTilde(b, b.graph.environ_map.get("HOME_BUN_OBJ_ROOT") orelse bun_obj_root_default),
+        .webkit_lib = expandTilde(b, b.graph.environ_map.get("HOME_BUN_WEBKIT_LIB") orelse defaultWebkitLib(b, target)),
+    };
+}
 
 /// Expand a leading `~/` (or a bare `~`) through $HOME so the machine-specific
 /// artifact defaults above resolve on any contributor's machine.
@@ -228,10 +270,11 @@ fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
         m.linkSystemLibrary("icui18n", .{});
     }
 
-    // Resolve Bun's object dir + WebKit lib dir, env-overridable so the build
-    // is portable across machines (point these at a locally-built Bun).
-    const bun_obj_root = expandTilde(b, b.graph.environ_map.get("HOME_BUN_OBJ_ROOT") orelse bun_obj_root_default);
-    const bun_webkit_lib = expandTilde(b, b.graph.environ_map.get("HOME_BUN_WEBKIT_LIB") orelse defaultWebkitLib(b, target));
+    // Resolve hermetic runtime object dir + WebKit lib dir (prefers `.native/runtime/<os>-<arch>`
+    // or `HOME_NATIVE_RUNTIME_ROOT`, falling back to `HOME_BUN_OBJ_ROOT`/`HOME_BUN_WEBKIT_LIB`).
+    const rt_paths = resolveNativeRuntimePaths(b, target, null);
+    const bun_obj_root = rt_paths.obj_root;
+    const bun_webkit_lib = rt_paths.webkit_lib;
     const bun_webkit_root = std.fs.path.dirname(bun_webkit_lib) orelse bun_webkit_lib;
     // Native selection observes SDK presence and a recursive object listing.
     // The pinned maker leaves metadata/directory configuration dependencies
@@ -251,14 +294,12 @@ fn linkBunNative(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
     std.Io.Dir.accessAbsolute(io, b.fmt("{s}/include/JavaScriptCore/JSType.h", .{bun_webkit_root}), .{}) catch {
         if (target.result.os.tag == .macos) m.linkFramework("JavaScriptCore", .{});
         std.debug.print(
-            \\warn: Bun's WebKit not found at {s}; using system JavaScriptCore.
-            \\      Home links the WebKit that Bun pins as WEBKIT_VERSION={s}...
-            \\      (scripts/build/deps/webkit.ts). Build Bun at the native artifact
-            \\      SHA tracked in home-lang/home#66 to populate it:
-            \\        cd ~/Code/bun && bun run build:release
-            \\      Point elsewhere with HOME_BUN_WEBKIT_LIB.
+            \\warn: pinned WebKit ({s}) not found at {s}; falling back to system JavaScriptCore (macOS only).
+            \\      Populate hermetic checksummed artifacts for your target with:
+            \\        bun scripts/fetch-native-runtime-artifacts.mjs --target {s}
+            \\      or set HOME_NATIVE_RUNTIME_ROOT / HOME_BUN_WEBKIT_LIB.
             \\
-        , .{ bun_webkit_lib, bun_webkit_version });
+        , .{ bun_webkit_version, bun_webkit_lib, targetOsArchSlug(b, target) });
         return false;
     };
 
@@ -526,16 +567,33 @@ pub fn build(b: *std.Build) void {
     // Repository tooling uses the separate public-C runner selected below so a
     // zig-js build never drags in Home's private/generated WebKit surface.
     const engine_io = std.Io.Threaded.global_single_threaded.io();
+    const native_runtime_root_opt = b.option(
+        []const u8,
+        "native-runtime-root",
+        "Hermetic directory containing pinned native runtime artifacts (<root>/<os>-<arch>/{obj,webkit/lib})",
+    );
     const explicit_enable_jsc = b.option(bool, "enable_jsc", "Enable a native JavaScript engine (legacy compatibility option)");
     const has_bun_native_prereqs = blk: {
-        if (target.result.os.tag != .macos) break :blk false;
+        // Support native JSC linking on BOTH macOS and Linux when hermetic artifacts are present (#791).
+        if (target.result.os.tag != .macos and target.result.os.tag != .linux) break :blk false;
         b.root.root_dir.handle.access(engine_io, ".native/liblolhtml.a", .{}) catch break :blk false;
-        const bun_obj_root = expandTilde(b, b.graph.environ_map.get("HOME_BUN_OBJ_ROOT") orelse bun_obj_root_default);
-        const bun_webkit_lib = expandTilde(b, b.graph.environ_map.get("HOME_BUN_WEBKIT_LIB") orelse defaultWebkitLib(b, target));
+        const rt_paths = resolveNativeRuntimePaths(b, target, native_runtime_root_opt);
+        const bun_obj_root = rt_paths.obj_root;
+        const bun_webkit_lib = rt_paths.webkit_lib;
         const bun_webkit_root = std.fs.path.dirname(bun_webkit_lib) orelse bun_webkit_lib;
-        std.Io.Dir.accessAbsolute(engine_io, b.fmt("{s}/include/JavaScriptCore/JSType.h", .{bun_webkit_root}), .{}) catch break :blk false;
-        var obj_dir = std.Io.Dir.openDirAbsolute(engine_io, bun_obj_root, .{ .iterate = false }) catch break :blk false;
-        obj_dir.close(engine_io);
+        const header_path = b.fmt("{s}/include/JavaScriptCore/JSType.h", .{bun_webkit_root});
+        if (std.fs.path.isAbsolute(header_path)) {
+            std.Io.Dir.accessAbsolute(engine_io, header_path, .{}) catch break :blk false;
+        } else {
+            std.Io.Dir.cwd().access(engine_io, header_path, .{}) catch break :blk false;
+        }
+        if (std.fs.path.isAbsolute(bun_obj_root)) {
+            var obj_dir = std.Io.Dir.openDirAbsolute(engine_io, bun_obj_root, .{ .iterate = false }) catch break :blk false;
+            obj_dir.close(engine_io);
+        } else {
+            var obj_dir = std.Io.Dir.cwd().openDir(engine_io, bun_obj_root, .{ .iterate = false }) catch break :blk false;
+            obj_dir.close(engine_io);
+        }
         break :blk true;
     };
     const legacy_enable_jsc = explicit_enable_jsc orelse has_bun_native_prereqs;

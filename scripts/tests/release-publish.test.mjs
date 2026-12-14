@@ -8,6 +8,11 @@ import {
   REQUIRED_HOME_APP_TARGETS,
   verifyAndPrepareRelease,
 } from '../publish-release.mjs'
+import {
+  fetchNativeRuntimeArtifact,
+  loadNativeRuntimeManifest,
+  verifyArtifactBytes,
+} from '../fetch-native-runtime-artifacts.mjs'
 
 const REPO_ROOT = resolve(import.meta.dir, '../..')
 const tempDirs = []
@@ -44,7 +49,7 @@ afterEach(() => {
 })
 
 describe('release publisher fail-closed verification (#1062)', () => {
-  test('verifies full 6-target compiler + 3-target home-app matrix and consumer dry-run', () => {
+  test('verifies full 6-target compiler + 5-target home-app matrix and consumer dry-run', () => {
     const work = makeTempDir('home-release-ok-')
     const binariesDir = join(work, 'home-binaries')
     const homeAppDir = join(work, 'home-app-binaries')
@@ -74,7 +79,7 @@ describe('release publisher fail-closed verification (#1062)', () => {
     expect(proof.sourceSha).toBe(fakeSha)
     expect(proof.dryRun).toBe(true)
     expect(proof.published).toBe(false)
-    expect(proof.artifacts.length).toBe(9)
+    expect(proof.artifacts.length).toBe(11)
     expect(existsSync(proofPath)).toBe(true)
   })
 
@@ -175,5 +180,37 @@ describe('release publisher fail-closed verification (#1062)', () => {
         dryRun: true,
       }),
     ).toThrow(/Source SHA mismatch/i)
+  })
+})
+
+describe('hermetic Linux JS/TS runtime release artifacts (#791)', () => {
+  test('pinned manifest covers linux-x64, linux-arm64, darwin-arm64, darwin-x64 with checksum URLs', async () => {
+    const manifest = loadNativeRuntimeManifest()
+    expect(manifest.webkitVersion).toBe('cd821fecca0d39c8')
+    for (const target of ['linux-x64', 'linux-arm64', 'darwin-arm64', 'darwin-x64']) {
+      const dry = await fetchNativeRuntimeArtifact({ target, dryRun: true })
+      expect(dry.dryRun).toBe(true)
+      expect(dry.url).toContain(manifest.webkitVersion)
+      expect(dry.checksumUrl).toBe(`${dry.url}.sha256`)
+    }
+  })
+
+  test('verifyArtifactBytes passes on matching SHA-256 and fails closed on mismatch', () => {
+    const payload = Buffer.from('home-linux-runtime-payload')
+    const validHash = createHash('sha256').update(payload).digest('hex')
+    expect(verifyArtifactBytes(payload, `${validHash}  bundle.tar.gz\n`, 'bundle.tar.gz')).toBe(validHash)
+    expect(() => verifyArtifactBytes(payload, `${'0'.repeat(64)}  bundle.tar.gz\n`, 'bundle.tar.gz')).toThrow(
+      /checksum mismatch/i,
+    )
+  })
+
+  test('release workflow ships Linux x64 and arm64 JS/TS runtimes hermetically with zero developer paths', () => {
+    const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8')
+    expect(workflow).not.toContain('~/Code/bun')
+    expect(workflow).toContain('ship-js-runtime: true')
+    expect(workflow).toContain('home-app-linux-x64')
+    expect(workflow).toContain('home-app-linux-arm64')
+    expect(workflow).toContain('home-app-linux-arm64.sha256')
+    expect(workflow).toContain('Verify Linux Release JS/TS Runtime Smoke Test')
   })
 })

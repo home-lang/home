@@ -25,7 +25,9 @@ export const REQUIRED_COMPILER_TARGETS = [
 
 export const REQUIRED_HOME_APP_TARGETS = [
   { target: 'darwin-arm64', filename: 'home-app-darwin-arm64' },
+  { target: 'darwin-x64', filename: 'home-app-darwin-x64' },
   { target: 'linux-x64', filename: 'home-app-linux-x64' },
+  { target: 'linux-arm64', filename: 'home-app-linux-arm64' },
   { target: 'windows-x64', filename: 'home-app-windows-x64.exe' },
 ]
 
