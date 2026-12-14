@@ -1,7 +1,8 @@
 //! SQLite handles owned by one repository-tool context/owner thread.
 //! Uses Home's existing native SQLite substrate; no JavaScript SQL evaluator.
 const std = @import("std");
-const sql = @import("tool_sqlite_native");
+const _tool_sql_mod = @import("tool_sqlite_native");
+const sql = if (@hasDecl(_tool_sql_mod, "sqlite")) _tool_sql_mod.sqlite else _tool_sql_mod;
 const Db = @FieldType(sql.Connection, "db");
 const Stmt = @FieldType(sql.Statement, "stmt");
 extern "c" fn sqlite3_open_v2([*:0]const u8, *Db, c_int, ?[*:0]const u8) c_int;

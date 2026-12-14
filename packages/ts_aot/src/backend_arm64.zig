@@ -304,6 +304,16 @@ pub const Arm64SsaBackend = struct {
                 const off: i32 = @intCast(aot_rt.AotObjectHeader.SLOTS_OFFSET + @as(usize, inst.slot_index) * 8);
                 try self.asm_buf.strRegMem(.x1, .x0, off);
             },
+            .print_i64, .print_val => {
+                try self.asm_buf.ldrRegMem(.x0, .sp, slotOff(inst.a));
+                const call_pos = self.asm_buf.getPosition();
+                const sym = if (inst.op == .print_i64) "__home_rt_console_log_i64" else "__home_rt_console_log_val";
+                try self.pending_calls.append(self.allocator, .{
+                    .pos = call_pos,
+                    .symbol = try self.allocator.dupe(u8, sym),
+                });
+                try self.asm_buf.bl(0);
+            },
             .call_static => {
                 const args = f.argSlice(inst);
                 const regs = [_]arm64.Assembler.Register{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };

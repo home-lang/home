@@ -1,6 +1,7 @@
 //! Bounded POSIX directory enumeration using Home's shared glob matcher.
 const std = @import("std");
-const matcher = @import("tool_glob_matcher");
+const _tool_glob_matcher_mod = @import("tool_glob_matcher");
+const matcher = if (@hasDecl(_tool_glob_matcher_mod, "tool_glob_matcher")) _tool_glob_matcher_mod.tool_glob_matcher else _tool_glob_matcher_mod;
 const io = std.Io.Threaded.global_single_threaded.io();
 pub const Options = struct { dot: bool = false, absolute: bool = false, only_files: bool = true };
 

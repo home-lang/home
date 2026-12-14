@@ -870,6 +870,10 @@ pub fn build(b: *std.Build) void {
     // Linux or Windows.
     var tool_runner_pkg_opt: ?*std.Build.Module = null;
     var tool_runtime_pkg_opt: ?*std.Build.Module = null;
+    var tool_compat_pkg_opt: ?*std.Build.Module = null;
+    var tool_yaml_parser_pkg_opt: ?*std.Build.Module = null;
+    var tool_errno_mod_opt: ?*std.Build.Module = null;
+    var minified_js_mod_opt: ?*std.Build.Module = null;
     if (tool_use_zig_js or target.result.os.tag == .macos) {
         const tool_build_options = b.addOptions();
         tool_build_options.addOption(bool, "enable_jsc", true);
@@ -880,8 +884,10 @@ pub fn build(b: *std.Build) void {
         const tool_build_options_module = tool_build_options.createModule();
         const tool_compat_pkg = createPackage(b, "packages/runtime/src/jsc/tool_compat.zig", target, optimize, zig_test_framework);
         tool_compat_pkg.addImport("build_options", tool_build_options_module);
+        tool_compat_pkg_opt = tool_compat_pkg;
         const tool_yaml_parser_pkg = createPackage(b, "packages/runtime/src/parsers/yaml.zig", target, optimize, zig_test_framework);
         tool_yaml_parser_pkg.addImport("bun", tool_compat_pkg);
+        tool_yaml_parser_pkg_opt = tool_yaml_parser_pkg;
         const tool_glob_support_pkg = createPackage(b, "packages/runtime/src/tool_glob_support.zig", target, optimize, zig_test_framework);
         tool_glob_support_pkg.addImport("home", tool_glob_support_pkg);
         tool_glob_support_pkg.addImport("bun", tool_glob_support_pkg);
@@ -908,7 +914,9 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .link_libc = true,
             });
-            tool_runtime_pkg.addImport("tool_errno_native", tool_errno_c.createModule());
+            const tool_errno_mod = tool_errno_c.createModule();
+            tool_errno_mod_opt = tool_errno_mod;
+            tool_runtime_pkg.addImport("tool_errno_native", tool_errno_mod);
         } else {
             tool_runtime_pkg.linkSystemLibrary("ws2_32", .{});
             tool_runtime_pkg.linkSystemLibrary("crypt32", .{});
@@ -976,6 +984,7 @@ pub fn build(b: *std.Build) void {
         const minified_js_module = b.createModule(.{
             .root_source_file = minified_jsc_dir.path(b, "minified_js.zig"),
         });
+        minified_js_mod_opt = minified_js_module;
 
         tool_runtime_pkg.addImport("tool_sqlite_native", tool_sqlite_native_pkg);
         tool_runtime_pkg.addImport("minified_js", minified_js_module);
@@ -996,8 +1005,21 @@ pub fn build(b: *std.Build) void {
         tool_runner_pkg.addImport("ts_driver", ts_driver_pkg);
         tool_runner_pkg.addImport("build_options", tool_build_options_module);
         tool_runner_pkg_opt = tool_runner_pkg;
+        const tool_runner_lib = b.addLibrary(.{
+            .linkage = .static,
+            .name = "home-tool-runner",
+            .root_module = tool_runner_pkg,
+        });
         if (!enable_jsc) {
-            exe.root_module.addImport("tool_runner", tool_runner_pkg);
+            exe.root_module.linkLibrary(tool_runner_lib);
+            if (tool_use_zig_js) {
+                linkZigJs(b, exe.root_module, configured_zig_js_root);
+            } else {
+                exe.root_module.linkFramework("JavaScriptCore", .{});
+            }
+            if (target.result.os.tag == .macos) {
+                exe.root_module.linkSystemLibrary("sqlite3", .{});
+            }
             if (target.result.os.tag == .windows) {
                 exe.root_module.linkSystemLibrary("ws2_32", .{});
                 exe.root_module.linkSystemLibrary("crypt32", .{});
@@ -1022,7 +1044,7 @@ pub fn build(b: *std.Build) void {
         const run_warning_tests = b.addRunArtifact(warning_tests);
         b.step("home-runtime-warning-test", "Verify actual queued warning events at the public C host boundary").dependOn(&run_warning_tests.step);
         const run_home_app_compat_smoke = b.addRunArtifact(exe);
-        run_home_app_compat_smoke.addArgs(&.{ "run", "packages/runtime/test/home_app_smoke.js" });
+        run_home_app_compat_smoke.addArgs(&.{ "packages/runtime/test/home_app_smoke.js" });
         run_home_app_compat_smoke.expectStdOutEqual("HOME APP RUNTIME SMOKE OK\n");
         const run_home_tool_smoke = b.addRunArtifact(exe);
         run_home_tool_smoke.setCwd(b.path(""));
@@ -2580,8 +2602,8 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("packages/runtime/src/aot_rt/aot_rt.zig"),
             .target = target,
-            .optimize = optimize,
-            .strip = strip_executables,
+            .optimize = opt_small,
+            .strip = true,
             .link_libc = true,
         }),
     });
@@ -2594,13 +2616,6 @@ pub fn build(b: *std.Build) void {
     const home_aot_rt_smoke_step = b.step("home-aot-rt-smoke", "Run Home's zero-JIT AOT runtime and end-to-end native compilation smoke test");
     home_aot_rt_smoke_step.dependOn(&run_home_aot_rt_smoke.step);
 
-    // Lightweight emitter-only codegen module for ts_aot (zero AST/types/kernel compiler deps)
-    const codegen_emit_pkg = b.createModule(.{
-        .root_source_file = b.path("packages/codegen/src/emit.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-
     // TypeScript HIR-to-native AOT compiler (#800, #815, #1070)
     const ts_aot_pkg = b.createModule(.{
         .root_source_file = b.path("packages/ts_aot/src/ts_aot.zig"),
@@ -2612,7 +2627,7 @@ pub fn build(b: *std.Build) void {
     ts_aot_pkg.addImport("ts_lexer", ts_lexer_pkg);
     ts_aot_pkg.addImport("ts_parser", ts_parser_pkg);
     ts_aot_pkg.addImport("ts_diagnostics", ts_diagnostics_pkg);
-    ts_aot_pkg.addImport("codegen", codegen_emit_pkg);
+    ts_aot_pkg.addImport("codegen", codegen_pkg);
     ts_aot_pkg.addImport("aot_rt", aot_rt_pkg);
 
     // Add package imports to the main unified `home` executable (hoisted above)

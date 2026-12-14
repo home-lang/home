@@ -5,7 +5,8 @@ const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
 const fs = @import("tool_fs.zig");
 const walk = @import("tool_glob_walk.zig");
-const matcher = @import("tool_glob_matcher");
+const _tool_glob_matcher_mod = @import("tool_glob_matcher");
+const matcher = if (@hasDecl(_tool_glob_matcher_mod, "tool_glob_matcher")) _tool_glob_matcher_mod.tool_glob_matcher else _tool_glob_matcher_mod;
 
 fn operation(ctx: ?*types.JSContextRef, function: ?*types.JSObject, this: ?*types.JSObject, count: usize, args: [*c]const ?*types.JSValue, exception: api.ExceptionRef) callconv(.c) ?*types.JSValue {
     _ = function;

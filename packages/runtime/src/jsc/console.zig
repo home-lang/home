@@ -121,7 +121,8 @@ const install_glue =
 /// not linked. Silently leaves the realm untouched on the (unexpected) glue
 /// evaluation failure so callers never have to special-case it.
 pub fn install(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject) void {
-    if (comptime !build_options.enable_jsc) return;
+    const js_c_api_enabled = build_options.enable_jsc or (@hasDecl(build_options, "has_tool_runner") and build_options.has_tool_runner);
+    if (comptime !js_c_api_enabled) return;
 
     const assertion = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_console_assert.js"), "home:console-assert-install", 1) catch return;
     defer assertion.deinit(allocator);

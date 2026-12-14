@@ -572,7 +572,8 @@ pub fn install(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlob
 /// The caller owns one protection of the private fatal-callback handler.
 /// Keep it outside JS-visible state while executing untrusted entry modules.
 pub fn installWithUncaughtHandler(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject, argv: []const []const u8) ?*JSValue {
-    if (comptime !build_options.enable_jsc) return null;
+    const js_c_api_enabled = build_options.enable_jsc or (@hasDecl(build_options, "has_tool_runner") and build_options.has_tool_runner);
+    if (comptime !js_c_api_enabled) return null;
 
     g_argv = argv;
     callback.registerCallback(ctx, global, "__home_process_argv", argvNative);
@@ -600,7 +601,8 @@ pub fn installWithUncaughtHandler(allocator: std.mem.Allocator, ctx: *JSContextR
 /// is returned as an owned diagnostic instead of being silently discarded.
 /// Explicit `process.exit()` remains the native noreturn callback above.
 pub fn emitNaturalExit(allocator: std.mem.Allocator, ctx: *JSContextRef) !NaturalExitResult {
-    if (comptime !build_options.enable_jsc) return error.JSCDisabled;
+    const js_c_api_enabled = build_options.enable_jsc or (@hasDecl(build_options, "has_tool_runner") and build_options.has_tool_runner);
+    if (comptime !js_c_api_enabled) return error.JSCDisabled;
 
     var evaluation = try evaluate.evaluateUtf8Detailed(
         allocator,

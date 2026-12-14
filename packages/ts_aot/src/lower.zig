@@ -657,8 +657,8 @@ fn typeRefName(hir: *const Hir, sint: *const StringInterner, id: NodeId) ?[]cons
 fn typeFromHir(hir: *const Hir, sint: *const StringInterner, tid: NodeId, sema: *const sema_mod.ProgramSema) ir.ValType {
     const name = typeRefName(hir, sint, tid) orelse return .nanbox_t;
     if (std.mem.eql(u8, name, "i32") or std.mem.eql(u8, name, "u32")) return .i32_t;
-    if (std.mem.eql(u8, name, "i64") or std.mem.eql(u8, name, "u64")) return .i64_t;
-    if (std.mem.eql(u8, name, "number") or std.mem.eql(u8, name, "f64") or std.mem.eql(u8, name, "f32")) return .f64_t;
+    if (std.mem.eql(u8, name, "i64") or std.mem.eql(u8, name, "u64") or std.mem.eql(u8, name, "number")) return .i64_t;
+    if (std.mem.eql(u8, name, "f64") or std.mem.eql(u8, name, "f32")) return .f64_t;
     if (std.mem.eql(u8, name, "boolean")) return .bool_t;
     if (std.mem.eql(u8, name, "string")) return .js_string_t;
     if (std.mem.eql(u8, name, "void")) return .void_t;

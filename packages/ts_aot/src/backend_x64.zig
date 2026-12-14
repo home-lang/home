@@ -237,6 +237,19 @@ pub const X64SsaBackend = struct {
                 const off: i32 = @intCast(aot_rt.AotObjectHeader.SLOTS_OFFSET + @as(usize, inst.slot_index) * 8);
                 try self.asm_buf.movMemReg(.rax, off, .r10);
             },
+            .print_i64, .print_val => {
+                try self.asm_buf.movRegMem(self.argReg(0), .rbp, slotOff(inst.a));
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
+                const rel_pos = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
+                const next_ip = self.asm_buf.code.items.len;
+                const sym = if (inst.op == .print_i64) "__home_rt_console_log_i64" else "__home_rt_console_log_val";
+                try self.pending_calls.append(self.allocator, .{
+                    .rel32_pos = rel_pos,
+                    .next_ip = next_ip,
+                    .symbol = try self.allocator.dupe(u8, sym),
+                });
+            },
             .call_static => {
                 const args = f.argSlice(inst);
                 const max_regs: usize = if (self.abi == .win64) 4 else 6;

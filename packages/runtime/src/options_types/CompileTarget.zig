@@ -93,7 +93,7 @@ pub fn toHomeReleaseURL(this: *const CompileTarget, buf: []u8) ![]const u8 {
             return url;
     }
 
-    const base_url = std.posix.getenv("HOME_COMPILE_TARGET_RELEASE_BASE_URL") orelse home_release.default_release_base_url;
+    const base_url = if (std.c.getenv("HOME_COMPILE_TARGET_RELEASE_BASE_URL")) |p| std.mem.span(p) else home_release.default_release_base_url;
     return try this.toHomeReleaseURLWithBase(buf, base_url);
 }
 
@@ -108,9 +108,9 @@ pub fn toHomeReleaseURLWithBase(this: *const CompileTarget, buf: []u8, base_url:
         base_url,
         os,
         arch,
-        this.version.major,
-        this.version.minor,
-        this.version.patch,
+        @intCast(this.version.major),
+        @intCast(this.version.minor),
+        @intCast(this.version.patch),
     );
 }
 
@@ -231,7 +231,8 @@ pub fn downloadToPath(this: *const CompileTarget, env: *bun.DotEnv.Loader, alloc
         {
             var checksum_node = refresher.start("Verifying SHA-256", 0);
             defer checksum_node.end();
-            if (std.posix.getenv("HOME_COMPILE_TARGET_SHA256")) |expected_env| {
+            if (std.c.getenv("HOME_COMPILE_TARGET_SHA256")) |expected_env_ptr| {
+                const expected_env = std.mem.span(expected_env_ptr);
                 _ = home_release.verifySha256Bytes(compressed_archive_bytes.list.items, expected_env) catch {
                     return error.ChecksumMismatch;
                 };

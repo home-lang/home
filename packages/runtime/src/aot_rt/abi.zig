@@ -449,6 +449,21 @@ pub export fn __home_rt_print_i64(rt: *AotRuntime, n: i64) callconv(.c) void {
     rt.writeStdout(txt);
 }
 
+/// Direct runtime-free stdout print helpers for unboxed AOT-compiled `console.log`.
+pub export fn __home_rt_console_log_i64(n: i64) callconv(.c) void {
+    var buf: [32]u8 = undefined;
+    const txt = std.fmt.bufPrint(&buf, "{d}\n", .{n}) catch return;
+    _ = std.c.write(1, txt.ptr, txt.len);
+}
+
+pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
+    const txt = formatValueAlloc(std.heap.c_allocator, Value.fromBits(val_bits)) catch return;
+    defer std.heap.c_allocator.free(txt);
+    _ = std.c.write(1, txt.ptr, txt.len);
+    const nl = "\n";
+    _ = std.c.write(1, nl.ptr, 1);
+}
+
 pub export fn __home_rt_feature_removed(rt: *AotRuntime, feature_id: u32) callconv(.c) u64 {
     const feat: fm.Feature = @enumFromInt(@as(u5, @truncate(feature_id)));
     const msg = fm.RuntimeFeatureMask.formatRemovedError(rt.allocator, feat) catch "ERR_FEATURE_REMOVED";

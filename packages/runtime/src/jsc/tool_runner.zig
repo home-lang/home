@@ -2,7 +2,8 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
-const tool_runtime = @import("tool_runtime");
+const _tool_runtime_mod = @import("tool_runtime");
+const tool_runtime = if (@hasDecl(_tool_runtime_mod, "tool_runtime")) _tool_runtime_mod.tool_runtime else _tool_runtime_mod;
 const ts_driver = @import("ts_driver");
 const tsc_main = @import("tsc_main");
 
@@ -602,4 +603,26 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     }
 
     usage();
+}
+
+/// C-ABI bridge exported by `libhome-tool-runner.a` so the unified `home`
+/// executable links the embedded `zig-js` runtime statically as a separate
+/// compilation unit (keeping peak compile RAM well within 18 GB hosts while
+/// shipping one single `home` binary with zero `home-tool` / `home-app`).
+export fn home_tool_try_run_embedded_standalone(init_ptr: *const anyopaque) callconv(.c) c_int {
+    const init: *const std.process.Init = @ptrCast(@alignCast(init_ptr));
+    const ran = tryRunEmbeddedStandalone(std.heap.smp_allocator, init.*) catch |err| {
+        std.debug.print("home-standalone: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    return if (ran) 1 else 0;
+}
+
+export fn home_tool_run_unified_cli(init_ptr: *const anyopaque) callconv(.c) c_int {
+    const init: *const std.process.Init = @ptrCast(@alignCast(init_ptr));
+    runUnifiedCli(init.*) catch |err| {
+        std.debug.print("home: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    return 0;
 }

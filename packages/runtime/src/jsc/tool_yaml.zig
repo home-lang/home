@@ -1,8 +1,9 @@
 //! Public-C bridge to Home's owned native YAML parser.
 const std = @import("std");
 const bun = @import("bun");
-const yaml = @import("tool_yaml_parser");
-const backend = bun.yaml_backend;
+const _tool_yaml_mod = @import("tool_yaml_parser");
+const yaml = if (@hasDecl(_tool_yaml_mod, "interchange")) _tool_yaml_mod.interchange.yaml else _tool_yaml_mod;
+const backend = if (@hasDecl(bun, "yaml_backend")) bun.yaml_backend else bun;
 const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
 const extern_fns = @import("extern_fns.zig");
@@ -102,8 +103,8 @@ fn parseNative(
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const scope = backend.Scope.enter(allocator);
-    defer scope.deinit();
+    const scope = if (@hasDecl(backend, "Scope")) backend.Scope.enter(allocator) else {};
+    defer if (@hasDecl(backend, "Scope")) scope.deinit();
     const input_string = extern_fns.JSValueToStringCopy(c, arguments[0], null) orelse return extern_fns.JSValueMakeNull(c);
     defer extern_fns.JSStringRelease(input_string);
     const capacity = extern_fns.JSStringGetLength(input_string) * 4 + 1;

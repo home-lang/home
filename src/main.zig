@@ -45,7 +45,18 @@ const tsc_main = @import("tsc_main");
 // `home lsp` serves TypeScript documents through the ts_lsp_server dispatcher.
 const ts_lsp_server = @import("ts_lsp_server");
 const ts_aot = @import("ts_aot");
-const tool_runner = if (build_options.has_tool_runner) @import("tool_runner") else struct {};
+const tool_runner = if (build_options.has_tool_runner) struct {
+    extern fn home_tool_try_run_embedded_standalone(init_ptr: *const anyopaque) callconv(.c) c_int;
+    extern fn home_tool_run_unified_cli(init_ptr: *const anyopaque) callconv(.c) c_int;
+
+    pub fn tryRunEmbeddedStandalone(_: std.mem.Allocator, init: std.process.Init) !bool {
+        return home_tool_try_run_embedded_standalone(@ptrCast(&init)) != 0;
+    }
+
+    pub fn runUnifiedCli(init: std.process.Init) !void {
+        _ = home_tool_run_unified_cli(@ptrCast(&init));
+    }
+} else struct {};
 const home_rt = if (build_options.enable_jsc) @import("home_rt") else @import("home_rt_no_jsc.zig");
 
 const Io = std.Io;
@@ -6193,14 +6204,16 @@ pub fn main(init: std.process.Init) !void {
         }
         if (std.mem.eql(u8, command, "build")) {
             var wants_compile = false;
+            var wants_bytecode = false;
             var has_home = false;
             var wants_aot = false;
             for (args[2..]) |a| {
                 if (std.mem.eql(u8, a, "--compile")) wants_compile = true;
+                if (std.mem.eql(u8, a, "--bytecode")) wants_bytecode = true;
                 if (std.mem.eql(u8, a, "--aot") or std.mem.eql(u8, a, "--pure-native")) wants_aot = true;
                 if (isHomeSourceFile(a)) has_home = true;
             }
-            if (wants_compile and !has_home and !wants_aot) {
+            if ((wants_compile or wants_bytecode) and !has_home and !wants_aot) {
                 try tool_runner.runUnifiedCli(init);
                 return;
             }

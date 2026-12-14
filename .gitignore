@@ -131,5 +131,6 @@ packages/home-sdk/release-manifest.json
 __pycache__/
 *.pyc
 
-# Generated AOT benchmark scratch artifacts
+# Generated AOT benchmark scratch artifacts & object cache
 bench/aot/.generated/
+.home-cache/

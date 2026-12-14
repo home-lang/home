@@ -51,6 +51,8 @@ pub fn createUtf8String(allocator: std.mem.Allocator, text: []const u8) !*opaque
 /// `source_url` is optional and only used for diagnostics/stack traces.
 /// Exceptions are delivered through JSC's out-param; pass `null` to discard
 /// the thrown value and inspect the nullable return.
+const js_c_api_enabled = build_options.enable_jsc or (@hasDecl(build_options, "has_tool_runner") and build_options.has_tool_runner);
+
 pub fn evaluateUtf8(
     allocator: std.mem.Allocator,
     ctx: *JSContextRef,
@@ -59,7 +61,7 @@ pub fn evaluateUtf8(
     starting_line_number: c_int,
     exception: extern_fns.ExceptionRef,
 ) !?*JSValue {
-    if (!build_options.enable_jsc) return error.JSCDisabled;
+    if (!js_c_api_enabled) return error.JSCDisabled;
 
     const script = try createUtf8String(allocator, source);
     defer extern_fns.JSStringRelease(script);
@@ -99,7 +101,7 @@ pub fn evaluateUtf8Detailed(
 /// Bun's `--print`). Returns an empty string when JSC is not linked or the
 /// conversion fails so callers never have to special-case the disabled build.
 pub fn valueToUtf8(allocator: std.mem.Allocator, ctx: *JSContextRef, value: *JSValue) ![]u8 {
-    if (comptime !build_options.enable_jsc) {
+    if (comptime !js_c_api_enabled) {
         return allocator.dupe(u8, "");
     }
 
@@ -119,7 +121,7 @@ pub fn valueToUtf8(allocator: std.mem.Allocator, ctx: *JSContextRef, value: *JSV
 }
 
 fn exceptionMessageUtf8(allocator: std.mem.Allocator, ctx: *JSContextRef, value: *JSValue) ![]u8 {
-    if (comptime !build_options.enable_jsc) {
+    if (comptime !js_c_api_enabled) {
         return allocator.dupe(u8, "JSC exception unavailable in default build");
     }
 

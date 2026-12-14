@@ -1,6 +1,7 @@
 //! Public-C adapter for Home's existing CommonMark/GFM HTML renderer.
 const std = @import("std");
-const md = @import("tool_markdown_parser");
+const _tool_md_mod = @import("tool_markdown_parser");
+const md = if (@hasDecl(_tool_md_mod, "tool_markdown_parser")) _tool_md_mod.tool_markdown_parser else _tool_md_mod;
 const callback = @import("callback.zig");
 const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
