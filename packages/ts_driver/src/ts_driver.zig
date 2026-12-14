@@ -9129,6 +9129,46 @@ test "driver: skipLibCheck suppresses computed key grammar and keeps index metad
     try T.expectEqual(ts_checker.types.Primitive.number_t, indexed.type_interner.objectStringIndex(object));
 }
 
+test "driver: declaration modifiers retain semantic grammar provenance" {
+    for ([_][]const u8{
+        "var value:number;",
+        "function call():void;",
+        "enum Choice{Only}",
+        "namespace Local{interface Value{}}",
+        "module \"owner\"{global{interface Payload{value:string}}}",
+    }) |source| {
+        const checked = try prepareSource(T.allocator, source, .{ .importer_path = "/global.d.ts", .no_emit = true });
+        defer {
+            checked.deinit();
+            T.allocator.destroy(checked);
+        }
+        try T.expectEqual(@as(usize, 1), checked.diagnostics.items.len);
+        try T.expectEqual(@as(u32, 1046), checked.diagnostics.items[0].code);
+        try T.expect(!checked.diagnostics.items[0].isSyntactic());
+        try T.expect(!checked.has_syntactic_parse_diagnostics);
+
+        const skipped = try compileSource(T.allocator, source, .{ .importer_path = "/global.d.ts", .skip_lib_check = true, .no_emit = true });
+        defer {
+            skipped.deinit();
+            T.allocator.destroy(skipped);
+        }
+        try T.expectEqual(@as(usize, 0), skipped.diagnostics.items.len);
+        try T.expect(skipped.checked_types_ready);
+    }
+    const broken = try prepareSource(T.allocator, "module \"owner\"{", .{ .importer_path = "/global.d.ts", .skip_lib_check = true, .no_emit = true });
+    defer {
+        broken.deinit();
+        T.allocator.destroy(broken);
+    }
+    try T.expect(broken.has_syntactic_parse_diagnostics);
+    var syntax_found = false;
+    for (broken.diagnostics.items) |diagnostic| {
+        if (diagnostic.code == 1005 and diagnostic.isSyntactic()) syntax_found = true;
+        try T.expect(diagnostic.code != 1046);
+    }
+    try T.expect(syntax_found);
+}
+
 test "driver: prepared diagnostics retain syntactic versus semantic grammar provenance" {
     const cases = [_]struct { source: []const u8, path: []const u8 = "/main.ts", is_js: bool = false, code: u32, syntactic: bool }{
         .{ .source = "export const missing;", .code = 1155, .syntactic = false },

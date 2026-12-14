@@ -11,6 +11,17 @@ case('global-consumer-shadow',{'global.d.ts':'interface Payload{value:string}','
 case('global-api-shadow',{'global.d.ts':'interface Payload{value:string}','api.d.ts':'declare module "api"{interface Payload{value:number}export function take(value:Payload):void;}'},'import {take} from "api";take({value:1});',[])
 case('global-augmentation-negative',{'global.d.ts':'export {};declare global{interface Payload{value:string}}','api.d.ts':api},'import {take} from "api";take(1);',[2345])
 case('global-nested-augmentation-negative',{'global.d.ts':'declare module "owner"{global{interface Payload{value:string}}}','api.d.ts':api},'import {take} from "api";take(1);',[2345])
+case('global-nested-augmentation-positive',{'global.d.ts':'declare module "owner"{global{interface Payload{value:string}}}','api.d.ts':api},'import {take} from "api";take({value:"ok"});',[])
+for context, path, declaration, contributes_global in [
+    ('ordinary-global-name', 'global.d.ts', 'declare module "owner"{namespace global{interface Payload{value:string}}}', False),
+    ('ordinary-parent', 'global.d.ts', 'declare namespace Owner{global{interface Payload{value:string}}}', False),
+    ('nested-module', 'global.d.ts', 'declare module "outer"{module "inner"{global{interface Payload{value:string}}}}', False),
+    ('implicit', 'global.d.ts', 'module "owner"{global{interface Payload{value:string}}}', True),
+    ('typescript-source', 'global.ts', 'declare module "owner"{global{interface Payload{value:string}}}', True),
+    ('external-module', 'global.d.ts', 'export {};declare module "owner"{global{interface Payload{value:string}}}', False),
+]:
+    for valid, argument in [(False, '1'), (True, '{value:"ok"}')]:
+        case('global-ambient-' + context + ('-positive' if valid else '-negative'), {path: declaration, 'api.d.ts': api}, 'import {take} from "api";take(' + argument + ');', [2345] if contributes_global and not valid else [])
 case('global-transitive-alias-negative',{'global.d.ts':'type Payload=Value;','value.d.ts':'interface Value{value:string}','api.d.ts':api},'import {take} from "api";take(1);',[2345])
 case('global-recursive-negative',{'first.d.ts':'interface Payload{value:string}','second.d.ts':'interface Payload{next?:Payload}','api.d.ts':api},'import {take} from "api";take({value:"ok",next:{value:1}});',[2322])
 case('global-external-type-is-not-global',{'private.d.ts':'export interface Payload{value:string}','api.d.ts':api},'import {take} from "api";take(1);',[])

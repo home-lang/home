@@ -976,9 +976,19 @@ pub const Program = struct {
         return index;
     }
 
-    fn boundScopeIsGlobalAugmentation(c: *const ts_driver.Compilation, scope: *const binder.Scope) bool {
-        if (scope.kind != .namespace or scope.parent != c.module.root) return false;
-        const node = scope.introducing_node;
+    pub fn boundScopeIsGlobalAugmentation(c: *const ts_driver.Compilation, scope: *const binder.Scope) bool {
+        if (scope.kind != .namespace or !namespaceDeclarationIsGlobalAugmentation(c, scope.introducing_node)) return false;
+        const parent = scope.parent orelse return false;
+        if (parent == c.module.root) return true;
+        // A script's root ambient module may directly contain a global
+        // augmentation. External module augmentations, ordinary namespaces,
+        // and deeper modules retain their scope.
+        if (boundSourceIsExternalModule(c) or parent.kind != .namespace or parent.parent != c.module.root) return false;
+        const namespace = hir_mod_ns.namespaceOf(&c.hir, parent.introducing_node);
+        return namespace.is_string_named and namespace.is_ambient;
+    }
+
+    fn namespaceDeclarationIsGlobalAugmentation(c: *const ts_driver.Compilation, node: hir_mod_ns.NodeId) bool {
         if (node == hir_mod_ns.none_node_id or c.hir.kindOf(node) != .namespace_decl) return false;
         const namespace = hir_mod_ns.namespaceOf(&c.hir, node);
         if (c.hir.kindOf(namespace.name) != .identifier) return false;
@@ -26392,6 +26402,59 @@ test "Program: imported heritage meaning survives an unprojectable member" {
             try expectCompilationHasDiagnosticCode(invalid_compilation, 2305);
             try expectCompilationHasDiagnosticCode(invalid_compilation, 2304);
             try expectCompilationHasDiagnosticCode(invalid_compilation, 2749);
+        }
+    }
+}
+
+test "Program: ambient module global augmentation retains direct lexical ownership" {
+    const forms = [_]struct { source: []const u8, path: []const u8 = "/global.d.ts", contributes_global: bool }{
+        .{ .source = "declare module \"owner\"{global{interface Payload{value:string}}}", .contributes_global = true },
+        .{ .source = "declare module \"owner\"{namespace global{interface Payload{value:string}}}", .contributes_global = false },
+        .{ .source = "declare namespace Owner{global{interface Payload{value:string}}}", .contributes_global = false },
+        .{ .source = "declare module \"outer\"{module \"inner\"{global{interface Payload{value:string}}}}", .contributes_global = false },
+        .{ .source = "module \"owner\"{global{interface Payload{value:string}}}", .contributes_global = true },
+        .{ .source = "declare module \"owner\"{global{interface Payload{value:string}}}", .path = "/global.ts", .contributes_global = true },
+        .{ .source = "export {};declare module \"owner\"{global{interface Payload{value:string}}}", .contributes_global = false },
+    };
+    const api_source = "declare module \"api\"{export function take(value:Payload):void;}";
+    const Mode = enum { serial, parallel, streaming };
+    for (forms) |form| {
+        for ([_]bool{ false, true }) |valid| {
+            for ([_]bool{ false, true }) |reverse| {
+                inline for (.{ Mode.serial, Mode.parallel, Mode.streaming }) |mode| {
+                    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+                    defer vfs.deinit();
+                    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+                    defer resolver.deinit();
+                    var checker_resolver = SourceExportResolver{ .resolver = &resolver, .arena = std.heap.ArenaAllocator.init(T.allocator) };
+                    defer checker_resolver.arena.deinit();
+                    var p = Program.init(T.allocator, &resolver);
+                    defer p.deinit();
+                    if (reverse) _ = try p.add("/api.d.ts", api_source);
+                    _ = try p.add(form.path, form.source);
+                    if (!reverse) _ = try p.add("/api.d.ts", api_source);
+                    const entry_source = if (valid) "import {take} from \"api\";take({value:\"ok\"});" else "import {take} from \"api\";take(1);";
+                    const app = try p.add("/main.ts", entry_source);
+                    var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .skip_lib_check = true, .external_resolver = .{ .ptr = &checker_resolver, .vtable = &SourceExportResolver.vtable } };
+                    ts_driver.applyTargetOption(&options, .esnext);
+                    const Sink = struct {
+                        fn callback(_: void, _: []const u8, _: []const ts_driver.Diagnostic) void {}
+                    };
+                    switch (mode) {
+                        .serial => try p.compileAll(options),
+                        .parallel => try p.compileAllParallel(options, 2),
+                        .streaming => try p.compileAllStreaming(options, {}, Sink.callback),
+                    }
+                    const c = p.fileById(app).compilation.?;
+                    const rejects = form.contributes_global and !valid;
+                    errdefer std.debug.print("global ownership: {s} mode={s} valid={any} reverse={any}\n", .{ form.source, @tagName(mode), valid, reverse });
+                    try T.expectEqual(@as(usize, if (rejects) 1 else 0), c.diagnostics.items.len);
+                    if (rejects) {
+                        try T.expectEqual(@as(u32, 2345), c.diagnostics.items[0].code);
+                        try T.expectEqual(@as(u32, @intCast(std.mem.indexOfScalar(u8, entry_source, '1').?)), c.diagnostics.items[0].pos);
+                    }
+                }
+            }
         }
     }
 }

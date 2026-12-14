@@ -263,13 +263,7 @@ pub const Builder = struct {
 
     fn globalScope(c: *const driver.Compilation, scope: *const binder.Scope) bool {
         if (scope == c.module.root) return !@import("ts_program.zig").Program.boundSourceIsExternalModule(c);
-        if (scope.kind != .namespace) return false;
-        const node = scope.introducing_node;
-        if (node == 0 or c.hir.kindOf(node) != .namespace_decl) return false;
-        const namespace = hir.namespaceOf(&c.hir, node);
-        if (namespace.name == 0 or c.hir.kindOf(namespace.name) != .identifier) return false;
-        return std.mem.eql(u8, c.interner.get(hir.identifierOf(&c.hir, namespace.name).name), "global") and
-            c.hir.spanOf(node).start == c.hir.spanOf(namespace.name).start;
+        return @import("ts_program.zig").Program.boundScopeIsGlobalAugmentation(c, scope);
     }
 
     fn globalFragments(self: *Builder, key: Key) []const Key {

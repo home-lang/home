@@ -106,6 +106,7 @@ pub fn diagnosticIsSyntacticParseError(diagnostic: Diagnostic) bool {
         1036,
         1042,
         1044,
+        1046,
         1048,
         1049,
         // ECMA-262 PropertySetParameterList is FormalParameter: defaults are
