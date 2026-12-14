@@ -2377,6 +2377,9 @@ pub fn build(b: *std.Build) void {
             .strip = strip_home_tsc,
         }),
     });
+    // Deep recursive generic libraries (e.g. Zod 4.x) exceed macOS's 8 MiB
+    // default main-thread stack in recursive relation/substitution paths (#921).
+    home_tsc_exe.stack_size = 32 * 1024 * 1024;
     for (tsc_main_imports) |imp| home_tsc_exe.root_module.addImport(imp[0], imp[1]);
     // Dedicated step so the TS compiler can be built in isolation,
     // independent of the runtime exes (`home`/`database`/…) which may be

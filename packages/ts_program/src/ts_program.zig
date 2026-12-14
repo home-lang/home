@@ -5272,7 +5272,7 @@ pub const Program = struct {
         var spawned: usize = 0;
         for (threads, 0..) |*t, i| {
             _ = i;
-            t.* = std.Thread.spawn(.{}, Worker.run, .{ self, options, pending, globals, &cursor, &failures }) catch {
+            t.* = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{ self, options, pending, globals, &cursor, &failures }) catch {
                 // If we can't spawn more workers, do the rest serially.
                 Worker.run(self, options, pending, globals, &cursor, &failures);
                 break;

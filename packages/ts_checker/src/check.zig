@@ -4716,6 +4716,12 @@ const KeyofInferenceContext = struct {
     candidates: *std.ArrayListUnmanaged(KeyofInferenceCandidate),
 };
 
+const InferencePairKey = struct {
+    param: TypeId,
+    arg: TypeId,
+    subs_ptr: usize,
+};
+
 pub const Checker = struct {
     const JsDocDeclaredTypeParameterKey = struct { declaration: NodeId, name: hir_mod.StringId };
     gpa: std.mem.Allocator,
@@ -5882,9 +5888,12 @@ pub const Checker = struct {
     /// pattern metadata must keep the binder symbolic while true-branch uses
     /// still substitute to the captured type.
     infer_type_parameters: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
-    /// Active structural-inference pairs. Recursive generic aliases can
-    /// revisit the same pair without contributing a new candidate.
-    active_inference_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Active/visited structural-inference pairs within a top-level inference
+    /// pass. Prevents cyclic and DAG-expanding generic types (such as Zod's
+    /// recursive schema signatures) from revisiting the same `(param, arg)`
+    /// pair exponentially or diverging (#921).
+    active_inference_pairs: std.AutoHashMapUnmanaged(InferencePairKey, void) = .empty,
+    inference_depth: u16 = 0,
     /// The enclosing call owns these low-priority candidates. Recursive
     /// inference reaches nested arrays and object members, while this scope
     /// prevents an unrelated call's type parameters from receiving them.
@@ -58588,7 +58597,9 @@ pub const Checker = struct {
         declaration: ?NodeId,
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!void {
-        if (source == result) return;
+        if (source == result or self.substituted_interface_display_names.contains(result)) return;
+        if (self.instantiation_depth >= max_instantiation_depth or
+            self.instantiation_count >= max_instantiation_count) return;
         const local_declaration = if (declaration) |decl| if (self.nodeBelongsToCurrentHir(decl)) decl else null else null;
         const name = self.substituted_interface_display_names.get(source) orelse
             (if (local_declaration) |decl| self.declarationName(decl) else null) orelse return;
@@ -62866,6 +62877,7 @@ pub const Checker = struct {
     /// tsconfig section is present. Lightweight on purpose ÃÂ¢ÃÂÃÂ only the
     /// `paths` block is consumed downstream.
     fn virtualTsconfigSectionText(self: *Checker) ?[]const u8 {
+        if (!self.sourceHasVirtualFilenameSections()) return null;
         const src = self.source orelse return null;
         var lines = std.mem.splitScalar(u8, src, '\n');
         var in_section = false;
@@ -85297,6 +85309,8 @@ pub const Checker = struct {
     ) CheckError!?TypeId {
         _ = self.source orelse return null;
         const spec = self.string_interner.get(specifier);
+        if (!self.sourceHasVirtualFilenameSections() and
+            !(try self.relativeSpecifierTargetsCurrentSource(anchor, spec))) return null;
         const resolved = (try self.resolveVirtualModuleSpecifierPath(anchor, spec)) orelse return null;
         defer self.gpa.free(resolved);
         const root = self.rootBlockFor(anchor);
@@ -85382,6 +85396,8 @@ pub const Checker = struct {
     ) CheckError!?TypeId {
         _ = self.source orelse return null;
         const spec = self.string_interner.get(specifier);
+        if (!self.sourceHasVirtualFilenameSections() and
+            !(try self.relativeSpecifierTargetsCurrentSource(anchor, spec))) return null;
         const resolved = (try self.resolveVirtualModuleSpecifierPath(anchor, spec)) orelse return null;
         defer self.gpa.free(resolved);
         const root = self.rootBlockFor(anchor);
@@ -142346,7 +142362,8 @@ pub const Checker = struct {
         arg_types: []const TypeId,
         sig: TypeId,
     ) CheckError!void {
-        const param_ts = self.interner.signatureParams(sig);
+        const param_ts = try self.gpa.dupe(TypeId, self.interner.signatureParams(sig));
+        defer self.gpa.free(param_ts);
         const n = @min(args.len, @min(arg_types.len, param_ts.len));
         var no_substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer no_substitutions.deinit(self.gpa);
@@ -142406,7 +142423,8 @@ pub const Checker = struct {
         try self.applyInferredConditionalConstraintsFromCallArgs(self.interner.signatureParams(sig), arg_types, &subs);
         try self.applyInferredConditionalConstraintsToSubs(sig, &subs);
 
-        const param_ts = self.interner.signatureParams(sig);
+        const param_ts = try self.gpa.dupe(TypeId, self.interner.signatureParams(sig));
+        defer self.gpa.free(param_ts);
         var arg_i: usize = 0;
         while (arg_i < args.len and arg_i < arg_types.len) : (arg_i += 1) {
             const fixed_pos = self.fixedParamPositionBeforeArg(args, arg_types, arg_i);
@@ -145203,7 +145221,8 @@ pub const Checker = struct {
         subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) !void {
         if (!self.interner.isSignature(sig)) return;
-        const param_ts = self.interner.signatureParams(sig);
+        const param_ts = try self.gpa.dupe(TypeId, self.interner.signatureParams(sig));
+        defer self.gpa.free(param_ts);
         const n = @min(param_ts.len, arg_types.len);
         for (0..n) |i| {
             const param_t = param_ts[i];
@@ -174537,26 +174556,40 @@ pub const Checker = struct {
         const pool = &self.interner.pool;
         if (param_t >= pool.typeCount()) return;
         if (arg_t >= pool.typeCount()) return;
+        if (!self.containsFreeTypeParameter(param_t)) return;
         const reduced_arg_t = try self.reduceNeverIntersectionsForAssignability(arg_t);
         if (reduced_arg_t != arg_t) return try self.inferFromPair(param_t, reduced_arg_t, subs);
         const p_flags = pool.flagsOf(param_t);
         const p_payload = pool.payloadOf(param_t);
         const a_flags = pool.flagsOf(arg_t);
-        if (arg_t == types.Primitive.any and self.containsFreeTypeParameter(param_t)) {
+        if (arg_t == types.Primitive.any) {
             var visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
             defer visited.deinit(self.gpa);
             try self.collectFreeTypeParamDiagnosticFallbacks(param_t, false, subs, &visited);
             return;
         }
+        const is_root = self.inference_depth == 0;
+        defer if (is_root) self.active_inference_pairs.clearRetainingCapacity();
+        const is_compound = !self.interner.isDirectTypeParameter(param_t);
+        if (is_compound) {
+            if (self.inference_depth >= 24) return;
+            const pair_key: InferencePairKey = .{
+                .param = param_t,
+                .arg = arg_t,
+                .subs_ptr = @intFromPtr(subs),
+            };
+            const pair_entry = try self.active_inference_pairs.getOrPut(self.gpa, pair_key);
+            if (pair_entry.found_existing) return;
+            self.inference_depth += 1;
+        }
+        defer if (is_compound) {
+            self.inference_depth -= 1;
+        };
         if (try self.inferFromSameGenericInstantiation(param_t, arg_t, subs)) return;
         // Program declaration edges retain their generic identity instead of
         // eagerly flattening nested fields. Inference must inspect the
         // instantiated body when it cannot match the same origin directly.
         if (p_flags.is_instantiation or a_flags.is_instantiation) {
-            const pair_key = (@as(u64, param_t) << 32) | @as(u64, arg_t);
-            const entry = try self.active_inference_pairs.getOrPut(self.gpa, pair_key);
-            if (entry.found_existing) return;
-            defer _ = self.active_inference_pairs.remove(pair_key);
             const parameter = try self.resolveGenericType(param_t);
             const argument = try self.resolveGenericType(arg_t);
             if (parameter != param_t or argument != arg_t)
@@ -174965,10 +174998,6 @@ pub const Checker = struct {
         const param_name = (try self.genericInstanceBaseName(param_t)) orelse return false;
         const arg_name = (try self.genericInstanceBaseName(arg_t)) orelse return false;
         if (param_name != arg_name) return false;
-        const pair_key = (@as(u64, param_t) << 32) | @as(u64, arg_t);
-        const pair_entry = try self.active_inference_pairs.getOrPut(self.gpa, pair_key);
-        if (pair_entry.found_existing) return true;
-        defer _ = self.active_inference_pairs.remove(pair_key);
         for (param_args, arg_args) |param_arg, arg_arg| {
             if (!self.containsFreeTypeParameter(param_arg)) continue;
             try self.inferFromPair(param_arg, arg_arg, subs);
@@ -179478,8 +179507,14 @@ pub const Checker = struct {
         const defer_before = self.instantiation_defer_events;
         const result = try self.propagateProgramContextualOrigins(t, try self.substituteTypeUncached(t, subs), subs);
         if (self.ordered_overload_types.get(t)) |own| {
-            const substituted_own = if (own == t) result else try self.substituteType(own, subs);
-            try self.ordered_overload_types.put(self.gpa, result, substituted_own);
+            if (!self.subst_active.contains(t) and self.instantiation_depth < max_instantiation_depth) {
+                try self.subst_active.put(self.gpa, t, self.subst_binder_scopes.items.len);
+                defer _ = self.subst_active.remove(t);
+                self.instantiation_depth += 1;
+                defer self.instantiation_depth -= 1;
+                const substituted_own = if (own == t) result else try self.substituteType(own, subs);
+                try self.ordered_overload_types.put(self.gpa, result, substituted_own);
+            }
         }
         if (memo_eligible and self.instantiation_defer_events == defer_before) {
             self.subst_memo.put(self.gpa, t, result) catch {};
@@ -179584,6 +179619,21 @@ pub const Checker = struct {
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!TypeId {
         const first = self.program_contextual_type_origins.get(source) orelse return result;
+        if (self.instantiation_depth >= max_instantiation_depth or
+            self.instantiation_count >= max_instantiation_count)
+        {
+            self.type_instantiation_overflow = true;
+            self.instantiation_defer_events +%= 1;
+            return result;
+        }
+        if (self.subst_active.contains(source)) {
+            self.instantiation_defer_events +%= 1;
+            return result;
+        }
+        try self.subst_active.put(self.gpa, source, self.subst_binder_scopes.items.len);
+        defer _ = self.subst_active.remove(source);
+        self.instantiation_depth += 1;
+        defer self.instantiation_depth -= 1;
         var substituted: std.ArrayListUnmanaged(TypeId) = .empty;
         defer substituted.deinit(self.gpa);
         var any_changed = false;
@@ -180298,6 +180348,15 @@ pub const Checker = struct {
                             defer member_subs.deinit(self.gpa);
                             try self.copyInferSubs(subs, &member_subs);
                             try member_subs.put(self.gpa, c.check_type, member);
+                            const saved_subs = self.subst_memo_subs;
+                            const saved_memo = self.subst_memo;
+                            self.subst_memo_subs = &member_subs;
+                            self.subst_memo = .empty;
+                            defer {
+                                self.subst_memo.deinit(self.gpa);
+                                self.subst_memo = saved_memo;
+                                self.subst_memo_subs = saved_subs;
+                            }
                             const member_ext = try self.substituteType(c.extends_type, &member_subs);
                             const member_tt = try self.substituteType(c.true_branch, &member_subs);
                             const member_ff = try self.substituteType(c.false_branch, &member_subs);

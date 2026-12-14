@@ -167,6 +167,7 @@ pub const Query = struct {
     index_arena: std.heap.ArenaAllocator,
     indexes: std.AutoHashMapUnmanaged(IndexKey, *const SourceIndex) = .empty,
     ambient_indexed: std.AutoHashMapUnmanaged(*const driver.Compilation, void) = .empty,
+    ambient_indexed_count: usize = 0,
     ambient_modules: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(ScopedOwner)) = .empty,
     pending: std.ArrayListUnmanaged(State) = .empty,
     visited: std.HashMapUnmanaged(State, void, StateContext, 80) = .empty,
@@ -241,12 +242,23 @@ pub const Query = struct {
     }
 
     fn indexAmbientModules(self: *Query) !void {
+        if (self.ambient_indexed_count == self.ordered_files.items.len) return;
         const arena = self.index_arena.allocator();
-        for (self.ordered_files.items) |path| {
-            if (!self.sourceAllowed(path)) continue;
+        while (self.ambient_indexed_count < self.ordered_files.items.len) {
+            const path = self.ordered_files.items[self.ambient_indexed_count];
+            if (!self.sourceAllowed(path)) {
+                self.ambient_indexed_count += 1;
+                continue;
+            }
             const c = self.files.get(path).?.compilation;
-            if (self.ambient_indexed.contains(c)) continue;
-            if (c.hir.kindOf(c.root) != .block_stmt) continue;
+            if (self.ambient_indexed.contains(c)) {
+                self.ambient_indexed_count += 1;
+                continue;
+            }
+            if (c.hir.kindOf(c.root) != .block_stmt) {
+                self.ambient_indexed_count += 1;
+                continue;
+            }
             const body = hir.blockStmts(&c.hir, c.root);
             const external = program.Program.boundSourceIsExternalModule(c);
             if (!external) for (body) |node| {
@@ -271,6 +283,7 @@ pub const Query = struct {
                 if (!present) try modules.value_ptr.append(arena, .{ .path = path, .node = node });
             };
             try self.ambient_indexed.put(self.gpa, c, {});
+            self.ambient_indexed_count += 1;
         }
     }
 

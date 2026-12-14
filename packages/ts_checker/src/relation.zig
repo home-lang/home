@@ -36,6 +36,12 @@ pub const Interner = interner.Interner;
 /// staying well under the native stack budget; mirrors the spirit of
 /// tsc's `recursiveTypeRelatedTo` stack-depth==100 overflow cutoff.
 pub const max_relate_depth: u32 = 200;
+/// Maximum structural recursion depth for `isIdenticalTo` (#921).
+/// Recursive generic types (such as Zod 4 schema interfaces) can allocate fresh
+/// `TypeId`s via `resolveRelationSurface` / `substituteTpDeep` at every level,
+/// defeating `identity_active` unless identity also enforces a depth & nesting
+/// cutoff matching `isAssignableTo`.
+pub const max_identity_depth: u32 = 64;
 
 pub const Relation = enum(u8) {
     identity,
@@ -407,6 +413,9 @@ pub const Engine = struct {
     relation_stack_depth_overflowed: bool = false,
     source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
     target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
+    identity_depth: u32 = 0,
+    identity_source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
+    identity_target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, ti: *Interner) !Engine {
         return .{
@@ -584,6 +593,8 @@ pub const Engine = struct {
         self.upper_object_targets.deinit(self.gpa);
         self.source_stack.deinit(self.gpa);
         self.target_stack.deinit(self.gpa);
+        self.identity_source_stack.deinit(self.gpa);
+        self.identity_target_stack.deinit(self.gpa);
     }
 
     fn pool(self: *const Engine) *const Pool {
@@ -593,11 +604,12 @@ pub const Engine = struct {
     /// True if `a` and `b` are structurally identical.
     pub fn isIdenticalTo(self: *Engine, a: TypeId, b: TypeId) anyerror!bool {
         if (a == b) return true; // interner identity short-circuit
-        const left = try self.resolveRelationSurface(a);
-        const right = try self.resolveRelationSurface(b);
-        if (left != a or right != b) return self.isIdenticalTo(left, right);
-        const key = (@as(u64, a) << 32) | @as(u64, b);
-        if (self.identity_active.contains(key)) {
+        const raw_key = (@as(u64, a) << 32) | @as(u64, b);
+        if (self.identity_active.contains(raw_key)) {
+            self.identity_cycle_events +%= 1;
+            return true;
+        }
+        if (self.identity_depth >= max_identity_depth or self.isDeeplyNestedIdentityPair(a, b)) {
             self.identity_cycle_events +%= 1;
             return true;
         }
@@ -606,10 +618,27 @@ pub const Engine = struct {
             .no => return false,
             .pending, .miss => {},
         }
+        self.identity_depth += 1;
+        defer self.identity_depth -= 1;
+        const left = try self.resolveRelationSurface(a);
+        const right = try self.resolveRelationSurface(b);
+        if (left != a or right != b) {
+            try self.identity_active.put(self.gpa, raw_key, {});
+            defer _ = self.identity_active.remove(raw_key);
+            try self.identity_source_stack.append(self.gpa, a);
+            defer _ = self.identity_source_stack.pop();
+            try self.identity_target_stack.append(self.gpa, b);
+            defer _ = self.identity_target_stack.pop();
+            return self.isIdenticalTo(left, right);
+        }
         const outermost = self.identity_active.count() == 0;
         const cycles_before = self.identity_cycle_events;
-        try self.identity_active.put(self.gpa, key, {});
-        defer _ = self.identity_active.remove(key);
+        try self.identity_active.put(self.gpa, raw_key, {});
+        defer _ = self.identity_active.remove(raw_key);
+        try self.identity_source_stack.append(self.gpa, a);
+        defer _ = self.identity_source_stack.pop();
+        try self.identity_target_stack.append(self.gpa, b);
+        defer _ = self.identity_target_stack.pop();
         const result = try self.computeIdentity(a, b);
         // A nested success may depend on an active ancestor that subsequently
         // fails. Publish cycle-dependent successes only after the enclosing
@@ -770,9 +799,17 @@ pub const Engine = struct {
     /// the *fundamental* rules; conformance hardening lands in Phase 6.
     pub fn isAssignableTo(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
         if (source == target) return true;
+        if (self.relate_depth >= max_relate_depth) {
+            self.relation_stack_depth_overflowed = true;
+            return true;
+        }
         const left = try self.resolveRelationSurface(source);
         const right = try self.resolveRelationSurface(target);
-        if (left != source or right != target) return self.isAssignableTo(left, right);
+        if (left != source or right != target) {
+            self.relate_depth += 1;
+            defer self.relate_depth -= 1;
+            return self.isAssignableTo(left, right);
+        }
 
         // `any` is assignable to any type and any type is assignable
         // to `any` (per tsc; this is the source of most "TS doesn't
@@ -1051,6 +1088,11 @@ pub const Engine = struct {
     fn isDeeplyNestedPair(self: *Engine, source: TypeId, target: TypeId) bool {
         return self.isDeeplyNestedType(source, self.source_stack.items, 3) and
             self.isDeeplyNestedType(target, self.target_stack.items, 3);
+    }
+
+    fn isDeeplyNestedIdentityPair(self: *Engine, a: TypeId, b: TypeId) bool {
+        return self.isDeeplyNestedType(a, self.identity_source_stack.items, 3) and
+            self.isDeeplyNestedType(b, self.identity_target_stack.items, 3);
     }
 
     fn isDeeplyNestedType(self: *Engine, t: TypeId, stack: []const TypeId, max_depth: usize) bool {
@@ -5351,4 +5393,45 @@ test "Engine: recursive union indexer aliases short-circuit through union identi
     const tgt_alias = try buildGeneratedRecursiveUnionIndexerChain(&ti, Primitive.string_t, 702, 6);
 
     try T.expect(try e.isAssignableTo(src_alias, tgt_alias));
+}
+
+test "Engine: over-deep identity comparison unwinds via depth guard without overflow" {
+    var ti = try Interner.init(T.allocator);
+    defer ti.deinit();
+    var e = try Engine.init(T.allocator, &ti);
+    defer e.deinit();
+    var sint = try string_interner.Interner.init(T.allocator);
+    defer sint.deinit();
+    e.setStringInterner(&sint);
+    const x = try sint.intern("x");
+    const tag = try sint.intern("tag");
+
+    const deep = max_identity_depth + 40;
+    const lhs = try buildNestedChain(&ti, x, Primitive.number_t, deep, tag);
+    const rhs = try buildNestedChain(&ti, x, Primitive.string_t, deep, tag);
+    try T.expect(try e.isIdenticalTo(lhs, rhs));
+}
+
+test "Engine: same-origin generated recursive chains short-circuit in identity comparison" {
+    var ti = try Interner.init(T.allocator);
+    defer ti.deinit();
+    var e = try Engine.init(T.allocator, &ti);
+    defer e.deinit();
+    var sint = try string_interner.Interner.init(T.allocator);
+    defer sint.deinit();
+    e.setStringInterner(&sint);
+
+    const names = [_]types.StringId{
+        try sint.intern("x"),
+        try sint.intern("y"),
+        try sint.intern("z"),
+        try sint.intern("a"),
+        try sint.intern("b"),
+        try sint.intern("c"),
+    };
+    const origin: u32 = 4243;
+    const lhs = try buildGeneratedNestedRecordLikeChain(&ti, &names, Primitive.number_t, origin);
+    const rhs = try buildGeneratedNestedRecordLikeChain(&ti, &names, Primitive.string_t, origin);
+
+    try T.expect(try e.isIdenticalTo(lhs, rhs));
 }
