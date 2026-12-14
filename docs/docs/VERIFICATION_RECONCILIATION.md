@@ -1,3 +1,8 @@
+---
+title: Pinned Corpus Verification Reconciliation Ledger
+description: Authoritative reconciliation contracts and SHA-256 immutability ledger for pinned Bun and Node.js compatibility corpus contradictions.
+---
+
 # Pinned Corpus Verification Reconciliation Ledger
 
 This document records the authoritative reconciliation contract for pinned upstream Bun/Node.js corpus assertions that contradict either each other, implemented Home capabilities, or moving external network fixtures.
