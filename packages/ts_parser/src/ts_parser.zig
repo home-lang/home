@@ -4959,7 +4959,9 @@ pub const Parser = struct {
         var recovered_missing_name_arrow = false;
         if (self.peek().kind == .identifier or self.peek().kind.isContextualKeyword()) {
             const name_tok = self.advance();
-            try self.reportInvalidStrictName(name_tok);
+            // Ambient function declarations describe a callable; unlike an
+            // ambient variable, their name is exempt from strict binding checks.
+            if (!self.isAmbientContextAt(start.span.start)) try self.reportInvalidStrictName(name_tok);
             const yield_target_reserved = !(is_generator and
                 require_name and
                 self.generator_depth == 0 and

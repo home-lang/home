@@ -32,6 +32,7 @@ const interner = @import("interner.zig");
 const relation = @import("relation.zig");
 const lower = @import("lower.zig");
 const lib = @import("lib.zig");
+const LibrarySelection = @import("library_selection.zig").Selection;
 const unicode_case = @import("unicode_case.zig");
 const source_markers_mod = @import("source_markers.zig");
 const string_literal_text = @import("string_literal.zig");
@@ -698,10 +699,13 @@ pub const ProgramClassSchema = @import("program_schema.zig");
 
 const ProgramDeclarationContext = struct {
     pub fn hash(_: ProgramDeclarationContext, key: *const ProgramClassSchema.Declaration) u64 {
-        return std.hash.Wyhash.hash(@as(u64, key.position) * 2 + @intFromBool(key.value_side), key.path);
+        const mode = @as(u64, @intFromBool(key.value_side)) * 4 +
+            @as(u64, @intFromBool(key.contextual_only)) * 2 + @intFromBool(key.contextual_projection);
+        return std.hash.Wyhash.hash(@as(u64, key.position) * 8 + mode, key.path);
     }
     pub fn eql(_: ProgramDeclarationContext, a: *const ProgramClassSchema.Declaration, b: *const ProgramClassSchema.Declaration) bool {
-        return a.value_side == b.value_side and a.position == b.position and std.mem.eql(u8, a.path, b.path);
+        return a.value_side == b.value_side and a.contextual_only == b.contextual_only and
+            a.contextual_projection == b.contextual_projection and a.position == b.position and std.mem.eql(u8, a.path, b.path);
     }
 };
 
@@ -789,6 +793,15 @@ pub const ProgramExportedValue = struct {
     /// losslessly. Keep its declaration for contextual member projection,
     /// but never publish the approximate whole value as an ordinary type.
     projection_only: bool = false,
+};
+
+pub const ProgramGlobalTypeDeclaration = struct {
+    qualified_name: []const u8,
+    declaration: *const ProgramClassSchema.Declaration,
+    origins: []const Origin = &.{},
+    cross_file_merge: bool = false,
+
+    pub const Origin = struct { path: []const u8, position: u32 };
 };
 
 pub const ProgramExportedType = struct {
@@ -3662,6 +3675,8 @@ pub const StrictFlags = struct {
     /// `strictBindCallApply` (also implied by `strict`). Selects the
     /// stricter global CallableFunction and NewableFunction types.
     strict_bind_call_apply: bool = false,
+    /// Select undefined instead of any for the compiler intrinsic iterator return.
+    strict_builtin_iterator_return: bool = false,
     /// `strictNullChecks` (also implied by `strict`). When false,
     /// `null` and `undefined` flow to every type except `never`.
     strict_null_checks: bool = false,
@@ -4046,6 +4061,7 @@ const SourceFacts = struct {
     no_implicit_this_disabled: ?bool = null,
     legacy_decorators: ?bool = null,
     no_lib_true_directive: ?bool = null,
+    library_selection: ?LibrarySelection = null,
     contains_import_meta: ?bool = null,
     use_define_for_class_fields_true: ?bool = null,
     jsx_syntax: ?bool = null,
@@ -4601,6 +4617,59 @@ pub const CheckedTypes = struct {
     const owned_slices = .{ "generic_fns", "generic_signature_params", "signature_nullish_array_defaults", "signature_param_names", "signature_param_nodes", "signature_param_name_occurrences", "pattern_index_signatures", "symbolic_tuple_layouts" };
     const nested_containers = .{ "overloads", "class_constructor_overload_sigs", "overload_decls", "class_private_members", "class_protected_members", "class_static_private_members", "class_static_protected_members", "class_instance_member_names", "class_static_member_names", "class_abstract_members", "class_abstract_members_order", "class_abstract_property_origins", "class_property_members", "class_accessor_members", "class_getter_members", "class_static_getter_members", "class_method_members", "class_private_method_members", "class_static_private_method_members", "class_private_set_only_accessors", "class_static_private_set_only_accessors" };
 
+    /// Relocated signatures use this pool's TypeIds. Retain their semantic
+    /// metadata independently of the temporary source-owner transfer. Foreign
+    /// declaration node handles are not part of the relation contract.
+    pub fn adoptSignatureMetadata(self: *CheckedTypes, gpa: std.mem.Allocator, source: *const CheckedTypes) error{OutOfMemory}!void {
+        var additions: CheckedTypes = .{};
+        defer additions.deinit(gpa);
+        inline for (.{ "rest_signatures", "signature_min_args", "signature_predicates" }) |field| {
+            var entries = @field(source, field).iterator();
+            while (entries.next()) |entry| {
+                if (@field(self, field).contains(entry.key_ptr.*)) continue;
+                var value = entry.value_ptr.*;
+                if (comptime std.mem.eql(u8, field, "signature_predicates")) value.target_node = hir_mod.none_node_id;
+                try @field(additions, field).put(gpa, entry.key_ptr.*, value);
+            }
+        }
+        var generics = source.generic_signature_params.iterator();
+        while (generics.next()) |entry| {
+            if (self.generic_signature_params.contains(entry.key_ptr.*)) continue;
+            const copy = try gpa.dupe(TypeId, entry.value_ptr.*);
+            errdefer gpa.free(copy);
+            try additions.generic_signature_params.put(gpa, entry.key_ptr.*, copy);
+        }
+        // Reserve every destination before publishing any metadata rows.
+        inline for (.{ "rest_signatures", "signature_min_args", "signature_predicates", "generic_signature_params" }) |field| {
+            try @field(self, field).ensureUnusedCapacity(gpa, @field(additions, field).count());
+        }
+        inline for (.{ "rest_signatures", "signature_min_args", "signature_predicates", "generic_signature_params" }) |field| {
+            var entries = @field(additions, field).iterator();
+            while (entries.next()) |entry| @field(self, field).putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        // Ownership of these allocated leaves moved to the receiver.
+        additions.generic_signature_params.clearRetainingCapacity();
+    }
+
+    /// Retain a relation-created callable in the same checked-source owner.
+    /// Prepare all allocations before replacing any row or owned parameter list.
+    pub fn retainSignatureMetadata(self: *CheckedTypes, gpa: std.mem.Allocator, signature: TypeId, semantics: relation.Engine.SignatureSemantics) error{OutOfMemory}!void {
+        const parameters = if (semantics.type_parameters.len != 0) try gpa.dupe(TypeId, semantics.type_parameters) else null;
+        errdefer if (parameters) |owned| gpa.free(owned);
+        if (semantics.has_rest_parameter and !self.rest_signatures.contains(signature)) try self.rest_signatures.ensureUnusedCapacity(gpa, 1);
+        if (semantics.minimum_arguments != null and !self.signature_min_args.contains(signature)) try self.signature_min_args.ensureUnusedCapacity(gpa, 1);
+        if (semantics.predicate != null and !self.signature_predicates.contains(signature)) try self.signature_predicates.ensureUnusedCapacity(gpa, 1);
+        if (parameters != null and !self.generic_signature_params.contains(signature)) try self.generic_signature_params.ensureUnusedCapacity(gpa, 1);
+        if (semantics.has_rest_parameter) self.rest_signatures.putAssumeCapacity(signature, {}) else _ = self.rest_signatures.remove(signature);
+        if (semantics.minimum_arguments) |minimum| self.signature_min_args.putAssumeCapacity(signature, minimum) else _ = self.signature_min_args.remove(signature);
+        if (semantics.predicate) |predicate| {
+            self.signature_predicates.putAssumeCapacity(signature, .{ .param_index = predicate.param_index, .target_type = predicate.target_type, .is_asserts = predicate.is_asserts });
+        } else _ = self.signature_predicates.remove(signature);
+        const previous = self.generic_signature_params.get(signature);
+        if (parameters) |owned| self.generic_signature_params.putAssumeCapacity(signature, owned) else _ = self.generic_signature_params.remove(signature);
+        if (previous) |owned| gpa.free(owned);
+    }
+
     pub fn deinit(self: *CheckedTypes, gpa: std.mem.Allocator) void {
         inline for (owned_slices ++ borrowed_slices) |name| {
             var values = @field(self, name).valueIterator();
@@ -4648,6 +4717,7 @@ const KeyofInferenceContext = struct {
 };
 
 pub const Checker = struct {
+    const JsDocDeclaredTypeParameterKey = struct { declaration: NodeId, name: hir_mod.StringId };
     gpa: std.mem.Allocator,
     hir: *Hir,
     interner: *interner.Interner,
@@ -5209,6 +5279,9 @@ pub const Checker = struct {
     /// Stable declaration identity for mapped key parameters. Structural
     /// interning would collapse unrelated `[K in ...]` declarations.
     mapped_type_params: std.AutoHashMapUnmanaged(NodeId, TypeId) = .empty,
+    /// JSDoc parameters belong to their declaration, independent of the
+    /// temporary scopes used to inspect constructor fields and prototypes.
+    jsdoc_declared_type_parameters: std.AutoHashMapUnmanaged(JsDocDeclaredTypeParameterKey, TypeId) = .empty,
     /// Function/class/function-type constraints are lowered after a first
     /// pass installs fresh placeholder type parameters. Forward constraints
     /// retain those placeholder ids, so remember the corresponding finalized
@@ -5654,7 +5727,8 @@ pub const Checker = struct {
     /// Named class/interface bodies bind their own polymorphic `this`.
     /// A containing receiver substitutes only their explicit type arguments.
     polymorphic_this_boundaries: std.AutoHashMapUnmanaged(TypeId, void),
-    /// Generic declaration receivers remain instantiable in method defaults.
+    /// Generic receiver binders and their owned instantiation references.
+    /// These remain rebindable in inherited members and method defaults.
     generic_polymorphic_this_types: std.AutoHashMapUnmanaged(TypeId, void),
     /// Declaration body to its owned receiver binder, relocated with the graph.
     declaration_this_types: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
@@ -5829,6 +5903,7 @@ pub const Checker = struct {
     source_facts: SourceFacts = .{},
     configured_libs: ?[]const []const u8 = null,
     configured_no_lib: bool = false,
+    resolved_library_selection: ?LibrarySelection = null,
     configured_target_lib_tier: ?u16 = null,
     /// Exact raw substring positions, shared by feature prefilters and
     /// directive parsers. Rebuilt whenever the attached source changes.
@@ -6131,10 +6206,10 @@ pub const Checker = struct {
     /// files. Borrowed from the driver/program while checking this file.
     program_exported_classes: []const ProgramExportedClass = &.{},
     program_generic_definitions: std.HashMapUnmanaged(*const ProgramClassSchema.Declaration, TypeId, ProgramDeclarationContext, 80) = .empty,
+    program_declaration_this_types: std.HashMapUnmanaged(*const ProgramClassSchema.Declaration, TypeId, ProgramDeclarationContext, 80) = .empty,
     program_contextual_declarations: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, *const ProgramClassSchema.Declaration) = .empty,
     program_contextual_declarations_active: std.AutoHashMapUnmanaged(*const ProgramClassSchema.Declaration, void) = .empty,
     program_contextual_types: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
-    program_contextual_function_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
     program_contextual_type_origins: std.AutoHashMapUnmanaged(TypeId, *const ProgramContextualTypeOrigin) = .empty,
     /// Member reads whose value type is `any` but whose receiver has a
     /// contextual-only Program projection for that member. The projection is
@@ -6216,6 +6291,7 @@ pub const Checker = struct {
     program_exported_values: []const ProgramExportedValue = &.{},
     program_has_ambient_const_enum_routes: bool = false,
     program_exported_types: []const ProgramExportedType = &.{},
+    program_global_type_declarations: []const ProgramGlobalTypeDeclaration = &.{},
     program_ambient_modules: []const ProgramAmbientModule = &.{},
     synthetic_program_class_origins: std.AutoHashMapUnmanaged(TypeId, hir_mod.StringId) = .empty,
     /// Program-level exported interfaces declared inside ambient external
@@ -6461,11 +6537,18 @@ pub const Checker = struct {
     pub fn setConfiguredLibraries(self: *Checker, libs: ?[]const []const u8, no_lib: bool) void {
         self.configured_libs = libs;
         self.configured_no_lib = no_lib;
+        self.source_facts.library_selection = null;
         self.source_facts.lib_directive_excludes_dom_element = null;
     }
 
     pub fn setConfiguredTargetLibTier(self: *Checker, tier: u16) void {
         self.configured_target_lib_tier = tier;
+        self.source_facts.library_selection = null;
+    }
+
+    pub fn setResolvedLibrarySelection(self: *Checker, selection: ?LibrarySelection) void {
+        self.resolved_library_selection = selection;
+        self.source_facts.library_selection = null;
     }
 
     /// Opt into emitting `.suggestion`-category implicit-any
@@ -6521,6 +6604,7 @@ pub const Checker = struct {
         self.clearFunctionLocalNames();
         self.clearSingleNamedFunctionDecls();
         self.clearEvolvingAnyBlockCursors();
+        self.jsdoc_declared_type_parameters.clearRetainingCapacity();
         self.clearProgramGenericInstances();
         self.program_schema_support.clearRetainingCapacity();
         self.program_module_namespace_types.clearRetainingCapacity();
@@ -6950,6 +7034,12 @@ pub const Checker = struct {
         self.program_exported_types = values;
     }
 
+    /// Borrow exact declarations for this check only. The owning Program
+    /// retains the graph until checking and all worker joins finish.
+    pub fn setProgramGlobalTypeDeclarations(self: *Checker, values: []const ProgramGlobalTypeDeclaration) void {
+        self.program_global_type_declarations = values;
+    }
+
     pub fn setProgramAmbientModules(self: *Checker, modules: []const ProgramAmbientModule) void {
         self.program_ambient_modules = modules;
     }
@@ -7028,10 +7118,10 @@ pub const Checker = struct {
         self.program_import_resolutions.deinit(self.gpa);
         self.clearProgramGenericInstances();
         self.program_generic_definitions.deinit(self.gpa);
+        self.program_declaration_this_types.deinit(self.gpa);
         self.program_contextual_declarations.deinit(self.gpa);
         self.program_contextual_declarations_active.deinit(self.gpa);
         self.program_contextual_types.deinit(self.gpa);
-        self.program_contextual_function_nodes.deinit(self.gpa);
         self.program_contextual_type_origins.deinit(self.gpa);
         self.program_contextual_member_projections.deinit(self.gpa);
         self.program_expression_parameters.deinit(self.gpa);
@@ -7216,6 +7306,7 @@ pub const Checker = struct {
         self.reported_mapped_property_cycles.deinit(self.gpa);
         self.pending_instantiated_mapped_cycles.deinit(self.gpa);
         self.mapped_type_params.deinit(self.gpa);
+        self.jsdoc_declared_type_parameters.deinit(self.gpa);
         self.type_parameter_placeholder_targets.deinit(self.gpa);
         self.recursive_interface_targets.deinit(self.gpa);
         self.alias_lower_in_progress.deinit(self.gpa);
@@ -7452,6 +7543,9 @@ pub const Checker = struct {
         self.engine.signature_metadata = .{
             .context = destination,
             .predicate = checkedSignaturePredicateForEngine,
+            .minimum_arguments = checkedSignatureMinimumArgumentsForEngine,
+            .type_parameters = checkedSignatureTypeParametersForEngine,
+            .retain_transformed = checkedRetainSignatureMetadataForEngine,
             .callback_parameter_eligible = checkedSignatureCallbackParameterEligibleForEngine,
         };
         self.engine.setRestSignatures(&destination.rest_signatures);
@@ -7477,6 +7571,8 @@ pub const Checker = struct {
         self.engine.signature_metadata = .{
             .context = self,
             .predicate = signaturePredicateForEngine,
+            .minimum_arguments = signatureMinimumArgumentsForEngine,
+            .type_parameters = signatureTypeParametersForEngine,
             .callback_parameter_eligible = signatureCallbackParameterEligibleForEngine,
         };
         self.engine.type_substitution = .{ .context = self, .substitute = substituteTypeForEngine };
@@ -13462,13 +13558,47 @@ pub const Checker = struct {
         node: NodeId,
         path: *std.ArrayListUnmanaged(hir_mod.StringId),
     ) CheckError!void {
+        try self.collectNamespaceQualifiedPathWithin(node, hir_mod.none_node_id, path);
+    }
+
+    // A namespace spelling is not an owner identity. External-module and
+    // block-local namespaces do not merge with a global of the same name.
+    // A declare-global boundary contributes no segment to the global path.
+    fn collectGlobalNamespaceQualifiedPath(
+        self: *Checker,
+        node: NodeId,
+        path: *std.ArrayListUnmanaged(hir_mod.StringId),
+    ) CheckError!bool {
+        var outermost = hir_mod.none_node_id;
+        var cur = node;
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            if (self.hir.kindOf(cur) != .namespace_decl) continue;
+            if (self.namespaceIsDeclareGlobalAugmentation(cur)) {
+                try self.collectNamespaceQualifiedPathWithin(node, cur, path);
+                return true;
+            }
+            if (self.namespaceNameComesFromStringLiteral(cur)) return false;
+            outermost = cur;
+        }
+        if (outermost == hir_mod.none_node_id or self.rootHasTopLevelExternalModuleMarker(node) or
+            self.enumLocalMergeScopeNode(outermost) != null) return false;
+        try self.collectNamespaceQualifiedPath(node, path);
+        return true;
+    }
+
+    fn collectNamespaceQualifiedPathWithin(
+        self: *Checker,
+        node: NodeId,
+        boundary: NodeId,
+        path: *std.ArrayListUnmanaged(hir_mod.StringId),
+    ) CheckError!void {
         // Walk up the parent chain collecting every enclosing
         // namespace_decl (innermost-first), then append in
         // outermost-first order so the resulting path reads top-down.
         var stack: std.ArrayListUnmanaged(NodeId) = .empty;
         defer stack.deinit(self.gpa);
         var cur = node;
-        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+        while (cur != hir_mod.none_node_id and cur != boundary) : (cur = self.hir.parentOf(cur)) {
             if (self.hir.kindOf(cur) == .namespace_decl) {
                 try stack.append(self.gpa, cur);
             }
@@ -13553,8 +13683,7 @@ pub const Checker = struct {
         // is NOT ambient ÃÂ¢ÃÂÃÂ TS2391 should still fire there. Mirrors
         // parserFunctionDeclaration7 (fires) vs. parserFunctionDeclaration8
         // (suppressed by the parent `declare`).
-        const ns_declare = self.declarationSourceHasLeadingDeclare(node) or
-            self.virtualSectionIsDeclarationFile(node) or
+        const ns_declare = self.namespaceHasAmbientContext(node) or
             self.namespaceNameIsStringLiteral(ns.name) or
             self.hasAmbientModuleDeclarationAncestor(node);
         if (ns_declare) {
@@ -14025,7 +14154,7 @@ pub const Checker = struct {
     fn checkGlobalAugmentationDiagnostics(self: *Checker, node: NodeId) CheckError!void {
         if (!self.namespaceNameIs(node, "global")) return;
         const ns = hir_mod.namespaceOf(self.hir, node);
-        if (!self.globalAugmentationIsAmbient(node)) {
+        if (!self.namespaceHasAmbientContext(node)) {
             try self.report(ns.name, TsCodes.global_augmentation_needs_declare, "Augmentations for the global scope should have 'declare' modifier unless they appear in already ambient context.");
         }
         if (!self.rootHasTopLevelExternalModuleMarker(node) and
@@ -14045,7 +14174,7 @@ pub const Checker = struct {
         }
     }
 
-    fn globalAugmentationIsAmbient(self: *Checker, node: NodeId) bool {
+    fn namespaceHasAmbientContext(self: *Checker, node: NodeId) bool {
         if (self.virtualSectionIsDeclarationFile(node)) return true;
         if (self.declarationSourceHasLeadingDeclare(node)) return true;
         const ns = hir_mod.namespaceOf(self.hir, node);
@@ -14266,7 +14395,12 @@ pub const Checker = struct {
     }
 
     fn namespaceIsDeclareGlobalAugmentation(self: *Checker, node: NodeId) bool {
-        return self.namespaceNameIs(node, "global") and
+        if (!self.namespaceNameIs(node, "global")) return false;
+        const namespace = hir_mod.namespaceOf(self.hir, node);
+        // The global-augmentation grammar starts at its name. An ordinary
+        // namespace named global starts at the namespace/module keyword.
+        // Match Program's bound-scope identity, including declaration files.
+        return self.hir.spanOf(node).start == self.hir.spanOf(namespace.name).start and
             (self.declarationSourceHasLeadingDeclare(node) or self.virtualSectionIsDeclarationFile(node));
     }
 
@@ -20256,7 +20390,7 @@ pub const Checker = struct {
         try self.checkJsDocOverloadImplicitAnyReturns(node);
         const contextual_return = if (f.return_type == hir_mod.none_node_id and
             self.fnBodyHasReturnValueSyntax(f.body))
-            self.contextualReturnTypeForFunctionKind(node, f.flags.is_async)
+            try self.contextualReturnTypeForFunctionKind(node, f.flags.is_async)
         else
             null;
         if (contextual_return) |ret_t| try self.refineSignatureReturn(node, ret_t);
@@ -20270,9 +20404,6 @@ pub const Checker = struct {
         try self.checkArgumentsCollisionWithRestParameter(node);
         try self.checkAsyncReturnTypeIsPromise(node);
         try self.walkFnBody(node, jsdoc_declared_return);
-        if (self.program_contextual_function_nodes.contains(node)) {
-            self.deduplicateDiagnosticsWithin(node);
-        }
         try self.checkGeneratorReturnProtocolCompatibility(node);
         try self.checkFunctionOverloadCompatibilityAfterBody(node);
         try self.checkFnReturnPathExits(node);
@@ -21626,7 +21757,7 @@ pub const Checker = struct {
             const param_t = self.lowererLowerWithTypeParams(pp.type_annotation) catch continue;
             try self.recordDependentBindings(pp.name, param_t);
         }
-        if (self.contextualTargetTypeForFunction(node)) |target_t| {
+        if (try self.contextualTargetTypeForFunction(node)) |target_t| {
             if (self.firstSignatureType(target_t)) |target_sig| {
                 try self.recordContextualRestTupleDependentParameters(node, target_sig);
                 const explicit_this = for (fn_params) |parameter| {
@@ -21754,9 +21885,10 @@ pub const Checker = struct {
                 const candidate_sig = if (try self.functionContextReturnDiagnosticOwnedByOuterExpression(node))
                     null
                 else
-                    self.contextualReturnSignatureForFunction(node);
+                    try self.contextualReturnSignatureForFunction(node);
                 contextual_sig = if (candidate_sig) |sig|
-                    if (!f.flags.is_async or self.typeContainsPromisePayload(self.interner.signatureReturn(sig) orelse types.Primitive.none))
+                    if ((!f.flags.is_async or self.typeContainsPromisePayload(self.interner.signatureReturn(sig) orelse types.Primitive.none)) and
+                        try self.functionExpressionParametersAssignableToTarget(self.hir.typeOf(node), sig))
                         sig
                     else
                         null
@@ -21834,6 +21966,12 @@ pub const Checker = struct {
                     // The failed assertion is the primary diagnostic.
                 } else if (!object_literal_assignable and
                     !(try self.literalExpressionAssignableToTarget(f.body, declared)) and
+                    // A returned callable owns its body return diagnostics
+                    // once its parameters fit the contextual signature, just
+                    // like a callable assigned directly to a variable.
+                    !(self.isContextualFunctionExpressionLike(f.body) and
+                        (try self.functionExpressionReturnMismatchSignature(f.body, declared)) != null and
+                        self.functionReturnMismatchAlreadyReported(f.body)) and
                     !(try self.checkerAssignableTo(body_expr_t, declared)))
                 {
                     if (!try self.tryReportObjectLiteralReturnMismatch(f.body, body_expr_t, declared, .{ .owner = node, .expression_source = true })) {
@@ -21869,7 +22007,7 @@ pub const Checker = struct {
         // return type by unioning every return statement's value
         // type. No returns -> `void_t`, except contextual targets
         // that admit `undefined` infer `undefined` like tsc.
-        const contextual_return_t = self.contextualReturnTypeForFunctionKind(node, f.flags.is_async);
+        const contextual_return_t = try self.contextualReturnTypeForFunctionKind(node, f.flags.is_async);
         const has_return_value_body = self.fnBodyHasReturnValueSyntax(f.body);
         const has_contextual_return_value_body = contextual_return_t != null and has_return_value_body;
         if (f.flags.is_async and
@@ -26623,7 +26761,10 @@ pub const Checker = struct {
     }
 
     fn isGlobalSymbolConstructorVarDecl(self: *Checker, node: NodeId) bool {
-        if (self.hir.kindOf(node) != .var_decl) return false;
+        if (self.hir.kindOf(node) != .var_decl or !self.nodeIsTopLevelOfSourceFile(node)) return false;
+        if (self.sourceFileSectionIsModule(node)) return false;
+        if (!self.effectiveLibrarySelection().contains("es2015.symbol")) return false;
+        if (self.resolved_library_selection != null and !self.programGlobalValueDeclaredAs("Symbol", "SymbolConstructor")) return false;
         if (self.nodeHasAncestorKind(node, .namespace_decl)) return false;
         const v = hir_mod.varDeclOf(self.hir, node);
         if (v.name == hir_mod.none_node_id or self.hir.kindOf(v.name) != .identifier) return false;
@@ -32646,43 +32787,37 @@ pub const Checker = struct {
         if (f.name != hir_mod.none_node_id) self.hir.setType(f.name, new_sig);
     }
 
-    fn contextualTargetTypeForFunction(self: *Checker, fn_node: NodeId) ?TypeId {
+    fn contextualTargetTypeForFunction(self: *Checker, fn_node: NodeId) CheckError!?TypeId {
         const parent = self.hir.parentOf(fn_node);
         if (parent == hir_mod.none_node_id) return null;
         var target_t: TypeId = types.Primitive.none;
         switch (self.hir.kindOf(parent)) {
             .arrow_fn => {
                 if (hir_mod.fnDeclOf(self.hir, parent).body != fn_node) return null;
-                if (self.program_contextual_function_nodes.contains(parent)) {
-                    self.program_contextual_function_nodes.put(self.gpa, fn_node, {}) catch {};
-                }
-                const contextual_t = self.declaredOrContextualReturnTypeForFunction(parent) orelse return null;
+                const contextual_t = try self.declaredOrContextualReturnTypeForFunction(parent) orelse return null;
                 return if (self.typeIsBuiltinFunctionObject(contextual_t)) null else contextual_t;
             },
             .binary_op => {
                 const b = hir_mod.binopOf(self.hir, parent);
                 if (b.op != .comma or b.rhs != fn_node) return null;
-                const contextual_t = self.contextualTargetTypeForExpression(parent) orelse return null;
+                const contextual_t = try self.contextualTargetTypeForExpression(parent) orelse return null;
                 return if (self.typeIsBuiltinFunctionObject(contextual_t)) null else contextual_t;
             },
             .conditional => {
                 const conditional = hir_mod.conditionalOf(self.hir, parent);
                 if (conditional.then_branch != fn_node and conditional.else_branch != fn_node) return null;
-                const contextual_t = self.contextualTargetTypeForExpression(parent) orelse return null;
+                const contextual_t = try self.contextualTargetTypeForExpression(parent) orelse return null;
                 return if (self.typeIsBuiltinFunctionObject(contextual_t)) null else contextual_t;
             },
             .return_stmt => {
                 const ret = hir_mod.returnOf(self.hir, parent);
                 if (ret.value != fn_node) return null;
                 const outer = self.enclosingFunctionLike(parent) orelse return null;
-                if (self.program_contextual_function_nodes.contains(outer)) {
-                    self.program_contextual_function_nodes.put(self.gpa, fn_node, {}) catch {};
-                }
-                const contextual_t = self.declaredOrContextualReturnTypeForFunction(outer) orelse return null;
+                const contextual_t = try self.declaredOrContextualReturnTypeForFunction(outer) orelse return null;
                 return if (self.typeIsBuiltinFunctionObject(contextual_t)) null else contextual_t;
             },
             .array_literal => {
-                const contextual_t = (self.contextualArrayLiteralFunctionElementTarget(fn_node, parent) catch null) orelse return null;
+                const contextual_t = (try self.contextualArrayLiteralFunctionElementTarget(fn_node, parent)) orelse return null;
                 return if (self.typeIsBuiltinFunctionObject(contextual_t)) null else contextual_t;
             },
             .var_decl, .let_decl, .const_decl => {
@@ -32690,9 +32825,8 @@ pub const Checker = struct {
                 if (v.init != fn_node) return null;
                 target_t = self.hir.typeOf(parent);
                 if (v.type_annotation != hir_mod.none_node_id) {
-                    if (self.programContextualExportedType(v.type_annotation) catch null) |program_target| {
+                    if (try self.programContextualExportedType(v.type_annotation)) |program_target| {
                         target_t = program_target;
-                        self.program_contextual_function_nodes.put(self.gpa, fn_node, {}) catch {};
                     }
                 }
             },
@@ -32707,9 +32841,9 @@ pub const Checker = struct {
                     self.hir.kindOf(a.target) == .member_access)
                 {
                     const target_member = hir_mod.memberOf(self.hir, a.target);
-                    if (self.moduleInterfaceAugmentationPrototypeMember(target_member.object, target_member.name, fn_node) catch null) |augmented_t| {
+                    if (try self.moduleInterfaceAugmentationPrototypeMember(target_member.object, target_member.name, fn_node)) |augmented_t| {
                         target_t = augmented_t;
-                    } else if (self.contextualMemberAssignmentSignatureFromCallTypeArgument(a.target) catch null) |projected_sig| {
+                    } else if (try self.contextualMemberAssignmentSignatureFromCallTypeArgument(a.target)) |projected_sig| {
                         // A callback parameter supplied by a generic call can
                         // carry a more precise nested member contract than
                         // the provisional expression type on the assignment
@@ -32733,14 +32867,14 @@ pub const Checker = struct {
                 // direct-IIFE parameters are independently inferred from the
                 // call arguments by `iifeParameterTypeFromCallArgument`.
                 if (c.callee == fn_node and self.hir.kindOf(parent) == .call_expr) {
-                    const return_t = self.contextualTargetTypeForExpression(parent) orelse return null;
+                    const return_t = try self.contextualTargetTypeForExpression(parent) orelse return null;
                     if (return_t == types.Primitive.none or
                         return_t == types.Primitive.any or
                         return_t == types.Primitive.unknown)
                     {
                         return null;
                     }
-                    return self.interner.internSignature(&.{}, return_t, false) catch null;
+                    return try self.interner.internSignature(&.{}, return_t, false);
                 }
                 const args = hir_mod.callArgs(self.hir, parent);
                 var arg_index: ?usize = null;
@@ -32754,14 +32888,14 @@ pub const Checker = struct {
                 var callee_t = self.hir.typeOf(c.callee);
                 if (callee_t == types.Primitive.none) {
                     if (self.resolving_function_signatures.contains(c.callee)) return null;
-                    callee_t = self.checkExpression(c.callee) catch types.Primitive.none;
+                    callee_t = try self.checkExpression(c.callee);
                 }
                 if (callee_t == types.Primitive.none or callee_t >= self.interner.pool.typeCount()) return null;
                 if (self.callUsesNonArrayReceiverForArrayCallback(c.callee)) return null;
-                if (self.contextualSignatureForCall(parent, callee_t, args) catch null) |sig| {
-                    target_t = (self.contextualCallArgumentType(sig, c.callee, args, idx) catch null) orelse return null;
+                if (try self.contextualSignatureForCall(parent, callee_t, args)) |sig| {
+                    target_t = (try self.contextualCallArgumentType(sig, c.callee, args, idx)) orelse return null;
                 } else {
-                    target_t = (self.contextualForwardFunctionArgumentType(parent, c.callee, args, idx) catch null) orelse return null;
+                    target_t = (try self.contextualForwardFunctionArgumentType(parent, c.callee, args, idx)) orelse return null;
                 }
             },
             else => return null,
@@ -32778,7 +32912,7 @@ pub const Checker = struct {
                 .object_property => {
                     const property = hir_mod.objectPropertyOf(self.hir, parent);
                     if (property.value != child) return false;
-                    return self.contextualObjectUnionOwnsMemberReturnDiagnostic(parent);
+                    return try self.contextualObjectUnionOwnsMemberReturnDiagnostic(parent);
                 },
                 .conditional => {
                     const conditional = hir_mod.conditionalOf(self.hir, parent);
@@ -32788,6 +32922,13 @@ pub const Checker = struct {
                 .binary_op => {
                     const binary = hir_mod.binopOf(self.hir, parent);
                     if (binary.op != .comma or binary.rhs != child) return false;
+                },
+                .arrow_fn, .fn_expr => {
+                    // A returned callback contributes inference evidence to
+                    // the same outer expression. Its contextual return may
+                    // still contain an unfixed call parameter.
+                    const outer = hir_mod.fnDeclOf(self.hir, parent);
+                    if (outer.body != child or outer.return_type != hir_mod.none_node_id) return false;
                 },
                 .call_expr, .new_expr => {
                     for (hir_mod.callArgs(self.hir, parent)) |argument| {
@@ -32801,7 +32942,7 @@ pub const Checker = struct {
                                 self.hir.kindOf(function.body) == .block_stmt) return true;
                             // A union callback target is checked as a complete
                             // argument, retaining the callback's inferred return.
-                            if (self.contextualTargetTypeForExpression(child)) |target_t| {
+                            if (try self.contextualTargetTypeForExpression(child)) |target_t| {
                                 if (try self.contextualTargetIsUnion(target_t)) return true;
                                 if (self.typeIsOrIntersectsDeferredConditional(target_t)) return true;
                             }
@@ -32818,20 +32959,20 @@ pub const Checker = struct {
         return false;
     }
 
-    fn contextualObjectUnionOwnsMemberReturnDiagnostic(self: *Checker, property_node: NodeId) bool {
+    fn contextualObjectUnionOwnsMemberReturnDiagnostic(self: *Checker, property_node: NodeId) CheckError!bool {
         const property = hir_mod.objectPropertyOf(self.hir, property_node);
         if (property.is_computed) return false;
         const name = self.propertyNameFromKeyNode(property.key) orelse return false;
         const object_node = self.hir.parentOf(property_node);
         if (object_node == hir_mod.none_node_id or self.hir.kindOf(object_node) != .object_literal) return false;
-        const target_t = self.contextualTargetTypeForExpression(object_node) orelse return false;
+        const target_t = try self.contextualTargetTypeForExpression(object_node) orelse return false;
         if (target_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(target_t).is_union) return false;
 
         var first_return = types.Primitive.none;
         var saw_signature = false;
         for (0..self.interner.unionMembers(target_t).len) |borrow_index_0| {
             const member = self.interner.unionMembers(target_t)[borrow_index_0];
-            const member_t = (self.contextualObjectLiteralMemberTarget(member, name) catch null) orelse continue;
+            const member_t = (try self.contextualObjectLiteralMemberTarget(member, name)) orelse continue;
             const signature = self.firstSignatureType(member_t) orelse continue;
             const return_t = self.interner.signatureReturn(signature) orelse types.Primitive.any;
             if (saw_signature and return_t != first_return) return true;
@@ -32890,7 +33031,7 @@ pub const Checker = struct {
         return false;
     }
 
-    fn contextualTargetTypeForExpression(self: *Checker, expr_node: NodeId) ?TypeId {
+    fn contextualTargetTypeForExpression(self: *Checker, expr_node: NodeId) CheckError!?TypeId {
         const parent = self.hir.parentOf(expr_node);
         if (parent == hir_mod.none_node_id) return null;
         switch (self.hir.kindOf(parent)) {
@@ -32907,25 +33048,25 @@ pub const Checker = struct {
                 else
                     self.hir.typeOf(a.target);
                 if (target_t == types.Primitive.none or target_t == types.Primitive.any or target_t == types.Primitive.unknown) {
-                    return (self.programContextualProjectedExpressionType(a.target, 0) catch null) orelse target_t;
+                    return (try self.programContextualProjectedExpressionType(a.target, 0)) orelse target_t;
                 }
                 return target_t;
             },
             .binary_op => {
                 const b = hir_mod.binopOf(self.hir, parent);
                 if (b.op != .comma or b.rhs != expr_node) return null;
-                return self.contextualTargetTypeForExpression(parent);
+                return try self.contextualTargetTypeForExpression(parent);
             },
             .return_stmt => {
                 const ret = hir_mod.returnOf(self.hir, parent);
                 if (ret.value != expr_node) return null;
                 const outer = self.enclosingFunctionLike(parent) orelse return null;
-                return self.declaredOrContextualReturnTypeForFunction(outer);
+                return try self.declaredOrContextualReturnTypeForFunction(outer);
             },
             .fn_decl, .fn_expr, .arrow_fn => {
                 const function = hir_mod.fnDeclOf(self.hir, parent);
                 if (function.body != expr_node) return null;
-                return self.declaredOrContextualReturnTypeForFunction(parent);
+                return try self.declaredOrContextualReturnTypeForFunction(parent);
             },
             .call_expr, .new_expr => {
                 const c = hir_mod.callOf(self.hir, parent);
@@ -32941,13 +33082,13 @@ pub const Checker = struct {
                 var callee_t = self.hir.typeOf(c.callee);
                 if (callee_t == types.Primitive.none) {
                     if (self.resolving_function_signatures.contains(c.callee)) return null;
-                    callee_t = self.checkExpression(c.callee) catch types.Primitive.none;
+                    callee_t = try self.checkExpression(c.callee);
                 }
                 if (callee_t == types.Primitive.none or callee_t >= self.interner.pool.typeCount()) return null;
-                if (self.contextualSignatureForCall(parent, callee_t, args) catch null) |sig| {
-                    return self.contextualCallArgumentType(sig, c.callee, args, idx) catch null;
+                if (try self.contextualSignatureForCall(parent, callee_t, args)) |sig| {
+                    return try self.contextualCallArgumentType(sig, c.callee, args, idx);
                 }
-                return self.contextualForwardFunctionArgumentType(parent, c.callee, args, idx) catch null;
+                return try self.contextualForwardFunctionArgumentType(parent, c.callee, args, idx);
             },
             .object_property => {
                 const property = hir_mod.objectPropertyOf(self.hir, parent);
@@ -32955,11 +33096,11 @@ pub const Checker = struct {
                 const object_node = self.hir.parentOf(parent);
                 if (object_node == hir_mod.none_node_id or self.hir.kindOf(object_node) != .object_literal) return null;
                 const name = self.propertyNameFromKeyNode(property.key) orelse return null;
-                const object_target = (self.jsDocSatisfiesTypeForExpression(object_node) catch null) orelse
-                    self.contextualTargetTypeForExpression(object_node) orelse
-                    return self.programContextualObjectLiteralMemberType(object_node, name) catch null;
-                if (self.contextualObjectLiteralMemberTarget(object_target, name) catch null) |member_t| return member_t;
-                return self.programContextualObjectLiteralMemberType(object_node, name) catch null;
+                const object_target = (try self.jsDocSatisfiesTypeForExpression(object_node)) orelse
+                    try self.contextualTargetTypeForExpression(object_node) orelse
+                    return try self.programContextualObjectLiteralMemberType(object_node, name);
+                if (try self.contextualObjectLiteralMemberTarget(object_target, name)) |member_t| return member_t;
+                return try self.programContextualObjectLiteralMemberType(object_node, name);
             },
             else => return null,
         }
@@ -33499,7 +33640,7 @@ pub const Checker = struct {
                         break :blk try self.instantiateSignatureWithExplicitTypeArgsUnchecked(call_node, sig, type_args, &used_explicit);
                     }
                     if (type_args.len == 0) {
-                        const target_t = self.contextualTargetTypeForExpression(call_node) orelse types.Primitive.none;
+                        const target_t = try self.contextualTargetTypeForExpression(call_node) orelse types.Primitive.none;
                         const raw_return = self.interner.signatureReturn(sig) orelse types.Primitive.none;
                         if (target_t != types.Primitive.none and target_t != types.Primitive.any and
                             target_t != types.Primitive.unknown and raw_return < self.interner.pool.typeCount() and
@@ -34208,7 +34349,7 @@ pub const Checker = struct {
                 return try self.contextualArrayElementType(target_t);
             },
             else => {
-                const target_t = self.contextualTargetTypeForExpression(array_node) orelse return null;
+                const target_t = try self.contextualTargetTypeForExpression(array_node) orelse return null;
                 const element_t = self.tupleElementType(target_t, idx);
                 if (element_t != types.Primitive.none) return element_t;
                 return try self.contextualArrayElementType(target_t);
@@ -34304,51 +34445,49 @@ pub const Checker = struct {
         return true;
     }
 
-    fn contextualReturnSignatureForFunction(self: *Checker, fn_node: NodeId) ?TypeId {
-        const target_t = self.contextualTargetTypeForFunction(fn_node) orelse return null;
+    fn contextualReturnSignatureForFunction(self: *Checker, fn_node: NodeId) CheckError!?TypeId {
+        const target_t = try self.contextualTargetTypeForFunction(fn_node) orelse return null;
         if (target_t >= self.interner.pool.typeCount()) return null;
-        const flags = self.interner.pool.flagsOf(target_t);
-        if (flags.is_signature) return target_t;
-        if (flags.is_union) {
-            var found_sig: TypeId = types.Primitive.none;
-            var found_ret: TypeId = types.Primitive.none;
-            for (self.interner.unionMembers(target_t)) |member| {
-                if (member >= self.interner.pool.typeCount()) continue;
-                if (!self.interner.pool.flagsOf(member).is_signature) continue;
-                const ret = self.interner.signatureReturn(member) orelse continue;
-                if (found_sig == types.Primitive.none) {
-                    found_sig = member;
-                    found_ret = ret;
-                } else if (found_ret != ret) {
-                    return null;
-                }
-            }
-            return if (found_sig == types.Primitive.none) null else found_sig;
+        if (self.interner.isSignature(target_t)) return target_t;
+        // Callable interfaces and aliases expose their signatures through the
+        // same resolver as calls. Contextual returns must keep that contract
+        // when the annotation is a deferred declaration reference.
+        var signatures: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer signatures.deinit(self.gpa);
+        try self.collectCallSignatures(target_t, &signatures);
+        var found_sig: ?TypeId = null;
+        var found_ret: TypeId = types.Primitive.none;
+        for (signatures.items) |signature| {
+            const ret = self.interner.signatureReturn(signature) orelse continue;
+            if (found_sig == null) {
+                found_sig = signature;
+                found_ret = ret;
+            } else if (found_ret != ret) return null;
         }
-        return null;
+        return found_sig;
     }
 
-    fn contextualReturnTypeForFunction(self: *Checker, fn_node: NodeId) ?TypeId {
+    fn contextualReturnTypeForFunction(self: *Checker, fn_node: NodeId) CheckError!?TypeId {
         if (self.pairedSetterContextualReturnType(fn_node)) |setter_t| return setter_t;
-        const sig = self.contextualReturnSignatureForFunction(fn_node) orelse return null;
+        const sig = try self.contextualReturnSignatureForFunction(fn_node) orelse return null;
         return self.interner.signatureReturn(sig);
     }
 
-    fn contextualReturnTypeForFunctionKind(self: *Checker, fn_node: NodeId, is_async: bool) ?TypeId {
-        const return_t = self.contextualReturnTypeForFunction(fn_node) orelse return null;
+    fn contextualReturnTypeForFunctionKind(self: *Checker, fn_node: NodeId, is_async: bool) CheckError!?TypeId {
+        const return_t = try self.contextualReturnTypeForFunction(fn_node) orelse return null;
         if (!is_async or self.typeContainsPromisePayload(return_t)) return return_t;
         return null;
     }
 
-    fn declaredOrContextualReturnTypeForFunction(self: *Checker, fn_node: NodeId) ?TypeId {
+    fn declaredOrContextualReturnTypeForFunction(self: *Checker, fn_node: NodeId) CheckError!?TypeId {
         const kind = self.hir.kindOf(fn_node);
         if (kind != .fn_decl and kind != .fn_expr and kind != .arrow_fn) return null;
         const function = hir_mod.fnDeclOf(self.hir, fn_node);
         if (function.return_type != hir_mod.none_node_id) {
-            const declared = self.lowerReturnTypeAnnotationWithCircularityGuard(fn_node, function.return_type) catch return null;
+            const declared = try self.lowerReturnTypeAnnotationWithCircularityGuard(fn_node, function.return_type);
             return if (function.flags.is_async) self.evalAwaited(declared) else declared;
         }
-        return self.contextualReturnTypeForFunctionKind(fn_node, function.flags.is_async);
+        return try self.contextualReturnTypeForFunctionKind(fn_node, function.flags.is_async);
     }
 
     fn typeContainsPromisePayload(self: *Checker, t: TypeId) bool {
@@ -34528,7 +34667,7 @@ pub const Checker = struct {
                     }
                     if (self.callHasDirectFunctionCallee(cur)) return false;
                     if (self.callCalleeRootHasInvalidContextualType(c.callee)) return false;
-                    const target_t = self.contextualTargetTypeForFunction(fn_node) orelse return false;
+                    const target_t = (try self.contextualTargetTypeForFunction(fn_node)) orelse return false;
                     return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                 },
                 .var_decl, .let_decl, .const_decl => {
@@ -34549,7 +34688,7 @@ pub const Checker = struct {
                         }
                         if (contextual_member_name) |member_name| {
                             if (self.hir.kindOf(prev) == .array_literal) {
-                                const element_t = self.contextualArrayElementType(target_t) catch return false;
+                                const element_t = try self.contextualArrayElementType(target_t);
                                 if (element_t != types.Primitive.none) {
                                     if ((try self.contextualObjectLiteralMemberTarget(element_t, member_name))) |member_t| {
                                         return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, member_t)) != null;
@@ -34579,13 +34718,13 @@ pub const Checker = struct {
                     const a = hir_mod.assignmentOf(self.hir, cur);
                     if (a.value != prev or a.target == hir_mod.none_node_id) return false;
                     if (self.sourceHasCheckJsDirective() and self.assignmentTargetIsPrototypeMember(a.target)) return false;
-                    const target_t = self.contextualTargetTypeForFunction(fn_node) orelse return false;
+                    const target_t = (try self.contextualTargetTypeForFunction(fn_node)) orelse return false;
                     return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                 },
-                .return_stmt => return self.returnedFunctionContextualParameterType(cur, fn_node, param_node) != null,
+                .return_stmt => return try self.returnedFunctionContextualParameterType(cur, fn_node, param_node) != null,
                 .arrow_fn => {
                     if (hir_mod.fnDeclOf(self.hir, cur).body != prev) return false;
-                    const target_t = self.contextualTargetTypeForFunction(fn_node) orelse return false;
+                    const target_t = (try self.contextualTargetTypeForFunction(fn_node)) orelse return false;
                     return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, target_t)) != null;
                 },
                 .object_property => {
@@ -34599,7 +34738,7 @@ pub const Checker = struct {
                 .as_expr, .type_assertion => {
                     const assertion = hir_mod.asExpressionOf(self.hir, cur);
                     if (assertion.type_node == hir_mod.none_node_id) return false;
-                    const asserted_t = self.lowererLowerWithTypeParams(assertion.type_node) catch return false;
+                    const asserted_t = try self.lowererLowerWithTypeParams(assertion.type_node);
                     if (self.typeIsAnyLike(asserted_t)) return false;
                     return (try self.contextualParameterTypeForFunctionParam(fn_node, param_node, asserted_t)) != null;
                 },
@@ -34670,8 +34809,8 @@ pub const Checker = struct {
         return false;
     }
 
-    fn functionHasContextualCallableType(self: *Checker, fn_node: NodeId) bool {
-        const target_t = self.contextualTargetTypeForFunction(fn_node) orelse return false;
+    fn functionHasContextualCallableType(self: *Checker, fn_node: NodeId) CheckError!bool {
+        const target_t = try self.contextualTargetTypeForFunction(fn_node) orelse return false;
         return self.firstSignatureType(target_t) != null;
     }
 
@@ -35121,7 +35260,7 @@ pub const Checker = struct {
         return_node: NodeId,
         returned_fn: NodeId,
         param_node: NodeId,
-    ) ?TypeId {
+    ) CheckError!?TypeId {
         if (self.hir.kindOf(return_node) != .return_stmt) return null;
         const ret = hir_mod.returnOf(self.hir, return_node);
         if (ret.value != returned_fn) return null;
@@ -35131,10 +35270,10 @@ pub const Checker = struct {
         const return_t: TypeId = if (self.interner.isSignature(outer_sig))
             self.interner.signatureReturn(outer_sig) orelse return null
         else if (f.return_type != hir_mod.none_node_id)
-            self.lowererLowerWithTypeParams(f.return_type) catch return null
+            try self.lowererLowerWithTypeParams(f.return_type)
         else
-            self.contextualReturnTypeForFunction(fn_node) orelse return null;
-        return self.contextualParameterTypeForFunctionParam(returned_fn, param_node, return_t) catch null;
+            (try self.contextualReturnTypeForFunction(fn_node)) orelse return null;
+        return try self.contextualParameterTypeForFunctionParam(returned_fn, param_node, return_t);
     }
 
     fn decoratorExpressionHasContextualType(self: *Checker, decorator_node: NodeId, expr_node: NodeId) bool {
@@ -36572,14 +36711,14 @@ pub const Checker = struct {
         }
     }
 
-    fn contextualNextTypeForYield(self: *Checker, yield_node: NodeId) ?TypeId {
+    fn contextualNextTypeForYield(self: *Checker, yield_node: NodeId) CheckError!?TypeId {
         const fn_node = self.enclosingFunctionLike(yield_node) orelse return null;
         const f = hir_mod.fnDeclOf(self.hir, fn_node);
         if (!f.flags.is_generator) return null;
         // Async generators are contextually typed by AsyncIterator /
         // AsyncGenerator directly, not by Promise<...> like ordinary async
         // functions, so use the unwrapped function return target here.
-        const contextual_return = self.contextualReturnTypeForFunction(fn_node) orelse return null;
+        const contextual_return = try self.contextualReturnTypeForFunction(fn_node) orelse return null;
         if (self.alias_display_names.get(contextual_return)) |display| {
             // Iterable<T> / AsyncIterable<T> describe only yielded values;
             // unlike Iterator/Generator, they have no declared caller-sent
@@ -36589,7 +36728,7 @@ pub const Checker = struct {
             if (std.mem.startsWith(u8, display, "AsyncIterable<")) return types.Primitive.any;
             if (std.mem.startsWith(u8, display, "Iterable<")) return null;
         }
-        const next_name = self.string_interner.intern("next") catch return null;
+        const next_name = self.string_interner.intern("next") catch return error.OutOfMemory;
         if (self.interner.objectMember(contextual_return, next_name) == null) return null;
         const info = self.generator_type_info.get(contextual_return) orelse return null;
         return info.next_type;
@@ -36640,7 +36779,7 @@ pub const Checker = struct {
                     // into `Generator<..., any>`.
                     const next_t = if (y.type_node == hir_mod.none_node_id)
                         if (self.typeIsAnyLike(self.hir.typeOf(node)))
-                            self.contextualNextTypeForYield(node) orelse types.Primitive.none
+                            try self.contextualNextTypeForYield(node) orelse types.Primitive.none
                         else
                             self.hir.typeOf(node)
                     else if (self.generator_type_info.get(expr_t)) |delegated|
@@ -36659,7 +36798,7 @@ pub const Checker = struct {
                 } else {
                     try yield_types.append(self.gpa, types.Primitive.undefined_t);
                     const next_t = if (self.typeIsAnyLike(self.hir.typeOf(node)))
-                        self.contextualNextTypeForYield(node) orelse types.Primitive.none
+                        try self.contextualNextTypeForYield(node) orelse types.Primitive.none
                     else
                         self.hir.typeOf(node);
                     if (next_t != types.Primitive.none) {
@@ -36807,7 +36946,7 @@ pub const Checker = struct {
             .yield_expr => {
                 const y = hir_mod.yieldExprOf(self.hir, node);
                 if (y.expr == hir_mod.none_node_id) {
-                    const contextual_t = self.contextualTargetTypeForExpression(node);
+                    const contextual_t = try self.contextualTargetTypeForExpression(node);
                     const parent = self.hir.parentOf(node);
                     const has_explicit_call_context = parent != hir_mod.none_node_id and
                         (self.hir.kindOf(parent) == .call_expr or self.hir.kindOf(parent) == .new_expr) and
@@ -37063,7 +37202,7 @@ pub const Checker = struct {
         const f = hir_mod.fnDeclOf(self.hir, fn_node);
         if (f.return_type != hir_mod.none_node_id) return;
         if (self.functionIsPrivateAmbientClassMember(fn_node)) return;
-        if (self.functionHasContextualReturnType(fn_node)) return;
+        if (try self.functionHasContextualReturnType(fn_node)) return;
         if (!self.functionReturnsOnlyImplicitAnyNullish(f.body)) return;
 
         // A getter uses the property-specific TS7033 ("its get accessor
@@ -37302,8 +37441,8 @@ pub const Checker = struct {
         return elements.len;
     }
 
-    fn functionHasContextualReturnType(self: *Checker, fn_node: NodeId) bool {
-        return self.contextualReturnTypeForFunction(fn_node) != null;
+    fn functionHasContextualReturnType(self: *Checker, fn_node: NodeId) CheckError!bool {
+        return try self.contextualReturnTypeForFunction(fn_node) != null;
     }
 
     fn functionBodyReturnsNullishTupleLiteral(self: *Checker, node: NodeId) bool {
@@ -39380,19 +39519,12 @@ pub const Checker = struct {
                 try self.lowerTypeParameterDefault(tpp.default)
             else
                 types.Primitive.none;
-            const tp_id = if (tpp.constraint == hir_mod.none_node_id and tpp.default == hir_mod.none_node_id)
-                (self.lookupNarrow(tpp.name) orelse self.hir.typeOf(tp))
-            else
-                self.interner.internFreshTypeParameterWithFlags(
-                    tpp.name,
-                    constraint,
-                    def,
-                    types.Variance.fromHirBits(tpp.variance),
-                    tpp.is_const,
-                ) catch return error.OutOfMemory;
-            if (placeholder != types.Primitive.none and placeholder != tp_id) {
-                try self.type_parameter_placeholder_targets.put(self.gpa, placeholder, tp_id);
-            }
+            // Recursive and forward constraints already refer to this binder.
+            // Complete its payload without introducing another identity.
+            const tp_id = placeholder;
+            const payload_index = self.interner.pool.payloadOf(tp_id);
+            self.interner.pool.type_parameter_payloads.items[payload_index].constraint = constraint;
+            self.interner.pool.type_parameter_payloads.items[payload_index].default = def;
             self.hir.setType(tp, tp_id);
             try self.type_parameter_decl_nodes.put(self.gpa, tp_id, tp);
             if (placeholder != types.Primitive.none and placeholder != tp_id) {
@@ -39589,7 +39721,7 @@ pub const Checker = struct {
             const returned_function_context_t: ?TypeId = if (!has_anno and !has_jsdoc_param_type and !is_this_param) blk: {
                 const parent = self.hir.parentOf(node);
                 if (parent == hir_mod.none_node_id or self.hir.kindOf(parent) != .return_stmt) break :blk null;
-                break :blk self.returnedFunctionContextualParameterType(parent, node, p);
+                break :blk try self.returnedFunctionContextualParameterType(parent, node, p);
             } else null;
             const contextual_param_t: ?TypeId = if (!has_anno and
                 !has_jsdoc_param_type and
@@ -39613,7 +39745,7 @@ pub const Checker = struct {
                         const satisfies_target = try self.jsDocSatisfiesTypeForExpression(object_node);
                         object_context_claimed = satisfies_target != null;
                         const object_target = satisfies_target orelse
-                            self.contextualTargetTypeForExpression(object_node) orelse break :blk null;
+                            try self.contextualTargetTypeForExpression(object_node) orelse break :blk null;
                         // An optional object-literal argument is contextually
                         // typed by `T | undefined`. Strip only the nullish
                         // wrapper; a real union still requires merged member
@@ -39635,7 +39767,7 @@ pub const Checker = struct {
                 const target_t = object_member_target orelse if (object_context_claimed)
                     break :blk null
                 else
-                    self.contextualTargetTypeForFunction(node) orelse break :blk null;
+                    try self.contextualTargetTypeForFunction(node) orelse break :blk null;
                 if (target_t >= self.interner.pool.typeCount()) break :blk null;
                 const parameter_t = (try self.contextualParameterTypeForFunctionParam(node, p, target_t)) orelse break :blk null;
                 // An unresolved return type does not prevent contextual typing
@@ -39647,7 +39779,7 @@ pub const Checker = struct {
             const contextual_default_param_t: ?TypeId = if (!has_anno and !has_jsdoc_param_type and !is_this_param and
                 pp.default_value != hir_mod.none_node_id)
             blk: {
-                const target_t = self.contextualTargetTypeForFunction(node) orelse break :blk null;
+                const target_t = (try self.contextualTargetTypeForFunction(node)) orelse break :blk null;
                 const context_t = (try self.contextualParameterTypeForFunctionParam(node, p, target_t)) orelse break :blk null;
                 if (self.typeIncludesUndefined(context_t)) {
                     const without_undefined = self.subtractType(context_t, types.Primitive.undefined_t) catch context_t;
@@ -39924,7 +40056,7 @@ pub const Checker = struct {
                 pp.default_value != hir_mod.none_node_id and
                 self.expressionContainsThis(pp.default_value);
             const rest_has_contextual_signature = pp.flags.is_rest and
-                self.functionHasContextualCallableType(node);
+                try self.functionHasContextualCallableType(node);
             const has_named_jsdoc_param = pp.name != hir_mod.none_node_id and
                 self.hir.kindOf(pp.name) == .identifier and
                 self.fnHasLeadingJsDocParam(
@@ -40462,6 +40594,7 @@ pub const Checker = struct {
                     try self.reportCannotFindNameOnce(type_node, r.name);
                     return;
                 }
+                if (try self.resolveUnqualifiedNamespaceTypeRef(type_node, r.name)) |_| return;
                 if (self.typeRefNameExists(r.name)) return;
                 if (self.visibleNonNamespaceTypeDeclarationExistsAt(type_node, r.name)) return;
                 if (std.mem.eql(u8, raw, "Null") or std.mem.eql(u8, raw, "Undefined")) {
@@ -41493,6 +41626,53 @@ pub const Checker = struct {
         return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '$';
     }
 
+    fn sourceLibrarySelection(self: *Checker, comptime marker: []const u8) ?LibrarySelection {
+        const text = self.source orelse return null;
+        const position = self.sourceMarkerPosition(marker) orelse return null;
+        const end = std.mem.indexOfScalarPos(u8, text, position, '\n') orelse text.len;
+        const colon = std.mem.indexOfScalarPos(u8, text, position, ':') orelse return .empty;
+        if (colon >= end) return .empty;
+        var selected: LibrarySelection = .empty;
+        var tokens = std.mem.tokenizeAny(u8, text[colon + 1 .. end], ", \t\r[]\"'");
+        while (tokens.next()) |name| {
+            if (std.ascii.eqlIgnoreCase(name, "es3")) {
+                _ = selected.includeOption("es5");
+            } else {
+                _ = selected.includeOption(LibrarySelection.compilerOptionName(name) orelse name);
+            }
+        }
+        return selected;
+    }
+
+    /// Configuration selects the compiler's intrinsic prototype surface.
+    /// Resolved library membership separately proves admitted global owners.
+    fn configuredLibrarySelection(self: *Checker) LibrarySelection {
+        var selected: LibrarySelection = .empty;
+        if (self.configured_no_lib or self.sourceHasNoLibTrueDirective()) return selected;
+        if (self.sourceLibrarySelection("@lib")) |source_selection| return source_selection;
+        if (self.configured_libs) |libs| {
+            for (libs) |name| _ = selected.includeOption(LibrarySelection.compilerOptionName(name) orelse name);
+        } else if (self.configured_target_lib_tier) |tier| {
+            selected = LibrarySelection.forTarget(tier) orelse .empty;
+        } else if (self.sourceLibrarySelection("@target")) |source_selection| {
+            selected = source_selection;
+        } else {
+            selected = LibrarySelection.forTarget(std.math.maxInt(u16)).?;
+        }
+        return selected;
+    }
+
+    fn effectiveLibrarySelection(self: *Checker) LibrarySelection {
+        if (self.source_facts.library_selection) |selected| return selected;
+        const selected = if (!self.configured_no_lib and !self.sourceHasNoLibTrueDirective() and
+            self.sourceMarkerPosition("@lib") == null and self.resolved_library_selection != null)
+            self.resolved_library_selection.?
+        else
+            self.configuredLibrarySelection();
+        self.source_facts.library_selection = selected;
+        return selected;
+    }
+
     fn sourceHasNoLibTrueDirective(self: *Checker) bool {
         if (self.source_facts.no_lib_true_directive) |cached| return cached;
         const src = self.source orelse return false;
@@ -41635,15 +41815,16 @@ pub const Checker = struct {
     }
 
     fn checkNoLibDynamicImportPromiseValue(self: *Checker, node: NodeId) CheckError!void {
-        const lacks_constructor = !self.effectiveLibraryProvidesConstructor("es2015.promise");
-        if ((self.sourceHasNoLibTrueDirective() or self.configured_no_lib) and !self.hasGlobalTypeDecl(node, "Promise")) {
+        const no_lib = self.configured_no_lib or self.sourceHasNoLibTrueDirective();
+        const has_type = self.hasGlobalTypeDeclaration(node, "Promise");
+        if (no_lib and !has_type) {
             try self.reportMissingGlobalTypeOnce(node, "Promise");
             try self.reportDynamicImportReturnsPromiseMissingType(node);
             return;
         }
-        if (self.hasGlobalValueDecl(node, "Promise")) return;
-        if (!lacks_constructor) return;
-        try self.reportMissingGlobalValueOnce(node, "Promise");
+        if (self.hasGlobalValueDeclaration(node, "Promise")) return;
+        if (self.resolved_library_selection == null and self.effectiveLibrarySelection().contains("es2015.promise")) return;
+        if (no_lib or self.resolved_library_selection != null) try self.reportMissingGlobalValueOnce(node, "Promise");
         try self.reportDynamicImportRequiresPromiseConstructor(node);
     }
 
@@ -41727,6 +41908,32 @@ pub const Checker = struct {
             if (std.mem.eql(u8, self.string_interner.get(id.name), name)) return true;
         }
         return false;
+    }
+
+    /// A filename alone does not prove an ambient value exists. Consult the
+    /// relocated Program bindings before treating an authored declaration as
+    /// an initialized global constructor.
+    fn programGlobalValueDeclaredAs(self: *const Checker, name: []const u8, type_name: []const u8) bool {
+        const id = self.string_interner.lookup(name) orelse return false;
+        const declared_id = self.string_interner.lookup(type_name) orelse return false;
+        for (self.program_global_value_types) |binding| {
+            if (binding.name == id and binding.declared_type_name == declared_id) return true;
+        }
+        return false;
+    }
+
+    fn hasGlobalTypeDeclaration(self: *Checker, anchor: NodeId, name: []const u8) bool {
+        if (!self.sourceFileSectionIsModule(anchor) and self.rootHasTopLevelGlobalTypeDecl(anchor, name)) return true;
+        for (self.program_global_type_names) |declared| if (std.mem.eql(u8, declared, name)) return true;
+        const id = self.string_interner.lookup(name) orelse return false;
+        return self.programGlobalType(id) != null;
+    }
+
+    fn hasGlobalValueDeclaration(self: *Checker, anchor: NodeId, name: []const u8) bool {
+        if (!self.sourceFileSectionIsModule(anchor) and self.rootHasTopLevelGlobalValueDecl(anchor, name)) return true;
+        for (self.program_global_var_names) |declared| if (std.mem.eql(u8, declared, name)) return true;
+        const id = self.string_interner.lookup(name) orelse return false;
+        return self.programGlobalValueType(id) != null;
     }
 
     fn rootValueDeclarationNameNode(self: *Checker, anchor: NodeId, name: hir_mod.StringId) ?NodeId {
@@ -44190,19 +44397,12 @@ pub const Checker = struct {
                 try self.lowerTypeParameterDefault(tpp.default)
             else
                 types.Primitive.none;
-            const tp_id = if (tpp.constraint == hir_mod.none_node_id and tpp.default == hir_mod.none_node_id)
-                (self.lookupNarrow(tpp.name) orelse self.hir.typeOf(tp))
-            else
-                self.interner.internFreshTypeParameterWithFlags(
-                    tpp.name,
-                    constraint,
-                    def,
-                    types.Variance.fromHirBits(tpp.variance),
-                    tpp.is_const,
-                ) catch return error.OutOfMemory;
-            if (placeholder != types.Primitive.none and placeholder != tp_id) {
-                try self.type_parameter_placeholder_targets.put(self.gpa, placeholder, tp_id);
-            }
+            // Recursive and forward constraints already refer to this binder.
+            // Complete its payload without introducing another identity.
+            const tp_id = placeholder;
+            const payload_index = self.interner.pool.payloadOf(tp_id);
+            self.interner.pool.type_parameter_payloads.items[payload_index].constraint = constraint;
+            self.interner.pool.type_parameter_payloads.items[payload_index].default = def;
             self.hir.setType(tp, tp_id);
             try self.type_parameter_decl_nodes.put(self.gpa, tp_id, tp);
             if (placeholder != types.Primitive.none and placeholder != tp_id) {
@@ -47595,6 +47795,12 @@ pub const Checker = struct {
             if (self.classNodeIsExpression(node)) {
                 try self.registerConstBoundClassExpression(node, instance_t, static_t);
             }
+        }
+
+        if (c.extends != hir_mod.none_node_id) {
+            const key = try self.classPrivacyKey(node);
+            const own_names = if (key) |name| self.class_instance_member_names.get(name) orelse temporaries.instance_member_names_local else temporaries.instance_member_names_local;
+            try self.checkExtendedMemberOverrides(node, c.extends, self.interner.objectMembers(instance_t), &own_names, instance_this_t, true);
         }
 
         if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
@@ -52502,13 +52708,7 @@ pub const Checker = struct {
         if (self.type_names.get(string_name)) |string_t| {
             if (self.closestBaseClassMemberName(string_t, typo)) |suggestion| return suggestion;
         }
-        const proto = lib.stringProto(
-            &self.lib_cache,
-            self.interner,
-            self.string_interner,
-            self.gpa,
-            &self.rest_signatures,
-        ) catch return null;
+        const proto = self.stringPrototype() catch return null;
         if (self.closestBaseClassMemberName(proto, typo)) |suggestion| return suggestion;
 
         const legacy_members = [_][]const u8{
@@ -54596,7 +54796,7 @@ pub const Checker = struct {
             // doesn't spuriously fail against a base `#foo(a: number)`
             // (TS2416). Pins privateNamesAndMethods.
             if (self.memberNameIsEcmaPrivate(pm.name)) continue;
-            if (child_by_name.get(pm.name)) |cm| {
+            if (child_by_name.contains(pm.name)) {
                 // Class checking pre-seeds inherited members so `this.x`
                 // in field initializers sees the complete base shape. Those
                 // entries are not source-declared overrides and must not be
@@ -54612,9 +54812,60 @@ pub const Checker = struct {
                     }
                     continue;
                 }
+                continue;
+            }
+            try inherited.append(self.gpa, pm);
+        }
+        try self.checkExtendedMemberOverrides(child_node, extends_expr, child_members.items, own_member_names, null, false);
+        if (inherited.items.len == 0) return;
+        try child_members.insertSlice(self.gpa, 0, inherited.items);
+    }
+
+    /// Inferred returns and polymorphic receivers are final after the method pass.
+    /// Compare the base member in the derived declaration's receiver context.
+    fn checkExtendedMemberOverrides(
+        self: *Checker,
+        child_node: NodeId,
+        extends_expr: NodeId,
+        child_members: []const types.ObjectMember,
+        own_member_names: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
+        receiver_t: ?TypeId,
+        after_inference: bool,
+    ) CheckError!void {
+        // Resolving the base may grow the interner's object-member pool.
+        // Own the child members before any resolution can invalidate the slice.
+        var child_by_name: std.AutoHashMapUnmanaged(hir_mod.StringId, types.ObjectMember) = .empty;
+        defer child_by_name.deinit(self.gpa);
+        for (child_members) |member| try child_by_name.put(self.gpa, member.name, member);
+        const parent_t = (try self.classExtendsInstanceType(extends_expr)) orelse return;
+        var parent_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer parent_members.deinit(self.gpa);
+        try self.collectIntersectionObjectMembers(parent_t, &parent_members);
+        var processed: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+        defer processed.deinit(self.gpa);
+        for (parent_members.items) |pm| {
+            if (!own_member_names.contains(pm.name) or self.memberNameIsEcmaPrivate(pm.name) or processed.contains(pm.name)) continue;
+            try processed.put(self.gpa, pm.name, {});
+            if (child_by_name.get(pm.name)) |cm| {
+                const declaration = self.classMethodDeclNode(child_node, pm.name) orelse self.classOrInterfaceMemberNode(child_node, pm.name);
+                const function_node = if (declaration != hir_mod.none_node_id and self.hir.kindOf(declaration) == .object_property)
+                    hir_mod.objectPropertyOf(self.hir, declaration).value
+                else
+                    declaration;
+                const needs_return_inference = function_node != hir_mod.none_node_id and
+                    (self.hir.kindOf(function_node) == .fn_decl or
+                        self.hir.kindOf(function_node) == .fn_expr or
+                        self.hir.kindOf(function_node) == .arrow_fn) and
+                    hir_mod.fnDeclOf(self.hir, function_node).body != hir_mod.none_node_id and
+                    hir_mod.fnDeclOf(self.hir, function_node).return_type == hir_mod.none_node_id;
+                const needs_final_receiver = needs_return_inference or
+                    self.containsThisTypeParameter(cm.type) or
+                    self.containsThisTypeParameter(pm.type);
+                if (needs_final_receiver != after_inference) continue;
                 const parent_getter_read_t = self.getterReadTypeForHeritageMember(pm);
                 const mixin_base_getter_t = try self.mixinCallBaseGetterReadType(extends_expr, pm.name);
-                const parent_compare_t = mixin_base_getter_t orelse parent_getter_read_t orelse pm.type;
+                const raw_parent_t = mixin_base_getter_t orelse parent_getter_read_t orelse pm.type;
+                const parent_compare_t = if (receiver_t) |receiver| try self.substitutePolymorphicThisForReceiver(raw_parent_t, receiver) else raw_parent_t;
                 // Methods declared with method shorthand (`foo()` rather
                 // than `foo: () => void`) compare bivariantly in tsc ÃÂ¢ÃÂÃÂ
                 // an override is permitted if EITHER direction assigns,
@@ -54654,12 +54905,8 @@ pub const Checker = struct {
                         .message = msg,
                     });
                 }
-                continue;
             }
-            try inherited.append(self.gpa, pm);
         }
-        if (inherited.items.len == 0) return;
-        try child_members.insertSlice(self.gpa, 0, inherited.items);
     }
 
     fn mixinCallBaseGetterReadType(self: *Checker, extends_expr: NodeId, member_name: hir_mod.StringId) CheckError!?TypeId {
@@ -54812,8 +55059,10 @@ pub const Checker = struct {
         if (parent_ret != types.Primitive.void_t and
             !(try self.heritageMemberAssignable(child_ret, parent_ret))) return false;
 
-        const child_params = self.interner.signatureParams(child_t);
-        const parent_params = self.interner.signatureParams(parent_t);
+        const child_params = try self.gpa.dupe(TypeId, self.interner.signatureParams(child_t));
+        defer self.gpa.free(child_params);
+        const parent_params = try self.gpa.dupe(TypeId, self.interner.signatureParams(parent_t));
+        defer self.gpa.free(parent_params);
         const compare_len = @min(child_params.len, parent_params.len);
         for (child_params[0..compare_len], 0..) |child_param, i| {
             const parent_param = parent_params[i];
@@ -54913,7 +55162,13 @@ pub const Checker = struct {
         if (try self.constructorIntersectionUsesMixinMerge(parent_static_t)) return;
         if (!self.interner.pool.flagsOf(parent_static_t).is_intersection and
             try self.constructorSignaturesHaveMismatchedReturns(parent_static_t)) return;
-        const parent_instance_t = (try self.constructReturnType(parent_static_t)) orelse return;
+        const prototype_name = self.string_interner.intern("prototype") catch return error.OutOfMemory;
+        var static_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer static_members.deinit(self.gpa);
+        try self.collectIntersectionObjectMembers(parent_static_t, &static_members);
+        const parent_instance_t = for (static_members.items) |member| {
+            if (member.name == prototype_name) break member.type;
+        } else return;
         if (parent_instance_t >= self.interner.pool.typeCount() or
             !self.interner.pool.flagsOf(parent_instance_t).is_intersection) return;
         if (try self.intersectionFactoryPrototypeAssignable(class_node, child_instance_t, parent_static_t, parent_instance_t)) return;
@@ -57116,7 +57371,7 @@ pub const Checker = struct {
                 break :blk if (f.return_type != hir_mod.none_node_id)
                     try self.lowererLowerWithTypeParams(f.return_type)
                 else
-                    self.contextualReturnTypeForFunction(fn_node) orelse types.Primitive.none;
+                    try self.contextualReturnTypeForFunction(fn_node) orelse types.Primitive.none;
             },
             .var_decl, .let_decl, .const_decl => blk: {
                 const v = hir_mod.varDeclOf(self.hir, parent);
@@ -57586,7 +57841,7 @@ pub const Checker = struct {
             try subs.put(self.gpa, info.params[i], arg_t);
         }
         if (subs.count() == 0) return null;
-        return try self.substituteTypeNoCycles(info.body, &subs);
+        return try self.instantiateInterfaceBody(info.body, &subs);
     }
 
     fn reportClassExtendsTypeOnlyImportValue(self: *Checker, extends_expr: NodeId) CheckError!void {
@@ -58206,7 +58461,7 @@ pub const Checker = struct {
             for (members_snapshot) |member| try new_members.append(self.gpa, try self.substituteTypeNoCyclesInner(member, subs, visited));
             const result = self.interner.internIntersection(new_members.items) catch return t;
             try self.propagateOrderedOverloadParts(t, result, members_snapshot, new_members.items);
-            return try self.finishSubstitutedMappedType(t, result, subs);
+            return try self.finishSubstitutedTypeMetadata(t, result, subs);
         }
         if (flags.is_indexed_access) {
             const indexed = self.indexedAccessPayloadOrNull(t) orelse return t;
@@ -69473,19 +69728,12 @@ pub const Checker = struct {
                 try self.lowerTypeParameterDefault(tpp.default)
             else
                 types.Primitive.none;
-            const tp_id = if (tpp.constraint == hir_mod.none_node_id and tpp.default == hir_mod.none_node_id)
-                (self.lookupNarrow(tpp.name) orelse placeholder)
-            else
-                self.interner.internFreshTypeParameterWithFlags(
-                    tpp.name,
-                    constraint,
-                    def,
-                    types.Variance.fromHirBits(tpp.variance),
-                    tpp.is_const,
-                ) catch return error.OutOfMemory;
-            if (placeholder != types.Primitive.none and placeholder != tp_id) {
-                try self.type_parameter_placeholder_targets.put(self.gpa, placeholder, tp_id);
-            }
+            // Recursive and forward constraints already refer to this binder.
+            // Complete its payload without introducing another identity.
+            const tp_id = placeholder;
+            const payload_index = self.interner.pool.payloadOf(tp_id);
+            self.interner.pool.type_parameter_payloads.items[payload_index].constraint = constraint;
+            self.interner.pool.type_parameter_payloads.items[payload_index].default = def;
             self.hir.setType(tp, tp_id);
             try self.type_parameter_decl_nodes.put(self.gpa, tp_id, tp);
             if (placeholder != types.Primitive.none and placeholder != tp_id) {
@@ -69740,13 +69988,12 @@ pub const Checker = struct {
             });
         }
         const own_member_count = iface_members.items.len;
+        const declared_string_idx = string_idx;
+        const declared_number_idx = number_idx;
+        const declared_symbol_idx = symbol_idx;
         // `interface B extends A { ... }` ÃÂ¢ÃÂÃÂ merge each parent's
         // members into the child. Child decls win on name conflict.
         if (extends.len > 0) {
-            if (validate_declaration) {
-                try self.checkInterfaceExtendsCompatibility(node, extends, iface_members.items, string_idx, number_idx, symbol_idx);
-                try self.checkMergedInterfaceExtendsCompatibility(node, extends);
-            }
             const iface_name_for_extends: ?hir_mod.StringId = if (it.name != hir_mod.none_node_id and self.hir.kindOf(it.name) == .identifier)
                 hir_mod.identifierOf(self.hir, it.name).name
             else
@@ -69794,6 +70041,7 @@ pub const Checker = struct {
         if (it.name != hir_mod.none_node_id and self.hir.kindOf(it.name) == .identifier) {
             const id = hir_mod.identifierOf(self.hir, it.name);
             if (try self.refreshSelfReferentialInterfaceMembers(
+                node,
                 id.name,
                 iface_t,
                 members,
@@ -70089,6 +70337,21 @@ pub const Checker = struct {
             }
             self.hir.setType(it.name, final_t);
         }
+        // Recursive member returns must see the lowered, merged declaration
+        // surface. While lowering is active its owned reference deliberately
+        // stays symbolic; relating it earlier would reject a valid self return.
+        _ = self.interface_lower_in_progress.remove(node);
+        if (extends.len > 0 and validate_declaration) {
+            try self.checkInterfaceExtendsCompatibility(
+                node,
+                extends,
+                self.interner.objectMembers(own_t),
+                declared_string_idx,
+                declared_number_idx,
+                declared_symbol_idx,
+            );
+            try self.checkMergedInterfaceExtendsCompatibility(node, extends);
+        }
     }
 
     fn clearInterfaceInstantiationMemo(self: *Checker) void {
@@ -70106,6 +70369,10 @@ pub const Checker = struct {
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!TypeId {
         if (subs.count() == 0) return body;
+        // A reentrant substitution can return only its cycle-closing
+        // reference. That edge is valid inside a body, but is not the
+        // completed instance that callers of this memo must receive.
+        const body_was_active = self.subst_active.contains(body);
         var parameters: std.ArrayListUnmanaged(TypeId) = .empty;
         defer parameters.deinit(self.gpa);
         var entries = subs.keyIterator();
@@ -70121,8 +70388,48 @@ pub const Checker = struct {
         }
         if (self.interface_instantiation_memo.get(key)) |cached| return cached;
         const before = self.instantiation_defer_events;
-        const result = try self.substituteTypeWithFreshMemo(body, subs);
-        if (before == self.instantiation_defer_events and !self.type_instantiation_overflow) {
+        const result = if (self.declaration_this_types.get(body)) |receiver_binder| blk: {
+            if (subs.contains(receiver_binder)) break :blk try self.substituteTypeWithFreshMemo(body, subs);
+            // A receiver is a reference to the generic instance, including its
+            // authored arguments. Keeping those arguments on the cycle lets a
+            // later outer mapper specialize Box<U>.clone() alongside Box<U>.
+            var receiver_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer receiver_subs.deinit(self.gpa);
+            try receiver_subs.put(self.gpa, receiver_binder, receiver_binder);
+            // A declared receiver need not occur in the member graph. Such
+            // a type still instantiates every authored argument normally.
+            if (try self.substitutionGraphUnchanged(body, &receiver_subs))
+                break :blk try self.substituteTypeWithFreshMemo(body, subs);
+            const definition = try self.interner.reserveGenericDefinition();
+            errdefer self.interner.abandonGenericDefinition(definition);
+            const receiver_template = try self.interner.internInstantiation(definition, parameters.items);
+            try self.generic_polymorphic_this_types.put(self.gpa, receiver_template, {});
+            receiver_subs.putAssumeCapacity(receiver_binder, receiver_template);
+            const template = try self.substituteTypeWithFreshMemo(body, &receiver_subs);
+            if (template == body) {
+                // An active source graph remains on its existing deferred
+                // path. Never publish its unfinished receiver as a template.
+                self.interner.abandonGenericDefinition(definition);
+                self.instantiation_defer_events +%= 1;
+                break :blk body;
+            }
+            // This fresh template binds the implicit receiver explicitly;
+            // its source declaration remains the owner of the original binder.
+            _ = self.declaration_this_types.remove(template);
+            self.interner.completeGenericDefinition(definition, parameters.items, template) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidTypeGraph => unreachable,
+            };
+            const arguments = try self.gpa.alloc(TypeId, parameters.items.len);
+            defer self.gpa.free(arguments);
+            for (parameters.items, arguments) |parameter, *argument| argument.* = subs.get(parameter).?;
+            const receiver = try self.interner.internInstantiation(definition, arguments);
+            try self.generic_polymorphic_this_types.put(self.gpa, receiver, {});
+            const instance = try self.substituteTypeWithFreshMemo(template, subs);
+            try self.generic_instances.put(self.gpa, receiver, instance);
+            break :blk instance;
+        } else try self.substituteTypeWithFreshMemo(body, subs);
+        if (!body_was_active and before == self.instantiation_defer_events and !self.type_instantiation_overflow) {
             const entry = try self.interface_instantiation_memo.getOrPut(self.gpa, key);
             if (!entry.found_existing) {
                 entry.value_ptr.* = result;
@@ -70216,6 +70523,7 @@ pub const Checker = struct {
 
     fn refreshSelfReferentialInterfaceMembers(
         self: *Checker,
+        interface_node: NodeId,
         iface_name: hir_mod.StringId,
         provisional_t: TypeId,
         member_nodes: []const NodeId,
@@ -70254,7 +70562,11 @@ pub const Checker = struct {
         try self.pushNarrowScope();
         defer self.popNarrowScope();
         try self.registerAliasDisplayText(provisional_t, self.string_interner.get(iface_name));
-        try self.recordNarrow(iface_name, provisional_t);
+        // Generic self references retain their owned declaration edge and
+        // instantiate authored defaults. A provisional body would capture
+        // the enclosing instance's parameters instead of those defaults.
+        if (self.typeParamNodesOfDecl(interface_node).len == 0)
+            try self.recordNarrow(iface_name, provisional_t);
 
         var refreshed_string_idx = string_idx;
         var refreshed_number_idx = number_idx;
@@ -71245,6 +71557,12 @@ pub const Checker = struct {
                         ok
                     else if (strict_property_signature_mismatch)
                         false
+                    else if (pm.is_method and self.interner.isSignature(cm.type) and self.interner.isSignature(pm.type))
+                        self.engine.isMemberAssignableTo(cm, pm) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.InvalidTypeGraph => false,
+                            else => unreachable,
+                        }
                     else
                         try self.heritageAssignableDeep(cm.type, pm.type);
                     const outer_type_param_generic_override = optional_ok and
@@ -72794,7 +73112,7 @@ pub const Checker = struct {
         if (!self.typeIsDefinitelyObjectLike(target) or source >= self.interner.pool.typeCount()) return source;
         const flags = self.interner.pool.flagsOf(source);
         if (source == types.Primitive.string_t or flags.is_string) {
-            return lib.stringProto(&self.lib_cache, self.interner, self.string_interner, self.gpa, &self.rest_signatures) catch source;
+            return self.stringPrototype() catch source;
         }
         if (source == types.Primitive.number_t or flags.is_number) {
             return lib.numberProto(&self.lib_cache, self.interner, self.string_interner) catch source;
@@ -75665,8 +75983,8 @@ pub const Checker = struct {
             std.mem.eql(u8, name, "NoInfer");
     }
 
-    /// A legal compiler intrinsic uses `any` as Home's internal marker, not as
-    /// an error recovery. Recognize that exact declaration shape before the
+    /// Legal compiler intrinsics have compiler-defined semantics rather than
+    /// unresolved-type recovery. Recognize their exact declaration shape before the
     /// unresolved-type path can emit TS2304 or attach HM9002 provenance.
     fn typeNodeIsValidIntrinsicAliasBody(self: *Checker, type_node: NodeId) bool {
         if (!self.typeNodeIsIntrinsicReference(type_node)) return false;
@@ -76032,6 +76350,7 @@ pub const Checker = struct {
     }
 
     fn ownedGenericDeclarationReference(self: *Checker, anchor: NodeId, declaration: NodeId) CheckError!?TypeId {
+        if (try self.crossFileProgramDeclarationReference(anchor, declaration)) |merged| return merged;
         const owned_alias = self.hir.kindOf(declaration) == .type_alias_decl and
             self.local_alias_definitions.contains(declaration);
         const unpublished_interface = self.unpublishedNamespaceInterface(declaration);
@@ -76398,19 +76717,12 @@ pub const Checker = struct {
                 try self.lowerTypeParameterDefault(tpp.default)
             else
                 types.Primitive.none;
-            const tp_id = if (tpp.constraint == hir_mod.none_node_id and tpp.default == hir_mod.none_node_id)
-                (self.lookupNarrow(tpp.name) orelse placeholder)
-            else
-                self.interner.internFreshTypeParameterWithFlags(
-                    tpp.name,
-                    constraint,
-                    def,
-                    types.Variance.fromHirBits(tpp.variance),
-                    tpp.is_const,
-                ) catch return error.OutOfMemory;
-            if (placeholder != types.Primitive.none and placeholder != tp_id) {
-                try self.type_parameter_placeholder_targets.put(self.gpa, placeholder, tp_id);
-            }
+            // Recursive and forward constraints already refer to this binder.
+            // Complete its payload without introducing another identity.
+            const tp_id = placeholder;
+            const payload_index = self.interner.pool.payloadOf(tp_id);
+            self.interner.pool.type_parameter_payloads.items[payload_index].constraint = constraint;
+            self.interner.pool.type_parameter_payloads.items[payload_index].default = def;
             self.hir.setType(tp, tp_id);
             try self.type_parameter_decl_nodes.put(self.gpa, tp_id, tp);
             if (placeholder != types.Primitive.none and placeholder != tp_id) {
@@ -78336,6 +78648,7 @@ pub const Checker = struct {
     }
 
     fn reportGenericTypeRequiresArgs(self: *Checker, node: NodeId, name: hir_mod.StringId, info: GenericAliasInfo) CheckError!void {
+        if (self.diagnosticExists(node, TsCodes.generic_type_requires_args)) return;
         const raw = self.string_interner.get(name);
         // Classes and interfaces render their declared parameters as
         // `Foo<T>`, while type aliases use their bare symbol name.
@@ -78356,6 +78669,7 @@ pub const Checker = struct {
     }
 
     fn reportGenericTypeRequiresBetweenArgs(self: *Checker, node: NodeId, name: hir_mod.StringId, info: GenericAliasInfo) CheckError!void {
+        if (self.diagnosticExists(node, TsCodes.generic_type_requires_between_args)) return;
         const raw = self.string_interner.get(name);
         const min = self.genericAliasMinTypeArgCount(info);
         var name_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -78666,6 +78980,7 @@ pub const Checker = struct {
         name: hir_mod.StringId,
         params: []const NodeId,
     ) CheckError!void {
+        if (self.diagnosticExists(node, TsCodes.generic_type_requires_args)) return;
         var name_buf: std.ArrayListUnmanaged(u8) = .empty;
         defer name_buf.deinit(self.gpa);
         try name_buf.appendSlice(self.gpa, self.string_interner.get(name));
@@ -81555,12 +81870,13 @@ pub const Checker = struct {
                 if (self.localScopedTypeForNameAt(id.name, type_node)) |t| return t;
                 if (try self.importedTypeRefForLocal(id.name, type_node)) |t| return t;
                 if (try self.umdGlobalTypeForName(id.name, type_node)) |t| return t;
+                if (try self.preparedProgramGlobalTypeReference(type_node, id.name)) |resolved| return resolved;
                 if (try self.resolveForwardClassInstanceType(type_node, id.name)) |t| return t;
                 if (std.mem.eql(u8, name_str, "Object")) {
                     if (self.lowerBuiltinObjectType(name_str)) |t| return t;
                 }
                 if (std.mem.eql(u8, name_str, "String")) {
-                    const t = lib.stringProto(&self.lib_cache, self.interner, self.string_interner, self.gpa, &self.rest_signatures) catch types.Primitive.unknown;
+                    const t = self.stringPrototype() catch types.Primitive.unknown;
                     // Memoize so TS2322/TS2345 prose renders `'String'`
                     // instead of falling back to the structural shape.
                     if (t >= types.Primitive.first_dynamic and t < self.interner.pool.typeCount()) {
@@ -81575,6 +81891,7 @@ pub const Checker = struct {
                 if (self.programGlobalType(id.name)) |t| {
                     if (!self.visibleTypeDeclarationExistsAt(type_node, id.name)) return t;
                 }
+                if (try self.preparedProgramGlobalTypeReference(type_node, id.name)) |resolved| return resolved;
                 if (self.visibleTypeDeclarationExistsAt(type_node, id.name)) {
                     try self.ensureForwardVisibleTypeDeclChecked(type_node, id.name);
                     if (self.type_names.get(id.name)) |t| return t;
@@ -81860,6 +82177,10 @@ pub const Checker = struct {
                 if (try self.programExportedClassInstanceTypeForImportedName(r.name, type_node)) |instance| return instance;
                 if (try self.programExportedTypeForLocal(r.name, type_node)) |instance| return instance;
                 if (r.qualifier_len == 0 and !self.nameHasEnclosingTypeParameter(r.name, type_node)) {
+                    // Resolve lexical namespace members before flat global
+                    // generic caches, including members in other fragments.
+                    if (try self.resolveUnqualifiedNamespaceTypeRef(type_node, r.name)) |resolved| return resolved;
+                    if (try self.preparedProgramGlobalTypeReference(type_node, r.name)) |resolved| return resolved;
                     if (self.findVisibleNamedTypeDecl(type_node, r.name)) |declaration| {
                         if (self.unpublishedNamespaceInterface(declaration)) {
                             if (try self.ownedGenericDeclarationReference(type_node, declaration)) |reference| return reference;
@@ -81916,6 +82237,15 @@ pub const Checker = struct {
                         }
                     }
                     if (self.enclosingDeclaredTypeParameterType(r.name, type_node)) |t| return t;
+                    // A recursive generic reference without explicit arguments
+                    // still instantiates its declaration defaults. Retain the
+                    // owned edge while its interface body is being lowered,
+                    // exactly as for an explicitly supplied argument list.
+                    if (self.findVisibleNamedTypeDecl(type_node, r.name)) |declaration| {
+                        if (self.hir.kindOf(declaration) == .interface_decl) {
+                            if (try self.ownedGenericDeclarationReference(type_node, declaration)) |reference| return reference;
+                        }
+                    }
                     if (try self.jsDocContainingTemplateParamType(type_node, r.name)) |t| return t;
                     if (self.enumDeclForNameAt(r.name, type_node)) |decl| {
                         const e = hir_mod.enumOf(self.hir, decl);
@@ -81973,7 +82303,7 @@ pub const Checker = struct {
                         if (self.lowerBuiltinObjectType(name_str)) |t| return t;
                     }
                     if (std.mem.eql(u8, name_str, "String")) {
-                        const t = lib.stringProto(&self.lib_cache, self.interner, self.string_interner, self.gpa, &self.rest_signatures) catch types.Primitive.unknown;
+                        const t = self.stringPrototype() catch types.Primitive.unknown;
                         if (t >= types.Primitive.first_dynamic and t < self.interner.pool.typeCount()) {
                             if (!self.builtin_object_names.contains(t)) {
                                 self.builtin_object_names.put(self.gpa, t, "String") catch {};
@@ -82053,7 +82383,10 @@ pub const Checker = struct {
                     // type that this checker can resolve from its own HIR,
                     // including forward and merged declarations.
                     if (self.programGlobalType(r.name)) |t| return t;
-                    if (is_program_global_type) return types.Primitive.any;
+                    if (is_program_global_type) {
+                        if (try self.preparedProgramGlobalTypeReference(type_node, r.name)) |resolved| return resolved;
+                        return types.Primitive.any;
+                    }
                     if (try self.reportInvalidUppercasePrimitiveTypeRef(type_node, r.name)) return self.recordUnmodeledAny(type_node);
                     if (self.visibleValueOnlyDeclarationExistsAt(type_node, r.name)) {
                         try self.reportValueUsedAsTypeDidYouMeanTypeofOnce(type_node, r.name);
@@ -82061,7 +82394,13 @@ pub const Checker = struct {
                     }
                     const lowered = try self.lowerer.lower(type_node);
                     if (lowered != types.Primitive.unknown or std.mem.eql(u8, name_str, "unknown")) return lowered;
-                    if (self.typeNodeIsValidIntrinsicAliasBody(type_node)) return types.Primitive.any;
+                    if (self.typeNodeIsValidIntrinsicAliasBody(type_node)) {
+                        const alias = hir_mod.typeAliasOf(self.hir, self.hir.parentOf(type_node));
+                        const alias_name = self.string_interner.get(hir_mod.identifierOf(self.hir, alias.name).name);
+                        if (std.mem.eql(u8, alias_name, "BuiltinIteratorReturn") and self.strict_flags.strict_builtin_iterator_return)
+                            return types.Primitive.undefined_t;
+                        return types.Primitive.any;
+                    }
                     if (self.typeNodeIsIntrinsicReference(type_node) and
                         self.diagnosticExists(type_node, TsCodes.intrinsic_keyword_misuse))
                     {
@@ -82199,7 +82538,14 @@ pub const Checker = struct {
                             const args = hir_mod.typeRefArgs(self.hir, type_node);
                             return try self.builtinWeakSetInstanceType(try self.lowererLowerWithTypeParams(args[0]));
                         }
-                        if (r.args_len >= 1) {
+                        // Authored and loaded library declarations own their
+                        // generic parameters and structural members. Synthetic
+                        // iterable shapes only support standalone checking when
+                        // no declaration is available to instantiate below.
+                        if (r.args_len >= 1 and
+                            !self.visibleTypeDeclarationExistsAt(type_node, r.name) and
+                            !self.programHasGlobalTypeName(r.name))
+                        {
                             const args = hir_mod.typeRefArgs(self.hir, type_node);
                             var lowered_args: [3]TypeId = undefined;
                             const lowered_len = @min(args.len, lowered_args.len);
@@ -82381,6 +82727,7 @@ pub const Checker = struct {
                     if (try self.lowerBuiltinHomomorphicUtility(type_node)) |t| return t;
                     if (try self.importedTypeRefForLocal(r.name, type_node)) |t| return t;
                     try self.ensureProgramGenericType(r.name);
+                    if (try self.preparedProgramGlobalTypeReference(type_node, r.name)) |resolved| return resolved;
                     const scoped_generic_info = try self.scopedGenericInterfaceInfo(type_node, r.name);
                     if (scoped_generic_info orelse self.generic_aliases.get(r.name)) |info| {
                         if (!self.genericTypeAliasVisibleAt(type_node, r.name)) {
@@ -82743,7 +83090,7 @@ pub const Checker = struct {
                             self.memoPutAliasInstantiation(&memo_key, memo_defer_baseline, eval_t, info.body);
                             return eval_t;
                         }
-                        var instantiated = (if (scoped_generic_info != null)
+                        var instantiated = (if (!info.is_type_alias)
                             self.instantiateInterfaceBody(info.body, &subs)
                         else
                             self.substituteType(info.body, &subs)) catch blk_s: {
@@ -83318,22 +83665,14 @@ pub const Checker = struct {
                         try self.lowerTypeParameterDefault(tpp.default)
                     else
                         types.Primitive.none;
-                    const tp_id = if (tpp.constraint == hir_mod.none_node_id and tpp.default == hir_mod.none_node_id)
-                        (self.lookupNarrow(tpp.name) orelse self.hir.typeOf(tp))
-                    else
-                        self.interner.internFreshTypeParameterWithFlags(
-                            tpp.name,
-                            constraint,
-                            def,
-                            types.Variance.fromHirBits(tpp.variance),
-                            tpp.is_const,
-                        ) catch return error.OutOfMemory;
-                    if (placeholder != types.Primitive.none and placeholder != tp_id) {
-                        try self.type_parameter_placeholder_targets.put(self.gpa, placeholder, tp_id);
-                    }
+                    // The reserved binder already occurs in recursive and
+                    // forward constraints. Complete that identity in place.
+                    const tp_id = placeholder;
+                    const payload_index = self.interner.pool.payloadOf(tp_id);
+                    self.interner.pool.type_parameter_payloads.items[payload_index].constraint = constraint;
+                    self.interner.pool.type_parameter_payloads.items[payload_index].default = def;
                     self.hir.setType(tp, tp_id);
                     try self.type_parameter_decl_nodes.put(self.gpa, tp_id, tp);
-                    if (placeholder != tp_id) try self.type_parameter_decl_nodes.put(self.gpa, placeholder, tp);
                     try self.recordNarrow(tpp.name, tp_id);
                     try captured_tp_ids.append(self.gpa, tp_id);
                 }
@@ -83841,18 +84180,70 @@ pub const Checker = struct {
         return false;
     }
 
-    fn importedGlobalNamespaceType(self: *Checker, anchor: NodeId, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError!?TypeId {
-        if (self.global_namespace_type_exports.count() == 0) return null;
+    fn globalNamespaceTypeName(self: *Checker, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError![]u8 {
         var qualified: std.ArrayListUnmanaged(u8) = .empty;
-        defer qualified.deinit(self.gpa);
+        errdefer qualified.deinit(self.gpa);
         for (path) |part| {
             try qualified.appendSlice(self.gpa, self.string_interner.get(part));
             try qualified.append(self.gpa, '.');
         }
         try qualified.appendSlice(self.gpa, self.string_interner.get(name));
-        const key = self.string_interner.lookup(qualified.items) orelse return null;
-        const exported = self.global_namespace_type_exports.get(key) orelse return null;
-        const nodes = hir_mod.typeRefArgs(self.hir, anchor);
+        return qualified.toOwnedSlice(self.gpa);
+    }
+
+    fn globalNamespaceDeclaration(self: *Checker, qualified: []const u8) ?ProgramGlobalTypeDeclaration {
+        for (self.program_global_type_declarations) |entry| {
+            if (std.mem.eql(u8, entry.qualified_name, qualified)) return entry;
+        }
+        return null;
+    }
+
+    fn importedGlobalNamespaceTypeAtPath(self: *Checker, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError!?TypeId {
+        if (self.global_namespace_type_exports.count() == 0 and self.program_global_type_declarations.len == 0) return null;
+        const qualified = try self.globalNamespaceTypeName(path, name);
+        defer self.gpa.free(qualified);
+        const prepared = self.globalNamespaceDeclaration(qualified);
+        // A checked fragment is not the whole merged declaration. A complete
+        // cross-file interface keeps one source-owned identity in this graph.
+        if (prepared == null or !prepared.?.cross_file_merge) {
+            if (self.string_interner.lookup(qualified)) |key| {
+                if (self.global_namespace_type_exports.get(key)) |checked| return checked;
+            }
+        }
+        // A declaration query is independent of whether the source owner's
+        // entire file has finished checking. The shared graph retains its
+        // actual lexical dependencies and recursive declaration identities.
+        const declaration = prepared orelse return null;
+        return self.programGenericDefinition(declaration.declaration) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnsupportedProgramType => return null,
+        };
+    }
+
+    // Presence queries must use the same lexical namespace path as lowering,
+    // without instantiating a type or publishing diagnostics during recovery.
+    fn hasImportedEnclosingNamespaceType(self: *Checker, anchor: NodeId, name: hir_mod.StringId) bool {
+        if (self.global_namespace_type_exports.count() == 0 and self.program_global_type_declarations.len == 0) return false;
+        var cur = self.hir.parentOf(anchor);
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            if (self.hir.kindOf(cur) != .namespace_decl) continue;
+            var path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+            defer path.deinit(self.gpa);
+            if (!(self.collectGlobalNamespaceQualifiedPath(cur, &path) catch return false)) continue;
+            if (path.items.len == 0) continue;
+            const qualified = self.globalNamespaceTypeName(path.items, name) catch return false;
+            defer self.gpa.free(qualified);
+            if (self.globalNamespaceDeclaration(qualified) != null) return true;
+            if (self.string_interner.lookup(qualified)) |key| {
+                if (self.global_namespace_type_exports.contains(key)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn importedGlobalNamespaceType(self: *Checker, anchor: NodeId, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError!?TypeId {
+        const exported = (try self.importedGlobalNamespaceTypeAtPath(path, name)) orelse return null;
+        const nodes = if (self.hir.kindOf(anchor) == .type_ref) hir_mod.typeRefArgs(self.hir, anchor) else &.{};
         const definition = self.interner.genericDefinition(exported) orelse {
             if (nodes.len != 0) {
                 const message = try std.fmt.allocPrint(self.diag_arena.allocator(), "Type '{s}' is not generic.", .{self.string_interner.get(name)});
@@ -83981,6 +84372,11 @@ pub const Checker = struct {
         };
         if (try self.exportedImportEqualsTypeInNamespace(ns_node, r.name)) |t| return t;
         const decl = self.findVisibleTypeDeclInNamespace(ns_node, r.name, type_node) orelse {
+            var global_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+            defer global_path.deinit(self.gpa);
+            if (try self.collectGlobalNamespaceQualifiedPath(ns_node, &global_path)) {
+                if (try self.importedGlobalNamespaceType(type_node, global_path.items, r.name)) |imported| return imported;
+            }
             if (self.findExportedValueDeclInNamespace(ns_node, r.name) != null) {
                 try self.reportQualifiedValueUsedAsTypeDidYouMeanTypeofOnce(type_node);
                 return @as(?TypeId, try self.diagnosedAnyRecovery(type_node, TsCodes.value_used_as_type_did_you_mean_typeof));
@@ -84474,14 +84870,16 @@ pub const Checker = struct {
 
     /// Approximate the ambient-context test for a namespace decl by
     /// scanning the source bytes immediately preceding the namespace
-    /// keyword: an ambient namespace is prefixed by `declare ` (after
-    /// optional `export `) in the source. `.d.ts` files are implicitly
-    /// ambient even without a `declare` prefix; we treat the whole
-    /// source as ambient when the first non-directive line starts with
-    /// `declare ` (a quick heuristic that catches the conformance
-    /// `genericTypeReferenceWithoutTypeArgument.d.ts` shape without
-    /// adding a checker-wide ambient-file flag).
+    /// keyword. Real declaration-file identity and an enclosing declare
+    /// context are authoritative. The source-prefix fallback also supports
+    /// single-file conformance fixtures without a declaration-file identity.
     fn namespaceDeclIsAmbient(self: *Checker, ns_node: NodeId) bool {
+        if (self.virtualSectionIsDeclarationFile(ns_node)) return true;
+        var parent = self.hir.parentOf(ns_node);
+        while (parent != hir_mod.none_node_id) : (parent = self.hir.parentOf(parent)) {
+            if (self.hir.kindOf(parent) == .namespace_decl and
+                self.declarationSourceHasLeadingDeclare(parent)) return true;
+        }
         const src = self.source orelse return false;
         // Quick path: source starts with a sequence of `declare ` /
         // `// @directive` lines ÃÂ¢ÃÂÃÂ treat as ambient (.d.ts shape).
@@ -85403,12 +85801,73 @@ pub const Checker = struct {
         return types.Primitive.any;
     }
 
+    fn preparedProgramGlobalTypeReference(self: *Checker, anchor: NodeId, name: hir_mod.StringId) CheckError!?TypeId {
+        if (self.program_global_type_declarations.len == 0 or
+            self.nameHasEnclosingTypeParameter(name, anchor) or self.findVisibleNamedTypeDecl(anchor, name) != null) return null;
+        const declaration = self.globalNamespaceDeclaration(self.string_interner.get(name)) orelse return null;
+        // A checked owner may contain only one fragment while another owner
+        // is in flight. The complete merged declaration has priority.
+        if (!declaration.cross_file_merge and self.programGlobalType(name) != null) return null;
+        if (self.localImportEqualsDecl(name, anchor) != null or try self.localImportModuleInfo(name, anchor) != null) return null;
+        return self.importedGlobalNamespaceType(anchor, &.{}, name);
+    }
+
+    fn crossFileProgramDeclarationReference(self: *Checker, anchor: NodeId, declaration: NodeId) CheckError!?TypeId {
+        if (self.program_global_type_declarations.len == 0 or
+            self.hir.kindOf(declaration) != .interface_decl or self.nodeHasAncestor(anchor, declaration)) return null;
+        const ref = hir_mod.typeRefOf(self.hir, anchor);
+        if (ref.qualifier_len == 0 and self.nameHasEnclosingTypeParameter(ref.name, anchor)) return null;
+        var path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+        defer path.deinit(self.gpa);
+        var current = self.hir.parentOf(declaration);
+        while (current != hir_mod.none_node_id) : (current = self.hir.parentOf(current)) {
+            if (self.hir.kindOf(current) != .namespace_decl) continue;
+            if (!(try self.collectGlobalNamespaceQualifiedPath(current, &path))) return null;
+            break;
+        }
+        const name = self.declarationName(declaration) orelse return null;
+        const qualified = try self.globalNamespaceTypeName(path.items, name);
+        defer self.gpa.free(qualified);
+        const prepared = self.globalNamespaceDeclaration(qualified) orelse return null;
+        if (!prepared.cross_file_merge) return null;
+        // A same-spelled private declaration is not a fragment of this
+        // exported interface. Match the actual source and declaration.
+        for (prepared.origins) |origin| {
+            if (origin.position == self.hir.spanOf(declaration).start and std.mem.eql(u8, origin.path, self.importer_path))
+                return self.importedGlobalNamespaceType(anchor, path.items, name);
+        }
+        return null;
+    }
+
     fn resolveUnqualifiedNamespaceTypeRef(self: *Checker, type_node: NodeId, name: hir_mod.StringId) CheckError!?TypeId {
+        const local = self.findVisibleNamedTypeDecl(type_node, name);
+        const local_container = if (local) |declaration| self.declarationContainer(declaration) else hir_mod.none_node_id;
         var cur = self.hir.parentOf(type_node);
         while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            // A nearer block declaration wins over an enclosing namespace;
+            // an outer declaration is considered only after its namespaces.
+            if (cur == local_container and self.hir.kindOf(cur) != .namespace_decl) return null;
             if (self.hir.kindOf(cur) != .namespace_decl) continue;
-            const decl = self.findNamedTypeDeclInNamespace(cur, name) orelse continue;
+            const decl = self.findNamedTypeDeclInNamespace(cur, name) orelse {
+                // Ambient namespace fragments in other source files share
+                // the enclosing namespace's type space.
+                var path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+                defer path.deinit(self.gpa);
+                if (!(try self.collectGlobalNamespaceQualifiedPath(cur, &path))) continue;
+                // A declare-global boundary has no namespace prefix. Its
+                // enclosing module's lexical declarations still take priority
+                // over ordinary program globals of the same name.
+                if (path.items.len == 0) continue;
+                if (try self.importedGlobalNamespaceType(type_node, path.items, name)) |imported| return imported;
+                continue;
+            };
             if (self.nodeHasAncestor(type_node, decl)) return null;
+            if (try self.crossFileProgramDeclarationReference(type_node, decl)) |merged| return merged;
+            // Local generic declarations use the normal arity, constraint,
+            // default and substitution pipeline. Their cached HIR type is a
+            // generic body, not the authored reference's instantiated type.
+            if (self.hir.kindOf(type_node) == .type_ref and
+                (hir_mod.typeRefOf(self.hir, type_node).args_len != 0 or self.typeParamNodesOfDecl(decl).len != 0)) return null;
             const t = self.hir.typeOf(decl);
             if (t != types.Primitive.none and t != types.Primitive.unknown) {
                 if (self.hir.kindOf(decl) == .interface_decl) {
@@ -88036,74 +88495,94 @@ pub const Checker = struct {
     }
 
     fn containsTypeParameter(self: *Checker, t: TypeId, exclude_infer: bool) bool {
+        return self.containsTypeParameterMatching(t, exclude_infer, null) catch true;
+    }
+
+    /// An identity selection limits this cycle-safe walk to binders owned by
+    /// the caller. Nested signatures and enclosing declarations retain theirs.
+    fn containsTypeParameterMatching(self: *Checker, t: TypeId, exclude_infer: bool, selected: ?[]const TypeId) CheckError!bool {
         if (t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return false;
         // Type graphs can contain cycles. Visit each identity once instead of
         // recurring into a namespace/object indefinitely. This walk does not
         // call back into checking, so its scratch storage is reusable between
-        // queries. Allocation failure conservatively means unknown.
+        // queries. The broad predicate handles allocation failure conservatively;
+        // callers using an ownership selection propagate it.
         if (self.interner.isDirectTypeParameter(t) and
-            (!exclude_infer or !self.infer_type_parameters.contains(t))) return true;
+            (!exclude_infer or !self.infer_type_parameters.contains(t)) and
+            (if (selected) |parameters| std.mem.indexOfScalar(TypeId, parameters, t) != null else true)) return true;
         const allocator = self.gpa;
         const pending = &self.free_type_parameter_pending;
         const visited = &self.free_type_parameter_visited;
         pending.clearRetainingCapacity();
         visited.clearRetainingCapacity();
-        pending.append(allocator, t) catch return true;
+        pending.append(allocator, t) catch return error.OutOfMemory;
         while (pending.pop()) |current| {
             if (current < types.Primitive.first_dynamic or current >= self.interner.pool.typeCount()) continue;
-            const entry = visited.getOrPut(allocator, current) catch return true;
+            const entry = visited.getOrPut(allocator, current) catch return error.OutOfMemory;
             if (entry.found_existing) continue;
             const flags = self.interner.pool.flagsOf(current);
             if (self.interner.isDirectTypeParameter(current)) {
+                if (selected) |parameters| {
+                    if (std.mem.indexOfScalar(TypeId, parameters, current) != null and
+                        (!exclude_infer or !self.infer_type_parameters.contains(current))) return true;
+                    continue;
+                }
                 if (!exclude_infer or !self.infer_type_parameters.contains(current)) return true;
                 if (self.interner.typeParameterConstraint(current)) |constraint| {
-                    if (constraint != current) pending.append(allocator, constraint) catch return true;
+                    if (constraint != current) pending.append(allocator, constraint) catch return error.OutOfMemory;
                 }
                 continue;
             }
             if (flags.is_union) {
-                pending.appendSlice(allocator, self.interner.unionMembers(current)) catch return true;
+                pending.appendSlice(allocator, self.interner.unionMembers(current)) catch return error.OutOfMemory;
             } else if (flags.is_intersection) {
-                pending.appendSlice(allocator, self.interner.intersectionMembers(current)) catch return true;
+                pending.appendSlice(allocator, self.interner.intersectionMembers(current)) catch return error.OutOfMemory;
             } else if (flags.is_instantiation) {
                 const instantiation = self.interner.pool.instantiation_payloads.items[self.interner.pool.payloadOf(current)];
                 pending.appendSlice(
                     allocator,
                     self.interner.pool.type_arg_pool.items[instantiation.args_start..][0..instantiation.args_len],
-                ) catch return true;
+                ) catch return error.OutOfMemory;
             } else if (flags.is_object_type) {
                 for (self.interner.objectMembers(current)) |member| {
-                    pending.append(allocator, member.type) catch return true;
-                    if (member.write_type) |write_type| pending.append(allocator, write_type) catch return true;
+                    pending.append(allocator, member.type) catch return error.OutOfMemory;
+                    if (member.write_type) |write_type| pending.append(allocator, write_type) catch return error.OutOfMemory;
                 }
                 pending.appendSlice(allocator, &.{
                     self.interner.objectStringIndex(current),
                     self.interner.objectNumberIndex(current),
                     self.interner.objectSymbolIndex(current),
-                }) catch return true;
+                }) catch return error.OutOfMemory;
             } else if (flags.is_signature) {
-                pending.appendSlice(allocator, self.interner.signatureParams(current)) catch return true;
-                if (self.interner.signatureReturn(current)) |result| pending.append(allocator, result) catch return true;
+                pending.appendSlice(allocator, self.interner.signatureParams(current)) catch return error.OutOfMemory;
+                if (self.interner.signatureReturn(current)) |result| pending.append(allocator, result) catch return error.OutOfMemory;
+                const signature = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(current)];
+                if (signature.has_this_type) pending.append(allocator, signature.this_type) catch return error.OutOfMemory;
+            } else if (flags.is_tuple) {
+                const tuple = self.interner.pool.tuple_payloads.items[self.interner.pool.payloadOf(current)];
+                for (self.interner.pool.tuple_element_pool.items[tuple.elements_start..][0..tuple.elements_len]) |element| {
+                    pending.append(allocator, element.type) catch return error.OutOfMemory;
+                }
             } else if (flags.is_keyof) {
                 const index = self.interner.pool.payloadOf(current);
                 if (index < self.interner.pool.keyof_payloads.items.len)
-                    pending.append(allocator, self.interner.pool.keyof_payloads.items[index].operand) catch return true;
+                    pending.append(allocator, self.interner.pool.keyof_payloads.items[index].operand) catch return error.OutOfMemory;
             } else if (flags.is_indexed_access) {
                 const index = self.interner.pool.payloadOf(current);
                 if (index < self.interner.pool.indexed_access_payloads.items.len) {
                     const access = self.interner.pool.indexed_access_payloads.items[index];
-                    pending.appendSlice(allocator, &.{ access.object, access.index }) catch return true;
+                    pending.appendSlice(allocator, &.{ access.object, access.index }) catch return error.OutOfMemory;
                 }
             } else if (flags.is_conditional) {
                 const conditional = self.interner.conditionalPayload(current);
-                pending.appendSlice(allocator, &.{ conditional.check_type, conditional.extends_type, conditional.true_branch, conditional.false_branch }) catch return true;
+                pending.appendSlice(allocator, &.{ conditional.check_type, conditional.extends_type, conditional.true_branch, conditional.false_branch }) catch return error.OutOfMemory;
             } else if (flags.is_mapped) {
                 const mapped = self.interner.mappedPayload(current);
-                pending.appendSlice(allocator, &.{ mapped.constraint, mapped.template }) catch return true;
+                pending.appendSlice(allocator, &.{ mapped.constraint, mapped.template }) catch return error.OutOfMemory;
             } else if (flags.is_template_literal) {
-                pending.appendSlice(allocator, self.interner.templateLiteralTypes(current)) catch return true;
+                pending.appendSlice(allocator, self.interner.templateLiteralTypes(current)) catch return error.OutOfMemory;
             } else if (flags.is_string_mapping) {
-                pending.append(allocator, self.interner.stringMappingPayload(current).inner) catch return true;
+                pending.append(allocator, self.interner.stringMappingPayload(current).inner) catch return error.OutOfMemory;
             }
         }
         return false;
@@ -88589,7 +89068,7 @@ pub const Checker = struct {
             if (current >= self.interner.pool.typeCount()) continue;
             const entry = visited.getOrPut(self.gpa, current) catch return true;
             if (entry.found_existing) continue;
-            if (self.isThisTypeParameter(current)) return true;
+            if (self.isThisTypeParameter(current) or self.isPolymorphicReceiverReference(current)) return true;
             const flags = self.interner.pool.flagsOf(current);
             if (flags.is_union) {
                 pending.appendSlice(self.gpa, self.interner.unionMembers(current)) catch return true;
@@ -89761,11 +90240,10 @@ pub const Checker = struct {
         const homomorphic_source: ?TypeId = blk: {
             if (self.hir.kindOf(m.constraint) != .keyof_type) break :blk null;
             const k = hir_mod.keyofTypeOf(self.hir, m.constraint);
-            const operand = self.lowererLowerWithTypeParams(k.operand) catch break :blk null;
-            if (operand < self.interner.pool.typeCount() and
-                self.interner.pool.flagsOf(operand).is_object_type)
-            {
-                break :blk operand;
+            const operand = self.resolveGenericType(self.lowererLowerWithTypeParams(k.operand) catch break :blk null) catch break :blk null;
+            if (operand < self.interner.pool.typeCount()) {
+                const flags = self.interner.pool.flagsOf(operand);
+                if (flags.is_object_type or flags.is_intersection or flags.is_union or flags.is_tuple) break :blk operand;
             }
             break :blk null;
         };
@@ -89792,10 +90270,18 @@ pub const Checker = struct {
                     try literal_key_types.append(self.gpa, self.interner.internStringLiteral(member.name) catch return error.OutOfMemory);
                 }
                 can_materialize = literal_keys.items.len > 0;
+            } else if (m.remap == hir_mod.none_node_id and !self.containsFreeTypeParameter(source_t)) {
+                // `keyof` can collapse named keys into a broad string or
+                // number domain. Retain the source's actual properties too.
+                const prev_len = literal_keys.items.len;
+                can_materialize = try self.collectKeyofObjectKeys(source_t, &literal_keys) or can_materialize;
+                for (literal_keys.items[prev_len..]) |key_name| {
+                    try literal_key_types.append(self.gpa, self.interner.internStringLiteral(key_name) catch return error.OutOfMemory);
+                }
             }
         }
         if (!can_materialize or literal_keys.items.len == 0) {
-            if (try self.materializeBroadMappedIndexType(node, m, tp.name, constraint_t)) |broad_t| return broad_t;
+            if (try self.materializeBroadMappedIndexType(node, m, tp.name, constraint_t, homomorphic_source)) |broad_t| return broad_t;
             if (m.remap == hir_mod.none_node_id) {
                 try self.reportMappedTypeKeyConstraintIfNeeded(m.constraint, constraint_t);
             }
@@ -89971,7 +90457,7 @@ pub const Checker = struct {
             var src_readonly = false;
             var source_member: ?types.ObjectMember = null;
             if (homomorphic_source) |src_t| {
-                if (self.interner.objectMemberInfo(src_t, key_name)) |info| {
+                if (try self.mappedSourceMemberInfo(src_t, key_name)) |info| {
                     source_member = info;
                     src_optional = info.is_optional;
                     src_readonly = info.is_readonly;
@@ -90005,14 +90491,21 @@ pub const Checker = struct {
                 .declaration_origin = if (source_member) |member| member.declaration_origin else 0,
             });
         }
+        const broad = try self.materializeBroadMappedIndexType(node, m, tp.name, constraint_t, homomorphic_source);
+        const string_index = if (broad) |index_type| self.interner.objectStringIndex(index_type) else types.Primitive.none;
+        const broad_number_index = if (broad) |index_type| self.interner.objectNumberIndex(index_type) else types.Primitive.none;
+        const symbol_index = if (broad) |index_type| self.interner.objectSymbolIndex(index_type) else types.Primitive.none;
         const number_index = if (homomorphic_source) |source_t|
             if (self.isActualTupleType(source_t) and self.interner.objectNumberIndex(source_t) != types.Primitive.none)
                 try self.lowerMappedIndexValue(node, m, tp.name, types.Primitive.number_t, "number")
             else
-                types.Primitive.none
+                broad_number_index
         else
-            types.Primitive.none;
-        const obj_t = self.interner.internObjectTypeWithIndex(built.items, types.Primitive.none, number_index) catch return error.OutOfMemory;
+            broad_number_index;
+        const obj_t = self.interner.internObjectTypeWithIndexAndSymbol(built.items, string_index, number_index, symbol_index) catch return error.OutOfMemory;
+        if (broad) |index_type| if (self.readonly_index_types.get(index_type)) |domains| {
+            try self.readonly_index_types.put(self.gpa, obj_t, domains);
+        };
         if (homomorphic_source) |source_t| {
             if (self.isActualTupleType(source_t)) try self.markTupleOrigin(obj_t);
             if (self.tuple_trailing_variadic_types.get(source_t)) |source_rest_t| {
@@ -90086,6 +90579,7 @@ pub const Checker = struct {
         m: hir_mod.MappedTypePayload,
         type_param_name: hir_mod.StringId,
         constraint_t: TypeId,
+        source_t: ?TypeId,
     ) CheckError!?TypeId {
         if (m.remap != hir_mod.none_node_id) return null;
         const has_string = self.typeContainsBroadKey(constraint_t, types.Primitive.string_t);
@@ -90112,7 +90606,9 @@ pub const Checker = struct {
             number_idx,
             symbol_idx,
         ) catch return error.OutOfMemory;
-        if (m.readonly == 1) try self.readonly_index_types.put(self.gpa, obj_t, .{});
+        const no_substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        const modifiers_source = source_t orelse try self.substitutedKeyofOperand(constraint_t, &no_substitutions);
+        try self.recordMappedIndexReadonly(obj_t, modifiers_source, @fromBackingInt(@intCast(m.readonly)));
         if (self.hir.kindOf(m.constraint) != .keyof_type) {
             self.interner.setTypeSymbol(obj_t, @intCast(node));
         }
@@ -90129,7 +90625,11 @@ pub const Checker = struct {
     ) CheckError!TypeId {
         const key_name = self.string_interner.intern(key_text) catch return error.OutOfMemory;
         const value_t = try self.lowerMappedPropertyValue(node, m, type_param_name, index_t, key_name, 1);
-        return (try self.resolveExactIndexedAccessForArgument(value_t, 0)) orelse value_t;
+        const resolved = (try self.resolveExactIndexedAccessForArgument(value_t, 0)) orelse value_t;
+        return if (m.optional == 1 and self.strict_flags.strict_null_checks)
+            self.unionWithUndefined(resolved)
+        else
+            resolved;
     }
 
     fn typeContainsBroadKey(self: *Checker, t: TypeId, broad_key: TypeId) bool {
@@ -90448,6 +90948,9 @@ pub const Checker = struct {
             return types.Primitive.never;
         }
         if (operand >= self.interner.pool.typeCount()) return types.Primitive.never;
+        // A non-remapped mapped type keeps its declared key domain through
+        // optional and readonly operators, including while still generic.
+        if (self.interner.mappedPayloadOrNull(operand)) |mapped| return mapped.constraint;
 
         if (self.containsFreeTypeParameter(operand) and
             self.interner.pool.flagsOf(operand).is_intersection)
@@ -98172,11 +98675,33 @@ pub const Checker = struct {
                 if (name_text.len == 0) break;
                 const name = self.string_interner.intern(name_text) catch return error.OutOfMemory;
                 const tp_id = blk: {
-                    // Reuse a parameter declared in this function's own
-                    // scope, but let a method's @template T shadow an
-                    // enclosing constructor's T.
-                    const current_scope = &self.narrow_scopes.items[self.narrow_scopes.items.len - 1];
-                    if (current_scope.get(name)) |existing| break :blk existing;
+                    const key: JsDocDeclaredTypeParameterKey = .{ .declaration = fn_node, .name = name };
+                    if (self.jsdoc_declared_type_parameters.get(key)) |existing| {
+                        try self.recordNarrow(name, existing);
+                        break :blk existing;
+                    }
+                    const scope_index = self.narrow_scopes.items.len - 1;
+                    if (self.narrow_scopes.items[scope_index].get(name)) |existing| {
+                        try self.jsdoc_declared_type_parameters.put(self.gpa, key, existing);
+                        break :blk existing;
+                    }
+                    // Reserve the declaration identity before lowering its
+                    // constraint, so recursive references see the same binder.
+                    const fresh = self.interner.internFreshTypeParameterWithFlags(
+                        name,
+                        types.Primitive.unknown,
+                        types.Primitive.none,
+                        variance,
+                        false,
+                    ) catch return error.OutOfMemory;
+                    try self.jsdoc_declared_type_parameters.put(self.gpa, key, fresh);
+                    var complete = false;
+                    errdefer if (!complete) {
+                        _ = self.jsdoc_declared_type_parameters.remove(key);
+                        if (scope_index < self.narrow_scopes.items.len and self.narrow_scopes.items[scope_index].get(name) == fresh)
+                            _ = self.narrow_scopes.items[scope_index].remove(name);
+                    };
+                    try self.recordNarrow(name, fresh);
                     const constraint_t = if (parameter_index == 0 and constraint_text.len > 0)
                         (try self.jsDocTypeTextToTypeAt(src, constraint_text, fn_node)) orelse types.Primitive.unknown
                     else
@@ -98185,14 +98710,10 @@ pub const Checker = struct {
                         try self.preferJsDocConstraintAliasDisplay(constraint_t, constraint_text);
                     }
                     const default_t = try self.jsDocTemplateDefaultType(src, body, default_text, fn_node);
-                    const fresh = self.interner.internFreshTypeParameterWithFlags(
-                        name,
-                        constraint_t,
-                        default_t,
-                        variance,
-                        false,
-                    ) catch return error.OutOfMemory;
-                    try self.recordNarrow(name, fresh);
+                    const payload_index = self.interner.pool.payloadOf(fresh);
+                    self.interner.pool.type_parameter_payloads.items[payload_index].constraint = constraint_t;
+                    self.interner.pool.type_parameter_payloads.items[payload_index].default = default_t;
+                    complete = true;
                     break :blk fresh;
                 };
                 try captured_tp_ids.append(self.gpa, tp_id);
@@ -103323,6 +103844,7 @@ pub const Checker = struct {
         return false;
     }
 
+    /// Read parameters from the constructor's actual checked declaration.
     fn jsDocPrototypeConstructorTemplateParamType(self: *Checker, name: hir_mod.StringId) CheckError!?TypeId {
         const anchor = self.jsdoc_diagnostic_anchor;
         if (anchor == hir_mod.none_node_id) return null;
@@ -103341,8 +103863,6 @@ pub const Checker = struct {
         const body = self.leadingJsDocBodyForFunctionOrOwner(src, constructor) orelse return null;
         if (!jsDocBodyDeclaresTemplateName(body, self.string_interner.get(name))) return null;
 
-        // Reuse the constructor's parameter identity so a method's `T` is
-        // assignable to the same `T` in constructor-inferred instance fields.
         const signature = self.hir.typeOf(constructor);
         if (self.generic_signature_params.get(signature)) |params| {
             for (params) |param| if (self.typeParameterName(param) == name) return param;
@@ -104961,8 +105481,7 @@ pub const Checker = struct {
             try self.checkBuiltinPropertyKeyConstraint(args[1], key_t);
         }
         if ((kind == .partial or kind == .required or kind == .readonly) and source_t < self.interner.pool.typeCount()) {
-            const source_flags = self.interner.pool.flagsOf(source_t);
-            if (!source_flags.is_mapped and self.containsFreeTypeParameter(source_t)) {
+            if (self.interner.mappedPayloadOrNull(source_t) != null or self.containsFreeTypeParameter(source_t)) {
                 const key_name = self.string_interner.intern("__home_mapped_key") catch return error.OutOfMemory;
                 const key_tp = self.interner.internFreshTypeParameterWithFlags(
                     key_name,
@@ -104971,7 +105490,10 @@ pub const Checker = struct {
                     .bivariant,
                     false,
                 ) catch return error.OutOfMemory;
-                const constraint = self.interner.internKeyof(source_t) catch return error.OutOfMemory;
+                const constraint = if (self.interner.mappedPayloadOrNull(source_t)) |mapped|
+                    mapped.constraint
+                else
+                    self.interner.internKeyof(source_t) catch return error.OutOfMemory;
                 const template = self.interner.internIndexedAccess(source_t, key_tp) catch return error.OutOfMemory;
                 const readonly: types.ModifierState = if (kind == .readonly) .add else .none;
                 const optional: types.ModifierState = switch (kind) {
@@ -104979,19 +105501,7 @@ pub const Checker = struct {
                     .required => .remove,
                     else => .none,
                 };
-                const mapped_t = self.interner.internMapped(constraint, template, readonly, optional) catch return error.OutOfMemory;
-                try self.registerAliasDisplayName(mapped_t, r.name, &.{source_t});
-                return mapped_t;
-            }
-            if (source_flags.is_mapped) {
-                const mapped = self.interner.mappedPayload(source_t);
-                const readonly: types.ModifierState = if (kind == .readonly) .add else mapped.readonly;
-                const optional: types.ModifierState = switch (kind) {
-                    .partial => .add,
-                    .required => .remove,
-                    else => mapped.optional,
-                };
-                const mapped_t = self.interner.internMapped(mapped.constraint, mapped.template, readonly, optional) catch return error.OutOfMemory;
+                const mapped_t = self.interner.internMappedWithParameter(constraint, template, key_tp, readonly, optional) catch return error.OutOfMemory;
                 try self.registerAliasDisplayName(mapped_t, r.name, &.{source_t});
                 return mapped_t;
             }
@@ -105063,12 +105573,14 @@ pub const Checker = struct {
                             number_idx != types.Primitive.none or
                             symbol_idx != types.Primitive.none)
                         {
-                            return self.interner.internObjectTypeWithIndexAndSymbol(
+                            const result = self.interner.internObjectTypeWithIndexAndSymbol(
                                 &.{},
                                 string_idx,
                                 number_idx,
                                 symbol_idx,
                             ) catch return error.OutOfMemory;
+                            try self.recordMappedIndexReadonly(result, source_t, .none);
+                            return result;
                         }
                     }
                 }
@@ -105093,7 +105605,7 @@ pub const Checker = struct {
                         }
                     }
                     if (seen) continue;
-                    var combined = self.mappedSourceMemberInfo(source_t, member.name) orelse member;
+                    var combined = (try self.mappedSourceMemberInfo(source_t, member.name)) orelse member;
                     combined.type = (try self.lookupObjectMember(source_t, member.name)) orelse combined.type;
                     try source_members.append(self.gpa, combined);
                 }
@@ -105132,9 +105644,16 @@ pub const Checker = struct {
         // Pick/Omit drop the source index signatures (the result is a
         // closed object over the selected keys); the modifier utilities
         // preserve them.
-        const string_idx = if (wants_keys) types.Primitive.none else self.interner.objectStringIndex(source_t);
-        const number_idx = if (wants_keys) types.Primitive.none else self.interner.objectNumberIndex(source_t);
-        const symbol_idx = if (wants_keys) types.Primitive.none else self.interner.objectSymbolIndex(source_t);
+        var string_idx = if (wants_keys) types.Primitive.none else self.interner.objectStringIndex(source_t);
+        var number_idx = if (wants_keys) types.Primitive.none else self.interner.objectNumberIndex(source_t);
+        var symbol_idx = if (wants_keys) types.Primitive.none else self.interner.objectSymbolIndex(source_t);
+        // Optional mapped index values include undefined. Required removes
+        // named optional markers, but retains that index value evidence.
+        if (kind == .partial and self.strict_flags.strict_null_checks) {
+            if (string_idx != types.Primitive.none) string_idx = try self.unionWithUndefined(string_idx);
+            if (number_idx != types.Primitive.none) number_idx = try self.unionWithUndefined(number_idx);
+            if (symbol_idx != types.Primitive.none) symbol_idx = try self.unionWithUndefined(symbol_idx);
+        }
 
         const result = self.interner.internObjectTypeWithIndexAndSymbol(
             members.items,
@@ -105142,6 +105661,7 @@ pub const Checker = struct {
             number_idx,
             symbol_idx,
         ) catch return error.OutOfMemory;
+        try self.recordMappedIndexReadonly(result, source_t, if (kind == .readonly) .add else .none);
         if (!wants_keys) try self.registerAliasDisplayName(result, r.name, &.{source_t});
         return result;
     }
@@ -108556,6 +109076,9 @@ pub const Checker = struct {
     }
 
     fn checkGlobalSymbolConstructorVarMerge(self: *Checker, node: NodeId) CheckError!bool {
+        // A complete Program compares actual declarations in its shared late
+        // pass. The standalone checker retains its selected-library fallback.
+        if (self.resolved_library_selection != null) return false;
         if (!self.isGlobalSymbolConstructorVarDecl(node)) return false;
         if (!self.effectiveLibraryProvidesConstructor("es2015.symbol")) return false;
         const v = hir_mod.varDeclOf(self.hir, node);
@@ -108585,13 +109108,14 @@ pub const Checker = struct {
     }
 
     fn checkGlobalPromiseConstructorVarMerge(self: *Checker, node: NodeId, final_type: TypeId) CheckError!bool {
+        if (self.resolved_library_selection != null) return false;
         if (self.hir.kindOf(node) != .var_decl or !self.nodeIsTopLevelOfSourceFile(node)) return false;
         if (self.sourceFileSectionIsModule(node)) return false;
         const v = hir_mod.varDeclOf(self.hir, node);
         if (v.name == hir_mod.none_node_id or self.hir.kindOf(v.name) != .identifier) return false;
         const id = hir_mod.identifierOf(self.hir, v.name);
         if (!std.mem.eql(u8, self.string_interner.get(id.name), "Promise")) return false;
-        if (!self.effectiveLibraryProvidesConstructor("es2015.promise")) return false;
+        if (!self.effectiveLibrarySelection().contains("es2015.promise")) return false;
 
         if (v.type_annotation != hir_mod.none_node_id and self.hir.kindOf(v.type_annotation) == .type_ref) {
             const ref = hir_mod.typeRefOf(self.hir, v.type_annotation);
@@ -110963,6 +111487,12 @@ pub const Checker = struct {
         }
     }
 
+    fn isPolymorphicReceiverReference(self: *Checker, t: TypeId) bool {
+        if (t >= self.interner.pool.typeCount() or !self.generic_polymorphic_this_types.contains(t)) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        return flags.is_instantiation and !flags.is_union and !flags.is_intersection;
+    }
+
     fn isThisTypeParameter(self: *Checker, t: TypeId) bool {
         if (!self.interner.isDirectTypeParameter(t)) return false;
         const payload_idx = self.interner.pool.payloadOf(t);
@@ -111030,7 +111560,51 @@ pub const Checker = struct {
         return std.mem.eql(u8, self.string_interner.get(id.name), "this");
     }
 
+    /// Only declarations in global scope contribute to Object.prototype.
+    /// A module-local or nested interface named Object must not shadow it.
+    fn sourceGlobalInterfaceMember(self: *Checker, interface_name: hir_mod.StringId, member_name: hir_mod.StringId) CheckError!?TypeId {
+        const root = if (self.module) |module| module.root.introducing_node else blk: {
+            var node: NodeId = 1;
+            while (node < self.hir.nodeCount()) : (node += 1) {
+                if (self.hir.kindOf(node) == .block_stmt and self.hir.parentOf(node) == hir_mod.none_node_id) break :blk node;
+            }
+            return null;
+        };
+        if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+            const declaration = self.unwrapExportDecl(raw);
+            if (self.namespaceIsDeclareGlobalAugmentation(declaration)) {
+                for (hir_mod.namespaceBody(self.hir, declaration)) |body_raw| {
+                    const iface = self.unwrapExportDecl(body_raw);
+                    if (self.hir.kindOf(iface) != .interface_decl or self.declarationName(iface) != interface_name) continue;
+                    if (self.hir.typeOf(iface) == types.Primitive.none) try self.checkInterfaceDecl(iface);
+                    if (try self.lookupObjectMember(self.hir.typeOf(iface), member_name)) |member| return member;
+                }
+            } else if (self.hir.kindOf(declaration) == .interface_decl and
+                self.declarationName(declaration) == interface_name and
+                !self.rootHasTopLevelExternalModuleMarker(declaration))
+            {
+                if (self.hir.typeOf(declaration) == types.Primitive.none) try self.checkInterfaceDecl(declaration);
+                if (try self.lookupObjectMember(self.hir.typeOf(declaration), member_name)) |member| return member;
+            }
+        }
+        return null;
+    }
+
     fn broadObjectPrototypeMember(self: *Checker, name: hir_mod.StringId) CheckError!?TypeId {
+        if (self.string_interner.lookup("Object")) |object_name| {
+            if (try self.sourceGlobalInterfaceMember(object_name, name)) |member| return member;
+            if (self.programGlobalType(object_name)) |object_type| {
+                if (object_type >= types.Primitive.first_dynamic) {
+                    if (try self.lookupObjectMember(object_type, name)) |member| return member;
+                }
+            }
+        }
+        // A complete Program's actual global declarations own this surface.
+        // Partial standalone checks can still use a selected standard library.
+        if (self.resolved_library_selection != null) return null;
+        if (try self.declaredInterfaceMember("Object", name)) |member| return member;
+        if (!self.effectiveLibrarySelection().contains("es5")) return null;
         const text = self.string_interner.get(name);
         if (std.mem.eql(u8, text, "constructor")) {
             // Every object inherits `constructor: Function` from
@@ -111098,8 +111672,43 @@ pub const Checker = struct {
 
     fn declaredInterfaceMember(self: *Checker, interface_name: []const u8, member_name: hir_mod.StringId) CheckError!?TypeId {
         const id = self.string_interner.intern(interface_name) catch return error.OutOfMemory;
-        const iface_t = self.type_names.get(id) orelse return null;
+        const iface_t = self.type_names.get(id) orelse self.programGlobalType(id) orelse return null;
         return self.lookupObjectMember(iface_t, member_name);
+    }
+
+    fn stringPrototype(self: *Checker) CheckError!TypeId {
+        const base = lib.stringProto(&self.lib_cache, self.interner, self.string_interner, self.gpa, &self.rest_signatures) catch return error.OutOfMemory;
+        const capabilities = self.configuredLibrarySelection();
+        if (!capabilities.contains("es2020.string")) return base;
+        const locale_info = capabilities.contains("esnext.intl");
+        const variant: usize = @intFromBool(locale_info);
+        if (self.lib_cache.string_intl_protos[variant] != types.Primitive.none) return self.lib_cache.string_intl_protos[variant];
+
+        // lib.es2020.string adds an overload alongside both ES5 declarations.
+        // Retain its actual locale domain so normal overload resolution owns
+        // applicability, readonly locale lists, and diagnostic selection.
+        const name = self.string_interner.intern("localeCompare") catch return error.OutOfMemory;
+        var options = types.Primitive.none;
+        for (self.interner.objectMembers(base)) |member| {
+            if (member.name != name) continue;
+            const parameters = self.interner.signatureParams(member.type);
+            if (parameters.len == 3) options = parameters[2];
+        }
+        std.debug.assert(options != types.Primitive.none);
+        const locale = try self.intlLocaleInstanceType(locale_info);
+        const single = try self.interner.internUnion(&.{ types.Primitive.string_t, locale });
+        const list = try self.internReadonlyArrayType(single);
+        const locales = try self.interner.internUnion(&.{ single, list, types.Primitive.undefined_t });
+        const signature = try self.interner.internSignature(&.{ types.Primitive.string_t, locales, options }, types.Primitive.number_t, false);
+        try self.signature_min_args.put(self.gpa, signature, 1);
+        const base_members = self.interner.objectMembers(base);
+        const members = try self.gpa.alloc(types.ObjectMember, base_members.len + 1);
+        defer self.gpa.free(members);
+        @memcpy(members[0..base_members.len], base_members);
+        members[base_members.len] = .{ .name = name, .type = signature, .is_optional = false, .is_readonly = false, .is_method = true };
+        const result = try self.interner.internObjectType(members);
+        self.lib_cache.string_intl_protos[variant] = result;
+        return result;
     }
 
     fn primitivePrototypeMember(self: *Checker, receiver_t: TypeId, member_name: hir_mod.StringId) CheckError!?TypeId {
@@ -111120,7 +111729,7 @@ pub const Checker = struct {
         }
         if (self.typeHasStringPrimitivePart(receiver_t)) {
             if (try self.declaredInterfaceMember("String", member_name)) |t| return t;
-            if (lib.stringProto(&self.lib_cache, self.interner, self.string_interner, self.gpa, &self.rest_signatures)) |proto| {
+            if (self.stringPrototype()) |proto| {
                 if (self.interner.objectMember(proto, member_name)) |t| return t;
             } else |_| {}
             if (try self.broadObjectPrototypeMember(member_name)) |t| return t;
@@ -111951,7 +112560,7 @@ pub const Checker = struct {
             if (!accepts and !arity_ok) continue;
             const raw_ret = self.interner.signatureReturn(sig) orelse types.Primitive.any;
             const param_ts = self.interner.signatureParams(sig);
-            const instantiated = self.instantiateReturn(sig, hir_mod.none_node_id, args, param_ts, arg_types, raw_ret) catch raw_ret;
+            const instantiated = try self.instantiateReturn(sig, hir_mod.none_node_id, args, param_ts, arg_types, raw_ret);
             try returns.append(self.gpa, instantiated);
         }
         if (returns.items.len == 0) return null;
@@ -112427,8 +113036,20 @@ pub const Checker = struct {
         if (!try self.collectResolvedUnionSignatures(callee_t, is_construct, &signatures)) return null;
         if (signatures.items.len == 0) return null;
 
+        const declaration_signatures = try self.gpa.dupe(TypeId, signatures.items);
+        defer self.gpa.free(declaration_signatures);
+        // Resolve the combined signature's call binders before checking its
+        // callback body. Its formal result parameter is inference evidence,
+        // not a universal return type the callback must already satisfy.
+        if (hir_mod.callTypeArgs(self.hir, call_node).len == 0) {
+            for (signatures.items) |*signature| {
+                signature.* = try self.instantiateSignatureFromArgs(signature.*, args, arg_types);
+            }
+        }
         var selected: TypeId = types.Primitive.none;
-        for (signatures.items) |signature| {
+        for (signatures.items, declaration_signatures) |signature, declaration| {
+            if (hir_mod.callTypeArgs(self.hir, call_node).len == 0 and
+                !try self.inferredCallSatisfiesGenericConstraints(declaration, args, arg_types)) continue;
             if (!try self.signatureAccepts(call_node, signature, args, arg_types)) continue;
             selected = signature;
             break;
@@ -112517,6 +113138,22 @@ pub const Checker = struct {
             );
         }
 
+        if (hir_mod.callTypeArgs(self.hir, call_node).len == 0) {
+            for (signatures.items, declaration_signatures) |signature, declaration| {
+                if (signature != selected) continue;
+                if (!self.generic_signature_params.contains(declaration)) break;
+                // Substitution removes fixed call binders. Validate the
+                // selected declaration's original constraints through the
+                // ordinary argument checker, including fresh-object errors.
+                var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                defer substitutions.deinit(self.gpa);
+                try self.inferCallSubstitutions(declaration, args, arg_types, &substitutions);
+                const parameters = try self.gpa.dupe(TypeId, self.interner.signatureParams(declaration));
+                defer self.gpa.free(parameters);
+                try self.checkGenericSignatureArgumentConstraints(args, arg_types, parameters, &substitutions);
+                break;
+            }
+        }
         if (is_construct and self.signatureIsAbstractConstruct(selected)) {
             try self.report(
                 call_node,
@@ -114493,7 +115130,9 @@ pub const Checker = struct {
             defer kept.deinit(self.gpa);
             for (self.interner.unionMembers(current)) |member| {
                 if (target_class) |target_name| {
-                    if (self.classNameForInstanceType(member)) |member_name| {
+                    const member_class = self.classNameForInstanceType(member) orelse
+                        if (self.typeParameterBaseConstraint(member)) |constraint| self.classNameForInstanceType(constraint) else null;
+                    if (member_class) |member_name| {
                         if (member_name == target_name or self.classExtendsClass(member_name, target_name)) {
                             try self.appendUniqueTypeId(&kept, member);
                         } else if (self.classExtendsClass(target_name, member_name)) {
@@ -114502,6 +115141,9 @@ pub const Checker = struct {
                         continue;
                     }
                 }
+                // Primitive constituents cannot be instances of a class,
+                // even when its empty structural shape accepts primitives.
+                if (self.isConcretePrimitiveLike(member)) continue;
                 if (member == target or
                     (self.engine.isAssignableTo(member, target) catch false) or
                     self.instanceofGenericDisplayFamilyMatches(member, target) or
@@ -118813,6 +119455,11 @@ pub const Checker = struct {
 
     fn rollbackProgramGenericInstancesChecked(self: *Checker, watermark: TypeId) error{OutOfMemory}!void {
         try self.removeProgramEntriesFrom(&self.program_generic_definitions, watermark, false, true);
+        try self.removeProgramEntriesFrom(&self.program_declaration_this_types, watermark, false, true);
+        try self.removeProgramEntriesFrom(&self.declaration_this_types, watermark, true, true);
+        try self.removeProgramEntriesFrom(&self.generic_polymorphic_this_types, watermark, true, false);
+        try self.removeProgramEntriesFrom(&self.polymorphic_this_boundaries, watermark, true, false);
+        try self.removeProgramEntriesFrom(&self.implicit_index_excluded_types, watermark, true, false);
         try self.removeProgramEntriesFrom(&self.program_contextual_types, watermark, true, false);
         try self.removeProgramEntriesFrom(&self.program_contextual_member_projections, watermark, false, true);
         try self.removeProgramEntriesFrom(&self.program_class_declarations, watermark, true, false);
@@ -118883,10 +119530,10 @@ pub const Checker = struct {
 
     fn clearProgramGenericInstances(self: *Checker) void {
         self.program_generic_definitions.clearRetainingCapacity();
+        self.program_declaration_this_types.clearRetainingCapacity();
         self.program_contextual_declarations.clearRetainingCapacity();
         self.program_contextual_declarations_active.clearRetainingCapacity();
         self.program_contextual_types.clearRetainingCapacity();
-        self.program_contextual_function_nodes.clearRetainingCapacity();
         self.program_contextual_type_origins.clearRetainingCapacity();
         self.program_contextual_member_projections.clearRetainingCapacity();
         self.program_class_declarations.clearRetainingCapacity();
@@ -118973,6 +119620,31 @@ pub const Checker = struct {
         return predicateForRelation(checked.signature_predicates.get(signature));
     }
 
+    fn signatureMinimumArgumentsForEngine(context: *anyopaque, signature: TypeId) ?usize {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        return self.signature_min_args.get(signature);
+    }
+
+    fn checkedSignatureMinimumArgumentsForEngine(context: *anyopaque, signature: TypeId) ?usize {
+        const checked: *const CheckedTypes = @ptrCast(@alignCast(context));
+        return checked.signature_min_args.get(signature);
+    }
+
+    fn signatureTypeParametersForEngine(context: *anyopaque, signature: TypeId) []const TypeId {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        return self.generic_signature_params.get(signature) orelse &.{};
+    }
+
+    fn checkedSignatureTypeParametersForEngine(context: *anyopaque, signature: TypeId) []const TypeId {
+        const checked: *const CheckedTypes = @ptrCast(@alignCast(context));
+        return checked.generic_signature_params.get(signature) orelse &.{};
+    }
+
+    fn checkedRetainSignatureMetadataForEngine(context: *anyopaque, gpa: std.mem.Allocator, signature: TypeId, semantics: relation.Engine.SignatureSemantics) error{OutOfMemory}!void {
+        const checked: *CheckedTypes = @ptrCast(@alignCast(context));
+        try checked.retainSignatureMetadata(gpa, signature, semantics);
+    }
+
     fn checkedSignatureCallbackParameterEligibleForEngine(context: *anyopaque, signature: TypeId, index: usize, callback: TypeId) bool {
         const checked: *const CheckedTypes = @ptrCast(@alignCast(context));
         if (index > std.math.maxInt(u16)) return false;
@@ -119015,6 +119687,13 @@ pub const Checker = struct {
     fn resolveGenericType(self: *Checker, t: TypeId) CheckError!TypeId {
         if (t >= self.interner.pool.typeCount()) return t;
         const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_keyof and !flags.is_union and !flags.is_intersection) {
+            // A recursive receiver's key query can be created before its
+            // generic body is complete. Resolve its keys on demand once the
+            // referenced declaration surface is available.
+            const operand = self.interner.pool.keyof_payloads.items[self.interner.pool.payloadOf(t)].operand;
+            return try self.keyofTypeFromOperand(try self.resolveGenericType(operand));
+        }
         if (!flags.is_instantiation and !flags.is_union and !flags.is_intersection) return t;
         if (self.generic_instances.get(t)) |result| return result;
         const defer_before = self.instantiation_defer_events;
@@ -119079,7 +119758,9 @@ pub const Checker = struct {
             }
         }
         if (definition.body == types.Primitive.none) {
-            if (self.local_alias_origins.contains(reference.origin)) self.instantiation_defer_events +%= 1;
+            // Reserved receiver definitions are incomplete too. A containing
+            // compound cannot cache this query until the body is published.
+            self.instantiation_defer_events +%= 1;
             return t;
         }
         const parameters = local_parameters orelse self.interner.pool.type_arg_pool.items[definition.parameters_start..][0..definition.parameters_len];
@@ -119089,7 +119770,7 @@ pub const Checker = struct {
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
         for (parameters, args) |parameter, arg| try subs.put(self.gpa, parameter, arg);
-        const substituted = try self.substituteType(definition.body, &subs);
+        const substituted = try self.instantiateInterfaceBody(definition.body, &subs);
         var result = try self.resolveGenericType(substituted);
         if (self.program_definition_union_aliases.get(reference.origin)) |origin| {
             if (result < self.interner.pool.typeCount() and self.interner.pool.flagsOf(result).is_union) {
@@ -119161,11 +119842,7 @@ pub const Checker = struct {
         }
         const expression = declaration.body orelse return error.UnsupportedProgramType;
         const body = try self.lowerProgramExpression(expression, declaration, parameters);
-        if (declaration.is_class or declaration.is_interface) {
-            try self.polymorphic_this_boundaries.put(self.gpa, body, {});
-            try self.implicit_index_excluded_types.put(self.gpa, body, {});
-            self.engine.implicit_index_excluded_types = &self.implicit_index_excluded_types;
-        }
+        try self.completeProgramDeclarationReceiver(declaration, body);
         if (declaration.is_interface and !self.ordered_overload_types.contains(body)) try self.ordered_overload_types.put(self.gpa, body, body);
         self.interner.completeGenericDefinition(definition, parameters, body) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -119189,6 +119866,33 @@ pub const Checker = struct {
         self.engine.type_substitution = .{ .context = self, .substitute = substituteTypeForEngine };
         self.engine.generic_instance_origins = &self.generic_instance_origins;
         return definition;
+    }
+
+    fn completeProgramDeclarationReceiver(self: *Checker, declaration: *const ProgramClassSchema.Declaration, body: TypeId) CheckError!void {
+        if (!declaration.is_class and !declaration.is_interface) return;
+        try self.polymorphic_this_boundaries.put(self.gpa, body, {});
+        try self.implicit_index_excluded_types.put(self.gpa, body, {});
+        self.engine.implicit_index_excluded_types = &self.implicit_index_excluded_types;
+        if (self.program_declaration_this_types.get(declaration)) |receiver| {
+            try self.declaration_this_types.put(self.gpa, body, receiver);
+            self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(receiver)].constraint = body;
+        }
+    }
+
+    fn programDeclarationDefinitionIsIncomplete(self: *Checker, declaration: *const ProgramClassSchema.Declaration) bool {
+        const definition = self.program_generic_definitions.get(declaration) orelse return false;
+        const payload = self.interner.genericDefinition(definition) orelse return false;
+        return payload.body == types.Primitive.none;
+    }
+
+    fn programDeclarationThisType(self: *Checker, declaration: *const ProgramClassSchema.Declaration) CheckError!TypeId {
+        if (self.program_declaration_this_types.get(declaration)) |receiver| return receiver;
+        try self.program_declaration_this_types.ensureUnusedCapacity(self.gpa, 1);
+        if (declaration.parameters.len > 0) try self.generic_polymorphic_this_types.ensureUnusedCapacity(self.gpa, 1);
+        const receiver = try self.freshThisTypeParameter(self.string_interner.intern("this") catch return error.OutOfMemory);
+        self.program_declaration_this_types.putAssumeCapacity(declaration, receiver);
+        if (declaration.parameters.len > 0) self.generic_polymorphic_this_types.putAssumeCapacity(receiver, {});
+        return receiver;
     }
 
     fn programSchemaSupported(self: *Checker, schema: *const ProgramClassSchema.Schema) CheckError!bool {
@@ -119325,7 +120029,13 @@ pub const Checker = struct {
         supplied: []const TypeId,
     ) ProgramTypeError!TypeId {
         if (supplied.len > declaration.parameters.len) return error.UnsupportedProgramType;
-        if (self.program_contextual_declarations_active.contains(declaration)) return types.Primitive.any;
+        if (self.program_contextual_declarations_active.contains(declaration)) {
+            // An explicit recursive application can retain its owner and
+            // arguments until the reserved formal body is complete.
+            if (supplied.len == declaration.parameters.len and self.programDeclarationDefinitionIsIncomplete(declaration))
+                return self.programDeclarationReference(declaration, supplied, &.{});
+            return types.Primitive.any;
+        }
         try self.program_contextual_declarations_active.put(self.gpa, declaration, {});
         defer _ = self.program_contextual_declarations_active.remove(declaration);
 
@@ -119337,8 +120047,7 @@ pub const Checker = struct {
             const default = parameter.default orelse return error.UnsupportedProgramType;
             args[index] = try self.lowerProgramExpression(default, declaration, args);
         }
-        const body = declaration.body orelse return error.UnsupportedProgramType;
-        const result = try self.lowerProgramExpression(body, declaration, args);
+        const result = try self.instantiateProgramDeclaration(declaration, args, &.{});
         try self.recordProgramContextualTypeOrigin(result, declaration, args, false);
         return result;
     }
@@ -119551,12 +120260,20 @@ pub const Checker = struct {
                 .bivariant,
                 false,
             ) catch return error.OutOfMemory;
-            return self.interner.internMapped(
+            const mapped = self.interner.internMappedWithParameter(
                 self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(key_t)].constraint,
                 self.interner.internIndexedAccess(source_t, key_t) catch return error.OutOfMemory,
+                key_t,
                 .none,
                 .add,
             ) catch return error.OutOfMemory;
+            const projection = if (string_index_t != types.Primitive.none) blk: {
+                const index = self.interner.internObjectTypeWithIndexAndSymbol(&.{}, string_index_t, types.Primitive.none, types.Primitive.none) catch return error.OutOfMemory;
+                break :blk self.interner.internIntersection(&.{ mapped, index }) catch return error.OutOfMemory;
+            } else mapped;
+            // A homomorphic read applies to each concrete union member. Keep
+            // that application symbolic while its source parameter is free.
+            return self.interner.internConditional(source_t, types.Primitive.any, projection, types.Primitive.never) catch return error.OutOfMemory;
         }
         if (!flags.is_object_type) return source_t;
         const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(source_t));
@@ -119815,7 +120532,7 @@ pub const Checker = struct {
                         break;
                     };
                     if (seen) continue;
-                    var combined = self.mappedSourceMemberInfo(source_t, member.name) orelse member;
+                    var combined = (try self.mappedSourceMemberInfo(source_t, member.name)) orelse member;
                     combined.type = (try self.lookupObjectMember(source_t, member.name)) orelse combined.type;
                     try source_members.append(self.gpa, combined);
                 }
@@ -119918,9 +120635,17 @@ pub const Checker = struct {
             .opaque_leaf => return types.Primitive.any,
             .primitive => |type_id| return type_id,
             .polymorphic_this => {
-                const bound = try self.freshThisTypeParameter(self.string_interner.intern("this") catch return error.OutOfMemory);
-                if (declaration.parameters.len > 0) try self.generic_polymorphic_this_types.put(self.gpa, bound, {});
-                return bound;
+                // A projected member uses its concrete caller. A definition
+                // built during that read must still own a formal receiver.
+                if (!self.programDeclarationDefinitionIsIncomplete(declaration)) {
+                    var active_receivers = self.program_contextual_class_receivers.iterator();
+                    while (active_receivers.next()) |entry| {
+                        const owner = entry.key_ptr.*;
+                        if (owner.value_side == declaration.value_side and owner.position == declaration.position and std.mem.eql(u8, owner.path, declaration.path))
+                            return entry.value_ptr.*;
+                    }
+                }
+                return self.programDeclarationThisType(declaration);
             },
             .builtin_object => |name| return self.lowerBuiltinObjectType(name) orelse if (declaration.contextual_only) types.Primitive.any else error.UnsupportedProgramType,
             .builtin_reference => |reference| {
@@ -120185,7 +120910,7 @@ pub const Checker = struct {
                 return sig;
             },
             .reference => |ref| {
-                if (programClassReferenceIsIdentity(ref)) {
+                if (!self.programDeclarationDefinitionIsIncomplete(declaration) and programClassReferenceIsIdentity(ref)) {
                     if (self.program_contextual_class_receivers.get(ref.declaration)) |receiver_t| return receiver_t;
                 }
                 const contextual_projection = ref.contextual_projection or declaration.contextual_projection;
@@ -120569,6 +121294,8 @@ pub const Checker = struct {
         strict: bool,
     ) ProgramTypeError!TypeId {
         _ = anchor;
+        const watermark = self.interner.pool.typeCount();
+        errdefer self.rollbackProgramGenericInstancesFrom(watermark);
         const origin = try self.syntheticProgramClassOrigin(exported_class);
         var class_params: std.ArrayListUnmanaged(TypeId) = .empty;
         defer class_params.deinit(self.gpa);
@@ -120607,47 +121334,82 @@ pub const Checker = struct {
                 }
             }
         }
-        var instance_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
-        defer instance_members.deinit(self.gpa);
-        for (exported_class.members) |member| {
-            const member_name = self.string_interner.intern(member.name) catch return error.OutOfMemory;
-            if (exported_class.schema) |schema| {
-                if (try self.programClassOwnMember(schema.declaration, class_params.items, member_name)) |projected| {
-                    try instance_members.append(self.gpa, projected);
-                    continue;
-                }
-            }
-            const member_t = try self.programExportedClassMemberType(member.type_name);
-            try instance_members.append(self.gpa, .{
-                .name = member_name,
-                .type = member_t,
-                .is_optional = false,
-                .is_readonly = false,
-                .is_method = member.is_method,
-                .visibility = switch (member.visibility) {
-                    .public => .public,
-                    .protected => .protected,
-                    .private => .private,
-                },
-                .declaration_origin = if (member.visibility == .public) 0 else origin,
-            });
-        }
-        var instance_t = self.interner.internObjectType(instance_members.items) catch return error.OutOfMemory;
+        var schema_instance: ?TypeId = null;
         if (!exported_class.schema_member_projection_only or strict) {
             if (exported_class.schema) |schema| {
                 const declaration = schema.declaration;
-                if (declaration.parameters.len == class_params.items.len and
-                    try self.programSchemaSupported(schema))
-                {
-                    if (declaration.body) |body| {
-                        const schema_t = self.lowerProgramExpression(body, declaration, class_params.items) catch |err| switch (err) {
+                if (declaration.parameters.len == class_params.items.len and try self.programSchemaSupported(schema)) {
+                    if (declaration.body != null) {
+                        schema_instance = self.instantiateProgramDeclaration(declaration, class_params.items, &.{}) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
-                            error.UnsupportedProgramType => if (strict) return error.UnsupportedProgramType else instance_t,
+                            error.UnsupportedProgramType => if (strict) return error.UnsupportedProgramType else null,
                         };
-                        instance_t = self.resolveGenericType(schema_t) catch schema_t;
                     }
                 } else if (strict) return error.UnsupportedProgramType;
             } else if (strict) return error.UnsupportedProgramType;
+        }
+        // A partial class projection owns a separate formal receiver body.
+        // Its supported members must not complete the ordinary declaration.
+        var projection_declaration: ?*const ProgramClassSchema.Declaration = null;
+        var projection_definition: ?TypeId = null;
+        errdefer if (projection_definition) |definition| self.interner.abandonGenericDefinition(definition);
+        if (schema_instance == null) {
+            if (exported_class.schema) |schema| {
+                const projected = try self.diag_arena.allocator().create(ProgramClassSchema.Declaration);
+                projected.* = schema.declaration.*;
+                projected.contextual_projection = true;
+                projection_declaration = projected;
+                if (self.program_generic_definitions.get(projected)) |definition| {
+                    schema_instance = try self.resolveGenericType(try self.interner.internInstantiation(definition, class_params.items));
+                } else {
+                    const definition = try self.interner.reserveGenericDefinition();
+                    projection_definition = definition;
+                    try self.program_generic_definitions.put(self.gpa, projected, definition);
+                }
+            }
+        }
+        var instance_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer instance_members.deinit(self.gpa);
+        if (schema_instance == null) {
+            for (exported_class.members) |member| {
+                const member_name = self.string_interner.intern(member.name) catch return error.OutOfMemory;
+                if (projection_declaration) |declaration| {
+                    if (try self.programClassOwnMember(declaration, class_params.items, member_name)) |projected| {
+                        try instance_members.append(self.gpa, projected);
+                        continue;
+                    }
+                }
+                const member_t = try self.programExportedClassMemberType(member.type_name);
+                try instance_members.append(self.gpa, .{
+                    .name = member_name,
+                    .type = member_t,
+                    .is_optional = false,
+                    .is_readonly = false,
+                    .is_method = member.is_method,
+                    .visibility = switch (member.visibility) {
+                        .public => .public,
+                        .protected => .protected,
+                        .private => .private,
+                    },
+                    .declaration_origin = if (member.visibility == .public) 0 else origin,
+                });
+            }
+        }
+        var instance_t = schema_instance orelse self.interner.internObjectType(instance_members.items) catch return error.OutOfMemory;
+        if (projection_definition) |definition| {
+            const declaration = projection_declaration.?;
+            try self.completeProgramDeclarationReceiver(declaration, instance_t);
+            self.interner.completeGenericDefinition(definition, class_params.items, instance_t) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidTypeGraph => return error.UnsupportedProgramType,
+            };
+            try self.program_definition_names.put(self.gpa, definition, class_name);
+            try self.program_definition_classes.put(self.gpa, definition, .{
+                .name = class_name,
+                .origin = try self.programSchemaDeclarationOrigin(declaration),
+                .declaration = declaration,
+            });
+            instance_t = try self.resolveGenericType(try self.interner.internInstantiation(definition, class_params.items));
         }
         const any_array = self.interner.internArrayType(self.string_interner, types.Primitive.any) catch return error.OutOfMemory;
         const construct_params = [_]TypeId{any_array};
@@ -123178,7 +123940,7 @@ pub const Checker = struct {
                         break :blk self.lowerBuiltinObjectType(self.string_interner.get(id.name)) orelse types.Primitive.any;
                     }
                     if (std.mem.eql(u8, self.string_interner.get(id.name), "Promise")) {
-                        const contextual_payload = self.contextualPromiseConstructorPayload(node);
+                        const contextual_payload = try self.contextualPromiseConstructorPayload(node);
                         const inferred_payload = try self.inferPromiseConstructorPayload(args);
                         const payload_t = if (type_arg_nodes.len > 0)
                             self.lowererLowerWithTypeParams(type_arg_nodes[0]) catch types.Primitive.unknown
@@ -124481,7 +125243,7 @@ pub const Checker = struct {
                             break :blk try self.optionalChainResult(ret, call_is_optional_chain);
                         }
                         const param_ts = self.interner.signatureParams(effective_callee_t);
-                        const instantiated = self.instantiateReturn(effective_callee_t, c.callee, args, param_ts, arg_types.items, ret) catch ret;
+                        const instantiated = try self.instantiateReturn(effective_callee_t, c.callee, args, param_ts, arg_types.items, ret);
                         break :blk try self.optionalChainResult(instantiated, call_is_optional_chain);
                     }
                 }
@@ -124840,6 +125602,11 @@ pub const Checker = struct {
                     obj_t = types.Primitive.any;
                 }
                 if (obj_t == types.Primitive.unknown) {
+                    if (!self.strict_flags.strict_null_checks and self.shouldReportUnknownOperand(m.object)) {
+                        if (try self.broadObjectPrototypeMember(m.name)) |member| break :blk member;
+                        try self.reportPropertyDoesNotExistOnType(node, m.name, obj_t);
+                        break :blk try self.recordUnmodeledAny(node);
+                    }
                     if (self.shouldReportUnknownOperand(m.object)) {
                         try self.reportUnknownObjectOperand(m.object);
                         break :blk try self.recordUnmodeledAny(node);
@@ -125777,7 +126544,7 @@ pub const Checker = struct {
                 const resolved_raw_obj_t = self.resolvedRecursiveInterfaceType(raw_obj_t);
                 const element_is_optional_chain = self.expressionIsOptionalChain(e.object) or
                     (e.optional and self.typeIsPossiblyNullishStrict(resolved_raw_obj_t));
-                const obj_t = if (element_is_optional_chain)
+                var obj_t = if (element_is_optional_chain)
                     self.nonNullishAccessType(resolved_raw_obj_t) catch resolved_raw_obj_t
                 else if (self.strict_flags.strict_null_checks and
                     self.typeIsPossiblyNullishStrict(resolved_raw_obj_t))
@@ -125890,11 +126657,19 @@ pub const Checker = struct {
                     break :blk types.Primitive.any;
                 }
                 if (obj_t == types.Primitive.unknown) {
-                    if (self.shouldReportUnknownOperand(e.object)) {
-                        try self.reportUnknownObjectOperand(e.object);
-                        break :blk try self.recordUnmodeledAny(node);
+                    if (self.expressionRootHasUnresolvedAnnotation(e.object)) break :blk types.Primitive.any;
+                    if (self.strict_flags.strict_null_checks) {
+                        if (self.shouldReportUnknownOperand(e.object)) {
+                            try self.reportUnknownObjectOperand(e.object);
+                            break :blk try self.recordUnmodeledAny(node);
+                        }
+                        break :blk types.Primitive.any;
                     }
-                    break :blk types.Primitive.any;
+                    // Native loose-null checking indexes the apparent empty
+                    // object through the ordinary key and property pipeline.
+                    if (self.empty_apparent_object_type == types.Primitive.none)
+                        self.empty_apparent_object_type = try self.interner.internObjectType(&.{});
+                    obj_t = self.empty_apparent_object_type;
                 }
                 if (try self.checkJsObjectLiteralExpandoMemberKey(node)) |key| {
                     if (self.checkjs_object_expando_narrows.get(key)) |nt| {
@@ -126900,7 +127675,7 @@ pub const Checker = struct {
                 // tuple target. This matters in nested positions such as an
                 // object member returned by an IIFE: retaining `T[]` there
                 // loses the fixed length before the outer object is related.
-                if (self.arrayLiteralIsDirectIifeResultMember(node)) if (self.contextualTargetTypeForExpression(node)) |target_t| {
+                if (self.arrayLiteralIsDirectIifeResultMember(node)) if (try self.contextualTargetTypeForExpression(node)) |target_t| {
                     if (self.isActualTupleType(target_t) and
                         try self.arrayLiteralAssignableToTupleTarget(node, target_t, false))
                     {
@@ -132267,9 +133042,6 @@ pub const Checker = struct {
     ) CheckError!void {
         self.contextual_function_check_depth += 1;
         defer self.contextual_function_check_depth -= 1;
-        const program_contextual = self.program_contextual_types.contains(sig) or
-            self.program_contextual_function_nodes.contains(fn_node);
-        defer if (program_contextual) self.deduplicateDiagnosticsWithin(fn_node);
         self.clearCachedTypesWithin(fn_node);
         const all_params = hir_mod.fnParams(self.hir, fn_node);
         const explicit_this_param = if (all_params.len > 0 and self.isThisParameter(all_params[0]))
@@ -132595,33 +133367,6 @@ pub const Checker = struct {
                 }
             }
             if (remove) continue;
-            self.diagnostics.items[write_i] = diagnostic;
-            write_i += 1;
-        }
-        self.diagnostics.shrinkRetainingCapacity(write_i);
-    }
-
-    /// Program-exported contextual signatures can cause the same callback
-    /// body to be revisited while owner defaults and consumer flow settle.
-    /// Collapse only byte-identical diagnostics on the exact same AST node,
-    /// and only for those source-owned signatures. General contextual checks
-    /// retain their existing multi-pass diagnostic behavior.
-    fn deduplicateDiagnosticsWithin(self: *Checker, fn_node: NodeId) void {
-        var write_i: usize = 0;
-        for (self.diagnostics.items) |diagnostic| {
-            var duplicate = false;
-            if (self.nodeIsAncestorOf(fn_node, diagnostic.node)) {
-                for (self.diagnostics.items[0..write_i]) |prior| {
-                    if (prior.node == diagnostic.node and
-                        prior.code == diagnostic.code and
-                        std.mem.eql(u8, prior.message, diagnostic.message))
-                    {
-                        duplicate = true;
-                        break;
-                    }
-                }
-            }
-            if (duplicate) continue;
             self.diagnostics.items[write_i] = diagnostic;
             write_i += 1;
         }
@@ -139629,8 +140374,8 @@ pub const Checker = struct {
         return null;
     }
 
-    fn contextualPromiseConstructorPayload(self: *Checker, node: NodeId) ?TypeId {
-        const target_t = self.contextualTargetTypeForExpression(node) orelse
+    fn contextualPromiseConstructorPayload(self: *Checker, node: NodeId) CheckError!?TypeId {
+        const target_t = try self.contextualTargetTypeForExpression(node) orelse
             self.enclosingReturnTargetType(node) orelse
             return null;
         return switch (self.promiseLikeResult(target_t)) {
@@ -139941,7 +140686,11 @@ pub const Checker = struct {
         out: *std.ArrayListUnmanaged(TypeId),
     ) CheckError!void {
         if (self.typeHasStringPrimitivePart(t)) {
-            const proto = lib.stringProto(&self.lib_cache, self.interner, self.string_interner, self.gpa, &self.rest_signatures) catch return error.OutOfMemory;
+            if (try self.declaredInterfaceMember("String", name)) |member| {
+                try self.collectCallSignatures(member, out);
+                return;
+            }
+            const proto = self.stringPrototype() catch return error.OutOfMemory;
             for (0..self.interner.objectMembers(proto).len) |borrow_index_0| {
                 const member = self.interner.objectMembers(proto)[borrow_index_0];
                 if (member.name == name) try self.collectCallSignatures(member.type, out);
@@ -140442,7 +141191,7 @@ pub const Checker = struct {
             }
             const ret = self.interner.signatureReturn(final_sig) orelse types.Primitive.any;
             const param_ts = self.interner.signatureParams(final_sig);
-            const instantiated = self.instantiateReturn(final_sig, callee, args, param_ts, final_arg_types, ret) catch ret;
+            const instantiated = try self.instantiateReturn(final_sig, callee, args, param_ts, final_arg_types, ret);
             return try self.optionalChainResult(instantiated, call_is_optional_chain);
         }
         var sole_arity_sig: TypeId = types.Primitive.none;
@@ -147336,7 +148085,32 @@ pub const Checker = struct {
     }
 
     fn discriminantTypeMatchesLiteral(self: *Checker, disc_t: TypeId, lit_t: TypeId) CheckError!bool {
+        return self.discriminantTypeMatchesLiteralLimit(disc_t, lit_t, 0);
+    }
+
+    fn discriminantTypeMatchesLiteralLimit(self: *Checker, disc_t: TypeId, lit_t: TypeId, depth: u8) CheckError!bool {
+        if (depth >= 32) return true;
         if (disc_t == lit_t) return true;
+        // A guard asks whether some instantiation can contain the literal,
+        // not whether the literal satisfies every instantiation of T.
+        if (self.interner.isDirectTypeParameter(disc_t)) {
+            const constraint = self.typeParameterConstraint(disc_t) orelse return true;
+            return self.discriminantTypeMatchesLiteralLimit(constraint, lit_t, depth + 1);
+        }
+        if (disc_t < self.interner.pool.typeCount()) {
+            const flags = self.interner.pool.flagsOf(disc_t);
+            if (flags.is_union or flags.is_intersection) {
+                const members = if (flags.is_union) self.interner.unionMembers(disc_t) else self.interner.intersectionMembers(disc_t);
+                const snapshot = try self.gpa.dupe(TypeId, members);
+                defer self.gpa.free(snapshot);
+                for (snapshot) |member| {
+                    const matches = try self.discriminantTypeMatchesLiteralLimit(member, lit_t, depth + 1);
+                    if (flags.is_union and matches) return true;
+                    if (flags.is_intersection and !matches) return false;
+                }
+                return flags.is_intersection;
+            }
+        }
         if (self.engine.isAssignableTo(lit_t, disc_t) catch false) return true;
         if (self.engine.isAssignableTo(disc_t, lit_t) catch false) return true;
         if (lit_t >= types.Primitive.first_dynamic and lit_t < self.interner.pool.typeCount() and
@@ -152304,6 +153078,64 @@ pub const Checker = struct {
             .{ .name = self.string_interner.intern("supportedLocalesOf") catch return error.OutOfMemory, .type = sig_supported, .is_optional = false, .is_readonly = false, .is_method = true },
         };
         return self.interner.internObjectType(&m) catch return error.OutOfMemory;
+    }
+
+    /// The instance declaration used by Intl.LocalesArgument is separate
+    /// from the value-side Locale constructor. ESNext contributes locale-info
+    /// methods only when its declaration file is part of the selection.
+    fn intlLocaleInstanceType(self: *Checker, locale_info: bool) CheckError!TypeId {
+        const instance = try self.interner.internObjectType(&.{});
+        const string_t = types.Primitive.string_t;
+        const string_sig = try self.interner.internSignature(&.{}, string_t, false);
+        const self_sig = try self.interner.internSignature(&.{}, instance, false);
+        const case_first = try self.intlStringLiteralUnion(&.{ "upper", "lower", "false" }, false);
+        const hour_cycle = try self.intlStringLiteralUnion(&.{ "h11", "h12", "h23", "h24" }, false);
+        var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+        defer members.deinit(self.gpa);
+        for ([_]struct { name: []const u8, value: TypeId, optional: bool = false, method: bool = false }{
+            .{ .name = "baseName", .value = string_t },
+            .{ .name = "language", .value = string_t },
+            .{ .name = "maximize", .value = self_sig, .method = true },
+            .{ .name = "minimize", .value = self_sig, .method = true },
+            .{ .name = "toString", .value = string_sig, .method = true },
+            .{ .name = "calendar", .value = string_t, .optional = true },
+            .{ .name = "caseFirst", .value = case_first, .optional = true },
+            .{ .name = "collation", .value = string_t, .optional = true },
+            .{ .name = "hourCycle", .value = hour_cycle, .optional = true },
+            .{ .name = "numberingSystem", .value = string_t, .optional = true },
+            .{ .name = "numeric", .value = types.Primitive.boolean_t, .optional = true },
+            .{ .name = "region", .value = string_t, .optional = true },
+            .{ .name = "script", .value = string_t, .optional = true },
+        }) |member| {
+            const name = self.string_interner.intern(member.name) catch return error.OutOfMemory;
+            try members.append(self.gpa, .{ .name = name, .type = member.value, .is_optional = member.optional, .is_readonly = false, .is_method = member.method });
+        }
+        if (locale_info) {
+            const strings = self.interner.internArrayType(self.string_interner, string_t) catch return error.OutOfMemory;
+            const numbers = self.interner.internArrayType(self.string_interner, types.Primitive.number_t) catch return error.OutOfMemory;
+            const direction = try self.intlStringLiteralUnion(&.{ "ltr", "rtl" }, false);
+            const text_info = try self.interner.internObjectType(&.{.{ .name = self.string_interner.intern("direction") catch return error.OutOfMemory, .type = direction, .is_optional = true, .is_readonly = false, .is_method = false }});
+            const week_info = try self.interner.internObjectType(&.{
+                .{ .name = self.string_interner.intern("firstDay") catch return error.OutOfMemory, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false },
+                .{ .name = self.string_interner.intern("weekend") catch return error.OutOfMemory, .type = numbers, .is_optional = false, .is_readonly = false, .is_method = false },
+            });
+            const optional_zones = try self.interner.internUnion(&.{ strings, types.Primitive.undefined_t });
+            for ([_]struct { name: []const u8, result: TypeId }{
+                .{ .name = "getCalendars", .result = strings },
+                .{ .name = "getCollations", .result = strings },
+                .{ .name = "getHourCycles", .result = strings },
+                .{ .name = "getNumberingSystems", .result = strings },
+                .{ .name = "getTextInfo", .result = text_info },
+                .{ .name = "getTimeZones", .result = optional_zones },
+                .{ .name = "getWeekInfo", .result = week_info },
+            }) |member| {
+                const name = self.string_interner.intern(member.name) catch return error.OutOfMemory;
+                const signature = try self.interner.internSignature(&.{}, member.result, false);
+                try members.append(self.gpa, .{ .name = name, .type = signature, .is_optional = false, .is_readonly = false, .is_method = true });
+            }
+        }
+        try self.interner.completeFreshObjectType(instance, members.items);
+        return instance;
     }
 
     fn intlLocaleType(self: *Checker) CheckError!TypeId {
@@ -157412,7 +158244,7 @@ pub const Checker = struct {
         // even when the assignment containing the call has a contextual type.
         // Keep the ordinary call checker and collection methods on their
         // existing contextual-inference path.
-        if (self.promiseStaticCallHasContextualType(node) and
+        if ((try self.promiseStaticCallHasContextualType(node)) and
             (estimated_receiver_t == null or !is_resolve)) return null;
         const arg_t = arg_types[0];
         if (is_resolve) {
@@ -157472,7 +158304,7 @@ pub const Checker = struct {
         return try self.buildStructuralPromise(try self.internTupleFromTypes(elements.items, false));
     }
 
-    fn promiseStaticCallHasContextualType(self: *Checker, node: NodeId) bool {
+    fn promiseStaticCallHasContextualType(self: *Checker, node: NodeId) CheckError!bool {
         var expr = node;
         while (true) {
             const parent = self.hir.parentOf(expr);
@@ -157486,7 +158318,7 @@ pub const Checker = struct {
                 else => break,
             }
         }
-        const target_t = self.contextualTargetTypeForExpression(expr) orelse
+        const target_t = try self.contextualTargetTypeForExpression(expr) orelse
             self.enclosingReturnTargetType(expr) orelse
             return false;
         return target_t != types.Primitive.none and
@@ -162059,6 +162891,8 @@ pub const Checker = struct {
                 if (self.localImportBindingExistsAt(id.name, type_node)) break :blk false;
                 if (self.hasUmdNamespaceExport(id.name)) break :blk false;
                 if (self.visibleTypeDeclarationExistsAt(type_node, id.name)) break :blk false;
+                if (self.hasImportedEnclosingNamespaceType(type_node, id.name)) break :blk false;
+                if (self.globalNamespaceDeclaration(raw) != null) break :blk false;
                 break :blk true;
             },
             .type_ref => blk: {
@@ -162072,6 +162906,8 @@ pub const Checker = struct {
                 if (self.localImportBindingExistsAt(r.name, type_node)) break :blk false;
                 if (self.hasUmdNamespaceExport(r.name)) break :blk false;
                 if (self.typeRefNameExists(r.name) or self.visibleTypeDeclarationExistsAt(type_node, r.name)) break :blk false;
+                if (self.hasImportedEnclosingNamespaceType(type_node, r.name)) break :blk false;
+                if (self.globalNamespaceDeclaration(self.string_interner.get(r.name)) != null) break :blk false;
                 const raw = self.string_interner.get(r.name);
                 if (std.mem.eql(u8, raw, "super")) break :blk true;
                 if (self.lowerBuiltinObjectType(raw) != null) break :blk false;
@@ -164091,7 +164927,7 @@ pub const Checker = struct {
         }
         if (self.thisInsideTopLevelContextualArrowWithThis(node)) return try self.bareGlobalThisType();
         if (self.assignedFunctionExpressionEffectiveThis(node)) |this_t| return this_t;
-        if (self.contextualObjectLiteralMethodThisType(node)) |this_t| return this_t;
+        if (try self.contextualObjectLiteralMethodThisType(node)) |this_t| return this_t;
         if (!this_rebound_plain_function or
             self.enclosingThisHostHasExplicitThisParam(node) or
             (this_rebound_plain_function and self.thisInsideObjectLiteralMethod(node) and self.currentThisType() != null))
@@ -164150,7 +164986,7 @@ pub const Checker = struct {
         return false;
     }
 
-    fn contextualObjectLiteralMethodThisType(self: *Checker, node: NodeId) ?TypeId {
+    fn contextualObjectLiteralMethodThisType(self: *Checker, node: NodeId) CheckError!?TypeId {
         var cur = self.hir.parentOf(node);
         while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
             const kind = self.hir.kindOf(cur);
@@ -164164,7 +165000,7 @@ pub const Checker = struct {
             const object_node = self.hir.parentOf(property_node);
             if (object_node == hir_mod.none_node_id or self.hir.kindOf(object_node) != .object_literal) return null;
             const cached_this_t = self.contextual_expression_this_types.get(object_node);
-            const object_target = self.contextualTargetTypeForExpression(object_node) orelse
+            const object_target = try self.contextualTargetTypeForExpression(object_node) orelse
                 return cached_this_t;
             // `ThisType<T>` belongs to the containing object literal and must
             // win over both an early call-argument cache and a receiver
@@ -164175,7 +165011,7 @@ pub const Checker = struct {
             if (cached_this_t) |this_t| return this_t;
             if (!property.is_computed) {
                 if (self.propertyNameFromKeyNode(property.key)) |member_name| {
-                    const member_target = self.contextualObjectLiteralMemberTarget(object_target, member_name) catch null;
+                    const member_target = try self.contextualObjectLiteralMemberTarget(object_target, member_name);
                     if (member_target) |target_t| {
                         if (self.firstSignatureType(target_t)) |signature| {
                             if (self.signatureThisParam(signature)) |this_t| {
@@ -164211,7 +165047,7 @@ pub const Checker = struct {
             const member_t = (try self.contextualObjectLiteralMemberTarget(target_t, name)) orelse continue;
             const signature = self.firstSignatureType(member_t) orelse continue;
             const check_member_return = check_return_assignability and
-                !self.contextualObjectUnionOwnsMemberReturnDiagnostic(property_node);
+                !try self.contextualObjectUnionOwnsMemberReturnDiagnostic(property_node);
             try self.checkFunctionWithContextualSignatureMode(property.value, signature, check_member_return, null);
         }
     }
@@ -166427,6 +167263,8 @@ pub const Checker = struct {
 
     fn contextualGenericCallResult(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId) CheckError!?TypeId {
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .call_expr) return null;
+        // Explicit arguments and their defaults are already fixed by the call.
+        if (hir_mod.callTypeArgs(self.hir, node).len > 0) return null;
         if (target_t == types.Primitive.none or target_t == types.Primitive.any or target_t == types.Primitive.unknown) return null;
         if (try self.contextualPromiseInstanceCallResult(node, target_t)) |contextual_t| return contextual_t;
         if (try self.arrayStaticContextualResult(node, target_t)) |contextual_t| return contextual_t;
@@ -166439,8 +167277,12 @@ pub const Checker = struct {
             callee_t = self.subtractNullUndefined(callee_t) catch callee_t;
         }
         const sig = self.firstCallableSignatureForContextualReturn(callee_t) orelse return null;
-        const ret_t = self.interner.signatureReturn(sig) orelse return null;
-        if (!self.containsFreeTypeParameter(ret_t) and self.generic_signature_params.get(sig) == null) return null;
+        // A call can infer only its own binders. Parameters owned by an
+        // enclosing declaration or a returned method remain quantified there.
+        const parameters = self.generic_signature_params.get(sig) orelse return null;
+        if (parameters.len == 0) return null;
+        const return_t = self.interner.signatureReturn(sig) orelse return null;
+        if (!try self.containsTypeParameterMatching(return_t, false, parameters)) return null;
         var expected_ret = if (call_is_optional_chain)
             (try self.subtractUndefined(target_t))
         else
@@ -166549,6 +167391,7 @@ pub const Checker = struct {
 
     fn checkContextualGenericCallFunctionArgsMode(self: *Checker, node: NodeId, source_t: TypeId, target_t: TypeId, recheck_resolved_context: bool) CheckError!void {
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .call_expr) return;
+        if (hir_mod.callTypeArgs(self.hir, node).len > 0) return;
         if (target_t == types.Primitive.none or target_t == types.Primitive.any or target_t == types.Primitive.unknown) return;
         if (!self.typeIsOrContainsUnknown(source_t) and !self.containsFreeTypeParameter(source_t) and
             (!recheck_resolved_context or source_t != target_t)) return;
@@ -166560,8 +167403,10 @@ pub const Checker = struct {
             callee_t = self.subtractNullUndefined(callee_t) catch callee_t;
         }
         const sig = self.firstCallableSignatureForContextualReturn(callee_t) orelse return;
+        const parameters = self.generic_signature_params.get(sig) orelse return;
+        if (parameters.len == 0) return;
         const ret_t = self.interner.signatureReturn(sig) orelse return;
-        if (!self.containsFreeTypeParameter(ret_t) and self.generic_signature_params.get(sig) == null) return;
+        if (!try self.containsTypeParameterMatching(ret_t, false, parameters)) return;
         var expected_ret = if (call_is_optional_chain)
             (try self.subtractUndefined(target_t))
         else
@@ -166631,7 +167476,7 @@ pub const Checker = struct {
                 effective_sig = self.substituteType(sig, &subs) catch effective_sig;
             }
         }
-        self.dedupeExactDiagnostics();
+        self.dedupeExactDiagnostics(false);
     }
 
     /// Contextual result annotations can supply generic call arguments that
@@ -166640,6 +167485,7 @@ pub const Checker = struct {
     /// callback arguments.
     fn checkContextualGenericCallFunctionArgsFromTypeNode(self: *Checker, node: NodeId, target_type_node: NodeId) CheckError!bool {
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .call_expr) return false;
+        if (hir_mod.callTypeArgs(self.hir, node).len > 0) return false;
         if (target_type_node == hir_mod.none_node_id or self.hir.kindOf(target_type_node) != .type_ref) return false;
         const target_arg_nodes = hir_mod.typeRefArgs(self.hir, target_type_node);
         if (target_arg_nodes.len == 0) return false;
@@ -166653,6 +167499,8 @@ pub const Checker = struct {
         const sig = self.firstCallableSignatureForContextualReturn(callee_t) orelse return false;
         const generic_params = self.generic_signature_params.get(sig) orelse return false;
         if (generic_params.len == 0 or target_arg_nodes.len > generic_params.len) return false;
+        const return_t = self.interner.signatureReturn(sig) orelse return false;
+        if (!try self.containsTypeParameterMatching(return_t, false, generic_params)) return false;
 
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
@@ -166695,7 +167543,7 @@ pub const Checker = struct {
             const param_sig = self.firstSignatureType(self.interner.signatureParams(effective_sig)[i]) orelse continue;
             try self.checkFunctionWithContextualSignature(arg, param_sig);
         }
-        self.dedupeExactDiagnostics();
+        self.dedupeExactDiagnostics(false);
         return true;
     }
 
@@ -166893,13 +167741,13 @@ pub const Checker = struct {
     }
 
     fn classThisTypeForNode(self: *Checker, class_node: NodeId, instance_t: TypeId) CheckError!TypeId {
-        if (self.class_this_types.get(class_node)) |t| {
-            if (self.typeParameterConstraint(t) == instance_t) return t;
-        }
-        const this_t = try self.classThisType(instance_t);
+        const this_t = self.class_this_types.get(class_node) orelse try self.classThisType(instance_t);
         try self.class_this_types.put(self.gpa, class_node, this_t);
         try self.declaration_this_types.put(self.gpa, instance_t, this_t);
         if (self.typeParamNodesOfDecl(class_node).len > 0) try self.generic_polymorphic_this_types.put(self.gpa, this_t, {});
+        // Annotations can reserve this declaration's receiver before its
+        // complete instance shape exists. Finish that same binder in place.
+        self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(this_t)].constraint = instance_t;
         return this_t;
     }
 
@@ -166907,7 +167755,13 @@ pub const Checker = struct {
         var owner = self.hir.parentOf(node);
         while (owner != hir_mod.none_node_id) : (owner = self.hir.parentOf(owner)) {
             switch (self.hir.kindOf(owner)) {
-                .class_decl, .class_expr => break,
+                .class_decl, .class_expr => {
+                    if (self.class_this_types.get(owner)) |bound| return bound;
+                    const bound = try self.freshThisTypeParameter(name);
+                    try self.class_this_types.put(self.gpa, owner, bound);
+                    if (self.typeParamNodesOfDecl(owner).len > 0) try self.generic_polymorphic_this_types.put(self.gpa, bound, {});
+                    return bound;
+                },
                 .interface_decl => {
                     if (self.interface_this_types.get(owner)) |bound| return bound;
                     const interface_name = self.declarationName(owner);
@@ -172422,7 +173276,7 @@ pub const Checker = struct {
                     try self.reportOnce(b.lhs, TsCodes.comma_left_unused, "Left side of comma operator is unused and has no side effects.");
                 }
                 if (self.hir.kindOf(b.rhs) == .arrow_fn or self.hir.kindOf(b.rhs) == .fn_expr) {
-                    if (self.contextualTargetTypeForExpression(node)) |target_t| {
+                    if (try self.contextualTargetTypeForExpression(node)) |target_t| {
                         if (self.firstSignatureType(target_t)) |target_sig| {
                             try self.checkFunctionWithContextualSignature(b.rhs, target_sig);
                             break :blk try self.contextualFunctionSignatureWithInferredReturn(b.rhs, target_sig);
@@ -172594,7 +173448,7 @@ pub const Checker = struct {
                 try self.applyTypeGuard(l.lhs, true);
                 try self.reportAliasAssignmentAndToStringImpossible(l.lhs, l.rhs);
                 if (self.hir.kindOf(l.rhs) == .arrow_fn or self.hir.kindOf(l.rhs) == .fn_expr) {
-                    if (self.contextualTargetTypeForExpression(node)) |target_t| {
+                    if (try self.contextualTargetTypeForExpression(node)) |target_t| {
                         if (self.firstSignatureType(target_t)) |target_sig| {
                             try self.checkFunctionWithContextualSignature(l.rhs, target_sig);
                             const t = try self.contextualFunctionSignatureWithInferredReturn(l.rhs, target_sig);
@@ -173310,6 +174164,9 @@ pub const Checker = struct {
         raw_arg_ts: []const TypeId,
         ret_type: TypeId,
     ) !TypeId {
+        const parameters = self.generic_signature_params.get(sig) orelse return ret_type;
+        if (parameters.len == 0) return ret_type;
+        if (!try self.containsTypeParameterMatching(ret_type, false, parameters)) return ret_type;
         const param_ts = try self.gpa.dupe(TypeId, raw_param_ts);
         defer self.gpa.free(param_ts);
         const arg_ts = try self.gpa.dupe(TypeId, raw_arg_ts);
@@ -173390,6 +174247,12 @@ pub const Checker = struct {
         }
         const index = type_param_index orelse return null;
         const decl = self.callMemberSignatureDeclNode(callee) orelse self.signatureDeclNode(sig);
+        // Imported declaration handles identify another source owner's HIR.
+        // Its constraint has already been relocated with the type parameter;
+        // never interpret that handle as a node in this compilation.
+        if (decl != hir_mod.none_node_id and !self.nodeBelongsToCurrentHir(decl)) {
+            return self.typeParameterConstraint(type_param);
+        }
         if (decl == hir_mod.none_node_id or
             (self.hir.kindOf(decl) != .fn_decl and self.hir.kindOf(decl) != .fn_expr and self.hir.kindOf(decl) != .arrow_fn))
         {
@@ -173698,6 +174561,25 @@ pub const Checker = struct {
             const argument = try self.resolveGenericType(arg_t);
             if (parameter != param_t or argument != arg_t)
                 return self.inferFromPair(parameter, argument, subs);
+        }
+        if (p_flags.is_template_literal and a_flags.is_template_literal and
+            !p_flags.is_union and !a_flags.is_union and
+            !p_flags.is_intersection and !a_flags.is_intersection)
+        {
+            const target_texts = self.interner.templateLiteralTexts(param_t);
+            const source_texts = self.interner.templateLiteralTexts(arg_t);
+            // Matching template segments preserve the source's symbolic
+            // placeholders, including correlations between outer parameters.
+            if (std.mem.eql(hir_mod.StringId, target_texts, source_texts)) {
+                const targets = try self.gpa.dupe(TypeId, self.interner.templateLiteralTypes(param_t));
+                defer self.gpa.free(targets);
+                const sources = try self.gpa.dupe(TypeId, self.interner.templateLiteralTypes(arg_t));
+                defer self.gpa.free(sources);
+                if (targets.len == sources.len) {
+                    for (targets, sources) |target, source| try self.inferFromPair(target, source, subs);
+                    return;
+                }
+            }
         }
         if (try self.inferFromCallableSignatureMembers(param_t, arg_t, subs)) return;
         // Union/intersection flags are aggregate ORs of their members,
@@ -175480,6 +176362,15 @@ pub const Checker = struct {
             try self.inferFromPair(param_t, inference_t, subs);
             return;
         }
+        if (self.hir.kindOf(arg_node) == .template_literal and
+            param_t < self.interner.pool.typeCount() and
+            self.interner.pool.flagsOf(param_t).is_template_literal and
+            !self.interner.pool.flagsOf(param_t).is_union)
+        {
+            const template_argument = try self.templateLiteralConstType(arg_node, arg_t);
+            try self.inferFromPair(param_t, template_argument, subs);
+            return;
+        }
         const nested_array_inference_fixed = try self.seedRecursiveArrayInferenceFromNestedElements(param_t, arg_node, subs);
         _ = try self.inferFromArgumentToTrailingMappedVariadic(param_t, arg_t, arg_node, subs);
         if (param_t >= types.Primitive.first_dynamic and
@@ -175623,17 +176514,26 @@ pub const Checker = struct {
             self.interner.pool.flagsOf(param_t).is_union and
             self.interner.pool.flagsOf(arg_t).is_object_type)
         {
-            for (self.interner.unionMembers(param_t)) |member| {
-                if (member >= types.Primitive.first_dynamic and
-                    member < self.interner.pool.typeCount() and
-                    self.interner.pool.flagsOf(member).is_object_type and
-                    (self.engine.isAssignableTo(arg_t, member) catch false))
-                {
-                    try self.inferFromPair(member, arg_t, subs);
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(param_t));
+            defer self.gpa.free(members);
+            for (members) |member| {
+                if (member >= self.interner.pool.typeCount() or
+                    !self.interner.pool.flagsOf(member).is_object_type) continue;
+                // Select a structural arm after inferring its parameters.
+                // An array cannot satisfy an unresolved universal element T,
+                // but it can establish the candidate for that inference slot.
+                var candidate_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                defer candidate_subs.deinit(self.gpa);
+                try self.copyInferSubs(subs, &candidate_subs);
+                try self.inferFromPair(member, arg_t, &candidate_subs);
+                const candidate = try self.substituteType(member, &candidate_subs);
+                if (self.engine.isAssignableTo(arg_t, candidate) catch false) {
+                    try self.copyInferSubs(&candidate_subs, subs);
                     return;
                 }
             }
         }
+
         if (self.hir.kindOf(arg_node) == .object_literal and
             param_t >= types.Primitive.first_dynamic and
             param_t < self.interner.pool.typeCount() and
@@ -178030,9 +178930,13 @@ pub const Checker = struct {
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!TypeId {
         if (constraint >= self.interner.pool.typeCount()) return types.Primitive.none;
-        const flags = self.interner.pool.flagsOf(constraint);
-        if (!flags.is_keyof) return types.Primitive.none;
-        const k = self.interner.pool.keyof_payloads.items[self.interner.pool.payloadOf(constraint)];
+        const original = if (self.interner.isDirectTypeParameter(constraint))
+            self.typeParameterBaseConstraint(constraint) orelse constraint
+        else
+            constraint;
+        const flags = self.interner.pool.flagsOf(original);
+        if (!flags.is_keyof or flags.is_union or flags.is_intersection) return types.Primitive.none;
+        const k = self.interner.pool.keyof_payloads.items[self.interner.pool.payloadOf(original)];
         return self.substituteType(k.operand, subs);
     }
 
@@ -178065,7 +178969,7 @@ pub const Checker = struct {
             const source_t = try self.substituteType(source_tp, subs);
             if (source_t == types.Primitive.any and self.typeParameterHasArrayOrTupleConstraint(source_tp)) {
                 const array_t = try self.instantiateMappedArrayType(m, raw_key_tp, subs);
-                return try self.finishSubstitutedMappedType(mapped_t, array_t, subs);
+                return try self.finishSubstitutedTypeMetadata(mapped_t, array_t, subs);
             }
             if (m.readonly == .add and m.optional == .none and
                 self.array_origin_types.contains(source_t) and !self.isActualTupleType(source_t))
@@ -178114,7 +179018,7 @@ pub const Checker = struct {
         } else try self.substituteType(m.template, subs);
         if (constraint == types.Primitive.never) {
             const empty = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
-            return try self.finishSubstitutedMappedType(mapped_t, empty, subs);
+            return try self.finishSubstitutedTypeMetadata(mapped_t, empty, subs);
         }
         var keys: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
         defer keys.deinit(self.gpa);
@@ -178182,7 +179086,7 @@ pub const Checker = struct {
                         try self.substituteTypeWithFreshMemo(m.template, &key_subs)
                     else
                         template);
-                const source_member = self.mappedSourceMemberInfo(source_obj, key);
+                const source_member = try self.mappedSourceMemberInfo(source_obj, key);
                 if (self.indexedAccessPayloadOrNull(m.template)) |identity| {
                     if (identity.index == raw_key_tp and
                         (try self.substituteType(identity.object, subs)) == source_obj)
@@ -178240,36 +179144,33 @@ pub const Checker = struct {
                     types.Primitive.none,
                 ) catch return error.OutOfMemory;
                 if (self.isActualTupleType(source_obj)) try self.markTupleOrigin(result);
-                return try self.finishSubstitutedMappedType(mapped_t, result, subs);
+                return try self.finishSubstitutedTypeMetadata(mapped_t, result, subs);
             }
-            const result = self.interner.internObjectType(members.items) catch return error.OutOfMemory;
-            return try self.finishSubstitutedMappedType(mapped_t, result, subs);
+            // A concrete key domain can contain named properties and broad
+            // index domains together. Materializing the names must retain
+            // the corresponding mapped index signatures as well.
+            const indexes = try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m.optional == .add);
+            const result = self.interner.internObjectTypeWithIndexAndSymbol(
+                members.items,
+                indexes[0],
+                indexes[1],
+                indexes[2],
+            ) catch return error.OutOfMemory;
+            return try self.finishSubstitutedTypeMetadata(mapped_t, result, subs);
         }
-        if (deferred_key_tp != types.Primitive.none and
-            !self.containsFreeTypeParameter(constraint) and
+        if (!self.containsFreeTypeParameter(constraint) and
             (self.typeContainsBroadKey(constraint, types.Primitive.string_t) or
                 self.typeContainsBroadKey(constraint, types.Primitive.number_t) or
                 self.typeContainsBroadKey(constraint, types.Primitive.symbol_t)))
         {
-            const string_idx = if (self.typeContainsBroadKey(constraint, types.Primitive.string_t))
-                try self.substituteMappedIndexTemplate(template, deferred_key_tp, types.Primitive.string_t)
-            else
-                types.Primitive.none;
-            const number_idx = if (self.typeContainsBroadKey(constraint, types.Primitive.number_t))
-                try self.substituteMappedIndexTemplate(template, deferred_key_tp, types.Primitive.number_t)
-            else
-                types.Primitive.none;
-            const symbol_idx = if (self.typeContainsBroadKey(constraint, types.Primitive.symbol_t))
-                try self.substituteMappedIndexTemplate(template, deferred_key_tp, types.Primitive.symbol_t)
-            else
-                types.Primitive.none;
+            const indexes = try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m.optional == .add);
             const result = self.interner.internObjectTypeWithIndexAndSymbol(
                 &.{},
-                string_idx,
-                number_idx,
-                symbol_idx,
+                indexes[0],
+                indexes[1],
+                indexes[2],
             ) catch return error.OutOfMemory;
-            return try self.finishSubstitutedMappedType(mapped_t, result, subs);
+            return try self.finishSubstitutedTypeMetadata(mapped_t, result, subs);
         }
         const result = self.interner.internMappedWithParameter(
             constraint,
@@ -178278,23 +179179,111 @@ pub const Checker = struct {
             m.readonly,
             m.optional,
         ) catch return error.OutOfMemory;
-        return try self.finishSubstitutedMappedType(mapped_t, result, subs);
+        return try self.finishSubstitutedTypeMetadata(mapped_t, result, subs);
+    }
+
+    fn substitutedMappedIndexSignatures(
+        self: *Checker,
+        constraint: TypeId,
+        template: TypeId,
+        key_parameter: TypeId,
+        include_undefined: bool,
+    ) CheckError![3]TypeId {
+        var indexes = [_]TypeId{ types.Primitive.none, types.Primitive.none, types.Primitive.none };
+        if (self.containsFreeTypeParameter(constraint)) return indexes;
+        for ([_]TypeId{ types.Primitive.string_t, types.Primitive.number_t, types.Primitive.symbol_t }, &indexes) |key_type, *index| {
+            if (!self.typeContainsBroadKey(constraint, key_type)) continue;
+            index.* = if (key_parameter == types.Primitive.none)
+                template
+            else
+                try self.substituteMappedIndexTemplate(template, key_parameter, key_type);
+            if (include_undefined and self.strict_flags.strict_null_checks) index.* = try self.unionWithUndefined(index.*);
+        }
+        return indexes;
+    }
+
+    fn mappedSourceIndexReadonly(self: *Checker, source_t: TypeId, key: TypeId) CheckError!?bool {
+        var active: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+        defer active.deinit(self.gpa);
+        return self.mappedSourceIndexReadonlyInner(source_t, key, &active);
+    }
+
+    fn mappedSourceIndexReadonlyInner(
+        self: *Checker,
+        source_t: TypeId,
+        key: TypeId,
+        active: *std.AutoHashMapUnmanaged(TypeId, void),
+    ) CheckError!?bool {
+        if (source_t < types.Primitive.first_dynamic or source_t >= self.interner.pool.typeCount()) return null;
+        if (active.contains(source_t)) return null;
+        const resolved = try self.resolveGenericType(source_t);
+        if (resolved != source_t) {
+            try active.put(self.gpa, source_t, {});
+            defer _ = active.remove(source_t);
+            return self.mappedSourceIndexReadonlyInner(resolved, key, active);
+        }
+        const flags = self.interner.pool.flagsOf(source_t);
+        if (flags.is_union or flags.is_intersection) {
+            try active.put(self.gpa, source_t, {});
+            defer _ = active.remove(source_t);
+            const members = try self.gpa.dupe(TypeId, if (flags.is_union) self.interner.unionMembers(source_t) else self.interner.intersectionMembers(source_t));
+            defer self.gpa.free(members);
+            var result: ?bool = null;
+            for (members) |member| {
+                const readonly = try self.mappedSourceIndexReadonlyInner(member, key, active);
+                if (readonly == null) {
+                    if (flags.is_union) return null;
+                    continue;
+                }
+                result = if (result) |prior|
+                    if (flags.is_union) prior or readonly.? else prior and readonly.?
+                else
+                    readonly;
+            }
+            return result;
+        }
+        if (self.interner.isDirectTypeParameter(source_t)) {
+            const constraint = self.typeParameterBaseConstraint(source_t) orelse return null;
+            try active.put(self.gpa, source_t, {});
+            defer _ = active.remove(source_t);
+            return self.mappedSourceIndexReadonlyInner(constraint, key, active);
+        }
+        const domains = self.readonly_index_types.get(source_t) orelse ReadonlyIndexDomains{ .string = false, .number = false, .symbol = false };
+        if (key == types.Primitive.symbol_t) return if (self.interner.objectSymbolIndex(source_t) != types.Primitive.none) domains.symbol else null;
+        if (key == types.Primitive.number_t and self.interner.objectNumberIndex(source_t) != types.Primitive.none)
+            return domains.number or self.tupleTypeLooksReadonly(source_t);
+        return if (self.interner.objectStringIndex(source_t) != types.Primitive.none) domains.string else null;
+    }
+
+    fn recordMappedIndexReadonly(self: *Checker, result_t: TypeId, source_t: TypeId, modifier: types.ModifierState) CheckError!void {
+        if (modifier == .remove) return;
+        var domains: ReadonlyIndexDomains = .{ .string = false, .number = false, .symbol = false };
+        if (self.interner.objectStringIndex(result_t) != types.Primitive.none)
+            domains.string = modifier == .add or (try self.mappedSourceIndexReadonly(source_t, types.Primitive.string_t) orelse false);
+        if (self.interner.objectNumberIndex(result_t) != types.Primitive.none)
+            domains.number = modifier == .add or (try self.mappedSourceIndexReadonly(source_t, types.Primitive.number_t) orelse false);
+        if (self.interner.objectSymbolIndex(result_t) != types.Primitive.none)
+            domains.symbol = modifier == .add or (try self.mappedSourceIndexReadonly(source_t, types.Primitive.symbol_t) orelse false);
+        if (domains.any()) try self.readonly_index_types.put(self.gpa, result_t, domains);
     }
 
     fn mappedSourceMemberInfo(
         self: *Checker,
         source_t: TypeId,
         name: hir_mod.StringId,
-    ) ?types.ObjectMember {
+    ) CheckError!?types.ObjectMember {
         if (source_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(source_t);
         if (flags.is_intersection) {
+            const members = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(source_t));
+            defer self.gpa.free(members);
             var combined: ?types.ObjectMember = null;
-            for (self.interner.intersectionMembers(source_t)) |member_t| {
-                const member = self.mappedSourceMemberInfo(member_t, name) orelse continue;
+            for (members) |member_t| {
+                const member = (try self.mappedSourceMemberInfo(member_t, name)) orelse continue;
                 if (combined) |*current| {
+                    current.type = try self.interner.internIntersection(&.{ current.type, member.type });
                     current.is_optional = current.is_optional and member.is_optional;
-                    current.is_readonly = current.is_readonly or member.is_readonly;
+                    current.is_readonly = current.is_readonly and member.is_readonly;
                 } else {
                     combined = member;
                 }
@@ -178302,12 +179291,15 @@ pub const Checker = struct {
             return combined;
         }
         if (flags.is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(source_t));
+            defer self.gpa.free(members);
             var combined: ?types.ObjectMember = null;
-            for (self.interner.unionMembers(source_t)) |member_t| {
-                const member = self.mappedSourceMemberInfo(member_t, name) orelse return null;
+            for (members) |member_t| {
+                const member = (try self.mappedSourceMemberInfo(member_t, name)) orelse return null;
                 if (combined) |*current| {
+                    current.type = try self.interner.internUnion(&.{ current.type, member.type });
                     current.is_optional = current.is_optional or member.is_optional;
-                    current.is_readonly = current.is_readonly and member.is_readonly;
+                    current.is_readonly = current.is_readonly or member.is_readonly;
                 } else {
                     combined = member;
                 }
@@ -178350,7 +179342,7 @@ pub const Checker = struct {
         else
             return null;
         const member_t = (try self.lookupObjectMember(args[0], name)) orelse return null;
-        const source_member = self.mappedSourceMemberInfo(args[0], name);
+        const source_member = try self.mappedSourceMemberInfo(args[0], name);
         const was_optional = if (source_member) |member| member.is_optional else false;
         const is_optional = switch (kind) {
             .partial => true,
@@ -178368,12 +179360,24 @@ pub const Checker = struct {
         return std.mem.eql(u8, self.string_interner.get(type_param.name), "__home_mapped_key");
     }
 
-    fn finishSubstitutedMappedType(
+    fn finishSubstitutedTypeMetadata(
         self: *Checker,
         source_t: TypeId,
         result_t: TypeId,
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!TypeId {
+        if (self.interner.mappedPayloadOrNull(source_t)) |mapped| {
+            if (self.interner.objectStringIndex(result_t) != types.Primitive.none or
+                self.interner.objectNumberIndex(result_t) != types.Primitive.none or
+                self.interner.objectSymbolIndex(result_t) != types.Primitive.none)
+            {
+                var modifiers_source = try self.substitutedKeyofOperand(mapped.constraint, subs);
+                if (modifiers_source == types.Primitive.none) if (self.builtinMappedSourceType(source_t)) |source| {
+                    modifiers_source = try self.substituteType(source, subs);
+                };
+                try self.recordMappedIndexReadonly(result_t, modifiers_source, mapped.readonly);
+            }
+        }
         const display = self.alias_display_names.get(source_t) orelse return result_t;
         var visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
         defer visited.deinit(self.gpa);
@@ -178854,7 +179858,7 @@ pub const Checker = struct {
                 try new.append(self.gpa, if (subbed < self.interner.pool.typeCount()) subbed else types.Primitive.unknown);
             }
             const result = self.interner.internIntersection(new.items) catch return error.OutOfMemory;
-            return try self.finishSubstitutedMappedType(t, result, subs);
+            return try self.finishSubstitutedTypeMetadata(t, result, subs);
         }
         if (flags.is_instantiation) {
             const reference = self.interner.pool.instantiation_payloads.items[payload_idx];
@@ -178863,6 +179867,8 @@ pub const Checker = struct {
             for (args) |*arg| arg.* = try self.substituteType(arg.*, subs);
             // Substitute the argument graph, never expand the referenced body.
             const result = try self.interner.internInstantiation(reference.origin, args);
+            if (self.generic_polymorphic_this_types.contains(t))
+                try self.generic_polymorphic_this_types.put(self.gpa, result, {});
             const name = if (self.interner.genericDefinition(reference.origin)) |definition| definition.name else 0;
             if (name != 0) try self.registerAliasDisplayNameInner(result, name, args, false);
             return result;
@@ -178950,7 +179956,7 @@ pub const Checker = struct {
                             next_default,
                             tp.variance,
                             tp.is_const,
-                        ) catch return t
+                        ) catch return error.OutOfMemory
                     else
                         param_t;
                     if (next_param_t != param_t) {
@@ -179031,14 +180037,14 @@ pub const Checker = struct {
                     sig_payload.is_construct,
                     sig_payload.is_abstract_construct,
                     this_t,
-                ) catch return t
+                ) catch return error.OutOfMemory
             else
                 self.interner.internSignatureWithAbstract(
                     new.items,
                     ret,
                     sig_payload.is_construct,
                     sig_payload.is_abstract_construct,
-                ) catch return t;
+                ) catch return error.OutOfMemory;
             try self.copySignatureParameterMetadata(new_sig, t);
             try self.recordSignatureGenericParameterOrigins(new_sig, params_snapshot, new.items, self.rest_signatures.contains(t));
             try self.copySignatureNullishArrayDefaults(new_sig, t);
@@ -179062,7 +180068,7 @@ pub const Checker = struct {
             }
             if (self.signature_predicates.get(t)) |pred| {
                 var next_pred = pred;
-                next_pred.target_type = self.substituteType(pred.target_type, effective_subs) catch pred.target_type;
+                next_pred.target_type = try self.substituteType(pred.target_type, effective_subs);
                 try self.signature_predicates.put(self.gpa, new_sig, next_pred);
             }
             if (preserved_params.items.len > 0) {
@@ -179078,7 +180084,7 @@ pub const Checker = struct {
                 const key: SignatureParamKey = .{ .signature = t, .param_index = @intCast(param_ix) };
                 if (self.signature_param_predicates.get(key)) |pred| {
                     var next_pred = pred;
-                    next_pred.target_type = self.substituteType(pred.target_type, effective_subs) catch pred.target_type;
+                    next_pred.target_type = try self.substituteType(pred.target_type, effective_subs);
                     try self.signature_param_predicates.put(self.gpa, .{
                         .signature = new_sig,
                         .param_index = @intCast(param_ix),
@@ -179139,9 +180145,9 @@ pub const Checker = struct {
             else
                 types.Primitive.none;
             const new_obj = if (new_str == types.Primitive.none and new_num == types.Primitive.none and new_sym == types.Primitive.none)
-                self.interner.internObjectType(new_members.items) catch return t
+                self.interner.internObjectType(new_members.items) catch return error.OutOfMemory
             else
-                self.interner.internObjectTypeWithIndexAndSymbol(new_members.items, new_str, new_num, new_sym) catch return t;
+                self.interner.internObjectTypeWithIndexAndSymbol(new_members.items, new_str, new_num, new_sym) catch return error.OutOfMemory;
             if (self.interner.typeSymbol(t) != 0) {
                 self.interner.setTypeSymbol(new_obj, self.interner.typeSymbol(t));
             }
@@ -179223,7 +180229,7 @@ pub const Checker = struct {
                 }
                 if (receiver_predicate) |pred| {
                     var next_pred = pred;
-                    next_pred.target_type = self.substituteType(pred.target_type, subs) catch pred.target_type;
+                    next_pred.target_type = try self.substituteType(pred.target_type, subs);
                     try self.recordMemberPredicate(new_obj, om.name, next_pred);
                 }
             }
@@ -179301,7 +180307,7 @@ pub const Checker = struct {
                         }
                         if (built.items.len == 0) return types.Primitive.never;
                         if (built.items.len == 1) return built.items[0];
-                        return self.interner.internUnion(built.items) catch return t;
+                        return self.interner.internUnion(built.items) catch return error.OutOfMemory;
                     }
                 }
             }
@@ -179332,8 +180338,17 @@ pub const Checker = struct {
             const k = self.interner.pool.keyof_payloads.items[self.interner.pool.payloadOf(t)];
             const substituted_operand = try self.substituteType(k.operand, subs);
             const new_operand = try self.reduceNeverIntersectionsForAssignability(substituted_operand);
-            if (new_operand == types.Primitive.any) return self.propertyKeyUnionType() catch return t;
-            if (new_operand == types.Primitive.never) return self.propertyKeyUnionType() catch return t;
+            if (self.isPolymorphicReceiverReference(new_operand)) {
+                const reference = self.interner.pool.instantiation_payloads.items[self.interner.pool.payloadOf(new_operand)];
+                if (self.interner.genericDefinition(reference.origin)) |definition| {
+                    // Building the receiver template retains its own query.
+                    // The owner publishes this body before instantiating it.
+                    if (definition.body == types.Primitive.none)
+                        return self.interner.internKeyof(new_operand) catch return error.OutOfMemory;
+                }
+            }
+            if (new_operand == types.Primitive.any) return self.propertyKeyUnionType() catch return error.OutOfMemory;
+            if (new_operand == types.Primitive.never) return self.propertyKeyUnionType() catch return error.OutOfMemory;
             if (new_operand == types.Primitive.unknown or
                 new_operand == types.Primitive.null_t or
                 new_operand == types.Primitive.undefined_t or
@@ -179342,6 +180357,7 @@ pub const Checker = struct {
                 return types.Primitive.never;
             }
             if (new_operand < self.interner.pool.typeCount()) {
+                if (self.interner.mappedPayloadOrNull(new_operand)) |mapped| return mapped.constraint;
                 const operand_flags = self.interner.pool.flagsOf(new_operand);
                 // `keyof (Fixed & T)` and its union counterpart are open until
                 // T is substituted; collecting only today's concrete members
@@ -179352,7 +180368,7 @@ pub const Checker = struct {
                 if ((operand_flags.is_union or operand_flags.is_intersection) and
                     self.containsFreeTypeParameter(new_operand))
                 {
-                    return self.interner.internKeyof(new_operand) catch return t;
+                    return self.interner.internKeyof(new_operand) catch return error.OutOfMemory;
                 }
             }
             var key_types: std.ArrayListUnmanaged(TypeId) = .empty;
@@ -179361,9 +180377,9 @@ pub const Checker = struct {
             if (try self.collectKeyofObjectKeyTypes(new_operand, &key_types)) {
                 if (key_types.items.len == 0) return types.Primitive.never;
                 if (key_types.items.len == 1) return key_types.items[0];
-                return self.interner.internUnion(key_types.items) catch return t;
+                return self.interner.internUnion(key_types.items) catch return error.OutOfMemory;
             }
-            return self.interner.internKeyof(new_operand) catch return t;
+            return self.interner.internKeyof(new_operand) catch return error.OutOfMemory;
         }
         if (flags.is_indexed_access) {
             // T[K] after substitution. If K resolves to a union of
@@ -179380,6 +180396,8 @@ pub const Checker = struct {
                     if (self.stringLiteralValueFromType(new_idx)) |key| {
                         if (try self.lookupObjectMember(concrete_object, key)) |member_t| {
                             if (!self.containsThisTypeParameter(member_t)) return member_t;
+                            if (self.isPolymorphicThisBoundary(concrete_object))
+                                return self.substitutePolymorphicThisForReceiver(member_t, concrete_object);
                         }
                     }
                 }
@@ -179389,6 +180407,12 @@ pub const Checker = struct {
                 if (self.stringLiteralValueFromType(new_idx)) |key| {
                     if (try self.directNamedMemberValueType(new_obj, key)) |member_t| {
                         if (!self.containsThisTypeParameter(member_t)) return member_t;
+                        // The named receiver owns this member's polymorphic
+                        // `this`. Bind it before conditional inference reads
+                        // the signature return, preserving an actual receiver
+                        // rather than treating its universal binder as a slot.
+                        if (self.isPolymorphicThisBoundary(new_obj))
+                            return self.substitutePolymorphicThisForReceiver(member_t, new_obj);
                     }
                 }
                 // An object that is still generic stays deferred, as in
@@ -179404,7 +180428,7 @@ pub const Checker = struct {
                     return types.Primitive.unknown;
                 }
             }
-            return self.interner.internIndexedAccess(new_obj, new_idx) catch return t;
+            return self.interner.internIndexedAccess(new_obj, new_idx) catch return error.OutOfMemory;
         }
         if (flags.is_template_literal) {
             const texts = self.interner.templateLiteralTexts(t);
@@ -179433,7 +180457,7 @@ pub const Checker = struct {
             if (!changed) return t;
             if (all_concrete) {
                 const sid = self.string_interner.intern(buf.items) catch return error.OutOfMemory;
-                return self.interner.internStringLiteral(sid) catch return t;
+                return self.interner.internStringLiteral(sid) catch return error.OutOfMemory;
             }
             // `Template<1 | 2>` spreads over the union, as at a written
             // template literal type.
@@ -179448,13 +180472,17 @@ pub const Checker = struct {
                 .uppercase => "Uppercase",
                 .capitalize => "Capitalize",
                 .uncapitalize => "Uncapitalize",
-            }, new_inner) catch return t;
+            }, new_inner) catch return error.OutOfMemory;
         }
         if (flags.is_type_parameter) {
             // An implicit receiver is a declaration binder. Its constraint
             // describes that declaration, not a free input to this mapper.
             // Receiver binding happens through the direct substitution above.
             if (self.isThisTypeParameter(t)) return t;
+            // Unmapped declaration parameters remain universal variables.
+            // Signature-owned binder substitution above explicitly rebuilds
+            // local constraints and installs their replacement identities.
+            if (self.type_parameter_decl_nodes.contains(t) or self.program_declaration_type_parameters.contains(t)) return t;
             if (payload_idx >= self.interner.pool.type_parameter_payloads.items.len) return t;
             const tp = self.interner.pool.type_parameter_payloads.items[payload_idx];
             const new_constraint = if (tp.constraint != types.Primitive.none)
@@ -179472,7 +180500,7 @@ pub const Checker = struct {
                 new_default,
                 tp.variance,
                 tp.is_const,
-            ) catch return t;
+            ) catch return error.OutOfMemory;
             const declaration = self.type_parameter_decl_nodes.get(t) orelse
                 self.type_parameter_decl_nodes.get(self.resolvedTypeParameterPlaceholder(t));
             if (declaration) |decl| {
@@ -179570,7 +180598,7 @@ pub const Checker = struct {
         if (t >= self.interner.pool.typeCount()) return;
         if (visited.contains(t)) return;
         try visited.put(self.gpa, t, {});
-        if (self.isThisTypeParameter(t)) {
+        if (self.isThisTypeParameter(t) or self.isPolymorphicReceiverReference(t)) {
             try subs.put(self.gpa, t, receiver_t);
             return;
         }
@@ -180952,7 +181980,7 @@ pub const Checker = struct {
                 }
                 if (self.hir.kindOf(args[i]) == .object_literal) {
                     const instantiated_param_t = self.resolveGenericType(param_t) catch param_t;
-                    if (try self.diagnosticObjectTypeFromMaybeOptional(instantiated_param_t, 0)) |object_target| {
+                    if (try self.diagnosticObjectTypeFromMaybeOptional(args[i], instantiated_param_t, 0)) |object_target| {
                         if (try self.tryReportContextualFunctionPropertyReturnMismatch(args[i], object_target, true)) {
                             stop_after_arg_mismatch = true;
                             continue;
@@ -188530,10 +189558,7 @@ pub const Checker = struct {
             const constraint_flags = self.interner.pool.flagsOf(object_constraint);
             if (constraint_flags.is_mapped and !constraint_flags.is_union and !constraint_flags.is_intersection) {
                 const mapped = self.interner.mappedPayload(object_constraint);
-                return if (mapped.optional == .add)
-                    self.unionWithUndefined(mapped.template) catch mapped.template
-                else
-                    mapped.template;
+                return try self.projectMappedTemplateForIndex(mapped, indexed.index, depth + 1);
             }
             if (try self.effectiveStringIndexType(object_constraint)) |string_index| {
                 return string_index;
@@ -188624,7 +189649,9 @@ pub const Checker = struct {
         if (depth >= 24 or constraint_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(constraint_t);
         if (flags.is_intersection) {
-            for (self.interner.intersectionMembers(constraint_t)) |member| {
+            const members = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(constraint_t));
+            defer self.gpa.free(members);
+            for (members) |member| {
                 if (try self.mappedConstraintTemplateForIndex(member, index_t, depth + 1)) |value_t| {
                     return value_t;
                 }
@@ -188639,10 +189666,44 @@ pub const Checker = struct {
         {
             return null;
         }
-        return if (mapped.optional == .add)
-            self.unionWithUndefined(mapped.template) catch mapped.template
+        return try self.projectMappedTemplateForIndex(mapped, index_t, depth + 1);
+    }
+
+    fn projectMappedTemplateForIndex(self: *Checker, mapped: types.MappedPayload, index_t: TypeId, depth: u8) CheckError!TypeId {
+        const key = if (mapped.key_parameter != types.Primitive.none)
+            mapped.key_parameter
+        else
+            self.mappedTemplateKeyTypeParameter(mapped.template);
+        const value = if (key != types.Primitive.none and key != index_t)
+            try self.substituteMappedIndexTemplate(mapped.template, key, index_t)
         else
             mapped.template;
+        const simplified = try self.simplifyMappedIndexedValue(value, depth + 1);
+        return if (mapped.optional == .add and self.strict_flags.strict_null_checks)
+            self.unionWithUndefined(simplified)
+        else
+            simplified;
+    }
+
+    fn simplifyMappedIndexedValue(self: *Checker, t: TypeId, depth: u8) CheckError!TypeId {
+        if (depth >= 24 or t >= self.interner.pool.typeCount()) return t;
+        if (self.interner.pool.flagsOf(t).is_union) {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(t));
+            defer self.gpa.free(members);
+            var changed = false;
+            for (members) |*member| {
+                const simplified = try self.simplifyMappedIndexedValue(member.*, depth + 1);
+                changed = changed or simplified != member.*;
+                member.* = simplified;
+            }
+            return if (changed) self.interner.internUnion(members) else t;
+        }
+        const indexed = self.indexedAccessPayloadOrNull(t) orelse return t;
+        const object = try self.resolveGenericType(indexed.object);
+        if (self.interner.mappedPayloadOrNull(object) == null) return t;
+        // Simplify only mapped operators. An ordinary dependent T[K] stays
+        // symbolic so its read constraint cannot become a writing target.
+        return (try self.mappedConstraintTemplateForIndex(object, indexed.index, depth + 1)) orelse t;
     }
 
     fn indexedAccessSyntaxBaseConstraint(self: *Checker, node: NodeId, depth: u8) CheckError!?TypeId {
@@ -189729,10 +190790,7 @@ pub const Checker = struct {
                     break :blk_related index_operand == mapped_operand;
                 })
             {
-                return if (mapped.optional == .add)
-                    self.unionWithUndefined(mapped.template) catch mapped.template
-                else
-                    mapped.template;
+                return try self.projectMappedTemplateForIndex(mapped, index_t, 0);
             }
         }
         if (!obj_flags.is_object_type and !obj_flags.is_intersection) return null;
@@ -189750,6 +190808,12 @@ pub const Checker = struct {
             if (!options.no_index_signatures) {
                 if (try self.effectiveStringIndexType(obj)) |string_idx| return string_idx;
             }
+        }
+        if (!options.no_index_signatures and index_t < self.interner.pool.typeCount() and
+            self.interner.pool.flagsOf(index_t).is_symbol)
+        {
+            const symbol_idx = self.interner.objectSymbolIndex(obj);
+            if (symbol_idx != types.Primitive.none) return symbol_idx;
         }
 
         var keys: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
@@ -190096,18 +191160,18 @@ pub const Checker = struct {
         return true;
     }
 
-    fn dedupeExactDiagnostics(self: *Checker) void {
+    fn dedupeExactDiagnostics(self: *Checker, sorted_by_position: bool) void {
         var keep: usize = 0;
         outer: for (self.diagnostics.items) |d| {
-            var j: usize = 0;
-            while (j < keep) : (j += 1) {
+            var j = keep;
+            while (j > 0) {
+                j -= 1;
                 const prior = self.diagnostics.items[j];
-                if (prior.node == d.node and
-                    prior.code == d.code and
-                    std.mem.eql(u8, prior.message, d.message))
-                {
-                    continue :outer;
-                }
+                // Collection is sorted, so only one source-position group
+                // needs scanning. Inference callers can also use this while
+                // diagnostics are still in visitation order.
+                if (sorted_by_position and self.diagnosticStart(prior) < self.diagnosticStart(d)) break;
+                if (diagnosticsEqual(prior, d)) continue :outer;
             }
             self.diagnostics.items[keep] = d;
             keep += 1;
@@ -190145,6 +191209,10 @@ pub const Checker = struct {
             }
             self.diagnostics.items[j] = current;
         }
+        // Contextual inference can visit a body several times regardless of
+        // where its type was declared. Normalize exact duplicates at the
+        // common collection boundary, retaining all distinct diagnostic data.
+        self.dedupeExactDiagnostics(true);
     }
 
     fn diagnosticTieRank(d: Diagnostic) u8 {
@@ -191670,44 +192738,33 @@ pub const Checker = struct {
 
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
-        for (source_type_params, 0..) |source_param, i| {
-            const target_param = target_type_params[i];
-            try subs.put(self.gpa, target_param, source_param);
-        }
-        // Canonicalize the complete target parameter list before checking
-        // constraints. Constraints can reference later parameters, and their
-        // direction matters: every type admitted by the target signature must
-        // also satisfy the source signature's constraint.
-        for (source_type_params, 0..) |source_param, i| {
-            const target_param = target_type_params[i];
-            const source_constraint = self.typeParameterConstraint(source_param);
-            const target_constraint = self.typeParameterConstraint(target_param);
-            const source_c = source_constraint orelse continue;
-            const target_c_raw = target_constraint orelse return false;
-            const target_c = try self.substituteType(target_c_raw, &subs);
-            const constraint_mismatch = try self.genericObjectTypeParameterMismatch(target_c, source_c, 0);
-            const constraint_assignable = self.engine.isAssignableTo(target_c, source_c) catch false;
-            const recursive_constraint_relation =
-                self.containsFreeTypeParameter(target_c) and
-                self.containsFreeTypeParameter(source_c);
-            // Recursive constraints are related under an optimistic cycle
-            // assumption. A structural walk can hit the cycle before the
-            // engine installs its pending marker; preserve the directional
-            // result by accepting that one recursive, non-assignable shape.
-            if (constraint_mismatch and !(recursive_constraint_relation and !constraint_assignable)) return false;
-            if (!constraint_assignable and !recursive_constraint_relation) return false;
+        const binder_pairs = try self.engine.inferSignatureTypeParameterPairs(self.gpa, source_t, target_t, source_type_params, target_type_params) orelse return false;
+        defer self.gpa.free(binder_pairs);
+        for (binder_pairs) |pair| try subs.put(self.gpa, pair.to, pair.from);
+        // Relate source constraints in the target signature's binder context.
+        // A target parameter retains its own constraint, including recursive
+        // references; replacing it with the source binder would change the set
+        // of types admitted by the target signature.
+        for (source_type_params) |source_param| {
+            const source_constraint = self.typeParameterConstraint(source_param) orelse continue;
+            const mapped_constraint = try self.substituteType(source_constraint, &subs);
+            const target_param = subs.get(source_param) orelse return false;
+            if (!(self.engine.isAssignableTo(target_param, mapped_constraint) catch false)) return false;
         }
 
-        const source_params = self.interner.signatureParams(source_t);
-        const target_params = self.interner.signatureParams(target_t);
+        const source_params = try self.gpa.dupe(TypeId, self.interner.signatureParams(source_t));
+        defer self.gpa.free(source_params);
+        const target_params = try self.gpa.dupe(TypeId, self.interner.signatureParams(target_t));
+        defer self.gpa.free(target_params);
         if (strict_arity) {
             if (source_params.len > target_params.len) return false;
         } else if (self.signatureMinRequiredArgs(source_t, source_params) > target_params.len) {
             return false;
         }
         const shared_len = @min(source_params.len, target_params.len);
-        for (source_params[0..shared_len], 0..) |source_param, i| {
-            const target_param = try self.substituteType(target_params[i], &subs);
+        for (source_params[0..shared_len], 0..) |raw_source_param, i| {
+            const source_param = try self.substituteType(raw_source_param, &subs);
+            const target_param = target_params[i];
             const contravariant = self.engine.isAssignableTo(target_param, source_param) catch false;
             if (!contravariant and
                 (strict_variance or !(self.engine.isAssignableTo(source_param, target_param) catch false)))
@@ -191717,10 +192774,10 @@ pub const Checker = struct {
         }
 
         if (ignore_return_types) return true;
-        const source_ret = self.interner.signatureReturn(source_t) orelse types.Primitive.void_t;
-        const target_ret_raw = self.interner.signatureReturn(target_t) orelse types.Primitive.void_t;
-        if (target_ret_raw == types.Primitive.void_t) return true;
-        const target_ret = try self.substituteType(target_ret_raw, &subs);
+        const source_ret_raw = self.interner.signatureReturn(source_t) orelse types.Primitive.void_t;
+        const target_ret = self.interner.signatureReturn(target_t) orelse types.Primitive.void_t;
+        if (target_ret == types.Primitive.void_t) return true;
+        const source_ret = try self.substituteType(source_ret_raw, &subs);
         if (self.arrayLikeElementType(source_ret)) |source_elem| {
             if (self.arrayLikeElementType(target_ret)) |target_elem| {
                 if (try self.genericObjectTypeParameterMismatch(source_elem, target_elem, 0)) return false;
@@ -192444,7 +193501,7 @@ pub const Checker = struct {
         // A relation to one union member cannot supply parameter context
         // that the complete callback target left ambiguous.
         if (self.functionExpressionHasContextSensitiveParameters(arg_node)) {
-            if (self.contextualTargetTypeForFunction(arg_node)) |context| {
+            if (try self.contextualTargetTypeForFunction(arg_node)) |context| {
                 const apparent = try self.contextualParameterApparentType(context);
                 if (apparent < self.interner.pool.typeCount() and self.interner.pool.flagsOf(apparent).is_union) {
                     for (hir_mod.fnParams(self.hir, arg_node)) |parameter| {
@@ -193042,7 +194099,7 @@ pub const Checker = struct {
             const name = self.propertyNameFromKeyNode(property.key) orelse continue;
             const target_property = (try self.diagnosticIndexedPropertyType(target, name)) orelse blk: {
                 const candidate = (try self.uniqueObjectLiteralCompatibleUnionMember(node, target)) orelse
-                    (try self.diagnosticObjectTypeFromMaybeOptional(target, 0)) orelse
+                    (try self.diagnosticObjectTypeFromMaybeOptional(node, target, 0)) orelse
                     self.mostOverlappingObjectUnionMember(source, target) orelse continue;
                 break :blk (try self.diagnosticIndexedPropertyType(candidate, name)) orelse continue;
             };
@@ -193402,8 +194459,14 @@ pub const Checker = struct {
             return false;
         }
         if (try self.generatorReturnAssignableToTargetReturn(source_ret, target_ret)) return true;
-        if (target_ret >= self.interner.pool.typeCount() or
-            !self.interner.pool.flagsOf(target_ret).is_object_type)
+        if (source_ret >= self.interner.pool.typeCount() or target_ret >= self.interner.pool.typeCount()) return false;
+        const source_flags = self.interner.pool.flagsOf(source_ret);
+        const target_flags = self.interner.pool.flagsOf(target_ret);
+        // This fallback refines concrete object members after the primary
+        // relation. Primitives and composites have no such member surface;
+        // presentObjectMembersAssignable returns vacuously true for them.
+        if (!source_flags.is_object_type or source_flags.is_union or source_flags.is_intersection or
+            !target_flags.is_object_type or target_flags.is_union or target_flags.is_intersection)
         {
             return false;
         }
@@ -194396,6 +195459,15 @@ pub const Checker = struct {
         constructor_name: ?hir_mod.StringId,
         members: *std.ArrayListUnmanaged(types.ObjectMember),
     ) CheckError!void {
+        // A prototype method can request these fields from its own scope.
+        // Re-enter the constructor's declaration scope before resolving its
+        // parameter annotations and typed `this` members.
+        const has_templates = self.fnHasJsDocTemplateTags(fn_node);
+        if (has_templates) try self.pushNarrowScope();
+        defer if (has_templates) self.popNarrowScope();
+        var parameters: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer parameters.deinit(self.gpa);
+        if (has_templates) try self.recordJsDocTemplateTypeParams(fn_node, &parameters);
         const f = hir_mod.fnDeclOf(self.hir, fn_node);
         if (f.body == hir_mod.none_node_id or self.hir.kindOf(f.body) != .block_stmt) return;
         const sig = self.hir.typeOf(fn_node);
@@ -196369,6 +197441,9 @@ pub const Checker = struct {
         if (self.signature_min_args.get(source_t)) |min_args| try self.signature_min_args.put(self.gpa, probe, min_args);
         if (relation_this) |this_t| try self.signature_this_params.put(self.gpa, probe, this_t);
         if (self.signature_predicates.get(source_t)) |predicate| try self.signature_predicates.put(self.gpa, probe, predicate);
+        // The probe keeps the source declaration's binders so contextual
+        // instantiation can infer them from the target parameter types.
+        if (self.generic_signature_params.get(source_t)) |params| try self.recordGenericSignatureParams(probe, params);
         return try self.checkerAssignableTo(probe, target_t);
     }
 
@@ -196422,7 +197497,7 @@ pub const Checker = struct {
         if (ret.value == hir_mod.none_node_id) return false;
         if (!self.returnValueIsNullishLiteral(ret.value)) return false;
         const target_sig = (try self.functionExpressionReturnMismatchSignature(fn_node, target_t)) orelse
-            (self.contextualReturnSignatureForFunction(fn_node) orelse return false);
+            (try self.contextualReturnSignatureForFunction(fn_node) orelse return false);
         const target_ret = self.interner.signatureReturn(target_sig) orelse return false;
         if (target_ret == types.Primitive.void_t or
             target_ret == types.Primitive.any or
@@ -197039,7 +198114,7 @@ pub const Checker = struct {
             types.Primitive.none;
         if (self.indexedAccessPayloadOrNull(m.template)) |identity| {
             if (identity.index == key_parameter) {
-                if (self.mappedSourceMemberInfo(identity.object, key_name)) |member| {
+                if (try self.mappedSourceMemberInfo(identity.object, key_name)) |member| {
                     const optional = switch (m.optional) {
                         .add => true,
                         .remove => false,
@@ -198017,7 +199092,7 @@ pub const Checker = struct {
                 widen_literal_sources,
             );
         }
-        const resolved_target = try self.diagnosticObjectTypeFromMaybeOptional(instantiated_target, 0) orelse return false;
+        const resolved_target = try self.diagnosticObjectTypeFromMaybeOptional(init_node, instantiated_target, 0) orelse return false;
         if (self.typeHasAliasDisplayPrefix(target_t, "RecursivePartial<") or
             self.typeHasAliasDisplayPrefix(resolved_target, "RecursivePartial<"))
         {
@@ -198221,7 +199296,7 @@ pub const Checker = struct {
             const contextual_source_t = self.hir.typeOf(property.value);
             const contextual_receiver = self.contextual_function_this_types.get(property.value) orelse
                 self.contextual_expression_this_types.get(init_node) orelse
-                self.contextualObjectLiteralMethodThisType(property.value);
+                try self.contextualObjectLiteralMethodThisType(property.value);
             if (contextual_receiver) |receiver| {
                 if (relation_already_accepted) {
                     const inferred_sig = try self.contextualFunctionSignatureWithInferredReturn(
@@ -198451,7 +199526,7 @@ pub const Checker = struct {
             if (self.mappedTypeHasIdentityTemplate(mapped)) {
                 const source_node = hir_mod.keyofTypeOf(self.hir, mapped.constraint).operand;
                 const source_t = try self.lowererLowerWithTypeParams(source_node);
-                if (self.mappedSourceMemberInfo(source_t, name)) |member| {
+                if (try self.mappedSourceMemberInfo(source_t, name)) |member| {
                     const optional = switch (mapped.optional) {
                         1 => true,
                         2 => false,
@@ -198466,7 +199541,7 @@ pub const Checker = struct {
                 try self.checkExpression(property.value);
             const value_t = try self.diagnosticExpressionSourceType(property.value, raw_value_t);
             if (try self.checkerAssignableExpressionTo(property.value, value_t, target_t)) continue;
-            if (self.diagnosticCodeInNodeSpan(property.value, TsCodes.type_not_assignable)) continue;
+            if (self.diagnosticCodeInNodeSpan(prop_node, TsCodes.type_not_assignable)) continue;
             try self.reportTypeNotAssignable(
                 if (property.key != hir_mod.none_node_id) property.key else property.value,
                 value_t,
@@ -198684,25 +199759,87 @@ pub const Checker = struct {
         return object_t;
     }
 
+    fn declaredArrayDiagnosticType(self: *Checker, anchor: NodeId) CheckError!?TypeId {
+        for ([_][]const u8{ "ReadonlyArray", "Array" }) |name| {
+            if (self.globalNamespaceDeclaration(name)) |global| {
+                if (global.declaration.parameters.len != 1) return null;
+                const reference = self.programDeclarationReference(global.declaration, &.{types.Primitive.any}, &.{}) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.UnsupportedProgramType => return null,
+                };
+                return try self.resolveGenericType(reference);
+            }
+            // Standalone checking has no Program declaration graph. Use only
+            // an actual global declaration, so a nested or module-local Array
+            // cannot change object-literal diagnostic selection.
+            const root = self.rootBlockFor(anchor);
+            if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) continue;
+            var declaration: ?GlobalTypeDecl = if (!self.sourceFileSectionIsModule(anchor))
+                self.topLevelGlobalTypeDecl(hir_mod.blockStmts(self.hir, root), name)
+            else
+                null;
+            if (declaration == null) {
+                for (hir_mod.blockStmts(self.hir, root)) |raw| {
+                    const node = self.unwrapExportDecl(raw);
+                    if (!self.namespaceIsDeclareGlobalAugmentation(node)) continue;
+                    declaration = self.topLevelGlobalTypeDecl(hir_mod.namespaceBody(self.hir, node), name);
+                    if (declaration != null) break;
+                }
+            }
+            const global = declaration orelse continue;
+            if (self.hir.kindOf(global.node) == .interface_decl and !self.generic_interfaces_by_decl.contains(global.node))
+                try self.checkInterfaceDecl(global.node);
+            const info = self.generic_interfaces_by_decl.get(global.node) orelse continue;
+            if (info.params.len != 1) return null;
+            var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer substitutions.deinit(self.gpa);
+            try substitutions.put(self.gpa, info.params[0], types.Primitive.any);
+            return try self.substituteType(info.body, &substitutions);
+        }
+        return null;
+    }
+
     /// Peel an optional generic instance down to its one structural object
     /// while ignoring a `ThisType<T>` marker. This is diagnostic-only: normal
     /// assignability still checks the complete intersection.
-    fn diagnosticObjectTypeFromMaybeOptional(self: *Checker, t: TypeId, depth: u8) CheckError!?TypeId {
+    fn diagnosticObjectTypeFromMaybeOptional(self: *Checker, literal: NodeId, t: TypeId, depth: u8) CheckError!?TypeId {
         if (depth == 8 or t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(t);
         if (flags.is_instantiation) {
             const resolved = try self.resolveGenericType(t);
-            return if (resolved != t) self.diagnosticObjectTypeFromMaybeOptional(resolved, depth + 1) else null;
+            return if (resolved != t) self.diagnosticObjectTypeFromMaybeOptional(literal, resolved, depth + 1) else null;
         }
         if (!flags.is_union and !flags.is_intersection) return if (flags.is_object_type) t else null;
         const is_union = flags.is_union;
         var object_t: ?TypeId = null;
         const members = try self.gpa.dupe(TypeId, if (is_union) self.interner.unionMembers(t) else self.interner.intersectionMembers(t));
         defer self.gpa.free(members);
+        if (is_union) {
+            if (try self.declaredArrayDiagnosticType(literal)) |array_type| {
+                // TypeScript's findBestTypeForObjectLiteral chooses the first
+                // non-array-like constituent when a union contains an array-
+                // like one. Assignability to the declared ReadonlyArray<any>
+                // (or Array<any>) supplies that classification, even when the
+                // authored global array has an empty structural surface.
+                var saw_array_like = false;
+                var first_non_array_like: ?TypeId = null;
+                for (members) |member| {
+                    const array_like = member != types.Primitive.null_t and member != types.Primitive.undefined_t and
+                        (self.array_origin_types.contains(member) or try self.checkerAssignableTo(member, array_type));
+                    if (array_like) {
+                        saw_array_like = true;
+                    } else if (first_non_array_like == null) first_non_array_like = member;
+                }
+                if (saw_array_like) return if (first_non_array_like) |selected|
+                    self.diagnosticObjectTypeFromMaybeOptional(literal, selected, depth + 1)
+                else
+                    null;
+            }
+        }
         for (members) |member| {
             if (member == types.Primitive.undefined_t or member == types.Primitive.void_t or member == types.Primitive.null_t) continue;
             if (!is_union and self.thisTypeMarkerConstraint(member) != null) continue;
-            const candidate = try self.diagnosticObjectTypeFromMaybeOptional(member, depth + 1) orelse return null;
+            const candidate = try self.diagnosticObjectTypeFromMaybeOptional(literal, member, depth + 1) orelse return null;
             if (object_t != null and object_t.? != candidate) return null;
             object_t = candidate;
         }
@@ -211866,7 +213003,7 @@ pub const Checker = struct {
                         try self.functionReturnExpressionsReferenceName(f.body, name) and
                         !(try self.objectLiteralFunctionOnlyReturnsBinding(node, f.body, name)))
                     {
-                        const contextual_ret = self.contextualReturnTypeForFunction(node);
+                        const contextual_ret = try self.contextualReturnTypeForFunction(node);
                         if (contextual_ret == null or !self.typeIsAnyLike(contextual_ret.?)) {
                             try self.report(
                                 node,
@@ -213281,7 +214418,7 @@ pub const Checker = struct {
             if (self.lowerBuiltinObjectType("String")) |wrap_t| {
                 if (wrap_t == wrapper) return true;
             }
-            const wrap_t = lib.stringProto(&self.lib_cache, self.interner, self.string_interner, self.gpa, &self.rest_signatures) catch types.Primitive.unknown;
+            const wrap_t = self.stringPrototype() catch types.Primitive.unknown;
             if (wrap_t != types.Primitive.unknown and wrap_t == wrapper) return true;
         }
         const is_number_like = prim == types.Primitive.number_t or blk: {
@@ -223561,6 +224698,376 @@ test "checker: source-owned class heritage retains base nominal identity" {
     const other_t = try s.checker.instantiateProgramDeclaration(&other_base, &.{}, &.{});
     try T.expect(try s.checker.checkerAssignableTo(child_t, base_t));
     try T.expect(!try s.checker.checkerAssignableTo(child_t, other_t));
+}
+
+test "checker: formal contextual reads retain union members and string indexes" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const source = try s.ti.internFreshTypeParameterWithVariance(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant);
+    const first_name = try s.sint.intern("first");
+    const second_name = try s.sint.intern("second");
+    const first = try s.ti.internObjectType(&.{.{ .name = first_name, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false }});
+    const second = try s.ti.internObjectType(&.{.{ .name = second_name, .type = types.Primitive.string_t, .is_optional = false, .is_readonly = false, .is_method = false }});
+    const actual = try s.ti.internUnion(&.{ first, second });
+    const formal = try s.checker.programContextualReadSurface(source, types.Primitive.none, true, types.Primitive.unknown);
+    var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer substitutions.deinit(T.allocator);
+    try substitutions.put(T.allocator, source, actual);
+    const concrete = try s.checker.substituteType(formal, &substitutions);
+    try T.expect(s.ti.pool.flagsOf(concrete).is_union);
+    const members = try T.allocator.dupe(TypeId, s.ti.unionMembers(concrete));
+    defer T.allocator.free(members);
+    try T.expectEqual(@as(usize, 2), members.len);
+    for (members, [_]types.StringId{ first_name, second_name }, [_]TypeId{ types.Primitive.number_t, types.Primitive.string_t }) |member, name, value| {
+        const own = (try s.checker.lookupObjectMember(member, name)).?;
+        try T.expect(try s.engine.isAssignableTo(value, own));
+        const missing = (try s.checker.lookupObjectMember(member, try s.sint.intern("missing"))).?;
+        try T.expectEqual(types.Primitive.unknown, missing);
+        try T.expect(!try s.engine.isAssignableTo(missing, types.Primitive.string_t));
+    }
+}
+
+test "checker: program declaration receiver binds clone and keyof to the same instance" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    var parameters = [_]ProgramClassSchema.Parameter{.{ .name = "T" }};
+    const parameter: ProgramClassSchema.Expression = .{ .parameter = &parameters[0] };
+    const receiver: ProgramClassSchema.Expression = .polymorphic_this;
+    const keys: ProgramClassSchema.Expression = .{ .keyof = &receiver };
+    const nothing: ProgramClassSchema.Expression = .{ .primitive = types.Primitive.void_t };
+    const clone: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{}, .result = &receiver } };
+    const setter: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{.{ .type = &keys }}, .result = &nothing } };
+    const body: ProgramClassSchema.Expression = .{ .object = &.{
+        .{ .name = "value", .type = &parameter },
+        .{ .name = "clone", .type = &clone, .method = true },
+        .{ .name = "set", .type = &setter },
+    } };
+    const declaration: ProgramClassSchema.Declaration = .{ .path = "/owner.ts", .position = 0, .name = "Box", .parameters = &parameters, .body = &body, .is_class = true };
+    const strings = try s.checker.instantiateProgramDeclaration(&declaration, &.{types.Primitive.string_t}, &.{});
+    const clone_name = try s.sint.intern("clone");
+    const value_name = try s.sint.intern("value");
+    const set_name = try s.sint.intern("set");
+    const bound_receiver = s.ti.signatureReturn(s.ti.objectMember(strings, clone_name).?).?;
+    try T.expectEqual(strings, try s.checker.resolveGenericType(bound_receiver));
+    const allowed = try s.checker.resolveGenericType(s.ti.signatureParams(s.ti.objectMember(strings, set_name).?)[0]);
+    try T.expect(try s.engine.isAssignableTo(try s.ti.internStringLiteral(value_name), allowed));
+    try T.expect(try s.engine.isAssignableTo(try s.ti.internStringLiteral(clone_name), allowed));
+    try T.expect(!try s.engine.isAssignableTo(try s.ti.internStringLiteral(try s.sint.intern("missing")), allowed));
+    try T.expectEqual(strings, try s.checker.instantiateProgramDeclaration(&declaration, &.{types.Primitive.string_t}, &.{}));
+    const numbers = try s.checker.instantiateProgramDeclaration(&declaration, &.{types.Primitive.number_t}, &.{});
+    try T.expectEqual(types.Primitive.number_t, s.ti.objectMember(numbers, value_name).?);
+    try T.expectEqual(types.Primitive.string_t, s.ti.objectMember(strings, value_name).?);
+    try T.expect(numbers != strings);
+    const same_owner = declaration;
+    try T.expectEqual(strings, try s.checker.instantiateProgramDeclaration(&same_owner, &.{types.Primitive.string_t}, &.{}));
+    var other_owner = declaration;
+    other_owner.path = "/other.ts";
+    const other = try s.checker.instantiateProgramDeclaration(&other_owner, &.{types.Primitive.string_t}, &.{});
+    const other_receiver = s.ti.signatureReturn(s.ti.objectMember(other, clone_name).?).?;
+    try T.expect(other_receiver != bound_receiver);
+    try T.expectEqual(other, try s.checker.resolveGenericType(other_receiver));
+    const before_receivers = s.checker.program_declaration_this_types.count();
+    const unsupported: ProgramClassSchema.Expression = .unsupported;
+    const failed_body: ProgramClassSchema.Expression = .{ .object = &.{ .{ .name = "clone", .type = &clone }, .{ .name = "unsupported", .type = &unsupported } } };
+    var failed_owner = declaration;
+    failed_owner.position = 9;
+    failed_owner.body = &failed_body;
+    try T.expectError(error.UnsupportedProgramType, s.checker.instantiateProgramDeclaration(&failed_owner, &.{types.Primitive.string_t}, &.{}));
+    try T.expectEqual(before_receivers, s.checker.program_declaration_this_types.count());
+    failed_owner.body = &body;
+    const recovered = try s.checker.instantiateProgramDeclaration(&failed_owner, &.{types.Primitive.string_t}, &.{});
+    try T.expectEqual(types.Primitive.string_t, s.ti.objectMember(recovered, value_name).?);
+}
+
+fn expectProgramReceiverSurface(s: *TestSetup, instance: TypeId) !void {
+    const clone_name = try s.sint.intern("clone");
+    const set_name = try s.sint.intern("set");
+    const receiver = s.ti.signatureReturn(s.ti.objectMember(instance, clone_name).?).?;
+    try T.expectEqual(instance, try s.checker.resolveGenericType(receiver));
+    const allowed = try s.checker.resolveGenericType(s.ti.signatureParams(s.ti.objectMember(instance, set_name).?)[0]);
+    try T.expect(try s.engine.isAssignableTo(try s.ti.internStringLiteral(try s.sint.intern("value")), allowed));
+    try T.expect(try s.engine.isAssignableTo(try s.ti.internStringLiteral(clone_name), allowed));
+    try T.expect(!try s.engine.isAssignableTo(try s.ti.internStringLiteral(try s.sint.intern("missing")), allowed));
+}
+
+fn testAlternateProgramReceiverEntry(contextual: bool, canonical_first: bool, partial_class: bool) !void {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    var parameters = [_]ProgramClassSchema.Parameter{.{ .name = "T" }};
+    const parameter: ProgramClassSchema.Expression = .{ .parameter = &parameters[0] };
+    const receiver: ProgramClassSchema.Expression = .polymorphic_this;
+    const keys: ProgramClassSchema.Expression = .{ .keyof = &receiver };
+    const nothing: ProgramClassSchema.Expression = .{ .primitive = types.Primitive.void_t };
+    const clone: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{}, .result = &receiver } };
+    const setter: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{.{ .type = &keys }}, .result = &nothing } };
+    const body: ProgramClassSchema.Expression = .{ .object = &.{
+        .{ .name = "value", .type = &parameter },
+        .{ .name = "clone", .type = &clone, .method = true },
+        .{ .name = "set", .type = &setter },
+    } };
+    const declaration: ProgramClassSchema.Declaration = .{ .path = "/owner.ts", .position = 0, .name = "Box", .parameters = &parameters, .body = &body, .is_class = true };
+    var partial_receiver: ?TypeId = null;
+    var partial_instance: ?TypeId = null;
+    if (canonical_first) try expectProgramReceiverSurface(s, try s.checker.instantiateProgramDeclaration(&declaration, &.{types.Primitive.string_t}, &.{}));
+    if (contextual) {
+        const projected = try s.checker.contextualProgramDeclaration(&declaration);
+        const strings = try s.checker.programContextualDeclarationReference(projected, &.{types.Primitive.string_t});
+        try expectProgramReceiverSurface(s, strings);
+        const numbers = try s.checker.programContextualDeclarationReference(projected, &.{types.Primitive.number_t});
+        try expectProgramReceiverSurface(s, numbers);
+        const value_name = try s.sint.intern("value");
+        try T.expectEqual(types.Primitive.string_t, s.ti.objectMember(strings, value_name).?);
+        try T.expectEqual(types.Primitive.number_t, s.ti.objectMember(numbers, value_name).?);
+        try T.expectEqual(strings, try s.checker.programContextualDeclarationReference(projected, &.{types.Primitive.string_t}));
+        const unsupported: ProgramClassSchema.Expression = .unsupported;
+        const partial: ProgramClassSchema.Expression = .{ .object = &.{
+            .{ .name = "value", .type = &parameter },
+            .{ .name = "clone", .type = &clone, .method = true },
+            .{ .name = "set", .type = &setter },
+            .{ .name = "opaque", .type = &unsupported },
+        } };
+        var failing_owner = declaration;
+        failing_owner.position = 9;
+        failing_owner.body = &partial;
+        const contextual_owner = try s.checker.contextualProgramDeclaration(&failing_owner);
+        const kept = try s.checker.programContextualDeclarationReference(contextual_owner, &.{types.Primitive.string_t});
+        try expectProgramReceiverSurface(s, kept);
+        try T.expectError(error.UnsupportedProgramType, s.checker.instantiateProgramDeclaration(&failing_owner, &.{types.Primitive.string_t}, &.{}));
+        try expectProgramReceiverSurface(s, kept);
+        failing_owner.body = &body;
+        try expectProgramReceiverSurface(s, try s.checker.instantiateProgramDeclaration(&failing_owner, &.{types.Primitive.string_t}, &.{}));
+    } else {
+        const schema = try T.allocator.create(ProgramClassSchema.Schema);
+        schema.* = .{ .arena = std.heap.ArenaAllocator.init(T.allocator), .declaration = &declaration };
+        defer schema.deinit(T.allocator);
+        const exported: ProgramExportedClass = .{ .target_path = "/owner.ts", .declaration_path = "/owner.ts", .declaration_pos = 0, .class_name = "Box", .type_parameter_names = &.{"T"}, .schema = schema, .schema_member_projection_only = partial_class, .members = &.{ .{ .name = "value", .type_name = "unknown" }, .{ .name = "clone", .type_name = "unknown", .is_method = true }, .{ .name = "set", .type_name = "unknown" } }, .static_schema_members = &.{} };
+        const name = try s.sint.intern("Box");
+        const static_type = try s.checker.syntheticProgramClassStaticTypeImpl(exported, name, null, hir_mod.none_node_id, !partial_class);
+        const prototype_name = try s.sint.intern("prototype");
+        const instance = s.ti.objectMember(static_type, prototype_name).?;
+        if (partial_class) {
+            const clone_name = try s.sint.intern("clone");
+            const signature = s.ti.objectMember(instance, clone_name).?;
+            const raw_receiver = s.ti.signatureReturn(signature).?;
+            try T.expectEqual(instance, try s.checker.resolveGenericType(raw_receiver));
+            const bound = try s.checker.substitutePolymorphicThisForReceiver(signature, instance);
+            try T.expectEqual(instance, s.ti.signatureReturn(bound).?);
+            const projected = (try s.checker.programImportedClassContextualMemberType(instance, clone_name)).?;
+            try T.expectEqual(instance, s.ti.signatureReturn(projected).?);
+            const concrete = try instantiateProgramReceiverAtEntry(&s.checker, &declaration, schema, 3);
+            const setter_name = try s.sint.intern("set");
+            const allowed = try s.checker.resolveGenericType(s.ti.signatureParams(s.ti.objectMember(concrete, setter_name).?)[0]);
+            try T.expect(try s.engine.isAssignableTo(try s.ti.internStringLiteral(try s.sint.intern("value")), allowed));
+            try T.expect(!try s.engine.isAssignableTo(try s.ti.internStringLiteral(try s.sint.intern("missing")), allowed));
+            try T.expectEqual(concrete, try instantiateProgramReceiverAtEntry(&s.checker, &declaration, schema, 3));
+            partial_receiver = raw_receiver;
+            partial_instance = instance;
+        } else try expectProgramReceiverSurface(s, instance);
+        const repeated = try s.checker.syntheticProgramClassStaticTypeImpl(exported, name, null, hir_mod.none_node_id, !partial_class);
+        try T.expectEqual(instance, s.ti.objectMember(repeated, prototype_name).?);
+    }
+    try expectProgramReceiverSurface(s, try s.checker.instantiateProgramDeclaration(&declaration, &.{types.Primitive.string_t}, &.{}));
+    if (partial_receiver) |bound| try T.expectEqual(partial_instance.?, try s.checker.resolveGenericType(bound));
+}
+
+test "checker: alternate program receiver contextual entry preserves declaration binding" {
+    try testAlternateProgramReceiverEntry(true, false, false);
+    try testAlternateProgramReceiverEntry(true, true, false);
+}
+
+test "checker: alternate program receiver synthetic class entry preserves declaration binding" {
+    try testAlternateProgramReceiverEntry(false, false, false);
+    try testAlternateProgramReceiverEntry(false, true, false);
+}
+
+test "checker: alternate program receiver partial class entry keeps its own receiver" {
+    try testAlternateProgramReceiverEntry(false, false, true);
+    try testAlternateProgramReceiverEntry(false, true, true);
+}
+
+fn testNestedProgramProjectionReceiver(partial: bool, warm: bool) !void {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    var parameters = [_]ProgramClassSchema.Parameter{.{ .name = "T" }};
+    const parameter: ProgramClassSchema.Expression = .{ .parameter = &parameters[0] };
+    const receiver: ProgramClassSchema.Expression = .polymorphic_this;
+    const clone: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{}, .result = &receiver } };
+    const number: ProgramClassSchema.Expression = .{ .primitive = types.Primitive.number_t };
+    const boolean: ProgramClassSchema.Expression = .{ .primitive = types.Primitive.boolean_t };
+    var declaration: ProgramClassSchema.Declaration = .{ .path = "/owner.ts", .position = 0, .name = "Box", .parameters = &parameters, .is_class = true };
+    const nested: ProgramClassSchema.Expression = .{ .reference = .{ .declaration = &declaration, .arguments = &.{&number} } };
+    const identity_ref: ProgramClassSchema.Expression = .{ .reference = .{ .declaration = &declaration, .arguments = &.{&parameter} } };
+    const identity: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{}, .result = &identity_ref } };
+    const maker: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{}, .result = &nested } };
+    const other_nested: ProgramClassSchema.Expression = .{ .reference = .{ .declaration = &declaration, .arguments = &.{&boolean} } };
+    const other_maker: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{}, .result = &other_nested } };
+    const body: ProgramClassSchema.Expression = .{ .object = &.{
+        .{ .name = "value", .type = &parameter },
+        .{ .name = "clone", .type = &clone, .method = true },
+        .{ .name = "maker", .type = &maker, .method = true },
+        .{ .name = "identity", .type = &identity, .method = true },
+        .{ .name = "otherMaker", .type = &other_maker, .method = true },
+    } };
+    declaration.body = &body;
+    const schema = try T.allocator.create(ProgramClassSchema.Schema);
+    schema.* = .{ .arena = std.heap.ArenaAllocator.init(T.allocator), .declaration = &declaration };
+    defer schema.deinit(T.allocator);
+    const exported: ProgramExportedClass = .{
+        .target_path = "/owner.ts",
+        .declaration_path = "/owner.ts",
+        .declaration_pos = 0,
+        .class_name = "Box",
+        .type_parameter_names = &.{"T"},
+        .schema = schema,
+        .schema_member_projection_only = partial,
+        .members = &.{ .{ .name = "value", .type_name = "unknown" }, .{ .name = "clone", .type_name = "unknown", .is_method = true } },
+        .static_schema_members = &.{},
+    };
+    const static_type = try s.checker.syntheticProgramClassStaticTypeImpl(exported, try s.sint.intern("Box"), null, hir_mod.none_node_id, !partial);
+    const prototype = s.ti.objectMember(static_type, try s.sint.intern("prototype")).?;
+    const value_name = try s.sint.intern("value");
+    const clone_name = try s.sint.intern("clone");
+    const definition = s.checker.generic_instance_origins.get(prototype).?;
+    const strings = try s.checker.resolveGenericType(try s.ti.internInstantiation(definition, &.{types.Primitive.string_t}));
+    try T.expect(s.checker.program_class_declarations.contains(strings));
+    if (warm) {
+        const owner = s.checker.program_class_declarations.get(strings).?;
+        const contextual = try s.checker.contextualProgramDeclaration(owner);
+        _ = try s.checker.programContextualDeclarationReference(contextual, &.{types.Primitive.boolean_t});
+    }
+    const projection = try s.checker.programImportedClassContextualMemberType(strings, try s.sint.intern("maker"));
+    try T.expect(projection != null);
+    const projected = projection.?;
+    const numbers = try s.checker.resolveGenericType(s.ti.signatureReturn(projected).?);
+    try T.expectEqual(types.Primitive.number_t, s.ti.objectMember(numbers, value_name).?);
+    const cloned_numbers = try s.checker.resolveGenericType(s.ti.signatureReturn(s.ti.objectMember(numbers, clone_name).?).?);
+    try T.expectEqual(types.Primitive.number_t, s.ti.objectMember(cloned_numbers, value_name).?);
+    try T.expectEqual(numbers, cloned_numbers);
+    const identity_name = try s.sint.intern("identity");
+    const number_identity = try s.checker.resolveGenericType(s.ti.signatureReturn(s.ti.objectMember(numbers, identity_name).?).?);
+    try T.expectEqual(numbers, number_identity);
+    try T.expectEqual(types.Primitive.number_t, s.ti.objectMember(number_identity, value_name).?);
+    try T.expect(!try s.engine.isAssignableTo(s.ti.objectMember(number_identity, value_name).?, types.Primitive.string_t));
+    const other_projection = (try s.checker.programImportedClassContextualMemberType(strings, try s.sint.intern("otherMaker"))).?;
+    const booleans = try s.checker.resolveGenericType(s.ti.signatureReturn(other_projection).?);
+    try T.expectEqual(types.Primitive.boolean_t, s.ti.objectMember(booleans, value_name).?);
+    const cloned_booleans = try s.checker.resolveGenericType(s.ti.signatureReturn(s.ti.objectMember(booleans, clone_name).?).?);
+    try T.expectEqual(booleans, cloned_booleans);
+    try T.expectEqual(types.Primitive.boolean_t, s.ti.objectMember(cloned_booleans, value_name).?);
+    const repeat = (try s.checker.programImportedClassContextualMemberType(strings, try s.sint.intern("maker"))).?;
+    try T.expectEqual(numbers, try s.checker.resolveGenericType(s.ti.signatureReturn(repeat).?));
+    try T.expectEqual(types.Primitive.number_t, s.ti.objectMember(cloned_numbers, value_name).?);
+    const cloned_strings = try s.checker.resolveGenericType(s.ti.signatureReturn(s.ti.objectMember(strings, clone_name).?).?);
+    try T.expectEqual(types.Primitive.string_t, s.ti.objectMember(cloned_strings, value_name).?);
+}
+
+test "checker: cold nested same-owner program projection retains its own receiver arguments" {
+    for ([_]bool{ true, false }) |partial| {
+        try testNestedProgramProjectionReceiver(partial, false);
+        try testNestedProgramProjectionReceiver(partial, true);
+    }
+}
+
+fn instantiateProgramReceiverAtEntry(checker: *Checker, declaration: *const ProgramClassSchema.Declaration, schema: *const ProgramClassSchema.Schema, entry: u2) ProgramTypeError!TypeId {
+    if (entry == 0) return checker.instantiateProgramDeclaration(declaration, &.{types.Primitive.string_t}, &.{});
+    if (entry == 1) return checker.programContextualDeclarationReference(try checker.contextualProgramDeclaration(declaration), &.{types.Primitive.string_t});
+    const name = checker.string_interner.intern("Box") catch return error.OutOfMemory;
+    const exported: ProgramExportedClass = .{
+        .target_path = "/owner.ts",
+        .declaration_path = "/owner.ts",
+        .declaration_pos = 0,
+        .class_name = "Box",
+        .type_parameter_names = &.{"T"},
+        .schema = schema,
+        .schema_member_projection_only = entry == 3,
+        .members = &.{ .{ .name = "value", .type_name = "unknown" }, .{ .name = "clone", .type_name = "unknown", .is_method = true }, .{ .name = "set", .type_name = "unknown" } },
+        .static_schema_members = &.{},
+    };
+    const static_type = try checker.syntheticProgramClassStaticTypeImpl(exported, name, null, hir_mod.none_node_id, entry != 3);
+    const prototype_name = checker.string_interner.intern("prototype") catch return error.OutOfMemory;
+    const prototype = checker.interner.objectMember(static_type, prototype_name).?;
+    const value_name = checker.string_interner.intern("value") catch return error.OutOfMemory;
+    const parameter = checker.interner.objectMember(prototype, value_name).?;
+    var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer substitutions.deinit(checker.gpa);
+    try substitutions.put(checker.gpa, parameter, types.Primitive.string_t);
+    return checker.instantiateInterfaceBody(prototype, &substitutions);
+}
+
+test "checker: program declaration receiver recovers after every allocation failure" {
+    for ([_]u2{ 0, 1, 2, 3 }) |producer| {
+        var reached_success = false;
+        var failures: usize = 0;
+        for (0..512) |fail_offset| {
+            var failing = T.FailingAllocator.init(T.allocator, .{});
+            {
+                const gpa = failing.allocator();
+                var strings = try string_interner.Interner.init(gpa);
+                defer strings.deinit();
+                var hir = try Hir.init(gpa);
+                defer hir.deinit();
+                var ti = try interner.Interner.init(gpa);
+                defer ti.deinit();
+                var engine = try relation.Engine.init(gpa, &ti);
+                defer engine.deinit();
+                engine.setStringInterner(&strings);
+                var parameters = [_]ProgramClassSchema.Parameter{.{ .name = "T" }};
+                const parameter: ProgramClassSchema.Expression = .{ .parameter = &parameters[0] };
+                const receiver: ProgramClassSchema.Expression = .polymorphic_this;
+                const keys: ProgramClassSchema.Expression = .{ .keyof = &receiver };
+                const nothing: ProgramClassSchema.Expression = .{ .primitive = types.Primitive.void_t };
+                const clone: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{}, .result = &receiver } };
+                const setter: ProgramClassSchema.Expression = .{ .function = .{ .parameters = &.{.{ .type = &keys }}, .result = &nothing } };
+                const body: ProgramClassSchema.Expression = .{ .object = &.{
+                    .{ .name = "value", .type = &parameter },
+                    .{ .name = "clone", .type = &clone, .method = true },
+                    .{ .name = "set", .type = &setter },
+                } };
+                const declaration: ProgramClassSchema.Declaration = .{ .path = "/owner.ts", .position = 0, .name = "Box", .parameters = &parameters, .body = &body, .is_class = true };
+                var schema: ProgramClassSchema.Schema = .{ .arena = std.heap.ArenaAllocator.init(gpa), .declaration = &declaration };
+                defer schema.arena.deinit();
+                var checker = Checker.init(gpa, &hir, &ti, &strings, &engine);
+                defer checker.deinit();
+                failing.fail_index = failing.alloc_index + fail_offset;
+                failing.resize_fail_index = failing.resize_index;
+                const result: ?TypeId = instantiateProgramReceiverAtEntry(&checker, &declaration, &schema, producer) catch |err| blk: {
+                    try T.expectEqual(error.OutOfMemory, err);
+                    break :blk null;
+                };
+                if (failing.has_induced_failure) failures += 1 else reached_success = true;
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                var definitions = checker.program_generic_definitions.iterator();
+                while (definitions.next()) |entry| try T.expect(ti.genericDefinition(entry.value_ptr.*).?.body != types.Primitive.none);
+                var receivers = checker.program_declaration_this_types.iterator();
+                while (receivers.next()) |entry| try T.expect(checker.typeParameterConstraint(entry.value_ptr.*) != null);
+                const recovered = result orelse try instantiateProgramReceiverAtEntry(&checker, &declaration, &schema, producer);
+                const value_name = try strings.intern("value");
+                const clone_name = try strings.intern("clone");
+                const set_name = try strings.intern("set");
+                try T.expectEqual(types.Primitive.string_t, ti.objectMember(recovered, value_name).?);
+                const bound = ti.signatureReturn(ti.objectMember(recovered, clone_name).?).?;
+                const resolved_receiver = try checker.resolveGenericType(bound);
+                if (producer < 2) {
+                    try T.expectEqual(recovered, resolved_receiver);
+                } else {
+                    // Constructor specialization can create fresh callable
+                    // owners. Its full receiver type must still be identical,
+                    // and a member read must bind this to that exact receiver.
+                    try T.expect(try engine.isIdenticalTo(recovered, resolved_receiver));
+                    const bound_clone = try checker.substitutePolymorphicThisForReceiver(ti.objectMember(recovered, clone_name).?, recovered);
+                    try T.expectEqual(recovered, ti.signatureReturn(bound_clone).?);
+                }
+                const allowed = try checker.resolveGenericType(ti.signatureParams(ti.objectMember(recovered, set_name).?)[0]);
+                try T.expect(try engine.isAssignableTo(try ti.internStringLiteral(value_name), allowed));
+                try T.expect(!try engine.isAssignableTo(try ti.internStringLiteral(try strings.intern("missing")), allowed));
+                try T.expectEqual(recovered, try instantiateProgramReceiverAtEntry(&checker, &declaration, &schema, producer));
+            }
+            try T.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            if (reached_success) break;
+        }
+        try T.expect(reached_success and failures > 0);
+    }
 }
 
 test "checker: failed program definitions leave transferable pools and can be retried" {
@@ -233935,6 +235442,134 @@ test "checker: TS2610 walks the extends chain for grandparent accessor declarati
     try T.expect(found);
 }
 
+fn testGenericSignatureParameterRelocation(via_override: bool, conflicting_tail: bool) !void {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const source_parameter = try s.ti.internTypeParameter(try s.sint.intern("S"), types.Primitive.unknown, types.Primitive.none);
+    const target_parameter = try s.ti.internTypeParameter(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none);
+    var source_arguments: [512]TypeId = undefined;
+    var target_arguments: [512]TypeId = undefined;
+    @memset(&source_arguments, source_parameter);
+    @memset(&target_arguments, target_parameter);
+    const source_callback = try s.ti.internSignature(&source_arguments, types.Primitive.void_t, false);
+    const target_callback = try s.ti.internSignature(&target_arguments, types.Primitive.any, false);
+    const source = try s.ti.internSignature(&.{ source_callback, if (conflicting_tail) types.Primitive.number_t else source_parameter }, types.Primitive.void_t, false);
+    const target = try s.ti.internSignature(&.{ target_callback, if (conflicting_tail) types.Primitive.string_t else target_parameter }, types.Primitive.void_t, false);
+    try s.checker.generic_signature_params.put(T.allocator, source, try T.allocator.dupe(TypeId, &.{source_parameter}));
+    try s.checker.generic_signature_params.put(T.allocator, target, try T.allocator.dupe(TypeId, &.{target_parameter}));
+    var child = source;
+    var parent = target;
+    if (via_override) {
+        const name = try s.sint.intern("callback");
+        const body = try s.ti.internObjectType(&.{.{ .name = name, .type = source_callback, .is_optional = false, .is_readonly = false, .is_method = true }});
+        const definition = try s.ti.reserveGenericDefinition();
+        try s.ti.completeGenericDefinition(definition, &.{source_parameter}, body);
+        const deferred = try s.ti.internInstantiation(definition, &.{target_parameter});
+        const concrete = try s.ti.internObjectType(&.{.{ .name = name, .type = target_callback, .is_optional = false, .is_readonly = false, .is_method = true }});
+        child = try s.ti.internSignature(&.{ deferred, types.Primitive.number_t }, types.Primitive.void_t, false);
+        parent = try s.ti.internSignature(&.{ concrete, if (conflicting_tail) types.Primitive.string_t else types.Primitive.number_t }, types.Primitive.void_t, false);
+        s.engine.type_resolver = .{ .context = &s.checker, .resolve = Checker.resolveGenericTypeForEngine };
+    }
+    try s.ti.pool.type_arg_pool.shrinkAndFreePrecise(T.allocator, s.ti.pool.type_arg_pool.items.len);
+    const before = s.ti.pool.type_arg_pool.items.len;
+    const before_pointer = s.ti.pool.type_arg_pool.items.ptr;
+    var moving = T.FailingAllocator.init(T.allocator, .{ .resize_fail_index = 0 });
+    const original_allocator = s.ti.gpa;
+    s.ti.gpa = moving.allocator();
+    defer s.ti.gpa = original_allocator;
+    const assignable = if (via_override)
+        try s.checker.methodOverrideAssignable(child, parent)
+    else
+        try s.checker.genericSignaturesAlphaAssignable(source, target, false, true, false);
+    try T.expectEqual(!conflicting_tail, assignable);
+    try T.expect(s.ti.pool.type_arg_pool.items.len > before);
+    try T.expect(s.ti.pool.type_arg_pool.items.ptr != before_pointer);
+}
+
+test "checker: generic signature relation survives parameter pool relocation" {
+    try testGenericSignatureParameterRelocation(false, false);
+    try testGenericSignatureParameterRelocation(false, true);
+}
+
+test "checker: method override relation survives parameter pool relocation" {
+    try testGenericSignatureParameterRelocation(true, false);
+    try testGenericSignatureParameterRelocation(true, true);
+}
+
+test "checker: override checking snapshots child members before base instantiation" {
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(T.allocator);
+    try source.appendSlice(T.allocator, "class Base<T> { value(): T { throw 0; }\n");
+    for (0..512) |index| {
+        const field = try std.fmt.allocPrint(T.allocator, "declare field{d}: T;\n", .{index});
+        defer T.allocator.free(field);
+        try source.appendSlice(T.allocator, field);
+    }
+    try source.appendSlice(T.allocator, "}\nclass Child extends Base<string> { value() { return 1; } }\n");
+    const s = try newSetup(source.items);
+    defer destroySetup(s);
+    const statements = hir_mod.blockStmts(&s.hir, s.root);
+    try s.checker.checkClassDecl(statements[0]);
+    const child = statements[1];
+    const value = try s.sint.intern("value");
+    const signature = try s.ti.internSignature(&.{}, types.Primitive.number_t, false);
+    const instance = try s.ti.internObjectType(&.{.{
+        .name = value,
+        .type = signature,
+        .is_optional = false,
+        .is_readonly = false,
+        .is_method = true,
+    }});
+    var own_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+    defer own_names.deinit(T.allocator);
+    try own_names.put(T.allocator, value, {});
+    try s.ti.pool.object_member_pool.shrinkAndFreePrecise(T.allocator, s.ti.pool.object_member_pool.items.len);
+    const before = s.ti.pool.object_member_pool.items.len;
+    try s.checker.checkExtendedMemberOverrides(child, hir_mod.classOf(&s.hir, child).extends, s.ti.objectMembers(instance), &own_names, null, true);
+    try T.expect(s.ti.pool.object_member_pool.items.len > before);
+    var overrides: usize = 0;
+    for (s.checker.diagnostics.items) |diagnostic| {
+        if (diagnostic.code == TsCodes.property_not_assignable_to_base) overrides += 1;
+    }
+    try T.expectEqual(@as(usize, 1), overrides);
+}
+
+test "checker: inherited keyof-this parameters include the derived declaration keys" {
+    const s = try newSetup(
+        \\declare class Base<T> { data: T; choose: (key: keyof this | "extra") => void; }
+        \\class Child extends Base<{ value: number }> { declare name: string; }
+        \\declare const child: Child;
+        \\child.choose("data");
+        \\child.choose("extra");
+        \\child.choose("name");
+        \\child.choose("missing");
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    const diagnostic = s.checker.diagnostics.items[0];
+    const missing = std.mem.indexOf(u8, s.checker.source.?, "\"missing\"").?;
+    try T.expectEqual(missing, @as(usize, diagnostic.pos orelse s.hir.spanOf(diagnostic.node).start));
+}
+
+test "checker: annotated polymorphic-this override preserves the derived receiver" {
+    const positive = try newSetup("class Base { clone(): this { return this; } } class Child extends Base { clone(): this { return this; } }");
+    defer destroySetup(positive);
+    try positive.checker.checkSourceFile(positive.root);
+    for (positive.checker.diagnostics.items) |diagnostic| {
+        try T.expect(diagnostic.code != TsCodes.property_not_assignable_to_base);
+    }
+    const negative = try newSetup("class Base { clone(): this { return this; } } class Child extends Base { clone(): Child { return this; } }");
+    defer destroySetup(negative);
+    try negative.checker.checkSourceFile(negative.root);
+    var overrides: usize = 0;
+    for (negative.checker.diagnostics.items) |diagnostic| {
+        if (diagnostic.code == TsCodes.property_not_assignable_to_base) overrides += 1;
+    }
+    try T.expectEqual(@as(usize, 1), overrides);
+}
+
 test "checker: unannotated override may refine before comparing this-return base method" {
     const s = try newSetup(
         \\class Base {
@@ -238155,6 +239790,130 @@ test "checker: homomorphic mapped variance preserves reads and callback inputs" 
     try T.expect(checkerHasCodeAndMessage(s, TsCodes.variance_annotation_type_not_assignable, "Type 'Callback<sub-T>' is not assignable to type 'Callback<super-T>' as implied by variance annotation."));
 }
 
+test "checker: instance receiver allocation failures preserve source and closure ownership" {
+    var failures: usize = 0;
+    var reached_success = false;
+    for (0..512) |fail_offset| {
+        var failing = T.FailingAllocator.init(T.allocator, .{});
+        {
+            const gpa = failing.allocator();
+            var strings = try string_interner.Interner.init(gpa);
+            defer strings.deinit();
+            var hir = try Hir.init(gpa);
+            defer hir.deinit();
+            var ti = try interner.Interner.init(gpa);
+            defer ti.deinit();
+            var engine = try relation.Engine.init(gpa, &ti);
+            defer engine.deinit();
+            var checker = Checker.init(gpa, &hir, &ti, &strings, &engine);
+            defer checker.deinit();
+            const parameter = try ti.internFreshTypeParameterWithFlags(try strings.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant, false);
+            const receiver = try ti.internFreshTypeParameterWithFlags(try strings.intern("this"), types.Primitive.unknown, types.Primitive.none, .bivariant, false);
+            const value_name = try strings.intern("value");
+            const clone_name = try strings.intern("clone");
+            const signature = try ti.internSignature(&.{}, receiver, false);
+            const body = try ti.internObjectType(&.{
+                .{ .name = value_name, .type = parameter, .is_optional = false, .is_readonly = false, .is_method = false },
+                .{ .name = clone_name, .type = signature, .is_optional = false, .is_readonly = false, .is_method = true },
+            });
+            ti.pool.type_parameter_payloads.items[ti.pool.payloadOf(receiver)].constraint = body;
+            try checker.declaration_this_types.put(gpa, body, receiver);
+            try checker.polymorphic_this_boundaries.put(gpa, body, {});
+            var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer substitutions.deinit(gpa);
+            try substitutions.put(gpa, parameter, types.Primitive.string_t);
+            failing.fail_index = failing.alloc_index + fail_offset;
+            failing.resize_fail_index = failing.resize_index;
+            const result: ?TypeId = checker.instantiateInterfaceBody(body, &substitutions) catch |err| blk: {
+                try T.expectEqual(error.OutOfMemory, err);
+                try T.expectEqual(@as(u32, 0), checker.interface_instantiation_memo.count());
+                break :blk null;
+            };
+            if (failing.has_induced_failure) failures += 1 else reached_success = true;
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            try T.expectEqual(receiver, checker.declaration_this_types.get(body).?);
+            try T.expectEqual(parameter, ti.objectMember(body, value_name).?);
+            try T.expectEqual(signature, ti.objectMember(body, clone_name).?);
+            const recovered = result orelse try checker.instantiateInterfaceBody(body, &substitutions);
+            try T.expectEqual(types.Primitive.string_t, ti.objectMember(recovered, value_name).?);
+            const bound_receiver = ti.signatureReturn(ti.objectMember(recovered, clone_name).?).?;
+            const resolved = try checker.resolveGenericType(bound_receiver);
+            try T.expectEqual(types.Primitive.string_t, ti.objectMember(resolved, value_name).?);
+        }
+        try T.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (reached_success) break;
+    }
+    try T.expect(reached_success and failures > 0);
+}
+
+test "checker: generic interface instances retain stable owned receiver cycles" {
+    const setup = try newSetup("interface Box<T> { value: T; clone(): this; }");
+    defer destroySetup(setup);
+    try setup.checker.checkSourceFile(setup.root);
+    const info = setup.checker.generic_aliases.get(try setup.sint.intern("Box")).?;
+    var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer substitutions.deinit(T.allocator);
+    try substitutions.put(T.allocator, info.params[0], types.Primitive.string_t);
+    const strings = try setup.checker.instantiateInterfaceBody(info.body, &substitutions);
+    const clone_name = try setup.sint.intern("clone");
+    const clone = setup.ti.objectMember(strings, clone_name).?;
+    const receiver = setup.ti.signatureReturn(clone).?;
+    try T.expectEqual(strings, try setup.checker.resolveGenericType(receiver));
+    const count = setup.ti.pool.typeCount();
+    try T.expectEqual(strings, try setup.checker.instantiateInterfaceBody(info.body, &substitutions));
+    try T.expectEqual(count, setup.ti.pool.typeCount());
+    try substitutions.put(T.allocator, info.params[0], types.Primitive.number_t);
+    const numbers = try setup.checker.instantiateInterfaceBody(info.body, &substitutions);
+    const other_receiver = setup.ti.signatureReturn(setup.ti.objectMember(numbers, clone_name).?).?;
+    try T.expect(receiver != other_receiver);
+    try T.expectEqual(numbers, try setup.checker.resolveGenericType(other_receiver));
+    try T.expect(!try setup.engine.isAssignableTo(strings, numbers));
+    const outer = try setup.ti.internFreshTypeParameterWithFlags(try setup.sint.intern("Outer"), types.Primitive.unknown, types.Primitive.none, .bivariant, false);
+    try substitutions.put(T.allocator, info.params[0], outer);
+    const open = try setup.checker.instantiateInterfaceBody(info.body, &substitutions);
+    var closing: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+    defer closing.deinit(T.allocator);
+    try closing.put(T.allocator, outer, types.Primitive.boolean_t);
+    const closed = try setup.checker.substituteTypeWithFreshMemo(open, &closing);
+    const closed_receiver = setup.ti.signatureReturn(setup.ti.objectMember(closed, clone_name).?).?;
+    const resolved_receiver = try setup.checker.resolveGenericType(closed_receiver);
+    try T.expectEqual(types.Primitive.boolean_t, setup.ti.objectMember(resolved_receiver, try setup.sint.intern("value")).?);
+}
+
+test "checker: recursive interface references instantiate their declared defaults" {
+    const setup = try newSetup(
+        \\interface Box<T = string, U = T> { value: T; second: U; create(): Box; }
+        \\declare const box: Box<number, boolean>;
+        \\const text: string = box.create().value;
+        \\const second: string = box.create().second;
+        \\const wrong: number = box.create().value;
+        \\interface Required<T> { create(): Required; }
+    );
+    defer destroySetup(setup);
+    try setup.checker.checkSourceFile(setup.root);
+    if (setup.checker.diagnostics.items.len != 2) {
+        for (setup.checker.diagnostics.items) |diagnostic| std.debug.print("recursive default witness: TS{d}: {s}\n", .{ diagnostic.code, diagnostic.message });
+    }
+    try T.expectEqual(@as(usize, 2), setup.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(setup, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(setup, TsCodes.generic_type_requires_args));
+}
+
+test "checker: recursive interface references preserve inherited receivers" {
+    const setup = try newSetup(
+        \\interface Base<T> { value: T; clone(): this; factory(): Base<T>; }
+        \\interface Child extends Base<string> { extra: number; }
+        \\declare const child: Child;
+        \\const extra: number = child.clone().extra;
+        \\const wrong = child.factory().extra;
+    );
+    defer destroySetup(setup);
+    try setup.checker.checkSourceFile(setup.root);
+    try T.expectEqual(@as(usize, 1), setup.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(setup, TsCodes.property_does_not_exist));
+}
+
 test "checker: interface instantiation memo preserves body and mapper identities" {
     const s = try newSetup("interface Pair<T, U> { first: T; second: U; }");
     defer destroySetup(s);
@@ -240366,7 +242125,12 @@ test "checker: generic call signature constraints compare directionally" {
     try s.checker.checkSourceFile(s.root);
     var count: usize = 0;
     for (s.checker.diagnostics.items) |d| {
-        if (d.code == TsCodes.type_not_assignable) count += 1;
+        if (d.code == TsCodes.type_not_assignable) {
+            count += 1;
+            const source = s.checker.source.?;
+            const assignment_start = std.mem.indexOf(u8, source, "y = x;").?;
+            try T.expectEqual(@as(u32, @intCast(assignment_start)), s.checker.diagnosticStart(d));
+        }
     }
     try T.expectEqual(@as(usize, 1), count);
 }
@@ -247585,21 +249349,41 @@ test "checker: catch unknown property access reports TS18046" {
     try T.expectEqual(@as(usize, 2), unknown_refs);
 }
 
-test "checker: checked-js catch JSDoc annotations preserve any and unknown semantics" {
-    const s = try newSetup(
-        \\// @checkjs: true
-        \\/** @typedef {unknown} Unknown */
-        \\try {} catch (/** @type {unknown} */ err) { err.foo; }
-        \\try {} catch (/** @type {Unknown} */ { x }) { console.log(x); }
-        \\try {} catch (/** @type {Error} */ err) {}
-        \\try {} catch (/** @type {any} */ err) { err.foo; }
-    );
-    defer destroySetup(s);
-    try s.checker.checkSourceFile(s.root);
+test "checker: unknown indexed access follows null and implicit-any modes" {
+    for ([_]bool{ false, true }) |strict_null_checks| {
+        for ([_]bool{ false, true }) |no_implicit_any| {
+            const setup = try newSetup("try {} catch (error) { error[\"message\"]; }");
+            defer destroySetup(setup);
+            setup.checker.setStrictFlags(.{
+                .strict_null_checks = strict_null_checks,
+                .no_implicit_any = no_implicit_any,
+                .use_unknown_in_catch_variables = true,
+            });
+            try setup.checker.checkSourceFile(setup.root);
+            try T.expectEqual(@as(usize, @intFromBool(strict_null_checks)), checkerCountCode(setup, TsCodes.unknown_catch_variable));
+            try T.expectEqual(@as(usize, @intFromBool(!strict_null_checks and no_implicit_any)), checkerCountCode(setup, TsCodes.element_implicitly_any));
+        }
+    }
+}
 
-    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.unknown_catch_variable));
-    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.property_does_not_exist));
-    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.catch_variable_annotation_must_be_any_or_unknown));
+test "checker: checked-js catch JSDoc annotations preserve any and unknown semantics" {
+    for ([_]bool{ false, true }) |strict_null_checks| {
+        const s = try newSetup(
+            \\// @checkjs: true
+            \\/** @typedef {unknown} Unknown */
+            \\try {} catch (/** @type {unknown} */ err) { err.foo; }
+            \\try {} catch (/** @type {Unknown} */ { x }) { console.log(x); }
+            \\try {} catch (/** @type {Error} */ err) {}
+            \\try {} catch (/** @type {any} */ err) { err.foo; }
+        );
+        defer destroySetup(s);
+        s.checker.setStrictFlags(.{ .strict_null_checks = strict_null_checks });
+        try s.checker.checkSourceFile(s.root);
+
+        try T.expectEqual(@as(usize, @intFromBool(strict_null_checks)), checkerCountCode(s, TsCodes.unknown_catch_variable));
+        try T.expectEqual(@as(usize, if (strict_null_checks) 1 else 2), checkerCountCode(s, TsCodes.property_does_not_exist));
+        try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.catch_variable_annotation_must_be_any_or_unknown));
+    }
 }
 
 test "checker: reassignment invalidates conditional aliases referencing name" {
@@ -269286,6 +271070,69 @@ test "checker: object literal prototype methods see constructor instance members
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
+}
+
+test "checker: JSDoc declaration parameters recover ownership after allocation failure" {
+    var failures: usize = 0;
+    var reached_success = false;
+    for (0..256) |fail_offset| {
+        var failing = T.FailingAllocator.init(T.allocator, .{});
+        {
+            const gpa = failing.allocator();
+            const source = "/**\n * @template {number} [T=1]\n */\nfunction Box(value) {}\n/**\n * @template T\n */\nfunction Other(value) {}\n";
+            var strings = try string_interner.Interner.init(gpa);
+            defer strings.deinit();
+            var hir = try Hir.init(gpa);
+            defer hir.deinit();
+            var scanner = ts_lexer.Scanner.init(gpa, source);
+            defer scanner.deinit(gpa);
+            var tokens = try scanner.tokenize(gpa);
+            defer tokens.deinit(gpa);
+            var parser = ts_parser.Parser.init(gpa, &hir, &strings, source, tokens.items);
+            defer parser.deinit();
+            const root = try parser.parseSourceFile();
+            var ti = try interner.Interner.init(gpa);
+            defer ti.deinit();
+            var engine = try relation.Engine.init(gpa, &ti);
+            defer engine.deinit();
+            var checker = Checker.init(gpa, &hir, &ti, &strings, &engine);
+            defer checker.deinit();
+            checker.setSource(source);
+            const declarations = hir_mod.blockStmts(&hir, root);
+            try T.expectEqual(@as(usize, 2), declarations.len);
+            try checker.pushNarrowScope();
+            var parameters: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer parameters.deinit(gpa);
+            failing.fail_index = failing.alloc_index + fail_offset;
+            failing.resize_fail_index = failing.resize_index;
+            checker.recordJsDocTemplateTypeParams(declarations[0], &parameters) catch |err| {
+                try T.expectEqual(error.OutOfMemory, err);
+            };
+            if (failing.has_induced_failure) failures += 1 else reached_success = true;
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            parameters.clearRetainingCapacity();
+            try checker.recordJsDocTemplateTypeParams(declarations[0], &parameters);
+            try T.expectEqual(@as(usize, 1), parameters.items.len);
+            const parameter = parameters.items[0];
+            try T.expectEqual(@as(?TypeId, types.Primitive.number_t), ti.typeParameterConstraint(parameter));
+            try T.expectEqual(try ti.internNumberLiteral(1), ti.pool.type_parameter_payloads.items[ti.pool.payloadOf(parameter)].default);
+            try checker.pushNarrowScope();
+            parameters.clearRetainingCapacity();
+            try checker.recordJsDocTemplateTypeParams(declarations[0], &parameters);
+            try T.expectEqualSlices(TypeId, &.{parameter}, parameters.items);
+            checker.popNarrowScope();
+            try checker.pushNarrowScope();
+            parameters.clearRetainingCapacity();
+            try checker.recordJsDocTemplateTypeParams(declarations[1], &parameters);
+            try T.expectEqual(@as(usize, 1), parameters.items.len);
+            try T.expect(parameter != parameters.items[0]);
+            checker.popNarrowScope();
+        }
+        try T.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (reached_success) break;
+    }
+    try T.expect(reached_success and failures > 0);
 }
 
 test "checker: constructor templates scope prototype JSDoc without constructor tag" {
@@ -303307,6 +305154,62 @@ test "checker: generic class heritage substitutes homomorphic mapped members" {
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.property_does_not_exist));
 }
 
+test "checker: deferred keyof compounds preserve their members across completion" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    // The union payload must not accidentally index the sole keyof row.
+    for (0..8) |index| {
+        const text = try std.fmt.allocPrint(T.allocator, "padding{d}", .{index});
+        defer T.allocator.free(text);
+        const literal = try s.ti.internStringLiteral(try s.sint.intern(text));
+        _ = try s.ti.internUnion(&.{ literal, types.Primitive.number_t });
+    }
+    const definition = try s.ti.reserveGenericDefinition();
+    const reference = try s.ti.internInstantiation(definition, &.{});
+    const query = try s.ti.internKeyof(reference);
+    const extra = try s.ti.internStringLiteral(try s.sint.intern("extra"));
+    const compound = try s.ti.internUnion(&.{ query, extra });
+    const intersection = try s.ti.internIntersection(&.{ compound, types.Primitive.string_t });
+    try T.expectEqual(compound, try s.checker.resolveGenericType(compound));
+    try T.expectEqual(intersection, try s.checker.resolveGenericType(intersection));
+    const field_name = try s.sint.intern("field");
+    const body = try s.ti.internObjectType(&.{.{ .name = field_name, .type = types.Primitive.number_t, .is_optional = true, .is_readonly = false, .is_method = false }});
+    try s.ti.completeGenericDefinition(definition, &.{}, body);
+    const field = try s.ti.internStringLiteral(field_name);
+    const missing = try s.ti.internStringLiteral(try s.sint.intern("missing"));
+    const resolved_union = try s.checker.resolveGenericType(compound);
+    const resolved_intersection = try s.checker.resolveGenericType(intersection);
+    for ([_]TypeId{ resolved_union, resolved_intersection }) |resolved| {
+        try T.expect(try s.engine.isAssignableTo(field, resolved));
+        try T.expect(try s.engine.isAssignableTo(extra, resolved));
+        try T.expect(!try s.engine.isAssignableTo(missing, resolved));
+    }
+}
+
+test "checker: deferred keyof resolves receiver after declaration completion" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const definition = try s.ti.reserveGenericDefinition();
+    const reference = try s.ti.internInstantiation(definition, &.{});
+    const query = try s.ti.internKeyof(reference);
+    try T.expectEqual(query, try s.checker.resolveGenericType(query));
+    const field = try s.sint.intern("field");
+    const body = try s.ti.internObjectType(&.{.{ .name = field, .type = types.Primitive.number_t, .is_optional = true, .is_readonly = false, .is_method = false }});
+    try s.ti.completeGenericDefinition(definition, &.{}, body);
+    const keys = try s.checker.resolveGenericType(query);
+    try T.expectEqual(try s.ti.internStringLiteral(field), keys);
+    try T.expect(!try s.engine.isAssignableTo(try s.ti.internStringLiteral(try s.sint.intern("missing")), keys));
+    const receiver = try s.checker.classThisType(body);
+    const open_query = try s.ti.internKeyof(receiver);
+    try T.expectEqual(open_query, try s.checker.resolveGenericType(open_query));
+    const empty_definition = try s.ti.reserveGenericDefinition();
+    try s.ti.completeGenericDefinition(empty_definition, &.{}, try s.ti.internObjectType(&.{}));
+    const empty_reference = try s.ti.internInstantiation(empty_definition, &.{});
+    const empty_keys = try s.checker.resolveGenericType(try s.ti.internKeyof(empty_reference));
+    try T.expectEqual(types.Primitive.never, empty_keys);
+    try T.expect(!try s.engine.isAssignableTo(keys, empty_keys));
+}
+
 test "checker: recursive generic heritage snapshots members during substitution" {
     const s = try newSetup(
         \\declare class STModel<TAttrs extends {} = any, TCreate extends {} = TAttrs> {
@@ -305852,6 +307755,136 @@ test "checker: contextual arrow return mismatch owns its assignment diagnostic" 
     try T.expectEqualStrings("Type 'string' is not assignable to type 'number'.", s.checker.diagnostics.items[0].message);
 }
 
+test "checker: returned callable contracts separate return errors from parameter errors" {
+    const source =
+        \\interface Contract { (issue: { code: string }): string | { message: string } | undefined | null; }
+        \\const good: () => Contract = () => issue => issue.code;
+        \\const badReturn: () => Contract = () => issue => 42;
+        \\const badParameter: () => Contract = () => (issue: number) => 42;
+    ;
+    const b = try newBoundSetup(source);
+    defer destroyBoundSetup(b);
+    b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_function_types = true, .no_implicit_any = true });
+    try b.base.checker.checkSourceFile(b.base.root);
+    try T.expectEqual(@as(usize, 2), b.base.checker.diagnostics.items.len);
+    for (b.base.checker.diagnostics.items) |diagnostic| try T.expectEqual(TsCodes.type_not_assignable, diagnostic.code);
+    try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, "42;").?)), b.base.checker.diagnosticStart(b.base.checker.diagnostics.items[0]));
+    try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, "(issue: number)").?)), b.base.checker.diagnosticStart(b.base.checker.diagnostics.items[1]));
+}
+
+fn testContextualReturnQueryAllocationFailure(allocator: std.mem.Allocator, mode: usize) !void {
+    const b = try newBoundSetup(
+        \\interface Inner { (): string; }
+        \\interface Outer { (): Inner; }
+        \\const callback: Outer = () => () => "value";
+    );
+    defer destroyBoundSetup(b);
+    const checker = &b.base.checker;
+    try checker.checkSourceFile(b.base.root);
+    try T.expectEqual(@as(usize, 0), checker.diagnostics.items.len);
+    var inner: NodeId = hir_mod.none_node_id;
+    var node: NodeId = 1;
+    while (node < b.base.hir.nodeCount()) : (node += 1) {
+        if (b.base.hir.kindOf(node) != .arrow_fn) continue;
+        const body = hir_mod.fnDeclOf(&b.base.hir, node).body;
+        if (body != hir_mod.none_node_id and b.base.hir.kindOf(body) == .arrow_fn) {
+            inner = body;
+            break;
+        }
+    }
+    try T.expect(inner != hir_mod.none_node_id);
+    const Query = struct {
+        fn run(c: *Checker, function: NodeId, query: usize) CheckError!?TypeId {
+            return switch (query) {
+                0 => c.contextualReturnSignatureForFunction(function),
+                1 => c.contextualReturnTypeForFunction(function),
+                2 => c.contextualReturnTypeForFunctionKind(function, false),
+                3 => c.declaredOrContextualReturnTypeForFunction(function),
+                4 => c.contextualTargetTypeForFunction(function),
+                else => c.contextualTargetTypeForExpression(hir_mod.fnDeclOf(c.hir, function).body),
+            };
+        }
+    };
+    checker.gpa = allocator;
+    defer checker.gpa = T.allocator;
+    try T.expect((try Query.run(checker, inner, mode)) != null);
+}
+
+test "checker: contextual return discovery propagates every allocation failure" {
+    for (0..6) |mode| try T.checkAllAllocationFailures(T.allocator, testContextualReturnQueryAllocationFailure, .{mode});
+}
+
+test "checker: diagnostic collection removes only fully identical reports" {
+    const s = try newSetup("const value: never = 1;");
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    var original = s.checker.diagnostics.items[0];
+    const first_leaf = [_]DiagnosticChainEntry{.{ .code = 2322, .message = "first leaf" }};
+    const other_leaf = [_]DiagnosticChainEntry{.{ .code = 2322, .message = "other leaf" }};
+    const first_chain = [_]DiagnosticChainEntry{.{ .code = 2326, .message = "member mismatch", .children = &first_leaf }};
+    const other_chain = [_]DiagnosticChainEntry{.{ .code = 2326, .message = "member mismatch", .children = &other_leaf }};
+    const first_related = [_]RelatedInfo{.{ .node = original.node, .pos = 7, .file = "/owner.ts", .code = 6500, .message = "declared here" }};
+    const other_file = [_]RelatedInfo{.{ .node = original.node, .pos = 7, .file = "/other.ts", .code = 6500, .message = "declared here" }};
+    const other_position = [_]RelatedInfo{.{ .node = original.node, .pos = 9, .file = "/owner.ts", .code = 6500, .message = "declared here" }};
+    original.chain = &first_chain;
+    original.related = &first_related;
+    s.checker.diagnostics.clearRetainingCapacity();
+    try s.checker.diagnostics.append(s.checker.gpa, original);
+    var duplicate = original;
+    duplicate.message = try s.checker.diag_arena.allocator().dupe(u8, original.message);
+    try s.checker.diagnostics.append(s.checker.gpa, duplicate);
+    for (0..10) |variation| {
+        var different = original;
+        switch (variation) {
+            0 => different.chain = &other_chain,
+            1 => different.related = &other_file,
+            2 => different.related = &other_position,
+            3 => different.pos = 0,
+            4 => different.code_prefix = .HM,
+            5 => different.category = .warning,
+            6 => different.is_global = true,
+            7 => different.code = TsCodes.argument_type_mismatch,
+            8 => different.message = "a different error",
+            9 => different.node = s.root,
+            else => unreachable,
+        }
+        try s.checker.diagnostics.append(s.checker.gpa, different);
+    }
+    s.checker.sortDiagnosticsByPosition();
+    try T.expectEqual(@as(usize, 11), s.checker.diagnostics.items.len);
+}
+
+test "checker: object argument diagnostic selection follows declared array shape" {
+    const Fixture = struct { arrays: []const u8, shadow: []const u8 = "", optional: bool = true, code: u32 };
+    const indexed_array = "interface Array<T> { readonly length: number; [index: number]: T; }";
+    for ([_]Fixture{
+        .{ .arrays = "interface Array<T> {}", .code = 2345 },
+        .{ .arrays = indexed_array, .code = 2322 },
+        .{ .arrays = indexed_array ++ "interface ReadonlyArray<T> {}", .code = 2345 },
+        .{ .arrays = "interface Array<T> {} interface ReadonlyArray<T> { readonly length: number; readonly [index: number]: T; }", .code = 2322 },
+        .{ .arrays = "interface Array<T> {}", .optional = false, .code = 2322 },
+        .{ .arrays = indexed_array, .shadow = "interface Array<T> {}", .code = 2322 },
+    }) |fixture| {
+        for ([_]bool{ false, true }) |forward| {
+            const source = try std.fmt.allocPrint(T.allocator, "{s} interface Boolean {{}} interface CallableFunction {{}} interface Function {{}} interface IArguments {{}} interface NewableFunction {{}} interface Number {{}} interface Object {{}} interface RegExp {{}} interface String {{}}\n" ++
+                "declare namespace Tools {{ {s} interface Options {{ numeric?: boolean }} interface Factory {{ create(options{s}: Options): void }} var factory: Factory }}\n" ++
+                "Tools.factory.create({{ numeric: true }}); Tools.factory.create({{ numeric: \"bad\" }}); {s}", .{ if (forward) "" else fixture.arrays, fixture.shadow, if (fixture.optional) "?" else "", if (forward) fixture.arrays else "" });
+            defer T.allocator.free(source);
+            const b = try newBoundSetup(source);
+            defer destroyBoundSetup(b);
+            b.base.checker.setConfiguredLibraries(null, true);
+            b.base.checker.setStrictFlags(.{ .strict_null_checks = true, .strict_function_types = true, .no_implicit_any = true });
+            try b.base.checker.checkSourceFile(b.base.root);
+            try T.expectEqual(@as(usize, 1), b.base.checker.diagnostics.items.len);
+            const diagnostic = b.base.checker.diagnostics.items[0];
+            try T.expectEqual(fixture.code, diagnostic.code);
+            const anchor = if (fixture.code == 2345) "{ numeric: \"bad\" }" else "numeric: \"bad\"";
+            try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, anchor).?)), b.base.checker.diagnosticStart(diagnostic));
+        }
+    }
+}
+
 test "checker: nullish type arguments render after their constraint peers" {
     const s = try newSetup(
         \\type CheckBooleanOnly<T extends boolean> = T;
@@ -306004,21 +308037,24 @@ test "checker: class method arguments assignment keeps IArguments type" {
 }
 
 test "checker: catch annotations retain aliases and unknown binding semantics" {
-    const b = try newBoundSetup(
-        \\type any1 = any;
-        \\type unknown1 = unknown;
-        \\function fn(x: boolean) {
-        \\    try {} catch (x: any1) { x.foo; }
-        \\    try {} catch (x: unknown1) { x.foo; }
-        \\    try {} catch (x: Error) {}
-        \\    try {} catch ({ x }: unknown) { console.log(x); }
-        \\}
-    );
-    defer destroyBoundSetup(b);
-    try b.base.checker.checkSourceFile(b.base.root);
-    try T.expectEqual(@as(usize, 1), checkerCountCode(b.base, TsCodes.catch_variable_annotation_must_be_any_or_unknown));
-    try T.expectEqual(@as(usize, 1), checkerCountCode(b.base, TsCodes.unknown_catch_variable));
-    try T.expectEqual(@as(usize, 1), checkerCountCode(b.base, TsCodes.property_does_not_exist));
+    for ([_]bool{ false, true }) |strict_null_checks| {
+        const b = try newBoundSetup(
+            \\type any1 = any;
+            \\type unknown1 = unknown;
+            \\function fn(x: boolean) {
+            \\    try {} catch (x: any1) { x.foo; }
+            \\    try {} catch (x: unknown1) { x.foo; }
+            \\    try {} catch (x: Error) {}
+            \\    try {} catch ({ x }: unknown) { console.log(x); }
+            \\}
+        );
+        defer destroyBoundSetup(b);
+        b.base.checker.setStrictFlags(.{ .strict_null_checks = strict_null_checks });
+        try b.base.checker.checkSourceFile(b.base.root);
+        try T.expectEqual(@as(usize, 1), checkerCountCode(b.base, TsCodes.catch_variable_annotation_must_be_any_or_unknown));
+        try T.expectEqual(@as(usize, @intFromBool(strict_null_checks)), checkerCountCode(b.base, TsCodes.unknown_catch_variable));
+        try T.expectEqual(@as(usize, if (strict_null_checks) 1 else 2), checkerCountCode(b.base, TsCodes.property_does_not_exist));
+    }
 }
 
 test "checker: parity 251 fresh empty object element access reports a missing property" {
@@ -306945,6 +308981,122 @@ test "checker: mapped string constraints stay symbolic until key substitution" {
     try concrete_subs.put(T.allocator, deferred_key, try s.ti.internStringLiteral(field_name));
     const concrete = try s.checker.substituteType(deferred, &concrete_subs);
     try T.expectEqual(types.Primitive.number_t, s.ti.objectMember(concrete, field_name).?);
+}
+
+test "checker: mapped materialization retains named properties and broad index signatures" {
+    const Fixture = struct { key_type: []const u8, access: []const u8 };
+    for ([_]Fixture{
+        .{ .key_type = "string", .access = "value.missing" },
+        .{ .key_type = "number", .access = "value[42]" },
+        .{ .key_type = "symbol", .access = "value[key]" },
+    }) |fixture| {
+        const source = try std.fmt.allocPrint(T.allocator, "type Copy<T> = {{ [P in keyof T]: T[P] | null }}; " ++
+            "type Input = {{ code: string }} & {{ [key: {s}]: unknown }}; " ++
+            "declare const value: Copy<Input>; declare const key: symbol; " ++
+            "const good: string | null = value.code; const bad: string = {s};", .{ fixture.key_type, fixture.access });
+        defer T.allocator.free(source);
+        const s = try newSetup(source);
+        defer destroySetup(s);
+        try s.checker.checkSourceFile(s.root);
+        if (s.checker.diagnostics.items.len != 1) for (s.checker.diagnostics.items) |diagnostic|
+            std.debug.print("mapped index {s} TS{d}: {s}\n", .{ fixture.key_type, diagnostic.code, diagnostic.message });
+        try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+        try T.expectEqual(@as(u32, 2322), s.checker.diagnostics.items[0].code);
+    }
+}
+
+test "checker: mapped union properties retain every constituent type" {
+    for ([_][]const u8{ "{ code: string } | { code: number }", "{ code: number } | { code: string }" }) |input| {
+        for ([_]bool{ false, true }) |generic| {
+            const mapping = if (generic)
+                "type Copy<T> = { [P in keyof T]: T[P] }; declare const value: Copy<Input>;"
+            else
+                "type Copy = { [P in keyof Input]: Input[P] }; declare const value: Copy;";
+            const source = try std.fmt.allocPrint(T.allocator, "type Input = {s}; {s} const good: string | number = value.code; " ++
+                "const badString: string = value.code; const badNumber: number = value.code;", .{ input, mapping });
+            defer T.allocator.free(source);
+            const s = try newSetup(source);
+            defer destroySetup(s);
+            try s.checker.checkSourceFile(s.root);
+            try T.expectEqual(@as(usize, 2), s.checker.diagnostics.items.len);
+            for (s.checker.diagnostics.items) |diagnostic| try T.expectEqual(@as(u32, 2322), diagnostic.code);
+        }
+    }
+}
+
+test "checker: mapped property readonly modifiers follow union and intersection declarations" {
+    const Fixture = struct { input: []const u8, code: ?u32 };
+    for ([_]Fixture{
+        .{ .input = "{ readonly code: string } | { code: number }", .code = 2540 },
+        .{ .input = "{ code: number } | { readonly code: string }", .code = 2540 },
+        .{ .input = "{ readonly code: string } & { code: string }", .code = null },
+        .{ .input = "{ code: string } & { readonly code: string }", .code = null },
+    }) |fixture| {
+        for ([_]bool{ false, true }) |generic| {
+            const mapping = if (generic)
+                "type Copy<T> = { [P in keyof T]: T[P] }; declare let value: Copy<Input>;"
+            else
+                "type Copy = { [P in keyof Input]: Input[P] }; declare let value: Copy;";
+            const source = try std.fmt.allocPrint(T.allocator, "type Input = {s}; {s} value.code={s};", .{ fixture.input, mapping, if (fixture.code != null) "1" else "\"ok\"" });
+            defer T.allocator.free(source);
+            const s = try newSetup(source);
+            defer destroySetup(s);
+            try s.checker.checkSourceFile(s.root);
+            try T.expectEqual(@as(usize, if (fixture.code == null) 0 else 1), s.checker.diagnostics.items.len);
+            if (fixture.code) |code| {
+                try T.expectEqual(code, s.checker.diagnostics.items[0].code);
+                try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, "code=1").?)), s.checker.diagnosticStart(s.checker.diagnostics.items[0]));
+            }
+        }
+    }
+}
+
+test "checker: mapped index modifiers preserve source permissions and optional values" {
+    const Fixture = struct { source: []const u8, code: u32, anchor: []const u8 };
+    for ([_]Fixture{
+        .{ .source = "type Input={readonly code:number;readonly[key:string]:number};type Copy<T>={[P in keyof T]:T[P]|null};declare let value:Copy<Input>;value.missing=1;", .code = 2542, .anchor = "value.missing" },
+        .{ .source = "type Input={code:number;[key:string]:number};type Copy<T>={[P in keyof T]?:T[P]};declare const value:Copy<Input>;const bad:number=value.missing;", .code = 2322, .anchor = "bad:number" },
+        .{ .source = "type Input={[key:string]:number};type Copy=Required<Partial<Input>>;declare const value:Copy;const bad:number=value.missing;", .code = 2322, .anchor = "bad:number" },
+        .{ .source = "type Input={[key:string]:number};type Copy<T>=Required<Partial<T>>;declare const value:Copy<Input>;const bad:number=value.missing;", .code = 2322, .anchor = "bad:number" },
+        .{ .source = "type Input={[key:string]:number|undefined};type Copy=Required<Input>;declare const value:Copy;const bad:number=value.missing;", .code = 2322, .anchor = "bad:number" },
+    }) |fixture| {
+        for ([_]bool{ false, true }) |source_utilities| {
+            const source = try std.mem.concat(T.allocator, u8, &.{ if (source_utilities)
+                "type Partial<T> = { [P in keyof T]?: T[P] }; type Required<T> = { [P in keyof T]-?: T[P] };\n"
+            else
+                "", fixture.source });
+            defer T.allocator.free(source);
+            const s = try newSetup(source);
+            defer destroySetup(s);
+            s.checker.setStrictFlags(.{ .strict_null_checks = true });
+            try s.checker.checkSourceFile(s.root);
+            try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+            try T.expectEqual(fixture.code, s.checker.diagnostics.items[0].code);
+            try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, fixture.anchor).?)), s.checker.diagnosticStart(s.checker.diagnostics.items[0]));
+        }
+    }
+}
+
+fn testMappedIndexModifierAllocationFailure(allocator: std.mem.Allocator, key: TypeId, intersection: bool) !void {
+    const domain = if (key == types.Primitive.string_t) "string" else if (key == types.Primitive.number_t) "number" else "symbol";
+    const source = try std.fmt.allocPrint(T.allocator, "type Source = {{ readonly [index: {s}]: number }} {s} {{ [index: {s}]: number }};", .{ domain, if (intersection) "&" else "|", domain });
+    defer T.allocator.free(source);
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
+    const source_type = s.checker.type_names.get(s.sint.lookup("Source").?).?;
+    try T.expectEqual(!intersection, (try s.checker.mappedSourceIndexReadonly(source_type, key)).?);
+    s.checker.gpa = allocator;
+    defer s.checker.gpa = T.allocator;
+    try T.expectEqual(!intersection, (try s.checker.mappedSourceIndexReadonly(source_type, key)).?);
+}
+
+test "checker: mapped index modifier composition propagates allocation failures" {
+    for ([_]TypeId{ types.Primitive.string_t, types.Primitive.number_t, types.Primitive.symbol_t }) |key| {
+        for ([_]bool{ false, true }) |intersection|
+            try T.checkAllAllocationFailures(T.allocator, testMappedIndexModifierAllocationFailure, .{ key, intersection });
+    }
 }
 
 test "checker: substituted mapped templates retain their rebuilt key binder" {
@@ -310739,5 +312891,376 @@ fn testConditionalContextParameterAllocationFailures(allocator: std.mem.Allocato
 test "checker: conditional metadata parameter queries propagate allocation failures" {
     for ([_]bool{ false, true }) |ambiguous| {
         try T.checkAllAllocationFailures(T.allocator, testConditionalContextParameterAllocationFailures, .{ambiguous});
+    }
+}
+
+test "checker: constructor libraries follow effective selection" {
+    const Case = struct { libs: ?[]const []const u8, no_lib: bool, expected: usize };
+    const cases = [_]Case{
+        .{ .libs = null, .no_lib = true, .expected = 0 },
+        .{ .libs = &.{}, .no_lib = false, .expected = 0 },
+        .{ .libs = &.{"ES2015.Core"}, .no_lib = false, .expected = 0 },
+        .{ .libs = &.{"ES2015.Promise"}, .no_lib = false, .expected = 1 },
+        .{ .libs = &.{"ES2015.Iterable"}, .no_lib = false, .expected = 1 },
+        .{ .libs = &.{"ESNEXT.SYMBOL"}, .no_lib = false, .expected = 0 },
+        .{ .libs = &.{"ES2015"}, .no_lib = false, .expected = 2 },
+    };
+    for (cases) |case| {
+        const setup = try newSetup("declare var Promise: any; declare var Symbol: any;");
+        defer destroySetup(setup);
+        setup.checker.setConfiguredLibraries(case.libs, case.no_lib);
+        setup.checker.setConfiguredTargetLibTier(std.math.maxInt(u16));
+        try setup.checker.checkSourceFile(setup.root);
+        try T.expectEqual(case.expected, checkerCountCode(setup, TsCodes.subsequent_var_type_mismatch));
+    }
+}
+
+test "checker: library selection caches captured values and clears absent snapshots" {
+    const setup = try newSetup("");
+    defer destroySetup(setup);
+    setup.checker.setConfiguredLibraries(&.{"es2015"}, false);
+    try T.expect(setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+    setup.checker.setResolvedLibrarySelection(.empty);
+    try T.expect(!setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+    var loaded: LibrarySelection = .empty;
+    try T.expect(loaded.includeResolvedFile("lib.es2015.promise.d.ts"));
+    setup.checker.setResolvedLibrarySelection(loaded);
+    loaded = .empty;
+    try T.expect(setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+    setup.checker.setConfiguredLibraries(&.{"es2015"}, true);
+    try T.expect(!setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+    setup.checker.setConfiguredLibraries(&.{"es2015"}, false);
+    setup.checker.setResolvedLibrarySelection(null);
+    try T.expect(setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+    setup.checker.setConfiguredLibraries(null, false);
+    setup.checker.setConfiguredTargetLibTier(5);
+    try T.expect(!setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+    setup.checker.setConfiguredTargetLibTier(2020);
+    try T.expect(setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+    setup.checker.setSource("// @lib: es5\n");
+    try T.expect(!setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+    setup.checker.setSource("// @lib: es2015.promise\n");
+    try T.expect(setup.checker.effectiveLibrarySelection().contains("es2015.promise"));
+}
+
+test "checker: local Symbol declarations do not merge with the global constructor" {
+    for ([_][]const u8{
+        "function local() { var Symbol: any; }",
+        "export var Symbol: any;",
+    }) |source_text| {
+        const setup = try newSetup(source_text);
+        defer destroySetup(setup);
+        setup.checker.setConfiguredLibraries(&.{"es2015.symbol"}, false);
+        try setup.checker.checkSourceFile(setup.root);
+        try T.expectEqual(@as(usize, 0), checkerCountCode(setup, TsCodes.subsequent_var_type_mismatch));
+    }
+}
+
+test "checker: relocated signature metadata preserves ownership on every allocation failure" {
+    var source: CheckedTypes = .{};
+    defer source.deinit(T.allocator);
+    try source.rest_signatures.put(T.allocator, 17, {});
+    try source.rest_signatures.put(T.allocator, 19, {});
+    try source.signature_min_args.put(T.allocator, 17, 0);
+    try source.generic_signature_params.put(T.allocator, 19, try T.allocator.dupe(TypeId, &.{types.Primitive.number_t}));
+    try source.signature_predicates.put(T.allocator, 19, .{ .param_index = 0, .target_type = types.Primitive.string_t, .is_asserts = false, .target_node = 42 });
+    const Lifecycle = struct {
+        fn run(allocator: std.mem.Allocator, original: *const CheckedTypes) !void {
+            var target: CheckedTypes = .{};
+            defer target.deinit(allocator);
+            try target.rest_signatures.put(allocator, 23, {});
+            target.adoptSignatureMetadata(allocator, original) catch |err| {
+                try T.expectEqual(@as(u32, 1), target.rest_signatures.count());
+                try T.expect(target.rest_signatures.contains(23));
+                try T.expectEqual(@as(u32, 0), target.signature_min_args.count());
+                try T.expectEqual(@as(u32, 0), target.generic_signature_params.count());
+                try T.expectEqual(@as(u32, 0), target.signature_predicates.count());
+                return err;
+            };
+            try T.expectEqual(@as(u32, 3), target.rest_signatures.count());
+            try T.expect(target.rest_signatures.contains(17));
+            try T.expect(target.rest_signatures.contains(19));
+            try T.expectEqual(@as(?usize, 0), target.signature_min_args.get(17));
+            try T.expectEqualSlices(TypeId, original.generic_signature_params.get(19).?, target.generic_signature_params.get(19).?);
+            try T.expect(original.generic_signature_params.get(19).?.ptr != target.generic_signature_params.get(19).?.ptr);
+            try T.expectEqual(hir_mod.none_node_id, target.signature_predicates.get(19).?.target_node);
+            try target.adoptSignatureMetadata(allocator, original);
+            try T.expectEqual(@as(u32, 3), target.rest_signatures.count());
+        }
+    };
+    try T.checkAllAllocationFailures(T.allocator, Lifecycle.run, .{&source});
+    try T.expectEqual(@as(u32, 2), source.rest_signatures.count());
+}
+
+test "checker: transformed signature metadata preserves ownership on every allocation failure" {
+    const Lifecycle = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var target: CheckedTypes = .{};
+            defer target.deinit(allocator);
+            const parameters = [_]TypeId{types.Primitive.number_t};
+            const semantics: relation.Engine.SignatureSemantics = .{
+                .minimum_arguments = 0,
+                .type_parameters = &parameters,
+                .has_rest_parameter = true,
+                .predicate = .{ .param_index = 0, .target_type = types.Primitive.string_t, .is_asserts = false },
+            };
+            try target.retainSignatureMetadata(allocator, 23, semantics);
+            target.retainSignatureMetadata(allocator, 17, semantics) catch |err| {
+                try T.expectEqual(@as(u32, 1), target.rest_signatures.count());
+                try T.expectEqual(@as(u32, 1), target.signature_min_args.count());
+                try T.expectEqual(@as(u32, 1), target.generic_signature_params.count());
+                try T.expectEqual(@as(u32, 1), target.signature_predicates.count());
+                try T.expectEqualSlices(TypeId, &parameters, target.generic_signature_params.get(23).?);
+                return err;
+            };
+            const previous = target.generic_signature_params.get(17).?;
+            try T.expect(previous.ptr != &parameters);
+            try T.expectEqual(@as(?usize, 0), target.signature_min_args.get(17));
+            try T.expectEqual(hir_mod.none_node_id, target.signature_predicates.get(17).?.target_node);
+            target.retainSignatureMetadata(allocator, 17, semantics) catch |err| {
+                try T.expect(previous.ptr == target.generic_signature_params.get(17).?.ptr);
+                try T.expectEqualSlices(TypeId, &parameters, target.generic_signature_params.get(17).?);
+                return err;
+            };
+            try target.retainSignatureMetadata(allocator, 17, .{});
+            try T.expect(!target.rest_signatures.contains(17));
+            try T.expect(!target.signature_min_args.contains(17));
+            try T.expect(!target.generic_signature_params.contains(17));
+            try T.expect(!target.signature_predicates.contains(17));
+            try T.expect(target.rest_signatures.contains(23));
+        }
+    };
+    try T.checkAllAllocationFailures(T.allocator, Lifecycle.run, .{});
+}
+
+test "checker: public array contracts infer callback result through narrowed union" {
+    const s = try newSetup(
+        \\type Scalar = string | number | boolean | null;
+        \\type Value = Scalar | readonly Scalar[];
+        \\function test(value: Value) {
+        \\  const candidates = Array.isArray(value) ? value : [value];
+        \\  const names: string[] = candidates.map(candidate => String(candidate));
+        \\  return names;
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
+}
+
+test "checker: public array contracts retain authored generic callback inference" {
+    const s = try newSetup(
+        \\interface List<T> { project<U>(callback: (value: T) => U): U[]; }
+        \\declare const values: List<unknown>;
+        \\const names: string[] = values.project(value => String(value));
+        \\const bad: number[] = values.project(value => String(value));
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: public array contracts retain collation overload diagnostic numeric" {
+    const s = try newSetup("\"a\".localeCompare(\"b\", undefined, { numeric: \"yes\" });");
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.no_overload_matches));
+    const diagnostic = s.checker.diagnostics.items[0];
+    const position = diagnostic.pos orelse s.checker.hir.spanOf(diagnostic.node).start;
+    try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, s.checker.source.?, "numeric").?)), position);
+}
+
+test "checker: public array contracts retain collation overload diagnostic sensitivity" {
+    const s = try newSetup("\"a\".localeCompare(\"b\", [\"en\"], { sensitivity: \"wrong\" });");
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.no_overload_matches));
+    const diagnostic = s.checker.diagnostics.items[0];
+    const position = diagnostic.pos orelse s.checker.hir.spanOf(diagnostic.node).start;
+    try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, s.checker.source.?, "sensitivity").?)), position);
+}
+
+test "checker: public array contracts keep collation library boundaries" {
+    for ([_]struct { lib: []const u8, code: u32 }{
+        .{ .lib = "es5", .code = TsCodes.type_not_assignable },
+        .{ .lib = "es2019", .code = TsCodes.type_not_assignable },
+        .{ .lib = "es2020", .code = TsCodes.no_overload_matches },
+        .{ .lib = "es2023", .code = TsCodes.no_overload_matches },
+    }) |case| {
+        const s = try newSetup("\"a\".localeCompare(\"b\", undefined, { numeric: \"yes\" });");
+        defer destroySetup(s);
+        s.checker.setConfiguredLibraries(&.{case.lib}, false);
+        s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+        try s.checker.checkSourceFile(s.root);
+        try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+        try T.expectEqual(case.code, s.checker.diagnostics.items[0].code);
+    }
+}
+
+test "checker: public array contracts preserve inferred union callback result rejection" {
+    const s = try newSetup(
+        \\type Scalar = string | number | boolean | null;
+        \\type Value = Scalar | readonly Scalar[];
+        \\function test(value: Value) {
+        \\  const candidates = Array.isArray(value) ? value : [value];
+        \\  const good: string[] = candidates.map(candidate => String(candidate));
+        \\  const bad: number[] = candidates.map(candidate => String(candidate));
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: public array contracts retain combined generic constraints" {
+    const s = try newSetup(
+        \\type F = <T extends string>(value: T) => { a: T };
+        \\type G = <U extends string>(value: U) => { b: U };
+        \\declare const call: F | G;
+        \\const good = call("fine");
+        \\const bad = call(123);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+}
+
+test "checker: public array contracts accept structural locale instances and readonly locale lists" {
+    const s = try newSetup(
+        \\interface LocaleShape {
+        \\  baseName: string;
+        \\  language: string;
+        \\  maximize(): LocaleShape;
+        \\  minimize(): LocaleShape;
+        \\  toString(): string;
+        \\}
+        \\declare const locale: LocaleShape;
+        \\declare const locales: readonly (string | LocaleShape)[];
+        \\"a".localeCompare("b", locale);
+        \\"a".localeCompare("b", locales);
+    );
+    defer destroySetup(s);
+    s.checker.setConfiguredLibraries(&.{"es2020"}, false);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
+}
+
+test "checker: public array contracts require selected ESNext locale info methods" {
+    const s = try newSetup(
+        \\interface LocaleShape { baseName:string; language:string; maximize():LocaleShape; minimize():LocaleShape; toString():string; }
+        \\declare const locale:LocaleShape;
+        \\declare const locales:readonly (string|LocaleShape)[];
+        \\"a".localeCompare("b",locale);
+        \\"a".localeCompare("b",locales);
+    );
+    defer destroySetup(s);
+    s.checker.setConfiguredLibraries(&.{"esnext"}, false);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.no_overload_matches));
+}
+
+test "checker: public array contracts retain object generic constraints in combined signatures" {
+    const s = try newSetup(
+        \\type F = <T extends { tag: string }>(value: T) => { a: T };
+        \\type G = <U extends { tag: string }>(value: U) => { b: U };
+        \\declare const call: F | G;
+        \\const good = call({ tag: "fine" });
+        \\const bad = call({ tag: 123 });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: intrinsic string overloads keep configured capability with no admitted global library" {
+    const s = try newSetup("\"a\".localeCompare(\"b\", undefined, { numeric: \"yes\" });");
+    defer destroySetup(s);
+    s.checker.setConfiguredLibraries(&.{"es2023"}, false);
+    s.checker.setResolvedLibrarySelection(.empty);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.no_overload_matches));
+}
+
+test "checker: nongeneric calls preserve enclosing and returned method binders" {
+    const source =
+        \\function enclosing<T>(value: T) {
+        \\  const read = (): T => value;
+        \\  const badRead: string = read();
+        \\}
+        \\interface Capsule { invoke<U>(value: U): U; }
+        \\declare function make(): Capsule;
+        \\const goodCapsule: Capsule = make();
+        \\const badCapsule: number = make();
+        \\function identity<U>(value: U): U { return value; }
+        \\const goodIdentity: string = identity("ok");
+        \\const badIdentity: number = identity("bad");
+    ;
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 3), s.checker.diagnostics.items.len);
+    for (s.checker.diagnostics.items, [_][]const u8{ "badRead: string", "badCapsule: number", "badIdentity: number" }) |diagnostic, anchor| {
+        try T.expectEqual(@as(u16, 2322), diagnostic.code);
+        try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, anchor).?)), s.checker.diagnosticStart(diagnostic));
+    }
+}
+
+test "checker: explicit call arguments keep returned method binders quantified" {
+    const source =
+        \\interface Capsule { invoke<U>(value: U): U; }
+        \\declare function make<T>(): Capsule;
+        \\const good: Capsule = make<string>();
+        \\const bad: number = make<string>();
+    ;
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(@as(u16, 2322), s.checker.diagnostics.items[0].code);
+    try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, "bad: number").?)), s.checker.diagnosticStart(s.checker.diagnostics.items[0]));
+}
+
+test "checker: phantom call parameters do not own returned or enclosing binders" {
+    const source =
+        \\interface Capsule { invoke<U>(value: U): U; }
+        \\declare function make<T>(): Capsule;
+        \\const good: Capsule = make();
+        \\const bad: number = make();
+        \\function enclosing<T>(value: T) {
+        \\  const read = <U>(): T => value;
+        \\  const goodRead: T = read();
+        \\  const badRead: string = read();
+        \\}
+        \\declare function inferred<T>(): T;
+        \\const goodInferred: string = inferred();
+    ;
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), s.checker.diagnostics.items.len);
+    for (s.checker.diagnostics.items, [_][]const u8{ "bad: number", "badRead: string" }) |diagnostic, anchor| {
+        try T.expectEqual(@as(u16, 2322), diagnostic.code);
+        try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, source, anchor).?)), s.checker.diagnosticStart(diagnostic));
     }
 }

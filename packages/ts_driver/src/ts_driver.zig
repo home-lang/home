@@ -36,6 +36,8 @@ pub const StringInterner = string_interner.Interner;
 pub const ScriptObjectExpando = ts_checker.ScriptObjectExpando;
 pub const interface_merge = ts_checker.interface_merge;
 pub const ProgramGlobalBinding = ts_checker.ProgramGlobalBinding;
+pub const LibrarySelection = ts_checker.LibrarySelection;
+pub const render = ts_checker.render;
 pub const ModuleInterfaceAugmentation = ts_checker.ModuleInterfaceAugmentation;
 pub const ProgramExportedClass = ts_checker.ProgramExportedClass;
 pub const ProgramClassSchema = ts_checker.ProgramClassSchema;
@@ -45,6 +47,7 @@ pub const ProgramTypeReference = ts_checker.ProgramTypeReference;
 pub const ProgramExportedValue = ts_checker.ProgramExportedValue;
 pub const ProgramEnumMember = ts_checker.ProgramEnumMember;
 pub const ProgramExportedType = ts_checker.ProgramExportedType;
+pub const ProgramGlobalTypeDeclaration = ts_checker.ProgramGlobalTypeDeclaration;
 pub const ProgramAmbientModule = ts_checker.ProgramAmbientModule;
 pub const ProgramAmbientModuleExport = ts_checker.ProgramAmbientModuleExport;
 pub const ProgramExportedValueKind = ts_checker.ProgramExportedValueKind;
@@ -398,8 +401,9 @@ pub const CompileOptions = struct {
     /// exact mode enables this when it selects the ES5 baseline variant.
     report_deprecated_target_es5: bool = false,
     /// CLI `--strict` override. When null, defer to tsconfig or the
-    /// native tsgo default (`true`).
+    /// native TypeScript 7 default (`true`).
     strict: ?bool = null,
+    strict_overrides: tsconfig_mod.StrictOptionOverrides = .{},
     /// CLI override; null defers to tsconfig or the TypeScript default.
     verbatim_module_syntax: ?bool = null,
     /// CLI override; null defers to tsconfig or the TypeScript default.
@@ -472,6 +476,12 @@ pub const CompileOptions = struct {
     /// Program-global value types already relocated into this compilation's
     /// type interner.
     program_global_value_types: []const ProgramGlobalBinding = &.{},
+    /// Actual library requests resolved by the owning Program. A captured empty
+    /// selection is authoritative; null retains standalone configuration lookup.
+    /// Supplied by Program only after closure discovery completes. Actual
+    /// cross-file constructor conflicts then belong to Program's shared pass;
+    /// standalone compilation leaves this absent and uses checker fallback.
+    resolved_library_selection: ?LibrarySelection = null,
     /// Type-space names contributed by sibling global scripts.
     program_global_type_names: []const []const u8 = &.{},
     /// Non-generic program-global types already relocated into this
@@ -488,6 +498,9 @@ pub const CompileOptions = struct {
     program_exported_classes: []const ProgramExportedClass = &.{},
     program_exported_values: []const ProgramExportedValue = &.{},
     program_exported_types: []const ProgramExportedType = &.{},
+    /// Exact source-owned global and namespace declarations, available before their
+    /// source files finish checking. Borrowed for the duration of this check.
+    program_global_type_declarations: []const ProgramGlobalTypeDeclaration = &.{},
     program_ambient_modules: []const ProgramAmbientModule = &.{},
     /// Program-level exported interfaces declared inside ambient external
     /// modules in sibling files.
@@ -1883,6 +1896,164 @@ test "driver: config library and resolution gates retain true and false" {
     }
 }
 
+test "driver: native strict defaults and independent configured overrides" {
+    const cases = [_]struct {
+        config: []const u8,
+        strict: ?bool = null,
+        flags: ?StrictFlags = null,
+        implicit_any: bool,
+        null_assignment: bool,
+        unknown_catch: u32,
+    }{
+        .{ .config = "{}", .implicit_any = true, .null_assignment = true, .unknown_catch = 18046 },
+        .{ .config = "{\"compilerOptions\":{\"strict\":false}}", .implicit_any = false, .null_assignment = false, .unknown_catch = 0 },
+        .{ .config = "{\"compilerOptions\":{\"strict\":true}}", .implicit_any = true, .null_assignment = true, .unknown_catch = 18046 },
+        .{ .config = "{\"compilerOptions\":{\"noImplicitAny\":false}}", .implicit_any = false, .null_assignment = true, .unknown_catch = 18046 },
+        .{ .config = "{\"compilerOptions\":{\"strict\":false,\"useUnknownInCatchVariables\":true}}", .implicit_any = false, .null_assignment = false, .unknown_catch = 2339 },
+        .{ .config = "{\"compilerOptions\":{\"strictNullChecks\":false,\"useUnknownInCatchVariables\":false}}", .implicit_any = true, .null_assignment = false, .unknown_catch = 0 },
+        .{ .config = "{\"compilerOptions\":{\"strict\":true}}", .strict = false, .implicit_any = false, .null_assignment = false, .unknown_catch = 0 },
+        .{ .config = "{\"compilerOptions\":{\"strict\":false,\"noImplicitAny\":false}}", .strict = true, .implicit_any = false, .null_assignment = true, .unknown_catch = 18046 },
+        .{ .config = "{}", .flags = .{}, .implicit_any = false, .null_assignment = false, .unknown_catch = 0 },
+    };
+    const source =
+        \\export function echo(value) { return value; }
+        \\export const text: string = null;
+        \\try {} catch (error) { error.message; }
+    ;
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var config = try tsconfig_mod.parseString(T.allocator, arena.allocator(), case.config);
+        var options = optionsFromConfig(&config);
+        options.no_emit = true;
+        options.strict = case.strict;
+        options.strict_flags = case.flags;
+        var c = try compileSource(T.allocator, source, options);
+        defer {
+            c.deinit();
+            T.allocator.destroy(c);
+        }
+        var implicit_any = false;
+        var null_assignment = false;
+        var unknown_catch: u32 = 0;
+        for (c.diagnostics.items) |diagnostic| switch (diagnostic.code) {
+            7006 => implicit_any = true,
+            2322 => null_assignment = true,
+            18046, 2339 => unknown_catch = diagnostic.code,
+            else => {},
+        };
+        try T.expectEqual(case.implicit_any, implicit_any);
+        try T.expectEqual(case.null_assignment, null_assignment);
+        try T.expectEqual(case.unknown_catch, unknown_catch);
+    }
+}
+
+/// Resolve strict-family defaults once for every compiler phase. The optional
+/// full flag set is already resolved by its caller and retains that contract.
+/// TypeScript 7's alwaysStrict default is independent of the strict family.
+fn effectiveStrictFlags(options: CompileOptions) StrictFlags {
+    var co: tsconfig_mod.CompilerOptions = if (options.pub_tsconfig) |cfg| cfg.compiler_options else .{};
+    if (options.strict) |enabled| co.strict = enabled;
+    options.strict_overrides.apply(&co);
+    var flags: StrictFlags = options.strict_flags orelse .{
+        .no_implicit_any = tsconfig_mod.effectiveStrictOption(co, co.no_implicit_any),
+        .no_implicit_this = tsconfig_mod.effectiveStrictOption(co, co.no_implicit_this),
+        .strict_function_types = tsconfig_mod.effectiveStrictOption(co, co.strict_function_types),
+        .strict_bind_call_apply = tsconfig_mod.effectiveStrictOption(co, co.strict_bind_call_apply),
+        .strict_builtin_iterator_return = tsconfig_mod.effectiveStrictOption(co, co.strict_builtin_iterator_return),
+        .strict_null_checks = tsconfig_mod.effectiveStrictOption(co, co.strict_null_checks),
+        .strict_property_initialization = tsconfig_mod.effectiveStrictOption(co, co.strict_property_initialization),
+        .use_unknown_in_catch_variables = tsconfig_mod.effectiveStrictOption(co, co.use_unknown_in_catch_variables),
+        .no_unused_parameters = co.no_unused_parameters orelse false,
+        .no_unused_locals = co.no_unused_locals orelse false,
+        .no_unchecked_indexed_access = co.no_unchecked_indexed_access orelse false,
+        .exact_optional_property_types = co.exact_optional_property_types orelse false,
+        .isolated_modules = co.isolated_modules orelse false,
+        .verbatim_module_syntax = co.verbatim_module_syntax orelse false,
+        .allow_synthetic_default_imports = co.allow_synthetic_default_imports orelse true,
+        .isolated_declarations = co.isolated_declarations orelse false,
+        .declaration = (co.declaration orelse false) or (co.composite orelse false),
+        .resolve_json_module = effectiveResolveJsonModule(options),
+        .no_implicit_override = co.no_implicit_override orelse false,
+        .no_implicit_returns = co.no_implicit_returns orelse false,
+        .no_fallthrough_cases_in_switch = co.no_fallthrough_cases_in_switch orelse false,
+        .always_strict = co.always_strict orelse true,
+    };
+    if (options.verbatim_module_syntax) |value| flags.verbatim_module_syntax = value;
+    if (options.isolated_modules) |value| flags.isolated_modules = value;
+    if (options.always_strict) flags.always_strict = true;
+    return flags;
+}
+
+test "driver: native strict parsing is independent of strict family" {
+    for ([_]?bool{ null, false, true }) |strict| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+        cfg.compiler_options.strict = strict;
+        for ([_]bool{ false, true }) |configured| {
+            var options: CompileOptions = if (configured) optionsFromConfig(&cfg) else .{};
+            options.strict = strict;
+            options.no_emit = true;
+            var c = try compileSource(T.allocator, "function f(arguments: any) {}", options);
+            defer {
+                c.deinit();
+                T.allocator.destroy(c);
+            }
+            var count: usize = 0;
+            for (c.diagnostics.items) |diagnostic| {
+                if (diagnostic.code == 1100) count += 1;
+            }
+            try T.expectEqual(@as(usize, 1), count);
+        }
+    }
+}
+
+test "driver: native iterator intrinsic retains independent strict override" {
+    for ([_]bool{ false, true }) |enabled| {
+        var c = try compileSource(T.allocator,
+            \\type BuiltinIteratorReturn = intrinsic;
+            \\export const value: number = null as any as BuiltinIteratorReturn;
+        , .{ .no_emit = true, .strict_overrides = .{ .strict_builtin_iterator_return = enabled } });
+        defer {
+            c.deinit();
+            T.allocator.destroy(c);
+        }
+        var mismatch: usize = 0;
+        for (c.diagnostics.items) |diagnostic| {
+            if (diagnostic.code == 2322) mismatch += 1;
+        }
+        try T.expectEqual(@as(usize, @intFromBool(enabled)), mismatch);
+    }
+}
+
+test "driver: native strict binding checks distinguish ambient functions from variables" {
+    const Case = struct { source: []const u8, declaration: bool = false, restricted: usize = 0, implementation: usize = 0 };
+    for ([_]Case{
+        .{ .source = "declare function eval(code: string): any;", .declaration = true },
+        .{ .source = "declare var eval: any;", .declaration = true, .restricted = 1 },
+        .{ .source = "declare function f(arguments: any): void;", .declaration = true },
+        .{ .source = "declare namespace N { function eval(code: string): any; }", .declaration = true },
+        .{ .source = "declare function eval(code: string): any;" },
+        .{ .source = "declare function eval(code: string) { return code; }", .implementation = 1 },
+        .{ .source = "function eval(code: string) { return code; }", .restricted = 1 },
+    }) |case| {
+        var c = try compileSource(T.allocator, case.source, .{ .no_emit = true, .is_declaration_file = case.declaration });
+        defer {
+            c.deinit();
+            T.allocator.destroy(c);
+        }
+        var restricted: usize = 0;
+        var implementation: usize = 0;
+        for (c.diagnostics.items) |diagnostic| {
+            if (diagnostic.code == 1100) restricted += 1;
+            if (diagnostic.code == 1183) implementation += 1;
+        }
+        try T.expectEqual(case.restricted, restricted);
+        try T.expectEqual(case.implementation, implementation);
+    }
+}
+
 fn jsonCompilerOptions(options: CompileOptions, source: []const u8) tsconfig_mod.CompilerOptions {
     var co: tsconfig_mod.CompilerOptions = if (options.pub_tsconfig) |cfg| cfg.compiler_options else .{};
     if (co.module == null) {
@@ -2217,7 +2388,7 @@ pub fn prepareSource(
     parser.setDeclarationFile(is_declaration_file);
     parser.setJavaScriptFile(pathIsJsLike(options.importer_path));
     parser.setJSDocDiagnostics(options.report_jsdoc_diagnostics);
-    parser.setStrictMode(options.always_strict);
+    parser.setStrictMode(effectiveStrictFlags(options).always_strict);
     parser.setTargetEs2015OrLater(options.syntax_target_es2015);
     defer parser.deinit();
 
@@ -2460,6 +2631,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         if (options.pub_tsconfig) |cfg| cfg.compiler_options.allow_importing_ts_extensions orelse false else false);
     checker.setRewriteRelativeImportExtensionsEnabled(options.rewrite_relative_import_extensions);
     if (options.external_resolver) |er| checker.setExternalResolver(er);
+    checker.setResolvedLibrarySelection(options.resolved_library_selection);
     if (options.script_object_expandos.len > 0) {
         checker.setScriptObjectExpandos(options.script_object_expandos);
     }
@@ -2495,6 +2667,9 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     }
     if (options.program_exported_types.len > 0) {
         checker.setProgramExportedTypes(options.program_exported_types);
+    }
+    if (options.program_global_type_declarations.len > 0) {
+        checker.setProgramGlobalTypeDeclarations(options.program_global_type_declarations);
     }
     if (options.program_ambient_module_interface_exports.len > 0) {
         checker.setProgramAmbientModuleInterfaceExports(options.program_ambient_module_interface_exports);
@@ -2532,66 +2707,7 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         });
     }
     checker.strict_flags.resolve_json_module = tsconfig_mod.effectiveResolveJsonModule(jsonCompilerOptions(options, source));
-    // Translate strictness flags. `strict: true` implies every
-    // individual strict-family flag in TS; options.strict is the CLI
-    // override, then tsconfig, then native tsgo's default (`true`).
-    if (options.strict_flags) |flags| {
-        var merged_flags = flags;
-        if (options.verbatim_module_syntax) |value| merged_flags.verbatim_module_syntax = value;
-        if (options.isolated_modules) |value| merged_flags.isolated_modules = value;
-        if (options.always_strict) merged_flags.always_strict = true;
-        checker.setStrictFlags(merged_flags);
-    } else if (options.pub_tsconfig) |cfg| {
-        const co = cfg.compiler_options;
-        const strict_on = options.strict orelse (co.strict orelse true);
-        const no_implicit_any = co.no_implicit_any orelse strict_on;
-        const no_implicit_this = co.no_implicit_this orelse strict_on;
-        const strict_fn_types = co.strict_function_types orelse strict_on;
-        const strict_bind_call_apply = co.strict_bind_call_apply orelse strict_on;
-        const strict_null_checks = co.strict_null_checks orelse strict_on;
-        const strict_property_initialization = co.strict_property_initialization orelse strict_on;
-        // `strict` does NOT imply noUnusedLocals / noUnusedParameters
-        // — those are independent in tsc.
-        checker.setStrictFlags(.{
-            .no_implicit_any = no_implicit_any,
-            .no_implicit_this = no_implicit_this,
-            .no_unused_parameters = co.no_unused_parameters orelse false,
-            .no_unused_locals = co.no_unused_locals orelse false,
-            .strict_function_types = strict_fn_types,
-            .strict_bind_call_apply = strict_bind_call_apply,
-            .strict_null_checks = strict_null_checks,
-            .strict_property_initialization = strict_property_initialization,
-            .no_unchecked_indexed_access = co.no_unchecked_indexed_access orelse false,
-            .exact_optional_property_types = co.exact_optional_property_types orelse false,
-            .isolated_modules = options.isolated_modules orelse (co.isolated_modules orelse false),
-            .verbatim_module_syntax = options.verbatim_module_syntax orelse (co.verbatim_module_syntax orelse false),
-            .allow_synthetic_default_imports = co.allow_synthetic_default_imports orelse true,
-            .isolated_declarations = co.isolated_declarations orelse false,
-            // `composite` implies `declaration` in tsc (unless the user
-            // explicitly disables it, which tsconfig validation rejects).
-            .declaration = (co.declaration orelse false) or (co.composite orelse false),
-            .resolve_json_module = effectiveResolveJsonModule(options),
-            .no_implicit_override = co.no_implicit_override orelse false,
-            // `noImplicitReturns` is independent of `strict` in tsc.
-            .no_implicit_returns = co.no_implicit_returns orelse false,
-            // `noFallthroughCasesInSwitch` is independent of `strict`.
-            .no_fallthrough_cases_in_switch = co.no_fallthrough_cases_in_switch orelse false,
-            .always_strict = options.always_strict or (co.always_strict orelse false),
-        });
-    } else {
-        const strict_on = options.strict orelse true;
-        checker.setStrictFlags(.{
-            .no_implicit_any = strict_on,
-            .no_implicit_this = strict_on,
-            .strict_function_types = strict_on,
-            .strict_bind_call_apply = strict_on,
-            .strict_null_checks = strict_on,
-            .strict_property_initialization = strict_on,
-            .isolated_modules = options.isolated_modules orelse false,
-            .verbatim_module_syntax = options.verbatim_module_syntax orelse false,
-            .always_strict = options.always_strict,
-        });
-    }
+    checker.setStrictFlags(effectiveStrictFlags(options));
     if (c.root != hir_mod.none_node_id) {
         checker.checkSourceFile(c.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

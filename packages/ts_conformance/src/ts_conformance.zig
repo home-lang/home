@@ -7542,6 +7542,7 @@ const StrictDirectiveState = struct {
     no_unused_locals: ?bool = null,
     strict_function_types: ?bool = null,
     strict_bind_call_apply: ?bool = null,
+    strict_builtin_iterator_return: ?bool = null,
     strict_null_checks: ?bool = null,
     strict_property_initialization: ?bool = null,
     no_unchecked_indexed_access: ?bool = null,
@@ -7607,6 +7608,7 @@ fn isStrictFamilyDirective(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "noImplicitAny") or
         std.ascii.eqlIgnoreCase(name, "noImplicitThis") or
         std.ascii.eqlIgnoreCase(name, "strictFunctionTypes") or
+        std.ascii.eqlIgnoreCase(name, "strictBuiltinIteratorReturn") or
         std.ascii.eqlIgnoreCase(name, "strictNullChecks") or
         std.ascii.eqlIgnoreCase(name, "strictPropertyInitialization") or
         std.ascii.eqlIgnoreCase(name, "useUnknownInCatchVariables");
@@ -7827,6 +7829,7 @@ fn strictFlagsFromState(state: StrictDirectiveState, strict_on: bool) ts_driver.
         .no_unused_locals = state.no_unused_locals orelse false,
         .strict_function_types = state.strict_function_types orelse strict_on,
         .strict_bind_call_apply = state.strict_bind_call_apply orelse strict_on,
+        .strict_builtin_iterator_return = state.strict_builtin_iterator_return orelse strict_on,
         .strict_null_checks = state.strict_null_checks orelse strict_on,
         .strict_property_initialization = state.strict_property_initialization orelse strict_on,
         .no_unchecked_indexed_access = state.no_unchecked_indexed_access orelse false,
@@ -7879,6 +7882,8 @@ fn setStrictDirective(state: *StrictDirectiveState, name: []const u8, value: boo
         state.strict_function_types = value;
     } else if (std.ascii.eqlIgnoreCase(name, "strictBindCallApply")) {
         state.strict_bind_call_apply = value;
+    } else if (std.ascii.eqlIgnoreCase(name, "strictBuiltinIteratorReturn")) {
+        state.strict_builtin_iterator_return = value;
     } else if (std.ascii.eqlIgnoreCase(name, "strictNullChecks")) {
         state.strict_null_checks = value;
     } else if (std.ascii.eqlIgnoreCase(name, "strictPropertyInitialization")) {
@@ -8490,6 +8495,31 @@ test "conformance: controlFlowConditionalExpression matches TS2454" {
         if (result.detail.len > 0) T.allocator.free(result.detail);
     }
     try T.expectEqual(Outcome.passed, result.outcome);
+}
+
+test "conformance: native iterator return override survives directive delivery" {
+    for ([_]bool{ false, true }) |enabled| {
+        const source = try std.fmt.allocPrint(
+            T.allocator,
+            "// @strict: true\n// @strictBuiltinIteratorReturn: {s}\ntype BuiltinIteratorReturn = intrinsic;\nexport const value: number = null as any as BuiltinIteratorReturn;\n",
+            .{if (enabled) "true" else "false"},
+        );
+        defer T.allocator.free(source);
+        const result = try runOneEntry(T.allocator, .{
+            .name = "iterator",
+            .path = "iterator.ts",
+            .source = source,
+            .no_lib = true,
+            .expects_error = enabled,
+            .expected_errors = if (enabled) "iterator.ts(2,14): error TS2322: Type 'undefined' is not assignable to type 'number'." else "",
+            .use_exact_errors = true,
+        });
+        defer {
+            T.allocator.free(result.name);
+            if (result.detail.len > 0) T.allocator.free(result.detail);
+        }
+        try T.expectEqual(Outcome.passed, result.outcome);
+    }
 }
 
 test "conformance: controlFlowBinaryAndExpression matches TS2454" {

@@ -544,65 +544,68 @@ pub const Interner = struct {
         return self.pool.flagsOf(id).is_enum_literal;
     }
 
-    /// Intern a union of `members`. The caller's slice is consumed and
-    /// re-sorted; the interner stores its own copy. Single-member
-    /// "unions" collapse to that member.
+    /// Flatten, sort and deduplicate a copy of `members`. Caller storage
+    /// remains unchanged. Single-member unions collapse to that member.
     pub fn internUnion(self: *Interner, members: []const TypeId) !TypeId {
         if (members.len == 0) return Primitive.never;
         if (members.len == 1) return members[0];
 
-        // Flatten nested unions: `(A | B) | C` should canonicalize to
-        // a single 3-member union. Pre-expand into an unmanaged list
-        // so we can recurse one level (members are themselves already
-        // flat by this same pre-pass, so one level suffices).
-        var expanded: std.ArrayListUnmanaged(TypeId) = .empty;
-        defer expanded.deinit(self.gpa);
+        // Nested unions are already flat. Count the complete normalization
+        // workspace before copying so short probes need no heap allocation.
+        var flattened_len: usize = 0;
+        for (members) |m| {
+            const count = if (self.pool.flagsOf(m).is_union) self.unionMembers(m).len else 1;
+            flattened_len = std.math.add(usize, flattened_len, count) catch return error.OutOfMemory;
+        }
+        if (flattened_len == 0) return Primitive.never;
+        var local: [32]TypeId = undefined;
+        const allocated = if (flattened_len > local.len) try self.gpa.alloc(TypeId, flattened_len) else null;
+        defer if (allocated) |owned| self.gpa.free(owned);
+        const scratch = allocated orelse local[0..flattened_len];
+        var offset: usize = 0;
         for (members) |m| {
             if (self.pool.flagsOf(m).is_union) {
-                for (self.unionMembers(m)) |inner_m| {
-                    try expanded.append(self.gpa, inner_m);
-                }
+                const nested = self.unionMembers(m);
+                @memcpy(scratch[offset..][0..nested.len], nested);
+                offset += nested.len;
             } else {
-                try expanded.append(self.gpa, m);
+                scratch[offset] = m;
+                offset += 1;
             }
         }
         var has_boolean = false;
-        for (expanded.items) |member| {
-            if (member == Primitive.boolean_t) has_boolean = true;
+        for (scratch) |member| {
+            if (member == Primitive.boolean_t) {
+                has_boolean = true;
+                break;
+            }
         }
+        var active = scratch;
         if (has_boolean) {
             // A broad boolean absorbs either literal. Keep a union of only
             // `true` and `false` here: its literal constituents are needed
             // by contextual checks such as JSX discriminant props (#1025).
-            // Canonicalize before hashing the union.
+            // Canonicalize in-place without extra allocation.
             var retained: usize = 0;
-            for (expanded.items) |member| {
+            for (scratch) |member| {
                 if (member == Primitive.boolean_t or member == Primitive.true_lit or member == Primitive.false_lit) continue;
-                expanded.items[retained] = member;
+                scratch[retained] = member;
                 retained += 1;
             }
-            expanded.items = expanded.items[0..retained];
-            try expanded.append(self.gpa, Primitive.boolean_t);
+            scratch[retained] = Primitive.boolean_t;
+            active = scratch[0 .. retained + 1];
         }
-        const flattened = expanded.items;
-        if (flattened.len == 0) return Primitive.never;
-        if (flattened.len == 1) return flattened[0];
-
-        // Sort + dedup into a temporary buffer (gpa). After
-        // canonicalization we hash to determine the owning shard,
-        // then dupe into that shard's arena before the dedup lookup.
-        const scratch = try self.gpa.dupe(TypeId, flattened);
-        defer self.gpa.free(scratch);
-        std.mem.sort(TypeId, scratch, {}, std.sort.asc(TypeId));
+        if (active.len == 1) return active[0];
+        std.mem.sort(TypeId, active, {}, std.sort.asc(TypeId));
         var write: usize = 1;
         var i: usize = 1;
-        while (i < scratch.len) : (i += 1) {
-            if (scratch[i] != scratch[i - 1]) {
-                scratch[write] = scratch[i];
+        while (i < active.len) : (i += 1) {
+            if (active[i] != active[i - 1]) {
+                active[write] = active[i];
                 write += 1;
             }
         }
-        const canonical = scratch[0..write];
+        const canonical = active[0..write];
         if (canonical.len == 1) return canonical[0];
 
         // Compute the union's flags: OR of constituent flags but
@@ -638,8 +641,11 @@ pub const Interner = struct {
     pub fn internIntersection(self: *Interner, members: []const TypeId) !TypeId {
         if (members.len == 0) return Primitive.unknown;
         if (members.len == 1) return members[0];
-        const scratch = try self.gpa.dupe(TypeId, members);
-        defer self.gpa.free(scratch);
+        var local: [32]TypeId = undefined;
+        const allocated = if (members.len > local.len) try self.gpa.alloc(TypeId, members.len) else null;
+        defer if (allocated) |owned| self.gpa.free(owned);
+        const scratch = allocated orelse local[0..members.len];
+        @memcpy(scratch, members);
         std.mem.sort(TypeId, scratch, {}, std.sort.asc(TypeId));
         var write: usize = 1;
         var i: usize = 1;
@@ -1856,6 +1862,57 @@ test "Interner: named unions retain declaration identity" {
     const imported_two = try i.internAliasedUnion(bare, .{ .name = 31, .origin = 52 });
     try T.expect(imported_one != imported_two and imported_one != first);
     try T.expectEqualDeep(i.unionMembers(bare), i.unionMembers(imported_one));
+}
+
+test "Interner: cached aggregate normalization needs no backing allocation" {
+    var backing = T.FailingAllocator.init(T.allocator, .{});
+    var i = try Interner.initExclusive(backing.allocator());
+    defer i.deinit();
+    const inner = try i.internUnion(&.{ Primitive.number_t, Primitive.string_t });
+    const union_type = try i.internUnion(&.{ inner, Primitive.undefined_t });
+    const intersection = try i.internIntersection(&.{ Primitive.number_t, Primitive.string_t });
+    const members = [_]TypeId{ Primitive.undefined_t, inner, Primitive.number_t };
+    const original = members;
+    const before = backing.allocations;
+    for (0..128) |_| {
+        try T.expectEqual(union_type, try i.internUnion(&members));
+        try T.expectEqual(intersection, try i.internIntersection(&.{ Primitive.string_t, Primitive.number_t, Primitive.number_t }));
+    }
+    try T.expectEqualSlices(TypeId, &original, &members);
+    std.debug.print("[cached aggregate normalization] backing_allocations={d}\n", .{backing.allocations - before});
+    try T.expectEqual(before, backing.allocations);
+    backing.fail_index = backing.alloc_index;
+    backing.resize_fail_index = backing.resize_index;
+    try T.expectEqual(union_type, try i.internUnion(&members));
+    try T.expectEqual(intersection, try i.internIntersection(&.{ Primitive.string_t, Primitive.number_t }));
+}
+
+test "Interner: large aggregate normalization retains caller storage across allocation failures" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var i = try Interner.initExclusive(allocator);
+            defer i.deinit();
+            var canonical: [257]TypeId = undefined;
+            for (&canonical, 0..) |*member, index| member.* = try i.internNumberLiteral(@floatFromInt(index));
+            var members = canonical;
+            std.mem.reverse(TypeId, &members);
+            const original = members;
+            const before = i.pool.typeCount();
+            const union_type = i.internUnion(&members) catch |err| {
+                try T.expectEqual(before, i.pool.typeCount());
+                try T.expectEqualSlices(TypeId, &original, &members);
+                return err;
+            };
+            try T.expectEqualSlices(TypeId, &canonical, i.unionMembers(union_type));
+            try T.expectEqualSlices(TypeId, &original, &members);
+            const nested = try i.internUnion(&.{ union_type, canonical[0], union_type });
+            try T.expectEqual(union_type, nested);
+            const intersection = try i.internIntersection(&members);
+            try T.expectEqualSlices(TypeId, &canonical, i.intersectionMembers(intersection));
+            try T.expectEqualSlices(TypeId, &original, &members);
+        }
+    };
+    try T.checkAllAllocationFailures(T.allocator, Check.run, .{});
 }
 
 test "Interner: union sort-and-dedup canonicalization" {

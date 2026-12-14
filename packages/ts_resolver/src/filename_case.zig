@@ -44,6 +44,18 @@ const Points = struct {
     }
 };
 
+/// Ordinary simple Unicode lowercase for compiler enum keys. Unlike filename
+/// identity, this deliberately has no U+0130 exception or full-string expansion.
+pub fn simpleLowerEql(first: []const u8, second: []const u8) bool {
+    var a = Points{ .bytes = first };
+    var b = Points{ .bytes = second };
+    while (a.next()) |point| {
+        const other = b.next() orelse return false;
+        if (mapped(point, false) != mapped(other, false)) return false;
+    }
+    return b.next() == null;
+}
+
 /// The native host probes its executable under the opposite simple case.
 /// Unlike filename keys, this uses ordinary simple lowercase for U+0130.
 pub fn swapCaseInto(path: []const u8, buffer: []u8) error{BufferTooSmall}![]const u8 {
@@ -121,4 +133,13 @@ test "native executable case swapping uses simple Unicode and bounded storage" {
     try std.testing.expectEqualStrings("/���/tOOL", try swapCaseInto("/\xed\xa0\x80/Tool", &buffer));
     try std.testing.expectError(error.BufferTooSmall, swapCaseInto("abc", buffer[0..2]));
     try std.testing.expectEqualStrings("", try swapCaseInto("", buffer[0..0]));
+}
+
+test "compiler enum casing remains distinct from filename casing" {
+    try std.testing.expect(simpleLowerEql("ES2015.İTERABLE", "es2015.iterable"));
+    try std.testing.expect(simpleLowerEql("esnext.weaKref", "esnext.weakref"));
+    try std.testing.expect(!simpleLowerEql("es2015.ıterable", "es2015.iterable"));
+    try std.testing.expect(!simpleLowerEql("İ", "i̇"));
+    try std.testing.expect(!simpleLowerEql("ß", "ss"));
+    try std.testing.expect(!(Context{ .case_sensitive = false }).eql("İ", "i"));
 }

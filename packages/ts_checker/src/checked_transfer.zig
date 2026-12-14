@@ -17,9 +17,15 @@ pub const Error = transfer.Error || error{MetadataCollision};
 pub const Imported = struct {
     ids: transfer.Relocation,
     checked: check.CheckedTypes,
+    /// Retain owned arena state without an allocator callback pointing into
+    /// the construction frame. Recreate that callback after this owner moves.
+    metadata: std.heap.ArenaAllocator.State,
 
     pub fn deinit(self: *Imported) void {
-        self.checked.deinit(self.ids.allocator);
+        var arena = self.metadata.promote(self.ids.allocator);
+        self.checked.deinit(arena.allocator());
+        arena.deinit();
+        self.metadata = .init;
         self.ids.deinit();
     }
 };
@@ -36,8 +42,10 @@ pub fn append(
 ) Error!Imported {
     var pending = try transfer.prepare(target, source, names);
     defer pending.deinit();
-    const copied = try clone(target.gpa, checked, pending.ids(), names);
-    return .{ .ids = pending.commit(), .checked = copied };
+    var metadata = std.heap.ArenaAllocator.init(target.gpa);
+    errdefer metadata.deinit();
+    const copied = try clone(metadata.allocator(), checked, pending.ids(), names);
+    return .{ .ids = pending.commit(), .checked = copied, .metadata = metadata.state };
 }
 
 const Shape = union(enum) {
@@ -405,8 +413,10 @@ pub fn appendSelection(target: *@import("interner.zig").Interner, source: *const
     if (selection.payloads.source != source or selection.checked_source != checked or selection.payloads.failed) return error.InvalidTypeGraph;
     var pending = try transfer.prepareReachable(target, source, names, selection.payloads.ids.items);
     defer pending.deinit();
-    const copied = try cloneSelected(target.gpa, checked, pending.ids(), names, selection);
-    return .{ .ids = pending.commit(), .checked = copied };
+    var metadata = std.heap.ArenaAllocator.init(target.gpa);
+    errdefer metadata.deinit();
+    const copied = try cloneSelected(metadata.allocator(), checked, pending.ids(), names, selection);
+    return .{ .ids = pending.commit(), .checked = copied, .metadata = metadata.state };
 }
 
 fn cloneSelected(allocator: std.mem.Allocator, source: *const check.CheckedTypes, ids: transfer.Relocation, names: transfer.Names, selection: *const Selection) Error!check.CheckedTypes {
@@ -716,6 +726,53 @@ fn testCloneFailures(allocator: std.mem.Allocator) !void {
     try expectTables(&source, false);
     source.deinit(T.allocator);
     try expectTables(&result, true);
+}
+
+test "checked transfer: imported metadata batches one-lifetime storage" {
+    const row_count = 2048;
+    var all_batched = true;
+    for ([_]bool{ false, true }) |selected| {
+        var backing = T.FailingAllocator.init(T.allocator, .{});
+        var target = try Interner.initExclusive(backing.allocator());
+        defer target.deinit();
+        const roots = try T.allocator.alloc(check.TypeId, row_count);
+        defer T.allocator.free(roots);
+        var names: TestNames = .{};
+        var imported: ?Imported = null;
+        defer if (imported) |*value| value.deinit();
+        const before = backing.allocations;
+        {
+            var source = try Interner.initExclusive(T.allocator);
+            defer source.deinit();
+            var checked: check.CheckedTypes = .{};
+            defer checked.deinit(T.allocator);
+            for (roots, 0..) |*root, index| {
+                const result = try source.internNumberLiteral(@floatFromInt(index));
+                root.* = try source.internSignature(&.{ @import("types.zig").Primitive.string_t, @import("types.zig").Primitive.number_t }, result, false);
+                const parameters = try T.allocator.dupe(u32, &.{ 11, 12 });
+                checked.signature_param_names.put(T.allocator, root.*, parameters) catch |err| {
+                    T.allocator.free(parameters);
+                    return err;
+                };
+            }
+            imported = if (selected)
+                try appendReachable(&target, &source, &checked, names.callbacks(), .{ .types = roots })
+            else
+                try append(&target, &source, &checked, names.callbacks());
+        }
+        const value = &imported.?;
+        try T.expectEqual(@as(usize, row_count), value.checked.signature_param_names.count());
+        for (roots) |root| {
+            const mapped = try value.ids.typeId(root);
+            try T.expectEqualSlices(u32, &.{ 2011, 2012 }, value.checked.signature_param_names.get(mapped).?);
+        }
+        const allocations = backing.allocations - before;
+        // Relocated metadata has one owner lifetime. A dense signature set
+        // must batch its small owned slices rather than allocate per row.
+        std.debug.print("[checked transfer batching] selected={} rows={d} backing_allocations={d}\n", .{ selected, row_count, allocations });
+        all_batched = all_batched and allocations < row_count / 4;
+    }
+    try T.expect(all_batched);
 }
 
 test "checked transfer: all tables own remapped leaves and survive source destruction and OOM" {

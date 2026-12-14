@@ -331,6 +331,9 @@ pub const Engine = struct {
         context: *anyopaque,
         predicate: *const fn (*anyopaque, TypeId) ?SignaturePredicate,
         callback_parameter_eligible: *const fn (*anyopaque, TypeId, usize, TypeId) bool,
+        minimum_arguments: ?*const fn (*anyopaque, TypeId) ?usize = null,
+        type_parameters: ?*const fn (*anyopaque, TypeId) []const TypeId = null,
+        retain_transformed: ?*const fn (*anyopaque, std.mem.Allocator, TypeId, SignatureSemantics) error{OutOfMemory}!void = null,
     } = null,
     tp_definitions: std.StringHashMapUnmanaged(TypeId) = .empty,
     tp_instances: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
@@ -570,25 +573,6 @@ pub const Engine = struct {
         return false;
     }
 
-    fn signatureParamAssignableTo(
-        self: *Engine,
-        source_param: TypeId,
-        target_param: TypeId,
-        reject_target_type_parameter: bool,
-    ) anyerror!bool {
-        if (source_param == target_param) return true;
-        if (reject_target_type_parameter and
-            target_param < self.pool().typeCount() and
-            self.pool().flagsOf(target_param).is_type_parameter)
-        {
-            if (source_param < self.pool().typeCount() and self.pool().flagsOf(source_param).is_type_parameter) {
-                return self.typeParameterConstraintReaches(source_param, target_param);
-            }
-            return false;
-        }
-        return self.isAssignableTo(source_param, target_param);
-    }
-
     pub fn deinit(self: *Engine) void {
         var keys = self.tp_definitions.keyIterator();
         while (keys.next()) |key| self.gpa.free(key.*);
@@ -645,18 +629,10 @@ pub const Engine = struct {
         const fb_bits: u32 = @bitCast(fb);
         if (fa_bits != fb_bits) return false;
 
-        // Union: identity is "same set of members" — interner already
-        // sorted, so just compare member slices.
-        if (fa.is_union) {
-            const am = self.interner.unionMembers(a);
-            const bm = self.interner.unionMembers(b);
-            return std.mem.eql(TypeId, am, bm);
-        }
-        if (fa.is_intersection) {
-            const am = self.interner.intersectionMembers(a);
-            const bm = self.interner.intersectionMembers(b);
-            return std.mem.eql(TypeId, am, bm);
-        }
+        // Member IDs can differ for structurally identical declaration-scoped
+        // signatures. Compare unions and intersections as semantic member sets.
+        if (fa.is_union) return self.identityMemberSets(self.interner.unionMembers(a), self.interner.unionMembers(b));
+        if (fa.is_intersection) return self.identityMemberSets(self.interner.intersectionMembers(a), self.interner.intersectionMembers(b));
         // Signatures are declaration-scoped and therefore receive distinct
         // TypeIds even when their call surfaces are identical. Conditional
         // types compare their `extends` patterns by identity, so separately
@@ -680,11 +656,50 @@ pub const Engine = struct {
             const b_params = try self.gpa.dupe(TypeId, self.interner.signatureParams(b));
             defer self.gpa.free(b_params);
             if (a_params.len != b_params.len) return false;
-            for (a_params, b_params) |a_param, b_param| {
-                if (!try self.isIdenticalTo(a_param, b_param)) return false;
+            var a_min_args = a_params.len;
+            var b_min_args = b_params.len;
+            var a_generics: []const TypeId = self.pool().type_arg_pool.items[a_payload.type_params_start..][0..a_payload.type_params_len];
+            var b_generics: []const TypeId = self.pool().type_arg_pool.items[b_payload.type_params_start..][0..b_payload.type_params_len];
+            if (self.signature_metadata) |owner| {
+                if (owner.minimum_arguments) |minimum| {
+                    a_min_args = minimum(owner.context, a) orelse a_min_args;
+                    b_min_args = minimum(owner.context, b) orelse b_min_args;
+                }
+                if (owner.type_parameters) |parameters| {
+                    a_generics = parameters(owner.context, a);
+                    b_generics = parameters(owner.context, b);
+                }
             }
-            if (!try self.isIdenticalTo(a_payload.return_type, b_payload.return_type)) return false;
-            if (a_payload.has_this_type and !try self.isIdenticalTo(a_payload.this_type, b_payload.this_type)) return false;
+            if (a_min_args != b_min_args or a_generics.len != b_generics.len) return false;
+            // Declaration parameter names are alpha-equivalent. Relate the
+            // right signature in the left signature's parameter keyspace.
+            const parameter_map = try self.gpa.alloc(TpPair, b_generics.len);
+            defer self.gpa.free(parameter_map);
+            for (a_generics, b_generics, parameter_map) |a_generic, b_generic, *pair| {
+                pair.* = .{ .from = b_generic, .to = a_generic };
+            }
+            for (parameter_map) |pair| {
+                const a_constraint = self.typeParameterConstraint(pair.to);
+                const b_constraint = self.typeParameterConstraint(pair.from);
+                if ((a_constraint == null) != (b_constraint == null)) return false;
+                if (a_constraint) |constraint| {
+                    if (!try self.isIdenticalTo(constraint, try self.substituteTpDeep(b_constraint.?, parameter_map))) return false;
+                }
+            }
+            for (a_params, b_params) |a_param, b_param| {
+                if (!try self.isIdenticalTo(a_param, try self.substituteTpDeep(b_param, parameter_map))) return false;
+            }
+            if (!try self.isIdenticalTo(a_payload.return_type, try self.substituteTpDeep(b_payload.return_type, parameter_map))) return false;
+            if (a_payload.has_this_type and !try self.isIdenticalTo(a_payload.this_type, try self.substituteTpDeep(b_payload.this_type, parameter_map))) return false;
+            if (self.signature_metadata) |owner| {
+                const a_predicate = owner.predicate(owner.context, a);
+                const b_predicate = owner.predicate(owner.context, b);
+                if ((a_predicate == null) != (b_predicate == null)) return false;
+                if (a_predicate) |predicate| {
+                    if (predicate.param_index != b_predicate.?.param_index or predicate.is_asserts != b_predicate.?.is_asserts) return false;
+                    if (!try self.isIdenticalTo(predicate.target_type, try self.substituteTpDeep(b_predicate.?.target_type, parameter_map))) return false;
+                }
+            }
             return true;
         }
         // Object types: structurally identical iff they have the
@@ -727,6 +742,28 @@ pub const Engine = struct {
         // above (`a == b` check at function start), so reaching here
         // means they shared the interned id, contradicting `a != b`.
         return false;
+    }
+
+    fn identityMemberSets(self: *Engine, left: []const TypeId, right: []const TypeId) anyerror!bool {
+        if (left.len != right.len) return false;
+        const a = try self.gpa.dupe(TypeId, left);
+        defer self.gpa.free(a);
+        const b = try self.gpa.dupe(TypeId, right);
+        defer self.gpa.free(b);
+        const matched = try self.gpa.alloc(bool, b.len);
+        defer self.gpa.free(matched);
+        @memset(matched, false);
+        for (a) |member| {
+            var found = false;
+            for (b, 0..) |candidate, index| {
+                if (matched[index] or !try self.isIdenticalTo(member, candidate)) continue;
+                matched[index] = true;
+                found = true;
+                break;
+            }
+            if (!found) return false;
+        }
+        return true;
     }
 
     /// True if `source` is assignable to `target`. Phase 3 implements
@@ -1113,7 +1150,7 @@ pub const Engine = struct {
                     m < self.pool().typeCount() and
                     self.pool().flagsOf(m).is_type_parameter and
                     source != m and
-                    !self.typeParameterConstraintReaches(source, m))
+                    !try self.typeParameterConstraintReaches(source, m))
                 {
                     continue;
                 }
@@ -1321,18 +1358,21 @@ pub const Engine = struct {
             return !self.strict_null_checks;
         }
 
-        // Target type parameters stand for inference slots in many
-        // contextual generic comparisons. The checker records the
-        // actual substitution elsewhere; relation only needs to avoid
-        // rejecting the candidate at the slot boundary.
-        if (tf.is_type_parameter) return true;
+        // Declared type parameters are universal variables. Inference and
+        // alpha-renaming are performed by the owning signature mapper before
+        // this relation; an arbitrary value cannot satisfy an unrelated T.
+        if (self.interner.isDirectTypeParameter(target)) {
+            return try self.typeParameterConstraintReaches(source, target);
+        }
 
         // Non-strict mode keeps TS's historical permissiveness for
         // unconstrained generics flowing into all-optional object
         // shapes. Under strict/null-aware checking, upstream
         // conformance expects `T` to be rejected without an explicit
         // constraint.
-        if (!self.strict_null_checks and sf.is_type_parameter and tf.is_object_type) {
+        if (!self.strict_null_checks and sf.is_type_parameter and tf.is_object_type and
+            self.typeParameterConstraint(source) == null)
+        {
             if (self.interner.objectStringIndex(target) != Primitive.none) return false;
             if (self.interner.objectNumberIndex(target) != Primitive.none) return false;
             for (self.interner.objectMembers(target)) |tm| {
@@ -2128,7 +2168,17 @@ pub const Engine = struct {
             const payload = self.interner.pool.signature_payloads.items[payload_idx];
             const originals = try self.gpa.dupe(TypeId, self.interner.signatureParams(t));
             defer self.gpa.free(originals);
-            const source_binders = try self.gpa.dupe(TypeId, self.interner.pool.type_arg_pool.items[payload.type_params_start..][0..payload.type_params_len]);
+            var inherited: SignatureSemantics = .{ .has_rest_parameter = self.rest_signatures != null and self.rest_signatures.?.contains(t) };
+            var binders: []const TypeId = self.interner.pool.type_arg_pool.items[payload.type_params_start..][0..payload.type_params_len];
+            if (self.signature_metadata) |owner| {
+                inherited.predicate = owner.predicate(owner.context, t);
+                if (owner.minimum_arguments) |minimum| inherited.minimum_arguments = minimum(owner.context, t);
+                if (owner.type_parameters) |parameters| {
+                    const declared = parameters(owner.context, t);
+                    if (declared.len != 0) binders = declared;
+                }
+            }
+            const source_binders = try self.gpa.dupe(TypeId, binders);
             defer self.gpa.free(source_binders);
             var bound: std.ArrayListUnmanaged(TypeId) = .empty;
             defer bound.deinit(self.gpa);
@@ -2181,7 +2231,12 @@ pub const Engine = struct {
             for (originals, params) |original, *parameter| parameter.* = self.validOrUnknown(try walk.rewrite(original, effective, depth + 1, effective_memo));
             const ret = self.validOrUnknown(try walk.rewrite(payload.return_type, effective, depth + 1, effective_memo));
             const receiver = if (payload.has_this_type) self.validOrUnknown(try walk.rewrite(payload.this_type, effective, depth + 1, effective_memo)) else Primitive.none;
-            if (std.mem.eql(TypeId, params, originals) and ret == payload.return_type and receiver == payload.this_type and std.mem.eql(TypeId, preserved.items, source_binders)) return t;
+            const original_predicate = inherited.predicate;
+            if (inherited.predicate) |*predicate| {
+                predicate.target_type = self.validOrUnknown(try walk.rewrite(predicate.target_type, effective, depth + 1, effective_memo));
+            }
+            if (std.mem.eql(TypeId, params, originals) and ret == payload.return_type and receiver == payload.this_type and
+                std.mem.eql(TypeId, preserved.items, source_binders) and std.meta.eql(original_predicate, inherited.predicate)) return t;
             const result = try self.interner.internSignatureWithThisType(params, ret, payload.is_construct, payload.is_abstract_construct, receiver);
             const metadata = &self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(result)];
             metadata.has_literal_types = payload.has_literal_types;
@@ -2193,6 +2248,12 @@ pub const Engine = struct {
                 destination.type_params_start = start;
                 destination.type_params_len = @intCast(preserved.items.len);
             }
+            if (self.signature_metadata) |owner| {
+                if (owner.retain_transformed) |retain| {
+                    inherited.type_parameters = preserved.items;
+                    try retain(owner.context, self.gpa, result, inherited);
+                }
+            }
             return result;
         }
         return t;
@@ -2202,28 +2263,29 @@ pub const Engine = struct {
         return if (t < self.interner.pool.typeCount()) t else Primitive.unknown;
     }
 
-    fn typeParameterConstraint(self: *Engine, t: TypeId) ?TypeId {
-        if (t >= self.interner.pool.typeCount()) return null;
-        if (!self.pool().flagsOf(t).is_type_parameter) return null;
-        const payload_idx = self.pool().payloadOf(t);
-        if (payload_idx >= self.interner.pool.type_parameter_payloads.items.len) return null;
-        const tp = self.interner.pool.type_parameter_payloads.items[payload_idx];
-        if (tp.constraint == Primitive.none or tp.constraint == Primitive.unknown) return null;
-        return tp.constraint;
+    fn signatureTypeParameters(self: *Engine, signature: TypeId) []const TypeId {
+        if (self.signature_metadata) |owner| {
+            if (owner.type_parameters) |parameters| {
+                const declared = parameters(owner.context, signature);
+                if (declared.len != 0) return declared;
+            }
+        }
+        if (!self.interner.isSignature(signature)) return &.{};
+        const payload = self.pool().signature_payloads.items[self.pool().payloadOf(signature)];
+        return self.pool().type_arg_pool.items[payload.type_params_start..][0..payload.type_params_len];
     }
 
-    fn typeParameterConstraintReaches(self: *Engine, source: TypeId, target: TypeId) bool {
-        var cur = source;
-        var hops: u32 = 0;
-        while (hops < 16) : (hops += 1) {
-            const constraint = self.typeParameterConstraint(cur) orelse return false;
-            if (constraint == target) return true;
-            if (constraint == cur) return false;
-            if (constraint >= self.pool().typeCount()) return false;
-            if (!self.pool().flagsOf(constraint).is_type_parameter) return false;
-            cur = constraint;
-        }
-        return false;
+    fn typeParameterConstraint(self: *Engine, t: TypeId) ?TypeId {
+        return self.interner.typeParameterConstraint(t);
+    }
+
+    fn typeParameterConstraintReaches(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        const constraint = self.typeParameterConstraint(source) orelse return false;
+        if (constraint == source) return false;
+        // A source constraint can be an intersection, union or another
+        // parameter. Use the ordinary relation and its cycle handling so
+        // S extends T & { x: number } retains the proof that S satisfies T.
+        return self.isAssignableTo(constraint, target);
     }
 
     fn mappedTp(t: TypeId, map: []const TpPair) ?TypeId {
@@ -2247,16 +2309,21 @@ pub const Engine = struct {
     ///
     /// `any` on either side flows in both directions per tsc.
     ///
-    /// Generic identity: when both `source.params[i]` and
-    /// `target.params[i]` are type-parameter types, we treat them as
-    /// the *same* type-parameter for the rest of the comparison —
-    /// `<T>(x: T) => T` is structurally identical to `<U>(x: U) => U`.
-    /// This is a minimal positional unification: each target tp is
-    /// mapped to the source tp at the matching position, and that
-    /// substitution is honoured when comparing the return types.
+    /// Generic signatures relate owned binders through their roles in the
+    /// call surface. The inferred substitution is retained while comparing
+    /// parameters, constraints and returns, including nested callbacks.
     fn computeSignatureAssignable(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
         return self.computeSignatureAssignableWithMode(source, target, .{});
     }
+
+    /// Semantic facts that are not encoded by a signature's structural shape.
+    /// Owners copy parameter storage before retaining a transformed signature.
+    pub const SignatureSemantics = struct {
+        minimum_arguments: ?usize = null,
+        type_parameters: []const TypeId = &.{},
+        has_rest_parameter: bool = false,
+        predicate: ?SignaturePredicate = null,
+    };
 
     pub const SignaturePredicate = struct {
         param_index: u16,
@@ -2270,6 +2337,173 @@ pub const Engine = struct {
         callback: enum { none, strict, bivariant } = .none,
     };
 
+    const BinderShape = enum { binder, parameter, union_type, intersection, signature, object, tuple, reference, other };
+
+    fn signatureBinderShape(self: *Engine, t: TypeId, binders: []const TypeId) BinderShape {
+        if (std.mem.indexOfScalar(TypeId, binders, t) != null) return .binder;
+        if (t >= self.pool().typeCount()) return .other;
+        const flags = self.pool().flagsOf(t);
+        if (flags.is_union) return .union_type;
+        if (flags.is_intersection) return .intersection;
+        if (flags.is_instantiation) return .reference;
+        if (flags.is_tuple) return .tuple;
+        if (self.interner.isSignature(t)) return .signature;
+        if (flags.is_object_type) return .object;
+        if (flags.is_type_parameter) return .parameter;
+        return .other;
+    }
+
+    /// Infer owned binder correspondence from the call surface, not names or
+    /// declaration order: `<T,U>(T,U)=>T` and `<A,B>(B,A)=>B` have the same roles.
+    /// This finite walk only reads existing types. In particular it never
+    /// expands recursive declarations or interns binders while slices are live.
+    fn inferSignatureBinderPairs(
+        self: *Engine,
+        source: TypeId,
+        target: TypeId,
+        source_binders: []const TypeId,
+        target_binders: []const TypeId,
+        map: []TpPair,
+        map_len: *usize,
+    ) !bool {
+        const Pair = struct { source: TypeId, target: TypeId };
+        var work: std.ArrayListUnmanaged(Pair) = .empty;
+        defer work.deinit(self.gpa);
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(self.gpa);
+        try work.append(self.gpa, .{ .source = source, .target = target });
+        while (work.pop()) |pair| {
+            if (pair.source >= self.pool().typeCount() or pair.target >= self.pool().typeCount()) continue;
+            const source_owned = std.mem.indexOfScalar(TypeId, source_binders, pair.source) != null;
+            const target_owned = std.mem.indexOfScalar(TypeId, target_binders, pair.target) != null;
+            if (source_owned or target_owned) {
+                if (!source_owned or !target_owned) continue;
+                if (mappedTp(pair.target, map[0..map_len.*])) |existing| {
+                    if (existing != pair.source) return false;
+                    continue;
+                }
+                for (map[0..map_len.*]) |entry| if (entry.to == pair.source) return false;
+                std.debug.assert(map_len.* < map.len);
+                map[map_len.*] = .{ .from = pair.target, .to = pair.source };
+                map_len.* += 1;
+                continue;
+            }
+            if (pair.source == pair.target) continue;
+            const visited = try seen.getOrPut(self.gpa, (@as(u64, pair.source) << 32) | pair.target);
+            if (visited.found_existing) continue;
+            const shape = self.signatureBinderShape(pair.source, source_binders);
+            if (shape != self.signatureBinderShape(pair.target, target_binders)) continue;
+            switch (shape) {
+                .union_type, .intersection => {
+                    const sources = if (shape == .union_type) self.interner.unionMembers(pair.source) else self.interner.intersectionMembers(pair.source);
+                    const targets = if (shape == .union_type) self.interner.unionMembers(pair.target) else self.interner.intersectionMembers(pair.target);
+                    for (sources) |member| {
+                        var candidate: ?TypeId = null;
+                        for (targets) |other| if (other == member) {
+                            candidate = other;
+                            break;
+                        };
+                        if (candidate == null) {
+                            const member_shape = self.signatureBinderShape(member, source_binders);
+                            var matches: usize = 0;
+                            for (targets) |other| if (self.signatureBinderShape(other, target_binders) == member_shape) {
+                                candidate = other;
+                                matches += 1;
+                            };
+                            // An unordered union cannot choose between several
+                            // binders with the same role. Other uses can do so.
+                            if (matches != 1) continue;
+                        }
+                        try work.append(self.gpa, .{ .source = member, .target = candidate.? });
+                    }
+                },
+                .signature => {
+                    const sources = self.interner.signatureParams(pair.source);
+                    const targets = self.interner.signatureParams(pair.target);
+                    const count = @min(sources.len, targets.len);
+                    for (sources[0..count], targets[0..count]) |a, b| try work.append(self.gpa, .{ .source = a, .target = b });
+                    if (self.interner.signatureReturn(pair.source)) |a| {
+                        if (self.interner.signatureReturn(pair.target)) |b| try work.append(self.gpa, .{ .source = a, .target = b });
+                    }
+                },
+                .object => {
+                    for (self.interner.objectMembers(pair.source)) |member| {
+                        if (self.interner.objectMember(pair.target, member.name)) |other| try work.append(self.gpa, .{ .source = member.type, .target = other });
+                    }
+                    const sources = [_]TypeId{ self.interner.objectStringIndex(pair.source), self.interner.objectNumberIndex(pair.source), self.interner.objectSymbolIndex(pair.source) };
+                    const targets = [_]TypeId{ self.interner.objectStringIndex(pair.target), self.interner.objectNumberIndex(pair.target), self.interner.objectSymbolIndex(pair.target) };
+                    for (sources, targets) |a, b| {
+                        if (a != Primitive.none and b != Primitive.none) try work.append(self.gpa, .{ .source = a, .target = b });
+                    }
+                },
+                .tuple => {
+                    const a = self.pool().tuple_payloads.items[self.pool().payloadOf(pair.source)];
+                    const b = self.pool().tuple_payloads.items[self.pool().payloadOf(pair.target)];
+                    const sources = self.pool().tuple_element_pool.items[a.elements_start..][0..a.elements_len];
+                    const targets = self.pool().tuple_element_pool.items[b.elements_start..][0..b.elements_len];
+                    const count = @min(sources.len, targets.len);
+                    for (sources[0..count], targets[0..count]) |left, right| try work.append(self.gpa, .{ .source = left.type, .target = right.type });
+                },
+                .reference => {
+                    const a = self.pool().instantiation_payloads.items[self.pool().payloadOf(pair.source)];
+                    const b = self.pool().instantiation_payloads.items[self.pool().payloadOf(pair.target)];
+                    if (a.origin != b.origin or a.args_len != b.args_len) continue;
+                    const sources = self.pool().type_arg_pool.items[a.args_start..][0..a.args_len];
+                    const targets = self.pool().type_arg_pool.items[b.args_start..][0..b.args_len];
+                    for (sources, targets) |left, right| try work.append(self.gpa, .{ .source = left, .target = right });
+                },
+                else => {},
+            }
+        }
+        // Unused binders have no observed role. Match the remaining ones in
+        // declaration order without displacing any correspondence above.
+        for (target_binders) |parameter| {
+            if (mappedTp(parameter, map[0..map_len.*]) != null) continue;
+            for (source_binders) |other| {
+                var used = false;
+                for (map[0..map_len.*]) |entry| if (entry.to == other) {
+                    used = true;
+                    break;
+                };
+                if (used) continue;
+                std.debug.assert(map_len.* < map.len);
+                map[map_len.*] = .{ .from = parameter, .to = other };
+                map_len.* += 1;
+                break;
+            }
+        }
+        return true;
+    }
+
+    /// Return target-to-source binder correspondence for a pair of generic
+    /// signatures. The caller owns the returned slice through `allocator`.
+    /// Checker alpha relations and structural relations share this inference.
+    pub fn inferSignatureTypeParameterPairs(
+        self: *Engine,
+        allocator: std.mem.Allocator,
+        source: TypeId,
+        target: TypeId,
+        source_type_parameters: []const TypeId,
+        target_type_parameters: []const TypeId,
+    ) error{OutOfMemory}!?[]TpPair {
+        if (source >= self.pool().typeCount() or target >= self.pool().typeCount()) return null;
+        if (!self.interner.isSignature(source) or !self.interner.isSignature(target)) return null;
+        const source_binders = try allocator.dupe(TypeId, source_type_parameters);
+        defer allocator.free(source_binders);
+        const target_binders = try allocator.dupe(TypeId, target_type_parameters);
+        defer allocator.free(target_binders);
+        if (source_binders.len == 0 or source_binders.len != target_binders.len) return null;
+        const pairs = try allocator.alloc(TpPair, source_binders.len);
+        errdefer allocator.free(pairs);
+        var count: usize = 0;
+        if (!try self.inferSignatureBinderPairs(source, target, source_binders, target_binders, pairs, &count)) {
+            allocator.free(pairs);
+            return null;
+        }
+        std.debug.assert(count == pairs.len);
+        return pairs;
+    }
+
     fn computeSignatureAssignableWithMode(
         self: *Engine,
         source: TypeId,
@@ -2281,6 +2515,13 @@ pub const Engine = struct {
             (mode.strict_params or self.strict_function_types);
         const source_payload = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(source)];
         const target_payload = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(target)];
+        const source_binders = try self.gpa.dupe(TypeId, self.signatureTypeParameters(source));
+        defer self.gpa.free(source_binders);
+        const target_binders = try self.gpa.dupe(TypeId, self.signatureTypeParameters(target));
+        defer self.gpa.free(target_binders);
+        const has_binder_provider = self.signature_metadata != null and self.signature_metadata.?.type_parameters != null;
+        const source_binders_known = has_binder_provider or source_payload.type_params_len != 0;
+        const target_binders_known = has_binder_provider or target_payload.type_params_len != 0;
         if (source_payload.is_construct and target_payload.is_construct and
             source_payload.is_abstract_construct and !target_payload.is_abstract_construct)
         {
@@ -2342,15 +2583,30 @@ pub const Engine = struct {
             self.rest_signatures != null and self.rest_signatures.?.contains(target);
         if (!target_has_unbounded_rest and source_required > tp.len) return false;
 
-        // Positional type-parameter map: target tp -> source tp at the
-        // same param position. Stack-bounded to keep the hot path
-        // allocation-free for typical signature arities.
-        var tp_map_buf: [16]TpPair = undefined;
+        // Small call surfaces remain allocation-free. Larger ones retain all
+        // binder correspondences instead of silently truncating at 16.
+        const map_capacity = @max(16, @max(@max(sp.len, tp.len), @max(source_binders.len, target_binders.len)));
+        var tp_map_stack: [16]TpPair = undefined;
+        const tp_map_heap: ?[]TpPair = if (map_capacity > tp_map_stack.len) try self.gpa.alloc(TpPair, map_capacity) else null;
+        defer if (tp_map_heap) |owned| self.gpa.free(owned);
+        const tp_map_buf: []TpPair = tp_map_heap orelse &tp_map_stack;
         var tp_map_len: usize = 0;
-        var source_context_buf: [16]TpPair = undefined;
+        var source_context_stack: [16]TpPair = undefined;
+        const source_context_heap: ?[]TpPair = if (map_capacity > source_context_stack.len) try self.gpa.alloc(TpPair, map_capacity) else null;
+        defer if (source_context_heap) |owned| self.gpa.free(owned);
+        const source_context_buf: []TpPair = source_context_heap orelse &source_context_stack;
         var source_context_len: usize = 0;
-        const reject_target_type_parameter = self.typeContainsTypeParameter(source) and
-            self.typeContainsTypeParameter(target);
+
+        const owned_binders_aligned = source_binders.len != 0 and source_binders.len == target_binders.len;
+        if (owned_binders_aligned) {
+            if (!try self.inferSignatureBinderPairs(source, target, source_binders, target_binders, tp_map_buf, &tp_map_len)) return false;
+            for (tp_map_buf[0..tp_map_len]) |pair| {
+                const source_constraint = self.typeParameterConstraint(pair.to) orelse continue;
+                const target_constraint = self.typeParameterConstraint(pair.from) orelse Primitive.unknown;
+                const mapped_constraint = try self.substituteTpDeep(target_constraint, tp_map_buf[0..tp_map_len]);
+                if (!try self.isAssignableTo(mapped_constraint, source_constraint)) return false;
+            }
+        }
 
         const compare_len = @max(sp.len, tp.len);
         var i: usize = 0;
@@ -2370,10 +2626,13 @@ pub const Engine = struct {
             // against a concrete target callback. Repeated source type
             // params must see the same target type; `g<T>(T, T)` fits
             // `(number, number) => V` but not `(number, string) => V`.
-            if (sf.is_type_parameter and !tf.is_type_parameter) {
+            const source_owned_parameter = !source_binders_known or std.mem.indexOfScalar(TypeId, source_binders, s_param) != null;
+            const target_owned_parameter = !target_binders_known or std.mem.indexOfScalar(TypeId, target_binders, t_param) != null;
+            if (self.interner.isDirectTypeParameter(s_param) and !self.interner.isDirectTypeParameter(t_param) and source_owned_parameter) {
                 if (mappedTp(s_param, source_context_buf[0..source_context_len])) |existing| {
                     if (existing != t_param) return false;
-                } else if (source_context_len < source_context_buf.len) {
+                } else {
+                    std.debug.assert(source_context_len < source_context_buf.len);
                     source_context_buf[source_context_len] = .{ .from = s_param, .to = t_param };
                     source_context_len += 1;
                 }
@@ -2384,14 +2643,19 @@ pub const Engine = struct {
             // comparison and skip the assignability check (the
             // caller can pass anything for `T`/`U`, so the param-type
             // constraint is the type-parameter itself).
-            if (sf.is_type_parameter and tf.is_type_parameter) {
-                if (tp_map_len < tp_map_buf.len) {
+            if (self.interner.isDirectTypeParameter(s_param) and self.interner.isDirectTypeParameter(t_param) and
+                source_owned_parameter and target_owned_parameter)
+            {
+                if (mappedTp(t_param, tp_map_buf[0..tp_map_len])) |existing| {
+                    if (existing != s_param) return false;
+                } else {
+                    std.debug.assert(tp_map_len < tp_map_buf.len);
                     tp_map_buf[tp_map_len] = .{ .from = t_param, .to = s_param };
                     tp_map_len += 1;
                 }
                 const s_constraint = self.typeParameterConstraint(s_param);
                 const t_constraint_raw = self.typeParameterConstraint(t_param);
-                if (s_constraint != null and t_constraint_raw != null) {
+                if (!owned_binders_aligned and s_constraint != null and t_constraint_raw != null) {
                     const t_constraint = try self.substituteTpDeep(t_constraint_raw.?, tp_map_buf[0..tp_map_len]);
                     if (!try self.isAssignableTo(s_constraint.?, t_constraint)) return false;
                 }
@@ -2406,11 +2670,6 @@ pub const Engine = struct {
                 self.restArrayElementParam(target, tp, t_pos.physical_index, t_param_ctx_raw)
             else
                 t_param_ctx_raw;
-            const comparing_rest_array_elements = !source_rest_tuple_expanded and
-                !target_rest_tuple_expanded and
-                ((self.rest_signatures != null and self.rest_signatures.?.contains(source) and s_pos.physical_index + 1 == sp.len) or
-                    (self.rest_signatures != null and self.rest_signatures.?.contains(target) and t_pos.physical_index + 1 == tp.len));
-            const reject_param_inference = reject_target_type_parameter and comparing_rest_array_elements;
             // Strict mode: target's param must be assignable to
             // source's (contravariant). Non-strict: bivariant —
             // accept either direction.
@@ -2434,10 +2693,10 @@ pub const Engine = struct {
                     .callback = if (strict_variance) .strict else .bivariant,
                 })) return false;
             } else if (mode.callback != .none or strict_variance) {
-                if (!try self.signatureParamAssignableTo(t_param_cmp, s_param_cmp, reject_param_inference)) return false;
+                if (!try self.isAssignableTo(t_param_cmp, s_param_cmp)) return false;
             } else {
-                const ct = try self.signatureParamAssignableTo(t_param_cmp, s_param_cmp, reject_param_inference);
-                const co = try self.signatureParamAssignableTo(s_param_cmp, t_param_cmp, reject_param_inference);
+                const ct = try self.isAssignableTo(t_param_cmp, s_param_cmp);
+                const co = try self.isAssignableTo(s_param_cmp, t_param_cmp);
                 if (!ct and !co) return false;
             }
         }
@@ -3327,6 +3586,12 @@ pub const Engine = struct {
         return self.someSourceMemberAssignableToTargetFromMembers(source_members, target_member);
     }
 
+    /// Relate one declared member using the same optionality, provenance and
+    /// target method variance as the complete object relation.
+    pub fn isMemberAssignableTo(self: *Engine, source: types.ObjectMember, target: types.ObjectMember) anyerror!bool {
+        return self.someSourceMemberAssignableToTargetFromMembers(&.{source}, target);
+    }
+
     fn someSourceMemberAssignableToTargetFromMembers(
         self: *Engine,
         source_members: []const types.ObjectMember,
@@ -3341,11 +3606,11 @@ pub const Engine = struct {
             // (covariant). Mutable on target with readonly source is
             // still allowed for now to match the current default flag
             // surface.
-            if (sm.is_method and target_member.is_method and
-                self.pool().flagsOf(sm.type).is_signature and
-                self.pool().flagsOf(effective_target).is_signature)
+            if (target_member.is_method and
+                self.interner.isSignature(sm.type) and
+                self.interner.isSignature(target_member.type))
             {
-                if (try self.computeSignatureAssignableWithMode(sm.type, effective_target, .{ .bivariant_params = true })) return true;
+                if (try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .bivariant_params = true })) return true;
                 continue;
             }
             if (try self.isAssignableTo(sm.type, effective_target)) return true;
@@ -4649,6 +4914,70 @@ test "Engine: generic identity — <T>(x: T) => T assigns to <U>(x: U) => U" {
     try T.expect(try e.isAssignableTo(src, tgt));
     // Symmetric: also assignable in the opposite direction.
     try T.expect(try e.isAssignableTo(tgt, src));
+}
+
+fn recordTestSignatureBinders(ti: *Interner, signature: TypeId, binders: []const TypeId) !void {
+    const start = ti.pool.type_arg_pool.items.len;
+    try ti.pool.type_arg_pool.appendSlice(ti.gpa, binders);
+    const payload = &ti.pool.signature_payloads.items[ti.pool.payloadOf(signature)];
+    payload.type_params_start = @intCast(start);
+    payload.type_params_len = @intCast(binders.len);
+}
+
+fn signatureBinderAllocationCase(allocator: std.mem.Allocator) !void {
+    var ti = try Interner.init(allocator);
+    defer ti.deinit();
+    var e = try Engine.init(allocator, &ti);
+    defer e.deinit();
+    const a = try ti.internFreshTypeParameterWithFlags(1, Primitive.unknown, Primitive.string_t, .invariant, false);
+    const b = try ti.internFreshTypeParameterWithFlags(2, Primitive.unknown, Primitive.string_t, .invariant, false);
+    const a_callback = try ti.internSignature(&.{Primitive.string_t}, a, false);
+    const b_callback = try ti.internSignature(&.{Primitive.string_t}, b, false);
+    const a_optional = try ti.internUnion(&.{ a_callback, Primitive.null_t, Primitive.undefined_t });
+    const b_optional = try ti.internUnion(&.{ b_callback, Primitive.null_t, Primitive.undefined_t });
+    const source = try ti.internSignature(&.{a_optional}, a, false);
+    const target = try ti.internSignature(&.{b_optional}, b, false);
+    try recordTestSignatureBinders(&ti, source, &.{a});
+    try recordTestSignatureBinders(&ti, target, &.{b});
+    const pairs = (try e.inferSignatureTypeParameterPairs(allocator, source, target, &.{a}, &.{b})).?;
+    defer allocator.free(pairs);
+    try T.expectEqual(@as(usize, 1), pairs.len);
+    try T.expectEqual(b, pairs[0].from);
+    try T.expectEqual(a, pairs[0].to);
+    try T.expect(try e.isAssignableTo(source, target));
+    try T.expect(try e.isAssignableTo(target, source));
+}
+
+test "Engine: signature binder inference releases every failed allocation" {
+    try T.checkAllAllocationFailures(T.allocator, signatureBinderAllocationCase, .{});
+}
+
+test "Engine: signature binder inference retains more than sixteen roles and contextual arguments" {
+    var ti = try Interner.init(T.allocator);
+    defer ti.deinit();
+    var e = try Engine.init(T.allocator, &ti);
+    defer e.deinit();
+    var source_binders: [33]TypeId = undefined;
+    var target_binders: [33]TypeId = undefined;
+    var target_parameters: [33]TypeId = undefined;
+    for (&source_binders, &target_binders, 0..) |*source_slot, *target_slot, index| {
+        source_slot.* = try ti.internFreshTypeParameterWithFlags(@intCast(index + 1), Primitive.unknown, Primitive.none, .invariant, false);
+        target_slot.* = try ti.internFreshTypeParameterWithFlags(@intCast(index + 101), Primitive.unknown, Primitive.none, .invariant, false);
+    }
+    for (&target_parameters, 0..) |*parameter, index| parameter.* = target_binders[target_binders.len - index - 1];
+    const source = try ti.internSignature(&source_binders, source_binders[source_binders.len - 1], false);
+    const target = try ti.internSignature(&target_parameters, target_parameters[target_parameters.len - 1], false);
+    try recordTestSignatureBinders(&ti, source, &source_binders);
+    try recordTestSignatureBinders(&ti, target, &target_binders);
+    try T.expect(try e.isAssignableTo(source, target));
+    try T.expect(try e.isAssignableTo(target, source));
+
+    var concrete_parameters: [33]TypeId = undefined;
+    @memset(&concrete_parameters, Primitive.string_t);
+    const concrete = try ti.internSignature(&concrete_parameters, Primitive.string_t, false);
+    const wrong_return = try ti.internSignature(&concrete_parameters, Primitive.number_t, false);
+    try T.expect(try e.isAssignableTo(source, concrete));
+    try T.expect(!try e.isAssignableTo(source, wrong_return));
 }
 
 test "TwoLevelCache: pending markers are not promoted to L2" {

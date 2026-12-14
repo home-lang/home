@@ -727,6 +727,7 @@ pub fn build(b: *std.Build) void {
     ts_checker_pkg.addImport("hir", hir_pkg);
     ts_checker_pkg.addImport("string_interner", string_interner_pkg);
     ts_checker_pkg.addImport("ts_lexer", ts_lexer_pkg);
+    ts_checker_pkg.addImport("filename_case", filename_case_pkg);
     ts_checker_pkg.addImport("ts_parser", ts_parser_pkg);
     ts_checker_pkg.addImport("binder", binder_pkg);
 
@@ -2263,6 +2264,7 @@ pub fn build(b: *std.Build) void {
     ts_lsp_pkg.addImport("hir", hir_pkg);
     ts_lsp_pkg.addImport("ts_program", ts_program_pkg);
     ts_lsp_pkg.addImport("ts_driver", ts_driver_pkg);
+    ts_lsp_pkg.addImport("tsconfig", tsconfig_pkg);
     ts_lsp_pkg.addImport("ts_diagnostics", ts_diagnostics_pkg);
     ts_lsp_pkg.addImport("ts_resolver", ts_resolver_pkg);
     ts_lsp_pkg.addImport("ts_checker", ts_checker_pkg);
@@ -3672,8 +3674,9 @@ pub fn build(b: *std.Build) void {
     // plain `file(line,col): error TSxxxx` form when stdout is not a
     // terminal, with no summary and nothing on stderr. The environment is
     // cleared so an inherited FORCE_COLOR / NO_COLOR can't change the default.
-    const tsc_streams_step = b.step("test-tsc-streams", "Check home tsc stdout/stderr parity with tsc");
+    const tsc_streams_step = b.step("test-tsc-streams", "Check compiler diagnostic and stdout/stderr contracts");
     {
+        // Diagnostics with skipped output use native TypeScript status 1.
         const streams_dir = b.path("packages/ts_cli/testdata/streams");
         const collision_abs_path = b.root.joinString(b.allocator, "packages/ts_cli/testdata/streams/collision/a.js") catch @panic("OOM");
         if (target.result.os.tag == .windows) std.mem.replaceScalar(u8, collision_abs_path, '\\', '/');
@@ -3683,7 +3686,7 @@ pub fn build(b: *std.Build) void {
         type_error.addArgs(&.{ "--noEmit", "--ignoreConfig", "type_error.ts" });
         type_error.expectStdOutEqual("type_error.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n");
         type_error.expectStdErrEqual("");
-        type_error.expectExitCode(2);
+        type_error.expectExitCode(1);
         tsc_streams_step.dependOn(&type_error.step);
 
         const home_sound = b.addRunArtifact(home_tsc_exe);
@@ -3692,7 +3695,7 @@ pub fn build(b: *std.Build) void {
         home_sound.addArgs(&.{ "--noEmit", "--ignoreConfig", "--home-sound", "home_sound.ts" });
         home_sound.expectStdOutEqual("home_sound.ts(1,14): error HM9001: Explicit 'any' is not permitted in Home sound mode.\n");
         home_sound.expectStdErrEqual("");
-        home_sound.expectExitCode(2);
+        home_sound.expectExitCode(1);
         tsc_streams_step.dependOn(&home_sound.step);
 
         const clean = b.addRunArtifact(home_tsc_exe);
@@ -3709,8 +3712,8 @@ pub fn build(b: *std.Build) void {
         collision.clearEnvironment();
         collision.addArgs(&.{ "--listFilesOnly", "--project", "collision/tsconfig.json" });
         collision.expectStdOutEqual(b.fmt(
-            "error TS5055: Cannot write file 'collision/a.js' because it would overwrite input file.\n{s}\n",
-            .{collision_abs_path},
+            "error TS5055: Cannot write file '{s}' because it would overwrite input file.\n{s}\n",
+            .{ collision_abs_path, collision_abs_path },
         ));
         collision.expectStdErrEqual("");
         collision.expectExitCode(1);
@@ -3731,7 +3734,7 @@ pub fn build(b: *std.Build) void {
         check_js.addArgs(&.{ "--checkJs", "--noEmit", "--ignoreConfig", "check_js.js" });
         check_js.expectStdOutEqual("check_js.js(2,7): error TS2322: Type 'string' is not assignable to type 'number'.\n");
         check_js.expectStdErrEqual("");
-        check_js.expectExitCode(2);
+        check_js.expectExitCode(1);
         tsc_streams_step.dependOn(&check_js.step);
 
         // Checked-JS owner diagnostics are compiled before their TS importer,
@@ -3751,7 +3754,7 @@ pub fn build(b: *std.Build) void {
             \\
         );
         imported_index.expectStdErrEqual("");
-        imported_index.expectExitCode(2);
+        imported_index.expectExitCode(1);
         tsc_streams_step.dependOn(&imported_index.step);
 
         // A checked-JS owner keeps named and string-index members together,
@@ -3774,7 +3777,7 @@ pub fn build(b: *std.Build) void {
             mixed_object_index.addArgs(&.{ "-p", "tsconfig.json", "--pretty", "false", "--checkJs", if (mixed_check_js) "true" else "false" });
             mixed_object_index.expectStdOutEqual(mixed_object_index_consumer ++ if (mixed_check_js) mixed_object_index_owner else "");
             mixed_object_index.expectStdErrEqual("");
-            mixed_object_index.expectExitCode(2);
+            mixed_object_index.expectExitCode(1);
             tsc_streams_step.dependOn(&mixed_object_index.step);
         }
 
@@ -3807,7 +3810,7 @@ pub fn build(b: *std.Build) void {
             collections.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             collections.expectStdOutEqual(case[1]);
             collections.expectStdErrEqual("");
-            collections.expectExitCode(2);
+            collections.expectExitCode(1);
             tsc_streams_step.dependOn(&collections.step);
         }
 
@@ -3830,7 +3833,7 @@ pub fn build(b: *std.Build) void {
             closure.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             closure.expectStdOutEqual(case[1]);
             closure.expectStdErrEqual("");
-            closure.expectExitCode(2);
+            closure.expectExitCode(1);
             tsc_streams_step.dependOn(&closure.step);
         }
         // A two-hop imported JavaScript owner supplies the importer's type
@@ -3843,7 +3846,7 @@ pub fn build(b: *std.Build) void {
             transitive_revision.addArgs(&.{ "-p", config_name, "--pretty", "false" });
             transitive_revision.expectStdOutEqual("main.ts(3,7): error TS2322: Type 'number' is not assignable to type 'string'.\n");
             transitive_revision.expectStdErrEqual("");
-            transitive_revision.expectExitCode(2);
+            transitive_revision.expectExitCode(1);
             tsc_streams_step.dependOn(&transitive_revision.step);
         }
         // Removing every import edge does not retire a JavaScript file that
@@ -3855,7 +3858,7 @@ pub fn build(b: *std.Build) void {
         root_only.addArgs(&.{ "-p", "tsconfig-root-only.json", "--pretty", "false" });
         root_only.expectStdOutEqual("root.js(2,14): error TS2322: Type 'string' is not assignable to type 'number'.\n");
         root_only.expectStdErrEqual("");
-        root_only.expectExitCode(2);
+        root_only.expectExitCode(1);
         tsc_streams_step.dependOn(&root_only.step);
         const rejected_root_path = b.root.joinString(b.allocator, "packages/ts_cli/testdata/issue846-closure/root.js") catch @panic("OOM");
         if (target.result.os.tag == .windows) std.mem.replaceScalar(u8, rejected_root_path, '\\', '/');
@@ -3870,7 +3873,7 @@ pub fn build(b: *std.Build) void {
             .{rejected_root_path},
         ));
         rejected_config_root.expectStdErrEqual("");
-        rejected_config_root.expectExitCode(2);
+        rejected_config_root.expectExitCode(1);
         tsc_streams_step.dependOn(&rejected_config_root.step);
         const missing_root_path = b.root.joinString(b.allocator, "packages/ts_cli/testdata/issue846-closure/missing.ts") catch @panic("OOM");
         if (target.result.os.tag == .windows) std.mem.replaceScalar(u8, missing_root_path, '\\', '/');
@@ -3885,7 +3888,7 @@ pub fn build(b: *std.Build) void {
             .{missing_root_path},
         ));
         missing_config_root.expectStdErrEqual("");
-        missing_config_root.expectExitCode(2);
+        missing_config_root.expectExitCode(1);
         tsc_streams_step.dependOn(&missing_config_root.step);
         const missing_positional_root = b.addRunArtifact(home_tsc_exe);
         missing_positional_root.setCwd(closure_dir);
@@ -3913,7 +3916,7 @@ pub fn build(b: *std.Build) void {
             .{ missing_root_path, rejected_root_path },
         ));
         mixed_rejected_roots.expectStdErrEqual("");
-        mixed_rejected_roots.expectExitCode(2);
+        mixed_rejected_roots.expectExitCode(1);
         tsc_streams_step.dependOn(&mixed_rejected_roots.step);
         const syntax_before_missing = b.addRunArtifact(home_tsc_exe);
         syntax_before_missing.setCwd(closure_dir);
@@ -3921,7 +3924,7 @@ pub fn build(b: *std.Build) void {
         syntax_before_missing.addArgs(&.{ "-p", "tsconfig-missing-root-syntax.json", "--pretty", "false" });
         syntax_before_missing.expectStdOutEqual("bad-syntax.ts(1,16): error TS1109: Expression expected.\n");
         syntax_before_missing.expectStdErrEqual("");
-        syntax_before_missing.expectExitCode(2);
+        syntax_before_missing.expectExitCode(1);
         tsc_streams_step.dependOn(&syntax_before_missing.step);
         const bridge_abs_path = b.root.joinString(b.allocator, "packages/ts_cli/testdata/issue846-closure/bridge.js") catch @panic("OOM");
         if (target.result.os.tag == .windows) std.mem.replaceScalar(u8, bridge_abs_path, '\\', '/');
@@ -3935,7 +3938,7 @@ pub fn build(b: *std.Build) void {
             .{bridge_abs_path},
         ));
         closure_no_resolve.expectStdErrEqual("");
-        closure_no_resolve.expectExitCode(2);
+        closure_no_resolve.expectExitCode(1);
         tsc_streams_step.dependOn(&closure_no_resolve.step);
         const widget_abs_path = b.root.joinString(b.allocator, "packages/ts_cli/testdata/issue846-closure/widget.jsx") catch @panic("OOM");
         if (target.result.os.tag == .windows) std.mem.replaceScalar(u8, widget_abs_path, '\\', '/');
@@ -3948,7 +3951,7 @@ pub fn build(b: *std.Build) void {
             .{widget_abs_path},
         ));
         closure_no_jsx.expectStdErrEqual("");
-        closure_no_jsx.expectExitCode(2);
+        closure_no_jsx.expectExitCode(1);
         tsc_streams_step.dependOn(&closure_no_jsx.step);
         const jsx_without_allow_js = b.addRunArtifact(home_tsc_exe);
         jsx_without_allow_js.setCwd(closure_dir);
@@ -3959,7 +3962,7 @@ pub fn build(b: *std.Build) void {
             .{widget_abs_path},
         ));
         jsx_without_allow_js.expectStdErrEqual("");
-        jsx_without_allow_js.expectExitCode(2);
+        jsx_without_allow_js.expectExitCode(1);
         tsc_streams_step.dependOn(&jsx_without_allow_js.step);
         inline for (.{ "tsconfig-checkjs-no-allowjs.json", "tsconfig-checkjs-no-allowjs-reversed.json" }) |config_name| {
             const conflicting_js_options = b.addRunArtifact(home_tsc_exe);
@@ -3967,12 +3970,11 @@ pub fn build(b: *std.Build) void {
             conflicting_js_options.clearEnvironment();
             conflicting_js_options.addArgs(&.{ "-p", config_name, "--pretty", "false" });
             conflicting_js_options.expectStdOutEqual(b.fmt(
-                "{s}(3,5): error TS5052: Option 'checkJs' cannot be specified without specifying option 'allowJs'.\n" ++
-                    "{s}(4,5): error TS5052: Option 'checkJs' cannot be specified without specifying option 'allowJs'.\n",
-                .{ config_name, config_name },
+                "{s}(3,5): error TS5052: Option 'checkJs' cannot be specified without specifying option 'allowJs'.\n",
+                .{config_name},
             ));
             conflicting_js_options.expectStdErrEqual("");
-            conflicting_js_options.expectExitCode(2);
+            conflicting_js_options.expectExitCode(1);
             tsc_streams_step.dependOn(&conflicting_js_options.step);
         }
 
@@ -3992,7 +3994,7 @@ pub fn build(b: *std.Build) void {
             .{package_index_path},
         ));
         untyped_package.expectStdErrEqual("");
-        untyped_package.expectExitCode(2);
+        untyped_package.expectExitCode(1);
         tsc_streams_step.dependOn(&untyped_package.step);
         inline for (.{
             .{ "tsconfig-depth-one.json", "main.ts(2,7)" },
@@ -4004,7 +4006,7 @@ pub fn build(b: *std.Build) void {
             admitted_package.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             admitted_package.expectStdOutEqual(case[1] ++ ": error TS2322: Type 'number' is not assignable to type 'string'.\n");
             admitted_package.expectStdErrEqual("");
-            admitted_package.expectExitCode(2);
+            admitted_package.expectExitCode(1);
             tsc_streams_step.dependOn(&admitted_package.step);
         }
 
@@ -4032,7 +4034,7 @@ pub fn build(b: *std.Build) void {
                 .{ source_name, package_name, package_path, package_name, package_name },
             ));
             excluded.expectStdErrEqual("");
-            excluded.expectExitCode(2);
+            excluded.expectExitCode(1);
             tsc_streams_step.dependOn(&excluded.step);
 
             inline for (.{ false, true }) |disable_check_js| {
@@ -4054,7 +4056,7 @@ pub fn build(b: *std.Build) void {
                     .{ format_error, source_name, source_name },
                 ));
                 admitted.expectStdErrEqual("");
-                admitted.expectExitCode(2);
+                admitted.expectExitCode(1);
                 tsc_streams_step.dependOn(&admitted.step);
             }
         }
@@ -4075,7 +4077,7 @@ pub fn build(b: *std.Build) void {
             metadata_format.expectStdOutEqual(case[2] ++ case[1] ++ "(4,7): error TS2322: Type 'number' is not assignable to type 'string'.\n" ++
                 case[1] ++ "(5,1): error TS2322: Type 'string' is not assignable to type 'number'.\n");
             metadata_format.expectStdErrEqual("");
-            metadata_format.expectExitCode(2);
+            metadata_format.expectExitCode(1);
             tsc_streams_step.dependOn(&metadata_format.step);
         }
 
@@ -4099,7 +4101,7 @@ pub fn build(b: *std.Build) void {
             .{excluded_exports_path},
         ));
         excluded_exports.expectStdErrEqual("");
-        excluded_exports.expectExitCode(2);
+        excluded_exports.expectExitCode(1);
         tsc_streams_step.dependOn(&excluded_exports.step);
 
         // The same admitted ESM owner reaches `import = require`, type-only
@@ -4129,7 +4131,7 @@ pub fn build(b: *std.Build) void {
             ) else "";
             excluded.expectStdOutEqual(b.fmt("{s}{s}", .{ first_untyped, second_untyped }));
             excluded.expectStdErrEqual("");
-            excluded.expectExitCode(2);
+            excluded.expectExitCode(1);
             tsc_streams_step.dependOn(&excluded.step);
 
             inline for (.{ false, true }) |disable_check_js| {
@@ -4148,7 +4150,7 @@ pub fn build(b: *std.Build) void {
                         "  To convert this file to an ECMAScript module, change its file extension to '.mts' or create a local package.json file with `{ \"type\": \"module\" }`.\n";
                 admitted.expectStdOutEqual(expected);
                 admitted.expectStdErrEqual("");
-                admitted.expectExitCode(2);
+                admitted.expectExitCode(1);
                 tsc_streams_step.dependOn(&admitted.step);
             }
         }
@@ -4175,7 +4177,7 @@ pub fn build(b: *std.Build) void {
                 "  To convert this file to an ECMAScript module, change its file extension to '.mts' or create a local package.json file with `{ \"type\": \"module\" }`.\n";
             indexed_import_type.expectStdOutEqual(expected);
             indexed_import_type.expectStdErrEqual("");
-            indexed_import_type.expectExitCode(2);
+            indexed_import_type.expectExitCode(1);
             tsc_streams_step.dependOn(&indexed_import_type.step);
         }
 
@@ -4194,8 +4196,8 @@ pub fn build(b: *std.Build) void {
             "main.ts(6,7): error TS2322: Type 'number' is not assignable to type 'string'.\n";
         inline for (.{
             .{ "tsconfig.json", "", @as(u8, 0) },
-            .{ "tsconfig-depth-one.json", depth_one_output, @as(u8, 2) },
-            .{ "tsconfig-implicit-checkjs-depth-one.json", depth_one_output, @as(u8, 2) },
+            .{ "tsconfig-depth-one.json", depth_one_output, @as(u8, 1) },
+            .{ "tsconfig-implicit-checkjs-depth-one.json", depth_one_output, @as(u8, 1) },
         }) |case| {
             const explicit_depth = b.addRunArtifact(home_tsc_exe);
             explicit_depth.setCwd(explicit_depth_dir);
@@ -4216,7 +4218,7 @@ pub fn build(b: *std.Build) void {
             .{ local_js_path, m2_js_path },
         ));
         implicit_checkjs_depth_zero.expectStdErrEqual("");
-        implicit_checkjs_depth_zero.expectExitCode(2);
+        implicit_checkjs_depth_zero.expectExitCode(1);
         tsc_streams_step.dependOn(&implicit_checkjs_depth_zero.step);
 
         // A second package hop is excluded until the depth reaches two.
@@ -4241,7 +4243,7 @@ pub fn build(b: *std.Build) void {
             transitive_depth.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             transitive_depth.expectStdOutEqual(b.fmt(case[1], .{case[2]}));
             transitive_depth.expectStdErrEqual("");
-            transitive_depth.expectExitCode(2);
+            transitive_depth.expectExitCode(1);
             tsc_streams_step.dependOn(&transitive_depth.step);
         }
         const transitive_depth_two = b.addRunArtifact(home_tsc_exe);
@@ -4250,7 +4252,7 @@ pub fn build(b: *std.Build) void {
         transitive_depth_two.addArgs(&.{ "-p", "tsconfig-depth-two.json", "--pretty", "false" });
         transitive_depth_two.expectStdOutEqual("main.ts(4,7): error TS2322: Type 'number' is not assignable to type 'string'.\n");
         transitive_depth_two.expectStdErrEqual("");
-        transitive_depth_two.expectExitCode(2);
+        transitive_depth_two.expectExitCode(1);
         tsc_streams_step.dependOn(&transitive_depth_two.step);
 
         // With only the TypeScript consumer as a root, the first admitted
@@ -4267,7 +4269,7 @@ pub fn build(b: *std.Build) void {
             transitive_import_only.addArgs(&.{ "-p", "tsconfig-import-only.json", "--pretty", "false", "--maxNodeModuleJsDepth", case[0] });
             transitive_import_only.expectStdOutEqual(b.fmt(case[1], .{case[2]}));
             transitive_import_only.expectStdErrEqual("");
-            transitive_import_only.expectExitCode(2);
+            transitive_import_only.expectExitCode(1);
             tsc_streams_step.dependOn(&transitive_import_only.step);
         }
         const transitive_import_only_three = b.addRunArtifact(home_tsc_exe);
@@ -4276,17 +4278,17 @@ pub fn build(b: *std.Build) void {
         transitive_import_only_three.addArgs(&.{ "-p", "tsconfig-import-only.json", "--pretty", "false", "--maxNodeModuleJsDepth", "3" });
         transitive_import_only_three.expectStdOutEqual("main.ts(4,7): error TS2322: Type 'number' is not assignable to type 'string'.\n");
         transitive_import_only_three.expectStdErrEqual("");
-        transitive_import_only_three.expectExitCode(2);
+        transitive_import_only_three.expectExitCode(1);
         tsc_streams_step.dependOn(&transitive_import_only_three.step);
 
         // Disabling owner-side JS diagnostics must not disable inference
         // from admitted JS. A TS importer still gets TS7016 at depth zero;
         // deeper partial chains are silent until the value is fully typed.
         inline for (.{
-            .{ "0", b.fmt("main.ts(1,23): error TS7016: Could not find a declaration file for module 'm1'. '{s}' implicitly has an 'any' type.\n", .{transitive_m1_path}), @as(u8, 2) },
+            .{ "0", b.fmt("main.ts(1,23): error TS7016: Could not find a declaration file for module 'm1'. '{s}' implicitly has an 'any' type.\n", .{transitive_m1_path}), @as(u8, 1) },
             .{ "1", "", @as(u8, 0) },
             .{ "2", "", @as(u8, 0) },
-            .{ "3", "main.ts(4,7): error TS2322: Type 'number' is not assignable to type 'string'.\n", @as(u8, 2) },
+            .{ "3", "main.ts(4,7): error TS2322: Type 'number' is not assignable to type 'string'.\n", @as(u8, 1) },
         }) |case| {
             const transitive_without_check_js = b.addRunArtifact(home_tsc_exe);
             transitive_without_check_js.setCwd(transitive_depth_dir);
@@ -4319,7 +4321,7 @@ pub fn build(b: *std.Build) void {
             else
                 "");
             generic_functions.expectStdErrEqual("");
-            generic_functions.expectExitCode(2);
+            generic_functions.expectExitCode(1);
             tsc_streams_step.dependOn(&generic_functions.step);
         }
 
@@ -4337,7 +4339,7 @@ pub fn build(b: *std.Build) void {
             generic_revision.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             generic_revision.expectStdOutEqual(case[1]);
             generic_revision.expectStdErrEqual("");
-            generic_revision.expectExitCode(2);
+            generic_revision.expectExitCode(1);
             tsc_streams_step.dependOn(&generic_revision.step);
         }
 
@@ -4358,7 +4360,7 @@ pub fn build(b: *std.Build) void {
             function_parameters.addArgs(&.{ "-p", config, "--pretty", "false" });
             function_parameters.expectStdOutEqual(function_parameters_output);
             function_parameters.expectStdErrEqual("");
-            function_parameters.expectExitCode(2);
+            function_parameters.expectExitCode(1);
             tsc_streams_step.dependOn(&function_parameters.step);
         }
 
@@ -4381,7 +4383,7 @@ pub fn build(b: *std.Build) void {
             jsdoc_overload.addArgs(&.{ "-p", config, "--pretty", "false" });
             jsdoc_overload.expectStdOutEqual(jsdoc_overload_output);
             jsdoc_overload.expectStdErrEqual("");
-            jsdoc_overload.expectExitCode(2);
+            jsdoc_overload.expectExitCode(1);
             tsc_streams_step.dependOn(&jsdoc_overload.step);
         }
         // TypeScript also accepts separate adjacent blocks for each overload
@@ -4402,7 +4404,7 @@ pub fn build(b: *std.Build) void {
             adjacent_overload.addArgs(&.{ "-p", config, "--pretty", "false" });
             adjacent_overload.expectStdOutEqual(adjacent_overload_output);
             adjacent_overload.expectStdErrEqual("");
-            adjacent_overload.expectExitCode(2);
+            adjacent_overload.expectExitCode(1);
             tsc_streams_step.dependOn(&adjacent_overload.step);
         }
 
@@ -4423,7 +4425,7 @@ pub fn build(b: *std.Build) void {
             generic_overload.addArgs(&.{ "-p", config, "--pretty", "false" });
             generic_overload.expectStdOutEqual(generic_overload_output);
             generic_overload.expectStdErrEqual("");
-            generic_overload.expectExitCode(2);
+            generic_overload.expectExitCode(1);
             tsc_streams_step.dependOn(&generic_overload.step);
         }
 
@@ -4444,7 +4446,7 @@ pub fn build(b: *std.Build) void {
             adjacent_generic_overload.addArgs(&.{ "-p", config, "--pretty", "false" });
             adjacent_generic_overload.expectStdOutEqual(adjacent_generic_overload_output);
             adjacent_generic_overload.expectStdErrEqual("");
-            adjacent_generic_overload.expectExitCode(2);
+            adjacent_generic_overload.expectExitCode(1);
             tsc_streams_step.dependOn(&adjacent_generic_overload.step);
         }
 
@@ -4461,7 +4463,7 @@ pub fn build(b: *std.Build) void {
                     "main.ts(18,50): error TS2554: Expected 1-2 arguments, but got 3.\n",
             );
             array_thisarg.expectStdErrEqual("");
-            array_thisarg.expectExitCode(2);
+            array_thisarg.expectExitCode(1);
             tsc_streams_step.dependOn(&array_thisarg.step);
         }
 
@@ -4485,7 +4487,7 @@ pub fn build(b: *std.Build) void {
             default_closure.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             default_closure.expectStdOutEqual(case[1]);
             default_closure.expectStdErrEqual("");
-            default_closure.expectExitCode(2);
+            default_closure.expectExitCode(1);
             tsc_streams_step.dependOn(&default_closure.step);
         }
 
@@ -4512,7 +4514,7 @@ pub fn build(b: *std.Build) void {
             default_class.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             default_class.expectStdOutEqual(case[1]);
             default_class.expectStdErrEqual("");
-            default_class.expectExitCode(2);
+            default_class.expectExitCode(1);
             tsc_streams_step.dependOn(&default_class.step);
         }
         // JSDoc attached before an anonymous default function's `export`
@@ -4539,7 +4541,7 @@ pub fn build(b: *std.Build) void {
             default_function.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             default_function.expectStdOutEqual(case[1]);
             default_function.expectStdErrEqual("");
-            default_function.expectExitCode(2);
+            default_function.expectExitCode(1);
             tsc_streams_step.dependOn(&default_function.step);
         }
         // The #959 contextual-overload oracle pins the complete TypeScript
@@ -4560,7 +4562,7 @@ pub fn build(b: *std.Build) void {
         overload_context.addArgs(&.{ "-p", "tsconfig.json", "--pretty", "false" });
         overload_context.expectStdOutEqual(overload_context_output);
         overload_context.expectStdErrEqual("");
-        overload_context.expectExitCode(2);
+        overload_context.expectExitCode(1);
         tsc_streams_step.dependOn(&overload_context.step);
         // If overload candidates reject different argument spans, the
         // diagnostic belongs to the call even when each mismatch is direct.
@@ -4576,7 +4578,7 @@ pub fn build(b: *std.Build) void {
         different_arguments.addArgs(&.{ "-p", "tsconfig-different-arguments.json", "--pretty", "false" });
         different_arguments.expectStdOutEqual(different_arguments_output);
         different_arguments.expectStdErrEqual("");
-        different_arguments.expectExitCode(2);
+        different_arguments.expectExitCode(1);
         tsc_streams_step.dependOn(&different_arguments.step);
         // Readonly array members remain distinct from mutable Array after
         // importing a checked-JS owner or a local declaration. All outputs
@@ -4671,7 +4673,7 @@ pub fn build(b: *std.Build) void {
             readonly_array.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             readonly_array.expectStdOutEqual(case[1]);
             readonly_array.expectStdErrEqual("");
-            readonly_array.expectExitCode(2);
+            readonly_array.expectExitCode(1);
             tsc_streams_step.dependOn(&readonly_array.step);
         }
         const readonly_surface = b.addRunArtifact(home_tsc_exe);
@@ -4684,7 +4686,7 @@ pub fn build(b: *std.Build) void {
                 "surface.ts(15,7): error TS2322: Type 'number[]' is not assignable to type 'string'.\n",
         );
         readonly_surface.expectStdErrEqual("");
-        readonly_surface.expectExitCode(2);
+        readonly_surface.expectExitCode(1);
         tsc_streams_step.dependOn(&readonly_surface.step);
 
         // A typedef-backed checked-JS object must transfer its resolved
@@ -4705,7 +4707,7 @@ pub fn build(b: *std.Build) void {
             typed_union.addArgs(&.{ "-p", config, "--pretty", "false" });
             typed_union.expectStdOutEqual(union_owner_output);
             typed_union.expectStdErrEqual("");
-            typed_union.expectExitCode(2);
+            typed_union.expectExitCode(1);
             tsc_streams_step.dependOn(&typed_union.step);
         }
 
@@ -4723,7 +4725,7 @@ pub fn build(b: *std.Build) void {
             typed_class.addArgs(&.{ "-p", "tsconfig-class.json", "--pretty", "false", "--checkJs", if (class_check_js) "true" else "false" });
             typed_class.expectStdOutEqual(class_owner_output);
             typed_class.expectStdErrEqual("");
-            typed_class.expectExitCode(2);
+            typed_class.expectExitCode(1);
             tsc_streams_step.dependOn(&typed_class.step);
         }
 
@@ -4739,7 +4741,7 @@ pub fn build(b: *std.Build) void {
             typed_class.addArgs(&.{ "-p", "tsconfig-class-string.json", "--pretty", "false", "--checkJs", if (class_check_js) "true" else "false" });
             typed_class.expectStdOutEqual(class_string_output);
             typed_class.expectStdErrEqual("");
-            typed_class.expectExitCode(2);
+            typed_class.expectExitCode(1);
             tsc_streams_step.dependOn(&typed_class.step);
         }
 
@@ -4754,7 +4756,7 @@ pub fn build(b: *std.Build) void {
             typed_static.addArgs(&.{ "-p", "tsconfig-static.json", "--pretty", "false", "--checkJs", if (class_check_js) "true" else "false" });
             typed_static.expectStdOutEqual(static_class_output);
             typed_static.expectStdErrEqual("");
-            typed_static.expectExitCode(2);
+            typed_static.expectExitCode(1);
             tsc_streams_step.dependOn(&typed_static.step);
         }
 
@@ -4775,7 +4777,7 @@ pub fn build(b: *std.Build) void {
                 "main.ts(8,8): error TS2339: Property 'extra' does not exist on type '{ readonly id: number; label: string; optional?: boolean | undefined; }'.\n",
         );
         imported_object_constraints.expectStdErrEqual("");
-        imported_object_constraints.expectExitCode(2);
+        imported_object_constraints.expectExitCode(1);
         tsc_streams_step.dependOn(&imported_object_constraints.step);
         const nested_constraints_dir = b.path("packages/ts_cli/testdata/issue846-nested-constraints");
         const nested_constraints_output =
@@ -4790,7 +4792,7 @@ pub fn build(b: *std.Build) void {
             nested_constraints.addArgs(&.{ "-p", "tsconfig.json", "--pretty", "false", "--checkJs", check_js_flag });
             nested_constraints.expectStdOutEqual(nested_constraints_output);
             nested_constraints.expectStdErrEqual("");
-            nested_constraints.expectExitCode(2);
+            nested_constraints.expectExitCode(1);
             tsc_streams_step.dependOn(&nested_constraints.step);
         }
         const local_object_constraints = b.addRunArtifact(home_tsc_exe);
@@ -4809,7 +4811,7 @@ pub fn build(b: *std.Build) void {
                 "local-matrix.ts(14,1): error TS2322: Type 'null' is not assignable to type 'string | undefined'.\n",
         );
         local_object_constraints.expectStdErrEqual("");
-        local_object_constraints.expectExitCode(2);
+        local_object_constraints.expectExitCode(1);
         tsc_streams_step.dependOn(&local_object_constraints.step);
 
         // Checked CommonJS exports preserve the source owner's inferred
@@ -4839,7 +4841,7 @@ pub fn build(b: *std.Build) void {
             whole_export_shapes.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             whole_export_shapes.expectStdOutEqual(case[1]);
             whole_export_shapes.expectStdErrEqual("");
-            whole_export_shapes.expectExitCode(2);
+            whole_export_shapes.expectExitCode(1);
             tsc_streams_step.dependOn(&whole_export_shapes.step);
         }
 
@@ -4870,7 +4872,7 @@ pub fn build(b: *std.Build) void {
             commonjs_object.addArgs(&.{ "-p", case[0], "--pretty", "false" });
             commonjs_object.expectStdOutEqual(case[1]);
             commonjs_object.expectStdErrEqual("");
-            commonjs_object.expectExitCode(2);
+            commonjs_object.expectExitCode(1);
             tsc_streams_step.dependOn(&commonjs_object.step);
         }
         inline for (.{ "tsconfig-written.json", "tsconfig-written-no-checkjs.json", "tsconfig-mixed.json" }) |config| {
@@ -4930,7 +4932,7 @@ pub fn build(b: *std.Build) void {
             if (case[2]) commonjs_expando.addArgs(&.{ "--checkJs", "false" });
             commonjs_expando.expectStdOutEqual(case[1]);
             commonjs_expando.expectStdErrEqual("");
-            commonjs_expando.expectExitCode(if (case[1].len == 0) 0 else 2);
+            commonjs_expando.expectExitCode(if (case[1].len == 0) 0 else 1);
             tsc_streams_step.dependOn(&commonjs_expando.step);
         }
 
@@ -4960,7 +4962,7 @@ pub fn build(b: *std.Build) void {
             \\
         );
         mixed_index.expectStdErrEqual("");
-        mixed_index.expectExitCode(2);
+        mixed_index.expectExitCode(1);
         tsc_streams_step.dependOn(&mixed_index.step);
 
         // The same admitted JS export is checked in both mutable and
@@ -4988,7 +4990,7 @@ pub fn build(b: *std.Build) void {
             \\
         );
         index_revision_string.expectStdErrEqual("");
-        index_revision_string.expectExitCode(2);
+        index_revision_string.expectExitCode(1);
         tsc_streams_step.dependOn(&index_revision_string.step);
 
         // A forward-declared generic interface must refresh its inherited
@@ -5005,7 +5007,7 @@ pub fn build(b: *std.Build) void {
             \\
         );
         refreshed_index.expectStdErrEqual("");
-        refreshed_index.expectExitCode(2);
+        refreshed_index.expectExitCode(1);
         tsc_streams_step.dependOn(&refreshed_index.step);
 
         const forward_generic_dir = b.path("packages/ts_cli/testdata/issue952-forward-generic-index");
@@ -5015,7 +5017,7 @@ pub fn build(b: *std.Build) void {
         forward_generic_index.addArgs(&.{ "-p", "tsconfig.json", "--pretty", "false" });
         forward_generic_index.expectStdOutEqual("repro.ts(6,1): error TS2542: Index signature in type 'Beta<number>' only permits reading.\n");
         forward_generic_index.expectStdErrEqual("");
-        forward_generic_index.expectExitCode(2);
+        forward_generic_index.expectExitCode(1);
         tsc_streams_step.dependOn(&forward_generic_index.step);
 
         inline for (.{ "simple.ts", "recursive.ts" }) |control_file| {
@@ -5034,7 +5036,7 @@ pub fn build(b: *std.Build) void {
         forward_generic_negative.addArgs(&.{ "--ignoreConfig", "--strict", "--noEmit", "--pretty", "false", "invalid.ts" });
         forward_generic_negative.expectStdOutEqual("invalid.ts(5,1): error TS2322: Type 'number' is not assignable to type 'string'.\n");
         forward_generic_negative.expectStdErrEqual("");
-        forward_generic_negative.expectExitCode(2);
+        forward_generic_negative.expectExitCode(1);
         tsc_streams_step.dependOn(&forward_generic_negative.step);
 
         const generic_index_dir = b.path("packages/ts_cli/testdata/issue953-recursive-index");
@@ -5044,7 +5046,7 @@ pub fn build(b: *std.Build) void {
         generic_index_repro.addArgs(&.{ "--ignoreConfig", "--strict", "--noEmit", "--pretty", "false", "repro.ts" });
         generic_index_repro.expectStdOutEqual("repro.ts(6,1): error TS2542: Index signature in type 'Beta<number>' only permits reading.\n");
         generic_index_repro.expectStdErrEqual("");
-        generic_index_repro.expectExitCode(2);
+        generic_index_repro.expectExitCode(1);
         tsc_streams_step.dependOn(&generic_index_repro.step);
 
         const generic_index_compatible = b.addRunArtifact(home_tsc_exe);
@@ -5062,7 +5064,7 @@ pub fn build(b: *std.Build) void {
         generic_index_invalid.addArgs(&.{ "--ignoreConfig", "--strict", "--noEmit", "--pretty", "false", "invalid.ts" });
         generic_index_invalid.expectStdOutEqual("invalid.ts(3,3): error TS2413: 'number' index type '() => T' is not assignable to 'string' index type 'T'.\n");
         generic_index_invalid.expectStdErrEqual("");
-        generic_index_invalid.expectExitCode(2);
+        generic_index_invalid.expectExitCode(1);
         tsc_streams_step.dependOn(&generic_index_invalid.step);
 
         const direct_js_rejection = b.addRunArtifact(home_tsc_exe);
@@ -5094,6 +5096,11 @@ pub fn build(b: *std.Build) void {
         option_and_extension.expectStdErrEqual("");
         option_and_extension.expectExitCode(1);
         tsc_streams_step.dependOn(&option_and_extension.step);
+    }
+    // These runs read authored fixtures through their working directories.
+    // Execute them again even when the compiler artifact is unchanged.
+    for (tsc_streams_step.dependencies.items) |dependency| {
+        if (dependency.cast(std.Build.Step.Run)) |run| run.has_side_effects = true;
     }
     dependOnTest(test_step, tsc_streams_step, test_filter, "tsc_streams");
 
@@ -5604,6 +5611,11 @@ pub fn build(b: *std.Build) void {
     dependOnTest(test_step, &run_ts_cache_tests.step, test_filter, "ts_cache");
 
     const ts_lsp_server_tests = b.addTest(.{ .root_module = ts_lsp_server_pkg });
+    if (testMatches(test_filter, "ts_lsp") and testMatches(test_filter, "ts_lsp_server")) {
+        // Keep the two large compiler frontends from overlapping when both
+        // suites are selected, including the normal single-job test command.
+        ts_lsp_server_tests.step.dependOn(&ts_lsp_tests.step);
+    }
     const run_ts_lsp_server_tests = b.addRunArtifact(ts_lsp_server_tests);
     dependOnTest(test_step, &run_ts_lsp_server_tests.step, test_filter, "ts_lsp_server");
     const ts_lsp_server_step = b.step("test-ts-lsp-server", "Run only the TypeScript LSP server tests");

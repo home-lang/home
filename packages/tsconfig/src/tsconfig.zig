@@ -205,6 +205,7 @@ pub const CompilerOptions = struct {
     strict_null_checks: ?bool = null,
     strict_function_types: ?bool = null,
     strict_bind_call_apply: ?bool = null,
+    strict_builtin_iterator_return: ?bool = null,
     strict_property_initialization: ?bool = null,
     no_implicit_this: ?bool = null,
     use_unknown_in_catch_variables: ?bool = null,
@@ -298,6 +299,55 @@ pub const CompilerOptions = struct {
     /// `(key, jsonc.Value)` pair so unknown keys round-trip without loss.
     extra: std.ArrayListUnmanaged(ExtraEntry) = .empty,
 };
+
+/// Strictness options supplied by a host after project configuration. Null
+/// keeps the configured value; this is distinct from fully resolved flags.
+pub const StrictOptionOverrides = struct {
+    no_implicit_any: ?bool = null,
+    no_implicit_this: ?bool = null,
+    strict_null_checks: ?bool = null,
+    strict_function_types: ?bool = null,
+    strict_bind_call_apply: ?bool = null,
+    strict_property_initialization: ?bool = null,
+    strict_builtin_iterator_return: ?bool = null,
+    use_unknown_in_catch_variables: ?bool = null,
+    always_strict: ?bool = null,
+
+    pub fn apply(self: StrictOptionOverrides, options: *CompilerOptions) void {
+        inline for (comptime std.meta.fieldNames(StrictOptionOverrides)) |field| {
+            if (@field(self, field)) |value| @field(options, field) = value;
+        }
+    }
+};
+
+pub const BoolOptionField = struct { name: []const u8, field: []const u8 };
+pub const strict_option_fields = [_]BoolOptionField{
+    .{ .name = "noImplicitAny", .field = "no_implicit_any" },
+    .{ .name = "noImplicitThis", .field = "no_implicit_this" },
+    .{ .name = "strictNullChecks", .field = "strict_null_checks" },
+    .{ .name = "strictFunctionTypes", .field = "strict_function_types" },
+    .{ .name = "strictBindCallApply", .field = "strict_bind_call_apply" },
+    .{ .name = "strictPropertyInitialization", .field = "strict_property_initialization" },
+    .{ .name = "strictBuiltinIteratorReturn", .field = "strict_builtin_iterator_return" },
+    .{ .name = "useUnknownInCatchVariables", .field = "use_unknown_in_catch_variables" },
+    .{ .name = "alwaysStrict", .field = "always_strict" },
+};
+
+/// Native TypeScript 7 enables the strict family when `strict` is omitted.
+/// An individual option always takes precedence, including an explicit false.
+/// Mirrors CompilerOptions.GetStrictOptionValue in the pinned compiler.
+pub fn effectiveStrictOption(options: CompilerOptions, value: ?bool) bool {
+    return value orelse (options.strict orelse true);
+}
+
+test "tsconfig: native strict default retains independent overrides" {
+    for ([_]?bool{ null, false, true }) |strict| {
+        const options: CompilerOptions = .{ .strict = strict };
+        try t.expectEqual(strict orelse true, effectiveStrictOption(options, null));
+        try t.expect(effectiveStrictOption(options, true));
+        try t.expect(!effectiveStrictOption(options, false));
+    }
+}
 
 /// TypeScript computes `allowJs` from `checkJs` when `allowJs` was not
 /// specified. An explicit `allowJs: false` remains authoritative and makes
@@ -858,7 +908,7 @@ pub const TsConfig = struct {
             try appendTs5110(gpa, &diags, moduleResolutionName(effective_module_resolution), moduleResolutionName(effective_module_resolution));
         }
 
-        const strict_null_checks_enabled = co.strict_null_checks orelse (co.strict == true);
+        const strict_null_checks_enabled = effectiveStrictOption(co, co.strict_null_checks);
         if (co.strict_property_initialization == true and !strict_null_checks_enabled) {
             try appendTs5052(gpa, &diags, "strictPropertyInitialization", "strictPropertyInitialization", "strictNullChecks");
         }
@@ -2403,17 +2453,8 @@ fn fillCompilerOptions(
         }
 
         // Boolean flags — list once, dispatch via comptime.
-        const Bool = struct { name: []const u8, field: []const u8 };
-        const bool_table = comptime [_]Bool{
+        const bool_table = comptime strict_option_fields ++ [_]BoolOptionField{
             .{ .name = "strict", .field = "strict" },
-            .{ .name = "noImplicitAny", .field = "no_implicit_any" },
-            .{ .name = "strictNullChecks", .field = "strict_null_checks" },
-            .{ .name = "strictFunctionTypes", .field = "strict_function_types" },
-            .{ .name = "strictBindCallApply", .field = "strict_bind_call_apply" },
-            .{ .name = "strictPropertyInitialization", .field = "strict_property_initialization" },
-            .{ .name = "noImplicitThis", .field = "no_implicit_this" },
-            .{ .name = "useUnknownInCatchVariables", .field = "use_unknown_in_catch_variables" },
-            .{ .name = "alwaysStrict", .field = "always_strict" },
             .{ .name = "noUnusedLocals", .field = "no_unused_locals" },
             .{ .name = "noUnusedParameters", .field = "no_unused_parameters" },
             .{ .name = "exactOptionalPropertyTypes", .field = "exact_optional_property_types" },
@@ -3721,6 +3762,7 @@ test "tsconfig.validate: dependent options report TS5052" {
     const cfg = try parseString(t.allocator, arena.allocator(),
         \\{
         \\  "compilerOptions": {
+        \\    "strictNullChecks": false,
         \\    "allowJs": false,
         \\    "checkJs": true,
         \\    "emitDecoratorMetadata": true,

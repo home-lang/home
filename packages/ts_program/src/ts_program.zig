@@ -78,6 +78,538 @@ pub const inclusion_requests = @import("inclusion_requests.zig");
 pub const IncludeKind = inclusion_requests.IncludeKind;
 pub const IncludeReason = inclusion_requests.IncludeReason;
 
+const configured_library_globals =
+    \\interface Array<T> {} interface Boolean {} interface CallableFunction {}
+    \\interface Function {} interface IArguments {} interface NewableFunction {}
+    \\interface Number {} interface Object {} interface RegExp {} interface String {}
+    \\interface Promise<T> {}
+;
+
+const configured_library_utilities = configured_library_globals ++
+    \\
+    \\type PropertyKey = string | number | symbol;
+    \\type Pick<T, K extends keyof T> = { [P in K]: T[P] };
+    \\type Exclude<T, U> = T extends U ? never : T;
+    \\type Omit<T, K extends keyof any> = Pick<T, Exclude<keyof T, K>>;
+    \\type Partial<T> = { [P in keyof T]?: T[P] };
+    \\type Record<K extends keyof any, T> = { [P in K]: T };
+;
+
+test "Program: configured library absence preserves authored global constructors" {
+    for ([_][]const u8{
+        "{\"compilerOptions\":{\"noLib\":true,\"noEmit\":true,\"target\":\"ESNext\",\"module\":\"ESNext\"}}",
+        "{\"compilerOptions\":{\"lib\":[],\"noEmit\":true,\"target\":\"ESNext\",\"module\":\"ESNext\"}}",
+    }) |config| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), config);
+        cfg.file_path = "/tsconfig.json";
+        var fs = ts_resolver.VirtualFs.init(T.allocator);
+        defer fs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const globals = try program.add("/globals.d.ts", configured_library_globals ++ "\ndeclare var Promise: any; declare var Symbol: any;");
+        const entry = try program.add("/entry.ts", "export const value = 1;");
+        _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .no_emit = true });
+        try T.expectEqual(@as(usize, 0), program.files.items[globals].compilation.?.diagnostics.items.len);
+        try T.expectEqual(@as(usize, 0), program.files.items[entry].compilation.?.diagnostics.items.len);
+        try T.expect(program.library_inputs_complete);
+        try T.expect(!program.resolved_libraries.contains("es2015.promise"));
+    }
+}
+
+test "Program: configured library absence finds global Promise types across files" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"noLib":true,"noEmit":true,"target":"ESNext","module":"ESNext"}}
+    );
+    cfg.file_path = "/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    try fs.addFile("/shared.ts", "export const shared = 1;");
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/globals.d.ts", configured_library_globals);
+    const entry = try program.add("/entry.ts", "export const value = import('./shared');");
+    _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .no_emit = true });
+    const checked = program.files.items[entry].compilation.?;
+    try expectCompilationHasDiagnosticCode(checked, 2468);
+    try expectCompilationHasDiagnosticCode(checked, 2712);
+    try expectCompilationLacksDiagnosticCode(checked, 2318);
+    try expectCompilationLacksDiagnosticCode(checked, 2711);
+}
+
+test "Program: configured libraries precede authored constructor conflicts" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"lib":["ES2015.Promise"],"noEmit":true,"target":"ESNext"}}
+    );
+    cfg.file_path = "/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    try fs.addFile("/libs/lib.es2015.promise.d.ts", "interface PromiseConstructor {}\ndeclare var Promise: PromiseConstructor;\n");
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const globals = try program.add("/globals.d.ts", configured_library_globals ++ "\ndeclare var Promise: any;\n");
+    _ = try program.add("/entry.ts", "export const value = 1;");
+    _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .no_emit = true, .default_library_path = "/libs" });
+    const library = program.lookupPath("/libs/lib.es2015.promise.d.ts").?;
+    try T.expect(program.library_inputs_complete);
+    try T.expect(program.resolved_libraries.contains("es2015.promise"));
+    try T.expect(!program.resolved_libraries.contains("es2015.symbol"));
+    try expectCompilationHasDiagnosticCode(program.files.items[globals].compilation.?, 2403);
+    try T.expectEqual(@as(usize, 1), program.files.items[globals].compilation.?.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 0), program.files.items[library].compilation.?.diagnostics.items.len);
+}
+
+test "Program: loaded library filenames do not invent constructor declarations" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"lib":["ES2015.Promise","ES2015.Symbol"],"noEmit":true,"target":"ESNext"}}
+    );
+    cfg.file_path = "/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    try fs.addFile("/libs/lib.es2015.promise.d.ts", "");
+    try fs.addFile("/libs/lib.es2015.symbol.d.ts", "");
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const globals = try program.add("/globals.d.ts", configured_library_globals ++ "\ndeclare var Promise: any;\ndeclare var Symbol: any;\n");
+    _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .no_emit = true, .default_library_path = "/libs" });
+    try T.expect(program.resolved_libraries.contains("es2015.promise"));
+    try T.expect(program.resolved_libraries.contains("es2015.symbol"));
+    try expectCompilationLacksDiagnosticCode(program.files.items[globals].compilation.?, 2403);
+}
+
+test "Program: global declaration diagnostics retain ownership on allocation failure" {
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/first.d.ts", "declare var Shared: string;\n");
+    const second = try program.add("/second.d.ts", "declare var Shared: number;\n");
+    try program.compileAll(.{ .bind_only = true });
+    var declarations = try program.collectBoundGlobals();
+    defer declarations.deinit(T.allocator);
+    const Lifecycle = struct {
+        fn run(allocator: std.mem.Allocator, p: *Program, conflict: FileId, globals: *const BoundGlobals) !void {
+            const original = p.gpa;
+            p.gpa = allocator;
+            defer p.gpa = original;
+            const c = p.files.items[conflict].compilation.?;
+            const original_diagnostics = c.diagnostics;
+            const original_errors = c.has_errors;
+            c.diagnostics = .empty;
+            defer {
+                for (c.diagnostics.items) |diagnostic| allocator.free(diagnostic.message);
+                c.diagnostics.deinit(allocator);
+                c.diagnostics = original_diagnostics;
+                c.has_errors = original_errors;
+            }
+            try p.appendProgramGlobalDeclareVarDiagnostics(.{}, globals);
+            try expectCompilationHasDiagnosticCode(c, 2403);
+        }
+    };
+    try T.checkAllAllocationFailures(T.allocator, Lifecycle.run, .{ &program, second, &declarations });
+    try T.expectEqualStrings("declare var Shared: string;\n", program.files.items[0].source);
+}
+
+test "Program: streaming reports actual library variable conflicts once" {
+    for ([_][]const u8{ "/globals.d.ts", "/globals.ts" }) |root_path| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+            \\{"compilerOptions":{"lib":["ES2015.Promise"],"noEmit":true}}
+        );
+        cfg.file_path = "/tsconfig.json";
+        var fs = ts_resolver.VirtualFs.init(T.allocator);
+        defer fs.deinit();
+        try fs.addFile("/libs/lib.es2015.promise.d.ts", "declare var Shared: string;\n");
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const root = try program.add(root_path, if (std.mem.endsWith(u8, root_path, ".d.ts"))
+            "declare var Shared: number;\n"
+        else
+            "var Shared: number;\n");
+        var options: ts_driver.CompileOptions = .{ .pub_tsconfig = &cfg, .no_emit = true, .default_library_path = "/libs", .bind_only = true };
+        _ = try program.loadImportClosure(options);
+        options.bind_only = false;
+        const Receiver = struct {
+            conflicts: usize = 0,
+            wrong_anchor: bool = false,
+            expected: []const u8,
+            fn receive(self: *@This(), path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                for (diagnostics) |diagnostic| {
+                    if (diagnostic.code != 2403) continue;
+                    self.conflicts += 1;
+                    if (!std.mem.eql(u8, path, self.expected)) self.wrong_anchor = true;
+                }
+            }
+        };
+        var receiver: Receiver = .{ .expected = root_path };
+        try program.compileAllStreaming(options, &receiver, Receiver.receive);
+        try T.expectEqual(@as(usize, 1), receiver.conflicts);
+        try T.expect(!receiver.wrong_anchor);
+        try expectCompilationHasDiagnosticCode(program.files.items[root].compilation.?, 2403);
+        receiver.conflicts = 0;
+        try program.compileAllStreaming(options, &receiver, Receiver.receive);
+        try T.expectEqual(@as(usize, 1), receiver.conflicts);
+        try T.expectEqual(@as(usize, 1), program.files.items[root].compilation.?.diagnostics.items.len);
+    }
+}
+
+test "Program: global variable merging compares checked types across aliases" {
+    const Case = struct { first: []const u8, second: []const u8, conflict: bool = false };
+    for ([_]Case{
+        .{ .first = "type Count = number;\ndeclare var Shared: Count;\n", .second = "var Shared: number;\n" },
+        .{ .first = "declare var Shared: string;\n", .second = "var Shared = 123;\n", .conflict = true },
+        .{ .first = "declare var Shared: number;\n", .second = "var Shared = 123;\n" },
+        .{ .first = "declare var Shared: string;\n", .second = "var Shared;\n", .conflict = true },
+        .{ .first = "declare var Shared;\n", .second = "var Shared: string;\n", .conflict = true },
+        .{ .first = "interface Item { id: number }\ntype Count = Item;\ndeclare var Shared: Count;\n", .second = "var Shared: Item;\n" },
+        .{ .first = "interface Item { id: number }\ntype Count = Item;\ndeclare var Shared: Count;\n", .second = "var Shared: string;\n", .conflict = true },
+        .{ .first = "declare var Shared: (value?: number) => void;\n", .second = "declare var Shared: (value: number | undefined) => void;\n", .conflict = true },
+        .{ .first = "declare var Shared: (value?: number) => void;\n", .second = "declare var Shared: (other?: number) => void;\n" },
+        .{ .first = "declare var Shared: <T>(value: number) => number;\n", .second = "declare var Shared: (value: number) => number;\n", .conflict = true },
+        .{ .first = "declare var Shared: <T>(value: T) => T;\n", .second = "declare var Shared: <U>(value: U) => U;\n" },
+        .{ .first = "declare var Shared: <T extends string>(value: T) => T;\n", .second = "declare var Shared: <U extends string>(value: U) => U;\n" },
+        .{ .first = "declare var Shared: <T extends string>(value: T) => T;\n", .second = "declare var Shared: <U extends number>(value: U) => U;\n", .conflict = true },
+        .{ .first = "declare var Shared: (value: unknown) => value is string;\n", .second = "declare var Shared: (value: unknown) => value is number;\n", .conflict = true },
+        .{ .first = "declare var Shared: (value: unknown) => value is string;\n", .second = "declare var Shared: (other: unknown) => other is string;\n" },
+        .{ .first = "declare var Shared: <T>(cb: (x?: T) => void) => void;\n", .second = "declare var Shared: <U>(cb: (x?: U) => void) => void;\n" },
+        .{ .first = "declare var Shared: <T>(cb: (...x: T[]) => void) => void;\n", .second = "declare var Shared: <U>(cb: (...x: U[]) => void) => void;\n" },
+        .{ .first = "declare var Shared: <T>(cb: (x: unknown) => x is T) => void;\n", .second = "declare var Shared: <U>(cb: (x: unknown) => x is U) => void;\n" },
+        .{ .first = "declare var Shared: <T>(cb: <V extends T>(value: V) => V) => T;\n", .second = "declare var Shared: <U>(cb: <W extends U>(value: W) => W) => U;\n" },
+        .{ .first = "declare var Shared: <T>(cb: (x?: T) => void) => void;\n", .second = "declare var Shared: <U>(cb: (x: U | undefined) => void) => void;\n", .conflict = true },
+        .{ .first = "declare var Shared: <T>(cb: (...x: T[]) => void) => void;\n", .second = "declare var Shared: <U>(cb: (x: U[]) => void) => void;\n", .conflict = true },
+        .{ .first = "declare var Shared: <T>(cb: (x: unknown) => x is T) => void;\n", .second = "declare var Shared: <U>(cb: (x: unknown) => x is number) => void;\n", .conflict = true },
+        .{ .first = "declare var Shared: ((value: number) => void) | undefined;\n", .second = "declare var Shared: ((value: number) => void) | undefined;\n" },
+        .{ .first = "declare var Shared: ((value: number) => void) | undefined;\n", .second = "declare var Shared: ((value: string) => void) | undefined;\n", .conflict = true },
+        .{ .first = "declare var Shared: ((value: number) => void) & {name: string};\n", .second = "declare var Shared: ((value: number) => void) & {name: string};\n" },
+        .{ .first = "declare var Shared: ((value: number) => void) & {name: string};\n", .second = "declare var Shared: ((value: number) => void) & {name: number};\n", .conflict = true },
+        .{ .first = "declare var Shared: <T>(cb: ((value: T) => void) | undefined) => void;\n", .second = "declare var Shared: <U>(cb: ((value: U) => void) | undefined) => void;\n" },
+    }) |case| {
+        var fs = ts_resolver.VirtualFs.init(T.allocator);
+        defer fs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const first = try program.add("/first.d.ts", case.first);
+        const second = try program.add("/second.ts", case.second);
+        try program.compileAll(.{ .no_emit = true, .no_lib = true });
+        try expectCompilationLacksDiagnosticCode(program.files.items[first].compilation.?, 2403);
+        if (case.conflict)
+            try expectCompilationHasDiagnosticCode(program.files.items[second].compilation.?, 2403)
+        else
+            try expectCompilationLacksDiagnosticCode(program.files.items[second].compilation.?, 2403);
+    }
+}
+
+test "Program: selected constructor libraries accept equivalent type aliases" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"lib":["ES2015.Promise","ES2015.Symbol"],"noEmit":true}}
+    );
+    cfg.file_path = "/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    try fs.addFile("/libs/lib.es2015.promise.d.ts", "interface PromiseConstructor {}\ndeclare var Promise: PromiseConstructor;\n");
+    try fs.addFile("/libs/lib.es2015.symbol.d.ts", "interface SymbolConstructor {}\ndeclare var Symbol: SymbolConstructor;\n");
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const globals = try program.add("/globals.d.ts", configured_library_globals ++
+        "\ntype PC = PromiseConstructor;\ntype SC = SymbolConstructor;\ndeclare var Promise: PC;\ndeclare var Symbol: SC;\n");
+    _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .no_emit = true, .default_library_path = "/libs" });
+    const c = program.files.items[globals].compilation.?;
+    try expectCompilationLacksDiagnosticCode(c, 2403);
+}
+
+test "Program: unknown apparent object uses actual global prototype declarations" {
+    for ([_]bool{ false, true }) |declared_method| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+            \\{"compilerOptions":{"noLib":true,"noEmit":true,"strict":false,"noImplicitAny":true,"useUnknownInCatchVariables":true}}
+        );
+        cfg.file_path = "/tsconfig.json";
+        var fs = ts_resolver.VirtualFs.init(T.allocator);
+        defer fs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const globals = try std.fmt.allocPrint(T.allocator, "{s}\n{s}", .{
+            configured_library_globals,
+            if (declared_method) "interface Object { toString(): string }" else "",
+        });
+        defer T.allocator.free(globals);
+        _ = try program.add("/globals.d.ts", globals);
+        const file = try program.add("/entry.ts",
+            \\export {};
+            \\interface Object { toString(): number }
+            \\try {} catch (error) {
+            \\    const direct: string = error.toString();
+            \\    const indexed: string = error["toString"]();
+            \\    error[{}];
+            \\    error[null as never];
+            \\}
+        );
+        _ = try program.loadImportClosure(ts_driver.optionsFromConfig(&cfg));
+        const compilation = program.files.items[file].compilation.?;
+        var missing_member: usize = 0;
+        var implicit_index: usize = 0;
+        var invalid_index: usize = 0;
+        for (compilation.diagnostics.items) |diagnostic| {
+            if (diagnostic.code == 2339) missing_member += 1;
+            if (diagnostic.code == 7053) implicit_index += 1;
+            if (diagnostic.code == 2538) invalid_index += 1;
+            try T.expect(diagnostic.code != 2322);
+            try T.expect(diagnostic.code != 18046);
+        }
+        try T.expectEqual(@as(usize, @intFromBool(!declared_method)), missing_member);
+        try T.expectEqual(@as(usize, @intFromBool(!declared_method)), implicit_index);
+        try T.expectEqual(@as(usize, 1), invalid_index);
+    }
+}
+
+test "Program: global prototype includes declarations owned by the current source" {
+    for ([_]bool{ false, true }) |split| {
+        for ([_]bool{ false, true }) |numeric_return| {
+            var arena = std.heap.ArenaAllocator.init(T.allocator);
+            defer arena.deinit();
+            var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+                \\{"compilerOptions":{"noLib":true,"noEmit":true,"strict":false,"noImplicitAny":true,"useUnknownInCatchVariables":true}}
+            );
+            cfg.file_path = "/tsconfig.json";
+            var fs = ts_resolver.VirtualFs.init(T.allocator);
+            defer fs.deinit();
+            var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+            defer resolver.deinit();
+            var program = Program.init(T.allocator, &resolver);
+            defer program.deinit();
+            if (split) _ = try program.add("/globals.d.ts", configured_library_globals);
+            const source = try std.fmt.allocPrint(T.allocator, "{s}\ninterface Object {{ toString(): {s} }}\n{s}", .{
+                if (split) "" else configured_library_globals,
+                if (numeric_return) "number" else "string",
+                "try {} catch (error) { const text: string = error.toString(); const indexed: string = error[\"toString\"](); }",
+            });
+            defer T.allocator.free(source);
+            const file = try program.add("/entry.ts", source);
+            _ = try program.loadImportClosure(ts_driver.optionsFromConfig(&cfg));
+            const compilation = program.files.items[file].compilation.?;
+            var mismatches: usize = 0;
+            for (compilation.diagnostics.items) |diagnostic| {
+                try T.expect(diagnostic.code != 2339 and diagnostic.code != 7053);
+                if (diagnostic.code == 2322) mismatches += 1;
+            }
+            try T.expectEqual(@as(usize, if (numeric_return) 2 else 0), mismatches);
+        }
+    }
+}
+
+test "Program: generic iterator heritage retains outer parameters across files" {
+    const base = configured_library_globals ++
+        \\interface YieldResult<T> { done?: false; value: T }
+        \\interface ReturnResult<R> { done: true; value: R }
+        \\type Result<T, R = any> = YieldResult<T> | ReturnResult<R>;
+        \\interface Base<T, R = any, N = any> {
+        \\    next(...[value]: [] | [N]): Result<T, R>;
+        \\    return?(value?: R): Result<T, R>;
+        \\    throw?(error?: any): Result<T, R>;
+        \\}
+    ;
+    const bridge = "interface Bridge<T, R = unknown, N = unknown> extends Base<T, R, N> {}\n";
+    const child =
+        \\interface Child<T = unknown, R = any, N = any> extends Bridge<T, R, N> {
+        \\    next(...[value]: [] | [N]): Result<T, R>;
+        \\    return(value: R): Result<T, R>;
+        \\    throw(error: any): Result<T, R>;
+        \\}
+    ;
+    for ([_]usize{ 1, 2, 3 }) |file_count| {
+        var fs = ts_resolver.VirtualFs.init(T.allocator);
+        defer fs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const file = if (file_count == 1)
+            try program.add("/child.d.ts", base ++ bridge ++ child)
+        else blk: {
+            _ = try program.add("/base.d.ts", if (file_count == 2) base ++ bridge else base);
+            if (file_count == 3) _ = try program.add("/bridge.d.ts", bridge);
+            break :blk try program.add("/child.d.ts", child);
+        };
+        _ = try program.loadImportClosure(.{ .no_emit = true, .no_lib = true, .strict = true });
+        try expectCompilationLacksDiagnosticCode(program.files.items[file].compilation.?, 2430);
+    }
+}
+
+test "Program: recursive iterable methods retain declared generic return types" {
+    const base = configured_library_globals ++
+        \\interface Array<T> { [index: number]: T }
+        \\interface SymbolConstructor { readonly iterator: unique symbol }
+        \\declare var Symbol: SymbolConstructor;
+        \\interface YieldResult<T> { done?: false; value: T }
+        \\interface ReturnResult<R> { done: true; value: R }
+        \\type Result<T, R = any> = YieldResult<T> | ReturnResult<R>;
+        \\interface Base<T, R = any, N = any> {
+        \\    next(...[value]: [] | [N]): Result<T, R>;
+        \\    return?(value?: R): Result<T, R>;
+        \\    throw?(error?: any): Result<T, R>;
+        \\}
+    ;
+    const bridge = "interface Bridge<T, R = unknown, N = unknown> extends Base<T, R, N> { [Symbol.iterator](): Bridge<T, R, N> }\n";
+    const child =
+        \\interface Child<T = unknown, R = any, N = any> extends Bridge<T, R, N> {
+        \\    [Symbol.iterator](): Child<T, R, N>;
+        \\    next(...[value]: [] | [N]): Result<T, R>;
+        \\    return(value: R): Result<T, R>;
+        \\    throw(error: any): Result<T, R>;
+        \\}
+    ;
+    for ([_]usize{ 1, 2, 3 }) |file_count| {
+        var fs = ts_resolver.VirtualFs.init(T.allocator);
+        defer fs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const file = if (file_count == 1)
+            try program.add("/child.d.ts", base ++ bridge ++ child)
+        else blk: {
+            _ = try program.add("/base.d.ts", if (file_count == 2) base ++ bridge else base);
+            if (file_count == 3) _ = try program.add("/bridge.d.ts", bridge);
+            break :blk try program.add("/child.d.ts", child);
+        };
+        _ = try program.loadImportClosure(.{ .no_emit = true, .no_lib = true, .strict = true });
+        try expectCompilationLacksDiagnosticCode(program.files.items[file].compilation.?, 2430);
+    }
+}
+
+test "Program: interface heritage follows target method variance" {
+    const Case = struct { parent: []const u8, child: []const u8, conflict: bool = false };
+    for ([_]Case{
+        .{ .parent = "interface Parent { next(value: unknown): void }", .child = "interface Child extends Parent { next(value: string): void }" },
+        .{ .parent = "interface Parent { next: (value: unknown) => void }", .child = "interface Child extends Parent { next: (value: string) => void }", .conflict = true },
+        .{ .parent = "interface Parent { next(value: unknown): void }", .child = "interface Child extends Parent { next: (value: string) => void }" },
+        .{ .parent = "interface Parent { next: (value: unknown) => void }", .child = "interface Child extends Parent { next(value: string): void }", .conflict = true },
+        .{ .parent = "interface Parent { next(value: unknown): number }", .child = "interface Child extends Parent { next(value: string): string }", .conflict = true },
+        .{ .parent = "interface Parent<N> { next(value: N): void }", .child = "interface Child<N> extends Parent<N> { next(value: string): void }", .conflict = true },
+        .{ .parent = "interface Parent { next(value: string): void }\n", .child = "interface Child<N> extends Parent { next(value: N): void }\n", .conflict = true },
+        .{ .parent = "interface Parent<A, B> { next(value: A): void }\n", .child = "interface Child<A, B> extends Parent<B, A> { next(value: A): void }\n", .conflict = true },
+        .{ .parent = "interface Parent { next(value: string): void }\n", .child = "interface Child extends Parent { next<T>(value: T): void }\n" },
+        .{ .parent = "interface Parent { next<T>(value: T): void }\n", .child = "interface Child extends Parent { next(value: string): void }\n", .conflict = true },
+        .{ .parent = "interface Parent { next<T>(value: T): T }\n", .child = "interface Child extends Parent { next<U>(value: U): U }\n" },
+        .{ .parent = "interface Parent<T> { next(): T }\n", .child = "interface Child<T, S extends T & { x: number }> extends Parent<T> { next(): S }\n" },
+        .{ .parent = "interface Parent<T> { next(): T }\n", .child = "interface Child<T, S extends T, U extends S & { x: number }> extends Parent<T> { next(): U }\n" },
+        .{ .parent = "interface Parent<T> { next(): T }\n", .child = "interface Child<T, S extends { x: number }> extends Parent<T> { next(): S }\n", .conflict = true },
+        .{ .parent = "interface Parent<T> { next(): T }\n", .child = "interface Child<T, S extends T | { x: number }> extends Parent<T> { next(): S }\n", .conflict = true },
+    }) |case| {
+        var fs = ts_resolver.VirtualFs.init(T.allocator);
+        defer fs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const globals = try std.fmt.allocPrint(T.allocator, "{s}\n{s}", .{ configured_library_globals, case.parent });
+        defer T.allocator.free(globals);
+        _ = try program.add("/globals.d.ts", globals);
+        const file = try program.add("/child.ts", case.child);
+        _ = try program.loadImportClosure(.{ .no_emit = true, .no_lib = true, .strict = true });
+        const compilation = program.files.items[file].compilation.?;
+        const conflict = compilationHasDiagnosticCode(compilation, 2430);
+        if (conflict != case.conflict) std.debug.print("heritage variance witness: parent={s}; child={s}; conflict={}\n", .{ case.parent, case.child, conflict });
+        try T.expectEqual(case.conflict, conflict);
+    }
+}
+
+test "Program: cross-file validation keeps rootDir replay idempotent" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"rootDir":"./src","noLib":true,"noEmit":true}}
+    );
+    cfg.file_path = "/project/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const root = try program.add("/project/outside.ts", "export const value = 1;\n");
+    var options: ts_driver.CompileOptions = .{ .pub_tsconfig = &cfg, .no_emit = true, .bind_only = true };
+    _ = try program.loadImportClosure(options);
+    options.bind_only = false;
+    const Receiver = struct {
+        count: usize = 0,
+        fn receive(self: *@This(), _: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+            for (diagnostics) |diagnostic| if (diagnostic.code == 6059) {
+                self.count += 1;
+            };
+        }
+    };
+    for (0..2) |_| {
+        var receiver: Receiver = .{};
+        try program.compileAllStreaming(options, &receiver, Receiver.receive);
+        try T.expectEqual(@as(usize, 1), receiver.count);
+        var retained: usize = 0;
+        for (program.files.items[root].compilation.?.diagnostics.items) |diagnostic| if (diagnostic.code == 6059) {
+            retained += 1;
+        };
+        try T.expectEqual(@as(usize, 1), retained);
+    }
+}
+
+test "Program: cross-file validation retains relocated rest-signature metadata" {
+    const Case = struct { root: []const u8, conflict: bool };
+    for ([_]Case{
+        .{ .root = "declare var Shared: (values: number[]) => void;\n", .conflict = true },
+        .{ .root = "declare var Shared: (...values: number[]) => void;\n", .conflict = false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+            \\{"compilerOptions":{"lib":["ES2015.Promise"],"noEmit":true}}
+        );
+        cfg.file_path = "/tsconfig.json";
+        var fs = ts_resolver.VirtualFs.init(T.allocator);
+        defer fs.deinit();
+        try fs.addFile("/libs/lib.es2015.promise.d.ts", "declare var Shared: (...values: number[]) => void;\n");
+        var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const source = try std.fmt.allocPrint(T.allocator, "{s}\n{s}", .{ configured_library_globals, case.root });
+        defer T.allocator.free(source);
+        const root = try program.add("/globals.d.ts", source);
+        _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .no_emit = true, .default_library_path = "/libs" });
+        if (case.conflict)
+            try expectCompilationHasDiagnosticCode(program.files.items[root].compilation.?, 2403)
+        else
+            try expectCompilationLacksDiagnosticCode(program.files.items[root].compilation.?, 2403);
+    }
+}
+
 test "Program: escaped call module references use cooked literal values" {
     const source = "export const one = require('./sh\\u0061red'); export const two = import(`./sh\\u0061red`);";
     var fs = ts_resolver.VirtualFs.init(std.testing.allocator);
@@ -439,6 +971,9 @@ pub const Program = struct {
     deduplicate_packages: bool,
     no_resolve: bool = false,
     inclusions: inclusion_requests.Registry,
+    resolved_libraries: ts_driver.LibrarySelection = .empty,
+    /// Partial in-memory graphs do not claim a complete library inventory.
+    library_inputs_complete: bool = false,
     resolver: *ts_resolver.Resolver,
     /// Stored sources keyed by path (we own the dupes).
     sources: std.HashMapUnmanaged([]const u8, []const u8, ts_resolver.FileNameContext, 80),
@@ -1018,6 +1553,7 @@ pub const Program = struct {
     fn namespaceDeclarationIsGlobalAugmentation(c: *const ts_driver.Compilation, node: hir_mod_ns.NodeId) bool {
         if (node == hir_mod_ns.none_node_id or c.hir.kindOf(node) != .namespace_decl) return false;
         const namespace = hir_mod_ns.namespaceOf(&c.hir, node);
+        if (namespace.is_string_named) return false;
         if (c.hir.kindOf(namespace.name) != .identifier) return false;
         const name = hir_mod_ns.identifierOf(&c.hir, namespace.name).name;
         // `global {}` starts at its name; `namespace global {}` starts at
@@ -1096,6 +1632,124 @@ pub const Program = struct {
         return references.*.?.contains(file, key);
     }
 
+    /// Namespace fragments share members, but their root name alone does not
+    /// identify which owner must be checked first. Retain the bound lexical
+    /// path when following a reference to a member declared by another file.
+    fn globalNamespaceScopeRoot(compilation: *const ts_driver.Compilation, scope: *const binder.Scope) ?*const binder.Scope {
+        var current = scope;
+        while (true) {
+            if (current.kind != .namespace or boundScopeIsGlobalAugmentation(compilation, current)) return null;
+            if (hir_mod_ns.namespaceOf(&compilation.hir, current.introducing_node).is_string_named) return null;
+            const parent = current.parent orelse return null;
+            if (boundScopeIsGlobalAugmentation(compilation, parent)) return current;
+            if (parent == compilation.module.root)
+                return if (boundSourceIsExternalModule(compilation)) null else current;
+            current = parent;
+        }
+    }
+
+    fn namespaceScopePathsMatch(
+        first: *const ts_driver.Compilation,
+        first_scope: *const binder.Scope,
+        first_root: *const binder.Scope,
+        second: *const ts_driver.Compilation,
+        second_scope: *const binder.Scope,
+        second_root: *const binder.Scope,
+    ) bool {
+        var a = first_scope;
+        var b = second_scope;
+        while (true) {
+            const a_name = hir_mod_ns.namespaceOf(&first.hir, a.introducing_node).name;
+            const b_name = hir_mod_ns.namespaceOf(&second.hir, b.introducing_node).name;
+            if (first.hir.kindOf(a_name) != .identifier or second.hir.kindOf(b_name) != .identifier) return false;
+            if (hir_mod_ns.identifierOf(&first.hir, a_name).name != hir_mod_ns.identifierOf(&second.hir, b_name).name) return false;
+            if (a == first_root or b == second_root) return a == first_root and b == second_root;
+            a = a.parent orelse return false;
+            b = b.parent orelse return false;
+        }
+    }
+
+    fn referenceHasEnclosingTypeParameter(compilation: *const ts_driver.Compilation, node: hir_mod_ns.NodeId, name: hir_mod_ns.StringId) bool {
+        const hir = &compilation.hir;
+        var current = hir.parentOf(node);
+        while (current != hir_mod_ns.none_node_id) : (current = hir.parentOf(current)) {
+            const parameters = switch (hir.kindOf(current)) {
+                .fn_decl, .fn_expr, .arrow_fn => blk: {
+                    const payload = hir_mod_ns.fnDeclOf(hir, current);
+                    break :blk hir.childSlice(payload.type_params_start, payload.type_params_len);
+                },
+                .fn_type, .constructor_type => blk: {
+                    const payload = hir_mod_ns.fnTypeOf(hir, current);
+                    break :blk hir.childSlice(payload.type_params_start, payload.type_params_len);
+                },
+                .interface_decl => blk: {
+                    const payload = hir_mod_ns.interfaceOf(hir, current);
+                    break :blk hir.childSlice(payload.type_params_start, payload.type_params_len);
+                },
+                .type_alias_decl => blk: {
+                    const payload = hir_mod_ns.typeAliasOf(hir, current);
+                    break :blk hir.childSlice(payload.type_params_start, payload.type_params_len);
+                },
+                .class_decl, .class_expr => blk: {
+                    const payload = hir_mod_ns.classOf(hir, current);
+                    break :blk hir.childSlice(payload.type_params_start, payload.type_params_len);
+                },
+                else => &.{},
+            };
+            for (parameters) |parameter| {
+                if (hir.kindOf(parameter) == .type_parameter and hir_mod_ns.typeParameterOf(hir, parameter).name == name) return true;
+            }
+        }
+        return false;
+    }
+
+    fn appendNamespaceTypeProviderOrder(
+        self: *Program,
+        file: *const File,
+        globals: *const BoundGlobals,
+        states: []u2,
+        order: *std.ArrayListUnmanaged(usize),
+    ) ProgramError!void {
+        const compilation = file.compilation orelse return;
+        var scopes: std.AutoHashMapUnmanaged(hir_mod_ns.NodeId, *const binder.Scope) = .empty;
+        defer scopes.deinit(self.gpa);
+        for (compilation.module.scopes.items) |scope| try scopes.put(self.gpa, scope.introducing_node, scope);
+        var node: hir_mod_ns.NodeId = 1;
+        while (node < compilation.hir.nodeCount()) : (node += 1) {
+            if (compilation.hir.kindOf(node) != .type_ref) continue;
+            const reference = hir_mod_ns.typeRefOf(&compilation.hir, node);
+            if (reference.qualifier_len != 0 or referenceHasEnclosingTypeParameter(compilation, node, reference.name)) continue;
+            var ancestor = compilation.hir.parentOf(node);
+            const lexical = while (ancestor != hir_mod_ns.none_node_id) : (ancestor = compilation.hir.parentOf(ancestor)) {
+                if (scopes.get(ancestor)) |scope| break scope;
+            } else compilation.module.root;
+            var current: ?*const binder.Scope = lexical;
+            const locally_bound = while (current) |scope| : (current = scope.parent) {
+                if (scope.types.contains(reference.name)) break true;
+            } else false;
+            if (locally_bound) continue;
+            current = lexical;
+            while (current) |scope| : (current = scope.parent) {
+                if (scope.kind != .namespace) continue;
+                const root = globalNamespaceScopeRoot(compilation, scope) orelse continue;
+                const root_name = hir_mod_ns.namespaceOf(&compilation.hir, root.introducing_node).name;
+                if (compilation.hir.kindOf(root_name) != .identifier) continue;
+                const name = hir_mod_ns.identifierOf(&compilation.hir, root_name).name;
+                for (globals.lookup(name, .namespace)) |owner| {
+                    if (owner.file == file or !owner.file.present or owner.file.redirect_target != null) continue;
+                    const provider = owner.file.compilation orelse continue;
+                    for (provider.module.scopes.items) |candidate| {
+                        if (candidate.kind != .namespace or !candidate.types.contains(reference.name)) continue;
+                        const provider_root = globalNamespaceScopeRoot(provider, candidate) orelse continue;
+                        if (!namespaceScopePathsMatch(compilation, scope, root, provider, candidate, provider_root)) continue;
+                        try self.appendGlobalProviderOrder(owner.file.id, globals, states, order);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     fn appendGlobalProviderOrder(
         self: *Program,
         file_index: usize,
@@ -1114,6 +1768,15 @@ pub const Program = struct {
             if (self.fileById(dependency).redirect_target != null) continue;
             try self.appendGlobalProviderOrder(dependency, globals, states, order);
         }
+        // Standard libraries also depend on admitted triple-slash lib edges.
+        // Those dependencies are not written imports or admission-order facts.
+        for (file.include_edges.items) |edge| {
+            if (edge.kind != .lib_reference) continue;
+            const dependency = self.fileById(edge.target);
+            if (!dependency.present or dependency.redirect_target != null) continue;
+            try self.appendGlobalProviderOrder(edge.target, globals, states, order);
+        }
+        try self.appendNamespaceTypeProviderOrder(file, globals, states, order);
         var references: ?GlobalReferenceNames = null;
         defer if (references) |*facts| facts.deinit(self.gpa);
         for (globals.entries.keys(), globals.entries.values()) |key, owners| {
@@ -1164,6 +1827,13 @@ pub const Program = struct {
         @memset(states, 0);
         var order: std.ArrayListUnmanaged(usize) = .empty;
         errdefer order.deinit(self.gpa);
+        // Compiler-selected library roots establish their declared dependency
+        // closure before an authored global user can select a partial owner.
+        for (self.files.items, 0..) |file, index| {
+            if (file.present and file.redirect_target == null and file.compiler_library_root and
+                !fileIsCommonJsExportProvider(file, commonjs_exports))
+                try self.appendGlobalProviderOrder(index, globals, states, &order);
+        }
         for (self.files.items, 0..) |file, index| {
             if (file.present and file.redirect_target == null and
                 !fileIsCommonJsExportProvider(file, commonjs_exports) and
@@ -1756,7 +2426,13 @@ pub const Program = struct {
             .type => &compilation.module.root.types,
             .namespace => &compilation.module.root.namespaces,
         };
-        if (!local_map.contains(key.name)) return fileReferencesGlobalNameInPass(gpa, file, key, references);
+        // A declare-global contribution can be bound below the module root.
+        // Its actual bound owner entry still requires the foreign merge.
+        const owns_global = for (owners) |owner| {
+            if (owner.file == file) break true;
+        } else false;
+        if (!local_map.contains(key.name) and !owns_global)
+            return fileReferencesGlobalNameInPass(gpa, file, key, references);
         for (owners) |owner| {
             if (owner.file != file and owner.file.owner != .none) return true;
         }
@@ -1846,6 +2522,7 @@ pub const Program = struct {
     /// retry; successful preparation preserves the actual binder/HIR owner.
     fn compileFile(self: *Program, f: *File, options: ts_driver.CompileOptions) ts_driver.CompileError!void {
         var per_file = options;
+        if (self.library_inputs_complete) per_file.resolved_library_selection = self.resolved_libraries;
         per_file.shared_strings = &self.strings.?;
         per_file.is_tsx = f.is_tsx;
         per_file.package_type_module = f.package_type_module;
@@ -1900,9 +2577,9 @@ pub const Program = struct {
         self.prepareSourceMarkers();
         defer self.clearSourceMarkers();
         self.deduplicate_packages = options.deduplicate_packages;
-        const ambient_global_namespace_roots = try self.collectAmbientGlobalNamespaceRoots();
+        const ambient_global_namespace_roots = try self.collectAmbientGlobalNamespaceRoots(&globals);
         defer freeStringSlice(self.gpa, ambient_global_namespace_roots);
-        const script_object_expandos = try self.collectScriptObjectExpandos();
+        const script_object_expandos = try self.collectScriptObjectExpandos(ambient_global_namespace_roots);
         defer self.gpa.free(script_object_expandos);
         const program_global_var_names = try globals.names(self.gpa, &self.strings.?, .vars);
         defer freeStringSlice(self.gpa, program_global_var_names);
@@ -1933,6 +2610,7 @@ pub const Program = struct {
         shared_options.program_exported_classes = program_exported_classes;
         shared_options.program_exported_values = declarations.values;
         shared_options.program_exported_types = declarations.types;
+        shared_options.program_global_type_declarations = declarations.global_type_declarations;
         shared_options.program_ambient_modules = declarations.ambient_modules;
         shared_options.program_ambient_module_interface_exports = program_ambient_module_interface_exports;
         shared_options.program_commonjs_exports = program_commonjs_exports;
@@ -1959,14 +2637,7 @@ pub const Program = struct {
             try self.populateCheckedJavaScriptClassMethods(f, program_exported_classes);
         }
 
-        try self.appendMissingCompilerTypeReferenceDiagnostics(options);
-        try self.appendMissingImportedHelperDiagnostics(options);
-        try self.appendRootDirDiagnostics(options);
-        try self.appendProgramGlobalDeclareVarDiagnostics(options);
-        try self.appendProgramGlobalInterfaceMemberDiagnostics(options);
-        try self.appendMergedAmbientModuleExportDiagnostics(options);
-        try self.appendAmbientClassNamespaceCollisionDiagnostics(options);
-        try self.appendMergedAmbientEnumMemberDuplicateDiagnostics(options);
+        try self.appendProgramDiagnostics(options, &globals);
     }
 
     /// Source-file enumeration is a DFS postorder, independent of admission
@@ -2172,9 +2843,9 @@ pub const Program = struct {
         defer globals.deinit(self.gpa);
         self.prepareSourceMarkers();
         defer self.clearSourceMarkers();
-        const ambient_global_namespace_roots = try self.collectAmbientGlobalNamespaceRoots();
+        const ambient_global_namespace_roots = try self.collectAmbientGlobalNamespaceRoots(&globals);
         defer freeStringSlice(self.gpa, ambient_global_namespace_roots);
-        const script_object_expandos = try self.collectScriptObjectExpandos();
+        const script_object_expandos = try self.collectScriptObjectExpandos(ambient_global_namespace_roots);
         defer self.gpa.free(script_object_expandos);
         const program_global_var_names = try globals.names(self.gpa, &self.strings.?, .vars);
         defer freeStringSlice(self.gpa, program_global_var_names);
@@ -2205,6 +2876,7 @@ pub const Program = struct {
         shared_options.program_exported_classes = program_exported_classes;
         shared_options.program_exported_values = declarations.values;
         shared_options.program_exported_types = declarations.types;
+        shared_options.program_global_type_declarations = declarations.global_type_declarations;
         shared_options.program_ambient_modules = declarations.ambient_modules;
         shared_options.program_ambient_module_interface_exports = program_ambient_module_interface_exports;
         shared_options.program_commonjs_exports = program_commonjs_exports;
@@ -2237,9 +2909,6 @@ pub const Program = struct {
             callback(ctx, f.path, f.compilation.?.diagnostics.items);
         }
 
-        try self.appendProgramGlobalInterfaceMemberDiagnostics(options);
-        try self.appendRootDirDiagnostics(options);
-
         // Cross-file declaration conflicts are known only after every owner
         // has been checked. Streaming clients already received each file's
         // early diagnostics, so publish only the new suffix from this pass.
@@ -2248,8 +2917,7 @@ pub const Program = struct {
         for (self.files.items, 0..) |file, i| {
             previous_counts[i] = if (file.compilation) |c| c.diagnostics.items.len else 0;
         }
-        try self.appendAmbientClassNamespaceCollisionDiagnostics(options);
-        try self.appendMergedAmbientEnumMemberDuplicateDiagnostics(options);
+        try self.appendProgramDiagnostics(options, &globals);
         for (self.files.items, 0..) |file, i| {
             if (!file.present or file.redirect_target != null) continue;
             const c = file.compilation orelse continue;
@@ -2258,38 +2926,49 @@ pub const Program = struct {
         }
     }
 
-    fn collectAmbientGlobalNamespaceRoots(self: *const Program) ProgramError![]const []const u8 {
+    fn collectAmbientGlobalNamespaceRoots(self: *const Program, globals: *const BoundGlobals) ProgramError![]const []const u8 {
         var out: std.ArrayListUnmanaged([]const u8) = .empty;
-        errdefer freeStringSlice(self.gpa, out.items);
-        for (self.files.items) |f| {
-            if (!f.present or f.redirect_target != null) continue;
-            if (!f.sourceContains("namespace") and
-                !f.sourceContains("module") and
-                !f.sourceContains("global")) continue;
-            try appendTopLevelNamespaceRootsFromSource(self.gpa, f.source, &out);
-            try appendAmbientGlobalNamespaceRootsFromSource(self.gpa, f.source, &out);
+        errdefer {
+            for (out.items) |root| self.gpa.free(root);
+            out.deinit(self.gpa);
+        }
+        for (globals.entries.keys(), globals.entries.values()) |key, owners| {
+            if (key.space != .namespace) continue;
+            for (owners.items) |owner| {
+                if (!owner.file.present or owner.file.redirect_target != null) continue;
+                const compilation = owner.file.compilation orelse continue;
+                const visible_namespace = for (owner.symbol.decls.items) |declaration| {
+                    if (compilation.hir.kindOf(declaration) != .namespace_decl) continue;
+                    const namespace = hir_mod_ns.namespaceOf(&compilation.hir, declaration);
+                    if (!namespace.is_string_named and !namespaceDeclarationIsGlobalAugmentation(compilation, declaration)) break true;
+                } else false;
+                if (!visible_namespace) continue;
+                const qualified = compilation.interner.get(key.name);
+                const root = qualified[0 .. std.mem.indexOfScalar(u8, qualified, '.') orelse qualified.len];
+                if (root.len == 0) continue;
+                for (out.items) |existing| {
+                    if (std.mem.eql(u8, existing, root)) break;
+                } else {
+                    const owned = try self.gpa.dupe(u8, root);
+                    errdefer self.gpa.free(owned);
+                    try out.append(self.gpa, owned);
+                }
+                break;
+            }
         }
         return try out.toOwnedSlice(self.gpa);
     }
 
-    fn collectScriptObjectExpandos(self: *const Program) ProgramError![]const ts_driver.ScriptObjectExpando {
+    fn collectScriptObjectExpandos(self: *const Program, namespace_roots: []const []const u8) ProgramError![]const ts_driver.ScriptObjectExpando {
         var out: std.ArrayListUnmanaged(ts_driver.ScriptObjectExpando) = .empty;
         errdefer out.deinit(self.gpa);
-        var namespace_roots: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer namespace_roots.deinit(self.gpa);
-        for (self.files.items) |f| {
-            if (!f.present or f.redirect_target != null) continue;
-            if (!f.sourceContains("namespace") and
-                !f.sourceContains("module")) continue;
-            try collectTopLevelNamespaceRootSlices(self.gpa, f.source, &namespace_roots);
-        }
         for (self.files.items) |f| {
             if (!f.present or f.redirect_target != null) continue;
             if (!isJsLikePath(f.path)) continue;
             try collectQualifiedJsDocTypedefs(self.gpa, f.source, &out);
             var roots: std.ArrayListUnmanaged([]const u8) = .empty;
             defer roots.deinit(self.gpa);
-            try roots.appendSlice(self.gpa, namespace_roots.items);
+            try roots.appendSlice(self.gpa, namespace_roots);
             try collectUntypedObjectLiteralRoots(self.gpa, f.source, &roots);
             for (roots.items) |root| {
                 try collectScriptObjectExpandosForRoot(self.gpa, f.source, root, &out);
@@ -2371,27 +3050,38 @@ pub const Program = struct {
     }
 
     fn collectProgramDeclarations(self: *Program) ProgramError!declaration_graph.Graph {
+        return self.collectProgramDeclarationGraph(false);
+    }
+
+    fn collectProgramDeclarationGraph(self: *Program, globals_only: bool) ProgramError!declaration_graph.Graph {
         var sources: std.ArrayListUnmanaged(declaration_graph.Source) = .empty;
         defer sources.deinit(self.gpa);
         for (self.files.items) |file| {
             if (!file.present or file.redirect_target != null) continue;
             try sources.append(self.gpa, .{ .path = file.path, .compilation = file.compilation orelse unreachable });
         }
-        return declaration_graph.collect(self.gpa, self.resolver, sources.items) catch return error.OutOfMemory;
+        return if (globals_only)
+            declaration_graph.collectGlobals(self.gpa, self.resolver, sources.items) catch return error.OutOfMemory
+        else
+            declaration_graph.collect(self.gpa, self.resolver, sources.items) catch return error.OutOfMemory;
     }
 
     /// Program declaration schemas transfer types across resolved file
-    /// boundaries. A dependency-free program has no consumer for them: local
-    /// declarations are checked from their owner's HIR, while global scripts
-    /// and CommonJS use their dedicated program facts. Keep the full collector
-    /// available for callers that explicitly request an export snapshot.
+    /// boundaries. Namespace fragments also need their exact declarations
+    /// before whole-file checking can complete a cyclic provider graph.
+    /// Import-free programs collect only the global declaration graph.
     fn collectProgramDeclarationsForChecking(self: *Program) ProgramError!declaration_graph.Graph {
+        var has_global_declarations = false;
         for (self.files.items) |file| {
             if (!file.present or file.redirect_target != null) continue;
             if (file.imports.items.len != 0) return self.collectProgramDeclarations();
             // Ambient imports need exact declaration routes even when their
             // specifiers do not resolve to a filesystem module.
             const compilation = file.compilation orelse continue;
+            if (!boundSourceIsExternalModule(compilation) and compilation.module.root.types.count() != 0) has_global_declarations = true;
+            for (compilation.module.scopes.items) |scope| {
+                if (scope.kind == .namespace) has_global_declarations = true;
+            }
             // A dependency-free const enum may still reference members in a
             // different declaration fragment. Its checker needs the merged
             // program route even when no file imports the ambient module.
@@ -2415,7 +3105,7 @@ pub const Program = struct {
                 if (references.items.len != 0) return self.collectProgramDeclarations();
             }
         }
-        return declaration_graph.Graph.init(self.gpa);
+        return if (has_global_declarations) self.collectProgramDeclarationGraph(true) else declaration_graph.Graph.init(self.gpa);
     }
 
     fn collectAmbientModuleInterfaceExports(self: *const Program) ProgramError![]const ts_driver.ProgramAmbientModuleInterfaceExport {
@@ -3987,65 +4677,6 @@ pub const Program = struct {
         return null;
     }
 
-    fn appendTopLevelNamespaceRootsFromSource(
-        gpa: std.mem.Allocator,
-        source: []const u8,
-        out: *std.ArrayListUnmanaged([]const u8),
-    ) ProgramError!void {
-        var roots: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer roots.deinit(gpa);
-        try collectTopLevelNamespaceRootSlices(gpa, source, &roots);
-        for (roots.items) |name| {
-            for (out.items) |existing| {
-                if (std.mem.eql(u8, existing, name)) break;
-            } else {
-                const owned = try gpa.dupe(u8, name);
-                errdefer gpa.free(owned);
-                try out.append(gpa, owned);
-            }
-        }
-    }
-
-    fn collectTopLevelNamespaceRootSlices(
-        gpa: std.mem.Allocator,
-        source: []const u8,
-        out: *std.ArrayListUnmanaged([]const u8),
-    ) ProgramError!void {
-        var i: usize = 0;
-        while (i < source.len) : (i += 1) {
-            var after_keyword: usize = 0;
-            if (identifierKeywordAt(source, i, "declare")) {
-                var p = i + "declare".len;
-                while (p < source.len and std.ascii.isWhitespace(source[p])) p += 1;
-                if (identifierKeywordAt(source, p, "namespace")) {
-                    after_keyword = p + "namespace".len;
-                } else if (identifierKeywordAt(source, p, "module")) {
-                    after_keyword = p + "module".len;
-                } else {
-                    continue;
-                }
-            } else if (identifierKeywordAt(source, i, "namespace")) {
-                after_keyword = i + "namespace".len;
-            } else if (identifierKeywordAt(source, i, "module")) {
-                after_keyword = i + "module".len;
-            } else {
-                continue;
-            }
-            var p = after_keyword;
-            while (p < source.len and std.ascii.isWhitespace(source[p])) p += 1;
-            if (p >= source.len or !asciiIdentifierStart(source[p])) continue;
-            const start = p;
-            p += 1;
-            while (p < source.len and asciiIdentifierContinue(source[p])) p += 1;
-            const name = source[start..p];
-            for (out.items) |existing| {
-                if (std.mem.eql(u8, existing, name)) break;
-            } else {
-                try out.append(gpa, name);
-            }
-        }
-    }
-
     fn collectUntypedObjectLiteralRoots(
         gpa: std.mem.Allocator,
         source: []const u8,
@@ -4177,63 +4808,6 @@ pub const Program = struct {
             .has_value = has_value,
             .has_jsdoc_typedef = has_jsdoc_typedef,
         });
-    }
-
-    fn appendAmbientGlobalNamespaceRootsFromSource(
-        gpa: std.mem.Allocator,
-        source: []const u8,
-        out: *std.ArrayListUnmanaged([]const u8),
-    ) ProgramError!void {
-        const needle = "declare global";
-        var search_from: usize = 0;
-        while (std.mem.indexOfPos(u8, source, search_from, needle)) |decl_pos| {
-            search_from = decl_pos + needle.len;
-            const open_rel = std.mem.indexOfScalarPos(u8, source, search_from, '{') orelse continue;
-            var i = open_rel + 1;
-            var depth: usize = 1;
-            while (i < source.len and depth > 0) {
-                const ch = source[i];
-                if (ch == '{') {
-                    depth += 1;
-                    i += 1;
-                    continue;
-                }
-                if (ch == '}') {
-                    depth -= 1;
-                    i += 1;
-                    continue;
-                }
-                if (depth == 1) {
-                    if (identifierKeywordAt(source, i, "namespace")) {
-                        try appendAmbientGlobalNamespaceRoot(gpa, source, i + "namespace".len, out);
-                    } else if (identifierKeywordAt(source, i, "module")) {
-                        try appendAmbientGlobalNamespaceRoot(gpa, source, i + "module".len, out);
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-
-    fn appendAmbientGlobalNamespaceRoot(
-        gpa: std.mem.Allocator,
-        source: []const u8,
-        after_keyword: usize,
-        out: *std.ArrayListUnmanaged([]const u8),
-    ) ProgramError!void {
-        var i = after_keyword;
-        while (i < source.len and std.ascii.isWhitespace(source[i])) i += 1;
-        if (i >= source.len or !asciiIdentifierStart(source[i])) return;
-        const start = i;
-        i += 1;
-        while (i < source.len and asciiIdentifierContinue(source[i])) i += 1;
-        const name = source[start..i];
-        for (out.items) |existing| {
-            if (std.mem.eql(u8, existing, name)) return;
-        }
-        const owned = try gpa.dupe(u8, name);
-        errdefer gpa.free(owned);
-        try out.append(gpa, owned);
     }
 
     fn identifierKeywordAt(source: []const u8, pos: usize, keyword: []const u8) bool {
@@ -4505,9 +5079,9 @@ pub const Program = struct {
         self.prepareSourceMarkers();
         defer self.clearSourceMarkers();
         self.deduplicate_packages = options.deduplicate_packages;
-        const ambient_global_namespace_roots = try self.collectAmbientGlobalNamespaceRoots();
+        const ambient_global_namespace_roots = try self.collectAmbientGlobalNamespaceRoots(&globals);
         defer freeStringSlice(self.gpa, ambient_global_namespace_roots);
-        const script_object_expandos = try self.collectScriptObjectExpandos();
+        const script_object_expandos = try self.collectScriptObjectExpandos(ambient_global_namespace_roots);
         defer self.gpa.free(script_object_expandos);
         const program_global_var_names = try globals.names(self.gpa, &self.strings.?, .vars);
         defer freeStringSlice(self.gpa, program_global_var_names);
@@ -4538,6 +5112,7 @@ pub const Program = struct {
         shared_options.program_exported_classes = program_exported_classes;
         shared_options.program_exported_values = declarations.values;
         shared_options.program_exported_types = declarations.types;
+        shared_options.program_global_type_declarations = declarations.global_type_declarations;
         shared_options.program_ambient_modules = declarations.ambient_modules;
         shared_options.program_ambient_module_interface_exports = program_ambient_module_interface_exports;
         shared_options.program_commonjs_exports = program_commonjs_exports;
@@ -4567,14 +5142,7 @@ pub const Program = struct {
             try self.compileFilesParallelWithTypedGlobals(shared_options, workers, &globals);
         }
 
-        try self.appendMissingCompilerTypeReferenceDiagnostics(options);
-        try self.appendMissingImportedHelperDiagnostics(options);
-        try self.appendRootDirDiagnostics(options);
-        try self.appendProgramGlobalDeclareVarDiagnostics(options);
-        try self.appendProgramGlobalInterfaceMemberDiagnostics(options);
-        try self.appendMergedAmbientModuleExportDiagnostics(options);
-        try self.appendAmbientClassNamespaceCollisionDiagnostics(options);
-        try self.appendMergedAmbientEnumMemberDuplicateDiagnostics(options);
+        try self.appendProgramDiagnostics(options, &globals);
     }
 
     fn compileFilesInDependencyBatches(
@@ -4734,11 +5302,13 @@ pub const Program = struct {
             const file_path = try normalizeProgramPath(self.gpa, f.path);
             defer self.gpa.free(file_path);
             if (pathHasDirPrefix(file_path, root_dir)) continue;
+            if (diagnosticExistsAt(c, 6059, 0)) continue;
             const msg = try std.fmt.allocPrint(
                 self.gpa,
                 "File '{s}' is not under 'rootDir' '{s}'. 'rootDir' is expected to contain all source files.",
                 .{ file_path, root_dir },
             );
+            errdefer self.gpa.free(msg);
             try c.diagnostics.append(self.gpa, .{
                 .phase = .parse,
                 .pos = 0,
@@ -4856,6 +5426,51 @@ pub const Program = struct {
                 }
             }
         }
+        if (self.library_inputs_complete) self.resolved_libraries = try self.collectResolvedLibraries();
+    }
+
+    fn isLibraryInclude(kind: IncludeKind) bool {
+        return switch (kind) {
+            .lib_reference, .compiler_lib_reference, .default_lib_reference => true,
+            else => false,
+        };
+    }
+
+    const LibraryFiles = struct {
+        reachable: []bool,
+        libraries: []bool,
+
+        fn deinit(self: LibraryFiles, gpa: std.mem.Allocator) void {
+            gpa.free(self.reachable);
+            gpa.free(self.libraries);
+        }
+    };
+
+    fn libraryFiles(self: *const Program) ProgramError!LibraryFiles {
+        const reached = try self.reachableSources();
+        errdefer self.gpa.free(reached);
+        const libraries = try self.gpa.alloc(bool, self.files.items.len);
+        errdefer self.gpa.free(libraries);
+        @memset(libraries, false);
+        for (self.inclusions.entries) |list| for (list.items) |entry| {
+            if (!isLibraryInclude(entry.reason.kind)) continue;
+            const target = entry.target_id orelse continue;
+            if (target >= reached.len or !reached[target] or !self.files.items[target].present) continue;
+            if (entry.reason.kind == .lib_reference and
+                (entry.reason.importer >= reached.len or !reached[entry.reason.importer])) continue;
+            libraries[target] = true;
+        };
+        return .{ .reachable = reached, .libraries = libraries };
+    }
+
+    fn collectResolvedLibraries(self: *const Program) ProgramError!ts_driver.LibrarySelection {
+        const library_files = try self.libraryFiles();
+        defer library_files.deinit(self.gpa);
+        var selected: ts_driver.LibrarySelection = .empty;
+        for (self.files.items) |file| {
+            if (library_files.libraries[file.id]) _ = selected.includeResolvedFile(std.fs.path.basename(file.path));
+        }
+        return selected;
     }
 
     fn clearIncludeReason(_: *Program, file: *File) void {
@@ -4936,15 +5551,9 @@ pub const Program = struct {
         queued.* += 1;
     }
 
-    /// Reconcile the current source graph with explicit and compiler roots.
-    /// First compute the complete live set; then retire redirects before
-    /// canonicals so package deduplication cannot promote an unreachable
-    /// physical copy. Retired paths keep their FileIds and may be readmitted
-    /// by a later import without leaving stale owners, diagnostics or source
-    /// bytes in the current Program.
-    fn retireUnreachableSources(self: *Program) ProgramError!bool {
+    fn reachableSources(self: *const Program) ProgramError![]bool {
         const reached = try self.gpa.alloc(bool, self.files.items.len);
-        defer self.gpa.free(reached);
+        errdefer self.gpa.free(reached);
         @memset(reached, false);
         const queue = try self.gpa.alloc(FileId, self.files.items.len);
         defer self.gpa.free(queue);
@@ -4962,6 +5571,19 @@ pub const Program = struct {
                 if (!self.no_resolve or edge.kind == .lib_reference) self.markReachableFile(reached, queue, &queued, edge.target);
             }
         }
+
+        return reached;
+    }
+
+    /// Reconcile the current source graph with explicit and compiler roots.
+    /// First compute the complete live set; then retire redirects before
+    /// canonicals so package deduplication cannot promote an unreachable
+    /// physical copy. Retired paths keep their FileIds and may be readmitted
+    /// by a later import without leaving stale owners, diagnostics or source
+    /// bytes in the current Program.
+    fn retireUnreachableSources(self: *Program) ProgramError!bool {
+        const reached = try self.reachableSources();
+        defer self.gpa.free(reached);
 
         var program_scope_changed = false;
         for (self.files.items) |file| {
@@ -5113,6 +5735,7 @@ pub const Program = struct {
         workers: ?usize,
         finish_checking: bool,
     ) ProgramError!usize {
+        self.library_inputs_complete = false;
         self.deduplicate_packages = options.deduplicate_packages;
         self.no_resolve = noResolveEnabled(options);
         if (options.default_library_path.len == 0 and self.installed_library_path == null) {
@@ -5267,6 +5890,9 @@ pub const Program = struct {
             added += new_in_round;
             if (new_in_round == 0 and !depth_changed_in_round) break;
         }
+        const library_inputs_complete = options.pub_tsconfig != null or options.no_lib or options.default_library_path.len != 0;
+        self.resolved_libraries = if (library_inputs_complete) try self.collectResolvedLibraries() else .empty;
+        self.library_inputs_complete = library_inputs_complete;
         if (!finish_checking) return added;
         if (had_checked_sources and added != 0) {
             // A caller may have checked an incomplete graph explicitly.
@@ -5388,9 +6014,10 @@ pub const Program = struct {
         if (cfg.compiler_options.lib) |libs| {
             for (libs) |lib_name| {
                 if (lib_name.len == 0) continue;
+                const selected_name = ts_driver.LibrarySelection.compilerOptionName(lib_name) orelse lib_name;
                 const candidate = self.resolveLibReferencePath(
                     containing_file,
-                    lib_name,
+                    selected_name,
                     options.default_library_path,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -5764,42 +6391,10 @@ pub const Program = struct {
     /// resolve to the declaration file selected by TypeScript rather than to a
     /// similarly named (and often nonexistent) file.
     fn explicitLibFileName(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]u8 {
+        if (ts_driver.LibrarySelection.fileNameForOption(name)) |file_name| return gpa.dupe(u8, file_name);
         const lower = try std.ascii.allocLowerString(gpa, name);
         errdefer gpa.free(lower);
         if (std.mem.startsWith(u8, lower, "lib.") and std.mem.endsWith(u8, lower, ".d.ts")) return lower;
-
-        const alias: ?[]const u8 = if (std.mem.eql(u8, lower, "es6"))
-            "lib.es2015.d.ts"
-        else if (std.mem.eql(u8, lower, "es7"))
-            "lib.es2016.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.asynciterable"))
-            "lib.es2018.asynciterable.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.symbol"))
-            "lib.es2019.symbol.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.bigint"))
-            "lib.es2020.bigint.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.weakref"))
-            "lib.es2021.weakref.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.object"))
-            "lib.es2024.object.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.regexp"))
-            "lib.es2024.regexp.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.string"))
-            "lib.es2024.string.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.float16"))
-            "lib.es2025.float16.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.iterator"))
-            "lib.es2025.iterator.d.ts"
-        else if (std.mem.eql(u8, lower, "esnext.promise"))
-            "lib.es2025.promise.d.ts"
-        else
-            null;
-        if (alias) |file_name| {
-            const result = try gpa.dupe(u8, file_name);
-            gpa.free(lower);
-            return result;
-        }
-
         const file_name = try std.fmt.allocPrint(gpa, "lib.{s}.d.ts", .{lower});
         gpa.free(lower);
         return file_name;
@@ -6020,11 +6615,6 @@ pub const Program = struct {
             try self.appendMissingImportedHelperDiagnosticsForFile(f, options);
         }
     }
-
-    const ProgramDeclareVar = struct {
-        name: []const u8,
-        type_text: []const u8,
-    };
 
     const ProgramGlobalInterfaceMember = struct {
         file_index: usize,
@@ -6471,56 +7061,139 @@ pub const Program = struct {
         }
     }
 
-    fn appendProgramGlobalDeclareVarDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
-        var seen: std.StringHashMapUnmanaged(ProgramDeclareVar) = .empty;
-        defer {
-            var it = seen.iterator();
-            while (it.next()) |entry| self.gpa.free(entry.key_ptr.*);
-            seen.deinit(self.gpa);
-        }
+    /// All checking entry points finish the same cross-file validation pass.
+    /// Streaming callers capture diagnostic counts before this pass and publish
+    /// its new suffixes, rather than losing late owner-to-owner conflicts.
+    fn appendProgramDiagnostics(self: *Program, options: ts_driver.CompileOptions, globals: *const BoundGlobals) ProgramError!void {
+        try self.appendMissingCompilerTypeReferenceDiagnostics(options);
+        try self.appendMissingImportedHelperDiagnostics(options);
+        try self.appendRootDirDiagnostics(options);
+        try self.appendProgramGlobalDeclareVarDiagnostics(options, globals);
+        try self.appendProgramGlobalInterfaceMemberDiagnostics(options);
+        try self.appendMergedAmbientModuleExportDiagnostics(options);
+        try self.appendAmbientClassNamespaceCollisionDiagnostics(options);
+        try self.appendMergedAmbientEnumMemberDuplicateDiagnostics(options);
+    }
 
-        for (self.files.items) |f| {
-            if (f.redirect_target != null or !f.is_declaration) continue;
-            const c = f.compilation orelse continue;
-            if (boundSourceIsExternalModule(c)) continue;
-            var offset: usize = 0;
-            var lines = std.mem.splitScalar(u8, f.source, '\n');
-            while (lines.next()) |raw_line| {
-                defer offset += raw_line.len + 1;
-                const line_without_cr = std.mem.trim(u8, raw_line, "\r");
-                var leading: usize = 0;
-                while (leading < line_without_cr.len and
-                    (line_without_cr[leading] == ' ' or line_without_cr[leading] == '\t')) : (leading += 1)
-                {}
-                const line = line_without_cr[leading..];
-                const decl = parseDeclareVarLine(line) orelse continue;
-                const gop = try seen.getOrPut(self.gpa, decl.name);
-                if (!gop.found_existing) {
-                    gop.key_ptr.* = try self.gpa.dupe(u8, decl.name);
-                    gop.value_ptr.* = .{
-                        .name = gop.key_ptr.*,
-                        .type_text = decl.type_text,
-                    };
-                    continue;
+    const GlobalVarDeclaration = struct {
+        file: *const File,
+        node: hir_mod_ns.NodeId,
+    };
+
+    /// Compare in one type pool. Source-owner transfer preserves declaration
+    /// provenance and recursive/generic identities; foreign TypeIds never enter
+    /// the receiving engine unchanged. Bound-only inputs retain the existing
+    /// annotation comparison until checked metadata is available.
+    fn globalVariableTypesIdentical(self: *Program, prior: GlobalVarDeclaration, file: *const File, node: hir_mod_ns.NodeId) ProgramError!?bool {
+        const source = prior.file.compilation orelse return null;
+        const target = file.compilation orelse return null;
+        if (!source.checked_types_ready or !target.checked_types_ready) return null;
+        const first_var = hir_mod_ns.varDeclOf(&source.hir, prior.node);
+        const second_var = hir_mod_ns.varDeclOf(&target.hir, node);
+        const name = hir_mod_ns.identifierOf(&source.hir, first_var.name).name;
+        const first_type = boundPatternIdentifierType(source, first_var.name, name) orelse return null;
+        const second_type = boundPatternIdentifierType(target, second_var.name, name) orelse return null;
+        if (source == target or first_type < ts_driver.Primitive.first_dynamic) {
+            return target.type_engine.isIdenticalTo(first_type, second_type) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.EmitError,
+            };
+        }
+        if (prior.file.owner == .none) return null;
+        self.owners_mutex.lock();
+        var imported = self.owners.importOwnerReachable(
+            &target.type_interner,
+            &target.interner,
+            prior.file.owner,
+            .{ .types = &.{first_type}, .names = &.{name}, .declarations = &.{prior.node} },
+        ) catch |err| {
+            self.owners_mutex.unlock();
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.EmitError,
+            };
+        };
+        self.owners_mutex.unlock();
+        defer imported.deinit();
+        const relocated = imported.types.ids.typeId(first_type) catch return error.EmitError;
+        std.debug.assert(target.type_engine.rest_signatures == &target.checked_types.rest_signatures);
+        try target.checked_types.adoptSignatureMetadata(target.gpa, &imported.types.checked);
+        return target.type_engine.isIdenticalTo(relocated, second_type) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.EmitError,
+        };
+    }
+
+    fn globalVariableTypeText(allocator: std.mem.Allocator, declaration: GlobalVarDeclaration) ProgramError![]const u8 {
+        const c = declaration.file.compilation.?;
+        const variable = hir_mod_ns.varDeclOf(&c.hir, declaration.node);
+        if (variable.type_annotation != hir_mod_ns.none_node_id) {
+            const span = c.hir.spanOf(variable.type_annotation);
+            return std.mem.trim(u8, declaration.file.source[span.start..span.end], " \t\r\n");
+        }
+        const name = hir_mod_ns.identifierOf(&c.hir, variable.name).name;
+        const inferred = boundPatternIdentifierType(c, variable.name, name) orelse ts_driver.Primitive.any;
+        return ts_driver.render.renderType(allocator, &c.type_interner, &c.interner, inferred) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.EmitError,
+        };
+    }
+
+    fn appendProgramGlobalDeclareVarDiagnostics(self: *Program, options: ts_driver.CompileOptions, globals: *const BoundGlobals) ProgramError!void {
+        var display_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer display_arena.deinit();
+        const library_files = try self.libraryFiles();
+        defer library_files.deinit(self.gpa);
+        // The bound index supplies actual global declarations, including script
+        // sources and global augmentations. No line-prefix parser or constructor
+        // filename can substitute for the declarations the Program admitted.
+        for (globals.entries.keys(), globals.entries.values()) |key, owners| {
+            if (key.space != .value) continue;
+            var prior_declaration: ?GlobalVarDeclaration = null;
+            for ([_]bool{ true, false }) |library_pass| {
+                for (owners.items) |owner| {
+                    const f = owner.file;
+                    if (!library_files.reachable[f.id] or library_files.libraries[f.id] != library_pass) continue;
+                    const c = f.compilation orelse continue;
+                    for (owner.symbol.decls.items) |node| {
+                        if (c.hir.kindOf(node) != .var_decl) continue;
+                        const variable = hir_mod_ns.varDeclOf(&c.hir, node);
+                        if (c.hir.kindOf(variable.name) != .identifier or
+                            hir_mod_ns.identifierOf(&c.hir, variable.name).name != key.name) continue;
+                        const current: GlobalVarDeclaration = .{ .file = f, .node = node };
+                        const prior = prior_declaration orelse {
+                            prior_declaration = current;
+                            continue;
+                        };
+                        const identical = try self.globalVariableTypesIdentical(prior, f, node) orelse blk: {
+                            const prior_text = try globalVariableTypeText(display_arena.allocator(), prior);
+                            const current_text = try globalVariableTypeText(display_arena.allocator(), current);
+                            break :blk std.mem.eql(u8, prior_text, current_text);
+                        };
+                        if (identical) continue;
+                        if (self.skipDeclarationDiagnostics(f, options)) continue;
+                        const span = c.hir.spanOf(variable.name);
+                        if (diagnosticExistsAt(c, 2403, span.start)) continue;
+                        const name = c.interner.get(key.name);
+                        const prior_text = try globalVariableTypeText(display_arena.allocator(), prior);
+                        const current_text = try globalVariableTypeText(display_arena.allocator(), current);
+                        const message = try std.fmt.allocPrint(
+                            self.gpa,
+                            "Subsequent variable declarations must have the same type.  Variable '{s}' must be of type '{s}', but here has type '{s}'.",
+                            .{ name, prior_text, current_text },
+                        );
+                        errdefer self.gpa.free(message);
+                        try c.diagnostics.append(self.gpa, .{
+                            .phase = .bind,
+                            .pos = span.start,
+                            .line = 0,
+                            .span_len = span.end - span.start,
+                            .code = 2403,
+                            .message = message,
+                        });
+                        c.has_errors = true;
+                    }
                 }
-                const prior = gop.value_ptr.*;
-                if (std.mem.eql(u8, prior.type_text, decl.type_text)) continue;
-                if (self.skipDeclarationDiagnostics(f, options)) continue;
-                if (diagnosticExistsAt(c, 2403, @intCast(offset + leading + decl.name_start))) continue;
-                const msg = try std.fmt.allocPrint(
-                    self.gpa,
-                    "Subsequent variable declarations must have the same type.  Variable '{s}' must be of type '{s}', but here has type '{s}'.",
-                    .{ decl.name, prior.type_text, decl.type_text },
-                );
-                try c.diagnostics.append(self.gpa, .{
-                    .phase = .bind,
-                    .pos = @intCast(offset + leading + decl.name_start),
-                    .line = 0,
-                    .span_len = @intCast(decl.name.len),
-                    .code = 2403,
-                    .message = msg,
-                });
-                c.has_errors = true;
             }
         }
     }
@@ -6628,41 +7301,6 @@ pub const Program = struct {
             return err;
         };
         compilation.has_errors = true;
-    }
-
-    const ParsedDeclareVar = struct {
-        name: []const u8,
-        name_start: usize,
-        type_text: []const u8,
-    };
-
-    fn parseDeclareVarLine(line: []const u8) ?ParsedDeclareVar {
-        const prefix = "declare var";
-        if (!std.mem.startsWith(u8, line, prefix)) return null;
-        var i: usize = prefix.len;
-        if (i >= line.len or (line[i] != ' ' and line[i] != '\t')) return null;
-        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
-        if (i >= line.len or !isIdentifierStart(line[i])) return null;
-        const name_start = i;
-        i += 1;
-        while (i < line.len and isIdentifierContinue(line[i])) : (i += 1) {}
-        const name = line[name_start..i];
-        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
-        if (i >= line.len or line[i] != ':') return .{
-            .name = name,
-            .name_start = name_start,
-            .type_text = "any",
-        };
-        i += 1;
-        const type_start_raw = i;
-        const semi = std.mem.indexOfScalarPos(u8, line, i, ';') orelse line.len;
-        const type_text = std.mem.trim(u8, line[type_start_raw..semi], " \t\r");
-        if (type_text.len == 0) return null;
-        return .{
-            .name = name,
-            .name_start = name_start,
-            .type_text = type_text,
-        };
     }
 
     fn diagnosticExistsAt(c: *const ts_driver.Compilation, code: u32, pos: u32) bool {
@@ -15341,9 +15979,11 @@ test "Program: source markers preserve collection metadata" {
     }
     try p.prepareNameStore();
     try p.prepareFiles(.{ .bind_only = true, .continue_on_error = true, .no_emit = true });
-    const before_roots = try p.collectAmbientGlobalNamespaceRoots();
+    var globals = try p.collectBoundGlobals();
+    defer globals.deinit(T.allocator);
+    const before_roots = try p.collectAmbientGlobalNamespaceRoots(&globals);
     defer Program.freeStringSlice(T.allocator, before_roots);
-    const before_expandos = try p.collectScriptObjectExpandos();
+    const before_expandos = try p.collectScriptObjectExpandos(before_roots);
     defer T.allocator.free(before_expandos);
     const before_augmentations = try p.collectRelativeModuleInterfaceAugmentations();
     defer T.allocator.free(before_augmentations);
@@ -15372,9 +16012,9 @@ test "Program: source markers preserve collection metadata" {
             .owned => try T.expect(false),
         }
     }
-    const after_roots = try p.collectAmbientGlobalNamespaceRoots();
+    const after_roots = try p.collectAmbientGlobalNamespaceRoots(&globals);
     defer Program.freeStringSlice(T.allocator, after_roots);
-    const after_expandos = try p.collectScriptObjectExpandos();
+    const after_expandos = try p.collectScriptObjectExpandos(after_roots);
     defer T.allocator.free(after_expandos);
     const after_augmentations = try p.collectRelativeModuleInterfaceAugmentations();
     defer T.allocator.free(after_augmentations);
@@ -15387,7 +16027,20 @@ test "Program: source markers preserve collection metadata" {
     try T.expectEqualDeep(before_roots, after_roots);
     try T.expectEqualDeep(before_expandos, after_expandos);
     try T.expectEqualDeep(before_augmentations, after_augmentations);
-    try T.expectEqualDeep(before_classes, after_classes);
+    try T.expectEqual(before_classes.len, after_classes.len);
+    for (before_classes, after_classes) |before, after| {
+        var before_metadata = before;
+        var after_metadata = after;
+        before_metadata.schema = null;
+        after_metadata.schema = null;
+        try T.expectEqualDeep(before_metadata, after_metadata);
+        try T.expectEqual(before.schema != null, after.schema != null);
+        if (before.schema) |schema| {
+            // Declaration graphs are collection metadata. Arena allocation
+            // layout and shared storage accounting belong to their owners.
+            try T.expectEqualDeep(schema.declaration, after.schema.?.declaration);
+        }
+    }
     try T.expectEqualDeep(before_interfaces, after_interfaces);
     try T.expectEqualDeep(before_commonjs, after_commonjs);
 }
@@ -15406,10 +16059,16 @@ test "Program: source markers reset on updates and exclude redirects" {
     p.prepareSourceMarkers();
     try T.expect(p.fileById(canonical).source_markers != null);
     try T.expect(p.fileById(redirected).source_markers == null);
-    const roots = try p.collectAmbientGlobalNamespaceRoots();
-    defer Program.freeStringSlice(T.allocator, roots);
-    try T.expectEqual(@as(usize, 1), roots.len);
-    try T.expectEqualStrings("Real", roots[0]);
+    try p.prepareNameStore();
+    try p.prepareFiles(.{ .bind_only = true, .no_emit = true });
+    {
+        var globals = try p.collectBoundGlobals();
+        defer globals.deinit(T.allocator);
+        const roots = try p.collectAmbientGlobalNamespaceRoots(&globals);
+        defer Program.freeStringSlice(T.allocator, roots);
+        try T.expectEqual(@as(usize, 1), roots.len);
+        try T.expectEqualStrings("Real", roots[0]);
+    }
     _ = try p.updateSource("/canonical.ts", "export class Next {}");
     const file = p.fileById(canonical);
     try T.expect(file.source_markers == null);
@@ -19300,14 +19959,18 @@ test "Program: a failed imported declaration lowering keeps completed class proj
     try T.expectEqual(@as(usize, 0), compilation.diagnostics.items.len);
 }
 
-test "Program: returned imported callable interfaces retain callback read contracts" {
+fn expectReturnedImportedCallableReadContracts(source_utilities: bool, mode: usize) !void {
     var vfs = ts_resolver.VirtualFs.init(T.allocator);
     defer vfs.deinit();
+    if (source_utilities) try vfs.addFile("/proj/utilities.d.ts", configured_library_utilities);
     var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
     defer resolver.deinit();
-    var checker_resolver = NamespaceImportTestResolver{ .resolver = &resolver };
+    var checker_resolver = SourceExportResolver{ .resolver = &resolver, .arena = std.heap.ArenaAllocator.init(T.allocator) };
+    defer checker_resolver.arena.deinit();
     var p = Program.init(T.allocator, &resolver);
     defer p.deinit();
+    checker_resolver.program = &p;
+    if (source_utilities) _ = try p.add("/proj/utilities.d.ts", configured_library_utilities);
 
     const owner =
         \\export interface IssueBase { readonly code?: string; readonly path: PropertyKey[]; readonly message: string; }
@@ -19342,27 +20005,69 @@ test "Program: returned imported callable interfaces retain callback read contra
     _ = try p.add("/proj/owner.ts", owner);
     const consumer_id = try p.add("/proj/consumer.ts", consumer);
 
-    try p.compileAll(.{
+    const options: ts_driver.CompileOptions = .{
         .no_emit = true,
+        .no_lib = source_utilities,
         .strict_flags = .{ .no_implicit_any = true, .strict_null_checks = true },
-        .external_resolver = .{ .ptr = &checker_resolver, .vtable = &NamespaceImportTestResolver.vtable },
-    });
+        .external_resolver = .{ .ptr = &checker_resolver, .vtable = &SourceExportResolver.vtable },
+    };
+    switch (mode) {
+        0 => try p.compileAll(options),
+        1 => try p.compileAllParallel(options, 2),
+        else => {
+            const Callback = struct {
+                fn receive(count: *usize, path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                    _ = path;
+                    count.* += diagnostics.len;
+                }
+            };
+            var count: usize = 0;
+            try p.compileAllStreaming(options, &count, Callback.receive);
+            try T.expectEqual(@as(usize, 2), count);
+        },
+    }
     const compilation = p.fileById(consumer_id).compilation.?;
     try expectCompilationLacksDiagnosticCode(compilation, 7006);
     try expectCompilationLacksDiagnosticCode(compilation, 2339);
     try T.expectEqual(@as(usize, 2), compilation.diagnostics.items.len);
     try T.expectEqual(@as(u32, 2322), compilation.diagnostics.items[0].code);
     try T.expectEqual(@as(u32, 2322), compilation.diagnostics.items[1].code);
+    if (source_utilities) {
+        for (p.files.items) |file| if (file.id != consumer_id) try T.expectEqual(@as(usize, 0), file.compilation.?.diagnostics.items.len);
+        try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, consumer, "issue.missing").?)), compilation.diagnostics.items[0].pos);
+        try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, consumer, "42;").?)), compilation.diagnostics.items[1].pos);
+    }
 }
 
-test "Program: returned imported homomorphic union callbacks retain exact members" {
+test "Program: returned imported callable interfaces retain callback read contracts" {
+    try expectReturnedImportedCallableReadContracts(false, 0);
+}
+
+test "Program: source-owned utility declarations retain returned callback read contracts" {
+    for (0..3) |mode| try expectReturnedImportedCallableReadContracts(true, mode);
+}
+
+fn expectReturnedImportedHomomorphicReadContracts(source_utilities: bool, mode: usize) !void {
     var vfs = ts_resolver.VirtualFs.init(T.allocator);
     defer vfs.deinit();
     var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
     defer resolver.deinit();
-    var checker_resolver = NamespaceImportTestResolver{ .resolver = &resolver };
+    const globals = configured_library_utilities ++
+        \\
+        \\interface Array<T> {
+        \\  length: number;
+        \\  map<U>(callback: (value: T, index: number, array: T[]) => U): U[];
+        \\  join(separator?: string): string;
+        \\}
+        \\declare var Array: { isArray(value: any): value is any[] };
+    ;
+    if (source_utilities) try vfs.addFile("/proj/globals.d.ts", globals);
+    var checker_resolver = SourceExportResolver{ .resolver = &resolver, .arena = std.heap.ArenaAllocator.init(T.allocator) };
+    defer checker_resolver.arena.deinit();
     var p = Program.init(T.allocator, &resolver);
     defer p.deinit();
+    checker_resolver.program = &p;
+    if (source_utilities) _ = try p.add("/proj/globals.d.ts", globals);
 
     const utilities =
         \\export type Primitive = string | number | symbol | bigint | boolean | null | undefined;
@@ -19406,17 +20111,45 @@ test "Program: returned imported homomorphic union callbacks retain exact member
     _ = try p.add("/proj/owner.ts", owner);
     const consumer_id = try p.add("/proj/consumer.ts", consumer);
 
-    try p.compileAll(.{
+    const options: ts_driver.CompileOptions = .{
         .no_emit = true,
+        .no_lib = source_utilities,
         .strict_flags = .{ .no_implicit_any = true, .strict_null_checks = true },
-        .external_resolver = .{ .ptr = &checker_resolver, .vtable = &NamespaceImportTestResolver.vtable },
-    });
+        .external_resolver = .{ .ptr = &checker_resolver, .vtable = &SourceExportResolver.vtable },
+    };
+    switch (mode) {
+        0 => try p.compileAll(options),
+        1 => try p.compileAllParallel(options, 2),
+        else => {
+            const Callback = struct {
+                fn receive(count: *usize, path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                    _ = path;
+                    count.* += diagnostics.len;
+                }
+            };
+            var count: usize = 0;
+            try p.compileAllStreaming(options, &count, Callback.receive);
+            try T.expectEqual(@as(usize, 1), count);
+        },
+    }
     const compilation = p.fileById(consumer_id).compilation.?;
     try expectCompilationLacksDiagnosticCode(compilation, 7006);
     try expectCompilationLacksDiagnosticCode(compilation, 2339);
     try expectCompilationLacksDiagnosticCode(compilation, 2344);
     try T.expectEqual(@as(usize, 1), compilation.diagnostics.items.len);
     try T.expectEqual(@as(u32, 2322), compilation.diagnostics.items[0].code);
+    if (source_utilities) {
+        for (p.files.items) |file| if (file.id != consumer_id) try T.expectEqual(@as(usize, 0), file.compilation.?.diagnostics.items.len);
+        try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, consumer, "wrong: never").?)), compilation.diagnostics.items[0].pos);
+    }
+}
+
+test "Program: returned imported homomorphic union callbacks retain exact members" {
+    try expectReturnedImportedHomomorphicReadContracts(false, 0);
+}
+
+test "Program: source-owned homomorphic callbacks retain one nested body diagnostic" {
+    for (0..3) |mode| try expectReturnedImportedHomomorphicReadContracts(true, mode);
 }
 
 test "Program: imported MaybeAsync return narrows after terminating Promise guard" {
@@ -19919,6 +20652,9 @@ test "Program: mapped prototype conditionals preserve optional generic and rest 
     try expectCompilationLacksDiagnosticCode(compilation, 2304);
     try expectCompilationLacksDiagnosticCode(compilation, 2493);
     try expectCompilationLacksDiagnosticCode(compilation, 2532);
+    if (compilation.diagnostics.items.len != 6) {
+        for (compilation.diagnostics.items) |diagnostic| std.debug.print("prototype conditional witness: TS{d}: {s}\n", .{ diagnostic.code, diagnostic.message });
+    }
     try T.expectEqual(@as(usize, 6), compilation.diagnostics.items.len);
     var assignability_diagnostics: usize = 0;
     for (compilation.diagnostics.items) |diagnostic| {
@@ -21796,7 +22532,7 @@ test "Program: qualified JSDoc typedef metadata stays separate from value expand
         \\myTypes.Value = class {};
     );
 
-    const expandos = try p.collectScriptObjectExpandos();
+    const expandos = try p.collectScriptObjectExpandos(&.{});
     defer T.allocator.free(expandos);
     try T.expectEqual(@as(usize, 3), expandos.len);
     for (expandos) |expando| {
@@ -24563,9 +25299,14 @@ test "Program: declaration UMD globals reach script and module consumers" {
     for (script.diagnostics.items) |diagnostic| {
         try T.expect(diagnostic.code != 2304);
         try T.expect(diagnostic.code != 2503);
-        if (diagnostic.code == 2454) script_used_before_assignment += 1;
+        if (diagnostic.code == 2454) {
+            script_used_before_assignment += 1;
+            // Strictness defaults on in TypeScript 7. The local `x` is
+            // uninitialized, while the UMD namespace itself remains usable.
+            try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, script.source, "x.n").?)), diagnostic.pos);
+        }
     }
-    try T.expectEqual(@as(usize, 0), script_used_before_assignment);
+    try T.expectEqual(@as(usize, 1), script_used_before_assignment);
 
     const module = program.fileById(module_id).compilation orelse return error.TestExpectedEqual;
     var module_umd_diagnostics: usize = 0;
@@ -27116,5 +27857,804 @@ test "program: config graph retains file spec declaring sources across rebasing"
         try T.expectEqualStrings("/repo/base/base.json", origin.file_path);
         try T.expectEqualStrings(base_source, origin.source);
         try T.expectEqualStrings("\"src/\\u0066oo.ts\"", origin.source[origin.span.start..origin.span.end]);
+    }
+}
+
+test "Program: public installed libraries merge ambient namespace types inside later declarations" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const first = try p.add("/first.d.ts", "declare namespace Tools { interface Options { numeric?: boolean; } interface Formatter { format(value: string): string; } }");
+    const second = try p.add("/second.d.ts", "declare namespace Tools { type Locales = string | readonly string[]; function create(options?: Options): Formatter; }");
+    const third = try p.add("/third.d.ts", "interface Value { compare(locales?: Tools.Locales, options?: Tools.Options): number; }");
+    const app = try p.add("/main.ts", "const formatter = Tools.create({numeric:true}); const good: string = formatter.format('ok'); const bad: number = formatter.format('ok'); Tools.create({numeric:'bad'});");
+    try p.compileAll(.{ .strict = true, .no_emit = true });
+    for ([_]FileId{ first, second, third }) |id| {
+        try T.expectEqual(@as(usize, 0), p.fileById(id).compilation.?.diagnostics.items.len);
+    }
+    const c = p.fileById(app).compilation.?;
+    try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+    try T.expectEqual(@as(u32, 2322), c.diagnostics.items[0].code);
+    try T.expectEqual(@as(u32, 2322), c.diagnostics.items[1].code);
+}
+
+test "Program: public installed libraries resolve unqualified namespace signature dependencies in either admission order" {
+    for ([_]bool{ false, true }) |later_first| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        const first_source = "declare namespace Tools { interface Options { numeric?: boolean; } interface Formatter { format(value: string): string; } }";
+        const later_source = "declare namespace Tools { interface Factory { create(options?: Options): Formatter; } var factory: Factory; }";
+        const first = try p.add(if (later_first) "/later.d.ts" else "/first.d.ts", if (later_first) later_source else first_source);
+        const second = try p.add(if (later_first) "/first.d.ts" else "/later.d.ts", if (later_first) first_source else later_source);
+        const app = try p.add("/main.ts", "const good: string = Tools.factory.create({numeric:true}).format('ok'); const bad: number = Tools.factory.create({numeric:true}).format('ok'); Tools.factory.create({numeric:'bad'});");
+        try p.compileAll(.{ .strict = true, .no_emit = true });
+        for ([_]FileId{ first, second }) |id| {
+            try T.expectEqual(@as(usize, 0), p.fileById(id).compilation.?.diagnostics.items.len);
+        }
+        const c = p.fileById(app).compilation.?;
+        try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+        for (c.diagnostics.items) |diagnostic| try T.expectEqual(@as(u32, 2322), diagnostic.code);
+    }
+}
+
+test "Program: namespace root hints clean up allocation failures" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var fs = ts_resolver.VirtualFs.init(allocator);
+            defer fs.deinit();
+            var resolver = ts_resolver.Resolver.init(allocator, fs.fs(), .{});
+            defer resolver.deinit();
+            var p = Program.init(allocator, &resolver);
+            defer p.deinit();
+            _ = try p.add("/declarations.d.ts", "declare namespace Alpha {} declare namespace Beta {}");
+            try p.prepareNameStore();
+            try p.prepareFiles(.{ .bind_only = true, .no_emit = true });
+            var globals = try p.collectBoundGlobals();
+            defer globals.deinit(allocator);
+            const roots = try p.collectAmbientGlobalNamespaceRoots(&globals);
+            defer Program.freeStringSlice(allocator, roots);
+            try T.expectEqual(@as(usize, 2), roots.len);
+            var alpha = false;
+            var beta = false;
+            for (roots) |root| {
+                alpha = alpha or std.mem.eql(u8, root, "Alpha");
+                beta = beta or std.mem.eql(u8, root, "Beta");
+            }
+            try T.expect(alpha and beta);
+        }
+    };
+    try T.checkAllAllocationFailures(T.allocator, Check.run, .{});
+}
+
+test "Program: namespace root hints require bound global ownership" {
+    for ([_][]const u8{
+        "// namespace Ghost {}",
+        "const text = \"namespace Ghost {}\";",
+        "declare namespace Outer { namespace Ghost { interface Value { flag: boolean; } } }",
+        "declare module \"pkg\" { namespace Ghost { interface Value { flag: boolean; } } }",
+        "export {}; namespace Ghost { export interface Value { flag: boolean; } }",
+    }) |source| {
+        for (0..3) |mode| {
+            var fs = ts_resolver.VirtualFs.init(T.allocator);
+            defer fs.deinit();
+            var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+            defer resolver.deinit();
+            var p = Program.init(T.allocator, &resolver);
+            defer p.deinit();
+            _ = try p.add("/globals.d.ts", configured_library_globals);
+            const declaration = try p.add("/declaration.ts", source);
+            const entry = try p.add("/entry.ts", "let value: Ghost.Value;");
+            const options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true };
+            switch (mode) {
+                0 => try p.compileAll(options),
+                1 => try p.compileAllParallel(options, 2),
+                else => {
+                    const Callback = struct {
+                        fn receive(count: *usize, path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                            _ = path;
+                            count.* += diagnostics.len;
+                        }
+                    };
+                    var count: usize = 0;
+                    try p.compileAllStreaming(options, &count, Callback.receive);
+                    try T.expectEqual(@as(usize, 1), count);
+                },
+            }
+            try T.expectEqual(@as(usize, 0), p.fileById(declaration).compilation.?.diagnostics.items.len);
+            const c = p.fileById(entry).compilation.?;
+            try T.expectEqual(@as(usize, 1), c.diagnostics.items.len);
+            try T.expectEqual(@as(u32, 2503), c.diagnostics.items[0].code);
+        }
+    }
+}
+
+test "Program: namespace root hints retain global augmentation and dotted roots" {
+    const Fixture = struct { declaration: []const u8, entry: []const u8 };
+    for ([_]Fixture{
+        .{ .declaration = "export {}; declare global { namespace Real { interface Value { flag: boolean; } } }", .entry = "let value: Real.Value = {flag:true};" },
+        .{ .declaration = "declare namespace Real.Inner { interface Value { flag: boolean; } }", .entry = "let value: Real.Inner.Value = {flag:true};" },
+    }) |fixture| {
+        for (0..3) |mode| {
+            var fs = ts_resolver.VirtualFs.init(T.allocator);
+            defer fs.deinit();
+            var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+            defer resolver.deinit();
+            var p = Program.init(T.allocator, &resolver);
+            defer p.deinit();
+            _ = try p.add("/globals.d.ts", configured_library_globals);
+            _ = try p.add("/declaration.ts", fixture.declaration);
+            _ = try p.add("/entry.ts", fixture.entry);
+            const options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true };
+            switch (mode) {
+                0 => try p.compileAll(options),
+                1 => try p.compileAllParallel(options, 2),
+                else => {
+                    const Callback = struct {
+                        fn receive(count: *usize, path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                            _ = path;
+                            count.* += diagnostics.len;
+                        }
+                    };
+                    var count: usize = 0;
+                    try p.compileAllStreaming(options, &count, Callback.receive);
+                    try T.expectEqual(@as(usize, 0), count);
+                },
+            }
+            for (p.files.items) |file| try T.expectEqual(@as(usize, 0), file.compilation.?.diagnostics.items.len);
+        }
+    }
+}
+
+fn expectGlobalNamespaceDeclarationTypes(cyclic: bool, augmented: bool) !void {
+    const base = if (cyclic)
+        "interface Box { extra: Extra }\n"
+    else
+        "interface Box {}\n";
+    const namespace = if (augmented)
+        "namespace Tools { interface Options { numeric?: boolean } interface Formatter { format(value: string): string } }"
+    else
+        "declare namespace Tools { interface Options { numeric?: boolean } interface Formatter { format(value: string): string } }";
+    const later = "interface Extra { active: boolean }\ndeclare namespace Tools { interface Factory { create(options?: Options): Formatter } var factory: Factory }";
+    const entry = "const good: string = Tools.factory.create({ numeric: true }).format('ok');\nconst bad: number = Tools.factory.create({ numeric: true }).format('ok');";
+    const first = try std.fmt.allocPrint(T.allocator, "{s}{s}{s}{s}", .{ if (augmented) "export {}; declare global {" else "", base, namespace, if (augmented) "}" else "" });
+    const base_path: []const u8 = if (augmented) "/base.ts" else "/base.d.ts";
+    defer T.allocator.free(first);
+    try expectNamespaceDeclarationQueryFixture(first, base_path, later, entry);
+}
+
+fn expectNamespaceDeclarationQueryFixture(first: []const u8, base_path: []const u8, later: []const u8, entry: []const u8) !void {
+    try expectDeclarationQueryFixture(&.{
+        .{ .path = base_path, .source = first },
+        .{ .path = "/later.d.ts", .source = later },
+    }, entry);
+}
+
+const DeclarationQuerySource = struct { path: []const u8, source: []const u8 };
+
+fn expectDeclarationQueryFixture(inputs: []const DeclarationQuerySource, entry: []const u8) !void {
+    try expectDeclarationQueryFixtureDiagnostic(inputs, entry, .{ .code = 2322, .anchor = "bad: number" });
+}
+
+const DeclarationQueryDiagnostic = struct { code: u32, anchor: []const u8 };
+
+fn expectDeclarationQueryFixtureDiagnostic(inputs: []const DeclarationQuerySource, entry: []const u8, expected: DeclarationQueryDiagnostic) !void {
+    const late_source = try std.mem.concat(T.allocator, u8, &.{ "export {};", entry });
+    defer T.allocator.free(late_source);
+    for ([_]bool{ false, true }) |reverse| {
+        for (0..3) |mode| {
+            var fs = ts_resolver.VirtualFs.init(T.allocator);
+            defer fs.deinit();
+            var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+            defer resolver.deinit();
+            var checker_resolver = SourceExportResolver{ .resolver = &resolver, .arena = std.heap.ArenaAllocator.init(T.allocator) };
+            defer checker_resolver.arena.deinit();
+            var p = Program.init(T.allocator, &resolver);
+            defer p.deinit();
+            checker_resolver.program = &p;
+            _ = try p.add("/globals.d.ts", configured_library_globals);
+            for (0..inputs.len) |index| {
+                const input = inputs[if (reverse) inputs.len - index - 1 else index];
+                try fs.addFile(input.path, input.source);
+                _ = try p.add(input.path, input.source);
+            }
+            const app = try p.add("/entry.ts", entry);
+            const options: ts_driver.CompileOptions = .{
+                .strict = true,
+                .no_emit = true,
+                .no_lib = true,
+                .external_resolver = .{ .ptr = &checker_resolver, .vtable = &SourceExportResolver.vtable },
+            };
+            switch (mode) {
+                0 => try p.compileAll(options),
+                1 => try p.compileAllParallel(options, 2),
+                else => {
+                    const Callback = struct {
+                        fn receive(count: *usize, path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                            _ = path;
+                            count.* += diagnostics.len;
+                        }
+                    };
+                    var count: usize = 0;
+                    try p.compileAllStreaming(options, &count, Callback.receive);
+                    try T.expectEqual(@as(usize, 1), count);
+                },
+            }
+            for (p.files.items) |file| {
+                const diagnostics = file.compilation.?.diagnostics.items;
+                if (file.id != app) {
+                    if (diagnostics.len != 0) for (diagnostics) |diagnostic|
+                        std.debug.print("namespace declaration reverse={any} mode={d} {s} TS{d}: {s}\n", .{ reverse, mode, file.path, diagnostic.code, diagnostic.message });
+                    try T.expectEqual(@as(usize, 0), diagnostics.len);
+                } else {
+                    if (diagnostics.len != 1) for (diagnostics) |diagnostic|
+                        std.debug.print("namespace query consumer reverse={any} mode={d} TS{d}: {s}\n", .{ reverse, mode, diagnostic.code, diagnostic.message });
+                    try T.expectEqual(@as(usize, 1), diagnostics.len);
+                    try T.expectEqual(expected.code, diagnostics[0].code);
+                    try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, entry, expected.anchor).?)), diagnostics[0].pos);
+                }
+            }
+            // The first declaration graph is gone here. A later consumer
+            // imports the already checked owners and their retained metadata.
+            const late = try p.add("/late.ts", late_source);
+            try p.compileAll(options);
+            const retained = p.fileById(late).compilation.?.diagnostics.items;
+            try T.expectEqual(@as(usize, 1), retained.len);
+            try T.expectEqual(expected.code, retained[0].code);
+        }
+    }
+}
+
+test "Program: cyclic global namespace declaration dependencies retain concrete types" {
+    try expectGlobalNamespaceDeclarationTypes(true, false);
+}
+
+test "Program: cyclic global namespace declaration no-cycle control retains concrete types" {
+    try expectGlobalNamespaceDeclarationTypes(false, false);
+}
+
+test "Program: object argument diagnostic selection follows source-owned array declarations" {
+    const Fixture = struct {
+        arrays: []const u8,
+        shadow: []const u8 = "",
+        optional: bool = true,
+        code: u32,
+    };
+    const indexed_array = "interface Array<T> { readonly length: number; [index: number]: T; }";
+    const indexed_readonly = "interface ReadonlyArray<T> { readonly length: number; readonly [index: number]: T; }";
+    for ([_]Fixture{
+        .{ .arrays = "", .code = 2345 },
+        .{ .arrays = indexed_array, .code = 2322 },
+        .{ .arrays = indexed_array ++ "interface ReadonlyArray<T> {}", .code = 2345 },
+        .{ .arrays = indexed_readonly, .code = 2322 },
+        .{ .arrays = "", .optional = false, .code = 2322 },
+        .{ .arrays = indexed_array, .shadow = "interface Array<T> {}", .code = 2322 },
+    }) |fixture| {
+        const first = try std.fmt.allocPrint(T.allocator, "{s} interface Box {{ extra: Extra }} declare namespace Tools {{ {s} interface Options {{ numeric?: boolean }} }}", .{ fixture.arrays, fixture.shadow });
+        defer T.allocator.free(first);
+        const later = try std.fmt.allocPrint(T.allocator, "interface Extra {{ active: boolean }} declare namespace Tools {{ interface Factory {{ create(options{s}: Options): void }} var factory: Factory }}", .{if (fixture.optional) "?" else ""});
+        defer T.allocator.free(later);
+        try expectDeclarationQueryFixtureDiagnostic(&.{
+            .{ .path = "/base.d.ts", .source = first },
+            .{ .path = "/later.d.ts", .source = later },
+        }, "Tools.factory.create({ numeric: true });\nTools.factory.create({ numeric: \"bad\" });", .{
+            .code = fixture.code,
+            .anchor = if (fixture.code == 2345) "{ numeric: \"bad\" }" else "numeric: \"bad\"",
+        });
+    }
+}
+
+test "Program: cyclic global namespace declaration queries retain inherited ambient visibility" {
+    try expectGlobalNamespaceDeclarationTypes(true, true);
+}
+
+test "Program: cyclic global namespace declaration queries retain merged generic recursive identities" {
+    try expectNamespaceDeclarationQueryFixture(
+        "interface Box { extra: Extra } declare namespace Tools { interface Options<T> { value: T; next?: Options<T> } }",
+        "/base.d.ts",
+        "interface Extra { active: boolean } declare namespace Tools { interface Options<T> { enabled?: boolean } interface Factory { create<T>(options: Options<T>): T } var factory: Factory }",
+        "const good: string = Tools.factory.create({ value: 'ok', enabled: true }); const bad: number = Tools.factory.create({ value: 'ok', enabled: true });",
+    );
+}
+
+test "Program: cyclic global namespace declaration graph cleans up allocation failures" {
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const base = try p.add("/base.d.ts", "interface Box { extra: Extra } declare namespace Tools { interface Options { numeric?: boolean } interface Formatter { format(value: string): string } }");
+    const later = try p.add("/later.d.ts", "interface Extra { active: boolean } declare namespace Tools { interface Factory { create(options?: Options): Formatter } var factory: Factory }");
+    try p.compileAll(.{ .bind_only = true, .no_lib = true, .no_emit = true });
+    const sources = [_]declaration_graph.Source{
+        .{ .path = p.fileById(base).path, .compilation = p.fileById(base).compilation.? },
+        .{ .path = p.fileById(later).path, .compilation = p.fileById(later).compilation.? },
+    };
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, r: *ts_resolver.Resolver, inputs: []const declaration_graph.Source) !void {
+            var graph = try declaration_graph.collectGlobals(allocator, r, inputs);
+            defer graph.deinit();
+            var factory = false;
+            for (graph.global_type_declarations) |entry| {
+                if (std.mem.eql(u8, entry.qualified_name, "Tools.Factory")) {
+                    factory = true;
+                    try T.expect(try ts_driver.ProgramClassSchema.Schema.declarationSupported(entry.declaration, allocator));
+                }
+            }
+            try T.expect(factory);
+        }
+    };
+    try T.checkAllAllocationFailures(T.allocator, Check.run, .{ &resolver, &sources });
+    for (sources) |source| {
+        try T.expectEqual(.bound, source.compilation.check_state);
+        try T.expect(!source.compilation.checked_types_ready);
+    }
+}
+
+test "Program: cyclic global namespace declaration dependencies retain ordinary global field types" {
+    try expectNamespaceDeclarationQueryFixture(
+        "interface Box { extra: Extra } declare namespace Tools { interface Options { numeric?: boolean } interface Formatter { format(value: string): string } }",
+        "/base.d.ts",
+        "interface Extra { active: boolean } declare namespace Tools { interface Factory { create(options?: Options): Formatter } var factory: Factory }",
+        "declare const box: Box; const good: boolean = box.extra.active; const bad: number = box.extra.active;",
+    );
+}
+
+test "Program: cyclic global namespace declaration queries retain method type parameter shadows" {
+    try expectNamespaceDeclarationQueryFixture(
+        "interface Box { extra: Extra } declare namespace Tools { interface Options { numeric?: boolean } }",
+        "/base.d.ts",
+        "interface Extra { active: boolean } declare namespace Tools { interface Factory { create<Options>(value: Options): Options } var factory: Factory }",
+        "const good: string = Tools.factory.create('ok'); const bad: number = Tools.factory.create('ok');",
+    );
+}
+
+test "Program: cyclic global namespace declaration queries retain imported generic constraints" {
+    try expectNamespaceDeclarationQueryFixture(
+        "interface Box { extra: Extra } declare namespace Tools { interface Options { numeric?: boolean } }",
+        "/base.d.ts",
+        "interface Extra { active: boolean } declare namespace Tools { interface Factory { read<T extends Options>(): T } var factory: Factory }",
+        "const good: boolean | undefined = Tools.factory.read().numeric; const bad: number = Tools.factory.read().numeric;",
+    );
+}
+
+test "Program: cyclic global declaration queries retain complete merged interfaces" {
+    try expectDeclarationQueryFixture(&.{
+        .{ .path = "/first.d.ts", .source = "interface Merged { left: string; cycle: Cycle }" },
+        .{ .path = "/second.d.ts", .source = "interface Merged { right: number }" },
+        .{ .path = "/third.d.ts", .source = "interface Cycle { value: Merged }" },
+    }, "declare const c: Cycle; const good: string = c.value.left; const bad: number = c.value.left;");
+}
+
+test "Program: cyclic global namespace declaration queries prefer namespace generic over global" {
+    try expectNamespaceDeclarationQueryFixture(
+        "interface Box { extra: Extra } interface Options<T> { global: T } declare namespace Tools { interface Options<T> { local: T } }",
+        "/base.d.ts",
+        "interface Extra { active: boolean } declare namespace Tools { interface Factory { create<T>(options: Options<T>): T } var factory: Factory }",
+        "const good: string = Tools.factory.create({ local: 'ok' }); const bad: number = Tools.factory.create({ local: 'ok' });",
+    );
+}
+
+test "Program: cyclic global namespace declaration queries prefer foreign member over outer local global" {
+    try expectNamespaceDeclarationQueryFixture(
+        "interface Box { extra: Extra } declare namespace Tools { interface Options<T> { local: T } }",
+        "/base.d.ts",
+        "interface Extra { active: boolean } interface Options<T> { global: T } declare namespace Tools { interface Factory { create<T>(options: Options<T>): T } var factory: Factory }",
+        "const good: string = Tools.factory.create({ local: 'ok' }); const bad: number = Tools.factory.create({ local: 'ok' });",
+    );
+}
+
+test "Program: cyclic global namespace declaration queries preserve function local generic shadow" {
+    try expectDeclarationQueryFixture(&.{
+        .{ .path = "/base.d.ts", .source = "interface Box { extra: Extra } declare namespace Tools { interface Options<T> { foreign: T } }" },
+        .{ .path = "/later.ts", .source = "interface Extra { active: boolean } namespace Tools { export function make() { interface Options<T> { privateValue: T } const value: Options<string> = { privateValue: 'ok' }; return value.privateValue; } }" },
+    }, "const good: string = Tools.make(); const bad: number = Tools.make();");
+}
+
+test "Program: namespace declaration generic arguments retain substitution constraints and arity" {
+    const Fixture = struct { source: []const u8, code: u32 };
+    for ([_]Fixture{
+        .{ .source = "namespace N { export interface Box<T extends string> { value: T } const good: Box<string> = { value: 'ok' }; const bad: Box<string> = { value: 123 }; }", .code = 2322 },
+        .{ .source = "namespace N { export interface Box<T extends string> { value: T } export type Good = Box<string>; export type Bad = Box<number>; }", .code = 2344 },
+        .{ .source = "namespace N { export interface Box<T> { value: T } export type Bad = Box<string, string>; }", .code = 2314 },
+        .{ .source = "namespace N { export interface Box<T = string> { value: T } const good: Box = { value: 'ok' }; const bad: Box = { value: 123 }; }", .code = 2322 },
+        .{ .source = "namespace N { export interface Box<T> { value: T } export type Bad = Box; }", .code = 2314 },
+    }) |fixture| {
+        for (0..3) |mode| {
+            var fs = ts_resolver.VirtualFs.init(T.allocator);
+            defer fs.deinit();
+            var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+            defer resolver.deinit();
+            var p = Program.init(T.allocator, &resolver);
+            defer p.deinit();
+            _ = try p.add("/globals.d.ts", configured_library_globals);
+            const app = try p.add("/entry.ts", fixture.source);
+            const options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true };
+            switch (mode) {
+                0 => try p.compileAll(options),
+                1 => try p.compileAllParallel(options, 2),
+                else => {
+                    const Callback = struct {
+                        fn receive(count: *usize, path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                            _ = path;
+                            count.* += diagnostics.len;
+                        }
+                    };
+                    var count: usize = 0;
+                    try p.compileAllStreaming(options, &count, Callback.receive);
+                    try T.expectEqual(@as(usize, 1), count);
+                },
+            }
+            for (p.files.items) |file| {
+                const diagnostics = file.compilation.?.diagnostics.items;
+                if (file.id != app) {
+                    try T.expectEqual(@as(usize, 0), diagnostics.len);
+                    continue;
+                }
+                if (diagnostics.len != 1 or diagnostics[0].code != fixture.code) for (diagnostics) |diagnostic|
+                    std.debug.print("local namespace generic expected={d} mode={d} TS{d}: {s}\n", .{ fixture.code, mode, diagnostic.code, diagnostic.message });
+                try T.expectEqual(@as(usize, 1), diagnostics.len);
+                try T.expectEqual(fixture.code, diagnostics[0].code);
+            }
+        }
+    }
+}
+
+fn expectInheritedNestedMethodBinder(method: []const u8) !void {
+    const box = try std.fmt.allocPrint(T.allocator, "interface Box<T> {{ value: T; {s} }}", .{method});
+    defer T.allocator.free(box);
+    try expectDeclarationQueryFixture(&.{
+        .{ .path = "/box.d.ts", .source = box },
+        .{ .path = "/base.d.ts", .source = "interface Base<T> { next(): Box<T> }" },
+        .{ .path = "/own.d.ts", .source = "interface Derived<T> extends Base<T> { next(): Box<T> }" },
+    }, "declare const value: Derived<string>; const good: string = value.next().value; const bad: number = value.next().value;");
+}
+
+test "Program: inherited nested method binder retains constant-default control" {
+    try expectInheritedNestedMethodBinder("then<R = string>(callback: (value: T) => R): R");
+}
+
+test "Program: inherited nested method binder retains outer-dependent default" {
+    try expectInheritedNestedMethodBinder("then<R = T>(callback: (value: T) => R): R");
+}
+
+test "Program: inherited nested method binder retains nullish callback" {
+    try expectInheritedNestedMethodBinder("then<R = T>(callback?: ((value: T) => R) | null): R");
+}
+
+test "Program: inherited nested method binder retains recursive return" {
+    try expectInheritedNestedMethodBinder("then<R = T>(callback?: ((value: T) => R) | null): Box<R>");
+}
+
+test "Program: inherited nested method binder retains multiple recursive defaults" {
+    try expectInheritedNestedMethodBinder("then<R = T, S = never>(callback?: ((value: T) => R) | null, reject?: ((error: any) => S) | null): Box<R | S>");
+}
+
+test "Program: inherited nested method binder preserves callback return and constraint rejection" {
+    const normal = "then<R = T>(callback: (value: T) => R): R";
+    const constrained = "then<R extends string = string>(callback: (value: T) => R): R";
+    const Fixture = struct { base: []const u8, child: []const u8, code: ?u32 };
+    for ([_]Fixture{
+        .{ .base = normal, .child = "then<R = T>(callback: (value: T) => R): number", .code = 2430 },
+        .{ .base = normal, .child = "then<R = T>(callback: (value: number) => R): R", .code = 2430 },
+        .{ .base = normal, .child = constrained, .code = 2430 },
+        .{ .base = constrained, .child = normal, .code = null },
+    }) |fixture| {
+        const source = try std.fmt.allocPrint(
+            T.allocator,
+            "interface Box<T> {{ value: T; {s} }} interface OtherBox<T> {{ value: T; {s} }} " ++
+                "interface Base<T> {{ next(): Box<T> }} interface Derived<T> extends Base<T> {{ next(): OtherBox<T> }}",
+            .{ fixture.base, fixture.child },
+        );
+        defer T.allocator.free(source);
+        for (0..3) |mode| {
+            var fs = ts_resolver.VirtualFs.init(T.allocator);
+            defer fs.deinit();
+            var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+            defer resolver.deinit();
+            var p = Program.init(T.allocator, &resolver);
+            defer p.deinit();
+            _ = try p.add("/globals.d.ts", configured_library_globals);
+            const app = try p.add("/own.d.ts", source);
+            const options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true };
+            const expected: usize = if (fixture.code != null) 1 else 0;
+            switch (mode) {
+                0 => try p.compileAll(options),
+                1 => try p.compileAllParallel(options, 2),
+                else => {
+                    const Callback = struct {
+                        fn receive(count: *usize, path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                            _ = path;
+                            count.* += diagnostics.len;
+                        }
+                    };
+                    var count: usize = 0;
+                    try p.compileAllStreaming(options, &count, Callback.receive);
+                    try T.expectEqual(expected, count);
+                },
+            }
+            for (p.files.items) |file| {
+                const diagnostics = file.compilation.?.diagnostics.items;
+                try T.expectEqual(if (file.id == app) expected else 0, diagnostics.len);
+                if (file.id == app) if (fixture.code) |code| try T.expectEqual(code, diagnostics[0].code);
+            }
+        }
+    }
+}
+
+test "Program: generic signature assignments infer permuted binder roles" {
+    const Fixture = struct { result: []const u8, expected: usize };
+    for ([_]Fixture{
+        .{ .result = "B", .expected = 0 },
+        .{ .result = "A", .expected = 2 },
+    }) |fixture| {
+        const source = try std.fmt.allocPrint(T.allocator, "type F = <T,U>(x:T,y:U)=>T; type G = <A,B>(x:B,y:A)=>{s}; " ++
+            "declare const f:F; declare const g:G; const forward:G=f; const reverse:F=g;", .{fixture.result});
+        defer T.allocator.free(source);
+        for (0..3) |mode| {
+            var fs = ts_resolver.VirtualFs.init(T.allocator);
+            defer fs.deinit();
+            var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+            defer resolver.deinit();
+            var p = Program.init(T.allocator, &resolver);
+            defer p.deinit();
+            _ = try p.add("/globals.d.ts", configured_library_globals);
+            const app = try p.add("/entry.ts", source);
+            const options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true };
+            switch (mode) {
+                0 => try p.compileAll(options),
+                1 => try p.compileAllParallel(options, 2),
+                else => {
+                    const Callback = struct {
+                        fn receive(count: *usize, path: []const u8, diagnostics: []const ts_driver.Diagnostic) void {
+                            _ = path;
+                            count.* += diagnostics.len;
+                        }
+                    };
+                    var count: usize = 0;
+                    try p.compileAllStreaming(options, &count, Callback.receive);
+                    try T.expectEqual(fixture.expected, count);
+                },
+            }
+            for (p.files.items) |file| {
+                const diagnostics = file.compilation.?.diagnostics.items;
+                try T.expectEqual(if (file.id == app) fixture.expected else 0, diagnostics.len);
+                for (diagnostics) |diagnostic| try T.expectEqual(@as(u32, 2322), diagnostic.code);
+            }
+        }
+    }
+}
+
+test "Program: foreign source-owned Promise retains declared members" {
+    try expectDeclarationQueryFixture(&.{
+        .{ .path = "/promise.d.ts", .source = "interface Promise<T> { value: T; then<R = T>(callback: (value: T) => R): Promise<R> }" },
+        .{ .path = "/base.d.ts", .source = "interface Base<T> { next(): Promise<T> }" },
+        .{ .path = "/own.d.ts", .source = "interface Base<T> { custom?: boolean } interface Derived<T> extends Base<T> { next(): Promise<T> }" },
+    }, "declare const value: Derived<string>; const good: string = value.next().value; const custom: boolean | undefined = value.custom; const bad: number = value.next().value;");
+}
+
+test "Program: imported mapped types retain named properties and broad index signatures" {
+    const Fixture = struct { key_type: []const u8, access: []const u8 };
+    for ([_]Fixture{
+        .{ .key_type = "string", .access = "value.missing" },
+        .{ .key_type = "number", .access = "value[42]" },
+        .{ .key_type = "symbol", .access = "value[key]" },
+    }) |fixture| {
+        const provider = try std.fmt.allocPrint(T.allocator, "export type Copy<T> = {{ [P in keyof T]: T[P] | null }}; " ++
+            "export type Input = {{ code: string }} & {{ [key: {s}]: unknown }};", .{fixture.key_type});
+        defer T.allocator.free(provider);
+        const entry = try std.fmt.allocPrint(T.allocator, "import type {{ Copy, Input }} from './copy'; declare const value: Copy<Input>; declare const key: symbol; " ++
+            "const good: string | null = value.code; const bad: number = {s};", .{fixture.access});
+        defer T.allocator.free(entry);
+        try expectDeclarationQueryFixture(&.{.{ .path = "/copy.d.ts", .source = provider }}, entry);
+    }
+}
+
+test "Program: source-owned mapped index modifiers survive declaration and checked transfer" {
+    const Domain = struct { key: []const u8, access: []const u8 };
+    const Variant = enum { inherited_readonly, optional_values, required_partial };
+    for ([_]Domain{
+        .{ .key = "string", .access = "value.missing" },
+        .{ .key = "number", .access = "value[42]" },
+        .{ .key = "symbol", .access = "value[key]" },
+    }) |domain| {
+        for ([_]Variant{ .inherited_readonly, .optional_values, .required_partial }) |variant| {
+            const mapping = switch (variant) {
+                .inherited_readonly => "{ [P in keyof T]: T[P] | null }",
+                .optional_values => "{ [P in keyof T]?: T[P] }",
+                .required_partial => "Required<Partial<T>>",
+            };
+            const declaration = try std.fmt.allocPrint(T.allocator, "export type Input = {{ code: number; {s}[index: {s}]: number }}; export type Copy<T> = {s};", .{ if (variant == .inherited_readonly) "readonly " else "", domain.key, mapping });
+            defer T.allocator.free(declaration);
+            const ending = if (variant == .inherited_readonly)
+                try std.fmt.allocPrint(T.allocator, "{s} = 1;", .{domain.access})
+            else
+                try std.fmt.allocPrint(T.allocator, "const bad: number = {s};", .{domain.access});
+            defer T.allocator.free(ending);
+            const entry = try std.fmt.allocPrint(T.allocator, "import type {{ Copy, Input }} from './types'; declare const key: symbol; declare let value: Copy<Input>; " ++
+                "const fixed: {s} = value.code; value.code = 1; const read: {s} = {s}; {s}", .{ switch (variant) {
+                .inherited_readonly => "number | null",
+                .optional_values => "number | undefined",
+                .required_partial => "number",
+            }, if (variant == .inherited_readonly) "number | null" else "number | undefined", domain.access, ending });
+            defer T.allocator.free(entry);
+            try expectDeclarationQueryFixtureDiagnostic(&.{
+                .{ .path = "/utilities.d.ts", .source = "type Partial<T> = { [P in keyof T]?: T[P] }; type Required<T> = { [P in keyof T]-?: T[P] };" },
+                .{ .path = "/types.ts", .source = declaration },
+            }, entry, .{
+                .code = if (variant == .inherited_readonly) 2542 else 2322,
+                .anchor = if (variant == .inherited_readonly) ending else "bad: number",
+            });
+        }
+    }
+}
+
+test "Program: imported mapped readonly index permissions retain mutable controls" {
+    const Fixture = struct { key_type: []const u8, access: []const u8 };
+    for ([_]Fixture{
+        .{ .key_type = "string", .access = ".missing" },
+        .{ .key_type = "number", .access = "[42]" },
+        .{ .key_type = "symbol", .access = "[key]" },
+    }) |fixture| {
+        for ([_]bool{ false, true }) |named| {
+            const provider = try std.fmt.allocPrint(T.allocator, "export type Frozen<T> = {{ readonly [P in keyof T]: T[P] }}; " ++
+                "export type Mutable<T> = {{ -readonly [P in keyof T]: T[P] }}; " ++
+                "export type Input = {s} {{ [key: {s}]: unknown }};", .{ if (named) "{ code: string } &" else "", fixture.key_type });
+            defer T.allocator.free(provider);
+            const entry = try std.fmt.allocPrint(T.allocator, "import type {{ Frozen, Mutable, Input }} from './permissions'; " ++
+                "declare const frozen: Frozen<Input>; declare const mutable: Mutable<Input>; declare const key: symbol; " ++
+                "const read: unknown = frozen{s}; mutable{s} = 1; frozen{s} = 1;", .{ fixture.access, fixture.access, fixture.access });
+            defer T.allocator.free(entry);
+            const anchor = try std.fmt.allocPrint(T.allocator, "frozen{s} = 1", .{fixture.access});
+            defer T.allocator.free(anchor);
+            try expectDeclarationQueryFixtureDiagnostic(&.{.{ .path = "/permissions.d.ts", .source = provider }}, entry, .{ .code = 2542, .anchor = anchor });
+        }
+    }
+}
+
+test "Program: public installed libraries preserve quoted module type isolation" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const quoted = try p.add("/quoted.d.ts", "declare module \"Tools\" { interface Factory { create(options?: Options): Formatter; } }");
+    const global = try p.add("/global.d.ts", "declare namespace Tools { interface Options { numeric?: boolean; } interface Formatter { format(value: string): string; } }");
+    const app = try p.add("/main.ts", "export const value = 1;");
+    try p.compileAll(.{ .strict = true, .no_emit = true });
+    const c = p.fileById(quoted).compilation.?;
+    try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+    for (c.diagnostics.items) |diagnostic| try T.expectEqual(@as(u32, 2304), diagnostic.code);
+    try T.expectEqual(@as(usize, 0), p.fileById(global).compilation.?.diagnostics.items.len);
+    try T.expectEqual(@as(usize, 0), p.fileById(app).compilation.?.diagnostics.items.len);
+}
+
+test "Program: public installed libraries expose source-owned primitive interface members" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    _ = try p.add("/globals.d.ts", "interface String { custom(value: number): number; }");
+    const app = try p.add("/main.ts", "const good: number = 'x'.custom(1); const bad: string = 'x'.custom(1); 'x'.custom('bad');");
+    try p.compileAll(.{ .strict = true, .no_emit = true });
+    const c = p.fileById(app).compilation.?;
+    try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+    try T.expectEqual(@as(u32, 2322), c.diagnostics.items[0].code);
+    try T.expectEqual(@as(u32, 2345), c.diagnostics.items[1].code);
+}
+
+test "Program: public installed libraries resolve qualified types across local namespace fragments" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    const first = try p.add("/first.d.ts", "declare namespace Tools { interface Options { numeric?: boolean; } }");
+    const second = try p.add("/second.d.ts", "declare namespace Tools { function create(options?: Tools.Options): string; }");
+    const app = try p.add("/main.ts", "const good: string = Tools.create({numeric:true}); const bad: number = Tools.create({numeric:true}); Tools.create({numeric:'bad'});");
+    try p.compileAll(.{ .strict = true, .no_emit = true });
+    for ([_]FileId{ first, second }) |id| {
+        try T.expectEqual(@as(usize, 0), p.fileById(id).compilation.?.diagnostics.items.len);
+    }
+    const c = p.fileById(app).compilation.?;
+    try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+    try T.expectEqual(@as(u32, 2322), c.diagnostics.items[0].code);
+    try T.expectEqual(@as(u32, 2322), c.diagnostics.items[1].code);
+}
+
+test "Program: public installed libraries preserve module-local namespace identity" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    _ = try p.add("/globals.d.ts", "declare namespace Tools { interface Options { numeric?: boolean; } interface Formatter { format(value: string): string; } }");
+    const local = try p.add("/local.d.ts", "export {}; declare namespace Tools { function create(options?: Options): Formatter; }");
+    try p.compileAll(.{ .strict = true, .no_emit = true });
+    const c = p.fileById(local).compilation.?;
+    try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+    for (c.diagnostics.items) |diagnostic| try T.expectEqual(@as(u32, 2304), diagnostic.code);
+}
+
+test "Program: public installed libraries resolve namespace types inside global augmentations" {
+    for ([_][]const u8{ "/augmentation.d.ts", "/augmentation.ts" }) |augmentation_path| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        const first = try p.add("/globals.d.ts", "declare namespace Tools { interface Options { numeric?: boolean; } }");
+        const second = try p.add(augmentation_path, "export {}; declare global { namespace Tools { function create(options?: Options): string; } }");
+        const app = try p.add("/main.ts", "const good: string = Tools.create({numeric:true}); const bad: number = Tools.create({numeric:true}); Tools.create({numeric:'bad'});");
+        try p.compileAll(.{ .strict = true, .no_emit = true });
+        for ([_]FileId{ first, second }) |id| try T.expectEqual(@as(usize, 0), p.fileById(id).compilation.?.diagnostics.items.len);
+        const c = p.fileById(app).compilation.?;
+        try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+        for (c.diagnostics.items) |diagnostic| try T.expectEqual(@as(u32, 2322), diagnostic.code);
+    }
+}
+
+test "Program: public installed libraries preserve ordinary namespace named global" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var p = Program.init(T.allocator, &resolver);
+    defer p.deinit();
+    _ = try p.add("/globals.d.ts", "declare namespace Tools { interface Options { numeric?: boolean; } interface Formatter { format(value: string): string; } }");
+    const local = try p.add("/local.d.ts", "export {}; type Outside = Tools.Options; declare namespace global { namespace Tools { function create(options?: Options): Formatter; } }");
+    try p.compileAll(.{ .strict = true, .no_emit = true });
+    const c = p.fileById(local).compilation.?;
+    try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+    for (c.diagnostics.items) |diagnostic| try T.expectEqual(@as(u32, 2304), diagnostic.code);
+}
+
+test "Program: public installed libraries check aggregate library dependencies before namespace users" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+        \\{"compilerOptions":{"lib":["ES2020"],"strict":true,"noEmit":true,"target":"ESNext"}}
+    );
+    cfg.file_path = "/tsconfig.json";
+    var fs = ts_resolver.VirtualFs.init(T.allocator);
+    defer fs.deinit();
+    try fs.addFile("/libs/lib.es2020.d.ts", "/// <reference lib=\"es2019\" />\n/// <reference lib=\"es2020.intl\" />\n");
+    try fs.addFile("/libs/lib.es2019.d.ts", "/// <reference lib=\"es5\" />\n");
+    try fs.addFile("/libs/lib.es2020.intl.d.ts", "declare namespace Tools { function create(options?: Options): string; }\n");
+    try fs.addFile("/libs/lib.es5.d.ts", configured_library_globals ++ "\ndeclare namespace Tools { interface Options { numeric?: boolean; } }\n");
+    var resolver = ts_resolver.Resolver.init(T.allocator, fs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const entry_source = "const good:string = Tools.create({numeric:true}); const bad:number = Tools.create({numeric:true}); Tools.create({numeric:'bad'});";
+    const entry = try program.add("/entry.ts", entry_source);
+    _ = try program.loadImportClosure(.{ .pub_tsconfig = &cfg, .strict = true, .no_emit = true, .default_library_path = "/libs" });
+    const root = program.lookupPath("/libs/lib.es2020.d.ts").?;
+    const dependant = program.lookupPath("/libs/lib.es2020.intl.d.ts").?;
+    const dependency = program.lookupPath("/libs/lib.es5.d.ts").?;
+    try T.expect(program.fileById(root).compiler_library_root);
+    try T.expect(dependant < dependency);
+    for (program.files.items) |file| {
+        if (file.id != entry) try T.expectEqual(@as(usize, 0), file.compilation.?.diagnostics.items.len);
+    }
+    const c = program.fileById(entry).compilation.?;
+    try T.expectEqual(@as(usize, 2), c.diagnostics.items.len);
+    // The authored empty Array selects an argument diagnostic for the bad object.
+    for (c.diagnostics.items, [_]u32{ 2322, 2345 }, [_][]const u8{ "bad:number", "{numeric:'bad'}" }) |diagnostic, code, anchor| {
+        try T.expectEqual(code, diagnostic.code);
+        try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, entry_source, anchor).?)), diagnostic.pos);
     }
 }

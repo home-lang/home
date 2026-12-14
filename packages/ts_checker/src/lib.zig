@@ -32,6 +32,8 @@ pub const LibCache = struct {
     /// `string` itself. Built once and reused for every `string`-typed
     /// member access.
     string_proto: TypeId = types.Primitive.none,
+    /// ES2020 String overloads that accept Intl.LocalesArgument.
+    string_intl_protos: [2]TypeId = @splat(types.Primitive.none),
     /// `Number.prototype` shape — common formatting/conversion
     /// methods on the primitive `number` receiver.
     number_proto: TypeId = types.Primitive.none,
@@ -674,13 +676,12 @@ fn arrayUnscopablesFlags(
     // as repeated members and has a different order, so copy neither its
     // duplicates nor its storage order into the mapped result.
     const declared_order = [_][]const u8{
-        "length", "toString", "toLocaleString", "pop", "push", "concat", "join",
-        "reverse", "shift", "slice", "sort", "splice", "unshift", "indexOf",
-        "lastIndexOf", "every", "some", "forEach", "map", "filter", "reduce",
-        "reduceRight", "find", "findIndex", "fill", "copyWithin", "entries",
-        "keys", "values", "includes", "flatMap", "flat", "at", "findLast",
-        "findLastIndex", "toReversed", "toSorted", "toSpliced", "with",
-        "Symbol.iterator",
+        "length",      "toString", "toLocaleString", "pop",     "push",            "concat",   "join",
+        "reverse",     "shift",    "slice",          "sort",    "splice",          "unshift",  "indexOf",
+        "lastIndexOf", "every",    "some",           "forEach", "map",             "filter",   "reduce",
+        "reduceRight", "find",     "findIndex",      "fill",    "copyWithin",      "entries",  "keys",
+        "values",      "includes", "flatMap",        "flat",    "at",              "findLast", "findLastIndex",
+        "toReversed",  "toSorted", "toSpliced",      "with",    "Symbol.iterator",
     };
     for (declared_order) |name| {
         const member = for (array_members) |candidate| {
@@ -733,7 +734,6 @@ fn arrayUnscopablesFlags(
 /// infers `U` from its initial-value argument. `filter` / `slice` /
 /// `concat` / `reverse` / `sort` preserve `T[]`. The checker supplies the
 /// default-depth `flat()` element after evaluating array provenance.
-
 pub fn arrayProto(
     cache: *LibCache,
     ti: *interner_mod.Interner,
@@ -1073,12 +1073,12 @@ pub fn readonlyArrayProto(
     // later array libraries. Missing-property diagnostics use this order;
     // Array<T>'s mutable declaration has a different method order.
     const readonly_order = [_][]const u8{
-        "length", "toString", "toLocaleString", "concat", "join", "slice",
-        "indexOf", "lastIndexOf", "every", "some", "forEach", "map",
-        "filter", "reduce", "reduceRight", "find", "findIndex",
-        "entries", "keys", "values", "Symbol.iterator", "includes",
-        "flatMap", "flat", "at", "findLast", "findLastIndex",
-        "toReversed", "toSorted", "toSpliced", "with",
+        "length",  "toString",    "toLocaleString",  "concat",     "join",      "slice",
+        "indexOf", "lastIndexOf", "every",           "some",       "forEach",   "map",
+        "filter",  "reduce",      "reduceRight",     "find",       "findIndex", "entries",
+        "keys",    "values",      "Symbol.iterator", "includes",   "flatMap",   "flat",
+        "at",      "findLast",    "findLastIndex",   "toReversed", "toSorted",  "toSpliced",
+        "with",
     };
     var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
     defer members.deinit(gpa);

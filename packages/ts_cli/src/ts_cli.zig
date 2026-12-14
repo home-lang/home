@@ -100,6 +100,8 @@ pub const Options = struct {
     /// `--noEmitOnError`. Null preserves the project setting.
     no_emit_on_error: ?bool = null,
     no_lib: ?bool = null,
+    /// Borrowed comma-separated library argument; split into config-owned slices.
+    lib: ?[]const u8 = null,
     no_resolve: ?bool = null,
     resolve_json_module: ?bool = null,
     /// `--skipLibCheck`. `null` means defer to tsconfig.
@@ -128,8 +130,9 @@ pub const Options = struct {
     /// `--help` / `-h` / `-?` / `--all`.
     show_help: bool = false,
     show_all_help: bool = false,
-    /// `--strict` (and the strict-family individual toggles).
+    /// `--strict`. Individual toggles remain nullable until option resolution.
     strict: ?bool = null,
+    strict_overrides: tsconfig_mod.StrictOptionOverrides = .{},
     /// `--verbatimModuleSyntax`. Null defers to tsconfig/default false.
     verbatim_module_syntax: ?bool = null,
     /// `--isolatedModules`. Null defers to tsconfig/default false.
@@ -184,7 +187,7 @@ test "CLI: noLib and noResolve aliases override config and compile options in bo
             config.compiler_options.no_lib = !enabled;
             config.compiler_options.no_resolve = !enabled;
             var compiled: ts_driver.CompileOptions = .{ .no_lib = !enabled, .no_resolve = !enabled };
-            applyConfigOverrides(&config, opts);
+            try applyConfigOverrides(T.allocator, &config, opts);
             applyCompileOptions(&compiled, opts);
             if (optionIs(flag, "--noLib")) {
                 try T.expectEqual(@as(?bool, enabled), opts.no_lib);
@@ -210,7 +213,7 @@ test "CLI: isolatedModules boolean overrides config in both directions" {
         defer T.allocator.free(opts.files);
         var config = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
         config.compiler_options.isolated_modules = !enabled;
-        applyConfigOverrides(&config, opts);
+        try applyConfigOverrides(T.allocator, &config, opts);
         var compiled = ts_driver.optionsFromConfig(&config);
         applyCompileOptions(&compiled, opts);
         try T.expectEqual(@as(?bool, enabled), opts.isolated_modules);
@@ -246,6 +249,9 @@ test "CLI: incremental and tsBuildInfoFile options override config (#1065)" {
 /// the driver's shared option mappers.
 pub fn applyCompileOptions(compile_opts: *ts_driver.CompileOptions, opts: Options) void {
     compile_opts.strict = opts.strict;
+    inline for (comptime std.meta.fieldNames(tsconfig_mod.StrictOptionOverrides)) |field| {
+        if (@field(opts.strict_overrides, field)) |value| @field(compile_opts.strict_overrides, field) = value;
+    }
     if (opts.verbatim_module_syntax) |value| compile_opts.verbatim_module_syntax = value;
     if (opts.isolated_modules) |value| compile_opts.isolated_modules = value;
     if (opts.no_emit) |value| compile_opts.no_emit = value;
@@ -295,9 +301,23 @@ pub fn applyCompileOptions(compile_opts: *ts_driver.CompileOptions, opts: Option
 /// Merge command-line compiler options into the parsed config before any
 /// Program phase consumes it. This gives validation, module resolution,
 /// checking, and emit the same effective option set and CLI precedence.
-pub fn applyConfigOverrides(config: *tsconfig_mod.TsConfig, opts: Options) void {
+pub fn applyConfigOverrides(allocator: std.mem.Allocator, config: *tsconfig_mod.TsConfig, opts: Options) error{OutOfMemory}!void {
+    // Allocate before changing any config fields. The config arena owns the
+    // slice; validated names use the shared map's canonical static keys.
+    const libraries: ?[][]const u8 = if (opts.lib) |raw| blk: {
+        var values: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer values.deinit(allocator);
+        var parts = std.mem.tokenizeScalar(u8, raw, ',');
+        while (parts.next()) |part| {
+            const name = std.mem.trim(u8, part, " \t\r\n");
+            if (name.len != 0) try values.append(allocator, ts_driver.LibrarySelection.compilerOptionName(name) orelse name);
+        }
+        break :blk try values.toOwnedSlice(allocator);
+    } else null;
     const compiler_options = &config.compiler_options;
+    if (libraries) |value| compiler_options.lib = value;
     if (opts.strict) |value| compiler_options.strict = value;
+    opts.strict_overrides.apply(compiler_options);
     if (opts.verbatim_module_syntax) |value| compiler_options.verbatim_module_syntax = value;
     if (opts.isolated_modules) |value| compiler_options.isolated_modules = value;
     if (opts.allow_js) |value| compiler_options.allow_js = value;
@@ -392,6 +412,22 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
             opts.no_emit_on_error = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--noLib")) {
             opts.no_lib = parseOptionalBooleanArg(args, &i);
+        } else if (optionIs(a, "--lib")) {
+            i += 1;
+            if (i >= args.len or (args[i].len > 0 and args[i][0] == '-')) {
+                ctx.missing_value_option = "lib";
+                return error.MissingValue;
+            }
+            var parts = std.mem.tokenizeScalar(u8, args[i], ',');
+            while (parts.next()) |part| {
+                const name = std.mem.trim(u8, part, " \t\r\n");
+                if (name.len != 0 and ts_driver.LibrarySelection.compilerOptionName(name) == null) {
+                    ctx.enum_option = "lib";
+                    ctx.enum_allowed_values = ts_driver.LibrarySelection.allowed_values;
+                    return error.InvalidEnumOption;
+                }
+            }
+            opts.lib = args[i];
         } else if (optionIs(a, "--noResolve")) {
             opts.no_resolve = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--resolveJsonModule")) {
@@ -426,6 +462,8 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
             opts.show_help = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--all")) {
             opts.show_all_help = parseOptionalBooleanArg(args, &i);
+        } else if (parseStrictOptionOverride(args, &i, &opts)) {
+            // The shared option map preserves explicit individual values.
         } else if (optionIs(a, "--strict")) {
             opts.strict = parseOptionalBooleanArg(args, &i);
         } else if (optionIs(a, "--verbatimModuleSyntax")) {
@@ -626,6 +664,37 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
     }
     opts.files = try files.toOwnedSlice(gpa);
     return opts;
+}
+
+fn parseStrictOptionOverride(args: []const []const u8, index: *usize, opts: *Options) bool {
+    inline for (tsconfig_mod.strict_option_fields) |option| {
+        if (optionIs(args[index.*], "--" ++ option.name)) {
+            @field(opts.strict_overrides, option.field) = parseOptionalBooleanArg(args, index);
+            return true;
+        }
+    }
+    return false;
+}
+
+test "CLI: individual strict options retain both values for configured and standalone hosts" {
+    inline for (tsconfig_mod.strict_option_fields) |option| {
+        for ([_]bool{ false, true }) |enabled| {
+            const args = [_][]const u8{ "--" ++ option.name, if (enabled) "true" else "false", "entry.ts" };
+            const opts = try parseArgs(T.allocator, &args);
+            defer T.allocator.free(opts.files);
+            try T.expectEqual(@as(?bool, enabled), @field(opts.strict_overrides, option.field));
+            try T.expectEqualStrings("entry.ts", opts.files[0]);
+            var arena = std.heap.ArenaAllocator.init(T.allocator);
+            defer arena.deinit();
+            var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+            @field(cfg.compiler_options, option.field) = !enabled;
+            try applyConfigOverrides(T.allocator, &cfg, opts);
+            try T.expectEqual(@as(?bool, enabled), @field(cfg.compiler_options, option.field));
+            var compiled: ts_driver.CompileOptions = .{};
+            applyCompileOptions(&compiled, opts);
+            try T.expectEqual(@as(?bool, enabled), @field(compiled.strict_overrides, option.field));
+        }
+    }
 }
 
 /// Resolve supported option identities through the generated declarations.
@@ -1741,7 +1810,7 @@ test "parseArgs: allowJs and checkJs reach config and compile options" {
     var config = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
         \\{ "compilerOptions": { "allowJs": false, "checkJs": false } }
     );
-    applyConfigOverrides(&config, enabled);
+    try applyConfigOverrides(T.allocator, &config, enabled);
     try T.expectEqual(@as(?bool, false), config.compiler_options.allow_js);
     try T.expectEqual(@as(?bool, true), config.compiler_options.check_js);
 }
@@ -1769,7 +1838,7 @@ test "parseArgs: verbatimModuleSyntax reaches compile options and overrides conf
     var config = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
         \\{ "compilerOptions": { "verbatimModuleSyntax": true } }
     );
-    applyConfigOverrides(&config, disabled);
+    try applyConfigOverrides(T.allocator, &config, disabled);
     try T.expectEqual(@as(?bool, false), config.compiler_options.verbatim_module_syntax);
 }
 
@@ -1831,7 +1900,7 @@ test "parseArgs: explicit boolean compiler values override project settings in e
         config.compiler_options.no_emit_on_error = !enabled;
         config.compiler_options.trace_resolution = !enabled;
         config.compiler_options.strict = !enabled;
-        applyConfigOverrides(&config, opts);
+        try applyConfigOverrides(T.allocator, &config, opts);
         try T.expectEqual(@as(?bool, enabled), config.compiler_options.no_emit);
         try T.expectEqual(@as(?bool, enabled), config.compiler_options.no_emit_on_error);
         try T.expectEqual(@as(?bool, enabled), config.compiler_options.trace_resolution);
@@ -1852,7 +1921,7 @@ test "parseArgs: explicit boolean compiler values override project settings in e
     default_config.compiler_options.no_emit = true;
     default_config.compiler_options.no_emit_on_error = true;
     default_config.compiler_options.trace_resolution = true;
-    applyConfigOverrides(&default_config, empty);
+    try applyConfigOverrides(T.allocator, &default_config, empty);
     try T.expectEqual(@as(?bool, true), default_config.compiler_options.no_emit);
     try T.expectEqual(@as(?bool, true), default_config.compiler_options.no_emit_on_error);
     try T.expectEqual(@as(?bool, true), default_config.compiler_options.trace_resolution);
@@ -2009,7 +2078,7 @@ test "CLI options: config overrides feed validation resolution checking and emit
         .jsx = "react",
         .max_node_module_js_depth = 2,
     };
-    applyConfigOverrides(&config, cli_opts);
+    try applyConfigOverrides(T.allocator, &config, cli_opts);
 
     try T.expectEqual(@as(?bool, true), config.compiler_options.strict);
     try T.expectEqual(@as(?tsconfig_mod.Module, .node16), config.compiler_options.module);
@@ -2113,7 +2182,7 @@ test "CLI: declaration-only build flags retain positional roots and override con
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), "{}");
-    applyConfigOverrides(&config, opts);
+    try applyConfigOverrides(T.allocator, &config, opts);
     try std.testing.expectEqual(@as(?bool, true), config.compiler_options.declaration);
     try std.testing.expectEqual(@as(?bool, true), config.compiler_options.emit_declaration_only);
     try std.testing.expectEqualStrings("types", config.compiler_options.declaration_dir.?);
@@ -2124,7 +2193,7 @@ test "CLI: declaration-only build flags retain positional roots and override con
     };
     const reset = try parseArgs(std.testing.allocator, &reset_args);
     defer std.testing.allocator.free(reset.files);
-    applyConfigOverrides(&config, reset);
+    try applyConfigOverrides(T.allocator, &config, reset);
     try std.testing.expectEqual(@as(?bool, false), config.compiler_options.declaration);
     try std.testing.expectEqual(@as(?bool, false), config.compiler_options.emit_declaration_only);
     try std.testing.expectEqual(@as(?bool, false), config.compiler_options.declaration_map);
@@ -2777,7 +2846,7 @@ test "CLI: JSON resolution boolean aliases override config and direct options" {
             var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
             cfg.compiler_options.resolve_json_module = !enabled;
             var direct: ts_driver.CompileOptions = .{};
-            applyConfigOverrides(&cfg, opts);
+            try applyConfigOverrides(T.allocator, &cfg, opts);
             applyCompileOptions(&direct, opts);
             try T.expectEqual(@as(?bool, enabled), cfg.compiler_options.resolve_json_module);
             try T.expectEqual(enabled, ts_driver.effectiveResolveJsonModule(direct));
@@ -2823,4 +2892,59 @@ test "unknownCompilerOptionDiagnostic: TS5023 retains authored option spelling" 
     const message = try unknownCompilerOptionDiagnostic(T.allocator, "--invalidRootControlOption");
     defer T.allocator.free(message);
     try T.expectEqualStrings("error TS5023: Unknown compiler option '--invalidRootControlOption'.", message);
+}
+
+test "CLI: library lists replace project selection and preserve aliases" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "--lib", "--LIB", "-lib" }) |flag| {
+        const opts = try parseArgs(T.allocator, &.{ flag, "ES5, ES2015.Promise", "main.ts" });
+        defer T.allocator.free(opts.files);
+        var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+            \\{"compilerOptions":{"lib":["ES2015.Symbol"]}}
+        );
+        try applyConfigOverrides(arena.allocator(), &cfg, opts);
+        const libraries = cfg.compiler_options.lib.?;
+        try T.expectEqual(@as(usize, 2), libraries.len);
+        try T.expectEqualStrings("es5", libraries[0]);
+        try T.expectEqualStrings("es2015.promise", libraries[1]);
+        try T.expectEqualStrings("main.ts", opts.files[0]);
+    }
+    const opts = try parseArgs(T.allocator, &.{ "--lib", "ES5", "--lib", "" });
+    defer T.allocator.free(opts.files);
+    var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
+    try T.expectEqual(@as(usize, 0), cfg.compiler_options.lib.?.len);
+    var context: ParseContext = .{};
+    try T.expectError(error.InvalidEnumOption, parseArgsCtx(T.allocator, &.{ "--lib", "invalid-library" }, &context));
+    try T.expectEqualStrings("lib", context.enum_option);
+    try T.expectError(error.MissingValue, parseArgsCtx(T.allocator, &.{"--lib"}, &context));
+    try T.expectError(error.InvalidEnumOption, parseArgsCtx(T.allocator, &.{ "--lib", "lib.es5.d.ts" }, &context));
+    const unicode = try parseArgs(T.allocator, &.{ "--lib", "ES5,ES2015.İTERABLE" });
+    defer T.allocator.free(unicode.files);
+    try applyConfigOverrides(arena.allocator(), &cfg, unicode);
+    try T.expectEqualStrings("es2015.iterable", cfg.compiler_options.lib.?[1]);
+}
+
+test "CLI: library config overrides roll back on every allocation failure" {
+    const Lifecycle = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(T.allocator);
+            defer arena.deinit();
+            var config = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+                \\{"compilerOptions":{"lib":["es5"],"noLib":true}}
+            );
+            const original = config.compiler_options.lib.?;
+            applyConfigOverrides(allocator, &config, .{ .lib = "es5,es2015.promise", .no_lib = false }) catch |err| {
+                try T.expect(config.compiler_options.lib.?.ptr == original.ptr);
+                try T.expectEqual(@as(?bool, true), config.compiler_options.no_lib);
+                return err;
+            };
+            defer allocator.free(config.compiler_options.lib.?);
+            try T.expectEqual(@as(?bool, false), config.compiler_options.no_lib);
+            try T.expectEqual(@as(usize, 2), config.compiler_options.lib.?.len);
+            try T.expectEqualStrings("es2015.promise", config.compiler_options.lib.?[1]);
+        }
+    };
+    try T.checkAllAllocationFailures(T.allocator, Lifecycle.run, .{});
 }

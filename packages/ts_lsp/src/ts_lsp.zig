@@ -21,6 +21,7 @@ const std = @import("std");
 const hir_mod = @import("hir");
 const ts_program = @import("ts_program");
 const ts_driver = @import("ts_driver");
+const tsconfig_mod = @import("tsconfig");
 const ts_diagnostics = @import("ts_diagnostics");
 const ts_checker = @import("ts_checker");
 const ts_lexer = @import("ts_lexer");
@@ -483,8 +484,8 @@ pub fn hashLspDiagnostics(diags: []const LspDiagnostic) u64 {
     };
     for (diags) |d| {
         mix.u32le(&h, d.code);
-        mix.step(&h, @as(u8, @intFromEnum(d.code_prefix)));
-        mix.step(&h, @as(u8, @intFromEnum(d.severity)));
+        mix.step(&h, @as(u8, @backingInt(d.code_prefix)));
+        mix.step(&h, @as(u8, @backingInt(d.severity)));
         mix.u32le(&h, d.range.start_line);
         mix.u32le(&h, d.range.start_col);
         mix.u32le(&h, d.range.end_line);
@@ -4453,7 +4454,7 @@ pub const Service = struct {
         const c = f.compilation orelse return buf.toOwnedSlice(gpa);
         for (c.diagnostics.items) |d| {
             const pos = ts_diagnostics.positionToLineCol(f.source, d.pos);
-            const code = if (d.code != 0) d.code else 2300 + @as(u32, @intFromEnum(d.phase));
+            const code = if (d.code != 0) d.code else 2300 + @as(u32, @backingInt(d.phase));
             const fdiag: ts_diagnostics.Diagnostic = .{
                 .file = f.path,
                 .line = pos.line,
@@ -4503,7 +4504,7 @@ pub const Service = struct {
             // grows a span field, swap this for `pos + span_len`.)
             const end_byte: u32 = d.pos + 1;
             const end_pos = ts_diagnostics.positionToLineCol(f.source, end_byte);
-            const code: u32 = if (d.code != 0) d.code else 2300 + @as(u32, @intFromEnum(d.phase));
+            const code: u32 = if (d.code != 0) d.code else 2300 + @as(u32, @backingInt(d.phase));
             const message = try gpa.dupe(u8, d.message);
             errdefer gpa.free(message);
             // Suggestion-category diagnostics (TS7043-TS7050 "a better
@@ -5414,7 +5415,7 @@ fn encodeSemanticTokensWire(gpa: std.mem.Allocator, tokens: []const SemanticToke
         try data.append(gpa, delta_line);
         try data.append(gpa, delta_start);
         try data.append(gpa, t.length);
-        try data.append(gpa, @intFromEnum(t.token_type));
+        try data.append(gpa, @backingInt(t.token_type));
         try data.append(gpa, t.modifiers);
         prev_line = t.line;
         prev_col = t.col;
@@ -9288,26 +9289,60 @@ test "Service: prepareRenameInfo reports TS8031 for global import module specifi
 }
 
 test "Service: prepareRenameInfo reports TS8001 for standard library declarations" {
+    for ([_]bool{ false, true }) |also_root| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        const src = "interface Promise<T> {}\n";
+        try vfs.addFile("/libraries/lib.es2021.d.ts", src);
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var program = ts_program.Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        if (also_root) _ = try program.add("/libraries/lib.es2021.d.ts", src);
+        _ = try program.add("/proj/main.ts", "export const value = 1;\n");
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var config = try tsconfig_mod.parseString(T.allocator, arena.allocator(),
+            \\{"compilerOptions":{"lib":["es2021"],"types":[],"noEmit":true}}
+        );
+        config.file_path = "/proj/tsconfig.json";
+        _ = try program.loadImportClosure(.{ .pub_tsconfig = &config, .no_emit = true, .default_library_path = "/libraries" });
+        try T.expect(program.lookupPath("/libraries/lib.es2021.d.ts") != null);
+        var svc = Service.init(T.allocator, &program);
+        const pos = std.mem.indexOf(u8, src, "Promise").? + 1;
+        const info = try svc.prepareRenameInfo(T.allocator, "/libraries/lib.es2021.d.ts", @intCast(pos));
+        defer switch (info) {
+            .success => |result| T.allocator.free(result.placeholder),
+            else => {},
+        };
+        switch (info) {
+            .failure => |failure| {
+                try T.expectEqual(@as(u32, ts_checker.check.TsCodes.rename_standard_library_element), failure.code);
+                try T.expectEqualStrings("You cannot rename elements that are defined in the standard TypeScript library.", failure.message);
+            },
+            else => return error.TestExpectedSome,
+        }
+    }
+}
+
+test "Service: prepareRenameInfo allows authored library-like declaration filenames" {
     var vfs = ts_resolver.VirtualFs.init(T.allocator);
     defer vfs.deinit();
     var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
     defer resolver.deinit();
     var program = ts_program.Program.init(T.allocator, &resolver);
     defer program.deinit();
-
     const src = "interface Promise<T> {}\n";
-    const lib_id = try program.add("/proj/lib.es2021.d.ts", src);
-    program.fileById(lib_id).include_reason = .{ .kind = .default_lib_reference };
-    try program.compileAll(.{});
-
+    _ = try program.add("/proj/lib.es2021.d.ts", src);
+    try program.compileAll(.{ .no_emit = true, .no_lib = true });
     var svc = Service.init(T.allocator, &program);
-    const pos = std.mem.indexOf(u8, src, "Promise").? + 1;
-    const info = try svc.prepareRenameInfo(T.allocator, "/proj/lib.es2021.d.ts", @intCast(pos));
+    const info = try svc.prepareRenameInfo(T.allocator, "/proj/lib.es2021.d.ts", @intCast(std.mem.indexOf(u8, src, "Promise").? + 1));
+    defer switch (info) {
+        .success => |result| T.allocator.free(result.placeholder),
+        else => {},
+    };
     switch (info) {
-        .failure => |failure| {
-            try T.expectEqual(@as(u32, ts_checker.check.TsCodes.rename_standard_library_element), failure.code);
-            try T.expectEqualStrings("You cannot rename elements that are defined in the standard TypeScript library.", failure.message);
-        },
+        .success => |result| try T.expectEqualStrings("Promise", result.placeholder),
         else => return error.TestExpectedSome,
     }
 }
@@ -11326,9 +11361,9 @@ test "Service: semanticTokensWire delta-encodes two tokens on the same line" {
 
     const expected = [_]u32{
         // First token: deltas are absolute vs (0, 0).
-        0, 4, 3, @intFromEnum(SemanticToken.TokenType.variable), 0,
+        0, 4, 3, @backingInt(SemanticToken.TokenType.variable), 0,
         // Second token: same line -> delta_start is col2 - col1 = 6.
-        0, 6, 5, @intFromEnum(SemanticToken.TokenType.variable), 0,
+        0, 6, 5, @backingInt(SemanticToken.TokenType.variable), 0,
     };
     try T.expectEqual(@as(usize, expected.len), wire.len);
     for (expected, 0..) |v, idx| try T.expectEqual(v, wire[idx]);
@@ -11416,11 +11451,11 @@ test "encodeSemanticTokensWire: single-line file delta-encodes multiple tokens r
 
     const expected = [_]u32{
         // First token: deltas are absolute vs (0, 0).
-        0, 0, 3, @intFromEnum(SemanticToken.TokenType.keyword),  0,
+        0, 0, 3, @backingInt(SemanticToken.TokenType.keyword),  0,
         // Same line: delta_start = 4 - 0 = 4.
-        0, 4, 1, @intFromEnum(SemanticToken.TokenType.variable), 0,
+        0, 4, 1, @backingInt(SemanticToken.TokenType.variable), 0,
         // Same line: delta_start = 8 - 4 = 4 (relative, NOT absolute 8).
-        0, 4, 1, @intFromEnum(SemanticToken.TokenType.number),   0,
+        0, 4, 1, @backingInt(SemanticToken.TokenType.number),   0,
     };
     try T.expectEqual(@as(usize, expected.len), wire.len);
     for (expected, 0..) |v, idx| try T.expectEqual(v, wire[idx]);
@@ -11443,16 +11478,16 @@ test "encodeSemanticTokensWire: multi-line first-of-line delta_start is absolute
 
     const expected = [_]u32{
         // First token: absolute (line 0, col 4).
-        0, 4, 3, @intFromEnum(SemanticToken.TokenType.variable), 0,
+        0, 4, 3, @backingInt(SemanticToken.TokenType.variable), 0,
         // Same line: delta_start = 10 - 4 = 6.
-        0, 6, 1, @intFromEnum(SemanticToken.TokenType.number),   0,
+        0, 6, 1, @backingInt(SemanticToken.TokenType.number),   0,
         // New line (jump of 2): delta_start is the absolute col 8.
-        2, 8, 4, @intFromEnum(SemanticToken.TokenType.keyword),  0,
+        2, 8, 4, @backingInt(SemanticToken.TokenType.keyword),  0,
         // Same line as previous: delta_start = 14 - 8 = 6.
-        0, 6, 2, @intFromEnum(SemanticToken.TokenType.variable), 0,
+        0, 6, 2, @backingInt(SemanticToken.TokenType.variable), 0,
         // New line (jump of 3): delta_start is absolute col 2 (not 2-14
         // wrapping under as a u32, which would be a giant number).
-        3, 2, 5, @intFromEnum(SemanticToken.TokenType.string),   0,
+        3, 2, 5, @backingInt(SemanticToken.TokenType.string),   0,
     };
     try T.expectEqual(@as(usize, expected.len), wire.len);
     for (expected, 0..) |v, idx| try T.expectEqual(v, wire[idx]);
@@ -11485,7 +11520,7 @@ test "SemanticToken.TokenType: indices match the legend ordering" {
     try T.expectEqual(@as(usize, cases.len), legend.len);
 
     for (cases) |c| {
-    const idx: usize = @intFromEnum(c.tt);
+        const idx: usize = @backingInt(c.tt);
         try T.expect(idx < legend.len);
         try T.expectEqualStrings(c.name, legend[idx]);
     }

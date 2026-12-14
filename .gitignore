@@ -123,3 +123,7 @@ app-with-resources
 packages/home-sdk/dist/
 packages/home-sdk/release-manifest.json
 /artifacts/
+
+# Python CLI test helpers
+__pycache__/
+*.pyc

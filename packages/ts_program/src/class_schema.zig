@@ -102,6 +102,8 @@ pub const Builder = struct {
     query: origins.Query,
     declarations: std.AutoHashMapUnmanaged(Key, *schema.Declaration) = .empty,
     global_types: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(Key)) = .empty,
+    global_namespace_types: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(Key)) = .empty,
+    global_namespace_type_keys: std.AutoHashMapUnmanaged(Key, []const u8) = .empty,
     ambient_class_types: std.StringHashMapUnmanaged(AmbientClassType) = .empty,
 
     const AmbientClassType = struct {
@@ -132,6 +134,27 @@ pub const Builder = struct {
             try result.query.borrow(owner.path, owner.compilation);
             const c = owner.compilation;
             for (c.module.scopes.items) |scope| {
+                if (scope.kind == .namespace) {
+                    if (try result.globalNamespacePath(c, scope)) |path| {
+                        var members = scope.types.iterator();
+                        while (members.next()) |entry| {
+                            const symbol = entry.value_ptr.*;
+                            if (symbol.flags.is_import) continue;
+                            for (symbol.decls.items) |node| {
+                                if (!declarationHasName(c, node, entry.key_ptr.*)) continue;
+                                if (!namespaceMemberVisible(c, scope, node)) continue;
+                                const qualified = try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, c.interner.get(entry.key_ptr.*) });
+                                const group = try result.global_namespace_types.getOrPut(arena, qualified);
+                                if (!group.found_existing) group.value_ptr.* = .empty;
+                                const key: Key = .{ .source = source, .node = node };
+                                if (!result.global_namespace_type_keys.contains(key)) {
+                                    try group.value_ptr.append(arena, key);
+                                    try result.global_namespace_type_keys.put(arena, key, qualified);
+                                }
+                            }
+                        }
+                    }
+                }
                 if (!globalScope(c, scope)) continue;
                 var symbols = scope.types.iterator();
                 while (symbols.next()) |entry| {
@@ -266,7 +289,40 @@ pub const Builder = struct {
         return @import("ts_program.zig").Program.boundScopeIsGlobalAugmentation(c, scope);
     }
 
+    fn namespaceMemberVisible(c: *const driver.Compilation, scope: *const binder.Scope, node: hir.NodeId) bool {
+        return c.is_declaration_file or hir.namespaceOf(&c.hir, scope.introducing_node).is_ambient or
+            c.hir.kindOf(c.hir.parentOf(node)) == .export_decl;
+    }
+
+    /// A path exists only through real, globally visible namespace scopes.
+    /// An external module, quoted module, or private enclosing namespace is
+    /// never a fragment of the program's global namespace of the same name.
+    fn globalNamespacePath(self: *Builder, c: *const driver.Compilation, scope: *const binder.Scope) !?[]const u8 {
+        var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+        var current: ?*const binder.Scope = scope;
+        while (current) |candidate| : (current = candidate.parent) {
+            if (globalScope(c, candidate)) {
+                if (parts.items.len == 0) return null;
+                std.mem.reverse([]const u8, parts.items);
+                return try std.mem.join(self.arena, ".", parts.items);
+            }
+            if (candidate.kind != .namespace) return null;
+            const node = candidate.introducing_node;
+            if (node == 0 or c.hir.kindOf(node) != .namespace_decl) return null;
+            const namespace = hir.namespaceOf(&c.hir, node);
+            if (namespace.is_string_named or c.hir.kindOf(namespace.name) != .identifier) return null;
+            if (candidate.parent) |parent| {
+                if (parent.kind == .namespace and !globalScope(c, parent) and !namespaceMemberVisible(c, parent, node)) return null;
+            }
+            try parts.append(self.arena, c.interner.get(hir.identifierOf(&c.hir, namespace.name).name));
+        }
+        return null;
+    }
+
     fn globalFragments(self: *Builder, key: Key) []const Key {
+        if (self.global_namespace_type_keys.get(key)) |qualified| {
+            return self.global_namespace_types.get(qualified).?.items;
+        }
         const c = self.sources[key.source].compilation;
         const node = key.node;
         const name_node = switch (c.hir.kindOf(node)) {
@@ -1852,17 +1908,19 @@ pub const Builder = struct {
             if (param_type.* == .reference) {
                 const reference = param_type.reference;
                 if (try self.contextualReadProjection(reference)) |read| {
-                    context.declaration.contextual_only = true;
-                    param_type = try self.expression(.{ .reference = .{
-                        .declaration = reference.declaration,
-                        .arguments = reference.arguments,
-                        .projection_only = reference.projection_only,
-                        .contextual_projection = true,
-                        .contextual_read = read.source,
-                        .contextual_read_optional_keys = read.optional_keys,
-                        .contextual_read_optional_all = read.optional_all,
-                        .contextual_read_string_index = read.string_index,
-                    } });
+                    if (!try schema.Schema.expressionSupported(param_type, self.gpa)) {
+                        context.declaration.contextual_only = true;
+                        param_type = try self.expression(.{ .reference = .{
+                            .declaration = reference.declaration,
+                            .arguments = reference.arguments,
+                            .projection_only = reference.projection_only,
+                            .contextual_projection = true,
+                            .contextual_read = read.source,
+                            .contextual_read_optional_keys = read.optional_keys,
+                            .contextual_read_optional_all = read.optional_all,
+                            .contextual_read_string_index = read.string_index,
+                        } });
+                    }
                 } else if (reference.declaration.contextual_only) {
                     var contextual_parameter = function_context;
                     contextual_parameter.allow_opaque = true;
@@ -2203,17 +2261,12 @@ pub const Builder = struct {
 
     fn resolve(self: *Builder, source: usize, node: hir.NodeId, name: hir.StringId) error{OutOfMemory}!Resolution {
         const c = self.sources[source].compilation;
+        if (try self.mergedGlobalNamespaceType(source, node, name)) |resolved| return resolved;
         const bound = self.scopedSymbol(source, node, name) orelse {
             const text = c.interner.get(name);
             if (try self.mergedAmbientClass(source, node, text)) |resolved| return resolved;
-            // Canonical library identities keep the existing consumer-owned
-            // lowering path; ordinary globals carry their actual owners.
-            if (builtin_object_type_name_set.has(text) or builtin_generic_type_name_set.has(text) or
-                std.mem.eql(u8, text, "Array") or std.mem.eql(u8, text, "ReadonlyArray") or
-                std.mem.eql(u8, text, "Record") or std.mem.eql(u8, text, "ThisType") or
-                std.mem.eql(u8, text, "PropertyKey") or std.StaticStringMap(void).initComptime(.{
-                .{"Partial"}, .{"Required"}, .{"Readonly"}, .{"Pick"}, .{"Omit"}, .{"Extract"}, .{"Exclude"},
-            }).has(text)) return .missing;
+            // A declaration retains its source identity across files, even
+            // when its spelling also has a synthetic builtin fallback.
             if (self.global_types.get(text)) |group| {
                 if (group.items.len == 1) return .{ .declaration = group.items[0] };
                 for (group.items) |key| if (self.sources[key.source].compilation.hir.kindOf(key.node) != .interface_decl) return .unsupported;
@@ -2252,6 +2305,37 @@ pub const Builder = struct {
         }
         const imported = importForSymbol(c, bound) orelse return .unsupported;
         return self.resolveImported(source, c.interner.get(hir.importOf(&c.hir, imported.node).module), imported.name);
+    }
+
+    fn mergedGlobalNamespaceType(self: *Builder, source: usize, node: hir.NodeId, name: hir.StringId) !?Resolution {
+        const c = self.sources[source].compilation;
+        var scope = c.module.root;
+        var current = node;
+        while (current != 0) : (current = c.hir.parentOf(current)) {
+            var found = false;
+            for (c.module.scopes.items) |candidate| if (candidate.introducing_node == current) {
+                scope = candidate;
+                found = true;
+                break;
+            };
+            if (found) break;
+        }
+        var enclosing: ?*const binder.Scope = scope;
+        while (enclosing) |candidate| : (enclosing = candidate.parent) {
+            // Local declarations, imports, and type parameters shadow a
+            // namespace fragment before lookup reaches an enclosing scope.
+            if (candidate.types.contains(name)) return null;
+            if (candidate.values.get(name)) |symbol| if (symbol.flags.is_import) return null;
+            if (candidate.kind != .namespace) continue;
+            const path = (try self.globalNamespacePath(c, candidate)) orelse return null;
+            const qualified = try std.fmt.allocPrint(self.arena, "{s}.{s}", .{ path, c.interner.get(name) });
+            const group = self.global_namespace_types.get(qualified) orelse continue;
+            if (group.items.len > 1) for (group.items) |key| {
+                if (self.sources[key.source].compilation.hir.kindOf(key.node) != .interface_decl) return .unsupported;
+            };
+            return .{ .declaration = group.items[0] };
+        }
+        return null;
     }
 
     const ImportedBinding = struct { node: hir.NodeId, name: []const u8, namespace: bool = false, is_type_only: bool = false };

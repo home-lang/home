@@ -37,6 +37,7 @@ pub const Graph = struct {
     arena: std.heap.ArenaAllocator,
     values: []const driver.ProgramExportedValue = &.{},
     types: []const driver.ProgramExportedType = &.{},
+    global_type_declarations: []const driver.ProgramGlobalTypeDeclaration = &.{},
     ambient_modules: []const driver.ProgramAmbientModule = &.{},
 
     pub fn init(gpa: std.mem.Allocator) Graph {
@@ -1243,12 +1244,51 @@ fn collectAmbientModules(
     return result.toOwnedSlice(arena);
 }
 
+fn collectGlobalTypes(gpa: std.mem.Allocator, arena: std.mem.Allocator, builder: *schemas.Builder) ![]const driver.ProgramGlobalTypeDeclaration {
+    var result: std.ArrayListUnmanaged(driver.ProgramGlobalTypeDeclaration) = .empty;
+    for ([_]*std.StringHashMapUnmanaged(std.ArrayListUnmanaged(schemas.Key)){ &builder.global_types, &builder.global_namespace_types }) |index| {
+        var entries = index.iterator();
+        while (entries.next()) |entry| {
+            const owners = entry.value_ptr.items;
+            if (owners.len == 0) continue;
+            var ambiguous = false;
+            if (owners.len > 1) for (owners) |owner| {
+                if (builder.sources[owner.source].compilation.hir.kindOf(owner.node) != .interface_decl) ambiguous = true;
+            };
+            if (ambiguous) continue;
+            const declaration = try builder.declaration(owners[0]);
+            // Concrete forward resolution never substitutes an opaque or
+            // unsupported projection for an unresolved declaration.
+            if (declaration.contextual_only or !try driver.ProgramClassSchema.Schema.declarationSupported(declaration, gpa)) continue;
+            const origins = try arena.alloc(driver.ProgramGlobalTypeDeclaration.Origin, owners.len);
+            var cross_file_merge = false;
+            for (owners, origins) |owner, *origin| {
+                const source = builder.sources[owner.source];
+                origin.* = .{ .path = source.path, .position = source.compilation.hir.spanOf(owner.node).start };
+                if (owner.source != owners[0].source) cross_file_merge = true;
+            }
+            try result.append(arena, .{ .qualified_name = entry.key_ptr.*, .declaration = declaration, .origins = origins, .cross_file_merge = cross_file_merge });
+        }
+    }
+    return result.toOwnedSlice(arena);
+}
+
+pub fn collectGlobals(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources: []const Source) !Graph {
+    var result = Graph.init(gpa);
+    errdefer result.deinit();
+    var builder = try schemas.Builder.init(gpa, result.arena.allocator(), resolver, sources);
+    defer builder.query.deinit();
+    result.global_type_declarations = try collectGlobalTypes(gpa, result.arena.allocator(), &builder);
+    return result;
+}
+
 pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources: []const Source) !Graph {
     var result = Graph.init(gpa);
     errdefer result.deinit();
     const arena = result.arena.allocator();
     var builder = try schemas.Builder.init(gpa, arena, resolver, sources);
     defer builder.query.deinit();
+    result.global_type_declarations = try collectGlobalTypes(gpa, arena, &builder);
     var by_path: std.StringHashMapUnmanaged(usize) = .empty;
     var declarations: std.AutoHashMapUnmanaged(Position, hir.NodeId) = .empty;
     var default_expressions: std.AutoHashMapUnmanaged(Position, hir.NodeId) = .empty;

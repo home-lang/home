@@ -4389,10 +4389,17 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
                         else => return err,
                     };
                 }
-                if (loaded_cfg) |*resolved| ts_cli.applyConfigOverrides(resolved, opts);
             }
         }
     }
+
+    // Positional roots use the same resolved compiler options and validation
+    // as project builds. The empty file_path retains command-line diagnostics
+    // and roots retain their authored command-line origin.
+    if (loaded_cfg == null and (opts.lib != null or opts.files.len > 0)) {
+        loaded_cfg = try tsconfig_mod.parseString(gpa, cfg_arena.allocator(), "{}");
+    }
+    if (loaded_cfg) |*resolved| try ts_cli.applyConfigOverrides(cfg_arena.allocator(), resolved, opts);
 
     const config_pretty: ?bool = if (loaded_cfg) |c| c.compiler_options.pretty else null;
     // The diagnostic reporter uses command-line/TTY mode; the summary
@@ -4899,7 +4906,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
             cfg_ptr
         else
             try tsconfig_mod.parseString(gpa, cfg_arena.allocator(), "{}");
-        ts_cli.applyConfigOverrides(&effective_cfg, opts);
+        try ts_cli.applyConfigOverrides(cfg_arena.allocator(), &effective_cfg, opts);
         const bi_config_path: []const u8 = if (loaded_cfg) |cfg_ptr| cfg_ptr.file_path else "tsconfig.json";
         const pending_emit = outputs_withheld or compile_opts.no_emit;
         const effective_emit_dts = emit_dts and !compile_opts.no_emit;
@@ -8250,7 +8257,7 @@ test "tsc_main: CLI isolatedModules false wins over project config" {
     var config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(),
         \\{"compilerOptions":{"isolatedModules":true,"noEmit":true}}
     );
-    ts_cli.applyConfigOverrides(&config, cli);
+    try ts_cli.applyConfigOverrides(arena.allocator(), &config, cli);
     var options = ts_driver.optionsFromConfig(&config);
     ts_cli.applyCompileOptions(&options, cli);
 

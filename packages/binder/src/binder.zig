@@ -286,6 +286,7 @@ pub const Binder = struct {
             .scope_stack = .empty,
             .diagnostics = .empty,
         };
+        errdefer binder.deinit();
         // Open the module-level scope.
         const root = try binder.openScope(.module, hir_mod.none_node_id);
         module.root = root;
@@ -381,6 +382,7 @@ pub const Binder = struct {
     /// `block_stmt` containing top-level statements (the shape produced
     /// by `ts_parser.parseSourceFile`).
     pub fn bindSourceFile(self: *Binder, root: NodeId) !void {
+        self.module.root.introducing_node = root;
         const stmts = hir_mod.blockStmts(self.hir, root);
         for (stmts) |stmt| {
             try self.bindStatement(stmt);
@@ -834,6 +836,27 @@ const T = std.testing;
 const ts_lexer = @import("ts_lexer");
 const ts_parser = @import("ts_parser");
 
+test "Binder: initialization allocation failures release scope storage" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var names = try string_interner.Interner.init(T.allocator);
+            defer names.deinit();
+            var tree = try hir_mod.Hir.init(T.allocator);
+            defer tree.deinit();
+            var bind = try Binder.init(allocator, &tree, &names, 0);
+            defer {
+                bind.deinit();
+                bind.module.deinit();
+                allocator.destroy(bind.module);
+            }
+            try T.expectEqual(ScopeKind.module, bind.module.root.kind);
+            try T.expectEqual(@as(usize, 1), bind.module.scopes.items.len);
+            try T.expect(bind.module.scopes.items[0] == bind.module.root);
+        }
+    };
+    try T.checkAllAllocationFailures(T.allocator, Check.run, .{});
+}
+
 const TestSetup = struct {
     interner: string_interner.Interner,
     hir: hir_mod.Hir,
@@ -886,6 +909,7 @@ test "binder: empty source — module scope opened, no bindings" {
     try T.expectEqual(@as(usize, 0), s.binder.module.root.values.count());
     try T.expectEqual(@as(usize, 0), s.binder.module.root.types.count());
     try T.expectEqual(ScopeKind.module, s.binder.module.root.kind);
+    try T.expectEqual(s.root, s.binder.module.root.introducing_node);
 }
 
 test "binder: block vars hoist without leaking lexical function or namespace bindings" {
