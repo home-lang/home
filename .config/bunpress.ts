@@ -28,9 +28,12 @@ const icons = {
 
 export default {
   title: 'Home',
-  description: 'A modern programming language for systems, apps, and games. The control of Zig, the safety of Rust, the joy of TypeScript.',
+  description: 'Systems code that reads like TypeScript. Native binaries with no garbage collector, drop-in tsc, JS/TS AOT, and WebAssembly in one toolchain.',
   lang: 'en-US',
   base: '/',
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
+  ],
 
   // Canonical URLs, Open Graph tags and JSON-LD are all generated from this
   // base, and none of them are emitted without it. The landing page is the
@@ -79,15 +82,16 @@ export default {
       'og:image:width': '1200',
       'og:image:height': '630',
       'og:image:type': 'image/png',
-      'og:image:alt': 'Home programming language — Systems code that reads like TypeScript',
+      'og:image:alt': 'Home — Systems code that reads like TypeScript',
       'twitter:card': 'summary_large_image',
       'twitter:image': 'https://home-lang.org/og.png',
-      'twitter:image:alt': 'Home programming language — Systems code that reads like TypeScript',
+      'twitter:image:alt': 'Home — Systems code that reads like TypeScript',
     },
   },
 
   themeConfig: {
     siteTitle: 'Home',
+    logo: '/logo.svg',
     css: homeCss,
 
     nav: [
@@ -124,6 +128,8 @@ export default {
             text: 'Toolchain',
             items: [
               { text: 'TypeScript Compiler', link: '/docs/features/typescript', icon: icons.tsc, description: 'home tsc checks and emits TypeScript.' },
+              { text: 'TypeScript AOT', link: '/docs/TS_AOT_SUBSET', icon: icons.cli, description: 'Compile JS and TS ahead of time to native binaries.' },
+              { text: 'Web Playground', link: '/docs/playground', icon: icons.web, description: 'Compile and run Home in the browser via WebAssembly.' },
               { text: 'Macros', link: '/docs/features/macros', icon: icons.macros, description: 'Hygienic macros over the real AST.' },
               { text: 'Editor & CLI Tooling', link: '/docs/features/tooling', icon: icons.tooling, description: 'LSP, formatter, test runner, package manager.' },
             ],
@@ -235,6 +241,8 @@ export default {
           { text: 'Macros', link: '/docs/features/macros' },
           { text: 'FFI', link: '/docs/features/ffi' },
           { text: 'TypeScript Compiler', link: '/docs/features/typescript' },
+          { text: 'TypeScript AOT', link: '/docs/TS_AOT_SUBSET' },
+          { text: 'Web Playground (WASM)', link: '/docs/playground' },
           { text: 'Editor & CLI Tooling', link: '/docs/features/tooling' },
         ],
       },

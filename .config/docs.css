@@ -72,6 +72,12 @@
   --hl-glow: rgba(251, 146, 60, 0.08);
 }
 
+/* Brand logo in navbar: crisp 26px hearth mark beside wordmark. */
+.BPNavBarTitle-logo {
+  height: 26px;
+  width: 26px;
+}
+
 /* The headline shares the hero with a code panel, so it is sized for a half
  * column, not a full one. At the theme default it wrapped to four lines. */
 .BPHero-text {
@@ -420,6 +426,81 @@
   .hl .hl-step {
     grid-template-columns: 320px 1fr;
     gap: 40px;
+  }
+}
+
+/* --- Benchmarks at a glance ---------------------------------------------- */
+
+.hl .hl-bench-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 24px;
+  margin-top: 36px;
+}
+
+.hl .hl-bench-card {
+  border: 1px solid var(--bp-c-divider);
+  border-radius: 12px;
+  background: var(--hl-panel);
+  padding: 24px;
+  overflow-x: auto;
+}
+
+.hl .hl-bench-card h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--bp-c-text-1);
+}
+
+.hl .hl-bench-sub {
+  margin: 0 0 18px;
+  font-size: 13.5px;
+  color: var(--bp-c-text-2);
+}
+
+.hl .hl-bench-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+.hl .hl-bench-table th {
+  text-align: left;
+  padding: 8px 10px 10px 0;
+  border-bottom: 1px solid var(--bp-c-divider);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bp-c-text-3);
+}
+
+.hl .hl-bench-table th.num,
+.hl .hl-bench-table td.num {
+  text-align: right;
+  font-family: var(--bp-font-family-mono, ui-monospace, monospace);
+  white-space: nowrap;
+  padding-left: 12px;
+  padding-right: 0;
+}
+
+.hl .hl-bench-table td {
+  padding: 9px 10px 9px 0;
+  border-bottom: 1px solid var(--bp-c-divider);
+  color: var(--bp-c-text-2);
+}
+
+.hl .hl-bench-table tr:last-child td {
+  border-bottom: none;
+}
+
+.hl .hl-bench-table td.is-highlight {
+  color: var(--bp-c-brand-1);
+  font-weight: 600;
+}
+
+@media (min-width: 960px) {
+  .hl .hl-bench-grid {
+    grid-template-columns: 1.25fr 1fr;
   }
 }
 

@@ -22,23 +22,80 @@ func makeColor(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> 
   CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [r / 255.0, g / 255.0, b / 255.0, a])!
 }
 
-func loadCroppedMark(from path: String?) -> CGImage? {
-  guard let path = path, !path.isEmpty else { return nil }
-  let url = URL(fileURLWithPath: path)
-  guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-        let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-    return nil
+func drawHomeMark(in ctx: CGContext, rect: CGRect, colorSpace: CGColorSpace) {
+  // Maps 64x64 SVG coordinates (top-left origin) into CoreGraphics rect (bottom-left origin).
+  let scale = min(rect.width, rect.height) / 64.0
+  let ox = rect.origin.x + (rect.width - 64.0 * scale) * 0.5
+  let oy = rect.origin.y + (rect.height - 64.0 * scale) * 0.5
+  func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+    CGPoint(x: ox + x * scale, y: oy + (64.0 - y) * scale)
   }
-  // Matches .config/og/card.html crop box on the 2000x400 banner, excluding outer banner dot
-  let scaleX = CGFloat(image.width) / 2000.0
-  let scaleY = CGFloat(image.height) / 400.0
-  let cropRect = CGRect(
-    x: round(1592.0 * scaleX),
-    y: round(62.0 * scaleY),
-    width: round(318.0 * scaleX),
-    height: round(270.0 * scaleY)
+
+  func fillGradientPoly(_ points: [(CGFloat, CGFloat)], start: (CGFloat, CGFloat), end: (CGFloat, CGFloat), colors: [CGColor], locations: [CGFloat]) {
+    ctx.saveGState()
+    ctx.beginPath()
+    ctx.move(to: pt(points[0].0, points[0].1))
+    for p in points.dropFirst() {
+      ctx.addLine(to: pt(p.0, p.1))
+    }
+    ctx.closePath()
+    ctx.clip()
+    if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors as CFArray, locations: locations) {
+      ctx.drawLinearGradient(gradient, start: pt(start.0, start.1), end: pt(end.0, end.1), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    }
+    ctx.restoreGState()
+  }
+
+  func fillSolidPoly(_ points: [(CGFloat, CGFloat)], color: CGColor) {
+    ctx.saveGState()
+    ctx.beginPath()
+    ctx.move(to: pt(points[0].0, points[0].1))
+    for p in points.dropFirst() {
+      ctx.addLine(to: pt(p.0, p.1))
+    }
+    ctx.closePath()
+    ctx.setFillColor(color)
+    ctx.fillPath()
+    ctx.restoreGState()
+  }
+
+  // Left hearth wall
+  fillGradientPoly(
+    [(11, 22), (21.5, 16), (32, 34), (11, 46)],
+    start: (11, 16),
+    end: (32, 46),
+    colors: [makeColor(244, 63, 28), makeColor(220, 38, 38)],
+    locations: [0.0, 1.0]
   )
-  return image.cropping(to: cropRect)
+
+  // Inner base shadow facet
+  fillGradientPoly(
+    [(11, 46), (32, 34), (32, 58)],
+    start: (11, 46),
+    end: (32, 58),
+    colors: [makeColor(185, 28, 28), makeColor(153, 27, 27)],
+    locations: [0.0, 1.0]
+  )
+
+  // Right ember wall
+  fillGradientPoly(
+    [(32, 34), (53, 22), (53, 46), (32, 58)],
+    start: (32, 58),
+    end: (53, 22),
+    colors: [makeColor(234, 88, 12), makeColor(249, 115, 22), makeColor(251, 146, 60)],
+    locations: [0.0, 0.55, 1.0]
+  )
+
+  // Rising ember spark
+  fillSolidPoly([(39, 8), (44.25, 11), (39, 14), (33.75, 11)], color: makeColor(185, 28, 28))
+  fillSolidPoly([(33.75, 11), (39, 14), (39, 20.5), (33.75, 17.5)], color: makeColor(239, 68, 68))
+  fillGradientPoly(
+    [(39, 14), (44.25, 11), (44.25, 17.5), (39, 20.5)],
+    start: (39, 20.5),
+    end: (44.25, 11),
+    colors: [makeColor(249, 115, 22), makeColor(253, 186, 116)],
+    locations: [0.0, 1.0]
+  )
 }
 
 func drawWrappedText(
@@ -116,7 +173,7 @@ func drawWrappedText(
   return rect.maxY - lowestY
 }
 
-func renderCard(_ card: CardSpec, mark: CGImage?) throws {
+func renderCard(_ card: CardSpec) throws {
   let width = 1200
   let height = 630
   let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -147,7 +204,7 @@ func renderCard(_ card: CardSpec, mark: CGImage?) throws {
   let glowLocations: [CGFloat] = [0.0, 1.0]
   if let gradient = CGGradient(colorsSpace: colorSpace, colors: glowColors, locations: glowLocations) {
     let center = CGPoint(x: 1056, y: 630 - 214)
-    ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 10, endCenter: center, endRadius: 560, options: [])
+    ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: 560, options: [.drawsBeforeStartLocation])
   }
 
   // Subtle top accent bar (#c2410c)
@@ -155,17 +212,12 @@ func renderCard(_ card: CardSpec, mark: CGImage?) throws {
   ctx.setFillColor(accent)
   ctx.fill(CGRect(x: 0, y: height - 8, width: width, height: 8))
 
-  // Cropped brand mark on the right, multiplied onto the warm ground
-  if let mark = mark {
-    ctx.saveGState()
-    ctx.setBlendMode(.multiply)
-    let markRect = CGRect(x: 1200 - 76 - 280, y: 214, width: 280, height: 238)
-    ctx.draw(mark, in: markRect)
-    ctx.restoreGState()
-  }
+  // Vector isometric hearth mark on the right
+  let markRect = CGRect(x: 1200 - 76 - 270, y: 196, width: 270, height: 270)
+  drawHomeMark(in: ctx, rect: markRect, colorSpace: colorSpace)
 
   let textX: CGFloat = 76
-  let textWidth: CGFloat = mark != nil ? 710 : 1048
+  let textWidth: CGFloat = 710
   let dark = makeColor(28, 25, 23)
   let muted = makeColor(87, 83, 78)
   let divider = makeColor(231, 229, 228)
@@ -268,8 +320,7 @@ guard CommandLine.arguments.count >= 2 else {
 let manifestURL = URL(fileURLWithPath: CommandLine.arguments[1])
 let data = try Data(contentsOf: manifestURL)
 let manifest = try JSONDecoder().decode(Manifest.self, from: data)
-let mark = loadCroppedMark(from: manifest.bannerPath)
 
 for card in manifest.cards {
-  try renderCard(card, mark: mark)
+  try renderCard(card)
 }

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 280" fill="none" role="img" aria-label="Home — Systems code that reads like TypeScript">
+  <defs>
+    <radialGradient id="ember-glow-dark" cx="84%" cy="50%" r="46%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#131211" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="home-left" x1="11" y1="16" x2="32" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f43f1c"/>
+      <stop offset="100%" stop-color="#dc2626"/>
+    </linearGradient>
+    <linearGradient id="home-base" x1="11" y1="46" x2="32" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#b91c1c"/>
+      <stop offset="100%" stop-color="#991b1b"/>
+    </linearGradient>
+    <linearGradient id="home-right" x1="32" y1="58" x2="53" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="55%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="home-spark-right" x1="39" y1="20.5" x2="44.25" y2="11" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#fdba74"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="1279" height="279" rx="16" fill="#131211" stroke="#2c2927"/>
+  <rect x="1" y="1" width="1278" height="278" rx="15.5" fill="url(#ember-glow-dark)"/>
+  <rect x="0" y="0" width="1280" height="4" rx="2" fill="#f97316"/>
+
+  <!-- Wordmark + copy -->
+  <text x="80" y="90" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="600" letter-spacing="1.6" fill="#fb923c">HOME-LANG.ORG</text>
+  <text x="80" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="64" font-weight="800" letter-spacing="-2.2" fill="#f5f3f1">Home</text>
+  <text x="80" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="400" fill="#a8a29e">Systems code that reads like TypeScript.</text>
+  <text x="80" y="238" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" fill="#78716c">Native binaries  ·  Drop-in tsc  ·  JS/TS AOT  ·  WebAssembly</text>
+
+  <!-- Isometric Hearth Mark -->
+  <g transform="translate(972 36) scale(3.25)">
+    <path d="M11 22 L21.5 16 L32 34 L11 46 Z" fill="url(#home-left)"/>
+    <path d="M11 46 L32 34 L32 58 Z" fill="url(#home-base)"/>
+    <path d="M32 34 L53 22 L53 46 L32 58 Z" fill="url(#home-right)"/>
+    <path d="M39 8 L44.25 11 L39 14 L33.75 11 Z" fill="#b91c1c"/>
+    <path d="M33.75 11 L39 14 L39 20.5 L33.75 17.5 Z" fill="#ef4444"/>
+    <path d="M39 14 L44.25 11 L44.25 17.5 L39 20.5 Z" fill="url(#home-spark-right)"/>
+  </g>
+</svg>

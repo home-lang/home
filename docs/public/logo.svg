@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Home programming language logo">
+  <defs>
+    <linearGradient id="home-left" x1="11" y1="16" x2="32" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f43f1c"/>
+      <stop offset="100%" stop-color="#dc2626"/>
+    </linearGradient>
+    <linearGradient id="home-base" x1="11" y1="46" x2="32" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#b91c1c"/>
+      <stop offset="100%" stop-color="#991b1b"/>
+    </linearGradient>
+    <linearGradient id="home-right" x1="32" y1="58" x2="53" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ea580c"/>
+      <stop offset="55%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="home-spark-right" x1="39" y1="20.5" x2="44.25" y2="11" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#fdba74"/>
+    </linearGradient>
+  </defs>
+  <!-- Left hearth wall -->
+  <path d="M11 22 L21.5 16 L32 34 L11 46 Z" fill="url(#home-left)"/>
+  <!-- Inner base shadow facet -->
+  <path d="M11 46 L32 34 L32 58 Z" fill="url(#home-base)"/>
+  <!-- Right ember wall -->
+  <path d="M32 34 L53 22 L53 46 L32 58 Z" fill="url(#home-right)"/>
+  <!-- Rising ember spark -->
+  <path d="M39 8 L44.25 11 L39 14 L33.75 11 Z" fill="#b91c1c"/>
+  <path d="M33.75 11 L39 14 L39 20.5 L33.75 17.5 Z" fill="#ef4444"/>
+  <path d="M39 14 L44.25 11 L44.25 17.5 L39 20.5 Z" fill="url(#home-spark-right)"/>
+</svg>
