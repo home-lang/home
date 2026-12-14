@@ -861,6 +861,82 @@ pub const Engine = struct {
         return null;
     }
 
+    fn typeReferencesTypeParameter(self: *Engine, root_t: TypeId, target_tp: TypeId) !bool {
+        if (root_t < Primitive.first_dynamic or root_t >= self.pool().typeCount()) return false;
+        if (!self.interner.isDirectTypeParameter(target_tp)) return false;
+        if (root_t == target_tp) return true;
+        const target_name = self.interner.typeParameterName(target_tp);
+
+        var pending: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer pending.deinit(self.gpa);
+        var visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+        defer visited.deinit(self.gpa);
+
+        try pending.append(self.gpa, root_t);
+        while (pending.pop()) |current| {
+            if (current < Primitive.first_dynamic or current >= self.pool().typeCount()) continue;
+            if (current == target_tp) return true;
+            const entry = try visited.getOrPut(self.gpa, current);
+            if (entry.found_existing) continue;
+            if (self.interner.isDirectTypeParameter(current)) {
+                if (self.interner.typeParameterName(current) == target_name) return true;
+                continue;
+            }
+            const flags = self.pool().flagsOf(current);
+            if (flags.is_union) {
+                try pending.appendSlice(self.gpa, self.interner.unionMembers(current));
+            } else if (flags.is_intersection) {
+                try pending.appendSlice(self.gpa, self.interner.intersectionMembers(current));
+            } else if (flags.is_instantiation) {
+                const instantiation = self.pool().instantiation_payloads.items[self.pool().payloadOf(current)];
+                try pending.appendSlice(
+                    self.gpa,
+                    self.pool().type_arg_pool.items[instantiation.args_start..][0..instantiation.args_len],
+                );
+            } else if (flags.is_object_type) {
+                for (self.interner.objectMembers(current)) |member| {
+                    try pending.append(self.gpa, member.type);
+                    if (member.write_type) |write_type| try pending.append(self.gpa, write_type);
+                }
+                try pending.appendSlice(self.gpa, &.{
+                    self.interner.objectStringIndex(current),
+                    self.interner.objectNumberIndex(current),
+                    self.interner.objectSymbolIndex(current),
+                });
+            } else if (self.interner.isSignature(current)) {
+                try pending.appendSlice(self.gpa, self.interner.signatureParams(current));
+                if (self.interner.signatureReturn(current)) |result| try pending.append(self.gpa, result);
+            } else if (flags.is_keyof) {
+                const index = self.pool().payloadOf(current);
+                if (index < self.pool().keyof_payloads.items.len)
+                    try pending.append(self.gpa, self.pool().keyof_payloads.items[index].operand);
+            } else if (flags.is_indexed_access) {
+                const index = self.pool().payloadOf(current);
+                if (index < self.pool().indexed_access_payloads.items.len) {
+                    const access = self.pool().indexed_access_payloads.items[index];
+                    try pending.appendSlice(self.gpa, &.{ access.object, access.index });
+                }
+            } else if (flags.is_conditional) {
+                const conditional = self.interner.conditionalPayload(current);
+                try pending.appendSlice(self.gpa, &.{ conditional.check_type, conditional.extends_type, conditional.true_branch, conditional.false_branch });
+            } else if (flags.is_mapped) {
+                const mapped = self.interner.mappedPayload(current);
+                try pending.appendSlice(self.gpa, &.{ mapped.constraint, mapped.template });
+            } else if (flags.is_template_literal) {
+                try pending.appendSlice(self.gpa, self.interner.templateLiteralTypes(current));
+            } else if (flags.is_string_mapping) {
+                try pending.append(self.gpa, self.interner.stringMappingPayload(current).inner);
+            }
+        }
+        return false;
+    }
+
+    fn conditionalIsDistributionDependent(self: *Engine, c: types.ConditionalPayload) !bool {
+        if (!c.is_distributive or !self.interner.isDirectTypeParameter(c.check_type)) return false;
+        return (try self.typeReferencesTypeParameter(c.true_branch, c.check_type)) or
+            (try self.typeReferencesTypeParameter(c.false_branch, c.check_type));
+    }
+
     fn mappedTemplateNonNullableBase(self: *Engine, t: TypeId) ?TypeId {
         if (t >= self.pool().typeCount() or !self.pool().flagsOf(t).is_intersection) return null;
         var base = Primitive.none;
@@ -1076,8 +1152,12 @@ pub const Engine = struct {
                 return self.isAssignableTo(source_conditional.false_branch, target_conditional.false_branch);
             }
         }
-        if (tf.is_conditional and !tf.is_union) {
-            const conditional = self.interner.conditionalPayload(target);
+        if (self.interner.conditionalPayloadOrNull(target)) |conditional| {
+            // Mirror TypeScript's `structuredTypeRelatedTo` (`relater.go:3583`):
+            // branch-wise target assignability is unsound when the conditional
+            // is distribution-dependent (references its check type parameter in
+            // either branch) (#997).
+            if (try self.conditionalIsDistributionDependent(conditional)) return false;
             if (!try self.isAssignableTo(source, conditional.true_branch)) return false;
             return self.isAssignableTo(source, conditional.false_branch);
         }

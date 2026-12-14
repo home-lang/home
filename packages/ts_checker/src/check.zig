@@ -31048,7 +31048,9 @@ pub const Checker = struct {
         if (t == types.Primitive.any or t == types.Primitive.unknown) return null;
         if (t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(t);
-        if (flags.is_signature) return t;
+        // Composite flags include member kinds. Only a direct signature owns
+        // signature payload storage; nullable unions are traversed below.
+        if (self.interner.isSignature(t)) return t;
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
                 if (member == types.Primitive.null_t or member == types.Primitive.undefined_t) continue;
@@ -35040,7 +35042,23 @@ pub const Checker = struct {
     }
 
     fn contextualParameterApparentType(self: *Checker, target_t: TypeId) CheckError!TypeId {
+        return self.contextualParameterApparentTypeDepth(target_t, 0);
+    }
+
+    fn contextualParameterApparentTypeDepth(self: *Checker, target_t: TypeId, depth: u8) CheckError!TypeId {
+        if (depth >= 16) return target_t;
         if (self.interner.conditionalPayloadOrNull(target_t)) |conditional| {
+            // Prefer the distributive conditional constraint (substituting the
+            // check type parameter's constraint) before falling back to the
+            // default branch-union constraint, matching TypeScript's
+            // `getConstraintFromConditionalType` (#997).
+            if (conditional.is_distributive) {
+                if (try self.reduceConditionalSourceOverConstraint(target_t, conditional)) |reduced| {
+                    if (reduced != types.Primitive.never) {
+                        return self.contextualParameterApparentTypeDepth(reduced, depth + 1);
+                    }
+                }
+            }
             // Context uses the conditional's possible branches while the
             // enclosing relation retains the deferred conditional itself.
             // As with the native default constraint, `any` contributes no
@@ -35051,7 +35069,7 @@ pub const Checker = struct {
                 conditional.true_branch
             else
                 try self.unionOrAny(&.{ conditional.true_branch, conditional.false_branch });
-            return self.contextualParameterApparentType(apparent);
+            return self.contextualParameterApparentTypeDepth(apparent, depth + 1);
         }
         if (target_t >= self.interner.pool.typeCount()) return target_t;
         const flags = self.interner.pool.flagsOf(target_t);
@@ -35059,7 +35077,7 @@ pub const Checker = struct {
         // Recursive interning can relocate the shared member pool.
         const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(target_t));
         defer self.gpa.free(members);
-        for (members) |*member| member.* = try self.contextualParameterApparentType(member.*);
+        for (members) |*member| member.* = try self.contextualParameterApparentTypeDepth(member.*, depth + 1);
         return self.unionOrAny(members);
     }
 
@@ -100946,8 +100964,88 @@ pub const Checker = struct {
         return false;
     }
 
+    fn typeReferencesTypeParameter(self: *Checker, root_t: TypeId, target_tp: TypeId) CheckError!bool {
+        if (root_t < types.Primitive.first_dynamic or root_t >= self.interner.pool.typeCount()) return false;
+        if (!self.interner.isDirectTypeParameter(target_tp)) return false;
+        if (root_t == target_tp) return true;
+
+        var pending: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer pending.deinit(self.gpa);
+        var visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+        defer visited.deinit(self.gpa);
+
+        try pending.append(self.gpa, root_t);
+        while (pending.pop()) |current| {
+            if (current < types.Primitive.first_dynamic or current >= self.interner.pool.typeCount()) continue;
+            if (current == target_tp) return true;
+            const entry = try visited.getOrPut(self.gpa, current);
+            if (entry.found_existing) continue;
+            if (self.interner.isDirectTypeParameter(current)) {
+                if (self.sameTypeParameterName(current, target_tp)) return true;
+                continue;
+            }
+            const flags = self.interner.pool.flagsOf(current);
+            if (flags.is_union) {
+                try pending.appendSlice(self.gpa, self.interner.unionMembers(current));
+            } else if (flags.is_intersection) {
+                try pending.appendSlice(self.gpa, self.interner.intersectionMembers(current));
+            } else if (flags.is_instantiation) {
+                const instantiation = self.interner.pool.instantiation_payloads.items[self.interner.pool.payloadOf(current)];
+                try pending.appendSlice(
+                    self.gpa,
+                    self.interner.pool.type_arg_pool.items[instantiation.args_start..][0..instantiation.args_len],
+                );
+            } else if (flags.is_object_type) {
+                for (self.interner.objectMembers(current)) |member| {
+                    try pending.append(self.gpa, member.type);
+                    if (member.write_type) |write_type| try pending.append(self.gpa, write_type);
+                }
+                try pending.appendSlice(self.gpa, &.{
+                    self.interner.objectStringIndex(current),
+                    self.interner.objectNumberIndex(current),
+                    self.interner.objectSymbolIndex(current),
+                });
+            } else if (self.interner.isSignature(current)) {
+                try pending.appendSlice(self.gpa, self.interner.signatureParams(current));
+                if (self.interner.signatureReturn(current)) |result| try pending.append(self.gpa, result);
+            } else if (flags.is_keyof) {
+                const index = self.interner.pool.payloadOf(current);
+                if (index < self.interner.pool.keyof_payloads.items.len)
+                    try pending.append(self.gpa, self.interner.pool.keyof_payloads.items[index].operand);
+            } else if (flags.is_indexed_access) {
+                const index = self.interner.pool.payloadOf(current);
+                if (index < self.interner.pool.indexed_access_payloads.items.len) {
+                    const access = self.interner.pool.indexed_access_payloads.items[index];
+                    try pending.appendSlice(self.gpa, &.{ access.object, access.index });
+                }
+            } else if (flags.is_conditional) {
+                const conditional = self.interner.conditionalPayload(current);
+                try pending.appendSlice(self.gpa, &.{ conditional.check_type, conditional.extends_type, conditional.true_branch, conditional.false_branch });
+            } else if (flags.is_mapped) {
+                const mapped = self.interner.mappedPayload(current);
+                try pending.appendSlice(self.gpa, &.{ mapped.constraint, mapped.template });
+            } else if (flags.is_template_literal) {
+                try pending.appendSlice(self.gpa, self.interner.templateLiteralTypes(current));
+            } else if (flags.is_string_mapping) {
+                try pending.append(self.gpa, self.interner.stringMappingPayload(current).inner);
+            }
+        }
+        return false;
+    }
+
+    fn conditionalIsDistributionDependent(self: *Checker, c: types.ConditionalPayload) CheckError!bool {
+        if (!c.is_distributive or !self.interner.isDirectTypeParameter(c.check_type)) return false;
+        return (try self.typeReferencesTypeParameter(c.true_branch, c.check_type)) or
+            (try self.typeReferencesTypeParameter(c.false_branch, c.check_type));
+    }
+
     fn sourceAssignableToDeferredConditionalTarget(self: *Checker, source_t: TypeId, target_t: TypeId) CheckError!?bool {
         const c = self.interner.conditionalPayloadOrNull(target_t) orelse return null;
+        // Mirror TypeScript's `structuredTypeRelatedTo` (`relater.go`):
+        // branch-wise target assignability is only sound when the conditional
+        // has no `infer` positions and is not distribution-dependent (#997).
+        if (self.containsInferTypeParameter(c.extends_type)) return false;
+        if (try self.conditionalIsDistributionDependent(c)) return false;
         if (!try self.sourceAssignableToDeferredConditionalBranch(source_t, c.true_branch)) return false;
         if (!try self.sourceAssignableToDeferredConditionalBranch(source_t, c.false_branch)) return false;
         return true;
@@ -166618,7 +166716,7 @@ pub const Checker = struct {
     fn firstCallableSignatureForContextualReturn(self: *Checker, t: TypeId) ?TypeId {
         if (t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(t);
-        if (flags.is_signature) return t;
+        if (self.interner.isSignature(t)) return t;
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
                 if (self.firstCallableSignatureForContextualReturn(member)) |sig| return sig;
@@ -179212,7 +179310,20 @@ pub const Checker = struct {
             const new_ext = try self.substituteType(c.extends_type, subs);
             const new_tt = try self.substituteType(c.true_branch, subs);
             const new_ff = try self.substituteType(c.false_branch, subs);
-            return self.evalConditionalWithDistribution(new_check, new_ext, new_tt, new_ff, true, c.is_distributive);
+            const result = try self.evalConditionalWithDistribution(new_check, new_ext, new_tt, new_ff, true, c.is_distributive);
+            if (result != t and self.interner.conditionalPayloadOrNull(result) != null) {
+                if (self.alias_display_names.get(t)) |display| {
+                    var empty_visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+                    defer empty_visited.deinit(self.gpa);
+                    if (try self.substitutedAliasDisplayText(t, display, subs, &empty_visited)) |substituted_display| {
+                        try self.alias_display_names.put(self.gpa, result, substituted_display.text);
+                        try self.alias_type_args.put(self.gpa, result, substituted_display.args);
+                    } else if (!self.alias_display_names.contains(result)) {
+                        try self.alias_display_names.put(self.gpa, result, display);
+                    }
+                }
+            }
+            return result;
         }
         if (flags.is_mapped) {
             return try self.substituteMappedType(t, subs);
@@ -190697,6 +190808,7 @@ pub const Checker = struct {
         if (try self.mappedArgumentAssignableWithReverseInference(arg_t, param_t)) return true;
         if (self.mappedArrayLikeArgumentAssignable(arg_t, param_t)) return true;
         if (try self.deferredConditionalSourceAssignableToTarget(arg_t, param_t)) |ok| return ok;
+        if (try self.sourceAssignableToDeferredConditionalTarget(arg_t, param_t)) |ok| return ok;
         if (self.indexedSourceToOpenStringIndexTargetRelation(arg_t, param_t)) |ok| return ok;
         if (try self.checkerAssignableTo(arg_t, param_t)) return true;
         return self.engine.isAssignableTo(arg_t, param_t);
@@ -239951,7 +240063,7 @@ test "checker: optional object writes share legacy and exact semantics across co
         try s.checker.checkSourceFile(s.root);
         try T.expectEqual(@as(usize, if (exact) 14 else 5), s.checker.diagnostics.items.len);
         if (exact) {
-            try T.expectEqual(@as(usize, 4), checkerCountCode(s, TsCodes.exact_optional_property));
+            try T.expectEqual(@as(usize, 6), checkerCountCode(s, TsCodes.exact_optional_property));
             try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.exact_optional_argument_type_mismatch));
             try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.satisfies_constraint));
         }

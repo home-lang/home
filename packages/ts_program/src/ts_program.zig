@@ -26760,3 +26760,121 @@ test "Program: forward generic and lexical-owner function declarations (#765)" {
         }
     }
 }
+
+test "Program: Promise augmentation preserves awaited values across declaration owners" {
+    const globals_source = "interface Array<T>{} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{} interface PromiseConstructor{} declare var Promise: PromiseConstructor;\n";
+    const base_source = "interface PromiseLike<T> { then<TResult1 = T, TResult2 = never>(onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null, onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | undefined | null): PromiseLike<TResult1 | TResult2>; }\ninterface Promise<T> { then<TResult1 = T, TResult2 = never>(onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null, onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | undefined | null): Promise<TResult1 | TResult2>; }\n";
+    const addon_source = "interface Promise<T> { finally(onfinally?: (() => void) | undefined | null): Promise<T>; }\n";
+    const modes = [_]struct { with_finally: bool, reverse: bool }{
+        .{ .with_finally = false, .reverse = false },
+        .{ .with_finally = true, .reverse = false },
+        .{ .with_finally = true, .reverse = true },
+    };
+    const scenarios = [_]struct { source: []const u8, codes: []const u32 }{
+        .{ .source = "export async function use():Promise<void>{}\n", .codes = &.{} },
+        .{ .source = "declare const value:Promise<number>;async function use(){const good:number=await value;const bad:string=await value;}\n", .codes = &.{2322} },
+    };
+    for (modes) |mode| {
+        for (scenarios) |scenario| {
+            var vfs = ts_resolver.VirtualFs.init(T.allocator);
+            defer vfs.deinit();
+            var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+            defer resolver.deinit();
+            var p = Program.init(T.allocator, &resolver);
+            defer p.deinit();
+            _ = try p.add("/globals.d.ts", globals_source);
+            if (mode.with_finally and mode.reverse) _ = try p.add("/addon.d.ts", addon_source);
+            _ = try p.add("/base.d.ts", base_source);
+            if (mode.with_finally and !mode.reverse) _ = try p.add("/addon.d.ts", addon_source);
+            const app = try p.add("/main.ts", scenario.source);
+            var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true, .skip_lib_check = true };
+            ts_driver.applyTargetOption(&options, .esnext);
+            try p.compileAll(options);
+            const c = p.fileById(app).compilation.?;
+            errdefer {
+                std.debug.print("Promise mode with_finally={} reverse={}: {s}\n", .{ mode.with_finally, mode.reverse, scenario.source });
+                for (c.diagnostics.items) |d| std.debug.print("  TS{d} at {d}: {s}\n", .{ d.code, d.pos, d.message });
+            }
+            try T.expectEqual(scenario.codes.len, c.diagnostics.items.len);
+            for (scenario.codes, c.diagnostics.items) |code, diagnostic| {
+                try T.expectEqual(code, diagnostic.code);
+                try T.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, scenario.source, "bad:string").?)), diagnostic.pos);
+            }
+        }
+    }
+}
+
+test "Program: constrained conditional callback contexts and deferred relations (#997)" {
+    const globals_source = "interface Array<T>{} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{} interface Promise<T>{} interface PromiseConstructor{} interface SymbolConstructor{}\n";
+    const Case = struct {
+        source: []const u8,
+        expected_codes: []const u32,
+        must_contain: []const []const u8 = &.{},
+    };
+    const cases = [_]Case{
+        // 1. Number constraint selects false branch `(x: string) => number`, keeping TS2345 + TS2339 on string
+        .{
+            .source = "type C<T extends number>=T extends string?(x:number)=>number:(x:string)=>number; declare function take<T extends number>(cb:C<T>):void; function test<T extends number>(){take<T>(x=>x.missing);}\n",
+            .expected_codes = &.{ 2345, 2339 },
+            .must_contain = &.{ "'(x: string) => any'", "does not exist on type 'string'" },
+        },
+        // 2. String constraint selects true branch `(x: number) => number`, keeping TS2345 + TS2339 on number
+        .{
+            .source = "type C<T extends string>=T extends string?(x:number)=>number:(x:string)=>number; declare function take<T extends string>(cb:C<T>):void; function test<T extends string>(){take<T>(x=>x.missing);}\n",
+            .expected_codes = &.{ 2345, 2339 },
+            .must_contain = &.{ "'(x: number) => any'", "does not exist on type 'number'" },
+        },
+        // 3. Object constraint selects false branch `(x: string) => number`
+        .{
+            .source = "type C<T extends {a:number}>=T extends string?(x:number)=>number:(x:string)=>number; declare function take<T extends {a:number}>(cb:C<T>):void; function test<T extends {a:number}>(){take<T>(x=>x.missing);}\n",
+            .expected_codes = &.{ 2345, 2339 },
+            .must_contain = &.{ "'(x: string) => any'", "does not exist on type 'string'" },
+        },
+        // 4. Nested distributive conditional preserves both numeric context (TS2339) and deferred relation (TS2345)
+        .{
+            .source = "type C<T extends number>=T extends string?(x:number)=>number:(T extends number?(x:number)=>number:(x:number)=>number); declare function take<T extends number>(cb:C<T>):void; function test<T extends number>(){take<T>(x=>x.missing);}\n",
+            .expected_codes = &.{ 2345, 2339 },
+            .must_contain = &.{ "'(x: number) => any'", "does not exist on type 'number'" },
+        },
+        // 5. Unconstrained T keeps default branch-union ambiguity (TS7006)
+        .{
+            .source = "type C<T>=T extends string?(x:number)=>number:(x:string)=>number; declare function take<T>(cb:C<T>):void; function test<T>(){take<T>(x=>x.missing);}\n",
+            .expected_codes = &.{7006},
+        },
+        // 6. Never-boundary skips never distributive constraint and falls back to non-never branch
+        .{
+            .source = "type C<T extends number>=T extends number?never:(x:string)=>number; declare function take<T extends number>(cb:C<T>):void; function test<T extends number>(){take<T>(x=>x.missing);}\n",
+            .expected_codes = &.{ 2345, 2339 },
+            .must_contain = &.{"does not exist on type 'string'"},
+        },
+    };
+    for (cases) |case| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var p = Program.init(T.allocator, &resolver);
+        defer p.deinit();
+        _ = try p.add("/globals.d.ts", globals_source);
+        const app = try p.add("/main.ts", case.source);
+        var options: ts_driver.CompileOptions = .{ .strict = true, .no_emit = true, .no_lib = true, .skip_lib_check = true };
+        ts_driver.applyTargetOption(&options, .esnext);
+        try p.compileAll(options);
+        const c = p.fileById(app).compilation.?;
+        errdefer {
+            std.debug.print("conditional (#997): {s}\n", .{case.source});
+            for (c.diagnostics.items) |d| std.debug.print("  TS{d} at {d}: {s}\n", .{ d.code, d.pos, d.message });
+        }
+        try T.expectEqual(case.expected_codes.len, c.diagnostics.items.len);
+        for (case.expected_codes, c.diagnostics.items) |code, d| {
+            try T.expectEqual(code, d.code);
+        }
+        for (case.must_contain) |needle| {
+            var matched = false;
+            for (c.diagnostics.items) |d| {
+                if (std.mem.indexOf(u8, d.message, needle) != null) matched = true;
+            }
+            try T.expect(matched);
+        }
+    }
+}
