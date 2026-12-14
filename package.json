@@ -38,6 +38,7 @@
     "check:dependencies": "bun scripts/check-dependency-manifests.mjs",
     "check:docs-metadata": "bun scripts/check-docs-metadata.mjs",
     "check:docs-paths": "bun scripts/check-docs-paths.mjs",
+    "bench:compute": "bun bench/compute/run.mjs",
     "test": "bun test --cwd scripts/tests && bun test --cwd packages/action/src && bun test --cwd build-support && bun test --cwd tests/compat",
     "test:compiler": "./pantry/.bin/zig build test",
     "test:ts": "python3 scripts/run-ts-cli-compat.py",
