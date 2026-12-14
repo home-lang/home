@@ -3236,7 +3236,7 @@ fn failBuildCliParse(parse_error: BuildCliParseError) noreturn {
             .{parse_error.argument.?},
         ),
         .unsupported_emit => std.debug.print(
-            "error: unsupported emit mode '{s}' (expected exe or obj)\n",
+            "error: unsupported emit mode '{s}' (expected exe, obj, or asm)\n",
             .{parse_error.argument.?},
         ),
         .output_path_conflicts_with_outdir => std.debug.print(
@@ -3436,12 +3436,13 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         var out_path_owned: ?[]const u8 = null;
         defer if (out_path_owned) |p| allocator.free(p);
 
+        const default_ext: []const u8 = if (options.emit == .obj) ".o" else ".s";
         const out_path = if (options.output_path) |p|
             p
         else if (std.mem.endsWith(u8, file_path, ".home")) blk: {
-            out_path_owned = try std.fmt.allocPrint(allocator, "{s}.s", .{file_path[0 .. file_path.len - 5]});
+            out_path_owned = try std.fmt.allocPrint(allocator, "{s}{s}", .{ file_path[0 .. file_path.len - 5], default_ext });
             break :blk out_path_owned.?;
-        } else "kernel.s";
+        } else if (options.emit == .obj) "kernel.o" else "kernel.s";
 
         std.debug.print("{s}Generating kernel assembly...{s}\n", .{ Color.Green.code(), Color.Reset.code() });
 
@@ -3480,14 +3481,44 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
 
         const asm_code = try codegen.generate(program);
 
-        // Write assembly to file
-        try Io.Dir.cwd().writeFile(g_io, .{
-            .sub_path = out_path,
-            .data = asm_code,
-        });
+        if (options.emit == .obj) {
+            const tmp_asm = try std.fmt.allocPrint(allocator, "{s}.tmp.s", .{out_path});
+            defer allocator.free(tmp_asm);
+            defer Io.Dir.cwd().deleteFile(g_io, tmp_asm) catch {};
+            try Io.Dir.cwd().writeFile(g_io, .{
+                .sub_path = tmp_asm,
+                .data = asm_code,
+            });
+            const zig_target = switch (kernel_arch) {
+                .x86_64 => "x86_64-freestanding",
+                .aarch64 => "aarch64-freestanding",
+            };
+            const asm_res = try std.process.run(allocator, g_io, .{
+                .argv = &.{ "zig", "cc", "-c", "-x", "assembler", "-target", zig_target, tmp_asm, "-o", out_path },
+            });
+            defer allocator.free(asm_res.stdout);
+            defer allocator.free(asm_res.stderr);
+            if (asm_res.term != .exited or asm_res.term.exited != 0) {
+                std.debug.print("{s}Error:{s} kernel assembler failed for {s}:\n{s}\n", .{
+                    Color.Red.code(), Color.Reset.code(), zig_target, asm_res.stderr,
+                });
+                return error.AssemblerFailed;
+            }
+            std.debug.print("\n{s}Success:{s} Generated freestanding kernel object: {s} ({s})\n", .{
+                Color.Green.code(), Color.Reset.code(), out_path, zig_target,
+            });
+        } else {
+            // Write assembly to file
+            try Io.Dir.cwd().writeFile(g_io, .{
+                .sub_path = out_path,
+                .data = asm_code,
+            });
 
-        std.debug.print("\n{s}Success:{s} Generated kernel assembly: {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
-        std.debug.print("{s}Info:{s} Assemble with: as -o {s}.o {s}\n", .{ Color.Blue.code(), Color.Reset.code(), out_path[0 .. out_path.len - 2], out_path });
+            std.debug.print("\n{s}Success:{s} Generated kernel assembly: {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
+            std.debug.print("{s}Info:{s} Assemble with: zig cc -c -x assembler -target {s}-freestanding {s} -o {s}.o\n", .{
+                Color.Blue.code(), Color.Reset.code(), kernel_arch.triplePrefix(), out_path, out_path[0 .. out_path.len - 2],
+            });
+        }
     } else {
         // Normal mode: generate executable or relocatable object (--emit=obj)
         var owned_default_out: ?[]u8 = null;

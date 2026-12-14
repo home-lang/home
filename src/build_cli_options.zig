@@ -4,6 +4,7 @@ const codegen = @import("codegen");
 pub const EmitMode = enum {
     exe,
     obj,
+    @"asm",
 };
 
 pub const Options = struct {
@@ -171,12 +172,14 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
             return .{ .err = .{ .kind = .unsupported_sourcemap, .argument = value } };
         }
     }
-    var emit: EmitMode = .exe;
+    var emit: EmitMode = if (kernel_mode) .@"asm" else .exe;
     if (emit_raw) |value| {
         if (std.mem.eql(u8, value, "exe")) {
             emit = .exe;
         } else if (std.mem.eql(u8, value, "obj") or std.mem.eql(u8, value, "object")) {
             emit = .obj;
+        } else if (std.mem.eql(u8, value, "asm") or std.mem.eql(u8, value, "s")) {
+            emit = .@"asm";
         } else {
             return .{ .err = .{ .kind = .unsupported_emit, .argument = value } };
         }
@@ -227,6 +230,26 @@ test "build options keep type errors fatal by default" {
         .err => return error.ExpectedBuildOptions,
     };
     try std.testing.expect(!options.allow_type_errors);
+}
+
+test "build options support --kernel --target=aarch64-freestanding --emit=asm|obj (#15, #583)" {
+    const asm_args = [_][:0]const u8{ "--kernel", "--target=aarch64-freestanding", "kernel.home" };
+    const asm_opts = switch (parse(&asm_args)) {
+        .ok => |value| value,
+        .err => return error.ExpectedBuildOptions,
+    };
+    try std.testing.expect(asm_opts.kernel_mode);
+    try std.testing.expectEqual(EmitMode.@"asm", asm_opts.emit);
+    try std.testing.expectEqualStrings("aarch64-freestanding", asm_opts.target.?);
+
+    const obj_args = [_][:0]const u8{ "--kernel", "--target=aarch64-freestanding", "--emit=obj", "kernel.home", "-o", "kernel.o" };
+    const obj_opts = switch (parse(&obj_args)) {
+        .ok => |value| value,
+        .err => return error.ExpectedBuildOptions,
+    };
+    try std.testing.expect(obj_opts.kernel_mode);
+    try std.testing.expectEqual(EmitMode.obj, obj_opts.emit);
+    try std.testing.expectEqualStrings("kernel.o", obj_opts.output_path.?);
 }
 
 test "build options retain output target and sourcemap validation" {

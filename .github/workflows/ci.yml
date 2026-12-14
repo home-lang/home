@@ -164,6 +164,24 @@ jobs:
           chmod +x tests/integration/test_runner.sh
           ./tests/integration/test_runner.sh
 
+      - name: Verify aarch64-freestanding Kernel Cross-Assembly (#582, #583, #584)
+        if: matrix.arch == 'x86_64' && matrix.platform == 'linux'
+        run: |
+          cat <<'EOF' > /tmp/ci_kernel_arm64.home
+          export fn kmain(uart: u64) u32 {
+              mmio_write32(uart, 0x41)
+              barrier_full()
+              let v: u32 = mmio_read32(uart)
+              barrier_loads()
+              barrier_stores()
+              barrier_sync()
+              return v
+          }
+          EOF
+          ./zig-out/bin/home build --kernel --target=aarch64-freestanding --emit=obj /tmp/ci_kernel_arm64.home -o /tmp/ci_kernel_arm64.o
+          readelf -h /tmp/ci_kernel_arm64.o | grep -q 'AArch64'
+          rm -f /tmp/ci_kernel_arm64.home /tmp/ci_kernel_arm64.o
+
       - name: Run Integration Tests (Windows)
         if: matrix.platform == 'windows' && matrix.arch == 'x86_64'
         shell: bash

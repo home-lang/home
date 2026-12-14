@@ -5309,6 +5309,16 @@ pub fn build(b: *std.Build) void {
     dependOnTest(test_step, &run_diagnostics_tests.step, test_filter, "diagnostics");
     dependOnTest(test_step, &run_interpreter_tests.step, test_filter, "interpreter");
     dependOnTest(test_step, &run_formatter_tests.step, test_filter, "formatter");
+    // Kernel target abstraction tests (x86_64 & aarch64 freestanding, MMIO & barriers — #582, #583, #584)
+    const kernel_target_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/codegen/src/kernel_target.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_kernel_target_tests = b.addRunArtifact(kernel_target_tests);
+    dependOnTest(test_step, &run_kernel_target_tests.step, test_filter, "codegen");
     dependOnTest(test_step, &run_codegen_tests.step, test_filter, "codegen");
     dependOnTest(test_step, &run_linker_tests.step, test_filter, "linker");
     dependOnTest(test_step, &run_linker_integration_tests.step, test_filter, "linker_integration");

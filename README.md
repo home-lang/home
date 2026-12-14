@@ -805,8 +805,12 @@ fn main() {
 ```
 
 ```bash
-home build hello.home    # native executable, nothing to install beside it
+home build hello.home    # native executable (x86_64 & aarch64), nothing to install beside it
 ./hello                  # Hello, Home!
+
+# Cross-compile native executables or freestanding kernel objects (#15, #583, #795)
+home build hello.home --target=aarch64-linux
+home build kernel.home --kernel --target=aarch64-freestanding --emit=asm|obj
 
 home run hello.home      # or run it directly
 home check hello.home    # type-check without building
