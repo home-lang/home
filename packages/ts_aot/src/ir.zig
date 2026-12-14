@@ -71,13 +71,29 @@ pub const Opcode = enum(u8) {
     bit_and,
     bit_or,
     bit_xor,
+    bit_not,
     shl,
     shr,
+    ushr,
     add_f64,
     sub_f64,
     mul_f64,
     div_f64,
     neg_f64,
+
+    // Hardware math intrinsics (single ARM64/x64 instruction)
+    math_sqrt,
+    math_abs,
+    math_floor,
+    math_ceil,
+    math_trunc,
+    math_min,
+    math_max,
+    math_imul,
+    math_clz32,
+
+    // Branchless conditional select (`a ? b : c` -> ARM64 CSEL / x64 CMOV)
+    select,
 
     // Comparisons (produce bool_t)
     cmp_eq,
@@ -111,22 +127,33 @@ pub const Opcode = enum(u8) {
     get_prop_ic,
     set_prop_ic,
 
-    // Dynamic arrays, closures, cells, strings
+    // Dynamic arrays, packed unboxed arrays, closures, cells, strings
     alloc_array,
     array_push,
+    array_len,
     get_elem,
     set_elem,
+    alloc_packed_array,
+    packed_array_push,
+    get_packed_elem,
+    set_packed_elem,
+    packed_array_sum_i64,
+    packed_array_sum_f64,
     alloc_closure,
+    call_closure,
     alloc_cell,
     load_cell,
     store_cell,
     str_concat,
+    str_len,
+    typeof_val,
 
     // Runtime & static calls
     call_static,
     call_rt,
     print_i64,
     print_f64,
+    print_str,
     print_val,
     gc_safepoint,
 
@@ -151,11 +178,15 @@ pub const Opcode = enum(u8) {
             .set_prop_ic,
             .array_push,
             .set_elem,
+            .packed_array_push,
+            .set_packed_elem,
             .store_cell,
             .call_static,
+            .call_closure,
             .call_rt,
             .print_i64,
             .print_f64,
+            .print_str,
             .print_val,
             .gc_safepoint,
             .throw_exc,
@@ -196,6 +227,7 @@ pub const BasicBlock = struct {
     id: BlockId,
     is_cold: bool = false,
     is_catch_pad: bool = false,
+    is_dead: bool = false,
     insts: std.ArrayListUnmanaged(InstId) = .empty,
 
     pub fn deinit(self: *BasicBlock, allocator: std.mem.Allocator) void {
@@ -351,6 +383,7 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
     const n_blocks: u32 = @intCast(f.blocks.items.len);
 
     for (f.blocks.items) |blk| {
+        if (blk.is_dead) continue;
         var saw_term = false;
         for (blk.insts.items) |iid| {
             if (iid >= n_insts) return error.InvalidOperand;
@@ -379,6 +412,8 @@ pub fn verifyFunction(f: *const FunctionIr) VerifyError!void {
 pub const ModuleIr = struct {
     allocator: std.mem.Allocator,
     functions: std.ArrayListUnmanaged(FunctionIr) = .empty,
+    /// Static UTF-8 string pool indexed by `.const_str` `imm_i64` (emitted into `.rodata`).
+    strings: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) ModuleIr {
         return .{ .allocator = allocator };
@@ -387,6 +422,17 @@ pub const ModuleIr = struct {
     pub fn deinit(self: *ModuleIr) void {
         for (self.functions.items) |*f| f.deinit();
         self.functions.deinit(self.allocator);
+        for (self.strings.items) |s| self.allocator.free(s);
+        self.strings.deinit(self.allocator);
+    }
+
+    pub fn addString(self: *ModuleIr, text: []const u8) !u32 {
+        for (self.strings.items, 0..) |existing, i| {
+            if (std.mem.eql(u8, existing, text)) return @intCast(i);
+        }
+        const id: u32 = @intCast(self.strings.items.len);
+        try self.strings.append(self.allocator, try self.allocator.dupe(u8, text));
+        return id;
     }
 
     pub fn verify(self: *const ModuleIr) VerifyError!void {

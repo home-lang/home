@@ -449,6 +449,73 @@ pub export fn __home_rt_print_i64(rt: *AotRuntime, n: i64) callconv(.c) void {
     rt.writeStdout(txt);
 }
 
+/// Zero-copy / bump-allocated string header used by AOT-compiled native code.
+/// Layout: `ptr` at +0, `len` at +8 (16 bytes total).
+pub const SimpleStr = extern struct {
+    ptr: [*]const u8,
+    len: u64,
+
+    pub fn slice(self: *const SimpleStr) []const u8 {
+        return self.ptr[0..self.len];
+    }
+};
+
+/// Unboxed contiguous 64-bit element array (`i64` or `f64` bit patterns) for Tier-A AOT code.
+/// Fixed ABI layout allows inline bounds-checked loads/stores and NEON/SSE2 SIMD loops:
+/// `data` at +0, `len` at +8, `cap` at +16.
+pub const PackedArray = extern struct {
+    data: ?[*]u64,
+    len: u64,
+    cap: u64,
+};
+
+/// Compact closure pair (`fn_ptr` at +0, `env` at +8) for direct `blr`/`call` indirect invocation.
+pub const SimpleClosure = extern struct {
+    fn_ptr: *const anyopaque,
+    env: ?*const anyopaque,
+};
+
+/// Fast bump-pointer nursery slab for zero-ceremony AOT object/string/array allocation.
+const Slab = struct {
+    next: ?*Slab = null,
+    buf: []align(8) u8,
+};
+
+const BumpNursery = struct {
+    cur: ?[*]align(8) u8 = null,
+    end: usize = 0,
+    slabs: ?*Slab = null,
+
+    fn alloc(self: *BumpNursery, bytes: usize) ?[*]align(8) u8 {
+        const aligned = std.mem.alignForward(usize, @max(bytes, 8), 8);
+        if (self.cur) |p| {
+            const addr = @intFromPtr(p);
+            if (addr + aligned <= self.end) {
+                const next_addr = addr + aligned;
+                self.cur = @ptrFromInt(next_addr);
+                @memset(p[0..aligned], 0);
+                return p;
+            }
+        }
+        const slab_cap = std.mem.alignForward(usize, @max(aligned * 2, 256 * 1024), 4096);
+        const raw = std.heap.c_allocator.alignedAlloc(u8, .@"8", slab_cap) catch return null;
+        const node = std.heap.c_allocator.create(Slab) catch {
+            std.heap.c_allocator.free(raw);
+            return null;
+        };
+        node.* = .{ .next = self.slabs, .buf = raw };
+        self.slabs = node;
+        self.cur = @ptrFromInt(@intFromPtr(raw.ptr) + aligned);
+        self.end = @intFromPtr(raw.ptr) + raw.len;
+        @memset(raw[0..aligned], 0);
+        return raw.ptr;
+    }
+};
+
+threadlocal var g_nursery: BumpNursery = .{};
+threadlocal var g_simple_exc_active: bool = false;
+threadlocal var g_simple_exc_bits: u64 = Value.undefinedVal().bits();
+
 /// Direct runtime-free stdout print helpers for unboxed AOT-compiled `console.log`.
 pub export fn __home_rt_console_log_i64(n: i64) callconv(.c) void {
     var buf: [32]u8 = undefined;
@@ -471,21 +538,246 @@ pub export fn __home_rt_console_log_f64(v: f64) callconv(.c) void {
     _ = std.c.write(1, txt.ptr, txt.len);
 }
 
-pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
-    const txt = formatValueAlloc(std.heap.c_allocator, Value.fromBits(val_bits)) catch return;
-    defer std.heap.c_allocator.free(txt);
-    _ = std.c.write(1, txt.ptr, txt.len);
+pub export fn __home_rt_console_log_str(s: ?*const SimpleStr) callconv(.c) void {
+    const str = s orelse {
+        const u = "undefined\n";
+        _ = std.c.write(1, u.ptr, u.len);
+        return;
+    };
+    const bytes = str.slice();
+    // Single-syscall stack buffer fast path for strings <= 4095 bytes (zero malloc!).
+    if (bytes.len < 4096) {
+        var stack_buf: [4096]u8 = undefined;
+        @memcpy(stack_buf[0..bytes.len], bytes);
+        stack_buf[bytes.len] = '\n';
+        _ = std.c.write(1, &stack_buf, bytes.len + 1);
+        return;
+    }
+    _ = std.c.write(1, bytes.ptr, bytes.len);
     const nl = "\n";
     _ = std.c.write(1, nl.ptr, 1);
 }
 
-/// Lightweight zero-initialized AotObject allocator for closed-world fixed-offset classes.
+pub export fn __home_rt_console_log_val(val_bits: u64) callconv(.c) void {
+    const v = Value.fromBits(val_bits);
+    if (v.isNumber()) {
+        __home_rt_console_log_f64(v.asNumber());
+        return;
+    }
+    switch (v.tag() orelse .undefined) {
+        .undefined => {
+            const s = "undefined\n";
+            _ = std.c.write(1, s.ptr, s.len);
+            return;
+        },
+        .null => {
+            const s = "null\n";
+            _ = std.c.write(1, s.ptr, s.len);
+            return;
+        },
+        .boolean => {
+            const s = if (v.asBool()) "true\n" else "false\n";
+            _ = std.c.write(1, s.ptr, s.len);
+            return;
+        },
+        .closure => {
+            const s = "[Function]\n";
+            _ = std.c.write(1, s.ptr, s.len);
+            return;
+        },
+        .string => {
+            const sc = v.asPtr(StrCell);
+            const ss = SimpleStr{ .ptr = sc.ptr, .len = sc.len };
+            __home_rt_console_log_str(&ss);
+            return;
+        },
+        else => {},
+    }
+    const txt = formatValueAlloc(std.heap.c_allocator, v) catch return;
+    defer std.heap.c_allocator.free(txt);
+    if (txt.len < 4096) {
+        var stack_buf: [4096]u8 = undefined;
+        @memcpy(stack_buf[0..txt.len], txt);
+        stack_buf[txt.len] = '\n';
+        _ = std.c.write(1, &stack_buf, txt.len + 1);
+    } else {
+        _ = std.c.write(1, txt.ptr, txt.len);
+        const nl = "\n";
+        _ = std.c.write(1, nl.ptr, 1);
+    }
+}
+
+/// Fast bump-nursery zero-initialized AotObject allocator for closed-world fixed-offset classes.
 pub export fn __home_rt_obj_alloc_simple(slot_count: u32) callconv(.c) ?*anyopaque {
     const slots = @max(@as(usize, slot_count), 1);
     const total = cs.AotObjectHeader.SLOTS_OFFSET + slots * @sizeOf(u64);
-    const mem = std.heap.c_allocator.alloc(u8, total) catch return null;
-    @memset(mem, 0);
-    return @ptrCast(mem.ptr);
+    const ptr = g_nursery.alloc(total) orelse return null;
+    return @ptrCast(ptr);
+}
+
+/// Zero-copy string wrapper pointing into `.rodata` or bump-allocated byte slice.
+pub export fn __home_rt_str_from_lit(ptr: [*]const u8, len: u64) callconv(.c) ?*SimpleStr {
+    const mem = g_nursery.alloc(@sizeOf(SimpleStr)) orelse return null;
+    const s: *SimpleStr = @ptrCast(mem);
+    s.* = .{ .ptr = ptr, .len = len };
+    return s;
+}
+
+pub export fn __home_rt_str_len(s: ?*const SimpleStr) callconv(.c) i64 {
+    const str = s orelse return 0;
+    return @intCast(str.len);
+}
+
+/// Single-allocation fused SimpleStr concatenation (header + bytes in one bump alloc!).
+pub export fn __home_rt_str_concat_simple(a: ?*const SimpleStr, b: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const sa = if (a) |p| p.slice() else "undefined";
+    const sb = if (b) |p| p.slice() else "undefined";
+    const total_len = sa.len + sb.len;
+    const mem = g_nursery.alloc(@sizeOf(SimpleStr) + total_len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    @memcpy(dst[0..sa.len], sa);
+    @memcpy(dst[sa.len .. sa.len + sb.len], sb);
+    out.* = .{ .ptr = dst, .len = total_len };
+    return out;
+}
+
+pub export fn __home_rt_i64_to_str(n: i64) callconv(.c) ?*SimpleStr {
+    var buf: [32]u8 = undefined;
+    const txt = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return null;
+    const mem = g_nursery.alloc(@sizeOf(SimpleStr) + txt.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    @memcpy(dst[0..txt.len], txt);
+    out.* = .{ .ptr = dst, .len = txt.len };
+    return out;
+}
+
+pub export fn __home_rt_f64_to_str(v: f64) callconv(.c) ?*SimpleStr {
+    var buf: [64]u8 = undefined;
+    const txt = if (std.math.isNan(v))
+        "NaN"
+    else if (std.math.isPositiveInf(v))
+        "Infinity"
+    else if (std.math.isNegativeInf(v))
+        "-Infinity"
+    else if (@floor(v) == v and @abs(v) < 9007199254740992.0)
+        std.fmt.bufPrint(&buf, "{d}", .{@as(i64, @intFromFloat(v))}) catch return null
+    else
+        std.fmt.bufPrint(&buf, "{d}", .{v}) catch return null;
+    const mem = g_nursery.alloc(@sizeOf(SimpleStr) + txt.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    @memcpy(dst[0..txt.len], txt);
+    out.* = .{ .ptr = dst, .len = txt.len };
+    return out;
+}
+
+const TYPEOF_NUMBER = SimpleStr{ .ptr = "number", .len = 6 };
+const TYPEOF_BOOLEAN = SimpleStr{ .ptr = "boolean", .len = 7 };
+const TYPEOF_STRING = SimpleStr{ .ptr = "string", .len = 6 };
+const TYPEOF_OBJECT = SimpleStr{ .ptr = "object", .len = 6 };
+const TYPEOF_FUNCTION = SimpleStr{ .ptr = "function", .len = 8 };
+const TYPEOF_UNDEFINED = SimpleStr{ .ptr = "undefined", .len = 9 };
+
+/// Zero-allocation static `typeof` string lookup by compile-time/runtime kind code.
+pub export fn __home_rt_typeof_simple(kind: u64) callconv(.c) *const SimpleStr {
+    return switch (kind) {
+        1 => &TYPEOF_NUMBER,
+        2 => &TYPEOF_BOOLEAN,
+        3 => &TYPEOF_STRING,
+        4 => &TYPEOF_OBJECT,
+        5 => &TYPEOF_FUNCTION,
+        else => &TYPEOF_UNDEFINED,
+    };
+}
+
+/// Unboxed packed 64-bit array (`i64` / `f64`) runtime helpers.
+pub export fn __home_rt_packed_arr_new(initial_cap: u64) callconv(.c) ?*PackedArray {
+    const cap = @max(initial_cap, 8);
+    const hdr_mem = g_nursery.alloc(@sizeOf(PackedArray)) orelse return null;
+    const arr: *PackedArray = @ptrCast(hdr_mem);
+    const buf = std.heap.c_allocator.alloc(u64, @intCast(cap)) catch return null;
+    @memset(buf, 0);
+    arr.* = .{ .data = buf.ptr, .len = 0, .cap = cap };
+    return arr;
+}
+
+pub export fn __home_rt_packed_arr_push(arr_opt: ?*PackedArray, bits: u64) callconv(.c) u64 {
+    const arr = arr_opt orelse return 0;
+    if (arr.len >= arr.cap) {
+        // 2x growth for small arrays, 1.5x growth above 64K elements; use realloc for in-place VM growth!
+        const new_cap = if (arr.cap >= 65536) arr.cap + (arr.cap >> 1) else @max(arr.cap * 2, 16);
+        const new_bytes = @as(usize, @intCast(new_cap)) * @sizeOf(u64);
+        const raw = std.c.realloc(if (arr.data) |p| @ptrCast(p) else null, new_bytes) orelse return arr.len;
+        arr.data = @ptrCast(@alignCast(raw));
+        arr.cap = new_cap;
+    }
+    arr.data.?[@intCast(arr.len)] = bits;
+    arr.len += 1;
+    return arr.len;
+}
+
+pub export fn __home_rt_packed_arr_get(arr_opt: ?*const PackedArray, idx: i64) callconv(.c) u64 {
+    const arr = arr_opt orelse return 0;
+    if (idx < 0 or @as(u64, @intCast(idx)) >= arr.len) return 0;
+    return arr.data.?[@intCast(idx)];
+}
+
+pub export fn __home_rt_packed_arr_set(arr_opt: ?*PackedArray, idx: i64, bits: u64) callconv(.c) u64 {
+    const arr = arr_opt orelse return bits;
+    if (idx < 0) return bits;
+    const uidx: u64 = @intCast(idx);
+    if (uidx >= arr.cap) {
+        const new_cap = @max(uidx + 1, arr.cap * 2);
+        const new_buf = std.heap.c_allocator.alloc(u64, @intCast(new_cap)) catch return bits;
+        @memset(new_buf, 0);
+        if (arr.data) |old| {
+            @memcpy(new_buf[0..@intCast(arr.len)], old[0..@intCast(arr.len)]);
+            std.heap.c_allocator.free(old[0..@intCast(arr.cap)]);
+        }
+        arr.data = new_buf.ptr;
+        arr.cap = new_cap;
+    }
+    arr.data.?[@intCast(uidx)] = bits;
+    if (uidx + 1 > arr.len) arr.len = uidx + 1;
+    return bits;
+}
+
+pub export fn __home_rt_packed_arr_len(arr_opt: ?*const PackedArray) callconv(.c) i64 {
+    const arr = arr_opt orelse return 0;
+    return @intCast(arr.len);
+}
+
+/// Runtime-free thread-local exceptions, closures, and mutable capture cells.
+pub export fn __home_rt_throw_simple(val_bits: u64) callconv(.c) void {
+    g_simple_exc_active = true;
+    g_simple_exc_bits = val_bits;
+}
+
+pub export fn __home_rt_has_exc_simple() callconv(.c) u64 {
+    return if (g_simple_exc_active) 1 else 0;
+}
+
+pub export fn __home_rt_take_exc_simple() callconv(.c) u64 {
+    const bits = g_simple_exc_bits;
+    g_simple_exc_active = false;
+    g_simple_exc_bits = Value.undefinedVal().bits();
+    return bits;
+}
+
+pub export fn __home_rt_cell_new_simple(init_bits: u64) callconv(.c) ?*u64 {
+    const mem = g_nursery.alloc(@sizeOf(u64)) orelse return null;
+    const cell: *u64 = @ptrCast(mem);
+    cell.* = init_bits;
+    return cell;
+}
+
+pub export fn __home_rt_closure_new_simple(fn_ptr: *const anyopaque, env_ptr: ?*const anyopaque) callconv(.c) ?*SimpleClosure {
+    const mem = g_nursery.alloc(@sizeOf(SimpleClosure)) orelse return null;
+    const clo: *SimpleClosure = @ptrCast(mem);
+    clo.* = .{ .fn_ptr = fn_ptr, .env = env_ptr };
+    return clo;
 }
 
 pub export fn __home_rt_feature_removed(rt: *AotRuntime, feature_id: u32) callconv(.c) u64 {

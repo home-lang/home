@@ -79,7 +79,7 @@ pub const CachedObjectResult = struct {
 /// Compute deterministic SHA-256 cache key for a module object.
 pub fn computeModuleHash(target: TargetTriple, level: opt_mod.OptLevel, source_bytes: []const u8) [64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("home-aot-v6\x00");
+    hasher.update("home-aot-v12\x00");
     hasher.update(target.zigTriple());
     hasher.update("\x00");
     hasher.update(@tagName(level));
@@ -188,12 +188,18 @@ pub fn linkExecutable(
     if (opts.gc_sections) {
         if (opts.target == .aarch64_macos or opts.target == .x86_64_macos) {
             try argv.append(allocator, "-Wl,-dead_strip");
+            try argv.append(allocator, "-Wl,-dead_strip_dylibs");
         } else if (opts.target == .aarch64_linux or opts.target == .x86_64_linux) {
             try argv.append(allocator, "-Wl,--gc-sections");
         }
     }
-    if (opts.strip and (opts.target == .aarch64_linux or opts.target == .x86_64_linux)) {
-        try argv.append(allocator, "-s");
+    if (opts.strip) {
+        if (opts.target == .aarch64_linux or opts.target == .x86_64_linux) {
+            try argv.append(allocator, "-s");
+        } else if (opts.target == .aarch64_macos or opts.target == .x86_64_macos) {
+            try argv.append(allocator, "-Wl,-S");
+            try argv.append(allocator, "-Wl,-x");
+        }
     }
 
     try argv.append(allocator, "-o");
@@ -203,6 +209,7 @@ pub fn linkExecutable(
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) {
+        if (res.stderr.len > 0) std.debug.print("[home-link] {s}\n", .{res.stderr});
         return error.LinkFailed;
     }
 

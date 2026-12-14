@@ -162,3 +162,115 @@ test('home compile enforces --no-eval, supports --explain=json, --macos-app, and
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT compiles Math.* intrinsics, native f64 FMA, packed arrays + NEON sum, object literals, and strings matching Node.js', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-features-'))
+  try {
+    const src = `
+function sumArr(arr: number[]): number {
+  let s: number = 0;
+  for (let i: number = 0; i < arr.length; i++) {
+    s += arr[i];
+  }
+  return s;
+}
+
+function testMathAndObjects(): number {
+  const p = { x: 3, y: 4 };
+  const h = Math.sqrt(p.x * p.x + p.y * p.y);
+  const a = Math.abs(-17) + Math.min(9, 4) + Math.max(2, 8);
+  const b = Math.floor(3.9) + Math.ceil(3.1) + Math.trunc(-2.8);
+  const c = Math.imul(7, 6) + Math.clz32(16);
+  return h + a + b + c;
+}
+
+const nums = [10, 20, 30, 40, 50];
+nums.push(60);
+nums[1] = 25;
+console.log(nums.length);
+console.log(sumArr(nums));
+console.log(testMathAndObjects());
+const greeting = "hello " + "aot-" + 42;
+console.log(greeting);
+console.log(greeting.length);
+console.log(typeof greeting);
+console.log(typeof nums.length);
+`
+    const tsFile = join(dir, 'features.ts')
+    const outBin = join(dir, 'features_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('home compile AOT compiles break/continue, do-while, switch, ternary, logical ops, arrows, try/catch, tail recursion, and untyped JS', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-ctrl-'))
+  try {
+    const src = `
+function tailSum(n, acc) {
+  if (n <= 0) return acc;
+  return tailSum(n - 1, acc + n);
+}
+
+function ctrlDemo(x) {
+  let s = 0;
+  let i = 0;
+  do {
+    i++;
+    if (i === 3) continue;
+    if (i === 8) break;
+    s += i;
+  } while (i < 20);
+
+  let sw = 0;
+  switch (x) {
+    case 1:
+      sw = 10;
+      break;
+    case 2:
+      sw = 20;
+      break;
+    default:
+      sw = 99;
+      break;
+  }
+
+  const dbl = (v) => v * 2;
+  const pick = x > 1 ? dbl(sw) : 5;
+  const bits = (~0 & 255) + (16 >>> 2) + (!0 ? 1 : 0);
+  const logic = (x > 0 && 7) + (0 || 11);
+
+  let caught = 0;
+  try {
+    throw 42;
+  } catch (e) {
+    caught = e;
+  }
+  return s + pick + bits + logic + caught;
+}
+
+console.log(tailSum(100, 0));
+console.log(ctrlDemo(2));
+`
+    const jsFile = join(dir, 'ctrl.js')
+    const outBin = join(dir, 'ctrl_aot')
+    writeFileSync(jsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [jsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(jsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'AOT untyped JS output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

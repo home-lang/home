@@ -67,13 +67,16 @@ const RegPlan = struct {
     used_callee_count: usize,
     has_calls: bool,
     sub_rsp_bytes: u32,
+    gc_reg_bitmap: u32,
     gc_slot_bitmap: u64,
+    stack_obj_offsets: []i32,
     emit_order: []ir.BlockId,
 
     fn deinit(self: *RegPlan, allocator: std.mem.Allocator) void {
         allocator.free(self.locs);
         allocator.free(self.fused_cmp);
         allocator.free(self.use_count);
+        allocator.free(self.stack_obj_offsets);
         allocator.free(self.emit_order);
     }
 };
@@ -270,11 +273,15 @@ pub const X64SsaBackend = struct {
         errdefer emit_order_list.deinit(self.allocator);
         for ([_]bool{ false, true }) |cold_pass| {
             for (f.blocks.items) |blk| {
-                if (blk.is_cold == cold_pass) try emit_order_list.append(self.allocator, blk.id);
+                if (!blk.is_dead and blk.is_cold == cold_pass) try emit_order_list.append(self.allocator, blk.id);
             }
         }
         const emit_order = try emit_order_list.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(emit_order);
+
+        const stack_obj_offsets = try self.allocator.alloc(i32, n);
+        errdefer self.allocator.free(stack_obj_offsets);
+        @memset(stack_obj_offsets, 0);
 
         var call_positions: std.ArrayListUnmanaged(u32) = .empty;
         defer call_positions.deinit(self.allocator);
@@ -464,9 +471,18 @@ pub const X64SsaBackend = struct {
         }
 
         // Convert spill slot indices into negative rbp offsets below saved callee-saved regs.
+        var gc_reg_bitmap: u32 = 0;
         var gc_slot_bitmap: u64 = 0;
         for (f.insts.items) |inst| {
             if (inst.dead) continue;
+            if (inst.ty.isGcTraced() and locs[inst.id] == .reg) {
+                for (CALLEE_REGS, 0..) |cr, ci| {
+                    if (cr == locs[inst.id].reg) {
+                        gc_reg_bitmap |= (@as(u32, 1) << @intCast(ci));
+                        break;
+                    }
+                }
+            }
             if (locs[inst.id] == .spill) {
                 const idx_u: usize = @intCast(locs[inst.id].spill);
                 if (inst.ty.isGcTraced() and idx_u < 64) {
@@ -476,9 +492,19 @@ pub const X64SsaBackend = struct {
             }
         }
 
+        // Reserve frame space for non-eliminated `alloc_stack_obj` instances!
+        var stack_obj_bytes: u32 = 0;
+        for (f.insts.items) |inst| {
+            if (inst.dead or inst.op != .alloc_stack_obj) continue;
+            const slots: usize = if (inst.imm_i64 > 0) @intCast(inst.imm_i64) else 4;
+            const sz: u32 = @intCast(std.mem.alignForward(usize, aot_rt.AotObjectHeader.SLOTS_OFFSET + slots * 8, 16));
+            stack_obj_bytes += sz;
+            stack_obj_offsets[inst.id] = -@as(i32, @intCast(next_callee * 8 + spill_count * 8 + stack_obj_bytes));
+        }
+
         const shadow: u32 = if (self.abi == .win64 and has_calls) 32 else 0;
         const callee_bytes: u32 = @intCast(next_callee * 8);
-        const spill_bytes: u32 = spill_count * 8;
+        const spill_bytes: u32 = spill_count * 8 + stack_obj_bytes;
         const total_below_rbp: u32 = std.mem.alignForward(u32, callee_bytes + spill_bytes + shadow, 16);
         const sub_rsp_bytes: u32 = if (total_below_rbp > callee_bytes) total_below_rbp - callee_bytes else 0;
 
@@ -489,7 +515,9 @@ pub const X64SsaBackend = struct {
             .used_callee_count = next_callee,
             .has_calls = has_calls,
             .sub_rsp_bytes = sub_rsp_bytes,
+            .gc_reg_bitmap = gc_reg_bitmap,
             .gc_slot_bitmap = gc_slot_bitmap,
+            .stack_obj_offsets = stack_obj_offsets,
             .emit_order = emit_order,
         };
     }
@@ -651,6 +679,7 @@ pub const X64SsaBackend = struct {
                 try self.storeRegToVal(plan, inst.id, dst);
             },
             .alloc_local => {
+                if (inst.imm_i64 == 1) return; // skip redundant zero-init
                 const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
                 try self.asm_buf.xorRegReg(dst, dst);
                 try self.storeRegToVal(plan, inst.id, dst);
@@ -816,7 +845,13 @@ pub const X64SsaBackend = struct {
                 }
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
-            .alloc_aot_obj, .alloc_stack_obj => {
+            .alloc_stack_obj => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                try self.asm_buf.leaRegMem(dst, .rbp, plan.stack_obj_offsets[inst.id]);
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .alloc_aot_obj => {
                 const slots: i64 = if (inst.imm_i64 > 0) inst.imm_i64 else 4;
                 try self.asm_buf.movRegImm64(self.argReg(0), slots);
                 try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
@@ -828,6 +863,108 @@ pub const X64SsaBackend = struct {
                     .symbol = try self.allocator.dupe(u8, "__home_rt_obj_alloc_simple"),
                 });
                 try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .bit_not => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const ra = try self.loadValToReg(plan, inst.a, dst);
+                if (ra != dst) try self.asm_buf.movRegReg(dst, ra);
+                try self.asm_buf.notReg(dst);
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .ushr => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const ra = try self.loadValToReg(plan, inst.a, dst);
+                if (ra != dst) try self.asm_buf.movRegReg(dst, ra);
+                if (plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const >= 0 and plan.locs[inst.b].inline_const <= 63) {
+                    try self.asm_buf.shrRegImm8(dst, @intCast(plan.locs[inst.b].inline_const));
+                } else {
+                    const rb = try self.loadValToReg(plan, inst.b, .rcx);
+                    if (rb != .rcx) try self.asm_buf.movRegReg(.rcx, rb);
+                    try self.asm_buf.shrRegCl(dst);
+                }
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .math_sqrt => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                if (ra != .rax) try self.asm_buf.movRegReg(.rax, ra);
+                // movq xmm0, rax; sqrtsd xmm0, xmm0 (F2 0F 51 C0); movq rax, xmm0
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0xF2, 0x0F, 0x51, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0 });
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .array_len, .str_len => {
+                if (plan.locs[inst.id] == .none) return;
+                const dst: x64.Register = if (plan.locs[inst.id] == .reg) plan.locs[inst.id].reg else .rax;
+                const ra = try self.loadValToReg(plan, inst.a, .rax);
+                try self.asm_buf.movRegMem(dst, ra, 8);
+                try self.storeRegToVal(plan, inst.id, dst);
+            },
+            .alloc_packed_array => {
+                try self.asm_buf.movRegImm64(self.argReg(0), if (inst.imm_i64 > 0) inst.imm_i64 else 8);
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
+                const rel_pos = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
+                try self.pending_calls.append(self.allocator, .{
+                    .rel32_pos = rel_pos,
+                    .next_ip = self.asm_buf.code.items.len,
+                    .symbol = try self.allocator.dupe(u8, "__home_rt_packed_arr_new"),
+                });
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .packed_array_push => {
+                const a0 = self.argReg(0);
+                const a1 = self.argReg(1);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                const rb = try self.loadValToReg(plan, inst.b, a1);
+                if (rb != a1) try self.asm_buf.movRegReg(a1, rb);
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
+                const rel_pos = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
+                try self.pending_calls.append(self.allocator, .{
+                    .rel32_pos = rel_pos,
+                    .next_ip = self.asm_buf.code.items.len,
+                    .symbol = try self.allocator.dupe(u8, "__home_rt_packed_arr_push"),
+                });
+            },
+            .get_packed_elem => {
+                if (plan.locs[inst.id] == .none) return;
+                const a0 = self.argReg(0);
+                const a1 = self.argReg(1);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                const rb = try self.loadValToReg(plan, inst.b, a1);
+                if (rb != a1) try self.asm_buf.movRegReg(a1, rb);
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
+                const rel_pos = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
+                try self.pending_calls.append(self.allocator, .{
+                    .rel32_pos = rel_pos,
+                    .next_ip = self.asm_buf.code.items.len,
+                    .symbol = try self.allocator.dupe(u8, "__home_rt_packed_arr_get"),
+                });
+                try self.storeRegToVal(plan, inst.id, .rax);
+            },
+            .set_packed_elem => {
+                const a0 = self.argReg(0);
+                const a1 = self.argReg(1);
+                const a2 = self.argReg(2);
+                const ra = try self.loadValToReg(plan, inst.a, a0);
+                if (ra != a0) try self.asm_buf.movRegReg(a0, ra);
+                const rb = try self.loadValToReg(plan, inst.b, a1);
+                if (rb != a1) try self.asm_buf.movRegReg(a1, rb);
+                const rc = try self.loadValToReg(plan, inst.c, a2);
+                if (rc != a2) try self.asm_buf.movRegReg(a2, rc);
+                try self.asm_buf.code.append(self.asm_buf.allocator, 0xE8);
+                const rel_pos = self.asm_buf.code.items.len;
+                try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0, 0, 0, 0 });
+                try self.pending_calls.append(self.allocator, .{
+                    .rel32_pos = rel_pos,
+                    .next_ip = self.asm_buf.code.items.len,
+                    .symbol = try self.allocator.dupe(u8, "__home_rt_packed_arr_set"),
+                });
             },
             .load_field => {
                 if (plan.locs[inst.id] == .none) return;
@@ -890,7 +1027,7 @@ pub const X64SsaBackend = struct {
                 try self.stackmaps.append(self.allocator, .{
                     .return_pc = @intCast(next_ip),
                     .frame_size = plan.sub_rsp_bytes,
-                    .reg_bitmap = 0,
+                    .reg_bitmap = plan.gc_reg_bitmap,
                     .stack_slot_bitmap = plan.gc_slot_bitmap,
                 });
                 if (inst.ty != .void_t) {

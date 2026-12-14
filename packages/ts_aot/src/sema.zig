@@ -54,6 +54,13 @@ pub const InferredShape = struct {
         return null;
     }
 
+    pub fn findFieldKind(self: *const InferredShape, name: []const u8) ?FieldKind {
+        for (self.fields.items) |f| {
+            if (std.mem.eql(u8, f.name, name)) return f.kind;
+        }
+        return null;
+    }
+
     pub fn deinit(self: *InferredShape, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         for (self.fields.items) |f| allocator.free(f.name);
@@ -110,6 +117,8 @@ pub const ProgramSema = struct {
     allocator: std.mem.Allocator,
     shapes: std.ArrayListUnmanaged(InferredShape) = .empty,
     class_to_shape: std.StringHashMap(ShapeId),
+    /// Compile-time closed shapes inferred for object literals (`(mod_id << 32) | node_id`).
+    obj_lit_shapes: std.AutoHashMap(u64, ShapeId),
     deopt_sites: std.ArrayListUnmanaged(DeoptSite) = .empty,
     uses_eval: bool = false,
     uses_new_function: bool = false,
@@ -125,6 +134,7 @@ pub const ProgramSema = struct {
         return .{
             .allocator = allocator,
             .class_to_shape = std.StringHashMap(ShapeId).init(allocator),
+            .obj_lit_shapes = std.AutoHashMap(u64, ShapeId).init(allocator),
         };
     }
 
@@ -134,8 +144,13 @@ pub const ProgramSema = struct {
         var it = self.class_to_shape.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.class_to_shape.deinit();
+        self.obj_lit_shapes.deinit();
         for (self.deopt_sites.items) |*d| d.deinit(self.allocator);
         self.deopt_sites.deinit(self.allocator);
+    }
+
+    pub fn objLitKey(mod_id: mg.ModuleId, node_id: NodeId) u64 {
+        return (@as(u64, mod_id) << 32) | @as(u64, node_id);
     }
 
     /// Analyze the entire `ModuleGraph` and populate shapes, escape classes, and impact-ranked deopts.
@@ -332,6 +347,41 @@ pub const ProgramSema = struct {
                 }
                 for (hir_mod.callArgs(hir, id)) |arg| try self.analyzeNode(mod, arg, fn_name, loop_depth);
             },
+            .object_literal => {
+                const ol = hir_mod.objectLiteralOf(hir, id);
+                const props = hir.childSlice(ol.props_start, ol.props_len);
+                if (props.len > 0) {
+                    const key = objLitKey(mod.id, id);
+                    if (!self.obj_lit_shapes.contains(key)) {
+                        const sid: ShapeId = @intCast(self.shapes.items.len + 1);
+                        var shape = InferredShape{
+                            .id = sid,
+                            .name = try std.fmt.allocPrint(self.allocator, "__objlit_{d}_{d}", .{ mod.id, id }),
+                            .module_id = mod.id,
+                            .is_class = false,
+                            .is_sealed = true,
+                        };
+                        errdefer shape.deinit(self.allocator);
+                        for (props) |pid| {
+                            if (hir.kindOf(pid) != .object_property) continue;
+                            const op = hir_mod.objectPropertyOf(hir, pid);
+                            if (op.key != hir_mod.none_node_id and hir.kindOf(op.key) == .identifier) {
+                                const pname = sint.get(hir_mod.identifierOf(hir, op.key).name);
+                                const fkind = inferFieldKindFromHir(hir, sint, op.value);
+                                try shape.fields.append(self.allocator, .{
+                                    .name = try self.allocator.dupe(u8, pname),
+                                    .kind = fkind,
+                                    .slot_index = @intCast(shape.fields.items.len),
+                                });
+                            }
+                            try self.analyzeNode(mod, op.value, fn_name, loop_depth);
+                        }
+                        try self.shapes.append(self.allocator, shape);
+                        try self.obj_lit_shapes.put(key, sid);
+                        if (loop_depth > 0) self.stack_promotable_allocs += 1 else self.heap_allocs += 1;
+                    }
+                }
+            },
             else => {},
         }
     }
@@ -361,13 +411,17 @@ pub const ProgramSema = struct {
 fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node: NodeId) FieldKind {
     if (init_node == hir_mod.none_node_id) return .nanbox;
     return switch (hir.kindOf(init_node)) {
-        .literal_number => .f64_val,
+        .literal_number => blk: {
+            const fv = hir_mod.literalNumberOf(hir, init_node);
+            if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) break :blk .i64_val;
+            break :blk .f64_val;
+        },
         .literal_bool => .bool_val,
         .type_ref => blk: {
             const tn = sint.get(hir_mod.typeRefOf(hir, init_node).name);
             if (std.mem.eql(u8, tn, "i32") or std.mem.eql(u8, tn, "u32")) break :blk .i32_val;
-            if (std.mem.eql(u8, tn, "i64") or std.mem.eql(u8, tn, "u64")) break :blk .i64_val;
-            if (std.mem.eql(u8, tn, "number") or std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32")) break :blk .f64_val;
+            if (std.mem.eql(u8, tn, "i64") or std.mem.eql(u8, tn, "u64") or std.mem.eql(u8, tn, "number")) break :blk .i64_val;
+            if (std.mem.eql(u8, tn, "f64") or std.mem.eql(u8, tn, "f32")) break :blk .f64_val;
             if (std.mem.eql(u8, tn, "boolean")) break :blk .bool_val;
             break :blk .nanbox;
         },
