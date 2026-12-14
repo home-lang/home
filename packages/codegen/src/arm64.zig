@@ -206,6 +206,14 @@ pub const Assembler = struct {
         try self.emitU32(instr);
     }
 
+    /// STRB (immediate) - Store low byte of register to [base + offset]
+    pub fn strbRegMem(self: *Assembler, src: Register, base: Register, offset: u12) !void {
+        const rt = @intFromEnum(src);
+        const rn = @intFromEnum(base);
+        const instr = 0x39000000 | (@as(u32, offset) << 10) | (@as(u32, rn) << 5) | rt;
+        try self.emitU32(instr);
+    }
+
     /// STP - Store pair of registers
     /// stp x1, x2, [sp, #-16]!
     pub fn stpPreIndex(self: *Assembler, rt1: Register, rt2: Register, base: Register, offset: i32) !void {

@@ -745,6 +745,44 @@ Questions that need research before deciding:
 
 ---
 
+### D015: Memory Management for AOT-Compiled TypeScript (RC + Escape Analysis vs Tracing GC)
+
+**Status**: Decided: Option B (Escape Analysis + Reference Counting on `NativeAllocator`)
+**Priority**: HIGH
+**Decided**: 2026-12-14
+**Tracking**: #800
+
+**Context**:
+AOT-compiled TypeScript (`packages/ts_aot`, see [TS_AOT_SUBSET.md](./TS_AOT_SUBSET.md)) lowers fixed-shape classes, closures, strings, and discriminated unions directly from type-checked HIR to native code without linking JavaScriptCore. We need a memory-management model that keeps standalone binaries tiny, eliminates stop-the-world pauses, interoperates zero-copy with Home-native threads (#805, #812), and remains compatible with hybrid AOT+JIT execution (#815).
+
+**Options**:
+
+**A) Tracing Garbage Collector (Immix / Boehm / Custom Mark-Sweep)**
+
+- *Pros*: Handles arbitrary object reference cycles automatically without `weak` annotations; familiar JS semantics.
+- *Cons*: Requires safepoints, stack maps, write barriers, and stop-the-world (or complex concurrent) collection across every native thread; adds runtime binary footprint; complicates zero-copy sharing with Home-native threads and C FFI.
+
+**B) Escape Analysis + Reference Counting (RC) Backed by `NativeAllocator` (#797)**
+
+- *Pros*: Non-escaping objects (short-lived `Vec2`, temporaries, closures) are stack-promoted or deterministically freed at scope exit with zero allocator overhead; escaping objects use a 1-word header (`rc` + flags) allocated from Home's segregated slab `NativeAllocator` (19 ns/op, bounded RSS); deterministic destruction matches `using` / `Symbol.dispose`; zero stop-the-world pauses; trivial zero-copy handoff to Home-native threads (`atomic_fetch_add`/`sub` on `Send`/`Sync` shared objects, non-atomic RC on thread-local objects); tiny standalone binaries linking only `libSystem` / `libc`.
+- *Cons*: Reference cycles require `weak` references or an opt-in backup cycle breaker (`bacon-rajan` trial deletion on suspect roots) for cyclic object graphs.
+
+#### C) Arena / Region-Only Allocation
+
+- *Pros*: Fastest allocation and bulk free for request-scoped HTTP handlers.
+- *Cons*: Unbounded memory growth for long-lived caches, queues, and stateful server objects unless combined with a general reclaiming allocator.
+
+**Chosen**: **Option B (Escape Analysis + Reference Counting on `NativeAllocator`)**
+
+**Rationale**:
+
+1. Aligns AOT TypeScript with Home's ownership/slab-allocator architecture (#797) and multi-core threading model (#805, #807, #812) without embedding a second GC alongside JSC.
+2. Escape analysis eliminates most heap traffic for fixed-shape numeric/struct classes (`Vec2`, AST/request helpers), matching C/Rust latency and RSS.
+3. Non-atomic RC for thread-local objects and atomic RC for `Send`/`Sync` shared objects avoids global locks while guaranteeing deterministic reclamation.
+4. For cyclic graphs in general TS code, an opt-in suspect-buffer cycle collector (and `weak` field annotation in sound mode) prevents leaks without paying tracing-GC costs on acyclic workloads.
+
+---
+
 ## Decision Process
 
 **How to make decisions**:

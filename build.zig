@@ -5755,6 +5755,21 @@ pub fn build(b: *std.Build) void {
     const run_http_server_tests = b.addRunArtifact(http_server_tests);
     dependOnTest(test_step, &run_http_server_tests.step, test_filter, "http");
 
+    // TypeScript HIR-to-native AOT compiler spike tests (#800)
+    const ts_aot_mod = b.createModule(.{
+        .root_source_file = b.path("packages/ts_aot/src/ts_aot.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    ts_aot_mod.addImport("hir", hir_pkg);
+    ts_aot_mod.addImport("string_interner", string_interner_pkg);
+    ts_aot_mod.addImport("ts_lexer", ts_lexer_pkg);
+    ts_aot_mod.addImport("ts_parser", ts_parser_pkg);
+    ts_aot_mod.addImport("codegen", codegen_pkg);
+    const ts_aot_tests = b.addTest(.{ .root_module = ts_aot_mod });
+    const run_ts_aot_tests = b.addRunArtifact(ts_aot_tests);
+    dependOnTest(test_step, &run_ts_aot_tests.step, test_filter, "ts_aot");
+
     // ════════════════════════════════════════════════════════════════
     // Diagnostic snapshot tests
     // ════════════════════════════════════════════════════════════════

@@ -2,9 +2,10 @@
 //!
 //! Per TS_PARITY_PLAN §5.2 ("the single most important data-structure
 //! decision"). HIR is the shared IR for the TypeScript parser, binder,
-//! checker, emitter, LSP, and Program graph. Home's native code generators
-//! still consume `ast` directly; HIR-to-native lowering is tracked in #800
-//! and is not implemented yet.
+//! checker, emitter, LSP, Program graph, and the TypeScript AOT backend
+//! (`packages/ts_aot`, #800). Home's `.home` native code generators
+//! consume `ast`, while `packages/ts_aot` lowers type-checked TS HIR
+//! directly to native PIE executables without JSC.
 //!
 //! Layout: struct-of-arrays.
 //!

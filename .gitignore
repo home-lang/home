@@ -71,6 +71,8 @@ packages/.DS_Store
 
 # Compiled example binaries (sources are .home/.hm files in the same dir)
 /examples/*[!.][!h][!o][!m][!e]
+!/examples/ts_aot/
+!/examples/ts_aot/*.ts
 /examples/async_basic
 /examples/trait_basic
 /examples/fibonacci
