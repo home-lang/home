@@ -412,7 +412,7 @@ def main() -> None:
                 )
                 _want_codes = (
                     [5052, 5052]
-                    if _dual_5052 and (engine == "home" or (_ref_major is not None and _ref_major < 7))
+                    if _dual_5052 and engine == "reference" and (_ref_major is not None and _ref_major < 7)
                     else sorted(case["codes"])
                 )
                 assert record["unchanged"] and not record["stderr"], record
@@ -443,7 +443,7 @@ def main() -> None:
                     assert control["exit"] == no_emit_exit(engine, bool(case["controls"]), ref_major=_ref_major) and not control["stderr"], control
                     _want_ctrl = (
                         [5052, 5052]
-                        if _dual_5052 and (engine == "home" or (_ref_major is not None and _ref_major < 7))
+                        if _dual_5052 and engine == "reference" and (_ref_major is not None and _ref_major < 7)
                         else sorted(case["controls"])
                     )
                     assert sorted(int(code) for code in re.findall(r"error TS(\d+):", control["stdout"])) == _want_ctrl, control
@@ -452,8 +452,8 @@ def main() -> None:
             if len(paired) == 2:
                 for key in ("input_hashes", "exit", "graph", "ordered_graph"):
                     assert paired[0][key] == paired[1][key], (key, paired)
-                if _dual_5052 and _ref_major is not None and _ref_major >= 7:
-                    assert paired[0]["diagnostic_headers"] == paired[1]["diagnostic_headers"][:1], ("diagnostic_headers", paired)
+                if _dual_5052 and _ref_major is not None and _ref_major < 7:
+                    assert paired[0]["diagnostic_headers"][:1] == paired[1]["diagnostic_headers"], ("diagnostic_headers", paired)
                 else:
                     for key in ("codes", "diagnostic_headers"):
                         assert paired[0][key] == paired[1][key], (key, paired)

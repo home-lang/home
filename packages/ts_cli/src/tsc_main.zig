@@ -479,6 +479,7 @@ fn projectConfigHasInputFiles(gpa: std.mem.Allocator, cfg_path: []const u8, cfg:
         tsconfig_mod.effectiveAllowJs(cfg.compiler_options),
         &input_files,
         &owned,
+        null,
     );
     return input_files.items.len > 0;
 }
@@ -553,7 +554,7 @@ fn printConfigValidationDiagnostics(
     }
 }
 
-fn printResolvedConfig(loaded_cfg: ?tsconfig_mod.TsConfig, input_files: []const []const u8) void {
+fn printResolvedConfig(gpa: std.mem.Allocator, loaded_cfg: ?tsconfig_mod.TsConfig, input_files: []const []const u8) !void {
     printStdout("{{\n", .{});
     printStdout("  \"compileOnSave\": false,\n", .{});
     printStdout("  \"compilerOptions\": {{\n", .{});
@@ -576,7 +577,9 @@ fn printResolvedConfig(loaded_cfg: ?tsconfig_mod.TsConfig, input_files: []const 
         }
         if (co.out_dir) |d| {
             option_index += 1;
-            printStdout("    \"outDir\": \"{s}\"{s}\n", .{ d, if (option_index < option_count) "," else "" });
+            const literal = try jsonStringLiteral(gpa, d);
+            defer gpa.free(literal);
+            printStdout("    \"outDir\": {s}{s}\n", .{ literal, if (option_index < option_count) "," else "" });
         }
         if (co.strict) |s| {
             option_index += 1;
@@ -590,7 +593,9 @@ fn printResolvedConfig(loaded_cfg: ?tsconfig_mod.TsConfig, input_files: []const 
     printStdout("  }},\n", .{});
     printStdout("  \"files\": [\n", .{});
     for (input_files, 0..) |path, i| {
-        printStdout("    \"{s}\"{s}\n", .{ path, if (i + 1 < input_files.len) "," else "" });
+        const literal = try jsonStringLiteral(gpa, path);
+        defer gpa.free(literal);
+        printStdout("    {s}{s}\n", .{ literal, if (i + 1 < input_files.len) "," else "" });
     }
     printStdout("  ]\n", .{});
     printStdout("}}\n", .{});
@@ -739,7 +744,7 @@ fn buildOneProject(
     force: bool,
     upstream_dependency_built_with_unchanged_dts: bool,
     default_pretty: bool,
-) BuildOneProjectResult {
+) !BuildOneProjectResult {
     const cfg_src = RealFs.read(arena, config_path) catch {
         printStdout("error reading {s}\n", .{config_path});
         return .errors_outputs_skipped;
@@ -786,24 +791,23 @@ fn buildOneProject(
             tsconfig_mod.effectiveAllowJs(cfg.compiler_options),
             &input_files,
             &owned,
+            null,
         ) catch return .errors_outputs_skipped;
     }
-    if (input_files.items.len == 0) {
+    const resolver_fs = try ResolverRealFs.init(gpa);
+    defer resolver_fs.deinit();
+    var root_selection = try selectRootInputFiles(gpa, resolver_fs, &input_files);
+    defer root_selection.deinit();
+    if (root_selection.file_names.len == 0) {
         if (verbose) printStdout("  (no input files)\n", .{});
         return .up_to_date;
     }
 
     // Output directories are resolved against the project's own dir.
-    const out_dir: ?[]const u8 = if (cfg.compiler_options.out_dir) |d|
-        (std.fs.path.join(arena, &.{ project_dir, d }) catch return .errors_outputs_skipped)
-    else
-        null;
+    const out_dir = resolveOutputDirectory(arena, config_path, cfg.compiler_options.out_dir, null) catch return .errors_outputs_skipped;
     const emit_dts = (cfg.compiler_options.declaration orelse false) or (cfg.compiler_options.composite orelse false);
     const emit_js = !(cfg.compiler_options.emit_declaration_only orelse false);
-    const declaration_dir: ?[]const u8 = if (cfg.compiler_options.declaration_dir) |d|
-        (std.fs.path.join(arena, &.{ project_dir, d }) catch return .errors_outputs_skipped)
-    else
-        out_dir;
+    const declaration_dir = (resolveOutputDirectory(arena, config_path, cfg.compiler_options.declaration_dir, null) catch return .errors_outputs_skipped) orelse out_dir;
 
     // Incremental up-to-date check (tsc's getUpToDateStatus, simplified to
     // input/output mtime comparison). Skipped under `--force`.
@@ -825,18 +829,18 @@ fn buildOneProject(
             if (verbose) {
                 buildStatusMessage(6406, "Project '{s}' is out of date because buildinfo file '{s}' indicates there is change in compilerOptions\n", .{ config_path, buildinfo_path });
             }
-        } else if (projectBuildInfoRootMismatch(gpa, arena, config_path, cfg, input_files.items)) |mismatch| {
+        } else if (projectBuildInfoRootMismatch(gpa, arena, config_path, cfg, root_selection.file_names)) |mismatch| {
             if (verbose) {
                 buildStatusMessage(6412, "Project '{s}' is out of date because buildinfo file '{s}' indicates that file '{s}' was root file of compilation but not any more.\n", .{ config_path, mismatch.buildinfo_path, mismatch.root_path });
             }
-        } else if (projectNeedsTimestampUpdate(gpa, arena, config_path, cfg, input_files.items, out_dir, declaration_dir, emit_dts, emit_js)) {
+        } else if (projectNeedsTimestampUpdate(gpa, arena, config_path, cfg, root_selection.file_names, out_dir, declaration_dir, emit_dts, emit_js)) {
             if (verbose) {
                 buildStatusMessage(6400, "Project '{s}' is up to date but needs to update timestamps of output files that are older than input files\n", .{config_path});
                 buildStatusMessage(6359, "Updating output timestamps of project '{s}'...\n", .{config_path});
             }
-            touchProjectOutputs(gpa, input_files.items, out_dir, declaration_dir, emit_dts, emit_js);
+            touchProjectOutputs(gpa, root_selection.file_names, out_dir, declaration_dir, emit_dts, emit_js);
             return .up_to_date;
-        } else if (projectIsUpToDate(gpa, input_files.items, out_dir, declaration_dir, emit_dts, emit_js, config_path, verbose and !shouldReportUpToDateWithDtsFilesFromDependencies(upstream_dependency_built_with_unchanged_dts))) {
+        } else if (projectIsUpToDate(gpa, root_selection.file_names, out_dir, declaration_dir, emit_dts, emit_js, config_path, verbose and !shouldReportUpToDateWithDtsFilesFromDependencies(upstream_dependency_built_with_unchanged_dts))) {
             if (verbose and shouldReportUpToDateWithDtsFilesFromDependencies(upstream_dependency_built_with_unchanged_dts)) {
                 buildStatusMessage(6354, "Project '{s}' is up to date with .d.ts files from its dependencies\n", .{config_path});
             }
@@ -848,21 +852,20 @@ fn buildOneProject(
     // TS6358 — `Building project '{0}'...`
     if (verbose) buildStatusMessage(6358, "Building project '{s}'...\n", .{config_path});
 
-    const resolver_config = resolverConfigFromConfig(arena, cfg, null);
+    const resolver_config = try resolverConfigFromConfig(arena, cfg, null);
 
-    var resolver_fs = ResolverRealFs.init(gpa);
-    defer resolver_fs.deinit();
     var resolver = ts_resolver.Resolver.init(gpa, resolver_fs.fs(), resolver_config);
     defer resolver.deinit();
     var program = ts_program.Program.init(gpa, &resolver);
     defer program.deinit();
-    for (input_files.items) |path| {
-        const src = RealFs.read(gpa, path) catch {
+    for (root_selection.roots) |root| {
+        const path = root.authored_name;
+        const src = RealFs.read(gpa, root.file_name) catch {
             printStdout("error reading {s}\n", .{path});
             return .errors_outputs_skipped;
         };
         defer gpa.free(src);
-        _ = program.add(path, src) catch return .errors_outputs_skipped;
+        _ = program.add(root.file_name, src) catch return .errors_outputs_skipped;
     }
 
     var compile_opts = ts_driver.optionsFromConfig(&cfg);
@@ -896,7 +899,6 @@ fn buildOneProject(
         const composite_summary = printCompositeProjectFileListDiagnostics(
             gpa,
             &program,
-            input_files.items,
             config_path,
             true,
             false,
@@ -944,7 +946,7 @@ fn buildOneProject(
 
 const ProjectDryStatus = enum { build, up_to_date, update_timestamps };
 
-fn projectDryStatus(gpa: std.mem.Allocator, arena: std.mem.Allocator, config_path: []const u8) ProjectDryStatus {
+fn projectDryStatus(gpa: std.mem.Allocator, arena: std.mem.Allocator, config_path: []const u8) !ProjectDryStatus {
     const cfg_src = RealFs.read(arena, config_path) catch return .build;
     var cfg = tsconfig_mod.parseString(gpa, arena, cfg_src) catch return .build;
     cfg.file_path = config_path;
@@ -969,25 +971,24 @@ fn projectDryStatus(gpa: std.mem.Allocator, arena: std.mem.Allocator, config_pat
             tsconfig_mod.effectiveAllowJs(cfg.compiler_options),
             &input_files,
             &owned,
+            null,
         ) catch return .build;
     }
-    if (input_files.items.len == 0) return .up_to_date;
+    const resolver_fs = try ResolverRealFs.init(gpa);
+    defer resolver_fs.deinit();
+    var root_selection = try selectRootInputFiles(gpa, resolver_fs, &input_files);
+    defer root_selection.deinit();
+    if (root_selection.file_names.len == 0) return .up_to_date;
 
-    const out_dir: ?[]const u8 = if (cfg.compiler_options.out_dir) |d|
-        (std.fs.path.join(arena, &.{ project_dir, d }) catch return .build)
-    else
-        null;
+    const out_dir = resolveOutputDirectory(arena, config_path, cfg.compiler_options.out_dir, null) catch return .build;
     const emit_dts = (cfg.compiler_options.declaration orelse false) or (cfg.compiler_options.composite orelse false);
     const emit_js = !(cfg.compiler_options.emit_declaration_only orelse false);
-    const declaration_dir: ?[]const u8 = if (cfg.compiler_options.declaration_dir) |d|
-        (std.fs.path.join(arena, &.{ project_dir, d }) catch return .build)
-    else
-        out_dir;
+    const declaration_dir = (resolveOutputDirectory(arena, config_path, cfg.compiler_options.declaration_dir, null) catch return .build) orelse out_dir;
 
-    if (projectNeedsTimestampUpdate(gpa, arena, config_path, cfg, input_files.items, out_dir, declaration_dir, emit_dts, emit_js)) {
+    if (projectNeedsTimestampUpdate(gpa, arena, config_path, cfg, root_selection.file_names, out_dir, declaration_dir, emit_dts, emit_js)) {
         return .update_timestamps;
     }
-    return if (projectIsUpToDate(gpa, input_files.items, out_dir, declaration_dir, emit_dts, emit_js, config_path, false))
+    return if (projectIsUpToDate(gpa, root_selection.file_names, out_dir, declaration_dir, emit_dts, emit_js, config_path, false))
         .up_to_date
     else
         .build;
@@ -1294,15 +1295,36 @@ fn appendBuildInfoJsonStringArray(
     try buf.append(gpa, ']');
 }
 
+/// Go's JSON writer replaces each invalid UTF8 byte, including preserved
+/// WTF8 surrogate bytes, before emitting a valid JSON string. Keep that
+/// output policy at the serialization boundary rather than in the parser.
+fn jsonStringLiteral(gpa: std.mem.Allocator, value: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(value)) return std.json.Stringify.valueAlloc(gpa, value, .{});
+    var valid: std.ArrayListUnmanaged(u8) = .empty;
+    defer valid.deinit(gpa);
+    var i: usize = 0;
+    while (i < value.len) {
+        const width: usize = blk: {
+            const len = std.unicode.utf8ByteSequenceLength(value[i]) catch break :blk 0;
+            if (len > value.len - i) break :blk 0;
+            _ = std.unicode.utf8Decode(value[i..][0..len]) catch break :blk 0;
+            break :blk len;
+        };
+        if (width == 0) {
+            try valid.appendSlice(gpa, "\u{fffd}");
+            i += 1;
+        } else {
+            try valid.appendSlice(gpa, value[i..][0..width]);
+            i += width;
+        }
+    }
+    return std.json.Stringify.valueAlloc(gpa, valid.items, .{});
+}
+
 fn appendJsonStringBody(gpa: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), value: []const u8) !void {
-    for (value) |c| switch (c) {
-        '"' => try buf.appendSlice(gpa, "\\\""),
-        '\\' => try buf.appendSlice(gpa, "\\\\"),
-        '\n' => try buf.appendSlice(gpa, "\\n"),
-        '\r' => try buf.appendSlice(gpa, "\\r"),
-        '\t' => try buf.appendSlice(gpa, "\\t"),
-        else => try buf.append(gpa, c),
-    };
+    const literal = try jsonStringLiteral(gpa, value);
+    defer gpa.free(literal);
+    try buf.appendSlice(gpa, literal[1 .. literal.len - 1]);
 }
 
 fn moduleOptionName(value: tsconfig_mod.Module) []const u8 {
@@ -1313,11 +1335,25 @@ fn moduleResolutionOptionName(value: tsconfig_mod.ModuleResolution) []const u8 {
     return @tagName(value);
 }
 
+/// Configured output directories are relative to the declaring project;
+/// command-line overrides retain the caller's working-directory context.
+/// Returned allocations belong to the supplied arena.
+fn resolveOutputDirectory(
+    arena: std.mem.Allocator,
+    config_path: []const u8,
+    configured: ?[]const u8,
+    override: ?[]const u8,
+) !?[]const u8 {
+    if (override) |path| return path;
+    const path = configured orelse return null;
+    return try std.fs.path.resolve(arena, &.{ std.fs.path.dirname(config_path) orelse ".", path });
+}
+
 fn resolverConfigFromConfig(
     arena: std.mem.Allocator,
     cfg: tsconfig_mod.TsConfig,
     cli_out_dir: ?[]const u8,
-) ts_resolver.Config {
+) std.mem.Allocator.Error!ts_resolver.Config {
     const co = cfg.compiler_options;
     var resolver_config: ts_resolver.Config = .{};
     resolver_config.resolve_json = tsconfig_mod.effectiveResolveJsonModule(co);
@@ -1333,11 +1369,11 @@ fn resolverConfigFromConfig(
     }
     if (co.base_url) |base_url| resolver_config.base_url = base_url;
     if (co.paths) |paths| {
-        resolver_config.paths = ts_resolver.Config.pathEntriesFromParallel(
+        resolver_config.paths = try ts_resolver.Config.pathEntriesFromParallel(
             arena,
             paths.patterns,
             paths.substitutions,
-        ) catch &.{};
+        );
     }
     const effective_out_dir = cli_out_dir orelse co.out_dir;
     if (effective_out_dir) |out_dir_value| resolver_config.out_dir = out_dir_value;
@@ -1700,40 +1736,40 @@ fn appendProjectCleanOutputs(
             tsconfig_mod.effectiveAllowJs(cfg.compiler_options),
             &input_files,
             &owned,
+            null,
         );
     }
 
-    const out_dir: ?[]const u8 = if (cfg.compiler_options.out_dir) |d|
-        try std.fs.path.join(arena, &.{ project_dir, d })
-    else
-        null;
+    const resolver_fs = try ResolverRealFs.init(gpa);
+    defer resolver_fs.deinit();
+    var root_selection = try selectRootInputFiles(gpa, resolver_fs, &input_files);
+    defer root_selection.deinit();
+
+    const out_dir = try resolveOutputDirectory(arena, config_path, cfg.compiler_options.out_dir, null);
     const emit_dts = (cfg.compiler_options.declaration orelse false) or (cfg.compiler_options.composite orelse false);
     const emit_js = !(cfg.compiler_options.emit_declaration_only orelse false);
-    const declaration_dir: ?[]const u8 = if (cfg.compiler_options.declaration_dir) |d|
-        try std.fs.path.join(arena, &.{ project_dir, d })
-    else
-        out_dir;
+    const declaration_dir = (try resolveOutputDirectory(arena, config_path, cfg.compiler_options.declaration_dir, null)) orelse out_dir;
 
-    for (input_files.items) |path| {
+    for (root_selection.file_names) |path| {
         if (ts_program.Program.isDeclarationPath(path)) continue;
         if (emit_js) {
             const js = try computeOutPath(gpa, path, out_dir, ".js");
             defer gpa.free(js);
-            try appendCleanOutputIfPresent(gpa, input_files.items, outputs, js);
+            try appendCleanOutputIfPresent(gpa, root_selection.file_names, outputs, js);
             if (cfg.compiler_options.source_map == true) {
                 const map = try std.fmt.allocPrint(gpa, "{s}.map", .{js});
                 defer gpa.free(map);
-                try appendCleanOutputIfPresent(gpa, input_files.items, outputs, map);
+                try appendCleanOutputIfPresent(gpa, root_selection.file_names, outputs, map);
             }
         }
         if (emit_dts) {
             const dts = try computeOutPath(gpa, path, declaration_dir, ".d.ts");
             defer gpa.free(dts);
-            try appendCleanOutputIfPresent(gpa, input_files.items, outputs, dts);
+            try appendCleanOutputIfPresent(gpa, root_selection.file_names, outputs, dts);
             if (cfg.compiler_options.declaration_map == true) {
                 const map = try std.fmt.allocPrint(gpa, "{s}.map", .{dts});
                 defer gpa.free(map);
-                try appendCleanOutputIfPresent(gpa, input_files.items, outputs, map);
+                try appendCleanOutputIfPresent(gpa, root_selection.file_names, outputs, map);
             }
         }
     }
@@ -1741,7 +1777,7 @@ fn appendProjectCleanOutputs(
     var build_config = cfg;
     build_config.compiler_options.incremental = true;
     if (try projectBuildInfoFilePath(arena, config_path, build_config)) |info| {
-        try appendCleanOutputIfPresent(gpa, input_files.items, outputs, info);
+        try appendCleanOutputIfPresent(gpa, root_selection.file_names, outputs, info);
     }
 }
 
@@ -1772,48 +1808,127 @@ const CaseOnlyInputFileMismatch = struct {
     existing_file_index: usize,
 };
 
-fn findCaseOnlyInputFileMismatch(input_files: []const []const u8) ?CaseOnlyInputFileMismatch {
-    for (input_files, 0..) |path, i| {
-        var j: usize = 0;
-        while (j < i) : (j += 1) {
-            const previous = input_files[j];
-            if (std.mem.eql(u8, previous, path)) break;
-            if (!std.ascii.eqlIgnoreCase(previous, path)) continue;
-            return .{
+/// Share one authored read path for case-only spellings proven to name one file.
+/// Keep the input slots for config provenance, using ordinary duplicate-root
+/// handling downstream. Distinct files retain a casing diagnostic; missing or
+/// inaccessible files are left to the ordinary root-file diagnostic path.
+fn retainCaseOnlyReadSpelling(input_files: [][]const u8, previous_index: usize, current_index: usize, spelling: []const u8) void {
+    const previous_read = input_files[previous_index];
+    for (input_files[0..current_index]) |*input| {
+        if (std.mem.eql(u8, input.*, previous_read)) input.* = spelling;
+    }
+    input_files[current_index] = spelling;
+}
+
+fn prepareCaseOnlyInputFiles(
+    gpa: std.mem.Allocator,
+    fs: ts_resolver.FileSystem,
+    input_files: [][]const u8,
+) !?CaseOnlyInputFileMismatch {
+    // Authored names select casing families and config-origin indices. Read
+    // paths can retain the latest spelling without changing comparison identities.
+    const authored = try gpa.dupe([]const u8, input_files);
+    defer gpa.free(authored);
+    var first_mismatch: ?CaseOnlyInputFileMismatch = null;
+    next_input: for (authored, 0..) |path, i| {
+        var has_case_candidate = false;
+        for (authored[0..i], 0..) |previous, j| {
+            if (std.mem.eql(u8, previous, path)) {
+                retainCaseOnlyReadSpelling(input_files, j, i, path);
+                continue :next_input;
+            }
+            has_case_candidate = has_case_candidate or std.ascii.eqlIgnoreCase(previous, path);
+        }
+        if (!has_case_candidate or !fs.fileExists(path)) continue;
+        const canonical = fs.realpath(gpa, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        defer gpa.free(canonical);
+        var candidate: ?CaseOnlyInputFileMismatch = null;
+        for (authored[0..i], 0..) |previous, j| {
+            if (!std.ascii.eqlIgnoreCase(previous, path) or !fs.fileExists(previous)) continue;
+            const previous_canonical = fs.realpath(gpa, previous) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer gpa.free(previous_canonical);
+            if (std.mem.eql(u8, canonical, previous_canonical)) {
+                // Real paths prove identity, but the retained authored path
+                // supplies relative import context, including for symlinks.
+                retainCaseOnlyReadSpelling(input_files, j, i, path);
+                continue :next_input;
+            }
+            if (candidate == null) candidate = .{
                 .file_name = path,
                 .existing_file_name = previous,
                 .file_index = i,
                 .existing_file_index = j,
             };
         }
+        if (first_mismatch == null) first_mismatch = candidate;
     }
-    return null;
+    return first_mismatch;
+}
+
+/// Publish selected authored names only after the owning selection succeeds.
+/// The returned owner must outlive every input path and its diagnostic origins.
+fn selectRootInputFiles(
+    gpa: std.mem.Allocator,
+    fs: *ResolverRealFs,
+    inputs: *std.ArrayListUnmanaged([]const u8),
+) !ts_resolver.root_inputs.Selection {
+    const cwd = try std.process.currentPathAlloc(fs.threaded.io(), gpa);
+    defer gpa.free(cwd);
+    const selection = try ts_resolver.root_inputs.select(gpa, .{ .case_sensitive = fs.case_sensitive_file_names }, cwd, inputs.items);
+    for (selection.roots, 0..) |root, index| inputs.items[index] = root.authored_name;
+    inputs.items.len = selection.roots.len;
+    return selection;
 }
 
 const CaseOnlyInputRootContext = struct {
+    config: ?tsconfig_mod.TsConfig = null,
     kind: enum { none, files, include } = .none,
-    config_path: []const u8 = "",
-    config_source: []const u8 = "",
-    specs: []const []const u8 = &.{},
+    /// For wildcard roots, indices into the effective include list, recorded
+    /// when discovery admits the selected path. Explicit files retain order.
+    include_spec_indices: []const usize = &.{},
+    selected_roots: []const ts_resolver.root_inputs.Root = &.{},
 };
 
-fn findTsConfigSpecLineCol(config_source: []const u8, property: []const u8, spec: []const u8) struct { line: u32, col: u32 } {
-    if (config_source.len == 0) return .{ .line = 1, .col = 1 };
-    var start: usize = 0;
-    var property_buf: [64]u8 = undefined;
-    const property_needle = std.fmt.bufPrint(&property_buf, "\"{s}\"", .{property}) catch "";
-    if (property_needle.len > 0) {
-        if (std.mem.indexOf(u8, config_source, property_needle)) |pos| start = pos + property_needle.len;
+/// Select project roots and retain the source of their admission alongside the
+/// effective paths. All returned context borrows the parsed config and indices.
+fn appendConfigInputFiles(
+    gpa: std.mem.Allocator,
+    config: tsconfig_mod.TsConfig,
+    inputs: *std.ArrayListUnmanaged([]const u8),
+    owned: *std.ArrayListUnmanaged([]u8),
+    include_indices: *std.ArrayListUnmanaged(usize),
+) !CaseOnlyInputRootContext {
+    std.debug.assert(inputs.items.len == 0 and include_indices.items.len == 0);
+    const project_dir = std.fs.path.dirname(config.file_path) orelse ".";
+    if (config.files) |files| {
+        try ts_cli.appendProjectFilePaths(gpa, project_dir, files, inputs, owned);
+        if (inputs.items.len > 0) return .{ .kind = .files, .config = config };
     }
-    var spec_buf: [512]u8 = undefined;
-    const spec_needle = std.fmt.bufPrint(&spec_buf, "\"{s}\"", .{spec}) catch "";
-    const pos = if (spec_needle.len > 0)
-        std.mem.indexOf(u8, config_source[start..], spec_needle)
-    else
-        null;
-    const absolute_pos = if (pos) |p| start + p else start;
-    const line_col = ts_diagnostics.positionToLineCol(config_source, @intCast(@min(absolute_pos, std.math.maxInt(u32))));
-    return .{ .line = line_col.line, .col = line_col.col };
+    {
+        var exclude_storage: [2][]const u8 = undefined;
+        try expandProjectGlobs(
+            gpa,
+            project_dir,
+            effectiveIncludePatterns(config),
+            config.effectiveExcludePatterns(&exclude_storage),
+            tsconfig_mod.effectiveAllowJs(config.compiler_options),
+            inputs,
+            owned,
+            include_indices,
+        );
+    }
+    if (config.include != null) return .{
+        .kind = .include,
+        .config = config,
+        .include_spec_indices = include_indices.items,
+    };
+    return .{};
 }
 
 fn caseOnlyInputRelatedInfo(
@@ -1821,32 +1936,36 @@ fn caseOnlyInputRelatedInfo(
     mismatch: CaseOnlyInputFileMismatch,
     out: *[2]ts_diagnostics.Related,
 ) []const ts_diagnostics.Related {
-    const code_include_pattern_specified_here: u32 = 1408;
-    const code_files_list_specified_here: u32 = 1410;
-    const code = switch (ctx.kind) {
-        .files => code_files_list_specified_here,
-        .include => code_include_pattern_specified_here,
+    const config = ctx.config orelse return &.{};
+    const kind: tsconfig_mod.FileSpecKind = switch (ctx.kind) {
+        .files => .files,
+        .include => .include,
         .none => return &.{},
     };
+    const code: u32 = if (kind == .files) 1410 else 1408;
     const message = (ts_diagnostics.codes.lookup(code) orelse unreachable).message;
-    const property = switch (ctx.kind) {
-        .files => "files",
-        .include => "include",
-        .none => unreachable,
-    };
-
     var len: usize = 0;
     const indices = [_]usize{ mismatch.existing_file_index, mismatch.file_index };
-    for (indices) |index| {
-        const spec = if (index < ctx.specs.len) ctx.specs[index] else if (ctx.specs.len > 0) ctx.specs[0] else "";
-        const lc = findTsConfigSpecLineCol(ctx.config_source, property, spec);
+    for (indices) |selected_index| {
+        const index = if (ctx.selected_roots.len > 0) ctx.selected_roots[selected_index].selected_input_index else selected_index;
+        const spec_index = if (kind == .files) index else blk: {
+            if (index >= ctx.include_spec_indices.len) continue;
+            break :blk ctx.include_spec_indices[index];
+        };
+        const origin = config.fileSpecSource(kind, spec_index) orelse continue;
+        const lc = ts_diagnostics.positionToLineCol(origin.source, origin.span.start);
         out[len] = .{
-            .file = ctx.config_path,
+            .file = origin.file_path,
             .line = lc.line,
             .col = lc.col,
             .code = code,
             .code_prefix = .TS,
             .message = message,
+            .source_span = .{
+                .source = origin.source,
+                .start = origin.span.start,
+                .length = origin.span.end - origin.span.start,
+            },
         };
         len += 1;
     }
@@ -1866,8 +1985,10 @@ fn caseOnlyInputReasonChain(
     const child_message: []const u8 = switch (ctx.kind) {
         .files => (ts_diagnostics.codes.lookup(code_files_list) orelse unreachable).message,
         .include => blk: {
-            const pattern = if (ctx.specs.len > 0) ctx.specs[0] else "**/*";
-            const config_name = if (ctx.config_path.len > 0) ctx.config_path else "tsconfig.json";
+            const config = ctx.config orelse return &.{};
+            const specs = config.include orelse &.{};
+            const pattern = if (specs.len > 0) specs[0] else "**/*";
+            const config_name = if (config.file_path.len > 0) config.file_path else "tsconfig.json";
             owned_child_message.* = try std.fmt.allocPrint(
                 gpa,
                 "Matched by include pattern '{s}' in '{s}'",
@@ -1892,6 +2013,7 @@ fn alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(
     mismatch: CaseOnlyInputFileMismatch,
     chain: []const ts_diagnostics.ChainEntry,
     related: []const ts_diagnostics.Related,
+    format: struct { pretty: bool = false, color: bool = false },
 ) ![]u8 {
     const message = try alreadyIncludedFileNameDiffersOnlyInCasingMessage(gpa, mismatch.file_name, mismatch.existing_file_name);
     defer gpa.free(message);
@@ -1907,11 +2029,13 @@ fn alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(
         .chain = chain,
         .related = related,
     };
-    return ts_diagnostics.formatDefault(gpa, diag);
+    return if (format.pretty)
+        ts_diagnostics.formatPretty(gpa, diag, null, format.color)
+    else
+        ts_diagnostics.formatDefault(gpa, diag);
 }
 
-fn reportCaseOnlyInputFileDiagnostics(gpa: std.mem.Allocator, input_files: []const []const u8, root_context: CaseOnlyInputRootContext) bool {
-    const mismatch = findCaseOnlyInputFileMismatch(input_files) orelse return false;
+fn reportCaseOnlyInputFileDiagnostics(gpa: std.mem.Allocator, mismatch: CaseOnlyInputFileMismatch, root_context: CaseOnlyInputRootContext, pretty: bool, color: bool) void {
     var chain_top_buf: [1]ts_diagnostics.ChainEntry = undefined;
     var chain_child_buf: [1]ts_diagnostics.ChainEntry = undefined;
     var owned_chain_child_message: ?[]u8 = null;
@@ -1919,10 +2043,9 @@ fn reportCaseOnlyInputFileDiagnostics(gpa: std.mem.Allocator, input_files: []con
     const chain = caseOnlyInputReasonChain(gpa, root_context, &chain_top_buf, &chain_child_buf, &owned_chain_child_message) catch &.{};
     var related_buf: [2]ts_diagnostics.Related = undefined;
     const related = caseOnlyInputRelatedInfo(root_context, mismatch, &related_buf);
-    const msg = alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(gpa, mismatch, chain, related) catch return true;
+    const msg = alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(gpa, mismatch, chain, related, .{ .pretty = pretty, .color = color }) catch return;
     defer gpa.free(msg);
     printStdout("{s}\n", .{msg});
-    return true;
 }
 
 /// How a root (input) file was specified, for `--explainFiles`.
@@ -2072,9 +2195,7 @@ fn rootIncludeRelativePath(root: RootInclusion, file_path: []const u8) []const u
 
 fn matchingRootIncludeSpec(root: RootInclusion, file_path: []const u8) []const u8 {
     const relative_path = rootIncludeRelativePath(root, file_path);
-    for (root.specs) |spec| {
-        if (tsconfig_mod.matchFileIncludeGlob(spec, relative_path)) return spec;
-    }
+    if (firstFileIncludeMatch(root.specs, relative_path)) |index| return root.specs[index];
     return if (root.specs.len > 0) root.specs[0] else "**/*";
 }
 
@@ -2082,20 +2203,20 @@ fn printImportIncludeReasonLine(
     gpa: std.mem.Allocator,
     program: *const ts_program.Program,
     reason: ts_program.IncludeReason,
-) void {
+) error{OutOfMemory}!void {
     const importer_path = program.files.items[reason.importer].path;
     const message = if (reason.package_id.len != 0)
         std.fmt.allocPrint(
             gpa,
             "  Imported via {s} from file '{s}' with packageId '{s}'",
             .{ reason.specifier_text, importer_path, reason.package_id },
-        ) catch return
+        ) catch |err| return err
     else
         std.fmt.allocPrint(
             gpa,
             "  Imported via {s} from file '{s}'",
             .{ reason.specifier_text, importer_path },
-        ) catch return;
+        ) catch |err| return err;
     defer gpa.free(message);
     printStdout("{s}\n", .{message});
 }
@@ -2153,14 +2274,150 @@ fn sourceFileDisplayOrder(gpa: std.mem.Allocator, program: *const ts_program.Pro
 /// the compilation, mirroring tsc's `ExplainFiles`. Root (input) files use
 /// the provenance-derived reason; transitively-added files use their recorded
 /// import/reference reason.
+fn printIncludeReasonLine(gpa: std.mem.Allocator, program: *const ts_program.Program, ir: ts_program.IncludeReason) error{OutOfMemory}!void {
+    switch (ir.kind) {
+        .import => {
+            try printImportIncludeReasonLine(gpa, program, ir);
+        },
+        .imported_helper => {
+            const importer_path = program.files.items[ir.importer].path;
+            const msg = if (ir.package_id.len != 0)
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Imported via {s} from file '{s}' with packageId '{s}' to import 'importHelpers' as specified in compilerOptions",
+                    .{ ir.specifier_text, importer_path, ir.package_id },
+                ) catch |err| return err
+            else
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Imported via {s} from file '{s}' to import 'importHelpers' as specified in compilerOptions",
+                    .{ ir.specifier_text, importer_path },
+                ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .jsx_runtime_import => {
+            const importer_path = program.files.items[ir.importer].path;
+            const msg = if (ir.package_id.len != 0)
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Imported via {s} from file '{s}' with packageId '{s}' to import 'jsx' and 'jsxs' factory functions",
+                    .{ ir.specifier_text, importer_path, ir.package_id },
+                ) catch |err| return err
+            else
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Imported via {s} from file '{s}' to import 'jsx' and 'jsxs' factory functions",
+                    .{ ir.specifier_text, importer_path },
+                ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .reference_file => {
+            const referencing_path = program.files.items[ir.importer].path;
+            const msg = std.fmt.allocPrint(
+                gpa,
+                "  Referenced via '{s}' from file '{s}'",
+                .{ ir.specifier_text, referencing_path },
+            ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .type_reference => {
+            const referencing_path = program.files.items[ir.importer].path;
+            const msg = if (ir.package_id.len != 0)
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Type library referenced via '{s}' from file '{s}' with packageId '{s}'",
+                    .{ ir.specifier_text, referencing_path, ir.package_id },
+                ) catch |err| return err
+            else
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Type library referenced via '{s}' from file '{s}'",
+                    .{ ir.specifier_text, referencing_path },
+                ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .lib_reference => {
+            const referencing_path = program.files.items[ir.importer].path;
+            const msg = std.fmt.allocPrint(
+                gpa,
+                "  Library referenced via '{s}' from file '{s}'",
+                .{ ir.specifier_text, referencing_path },
+            ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .compiler_type_reference => {
+            const msg = if (ir.package_id.len != 0)
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Entry point of type library '{s}' specified in compilerOptions with packageId '{s}'",
+                    .{ ir.specifier_text, ir.package_id },
+                ) catch |err| return err
+            else
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Entry point of type library '{s}' specified in compilerOptions",
+                    .{ir.specifier_text},
+                ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .implicit_type_reference => {
+            const msg = if (ir.package_id.len != 0)
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Entry point for implicit type library '{s}' with packageId '{s}'",
+                    .{ ir.specifier_text, ir.package_id },
+                ) catch |err| return err
+            else
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Entry point for implicit type library '{s}'",
+                    .{ir.specifier_text},
+                ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .compiler_lib_reference => {
+            const msg = std.fmt.allocPrint(
+                gpa,
+                "  Library '{s}' specified in compilerOptions",
+                .{ir.specifier_text},
+            ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .default_lib_reference => {
+            const msg = if (ir.specifier_text.len != 0)
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Default library for target '{s}'",
+                    .{ir.specifier_text},
+                ) catch |err| return err
+            else
+                std.fmt.allocPrint(
+                    gpa,
+                    "  Default library",
+                    .{},
+                ) catch |err| return err;
+            defer gpa.free(msg);
+            printStdout("{s}\n", .{msg});
+        },
+        .root => {},
+    }
+}
+
 fn printExplainFiles(
     gpa: std.mem.Allocator,
     fs: ts_resolver.FileSystem,
     program: *const ts_program.Program,
-    roots: []const []const u8,
     root: RootInclusion,
     module: ?tsconfig_mod.Module,
-) void {
+) error{OutOfMemory}!void {
     // The file-inclusion reason codes this renders (referenced here so the
     // status scanner credits them as emitted).
     const code_root_specified: u32 = 1427;
@@ -2243,204 +2500,21 @@ fn printExplainFiles(
     _ = code_cjs_package_type_not_module;
     _ = code_cjs_package_no_type;
     _ = code_cjs_package_not_found;
-    const order = sourceFileDisplayOrder(gpa, program) catch return;
+    var inclusions = try program.inclusions.view(gpa);
+    defer inclusions.deinit();
+    const order = try sourceFileDisplayOrder(gpa, program);
     defer gpa.free(order);
     for (order) |file_id| {
         const f = program.files.items[file_id];
         printStdout("{s}\n", .{explainFileDisplayPath(f)});
-        const is_root = pathInList(roots, f.path);
-        if (is_root) {
-            // A file can independently be an include root and the target of
-            // an import. TypeScript reports both reasons (for example an
-            // explicitly included package entry imported by `root.ts`).
-            if (f.include_reason) |reason| {
-                if (reason.kind == .import) printImportIncludeReasonLine(gpa, program, reason);
-            }
-        } else {
-            // A non-root file is here because something pulled it in —
-            // an import (TS1393) or a `/// <reference path>` directive
-            // (TS1400). tsgo prints one line per include reason; Home
-            // records the first puller.
-            if (f.include_reason) |ir| {
-                switch (ir.kind) {
-                    .import => {
-                        printImportIncludeReasonLine(gpa, program, ir);
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .imported_helper => {
-                        const importer_path = program.files.items[ir.importer].path;
-                        const msg = if (ir.package_id.len != 0)
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Imported via {s} from file '{s}' with packageId '{s}' to import 'importHelpers' as specified in compilerOptions",
-                                .{ ir.specifier_text, importer_path, ir.package_id },
-                            ) catch return
-                        else
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Imported via {s} from file '{s}' to import 'importHelpers' as specified in compilerOptions",
-                                .{ ir.specifier_text, importer_path },
-                            ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .jsx_runtime_import => {
-                        const importer_path = program.files.items[ir.importer].path;
-                        const msg = if (ir.package_id.len != 0)
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Imported via {s} from file '{s}' with packageId '{s}' to import 'jsx' and 'jsxs' factory functions",
-                                .{ ir.specifier_text, importer_path, ir.package_id },
-                            ) catch return
-                        else
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Imported via {s} from file '{s}' to import 'jsx' and 'jsxs' factory functions",
-                                .{ ir.specifier_text, importer_path },
-                            ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .reference_file => {
-                        const referencing_path = program.files.items[ir.importer].path;
-                        const msg = std.fmt.allocPrint(
-                            gpa,
-                            "  Referenced via '{s}' from file '{s}'",
-                            .{ ir.specifier_text, referencing_path },
-                        ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .type_reference => {
-                        const referencing_path = program.files.items[ir.importer].path;
-                        const msg = if (ir.package_id.len != 0)
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Type library referenced via '{s}' from file '{s}' with packageId '{s}'",
-                                .{ ir.specifier_text, referencing_path, ir.package_id },
-                            ) catch return
-                        else
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Type library referenced via '{s}' from file '{s}'",
-                                .{ ir.specifier_text, referencing_path },
-                            ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .lib_reference => {
-                        const referencing_path = program.files.items[ir.importer].path;
-                        const msg = std.fmt.allocPrint(
-                            gpa,
-                            "  Library referenced via '{s}' from file '{s}'",
-                            .{ ir.specifier_text, referencing_path },
-                        ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .compiler_type_reference => {
-                        const msg = if (ir.package_id.len != 0)
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Entry point of type library '{s}' specified in compilerOptions with packageId '{s}'",
-                                .{ ir.specifier_text, ir.package_id },
-                            ) catch return
-                        else
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Entry point of type library '{s}' specified in compilerOptions",
-                                .{ir.specifier_text},
-                            ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .implicit_type_reference => {
-                        const msg = if (ir.package_id.len != 0)
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Entry point for implicit type library '{s}' with packageId '{s}'",
-                                .{ ir.specifier_text, ir.package_id },
-                            ) catch return
-                        else
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Entry point for implicit type library '{s}'",
-                                .{ir.specifier_text},
-                            ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .compiler_lib_reference => {
-                        const msg = std.fmt.allocPrint(
-                            gpa,
-                            "  Library '{s}' specified in compilerOptions",
-                            .{ir.specifier_text},
-                        ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .default_lib_reference => {
-                        const msg = if (ir.specifier_text.len != 0)
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Default library for target '{s}'",
-                                .{ir.specifier_text},
-                            ) catch return
-                        else
-                            std.fmt.allocPrint(
-                                gpa,
-                                "  Default library",
-                                .{},
-                            ) catch return;
-                        defer gpa.free(msg);
-                        printStdout("{s}\n", .{msg});
-                        printProjectReferenceOutputExplain(f);
-                        printRedirectExplain(program, f);
-                        printNodeFormatExplain(gpa, fs, f, module);
-                        continue;
-                    },
-                    .root => {},
-                }
-            }
-            // No recorded edge (partial program / resolution gap): fall
-            // back to the generic root-specified reason rather than
-            // fabricating a puller.
-            printStdout("  {s}\n", .{(ts_diagnostics.codes.lookup(code_root_specified) orelse unreachable).message});
+        const is_root = f.root_input;
+        const reasons = inclusions.forTarget(file_id);
+        for (reasons) |id| {
+            const reason = program.inclusions.get(id).?.reason;
+            if (reason.kind != .root) try printIncludeReasonLine(gpa, program, reason);
+        }
+        if (!is_root) {
+            if (reasons.len == 0) printStdout("  {s}\n", .{(ts_diagnostics.codes.lookup(code_root_specified) orelse unreachable).message});
             printProjectReferenceOutputExplain(f);
             printRedirectExplain(program, f);
             printNodeFormatExplain(gpa, fs, f, module);
@@ -2450,7 +2524,7 @@ fn printExplainFiles(
             // "Matched by include pattern '{0}' in '{1}'."
             const cfg_base = std.fs.path.basename(root.config_path);
             const spec = matchingRootIncludeSpec(root, f.path);
-            const msg = std.fmt.allocPrint(gpa, "  Matched by include pattern '{s}' in '{s}'", .{ spec, cfg_base }) catch return;
+            const msg = std.fmt.allocPrint(gpa, "  Matched by include pattern '{s}' in '{s}'", .{ spec, cfg_base }) catch |err| return err;
             defer gpa.free(msg);
             printStdout("{s}\n", .{msg});
         } else {
@@ -2554,7 +2628,6 @@ fn compositeDiagnosticRelated(
 fn printCompositeProjectFileListDiagnostics(
     gpa: std.mem.Allocator,
     program: *const ts_program.Program,
-    roots: []const []const u8,
     config_path: []const u8,
     use_pretty: bool,
     use_color: bool,
@@ -2565,7 +2638,7 @@ fn printCompositeProjectFileListDiagnostics(
     defer seen_files.deinit(gpa);
     for (program.files.items) |f| {
         if (!sourceFileMayBeEmittedByProject(f)) continue;
-        if (pathInList(roots, f.path)) continue;
+        if (f.root_input) continue;
         const anchor = compositeDiagnosticAnchor(program, f);
         const lc = ts_diagnostics.positionToLineCol(anchor.file.source, anchor.pos);
         const message = compositeProjectFileListMessage(gpa, f.path, config_path) catch continue;
@@ -2646,7 +2719,7 @@ pub const LspProject = struct {
     /// Borrowed from the caller for the lifetime of the project.
     config_path: ?[]const u8,
     config: ?tsconfig_mod.TsConfig,
-    fs: ResolverRealFs,
+    fs: *ResolverRealFs,
     resolver: ts_resolver.Resolver,
     program: ts_program.Program,
     adapter: CheckerResolverAdapter,
@@ -2663,7 +2736,13 @@ pub const LspProject = struct {
     /// `config_path` is the tsconfig to load (`home lsp` passes the working
     /// directory's `tsconfig.json`); null or a missing file means defaults.
     pub fn create(gpa: std.mem.Allocator, config_path: ?[]const u8) !*LspProject {
-        const self = try gpa.create(LspProject);
+        const native_fs = try ResolverRealFs.init(gpa);
+        const self = gpa.create(LspProject) catch |err| {
+            native_fs.deinit();
+            return err;
+        };
+        errdefer native_fs.deinit();
+        errdefer gpa.destroy(self);
         self.gpa = gpa;
         self.open_documents = .empty;
         self.pending_diagnostics = .empty;
@@ -2671,38 +2750,61 @@ pub const LspProject = struct {
         self.last_config_root_hash = null;
         self.watch_interest = WatchInterest.init(gpa);
         self.config_arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer self.config_arena.deinit();
         self.config_source = &.{};
         self.config_source_owned = false;
+        errdefer if (self.config_source_owned) gpa.free(self.config_source);
         self.config_path = config_path;
         self.config = null;
         if (config_path) |path| {
             if (RealFs.read(gpa, path)) |source| {
                 self.config_source = source;
                 self.config_source_owned = true;
-                self.config = tsconfig_mod.parseString(gpa, self.config_arena.allocator(), self.config_source) catch null;
+                self.config = tsconfig_mod.parseString(gpa, self.config_arena.allocator(), self.config_source) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => null,
+                };
                 if (self.config) |*c| {
                     c.file_path = path;
                     if (c.extends.len != 0) {
-                        self.config = resolveConfigExtends(gpa, self.config_arena.allocator(), c.*, path) catch null;
+                        self.config = resolveConfigExtends(gpa, self.config_arena.allocator(), c.*, path) catch |err| switch (err) {
+                            error.ConfigExtendsFailed => null,
+                            else => return err,
+                        };
                     }
                 }
-            } else |_| {}
+            } else |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {},
+            }
         }
-        self.fs = ResolverRealFs.init(gpa);
+        self.fs = native_fs;
         const resolver_config: ts_resolver.Config = if (self.config) |c|
-            resolverConfigFromConfig(self.config_arena.allocator(), c, null)
+            try resolverConfigFromConfig(self.config_arena.allocator(), c, null)
         else
             .{};
         self.resolver = ts_resolver.Resolver.init(gpa, self.fs.fs(), resolver_config);
+        errdefer self.resolver.deinit();
         self.resolver.watch_failed_lookup_capture = true;
         self.program = ts_program.Program.init(gpa, &self.resolver);
+        errdefer self.program.deinit();
+        errdefer self.watch_interest.deinit();
         self.adapter = CheckerResolverAdapter.init(gpa, &self.resolver);
+        errdefer self.adapter.deinit();
         self.service = ts_lsp.Service.init(gpa, &self.program);
+        errdefer self.service.deinit();
         var compile_options: ts_driver.CompileOptions = if (self.config) |*c| ts_driver.optionsFromConfig(c) else .{};
         self.adapter.setProgramSources(&self.program, compile_options);
         compile_options.external_resolver = .{ .ptr = &self.adapter, .vtable = &CheckerResolverAdapter.vtable };
         self.service.compile_options = compile_options;
-        errdefer self.destroy();
+        errdefer {
+            var open_it = self.open_documents.iterator();
+            while (open_it.next()) |entry| gpa.free(entry.key_ptr.*);
+            self.open_documents.deinit(gpa);
+            for (self.pending_diagnostics.items) |body| gpa.free(body);
+            self.pending_diagnostics.deinit(gpa);
+            self.config_root_diagnostics.deinit(gpa);
+        }
         try self.seedExplicitConfigRoots();
         try self.publishConfigRootDiagnostics();
         return self;
@@ -2730,13 +2832,16 @@ pub const LspProject = struct {
             owned_paths.deinit(self.gpa);
         }
         try ts_cli.appendProjectFilePaths(self.gpa, project_dir, roots, &paths, &owned_paths);
-        for (paths.items) |path| {
+        var selection = try selectRootInputFiles(self.gpa, self.fs, &paths);
+        defer selection.deinit();
+        for (selection.roots) |root| {
+            const path = root.authored_name;
             const class = classifyExtension(path);
-            if (class == .unsupported or (class == .javascript and !self.service.compile_options.allow_js)) {
+            if (!acceptsRootExtension(class, self.service.compile_options.allow_js)) {
                 try diagnostics.appendExtension(self.gpa, path, class, .files_list, project_dir);
                 continue;
             }
-            const source = RealFs.read(self.gpa, path) catch |err| switch (err) {
+            const source = RealFs.read(self.gpa, root.file_name) catch |err| switch (err) {
                 error.FileNotFound => {
                     try diagnostics.appendMissing(self.gpa, path, .files_list, project_dir);
                     continue;
@@ -2744,7 +2849,7 @@ pub const LspProject = struct {
                 else => return err,
             };
             defer self.gpa.free(source);
-            _ = try self.program.add(path, source);
+            _ = try self.program.add(root.file_name, source);
         }
         diagnostics.sort();
         self.config_root_diagnostics.deinit(self.gpa);
@@ -2805,11 +2910,17 @@ pub const LspProject = struct {
         if (RealFs.read(self.gpa, path)) |source| {
             next_source = source;
             next_source_owned = true;
-            next_config = tsconfig_mod.parseString(self.gpa, next_arena.allocator(), source) catch null;
+            next_config = tsconfig_mod.parseString(self.gpa, next_arena.allocator(), source) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            };
             if (next_config) |*config| {
                 config.file_path = path;
                 if (config.extends.len != 0) {
-                    next_config = resolveConfigExtends(self.gpa, next_arena.allocator(), config.*, path) catch null;
+                    next_config = resolveConfigExtends(self.gpa, next_arena.allocator(), config.*, path) catch |err| switch (err) {
+                        error.ConfigExtendsFailed => null,
+                        else => return err,
+                    };
                 }
             }
         } else |err| switch (err) {
@@ -2836,6 +2947,11 @@ pub const LspProject = struct {
             };
         }
 
+        const resolver_config: ts_resolver.Config = if (next_config) |config|
+            try resolverConfigFromConfig(next_arena.allocator(), config, null)
+        else
+            .{};
+
         self.service.deinit();
         self.adapter.deinit();
         self.watch_interest.deinit();
@@ -2851,10 +2967,6 @@ pub const LspProject = struct {
         self.config_source_owned = next_source_owned;
         self.config = next_config;
         staged = false;
-        const resolver_config: ts_resolver.Config = if (self.config) |config|
-            resolverConfigFromConfig(self.config_arena.allocator(), config, null)
-        else
-            .{};
         self.resolver = ts_resolver.Resolver.init(self.gpa, self.fs.fs(), resolver_config);
         self.resolver.watch_failed_lookup_capture = true;
         self.program = ts_program.Program.init(self.gpa, &self.resolver);
@@ -3052,15 +3164,18 @@ fn resolveConfigExtends(
     arena: std.mem.Allocator,
     cfg: tsconfig_mod.TsConfig,
     path: []const u8,
-) error{ OutOfMemory, ConfigExtendsFailed }!tsconfig_mod.TsConfig {
+) (error{ OutOfMemory, ConfigExtendsFailed } || ts_resolver.native_file_names.Error)!tsconfig_mod.TsConfig {
+    const fs_impl = try ResolverRealFs.init(gpa);
+    defer fs_impl.deinit();
     const absolute = if (std.fs.path.isAbsolute(path))
         path
     else blk: {
-        const cwd = std.process.currentPathAlloc(std.Options.debug_io, arena) catch return error.ConfigExtendsFailed;
-        break :blk std.fs.path.resolvePosix(arena, &.{ cwd, path }) catch return error.OutOfMemory;
+        const cwd = std.process.currentPathAlloc(fs_impl.threaded.io(), arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ConfigExtendsFailed,
+        };
+        break :blk try std.fs.path.resolvePosix(arena, &.{ cwd, path });
     };
-    var fs_impl = ResolverRealFs.init(gpa);
-    defer fs_impl.deinit();
     const resolution = try ts_program.config_graph.resolve(gpa, arena, fs_impl.fs(), absolute);
     if (resolution.failure) |failure| {
         // tsc: TS6053 for an unresolvable base, TS18000 for a cycle.
@@ -3071,26 +3186,34 @@ fn resolveConfigExtends(
         }
         return error.ConfigExtendsFailed;
     }
-    var resolved = resolution.config orelse return cfg;
-    // Keep the child's own identity: diagnostics, `include` defaults and
-    // relative inputs all anchor at the file the user passed.
-    resolved.file_path = path;
-    return resolved;
+    // The graph retains the normalized child identity. Replacing it with
+    // the authored relative argument would detach roots from their project.
+    return resolution.config orelse cfg;
 }
 
 const ResolverRealFs = struct {
+    gpa: std.mem.Allocator,
     threaded: std.Io.Threaded,
+    case_sensitive_file_names: bool,
 
-    fn init(gpa: std.mem.Allocator) ResolverRealFs {
-        return .{ .threaded = std.Io.Threaded.init(gpa, .{}) };
+    fn init(gpa: std.mem.Allocator) !*ResolverRealFs {
+        const self = try gpa.create(ResolverRealFs);
+        errdefer gpa.destroy(self);
+        self.* = .{ .gpa = gpa, .threaded = std.Io.Threaded.init(gpa, .{}), .case_sensitive_file_names = undefined };
+        errdefer self.threaded.deinit();
+        // Pin the I/O implementation before its first use. The returned
+        // filesystem and its callbacks retain this address until deinit.
+        self.case_sensitive_file_names = try ts_resolver.native_file_names.caseSensitive(self.threaded.io());
+        return self;
     }
 
     fn deinit(self: *ResolverRealFs) void {
         self.threaded.deinit();
+        self.gpa.destroy(self);
     }
 
     pub fn fs(self: *ResolverRealFs) ts_resolver.FileSystem {
-        return .{ .ptr = self, .vtable = &vt };
+        return .{ .ptr = self, .vtable = &vt, .use_case_sensitive_file_names = self.case_sensitive_file_names };
     }
 
     const vt: ts_resolver.FileSystem.VTable = .{
@@ -3844,11 +3967,12 @@ pub fn main(init: std.process.Init) !void {
 /// Run the compiler with `tsc`-style `args`, excluding the program name.
 /// Shared by the standalone binary and the `home tsc` subcommand.
 pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) !void {
+    const debug_mode = comptime if (@hasField(std.builtin.OptimizeMode, "debug")) std.builtin.OptimizeMode.debug else std.builtin.OptimizeMode.Debug;
     var gpa_state: std.heap.DebugAllocator(.{}) = .init;
     defer {
-        if (builtin.mode == .debug) _ = gpa_state.deinit();
+        if (builtin.mode == debug_mode) _ = gpa_state.deinit();
     }
-    const gpa = if (builtin.mode == .debug) gpa_state.allocator() else std.heap.smp_allocator;
+    const gpa = if (builtin.mode == debug_mode) gpa_state.allocator() else std.heap.smp_allocator;
 
     var args_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer args_arena.deinit();
@@ -3945,7 +4069,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         if (bp.options.dry) {
             for (ord.order) |pi| {
                 const project_path = graph.paths[pi];
-                switch (projectDryStatus(gpa, args_arena.allocator(), project_path)) {
+                switch (try projectDryStatus(gpa, args_arena.allocator(), project_path)) {
                     .build => {
                         // TS6357 — dry build status for a project that would build.
                         buildStatusMessage(6357, "A non-dry build would build project '{s}'\n", .{project_path});
@@ -4001,7 +4125,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
                 build_had_errors = true;
                 continue;
             }
-            switch (buildOneProject(gpa, args_arena.allocator(), graph.paths[pi], bp.options.verbose, bp.options.force, upstream_dependency_built_with_unchanged_dts, default_pretty)) {
+            switch (try buildOneProject(gpa, args_arena.allocator(), graph.paths[pi], bp.options.verbose, bp.options.force, upstream_dependency_built_with_unchanged_dts, default_pretty)) {
                 .up_to_date => project_status[pi] = .up_to_date,
                 .built_dts_unchanged => {
                     project_status[pi] = .built_dts_unchanged;
@@ -4030,6 +4154,12 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         var parse_ctx: ts_cli.ParseContext = .{};
         opts = ts_cli.parseArgsCtx(gpa, argv.items, &parse_ctx) catch |err| {
             switch (err) {
+                error.UnknownFlag => {
+                    const message = ts_cli.unknownCompilerOptionDiagnostic(gpa, parse_ctx.unknown_option) catch
+                        std.process.exit(@backingInt(ts_cli.ExitCode.internal_error));
+                    defer gpa.free(message);
+                    printStdout("{s}\n", .{message});
+                },
                 // TS6044: a non-boolean flag (e.g. `--outDir`) was the last
                 // argument with no value following it.
                 error.MissingValue => {
@@ -4256,6 +4386,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
                     loaded_cfg = resolveConfigExtends(gpa, cfg_arena.allocator(), c.*, path) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.ConfigExtendsFailed => std.process.exit(@backingInt(ts_cli.ExitCode.type_errors)),
+                        else => return err,
                     };
                 }
                 if (loaded_cfg) |*resolved| ts_cli.applyConfigOverrides(resolved, opts);
@@ -4264,7 +4395,10 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     }
 
     const config_pretty: ?bool = if (loaded_cfg) |c| c.compiler_options.pretty else null;
-    const pretty = opts.pretty orelse config_pretty orelse default_pretty;
+    // The diagnostic reporter uses command-line/TTY mode; the summary
+    // independently honors the project's effective pretty setting.
+    const pretty = opts.pretty orelse default_pretty;
+    const summary_pretty = opts.pretty orelse config_pretty orelse default_pretty;
     const diagnostic_color = pretty;
 
     // Determine the file list. Precedence:
@@ -4275,37 +4409,26 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     //      / `.d.ts` / `.mts` / `.cts` plus Home's `.hm` / `.home`.
     var input_files: std.ArrayListUnmanaged([]const u8) = .empty;
     var owned_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    var input_include_indices: std.ArrayListUnmanaged(usize) = .empty;
+    defer input_include_indices.deinit(gpa);
     defer {
         input_files.deinit(gpa);
         for (owned_paths.items) |p| gpa.free(p);
         owned_paths.deinit(gpa);
     }
     for (opts.files) |f| try input_files.append(gpa, f);
+    var case_only_root_context: CaseOnlyInputRootContext = .{};
     if (input_files.items.len == 0) {
         if (loaded_cfg) |c| {
-            if (c.files) |fs_list| {
-                const project_dir = std.fs.path.dirname(c.file_path) orelse ".";
-                try ts_cli.appendProjectFilePaths(gpa, project_dir, fs_list, &input_files, &owned_paths);
-            }
+            case_only_root_context = try appendConfigInputFiles(gpa, c, &input_files, &owned_paths, &input_include_indices);
         }
     }
-    if (input_files.items.len == 0) {
-        if (loaded_cfg) |c| {
-            const project_dir = std.fs.path.dirname(c.file_path) orelse ".";
-            const include_patterns = effectiveIncludePatterns(c);
-            var exclude_storage: [2][]const u8 = undefined;
-            const exclude_patterns = c.effectiveExcludePatterns(&exclude_storage);
-            try expandProjectGlobs(
-                gpa,
-                project_dir,
-                include_patterns,
-                exclude_patterns,
-                tsconfig_mod.effectiveAllowJs(c.compiler_options),
-                &input_files,
-                &owned_paths,
-            );
-        }
-    }
+
+    const resolver_fs = try ResolverRealFs.init(gpa);
+    defer resolver_fs.deinit();
+    var root_selection = try selectRootInputFiles(gpa, resolver_fs, &input_files);
+    defer root_selection.deinit();
+    case_only_root_context.selected_roots = root_selection.roots;
 
     var config_validation_diags: ?[]tsconfig_mod.ValidationDiagnostic = null;
     defer if (config_validation_diags) |diagnostics| {
@@ -4363,14 +4486,12 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     // created. Program option diagnostics such as TS5108 therefore do not
     // participate, even though file discovery does.
     if (opts.show_config) {
-        printResolvedConfig(loaded_cfg, input_files.items);
+        try printResolvedConfig(gpa, loaded_cfg, root_selection.file_names);
         return;
     }
 
-    var resolver_fs = ResolverRealFs.init(gpa);
-    defer resolver_fs.deinit();
     const resolver_config: ts_resolver.Config = if (loaded_cfg) |c|
-        resolverConfigFromConfig(cfg_arena.allocator(), c, opts.out_dir)
+        try resolverConfigFromConfig(cfg_arena.allocator(), c, opts.out_dir)
     else
         .{};
     var resolver = ts_resolver.Resolver.init(gpa, resolver_fs.fs(), resolver_config);
@@ -4401,30 +4522,13 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         if (loaded_cfg) |c| break :blk (c.compiler_options.force_consistent_casing_in_file_names orelse true);
         break :blk true;
     };
-    const case_only_root_context: CaseOnlyInputRootContext = blk: {
-        if (opts.files.len == 0) {
-            if (loaded_cfg) |c| {
-                if (c.files) |files| {
-                    break :blk .{
-                        .kind = .files,
-                        .config_path = c.file_path,
-                        .config_source = cfg_src,
-                        .specs = files,
-                    };
-                }
-                if (c.include) |include| {
-                    break :blk .{
-                        .kind = .include,
-                        .config_path = c.file_path,
-                        .config_source = cfg_src,
-                        .specs = include,
-                    };
-                }
-            }
+    const case_only_mismatch = try prepareCaseOnlyInputFiles(gpa, resolver_fs.fs(), input_files.items);
+    if (force_consistent_casing) {
+        if (case_only_mismatch) |mismatch| {
+            reportCaseOnlyInputFileDiagnostics(gpa, mismatch, case_only_root_context, pretty, diagnostic_color);
+            std.process.exit(1);
         }
-        break :blk .{};
-    };
-    if (force_consistent_casing and reportCaseOnlyInputFileDiagnostics(gpa, input_files.items, case_only_root_context)) std.process.exit(1);
+    }
 
     const allow_js: bool = blk: {
         if (loaded_cfg) |c| break :blk tsconfig_mod.effectiveAllowJs(c.compiler_options);
@@ -4453,8 +4557,11 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     );
     defer root_diagnostics.deinit(gpa);
 
-    for (input_files.items) |path| {
-        const src = RealFs.readWithIo(gpa, source_io, path) catch |err| {
+    for (root_selection.roots) |root| {
+        const path = root.authored_name;
+        const class = classifyExtension(path);
+        if (!acceptsRootExtension(class, allow_js)) continue;
+        const src = RealFs.readWithIo(gpa, source_io, root.file_name) catch |err| {
             if (err == error.FileNotFound and root_file_reason != .none) {
                 try root_diagnostics.appendMissing(gpa, path, root_file_reason, diagnostic_cwd);
                 continue;
@@ -4463,7 +4570,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
             std.process.exit(1);
         };
         defer gpa.free(src);
-        _ = program.add(path, src) catch |err| {
+        _ = program.add(root.file_name, src) catch |err| {
             std.debug.print("error adding file: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
@@ -4610,7 +4717,6 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
                 const composite_summary = printCompositeProjectFileListDiagnostics(
                     gpa,
                     &program,
-                    input_files.items,
                     c.file_path,
                     pretty,
                     diagnostic_color,
@@ -4635,10 +4741,12 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     // admitted program and returns, even though that mode never writes a
     // file. Resolve the paths here so both list-only and ordinary compiles
     // share one verification pass.
-    const out_dir: ?[]const u8 = opts.out_dir orelse blk: {
-        if (loaded_cfg) |c| if (c.compiler_options.out_dir) |d| break :blk d;
-        break :blk null;
-    };
+    const out_dir = try resolveOutputDirectory(
+        cfg_arena.allocator(),
+        if (loaded_cfg) |c| c.file_path else "",
+        if (loaded_cfg) |c| c.compiler_options.out_dir else null,
+        opts.out_dir,
+    );
     const emit_dts: bool = blk: {
         if (opts.declaration) |d| break :blk d;
         if (loaded_cfg) |c| break :blk (c.compiler_options.declaration orelse false) or (c.compiler_options.composite orelse false);
@@ -4648,10 +4756,12 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         if (loaded_cfg) |c| break :blk c.compiler_options.emit_declaration_only orelse false;
         break :blk false;
     });
-    const declaration_dir: ?[]const u8 = opts.declaration_dir orelse blk: {
-        if (loaded_cfg) |c| if (c.compiler_options.declaration_dir) |d| break :blk d;
-        break :blk out_dir;
-    };
+    const declaration_dir = (try resolveOutputDirectory(
+        cfg_arena.allocator(),
+        if (loaded_cfg) |c| c.file_path else "",
+        if (loaded_cfg) |c| c.compiler_options.declaration_dir else null,
+        opts.declaration_dir,
+    )) orelse out_dir;
     var blocked_outputs: std.ArrayListUnmanaged([]const u8) = .empty;
     defer {
         for (blocked_outputs.items) |path| gpa.free(path);
@@ -4689,7 +4799,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         }
         if (opts.list_files_only) {
             reportErrorSummary(
-                pretty,
+                summary_pretty,
                 stream_error_count,
                 stream_files_with_errors,
                 stream_first_error_file,
@@ -4713,7 +4823,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         reportWatchErrorStatus(stream_error_count);
     } else {
         reportErrorSummary(
-            pretty,
+            summary_pretty,
             stream_error_count,
             stream_files_with_errors,
             stream_first_error_file,
@@ -4742,7 +4852,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
             }
         }
         const explain_module = if (loaded_cfg) |c| c.compiler_options.module else null;
-        printExplainFiles(gpa, resolver_fs.fs(), &program, input_files.items, root_incl, explain_module);
+        try printExplainFiles(gpa, resolver_fs.fs(), &program, root_incl, explain_module);
     }
 
     // Resolve `sourceMap` from CLI or tsconfig. CLI wins.
@@ -4764,14 +4874,15 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     // this loop only handles JS / .d.ts emission. The streaming
     // any-errors flag flows into the final exit-code decision.
     const any_errors = any_errors_streaming;
-    // TypeScript's whole-program `--noEmit` path calls `emitBuildInfo`, whose
-    // result is not marked emitSkipped merely because ordinary JS/d.ts output
-    // was disabled. Diagnostics therefore exit 2 unless an actual emit block
-    // was reported (the `--listFilesOnly` path exits separately above).
+    // Preserve the actual ordinary-output result for the diagnostic status.
+    // The reference exits 1 when no JS/d.ts output is generated, including
+    // --noEmit or noEmitOnError suppression, and 2 when diagnostics accompany
+    // generated output.
     const outputs_withheld = no_emit_on_error and any_errors;
-    if (!outputs_withheld) {
-        _ = try emitProgramOutputs(gpa, &program, compile_opts, out_dir, declaration_dir, emit_js, emit_dts, emit_source_map, emit_decl_map, blocked_outputs.items);
-    }
+    const emit_skipped = if (outputs_withheld)
+        !compile_opts.no_emit
+    else
+        try emitProgramOutputs(gpa, &program, compile_opts, out_dir, declaration_dir, emit_js, emit_dts, emit_source_map, emit_decl_map, blocked_outputs.items);
 
     // One-shot incremental `.tsbuildinfo` publication (#1065): honors
     // `--incremental` / `incremental: true` / `composite: true`, custom
@@ -4824,7 +4935,10 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         defer watch_interest.deinit();
         // Pre-populate the tracked set so the first tick records a
         // real baseline rather than reporting every input as added.
-        try watcher.trackMany(input_files.items);
+        for (root_selection.roots) |root| {
+            if (!acceptsRootExtension(classifyExtension(root.file_name), allow_js)) continue;
+            try watcher.track(root.file_name);
+        }
         try watch_interest.refresh(&watcher, &program);
         while (true) {
             // Inter-poll pause: 100ms via `std.Io.Clock.Duration.sleep`.
@@ -4937,9 +5051,12 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
                 streamDiagsCallback(&watch_stream_ctx, f.path, c.diagnostics.items);
             }
             if (root_file_reason != .none) {
-                for (input_files.items) |path| {
-                    if (program.lookupPath(path) != null) continue;
-                    const display_path = try rootFileDiagnosticPath(gpa, path, root_file_reason, diagnostic_cwd);
+                for (root_selection.roots) |root| {
+                    if (!acceptsRootExtension(classifyExtension(root.file_name), allow_js)) continue;
+                    if (program.lookupPath(root.file_name)) |id| {
+                        if (program.fileById(id).present) continue;
+                    }
+                    const display_path = try rootFileDiagnosticPath(gpa, root.authored_name, root_file_reason, diagnostic_cwd);
                     defer gpa.free(display_path);
                     const message = try missingRootFileDiagnostic(gpa, display_path, root_file_reason);
                     defer gpa.free(message);
@@ -4959,7 +5076,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         const status = if (reported_command_line_errors)
             ts_cli.ExitCode.config_error
         else
-            ts_cli.diagnosticsExitCode(output_collision_count != 0 or (no_emit_on_error and !compile_opts.no_emit));
+            ts_cli.diagnosticsExitCode(emit_skipped or output_collision_count != 0);
         std.process.exit(@backingInt(status));
     }
 }
@@ -4971,6 +5088,8 @@ fn renderDeclarationOutput(gpa: std.mem.Allocator, compilation: *const ts_driver
     return emitter.toOwnedSlice();
 }
 
+/// Return whether any eligible output was skipped, independently of whether
+/// another output was written. A program with no selected outputs skips none.
 fn emitProgramOutputs(
     gpa: std.mem.Allocator,
     program: *const ts_program.Program,
@@ -4983,11 +5102,13 @@ fn emitProgramOutputs(
     emit_decl_map: bool,
     blocked_outputs: []const []const u8,
 ) !bool {
-    var outputs_generated = false;
+    var emit_skipped = false;
     for (program.files.items) |f| {
         if (!sourceFileMayBeEmittedByProject(f) or f.redirect_target != null) continue;
         const c = f.compilation orelse continue;
-        if (compile_opts.no_emit) continue;
+        if (compile_opts.no_emit) {
+            continue;
+        }
         if (emit_js) {
             const out_path = try computeOutPath(gpa, f.path, out_dir, ".js");
             defer gpa.free(out_path);
@@ -5033,12 +5154,13 @@ fn emitProgramOutputs(
 
                 const js_bytes: []const u8 = sm_owned_js orelse c.js;
                 writeOrDie(gpa, out_path, js_bytes);
-                outputs_generated = true;
                 if (emit_source_map) {
                     const map_bytes: []const u8 = sm_owned_map orelse "{}";
                     const map_path = sm_map_path_owned.?;
                     writeOrDie(gpa, map_path, map_bytes);
                 }
+            } else {
+                emit_skipped = true;
             }
         }
         if (emit_dts) {
@@ -5049,9 +5171,11 @@ fn emitProgramOutputs(
             defer gpa.free(dts_bytes);
             const dts_path = try computeOutPath(gpa, f.path, declaration_dir, ".d.ts");
             defer gpa.free(dts_path);
-            if (pathInList(blocked_outputs, dts_path)) continue;
+            if (pathInList(blocked_outputs, dts_path)) {
+                emit_skipped = true;
+                continue;
+            }
             writeOrDie(gpa, dts_path, dts_bytes);
-            outputs_generated = true;
 
             // §4.A.x — when `declarationMap` is on, write a parallel
             // `.d.ts.map` next to the `.d.ts`. v0 emits Source Map V3
@@ -5079,7 +5203,7 @@ fn emitProgramOutputs(
         }
     }
 
-    return outputs_generated;
+    return emit_skipped;
 }
 
 fn mapPhaseToCode(phase: ts_driver.Diagnostic.Phase) u32 {
@@ -5411,104 +5535,147 @@ fn expandProjectGlobs(
     allow_js: bool,
     out: *std.ArrayListUnmanaged([]const u8),
     owned: *std.ArrayListUnmanaged([]u8),
+    include_indices: ?*std.ArrayListUnmanaged(usize),
 ) !void {
     const exclude_base = try std.fs.path.resolve(gpa, &.{project_dir});
     defer gpa.free(exclude_base);
 
-    // TypeScript retains wildcard matches in an extension-priority map rather
-    // than appending every supported file. Keep this list separate from
-    // `owned`: rejected and displaced allocations still remain owned by the
-    // caller, while only the selected paths are appended to `out` below.
-    var wildcard_files: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer wildcard_files.deinit(gpa);
-    const case_sensitive_file_names = switch (builtin.os.tag) {
-        .windows, .macos => false,
-        else => true,
-    };
+    const WildcardInput = struct {
+        path: []const u8,
+        include_index: usize,
+        discovery_index: usize,
 
+        fn before(_: void, first: @This(), second: @This()) bool {
+            if (first.include_index != second.include_index) return first.include_index < second.include_index;
+            return first.discovery_index < second.discovery_index;
+        }
+    };
+    var candidates: std.ArrayListUnmanaged(WildcardInput) = .empty;
+    defer candidates.deinit(gpa);
+    var wildcard_files: std.ArrayListUnmanaged(WildcardInput) = .empty;
+    defer wildcard_files.deinit(gpa);
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const case_sensitive_file_names = try ts_resolver.native_file_names.caseSensitive(io);
     const cwd = std.Io.Dir.cwd();
     var dir = cwd.openDir(io, project_dir, .{ .iterate = true }) catch return;
     defer dir.close(io);
 
     var stack: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
-        for (stack.items) |s| gpa.free(s);
+        for (stack.items) |path| gpa.free(path);
         stack.deinit(gpa);
     }
-    try stack.append(gpa, try gpa.dupe(u8, ""));
+    try stack.ensureUnusedCapacity(gpa, 1);
+    stack.appendAssumeCapacity(try gpa.dupe(u8, ""));
 
     while (stack.items.len > 0) {
         const rel = stack.pop().?;
         defer gpa.free(rel);
-
         const subdir_path = if (rel.len == 0)
             try gpa.dupe(u8, project_dir)
         else
             try std.fmt.allocPrint(gpa, "{s}/{s}", .{ project_dir, rel });
         defer gpa.free(subdir_path);
-
         var sub = cwd.openDir(io, subdir_path, .{ .iterate = true }) catch continue;
         defer sub.close(io);
+
+        // Go's ReadDir supplies filename-sorted entries. Own the iterator's
+        // borrowed names, then visit files before ascending child directories.
+        var entries: std.ArrayListUnmanaged(std.Io.Dir.Entry) = .empty;
+        defer {
+            for (entries.items) |entry| gpa.free(entry.name);
+            entries.deinit(gpa);
+        }
         var iter = sub.iterate();
         while (iter.next(io) catch null) |entry| {
+            const name = try gpa.dupe(u8, entry.name);
+            entries.append(gpa, .{ .name = name, .kind = entry.kind, .inode = entry.inode }) catch |err| {
+                gpa.free(name);
+                return err;
+            };
+        }
+        std.sort.pdq(std.Io.Dir.Entry, entries.items, {}, struct {
+            fn before(_: void, first: std.Io.Dir.Entry, second: std.Io.Dir.Entry) bool {
+                return std.mem.lessThan(u8, first.name, second.name);
+            }
+        }.before);
+
+        for (entries.items) |entry| {
+            if (entry.kind != .file) continue;
             const child_rel = if (rel.len == 0)
                 try gpa.dupe(u8, entry.name)
             else
                 try std.fmt.allocPrint(gpa, "{s}/{s}", .{ rel, entry.name });
+            defer gpa.free(child_rel);
+            if (!isProjectInputExtension(child_rel, allow_js)) continue;
+            if (anyMatches(exclude_base, exclude, child_rel)) continue;
+            const include_index = firstFileIncludeMatch(include, child_rel) orelse continue;
+            try owned.ensureUnusedCapacity(gpa, 1);
+            const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ project_dir, child_rel });
+            owned.appendAssumeCapacity(full);
+            try candidates.append(gpa, .{ .path = full, .include_index = include_index, .discovery_index = candidates.items.len });
+        }
 
-            switch (entry.kind) {
-                .directory => {
-                    // TypeScript's wildcard matcher implicitly excludes dot
-                    // directories and package folders, but a literal include
-                    // component may opt back into them. Ask the include
-                    // matcher whether any descendant can qualify instead of
-                    // unconditionally dropping `node_modules`.
-                    if (!anyFileIncludeMayMatchDirectory(include, child_rel)) {
-                        gpa.free(child_rel);
-                        continue;
-                    }
-                    if (anyMatches(exclude_base, exclude, child_rel)) {
-                        gpa.free(child_rel);
-                        continue;
-                    }
-                    try stack.append(gpa, child_rel);
-                },
-                .file => {
-                    defer gpa.free(child_rel);
-                    if (!isProjectInputExtension(child_rel, allow_js)) continue;
-                    if (anyMatches(exclude_base, exclude, child_rel)) continue;
-                    if (!anyFileIncludeMatches(include, child_rel)) continue;
-                    const full = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ project_dir, child_rel });
-                    try owned.append(gpa, full);
-                    var keep_candidate = true;
-                    var selected_index: usize = 0;
-                    while (selected_index < wildcard_files.items.len) {
-                        switch (tsconfig_mod.projectInputPriorityRelation(
-                            wildcard_files.items[selected_index],
-                            full,
-                            allow_js,
-                            case_sensitive_file_names,
-                        )) {
-                            .same_path, .existing_preferred => {
-                                keep_candidate = false;
-                                break;
-                            },
-                            .candidate_preferred => {
-                                _ = wildcard_files.orderedRemove(selected_index);
-                            },
-                            .unrelated, .coexist => selected_index += 1,
-                        }
-                    }
-                    if (keep_candidate) try wildcard_files.append(gpa, full);
-                },
-                else => gpa.free(child_rel),
+        // Reverse stack insertion preserves ascending depth-first traversal.
+        var entry_index = entries.items.len;
+        while (entry_index > 0) {
+            entry_index -= 1;
+            const entry = entries.items[entry_index];
+            if (entry.kind != .directory) continue;
+            const child_rel = if (rel.len == 0)
+                try gpa.dupe(u8, entry.name)
+            else
+                try std.fmt.allocPrint(gpa, "{s}/{s}", .{ rel, entry.name });
+            // Literal include components can opt into otherwise hidden or
+            // package directories. Preserve the existing matcher contract.
+            if (!anyFileIncludeMayMatchDirectory(include, child_rel) or anyMatches(exclude_base, exclude, child_rel)) {
+                gpa.free(child_rel);
+                continue;
             }
+            stack.append(gpa, child_rel) catch |err| {
+                gpa.free(child_rel);
+                return err;
+            };
         }
     }
-    try out.appendSlice(gpa, wildcard_files.items);
+
+    // Match results belong to their first admitting include bucket. Apply
+    // extension priority in authored bucket order, retaining encounter order
+    // within each bucket and each selected path's original source index.
+    std.sort.pdq(WildcardInput, candidates.items, {}, WildcardInput.before);
+    for (candidates.items) |candidate| {
+        var keep_candidate = true;
+        var selected_index: usize = 0;
+        while (selected_index < wildcard_files.items.len) {
+            switch (tsconfig_mod.projectInputPriorityRelation(
+                wildcard_files.items[selected_index].path,
+                candidate.path,
+                allow_js,
+                case_sensitive_file_names,
+            )) {
+                .same_path, .existing_preferred => {
+                    keep_candidate = false;
+                    break;
+                },
+                .candidate_preferred => {
+                    _ = wildcard_files.orderedRemove(selected_index);
+                },
+                .unrelated, .coexist => selected_index += 1,
+            }
+        }
+        if (keep_candidate) try wildcard_files.append(gpa, candidate);
+    }
+    try out.ensureUnusedCapacity(gpa, wildcard_files.items.len);
+    if (include_indices) |indices| {
+        std.debug.assert(indices.items.len == out.items.len);
+        try indices.ensureUnusedCapacity(gpa, wildcard_files.items.len);
+    }
+    for (wildcard_files.items) |input| {
+        out.appendAssumeCapacity(input.path);
+        if (include_indices) |indices| indices.appendAssumeCapacity(input.include_index);
+    }
 }
 
 fn anyMatches(project_dir: []const u8, patterns: []const []const u8, path: []const u8) bool {
@@ -5534,11 +5701,11 @@ fn anyMatches(project_dir: []const u8, patterns: []const []const u8, path: []con
     return false;
 }
 
-fn anyFileIncludeMatches(patterns: []const []const u8, path: []const u8) bool {
-    for (patterns) |pattern| {
-        if (tsconfig_mod.matchFileIncludeGlob(pattern, path)) return true;
+fn firstFileIncludeMatch(patterns: []const []const u8, path: []const u8) ?usize {
+    for (patterns, 0..) |pattern, index| {
+        if (tsconfig_mod.matchFileIncludeGlob(pattern, path)) return index;
     }
-    return false;
+    return null;
 }
 
 fn anyFileIncludeMayMatchDirectory(patterns: []const []const u8, path: []const u8) bool {
@@ -5695,9 +5862,13 @@ fn classifyExtension(path: []const u8) ExtensionClass {
     // Mirror tsc: only files that actually carry an extension are
     // candidates for the unsupported-extension diagnostic. A path with
     // no `.` in its basename is left alone.
-    const base = std.fs.path.basename(path);
+    const base = if (std.mem.lastIndexOfAny(u8, path, "/\\")) |separator| path[separator + 1 ..] else path;
     if (std.mem.indexOfScalar(u8, base, '.') == null) return .supported;
     return .unsupported;
+}
+
+fn acceptsRootExtension(class: ExtensionClass, allow_js: bool) bool {
+    return class != .unsupported and (class != .javascript or allow_js);
 }
 
 /// TS6504: an input file is a JavaScript file but `allowJs` is not set.
@@ -5841,7 +6012,7 @@ fn collectRootFileExtensionDiagnostics(
     var valid_len: usize = 0;
     for (input_files.items) |path| {
         const class = classifyExtension(path);
-        const rejected = class == .unsupported or (class == .javascript and !allow_js);
+        const rejected = !acceptsRootExtension(class, allow_js);
         if (!rejected) {
             input_files.items[valid_len] = path;
             valid_len += 1;
@@ -5861,27 +6032,9 @@ fn appendJsonStringArray(
     try out.append(gpa, '[');
     for (values, 0..) |value, i| {
         if (i > 0) try out.append(gpa, ',');
-        try out.append(gpa, '"');
-        for (value) |ch| {
-            switch (ch) {
-                '"' => try out.appendSlice(gpa, "\\\""),
-                '\\' => try out.appendSlice(gpa, "\\\\"),
-                '\n' => try out.appendSlice(gpa, "\\n"),
-                '\r' => try out.appendSlice(gpa, "\\r"),
-                '\t' => try out.appendSlice(gpa, "\\t"),
-                else => {
-                    if (ch < 0x20) {
-                        const hex = "0123456789abcdef";
-                        try out.appendSlice(gpa, "\\u00");
-                        try out.append(gpa, hex[ch >> 4]);
-                        try out.append(gpa, hex[ch & 0x0f]);
-                    } else {
-                        try out.append(gpa, ch);
-                    }
-                },
-            }
-        }
-        try out.append(gpa, '"');
+        const literal = try jsonStringLiteral(gpa, value);
+        defer gpa.free(literal);
+        try out.appendSlice(gpa, literal);
     }
     try out.append(gpa, ']');
 }
@@ -6069,10 +6222,10 @@ pub fn checkEntryGraph(
         } else |_| {}
     }
 
-    var resolver_fs = ResolverRealFs.init(gpa);
+    const resolver_fs = try ResolverRealFs.init(gpa);
     defer resolver_fs.deinit();
     const resolver_config: ts_resolver.Config = if (loaded_cfg) |c|
-        resolverConfigFromConfig(cfg_arena.allocator(), c, null)
+        try resolverConfigFromConfig(cfg_arena.allocator(), c, null)
     else
         .{};
     var resolver = ts_resolver.Resolver.init(gpa, resolver_fs.fs(), resolver_config);
@@ -6635,7 +6788,7 @@ test "tsc_main: explicit package include selects the actual root pattern" {
         matchingRootIncludeSpec(root_directory, "/node_modules/pkg/index.js"),
     );
     try std.testing.expect(anyFileIncludeMayMatchDirectory(root.specs, "node_modules"));
-    try std.testing.expect(anyFileIncludeMatches(root.specs, "node_modules/pkg/index.js"));
+    try std.testing.expectEqual(@as(?usize, 1), firstFileIncludeMatch(root.specs, "node_modules/pkg/index.js"));
 }
 
 test "tsc_main: resolver admission follows maxNodeModuleJsDepth" {
@@ -8169,6 +8322,7 @@ test "tsc_main: classifyExtension recognizes TS, Home, JS and unsupported shapes
     // No extension -> left alone (matches tsc's HasExtension gate).
     try std.testing.expectEqual(ExtensionClass.supported, classifyExtension("Makefile"));
     try std.testing.expectEqual(ExtensionClass.supported, classifyExtension("src/noext"));
+    try std.testing.expectEqual(ExtensionClass.supported, classifyExtension("folder.v1\\noext"));
 }
 
 test "tsc_main: project discovery uses effective allowJs" {
@@ -8233,7 +8387,7 @@ test "tsc_main: resolver realpath returns an ordinary owned slice" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    var fs = ResolverRealFs.init(std.testing.allocator);
+    const fs = try ResolverRealFs.init(std.testing.allocator);
     defer fs.deinit();
     const canonical = try fs.fs().realpath(std.testing.allocator, root);
     defer std.testing.allocator.free(canonical);
@@ -8258,6 +8412,8 @@ test "tsc_main: wildcard discovery honors TypeScript extension priority" {
 
     var selected: std.ArrayListUnmanaged([]const u8) = .empty;
     defer selected.deinit(std.testing.allocator);
+    var origins: std.ArrayListUnmanaged(usize) = .empty;
+    defer origins.deinit(std.testing.allocator);
     var owned: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (owned.items) |path| std.testing.allocator.free(path);
@@ -8266,14 +8422,20 @@ test "tsc_main: wildcard discovery honors TypeScript extension priority" {
     try expandProjectGlobs(
         std.testing.allocator,
         root,
-        &[_][]const u8{"**/*"},
+        &[_][]const u8{ "a.d.ts", "a.ts", "**/*" },
         &.{},
         true,
         &selected,
         &owned,
+        &origins,
     );
 
     try std.testing.expectEqual(@as(usize, 4), selected.items.len);
+    try std.testing.expectEqual(selected.items.len, origins.items.len);
+    for (selected.items, origins.items) |path, origin| {
+        const expected: usize = if (std.mem.eql(u8, std.fs.path.basename(path), "a.ts")) 1 else 2;
+        try std.testing.expectEqual(expected, origin);
+    }
     for ([_][]const u8{ "a.ts", "b.d.ts", "b.js", "c.mts" }) |name| {
         const path = try std.fs.path.join(std.testing.allocator, &.{ root, name });
         defer std.testing.allocator.free(path);
@@ -8286,6 +8448,114 @@ test "tsc_main: wildcard discovery honors TypeScript extension priority" {
     }
 }
 
+test "tsc_main: wildcard discovery retains include order and each admitting origin" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a.ts", "z.ts" }) |name| {
+        var file = try tmp.dir.createFile(io, name, .{});
+        file.close(io);
+    }
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    for ([_][2][]const u8{ .{ "a.ts", "z.ts" }, .{ "z.ts", "a.ts" } }) |patterns| {
+        var selected: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer selected.deinit(allocator);
+        var origins: std.ArrayListUnmanaged(usize) = .empty;
+        defer origins.deinit(allocator);
+        var owned: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (owned.items) |path| allocator.free(path);
+            owned.deinit(allocator);
+        }
+        try expandProjectGlobs(allocator, directory, &patterns, &.{}, false, &selected, &owned, &origins);
+        try std.testing.expectEqual(@as(usize, 2), selected.items.len);
+        try std.testing.expectEqualStrings(patterns[0], std.fs.path.basename(selected.items[0]));
+        try std.testing.expectEqualStrings(patterns[1], std.fs.path.basename(selected.items[1]));
+        try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, origins.items);
+    }
+}
+
+test "tsc_main: wildcard discovery preserves caller inputs across allocation failures" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a.ts", "z.ts" }) |name| {
+        var file = try tmp.dir.createFile(io, name, .{});
+        file.close(io);
+    }
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const Lifecycle = struct {
+        fn run(gpa: std.mem.Allocator, root: []const u8) !void {
+            var selected: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer selected.deinit(gpa);
+            var origins: std.ArrayListUnmanaged(usize) = .empty;
+            defer origins.deinit(gpa);
+            var owned: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (owned.items) |path| gpa.free(path);
+                owned.deinit(gpa);
+            }
+            try selected.append(gpa, "existing.ts");
+            try origins.append(gpa, 91);
+            expandProjectGlobs(gpa, root, &.{ "z.ts", "a.ts" }, &.{}, false, &selected, &owned, &origins) catch |err| {
+                try std.testing.expectEqual(@as(usize, 1), selected.items.len);
+                try std.testing.expectEqualStrings("existing.ts", selected.items[0]);
+                try std.testing.expectEqualSlices(usize, &.{91}, origins.items);
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 3), selected.items.len);
+            try std.testing.expectEqualStrings("existing.ts", selected.items[0]);
+            try std.testing.expectEqualStrings("z.ts", std.fs.path.basename(selected.items[1]));
+            try std.testing.expectEqualStrings("a.ts", std.fs.path.basename(selected.items[2]));
+            try std.testing.expectEqualSlices(usize, &.{ 91, 0, 1 }, origins.items);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Lifecycle.run, .{directory});
+}
+
+test "tsc_main: JSON string writers escape controls and replace invalid UTF8" {
+    const values = [_][]const u8{
+        "\x00\x08\x0c\n\r\t\\\"", "\u{10400}", "\xed\xa0\x80", "\xe2\x82",
+        "é",
+    };
+    const expected = [_][]const u8{
+        "\x00\x08\x0c\n\r\t\\\"", "\u{10400}", "\u{fffd}\u{fffd}\u{fffd}", "\u{fffd}\u{fffd}",
+        "é",
+    };
+    for (values, expected) |value, decoded| {
+        var body: std.ArrayListUnmanaged(u8) = .empty;
+        defer body.deinit(std.testing.allocator);
+        try body.append(std.testing.allocator, '"');
+        try appendJsonStringBody(std.testing.allocator, &body, value);
+        try body.append(std.testing.allocator, '"');
+        const parsed = try std.json.parseFromSlice([]const u8, std.testing.allocator, body.items, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(decoded, parsed.value);
+    }
+    var array: std.ArrayListUnmanaged(u8) = .empty;
+    defer array.deinit(std.testing.allocator);
+    try appendJsonStringArray(&array, std.testing.allocator, &values);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, array.items, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
+    for (parsed.value.array.items, expected) |value, decoded| {
+        try std.testing.expectEqualStrings(decoded, value.string);
+    }
+
+    const AllocationProbe = struct {
+        fn serialize(allocator: std.mem.Allocator) !void {
+            const literal = try jsonStringLiteral(allocator, "\xed\xa0\x80\x00");
+            defer allocator.free(literal);
+            try std.testing.expectEqualStrings("\"\u{fffd}\u{fffd}\u{fffd}\\u0000\"", literal);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, AllocationProbe.serialize, .{});
+}
+
 test "tsc_main: TS18003 diagnostic JSON-escapes control characters" {
     const include = [_][]const u8{"src/\x01*.ts"};
     const exclude = [_][]const u8{};
@@ -8296,17 +8566,21 @@ test "tsc_main: TS18003 diagnostic JSON-escapes control characters" {
 }
 
 test "tsc_main: TS1261 reports input files that differ only by casing" {
-    const exact = [_][]const u8{ "/repo/src/foo.ts", "/repo/src/foo.ts" };
-    try std.testing.expect(findCaseOnlyInputFileMismatch(&exact) == null);
+    var fs = ts_resolver.VirtualFs.init(std.testing.allocator);
+    defer fs.deinit();
+    try fs.addFile("/repo/src/foo.ts", "export {};");
+    try fs.addFile("/repo/src/Foo.ts", "export {};");
+    var exact = [_][]const u8{ "/repo/src/foo.ts", "/repo/src/foo.ts" };
+    try std.testing.expect((try prepareCaseOnlyInputFiles(std.testing.allocator, fs.fs(), &exact)) == null);
 
-    const mismatch = [_][]const u8{ "/repo/src/foo.ts", "/repo/src/Foo.ts" };
-    const found = findCaseOnlyInputFileMismatch(&mismatch) orelse return error.TestExpectedSome;
+    var mismatch = [_][]const u8{ "/repo/src/foo.ts", "/repo/src/Foo.ts" };
+    const found = (try prepareCaseOnlyInputFiles(std.testing.allocator, fs.fs(), &mismatch)) orelse return error.TestExpectedSome;
     try std.testing.expectEqualStrings("/repo/src/Foo.ts", found.file_name);
     try std.testing.expectEqualStrings("/repo/src/foo.ts", found.existing_file_name);
     try std.testing.expectEqual(@as(usize, 1), found.file_index);
     try std.testing.expectEqual(@as(usize, 0), found.existing_file_index);
 
-    const msg = try alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(std.testing.allocator, found, &.{}, &.{});
+    const msg = try alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(std.testing.allocator, found, &.{}, &.{}, .{});
     defer std.testing.allocator.free(msg);
     try std.testing.expectEqualStrings(
         "error TS1261: Already included file name '/repo/src/Foo.ts' differs from file name '/repo/src/foo.ts' only in casing.",
@@ -8314,7 +8588,169 @@ test "tsc_main: TS1261 reports input files that differ only by casing" {
     );
 }
 
-test "tsc_main: TS1261 retains config-root related information outside plain output" {
+test "tsc_main: config root diagnostics use original JSONC spans" {
+    const source =
+        \\{
+        \\  // "files": ["src/foo.ts"]
+        \\  "files": [null,
+        \\    "src/\u0066oo.ts",
+        \\    "src/Foo.ts"
+        \\  ]
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), source);
+    config.setFilePath("/repo/base/tsconfig.json");
+    var child = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), "{}");
+    child.setFilePath("/repo/child/tsconfig.json");
+    config = try tsconfig_mod.merge(arena.allocator(), config, child);
+    const mismatch = CaseOnlyInputFileMismatch{
+        .file_name = "src/Foo.ts",
+        .existing_file_name = "src/foo.ts",
+        .file_index = 1,
+        .existing_file_index = 0,
+    };
+    var related_buf: [2]ts_diagnostics.Related = undefined;
+    const related = caseOnlyInputRelatedInfo(.{
+        .config = config,
+        .kind = .files,
+    }, mismatch, &related_buf);
+    try std.testing.expectEqual(@as(usize, 2), related.len);
+    for (related, [_]u32{ 4, 5 }, [_][]const u8{ "\"src/\\u0066oo.ts\"", "\"src/Foo.ts\"" }) |item, line, lexeme| {
+        try std.testing.expectEqualStrings("/repo/base/tsconfig.json", item.file);
+        try std.testing.expectEqual(line, item.line);
+        try std.testing.expectEqual(@as(u32, 5), item.col);
+        const span = item.source_span orelse return error.TestExpectedSome;
+        try std.testing.expectEqualStrings(source, span.source);
+        try std.testing.expectEqualStrings(lexeme, span.source[span.start..][0..span.length]);
+    }
+}
+
+test "tsc_main: empty files list retains wildcard admission context" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    // Force pending-directory list growth, so allocation injection also
+    // exercises the child-path ownership transfer instead of only file paths.
+    for (0..9) |index| {
+        var name_buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "d{d}", .{index});
+        try tmp.dir.createDirPath(io, name);
+    }
+    for ([_][]const u8{ "first.ts", "d8/second.ts" }) |name| {
+        var file = try tmp.dir.createFile(io, name, .{ .truncate = true });
+        file.close(io);
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(),
+        \\{
+        \\  "files": [],
+        \\  "include": ["unused/**/*", "**/*.ts"]
+        \\}
+    );
+    config.setFilePath(try std.fs.path.join(arena.allocator(), &.{ root, "tsconfig.json" }));
+    var inputs: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer inputs.deinit(std.testing.allocator);
+    var owned: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned.items) |path| std.testing.allocator.free(path);
+        owned.deinit(std.testing.allocator);
+    }
+    var indices: std.ArrayListUnmanaged(usize) = .empty;
+    defer indices.deinit(std.testing.allocator);
+    const context = try appendConfigInputFiles(std.testing.allocator, config, &inputs, &owned, &indices);
+    try std.testing.expectEqual(@as(usize, 2), inputs.items.len);
+    try std.testing.expect(context.kind == .include);
+    var related_buf: [2]ts_diagnostics.Related = undefined;
+    const related = caseOnlyInputRelatedInfo(context, .{
+        .file_name = inputs.items[1],
+        .existing_file_name = inputs.items[0],
+        .file_index = 1,
+        .existing_file_index = 0,
+    }, &related_buf);
+    try std.testing.expectEqual(@as(usize, 2), related.len);
+    for (related) |item| {
+        try std.testing.expectEqual(@as(u32, 1408), item.code);
+        const span = item.source_span orelse return error.TestExpectedSome;
+        try std.testing.expectEqualStrings("\"**/*.ts\"", span.source[span.start..][0..span.length]);
+    }
+
+    const AllocationProbe = struct {
+        fn run(allocator: std.mem.Allocator, cfg: tsconfig_mod.TsConfig) !void {
+            var selected: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer selected.deinit(allocator);
+            var paths: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (paths.items) |path| allocator.free(path);
+                paths.deinit(allocator);
+            }
+            var origins: std.ArrayListUnmanaged(usize) = .empty;
+            defer origins.deinit(allocator);
+            const actual = try appendConfigInputFiles(allocator, cfg, &selected, &paths, &origins);
+            try std.testing.expect(actual.kind == .include);
+            try std.testing.expectEqual(@as(usize, 2), selected.items.len);
+            try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, origins.items);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, AllocationProbe.run, .{config});
+}
+
+test "tsc_main: include diagnostics follow admitted pattern indices" {
+    const source =
+        \\{
+        \\  // "include": ["src/**/*"]
+        \\  "include": [null,
+        \\    "unused/**/*",
+        \\    "src/\u002a\u002a/*",
+        \\    "other/**/*"
+        \\  ]
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), source);
+    config.setFilePath("/repo/base/tsconfig.json");
+    const mismatch = CaseOnlyInputFileMismatch{
+        .file_name = "src/Foo.ts",
+        .existing_file_name = "other/foo.ts",
+        .file_index = 2,
+        .existing_file_index = 0,
+    };
+    var related_buf: [2]ts_diagnostics.Related = undefined;
+    const related = caseOnlyInputRelatedInfo(.{
+        .config = config,
+        .kind = .include,
+        .include_spec_indices = &.{ 2, 0, 1 },
+    }, mismatch, &related_buf);
+    try std.testing.expectEqual(@as(usize, 2), related.len);
+    for (related, [_]u32{ 6, 5 }, [_][]const u8{ "\"other/**/*\"", "\"src/\\u002a\\u002a/*\"" }) |item, line, lexeme| {
+        try std.testing.expectEqual(@as(u32, 1408), item.code);
+        try std.testing.expectEqualStrings("/repo/base/tsconfig.json", item.file);
+        try std.testing.expectEqual(line, item.line);
+        try std.testing.expectEqual(@as(u32, 5), item.col);
+        const span = item.source_span orelse return error.TestExpectedSome;
+        try std.testing.expectEqualStrings(lexeme, span.source[span.start..][0..span.length]);
+    }
+    // No admitted pattern or no authored source means no invented anchor.
+    try std.testing.expectEqual(@as(usize, 0), caseOnlyInputRelatedInfo(.{
+        .config = config,
+        .kind = .include,
+    }, mismatch, &related_buf).len);
+    var synthesized = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), "{}");
+    var synthetic_patterns = [_][]const u8{"**/*"};
+    synthesized.include = &synthetic_patterns;
+    try std.testing.expectEqual(@as(usize, 0), caseOnlyInputRelatedInfo(.{
+        .config = synthesized,
+        .kind = .include,
+        .include_spec_indices = &.{ 0, 0, 0 },
+    }, mismatch, &related_buf).len);
+}
+
+test "tsc_main: TS1261 carries config-root related information for files and include" {
     const mismatch = CaseOnlyInputFileMismatch{
         .file_name = "src/Foo.ts",
         .existing_file_name = "src/foo.ts",
@@ -8329,13 +8765,14 @@ test "tsc_main: TS1261 retains config-root related information outside plain out
         \\}
     ;
 
-    const files = [_][]const u8{ "src/foo.ts", "src/Foo.ts" };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), config_source);
+    config.setFilePath("/repo/tsconfig.json");
     var files_related_buf: [2]ts_diagnostics.Related = undefined;
     const files_related = caseOnlyInputRelatedInfo(.{
         .kind = .files,
-        .config_path = "/repo/tsconfig.json",
-        .config_source = config_source,
-        .specs = &files,
+        .config = config,
     }, mismatch, &files_related_buf);
     try std.testing.expectEqual(@as(usize, 2), files_related.len);
     try std.testing.expectEqual(@as(u32, 1410), files_related[0].code);
@@ -8352,23 +8789,25 @@ test "tsc_main: TS1261 retains config-root related information outside plain out
     defer if (owned_chain_child_message) |msg| std.testing.allocator.free(msg);
     const files_chain = try caseOnlyInputReasonChain(std.testing.allocator, .{
         .kind = .files,
-        .config_path = "/repo/tsconfig.json",
-        .config_source = config_source,
-        .specs = &files,
+        .config = config,
     }, &chain_top_buf, &chain_child_buf, &owned_chain_child_message);
-    const files_msg = try alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(std.testing.allocator, mismatch, files_chain, files_related);
+    const files_msg = try alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(std.testing.allocator, mismatch, files_chain, files_related, .{ .pretty = true });
     defer std.testing.allocator.free(files_msg);
     try std.testing.expect(std.mem.indexOf(u8, files_msg, "\n  The file is in the program because:\n    Part of 'files' list in tsconfig.json") != null);
-    try std.testing.expect(std.mem.indexOf(u8, files_msg, "/repo/tsconfig.json(2,13)") == null);
-    try std.testing.expect(std.mem.indexOf(u8, files_msg, "/repo/tsconfig.json(2,27)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, files_msg, "/repo/tsconfig.json:2:13 - File is matched by 'files' list specified here.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files_msg, "/repo/tsconfig.json:2:27 - File is matched by 'files' list specified here.") != null);
 
-    const include = [_][]const u8{"src/**/*"};
+    const plain_msg = try alreadyIncludedFileNameDiffersOnlyInCasingDiagnostic(std.testing.allocator, mismatch, files_chain, files_related, .{});
+    defer std.testing.allocator.free(plain_msg);
+    try std.testing.expect(std.mem.indexOf(u8, plain_msg, "Part of 'files' list in tsconfig.json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_msg, "/repo/tsconfig.json") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_msg, "File is matched by 'files' list specified here.") == null);
+
     var include_related_buf: [2]ts_diagnostics.Related = undefined;
     const include_related = caseOnlyInputRelatedInfo(.{
         .kind = .include,
-        .config_path = "/repo/tsconfig.json",
-        .config_source = config_source,
-        .specs = &include,
+        .config = config,
+        .include_spec_indices = &.{ 0, 0 },
     }, mismatch, &include_related_buf);
     try std.testing.expectEqual(@as(usize, 2), include_related.len);
     try std.testing.expectEqual(@as(u32, 1408), include_related[0].code);
@@ -8380,9 +8819,8 @@ test "tsc_main: TS1261 retains config-root related information outside plain out
     defer if (include_owned_chain_child_message) |msg| std.testing.allocator.free(msg);
     const include_chain = try caseOnlyInputReasonChain(std.testing.allocator, .{
         .kind = .include,
-        .config_path = "/repo/tsconfig.json",
-        .config_source = config_source,
-        .specs = &include,
+        .config = config,
+        .include_spec_indices = &.{ 0, 0 },
     }, &include_chain_top_buf, &include_chain_child_buf, &include_owned_chain_child_message);
     try std.testing.expectEqual(@as(usize, 1), include_chain.len);
     try std.testing.expectEqualStrings("The file is in the program because:", include_chain[0].message);
@@ -9761,6 +10199,125 @@ test "LspProject: watched creation admits a previously missing JavaScript import
     try std.testing.expect(project.takePendingDiagnostic() == null);
 }
 
+test "LspProject: explicit roots retain the latest host spelling" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "tsconfig.json", "{\"files\":[\"First.ts\",\"first.ts\"],\"compilerOptions\":{\"noLib\":true,\"noEmit\":true}}" },
+        .{ "First.ts", "export const value = 1;" },
+        .{ "first.ts", "export const value = 1;" },
+    }) |fixture| {
+        var file = try tmp.dir.createFile(io, fixture[0], .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, fixture[1]);
+    }
+    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", allocator);
+    defer allocator.free(config_path);
+    const project = try LspProject.create(allocator, config_path);
+    defer project.destroy();
+    try std.testing.expectEqual(@as(usize, if (project.fs.case_sensitive_file_names) 2 else 1), project.program.files.items.len);
+    const last = project.program.files.items[project.program.files.items.len - 1];
+    try std.testing.expect(std.mem.endsWith(u8, last.path, "/first.ts"));
+    try std.testing.expectEqualStrings("export const value = 1;", last.source);
+}
+
+test "tsc_main: root selection publishes no partial input list on allocation failure" {
+    const fs = try ResolverRealFs.init(std.testing.allocator);
+    defer fs.deinit();
+    const Lifecycle = struct {
+        fn run(allocator: std.mem.Allocator, native_fs: *ResolverRealFs) !void {
+            var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer paths.deinit(allocator);
+            const names: []const []const u8 = &.{ "missing/First.ts", "./missing/first.ts", "missing/../missing/First.ts" };
+            try paths.appendSlice(allocator, names);
+            var selection = selectRootInputFiles(allocator, native_fs, &paths) catch |err| {
+                try std.testing.expectEqual(names.len, paths.items.len);
+                for (names, paths.items) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+                return err;
+            };
+            defer selection.deinit();
+            try std.testing.expectEqual(@as(usize, if (native_fs.case_sensitive_file_names) 2 else 1), paths.items.len);
+            try std.testing.expectEqualStrings(names[2], paths.items[0]);
+            try std.testing.expectEqual(@as(usize, 2), selection.roots[0].selected_input_index);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Lifecycle.run, .{fs});
+}
+
+fn testLspConstructionAllocations(relative: bool, with_paths: bool) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_source = if (with_paths)
+        "{\"files\":[\"entry.ts\"],\"compilerOptions\":{\"noLib\":true,\"noEmit\":true,\"baseUrl\":\".\",\"paths\":{\"@root\":[\"./entry.ts\"]}}}"
+    else
+        "{\"files\":[\"entry.ts\"],\"compilerOptions\":{\"noLib\":true,\"noEmit\":true}}";
+    for ([_][2][]const u8{
+        .{ "base.json", base_source },
+        .{ "tsconfig.json", "{\"extends\":\"./base.json\"}" },
+        .{ "entry.ts", "export const value = 1;" },
+    }) |fixture| {
+        var file = try tmp.dir.createFile(io, fixture[0], .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, fixture[1]);
+    }
+    const config_path = try tmp.dir.realPathFileAlloc(io, "tsconfig.json", allocator);
+    defer allocator.free(config_path);
+    const entry_path = try tmp.dir.realPathFileAlloc(io, "entry.ts", allocator);
+    defer allocator.free(entry_path);
+    const Lifecycle = struct {
+        fn run(gpa: std.mem.Allocator, config: []const u8, entry: []const u8, require_paths: bool) !void {
+            const project = try LspProject.create(gpa, config);
+            defer project.destroy();
+            try std.testing.expect(project.config != null);
+            if (require_paths) {
+                try std.testing.expectEqual(@as(usize, 1), project.resolver.config.paths.len);
+                try std.testing.expectEqualStrings("@root", project.resolver.config.paths[0].pattern);
+                try std.testing.expectEqual(@as(usize, 1), project.resolver.config.paths[0].targets.len);
+            }
+            const id = project.program.lookupPath(entry) orelse return error.TestExpectedRoot;
+            try std.testing.expectEqualStrings("export const value = 1;", project.program.fileById(id).source);
+        }
+    };
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const relative_config_path = try std.fs.path.relativeAlloc(allocator, cwd, null, cwd, config_path);
+    defer allocator.free(relative_config_path);
+    try std.testing.checkAllAllocationFailures(allocator, Lifecycle.run, .{ if (relative) relative_config_path else config_path, entry_path, with_paths });
+}
+
+test "LspProject: construction retains config and roots across allocation failures" {
+    try testLspConstructionAllocations(false, false);
+}
+
+test "LspProject: construction retains path mappings across allocation failures" {
+    try testLspConstructionAllocations(false, true);
+}
+
+test "LspProject: construction retains relative extends across allocation failures" {
+    try testLspConstructionAllocations(true, false);
+}
+
+test "tsc_main: resolver config preserves path mappings across allocation failures" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const config = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), "{\"compilerOptions\":{\"paths\":{\"@root\":[\"./entry.ts\"]}}}");
+    const Lifecycle = struct {
+        fn run(allocator: std.mem.Allocator, parsed: tsconfig_mod.TsConfig) anyerror!void {
+            const resolved = try resolverConfigFromConfig(allocator, parsed, null);
+            defer allocator.free(resolved.paths);
+            try std.testing.expectEqual(@as(usize, 1), resolved.paths.len);
+            try std.testing.expectEqualStrings("@root", resolved.paths[0].pattern);
+            try std.testing.expectEqual(@as(usize, 1), resolved.paths[0].targets.len);
+            try std.testing.expectEqualStrings("./entry.ts", resolved.paths[0].targets[0]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Lifecycle.run, .{config});
+}
+
 test "LspProject: loads an empty tsconfig as the default config" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9931,9 +10488,9 @@ test "tsc_main: resolver JSON policy preserves configured false and resolution d
     for ([_]tsconfig_mod.ModuleResolution{ .bundler, .nodenext, .node16 }) |mode| {
         cfg.compiler_options.module_resolution = mode;
         cfg.compiler_options.resolve_json_module = null;
-        try std.testing.expectEqual(mode != .node16, resolverConfigFromConfig(arena.allocator(), cfg, null).resolve_json);
+        try std.testing.expectEqual(mode != .node16, (try resolverConfigFromConfig(arena.allocator(), cfg, null)).resolve_json);
         cfg.compiler_options.resolve_json_module = false;
-        try std.testing.expect(!resolverConfigFromConfig(arena.allocator(), cfg, null).resolve_json);
+        try std.testing.expect(!(try resolverConfigFromConfig(arena.allocator(), cfg, null)).resolve_json);
     }
 }
 
@@ -10009,4 +10566,119 @@ test "tsc_main: multi-file incremental build info retains errors, pending emit, 
     try std.testing.expect(!parsed_clean.has_errors);
     try std.testing.expect(!parsed_clean.has_pending_emit);
     try std.testing.expect(std.mem.indexOf(u8, bytes_clean, "\"affectedFilesPendingEmit\"") == null);
+}
+
+fn testCaseOnlyRootAliasAllocations(allocator: std.mem.Allocator) !void {
+    var fs = ts_resolver.VirtualFs.init(std.testing.allocator);
+    defer fs.deinit();
+    try fs.addFile("/repo/src/Foo.ts", "export const value = 1;");
+    try fs.addFile("/repo/src/FOO.ts", "export const value = 1;");
+    try fs.addRealPath("/repo/src/Foo.ts", "/repo/src/foo.ts");
+    try fs.addRealPath("/repo/src/FOO.ts", "/repo/src/foo.ts");
+    var roots = [_][]const u8{ "/repo/src/Foo.ts", "/repo/src/FOO.ts" };
+    try std.testing.expect((try prepareCaseOnlyInputFiles(allocator, fs.fs(), &roots)) == null);
+    try std.testing.expectEqualStrings("/repo/src/FOO.ts", roots[0]);
+    try std.testing.expectEqualStrings(roots[0], roots[1]);
+}
+
+test "tsc_main: case-only root aliases use filesystem identity before casing diagnostics" {
+    try testCaseOnlyRootAliasAllocations(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testCaseOnlyRootAliasAllocations, .{});
+}
+
+test "tsc_main: missing case-only roots retain ordinary root diagnostics" {
+    var fs = ts_resolver.VirtualFs.init(std.testing.allocator);
+    defer fs.deinit();
+    try fs.addFile("/repo/src/foo.ts", "export {};");
+    var roots = [_][]const u8{ "/repo/src/foo.ts", "/repo/src/Foo.ts" };
+    try std.testing.expect((try prepareCaseOnlyInputFiles(std.testing.allocator, fs.fs(), &roots)) == null);
+    try std.testing.expectEqualStrings("/repo/src/Foo.ts", roots[1]);
+}
+
+fn caseRootGroupFileSystem() !ts_resolver.VirtualFs {
+    var fs = ts_resolver.VirtualFs.init(std.testing.allocator);
+    errdefer fs.deinit();
+    for ([_][]const u8{ "/repo/Foo.ts", "/repo/FOO.ts", "/repo/foo.ts", "/shared/actual.ts" }) |path| {
+        try fs.addFile(path, "export const value = 1;");
+    }
+    try fs.addRealPath("/repo/Foo.ts", "/shared/actual.ts");
+    try fs.addRealPath("/repo/FOO.ts", "/shared/actual.ts");
+    return fs;
+}
+
+fn testThreeCaseRootAliasAllocations(allocator: std.mem.Allocator) !void {
+    var fs = try caseRootGroupFileSystem();
+    defer fs.deinit();
+    try fs.addRealPath("/repo/foo.ts", "/shared/actual.ts");
+    var roots = [_][]const u8{ "/repo/Foo.ts", "/repo/FOO.ts", "/repo/foo.ts" };
+    try std.testing.expect((try prepareCaseOnlyInputFiles(allocator, fs.fs(), &roots)) == null);
+    for (roots) |path| try std.testing.expectEqualStrings("/repo/foo.ts", path);
+}
+
+test "tsc_main: three case aliases retain one authored input across every allocation failure" {
+    try testThreeCaseRootAliasAllocations(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testThreeCaseRootAliasAllocations, .{});
+}
+
+test "tsc_main: case alias groups retain distinct authored roots in either order" {
+    var fs = try caseRootGroupFileSystem();
+    defer fs.deinit();
+    for ([_][3][]const u8{
+        .{ "/repo/Foo.ts", "/repo/FOO.ts", "/repo/foo.ts" },
+        .{ "/repo/foo.ts", "/repo/Foo.ts", "/repo/FOO.ts" },
+    }, 0..) |seed, order| {
+        var roots = seed;
+        const mismatch = (try prepareCaseOnlyInputFiles(std.testing.allocator, fs.fs(), &roots)) orelse return error.TestExpectedSome;
+        const expected_index: usize = if (order == 0) 2 else 1;
+        try std.testing.expectEqual(expected_index, mismatch.file_index);
+        try std.testing.expectEqual(@as(usize, 0), mismatch.existing_file_index);
+        try std.testing.expectEqualStrings(seed[expected_index], mismatch.file_name);
+        try std.testing.expectEqualStrings(seed[0], mismatch.existing_file_name);
+        for (roots, seed) |normalized, authored| {
+            try std.testing.expectEqualStrings(if (std.mem.eql(u8, authored, "/repo/foo.ts")) authored else "/repo/FOO.ts", normalized);
+        }
+    }
+}
+
+test "tsc_main: exact duplicates after case alias normalization reuse retained input" {
+    var fs = try caseRootGroupFileSystem();
+    defer fs.deinit();
+    var roots = [_][]const u8{ "/repo/Foo.ts", "/repo/FOO.ts", "/repo/Foo.ts" };
+    try std.testing.expect((try prepareCaseOnlyInputFiles(std.testing.allocator, fs.fs(), &roots)) == null);
+    for (roots) |path| try std.testing.expectEqualStrings("/repo/Foo.ts", path);
+}
+
+test "tsc_main: case aliases retain authored import context instead of symlink target" {
+    var fs = try caseRootGroupFileSystem();
+    defer fs.deinit();
+    var roots = [_][]const u8{ "/repo/Foo.ts", "/repo/FOO.ts" };
+    try std.testing.expect((try prepareCaseOnlyInputFiles(std.testing.allocator, fs.fs(), &roots)) == null);
+    try std.testing.expectEqualStrings("/repo", std.fs.path.dirname(roots[0]).?);
+    try std.testing.expectEqualStrings("/repo/FOO.ts", roots[0]);
+    try std.testing.expectEqualStrings(roots[0], roots[1]);
+}
+
+test "tsc_main: duplicate case roots retain the latest authored spelling in either order" {
+    var fs = try caseRootGroupFileSystem();
+    defer fs.deinit();
+    for ([_][2][]const u8{
+        .{ "/repo/Foo.ts", "/repo/FOO.ts" },
+        .{ "/repo/FOO.ts", "/repo/Foo.ts" },
+    }) |seed| {
+        var roots = seed;
+        try std.testing.expect((try prepareCaseOnlyInputFiles(std.testing.allocator, fs.fs(), &roots)) == null);
+        for (roots) |path| try std.testing.expectEqualStrings(seed[1], path);
+    }
+}
+
+test "tsc_main: output directories retain project and command-line path origins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("/repo/project/out", (try resolveOutputDirectory(a, "/repo/project/tsconfig.json", "out", null)).?);
+    try std.testing.expectEqualStrings("/repo/types", (try resolveOutputDirectory(a, "/repo/project/tsconfig.json", "../types", null)).?);
+    try std.testing.expectEqualStrings("/shared/output", (try resolveOutputDirectory(a, "/repo/project/tsconfig.json", "/shared/output", null)).?);
+    try std.testing.expectEqualStrings("caller-output", (try resolveOutputDirectory(a, "/repo/project/tsconfig.json", "out", "caller-output")).?);
+    try std.testing.expectEqualStrings("project/out", (try resolveOutputDirectory(a, "project/tsconfig.json", "out", null)).?);
+    try std.testing.expect((try resolveOutputDirectory(a, "/repo/project/tsconfig.json", null, null)) == null);
 }

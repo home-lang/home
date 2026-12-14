@@ -65,10 +65,10 @@ def main() -> None:
         "passed": False,
     }
 
-    def invoke(compiler: list[str], directory: Path, flags: list[str]) -> dict:
+    def invoke(compiler: list[str], directory: Path, flags: list[str], artifact_root: Path | None = None) -> dict:
         result = subprocess.run(compiler + flags, cwd=directory, capture_output=True, text=True, timeout=45)
         record = {"command": compiler + flags, "cwd": str(directory), "exit": result.returncode,
-                  "stdout": result.stdout, "stderr": result.stderr, "artifacts": artifacts(directory)}
+                  "stdout": result.stdout, "stderr": result.stderr, "artifacts": artifacts(artifact_root or directory)}
         records.append(record)
         return record
 
@@ -96,8 +96,8 @@ def main() -> None:
         _ref_major = compiler_major(reference[-1])
         is_no_emit = bool(overrides.get("noEmit")) or ("--noEmit" in flags)
         is_list_only = "--listFilesOnly" in flags
-        # Classic TypeScript 5.x and home-tsc (#956) anchor TS5052/TS5069 at
-        # both conflicting config keys; TypeScript 7.x anchors only the first.
+        # Classic TypeScript 5.x anchors TS5052/TS5069 at both conflicting
+        # config keys; TypeScript 7.x and home-tsc anchor only the first.
         dual_anchor = (
             expected_codes in ([5069], [5052])
             and (
@@ -111,7 +111,7 @@ def main() -> None:
             result = invoke(compiler, directory, ["-p", "tsconfig.json", "--pretty", "false"] + flags)
             want_codes = (
                 expected_codes * 2
-                if dual_anchor and (engine == "home" or (_ref_major is not None and _ref_major < 7))
+                if dual_anchor and engine == "reference" and (_ref_major is not None and _ref_major < 7)
                 else expected_codes
             )
             assert diagnostics(result["stdout"]) == want_codes, (engine, want_codes, result)
@@ -127,8 +127,8 @@ def main() -> None:
                 assert "answer: number" in dts.read_text(), dts.read_text()
             if javascript:
                 assert (directory / "index.js").read_text() == source
-        if dual_anchor and _ref_major is not None and _ref_major >= 7:
-            assert observations[0]["diagnostic_headers"] == observations[1]["diagnostic_headers"][:1], observations
+        if dual_anchor and _ref_major is not None and _ref_major < 7:
+            assert observations[0]["diagnostic_headers"][:1] == observations[1]["diagnostic_headers"], observations
         else:
             assert observations[0]["diagnostic_headers"] == observations[1]["diagnostic_headers"], observations
         for eng, obs in (("reference", observations[0]), ("home", observations[1])):
@@ -147,7 +147,82 @@ def main() -> None:
                 want = 0
             assert obs["exit"] == want, (eng, want, observations)
 
+    def compare_output_origins() -> None:
+        # Compile from outside the project. Existing same-directory fixtures
+        # cannot detect a config-relative path being interpreted as a CLI path.
+        for mode in ("configured", "absolute", "inherited", "override", "build"):
+            for engine, compiler in (("reference", reference), ("home", home)):
+                directory = root / ("output-origin-" + mode) / engine
+                project, caller = directory / "project", directory / "caller"
+                project.mkdir(parents=True, exist_ok=False)
+                caller.mkdir()
+                (project / "index.ts").write_text(SOURCE)
+                (project / "globals.d.ts").write_text(GLOBALS)
+                options = {"noLib": True, "target": "ESNext", "module": "ESNext", "rootDir": ".",
+                           "declaration": True, "outDir": "js", "declarationDir": "types"}
+                config = {"compilerOptions": options, "files": ["globals.d.ts", "index.ts"]}
+                js, dts = project / "js/index.js", project / "types/index.d.ts"
+                if mode == "absolute":
+                    options.update(outDir=str(project / "absolute-js"), declarationDir=str(project / "absolute-types"))
+                    js, dts = project / "absolute-js/index.js", project / "absolute-types/index.d.ts"
+                elif mode == "inherited":
+                    (project / "base").mkdir()
+                    options["rootDir"] = ".."
+                    (project / "base/tsconfig.json").write_text(json.dumps({"compilerOptions": options}))
+                    config = {"extends": "./base/tsconfig.json", "files": ["globals.d.ts", "index.ts"]}
+                    js, dts = project / "base/js/index.js", project / "base/types/index.d.ts"
+                flags = ["-p", str(project / "tsconfig.json"), "--pretty", "false"]
+                if mode == "override":
+                    flags += ["--outDir", "cli-js", "--declarationDir", "cli-types"]
+                    js, dts = caller / "cli-js/index.js", caller / "cli-types/index.d.ts"
+                elif mode == "build":
+                    flags = ["--build", str(project / "tsconfig.json"), "--pretty", "false"]
+                (project / "tsconfig.json").write_text(json.dumps(config))
+                originals = {str(path.relative_to(directory)): path.read_bytes()
+                             for path in project.rglob("*") if path.is_file()}
+                result = invoke(compiler, caller, flags, directory)
+                assert result["exit"] == 0 and result["stdout"] == "" and result["stderr"] == "", result
+                assert result["artifacts"] == sorted(str(path.relative_to(directory)) for path in (js, dts)), result
+                assert js.stat().st_size > 0 and "answer: number" in dts.read_text(), result
+                assert all((directory / name).read_bytes() == data for name, data in originals.items()), result
+
+    def compare_inherited_diagnostic_anchors() -> None:
+        for code, related, own in ((5052, "allowJs", "checkJs"),
+                                   (5069, "declaration", "emitDeclarationOnly")):
+            for mode in ("child-key", "fallback", "no-options"):
+                for engine, compiler in (("reference", reference), ("home", home)):
+                    directory = root / f"inherited-anchor-{code}-{mode}" / engine
+                    directory.mkdir(parents=True, exist_ok=False)
+                    options = {"noLib": True, "target": "ESNext", "module": "ESNext", "noEmit": True,
+                               related: False}
+                    child = {"extends": "./base.json"}
+                    if mode == "child-key":
+                        child["compilerOptions"] = {own: True}
+                    else:
+                        options[own] = True
+                        if mode == "fallback":
+                            child["compilerOptions"] = {"strict": True}
+                    child["files"] = ["globals.d.ts", "index.ts"]
+                    (directory / "base.json").write_text(json.dumps({"compilerOptions": options}, indent=2) + "\n")
+                    (directory / "tsconfig.json").write_text(json.dumps(child, indent=2) + "\n")
+                    (directory / "index.ts").write_text(SOURCE)
+                    (directory / "globals.d.ts").write_text(GLOBALS)
+                    originals = {path.name: path.read_bytes() for path in directory.iterdir()}
+                    result = invoke(compiler, directory, ["-p", "tsconfig.json", "--pretty", "false"])
+                    prefix = ("tsconfig.json(4,5): " if mode == "child-key" else
+                              "tsconfig.json(3,3): " if mode == "fallback" else "")
+                    required = "'allowJs'" if code == 5052 else "'declaration' or option 'composite'"
+                    expected = f"{prefix}error TS{code}: Option '{own}' cannot be specified without specifying option {required}.\n"
+                    from _ts_exit_contract import compiler_major, no_emit_exit
+                    _ref_major = compiler_major(reference[-1])
+                    expected_code = no_emit_exit(engine, True, ref_major=_ref_major) if code == 5052 else 2
+                    assert result["exit"] == expected_code, result
+                    assert result["stdout"] == expected and result["stderr"] == "" and result["artifacts"] == [], result
+                    assert all((directory / name).read_bytes() == data for name, data in originals.items()), result
+
     try:
+        compare_output_origins()
+        compare_inherited_diagnostic_anchors()
         compare("config-only", {}, [], ["types/index.d.ts"])
         compare("cli-override", {"emitDeclarationOnly": False, "declaration": False},
                 ["--declaration", "--emitDeclarationOnly", "--declarationDir", "cli-types"], ["cli-types/index.d.ts"])
@@ -162,6 +237,8 @@ def main() -> None:
         compare("declaration-map", {"sourceMap": True, "declarationMap": True}, [],
                 ["types/index.d.ts", "types/index.d.ts.map"])
         compare("missing-declaration", {"declaration": False, "declarationDir": None, "noEmit": True},
+                [], [], [5069], expected_exit=2)
+        compare("no-selected-outputs", {"declaration": False, "declarationDir": None, "noEmit": False},
                 [], [], [5069], expected_exit=2)
         compare("missing-declaration-list", {"declaration": False, "declarationDir": None, "noEmit": True},
                 ["--listFilesOnly"], [], [5069], expected_exit=1)
@@ -227,11 +304,16 @@ def main() -> None:
             assert cleaned["exit"] == 0 and (directory / "index.js").read_bytes() == original, cleaned
 
         for label, watch_flag in (("canonical", "--watch"), ("short", "-w"), ("double-short", "--w"),
-                                  ("single-long", "-watch"), ("case", "--WATCH")):
+                                  ("single-long", "-watch"), ("case", "--WATCH"), ("positional", "--watch")):
             for engine, compiler in (("reference", reference), ("home", home)):
                 directory = setup("watch-" + label, engine, {})
                 log_path = directory / "watch.log"
                 command = compiler + [watch_flag, "-p", "tsconfig.json", "--pretty", "false"]
+                if label == "positional":
+                    command = compiler + [watch_flag, "./globals.d.ts", "./index.ts", "--ignoreConfig",
+                                          "--noLib", "--target", "ESNext", "--module", "ESNext",
+                                          "--declaration", "--emitDeclarationOnly", "--outDir", "js",
+                                          "--declarationDir", "types", "--pretty", "false"]
                 with log_path.open("w") as log:
                     process = subprocess.Popen(command, cwd=directory, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                     try:
