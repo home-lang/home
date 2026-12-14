@@ -105,8 +105,8 @@ pub const ElfWriter = struct {
 
         // Layout:
         //   [0x0000] ELF64 header (64B) + 2 PT_LOAD phdrs (112B)
-        //   [0x1000] .text (code) + padding + .data
-        const data_file_off: u64 = page_size + std.mem.alignForward(u64, self.code.len, 16);
+        //   [0x1000] .text (code) + page padding + .data (matches NativeCodegen.patchStringFixups)
+        const data_file_off: u64 = page_size + std.mem.alignForward(u64, @max(self.code.len, 1), page_size);
         const load_end: u64 = data_file_off + self.data.len;
         const load_filesz: u64 = std.mem.alignForward(u64, load_end - page_size, page_size);
 

@@ -3213,7 +3213,7 @@ fn failBuildCliParse(parse_error: BuildCliParseError) noreturn {
             .{parse_error.argument.?},
         ),
         .unsupported_target => std.debug.print(
-            "error: unsupported build target '{s}' (expected browser, bun, or node)\n",
+            "error: unsupported build target '{s}' (expected browser, bun, node, or a native triple such as x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos)\n",
             .{parse_error.argument.?},
         ),
         .unsupported_sourcemap => std.debug.print(
@@ -3495,7 +3495,19 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
             break :blk stem;
         };
 
-        if (options.emit == .exe) {
+        // Resolve explicit cross-compilation target triple (issue #795),
+        // falling back to the compiler's host target when `--target` is omitted.
+        const native_target: codegen_mod.NativeTarget = if (options.target) |t|
+            codegen_mod.NativeTarget.parse(t) orelse {
+                std.debug.print("{s}Error:{s} --target '{s}' is not a supported native target triple\n  supported: x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos\n", .{
+                    Color.Red.code(), Color.Reset.code(), t,
+                });
+                return error.UnsupportedTarget;
+            }
+        else
+            codegen_mod.NativeTarget.host();
+
+        if (options.emit == .exe and options.target == null) {
             if (inc_compiler) |*ic| {
                 if (try restoreCachedExecutable(allocator, ic, file_path, source, out_path)) {
                     std.debug.print("{s}Cache Hit:{s} Restored byte-identical executable {s}\n", .{
@@ -3509,19 +3521,14 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
             }
         }
 
-        // Pick backend by host arch. The aarch64 path implements Path B-lite
-        // of issue #5 (M1–M9 — return literals through match expressions).
-        // Fall through to the x64 backend for any other host (the existing
-        // behaviour, which on Apple Silicon produces an x86_64 binary that
-        // runs under Rosetta 2).
-        if (builtin.target.cpu.arch == .aarch64 and
-            (builtin.os.tag == .macos or builtin.os.tag == .linux))
-        {
-            std.debug.print("{s}Generating native arm64 code...{s}\n", .{ Color.Green.code(), Color.Reset.code() });
+        // Dispatch backend from the resolved target architecture (not host builtin.target).
+        if (native_target.arch == .aarch64) {
+            std.debug.print("{s}Generating native arm64 ({s}) code...{s}\n", .{ Color.Green.code(), native_target.os.toString(), Color.Reset.code() });
 
             var codegen = Aarch64NativeCodegen.init(allocator, program);
             defer codegen.deinit();
             codegen.io = g_io;
+            codegen.target = native_target;
             codegen.comptime_store = &comptime_store;
             try codegen.setSourceRoot(file_path);
 
@@ -3541,29 +3548,32 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
                 return;
             }
 
-            // Apple Silicon refuses to execute unsigned arm64 binaries.
-            // An ad-hoc signature (`codesign --sign - <path>`) is enough
-            // to satisfy the kernel without requiring a developer cert.
-            adhocCodesign(allocator, out_path) catch |err| {
-                std.debug.print("{s}Warning:{s} codesign failed ({}); binary may not run\n", .{ Color.Yellow.code(), Color.Reset.code(), err });
-            };
+            // Apple Silicon refuses to execute unsigned arm64 Mach-O binaries.
+            // Ad-hoc sign only when targeting macOS on a macOS host.
+            if (builtin.os.tag == .macos and native_target.os == .macos) {
+                adhocCodesign(allocator, out_path) catch |err| {
+                    std.debug.print("{s}Warning:{s} codesign failed ({}); binary may not run\n", .{ Color.Yellow.code(), Color.Reset.code(), err });
+                };
+            }
 
-            if (inc_compiler) |*ic| {
-                if (cacheBuiltExecutable(allocator, ic, file_path, source, out_path)) |_| {
-                    std.debug.print("{s}Cache updated:{s} Stored compiled executable\n", .{ Color.Cyan.code(), Color.Reset.code() });
-                } else |cache_err| {
-                    std.debug.print("{s}Warning:{s} Failed to update incremental cache: {}\n", .{ Color.Yellow.code(), Color.Reset.code(), cache_err });
+            if (options.target == null) {
+                if (inc_compiler) |*ic| {
+                    if (cacheBuiltExecutable(allocator, ic, file_path, source, out_path)) |_| {
+                        std.debug.print("{s}Cache updated:{s} Stored compiled executable\n", .{ Color.Cyan.code(), Color.Reset.code() });
+                    } else |cache_err| {
+                        std.debug.print("{s}Warning:{s} Failed to update incremental cache: {}\n", .{ Color.Yellow.code(), Color.Reset.code(), cache_err });
+                    }
                 }
             }
 
-            std.debug.print("\n{s}Success:{s} Built native executable {s}\n", .{ Color.Green.code(), Color.Reset.code(), out_path });
+            std.debug.print("\n{s}Success:{s} Built native executable {s} ({s}-{s})\n", .{ Color.Green.code(), Color.Reset.code(), out_path, native_target.arch.toString(), native_target.os.toString() });
             std.debug.print("{s}Info:{s} Run with: ./{s}\n", .{ Color.Blue.code(), Color.Reset.code(), out_path });
 
             // Skip the x64 path below.
             return;
         }
 
-        std.debug.print("{s}Generating native x86-64 code...{s}\n", .{ Color.Green.code(), Color.Reset.code() });
+        std.debug.print("{s}Generating native x86-64 ({s}) code...{s}\n", .{ Color.Green.code(), native_target.os.toString(), Color.Reset.code() });
 
         // Create global type registry for cross-module type resolution
         var type_registry = TypeRegistry.init(allocator);
@@ -3571,6 +3581,7 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
 
         var codegen = NativeCodegen.init(allocator, program, &comptime_store, &type_registry);
         defer codegen.deinit();
+        codegen.target = native_target;
 
         // Propagate I/O so the back end's MachOWriter / ElfWriter can open
         // the output file. Without this they default to no-io and return

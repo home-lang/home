@@ -1563,3 +1563,140 @@ test "format #796: --emit=obj links with cc into working C+Home and standalone e
     try testing.expectEqualStrings("linked-via-cc\n", run_b.stdout);
     try testing.expectEqual(std.process.Child.Term{ .exited = 7 }, run_b.term);
 }
+
+test "cross-compile #795: --target=x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos emit exact target formats and syscalls" {
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const source =
+        \\fn compute(a: i64, b: i64): i64 {
+        \\  return a * b + 2
+        \\}
+        \\fn main(): i64 {
+        \\  print("cross-ok")
+        \\  return compute(5, 8)
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var lexer = Lexer.init(a, source);
+    const tokens = try lexer.tokenize();
+    var parser = try Parser.init(a, tokens.items);
+    const program = try parser.parse();
+    try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    // 1. Cross-compile for x86_64-linux (ELF64 ET_DYN, EM_X86_64, Linux syscalls 1 & 60, ZERO macOS 0x2000001).
+    const linux_x64_path = "/tmp/home_795_x86_64_linux";
+    defer std.Io.Dir.cwd().deleteFile(io, linux_x64_path) catch {};
+    {
+        var tr = codegen.TypeRegistry.init(allocator);
+        defer tr.deinit();
+        var cg = codegen.NativeCodegen.init(allocator, program, null, &tr);
+        defer cg.deinit();
+        cg.io = io;
+        cg.target = codegen.NativeTarget.parse("x86_64-linux").?;
+        try cg.setSourceRoot("/tmp/home_795.home");
+        try cg.writeExecutable(linux_x64_path);
+    }
+    const lx_bytes = try std.Io.Dir.cwd().readFileAlloc(io, linux_x64_path, allocator, std.Io.Limit.limited(1024 * 1024));
+    defer allocator.free(lx_bytes);
+    try testing.expectEqualStrings("\x7FELF", lx_bytes[0..4]);
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, lx_bytes[16..18], .little)); // ET_DYN (PIE)
+    try testing.expectEqual(@as(u16, 0x3E), std.mem.readInt(u16, lx_bytes[18..20], .little)); // EM_X86_64
+    const macos_exit_le = std.mem.toBytes(@as(u32, 0x02000001));
+    try testing.expect(std.mem.indexOf(u8, lx_bytes, &macos_exit_le) == null);
+    try testing.expect(std.mem.indexOf(u8, lx_bytes, "cross-ok") != null);
+    if (std.process.run(allocator, io, .{ .argv = &.{ "readelf", "-h", linux_x64_path } })) |re| {
+        defer allocator.free(re.stdout);
+        defer allocator.free(re.stderr);
+        if (re.term == .exited and re.term.exited == 0) {
+            try testing.expect(std.mem.indexOf(u8, re.stdout, "DYN") != null);
+            try testing.expect(std.mem.indexOf(u8, re.stdout, "X86-64") != null);
+        }
+    } else |_| {}
+
+    // 2. Cross-compile for aarch64-linux (ELF64 ET_DYN, EM_AARCH64, Linux `svc #0`, ZERO Darwin `svc #0x80`).
+    const linux_arm64_path = "/tmp/home_795_aarch64_linux";
+    defer std.Io.Dir.cwd().deleteFile(io, linux_arm64_path) catch {};
+    {
+        var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
+        defer cg.deinit();
+        cg.io = io;
+        cg.target = codegen.NativeTarget.parse("aarch64-linux-gnu").?;
+        try cg.setSourceRoot("/tmp/home_795.home");
+        try cg.writeExecutable(linux_arm64_path);
+    }
+    const la_bytes = try std.Io.Dir.cwd().readFileAlloc(io, linux_arm64_path, allocator, std.Io.Limit.limited(1024 * 1024));
+    defer allocator.free(la_bytes);
+    try testing.expectEqualStrings("\x7FELF", la_bytes[0..4]);
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, la_bytes[16..18], .little)); // ET_DYN (PIE)
+    try testing.expectEqual(@as(u16, 0xB7), std.mem.readInt(u16, la_bytes[18..20], .little)); // EM_AARCH64
+    const svc0_le = std.mem.toBytes(@as(u32, 0xD4000001)); // svc #0
+    const svc80_le = std.mem.toBytes(@as(u32, 0xD4001001)); // svc #0x80
+    try testing.expect(std.mem.indexOf(u8, la_bytes, &svc0_le) != null);
+    try testing.expect(std.mem.indexOf(u8, la_bytes, &svc80_le) == null);
+    if (std.process.run(allocator, io, .{ .argv = &.{ "readelf", "-h", linux_arm64_path } })) |re| {
+        defer allocator.free(re.stdout);
+        defer allocator.free(re.stderr);
+        if (re.term == .exited and re.term.exited == 0) {
+            try testing.expect(std.mem.indexOf(u8, re.stdout, "DYN") != null);
+            try testing.expect(std.mem.indexOf(u8, re.stdout, "AArch64") != null);
+        }
+    } else |_| {}
+
+    // 3. Cross-compile for x86_64-macos (Mach-O CPU_TYPE_X86_64, MH_PIE, macOS syscalls).
+    const macos_x64_path = "/tmp/home_795_x86_64_macos";
+    defer std.Io.Dir.cwd().deleteFile(io, macos_x64_path) catch {};
+    {
+        var tr = codegen.TypeRegistry.init(allocator);
+        defer tr.deinit();
+        var cg = codegen.NativeCodegen.init(allocator, program, null, &tr);
+        defer cg.deinit();
+        cg.io = io;
+        cg.target = codegen.NativeTarget.parse("x86_64-macos").?;
+        try cg.setSourceRoot("/tmp/home_795.home");
+        try cg.writeExecutable(macos_x64_path);
+    }
+    const mx_bytes = try std.Io.Dir.cwd().readFileAlloc(io, macos_x64_path, allocator, std.Io.Limit.limited(1024 * 1024));
+    defer allocator.free(mx_bytes);
+    try testing.expectEqual(@as(u32, 0xfeedfacf), std.mem.readInt(u32, mx_bytes[0..4], .little));
+    try testing.expectEqual(@as(i32, 0x01000007), std.mem.readInt(i32, mx_bytes[4..8], .little)); // CPU_TYPE_X86_64
+    try testing.expect((std.mem.readInt(u32, mx_bytes[24..28], .little) & 0x00200000) != 0); // MH_PIE
+    try testing.expect(std.mem.indexOf(u8, mx_bytes, &macos_exit_le) != null);
+
+    // 4. Cross-compile for aarch64-macos (Mach-O CPU_TYPE_ARM64, MH_PIE, libSystem linkage).
+    const macos_arm64_path = "/tmp/home_795_aarch64_macos";
+    defer std.Io.Dir.cwd().deleteFile(io, macos_arm64_path) catch {};
+    {
+        var cg = codegen.Aarch64NativeCodegen.init(allocator, program);
+        defer cg.deinit();
+        cg.io = io;
+        cg.target = codegen.NativeTarget.parse("aarch64-apple-darwin").?;
+        try cg.setSourceRoot("/tmp/home_795.home");
+        try cg.writeExecutable(macos_arm64_path);
+    }
+    const ma_bytes = try std.Io.Dir.cwd().readFileAlloc(io, macos_arm64_path, allocator, std.Io.Limit.limited(1024 * 1024));
+    defer allocator.free(ma_bytes);
+    try testing.expectEqual(@as(u32, 0xfeedfacf), std.mem.readInt(u32, ma_bytes[0..4], .little));
+    try testing.expectEqual(@as(i32, 0x0100000c), std.mem.readInt(i32, ma_bytes[4..8], .little)); // CPU_TYPE_ARM64
+    try testing.expect((std.mem.readInt(u32, ma_bytes[24..28], .little) & 0x00200000) != 0); // MH_PIE
+
+    if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
+        const sign_res = try std.process.run(allocator, io, .{
+            .argv = &.{ "codesign", "--sign", "-", "--force", macos_arm64_path },
+        });
+        defer allocator.free(sign_res.stdout);
+        defer allocator.free(sign_res.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sign_res.term);
+
+        const run_arm64 = try std.process.run(allocator, io, .{ .argv = &.{macos_arm64_path} });
+        defer allocator.free(run_arm64.stdout);
+        defer allocator.free(run_arm64.stderr);
+        try testing.expectEqualStrings("cross-ok", run_arm64.stdout);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 42 }, run_arm64.term);
+    }
+}

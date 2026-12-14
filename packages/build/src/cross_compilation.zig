@@ -22,8 +22,8 @@ pub const Arch = enum {
     }
 
     pub fn fromString(str: []const u8) !Arch {
-        if (std.mem.eql(u8, str, "x86_64")) return .x86_64;
-        if (std.mem.eql(u8, str, "aarch64")) return .aarch64;
+        if (std.mem.eql(u8, str, "x86_64") or std.mem.eql(u8, str, "x86-64") or std.mem.eql(u8, str, "amd64")) return .x86_64;
+        if (std.mem.eql(u8, str, "aarch64") or std.mem.eql(u8, str, "arm64")) return .aarch64;
         if (std.mem.eql(u8, str, "arm")) return .arm;
         if (std.mem.eql(u8, str, "riscv64")) return .riscv64;
         if (std.mem.eql(u8, str, "wasm32")) return .wasm32;
@@ -65,7 +65,7 @@ pub const OS = enum {
 
     pub fn fromString(str: []const u8) !OS {
         if (std.mem.eql(u8, str, "linux")) return .linux;
-        if (std.mem.eql(u8, str, "macos")) return .macos;
+        if (std.mem.eql(u8, str, "macos") or std.mem.eql(u8, str, "darwin")) return .macos;
         if (std.mem.eql(u8, str, "windows")) return .windows;
         if (std.mem.eql(u8, str, "freebsd")) return .freebsd;
         if (std.mem.eql(u8, str, "openbsd")) return .openbsd;
@@ -128,12 +128,16 @@ pub const Target = struct {
         return .{ .arch = arch, .os = os, .abi = abi };
     }
 
-    /// Parse target triple string (e.g., "x86_64-linux-gnu")
+    /// Parse target triple string (e.g., "x86_64-linux-gnu", "x86_64-unknown-linux-musl", "arm64-apple-darwin")
     pub fn parse(str: []const u8) !Target {
         var parts = std.mem.splitScalar(u8, str, '-');
 
         const arch_str = parts.next() orelse return error.InvalidTargetTriple;
-        const os_str = parts.next() orelse return error.InvalidTargetTriple;
+        var os_str = parts.next() orelse return error.InvalidTargetTriple;
+        // Skip optional vendor segment (`unknown`, `apple`, `pc`).
+        if (std.mem.eql(u8, os_str, "unknown") or std.mem.eql(u8, os_str, "apple") or std.mem.eql(u8, os_str, "pc")) {
+            os_str = parts.next() orelse return error.InvalidTargetTriple;
+        }
         const abi_str = parts.next() orelse "none";
 
         return Target{
@@ -191,16 +195,12 @@ pub const Target = struct {
         // Same target is always buildable
         if (std.meta.eql(self, from_host)) return true;
 
-        // x86_64 can cross-compile to most targets
-        if (from_host.arch == .x86_64) {
+        // Both x86_64 and aarch64 hosts can cross-compile to supported native targets.
+        if (from_host.arch == .x86_64 or from_host.arch == .aarch64) {
             return switch (self.arch) {
-                .x86_64, .aarch64, .arm, .wasm32, .wasm64 => true,
-                .riscv64 => true,
+                .x86_64, .aarch64, .arm, .wasm32, .wasm64, .riscv64 => true,
             };
         }
-
-        // aarch64 can cross-compile to arm
-        if (from_host.arch == .aarch64 and self.arch == .arm) return true;
 
         return false;
     }

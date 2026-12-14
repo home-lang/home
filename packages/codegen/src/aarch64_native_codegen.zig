@@ -7,6 +7,8 @@ const arm64 = @import("arm64.zig");
 const macho = @import("macho.zig");
 const elf = @import("elf.zig");
 const dwarf = @import("dwarf.zig");
+const native_target = @import("native_target.zig");
+const NativeTarget = native_target.NativeTarget;
 
 /// AArch64 native codegen — Path B-lite of issue #5.
 ///
@@ -198,6 +200,12 @@ pub const Aarch64NativeCodegen = struct {
     /// take a register pair) and return types (so let-decl can spill
     /// returned 16-byte enums correctly).
     fn_decls: std.StringHashMap(*const ast.FnDecl),
+    /// Explicit target OS/ABI for cross-compilation (#795). Defaults to host OS on aarch64.
+    target: NativeTarget = .{
+        .arch = .aarch64,
+        .os = if (builtin.os.tag == .macos) .macos else .linux,
+        .abi = if (builtin.os.tag == .macos) .none else .gnu,
+    },
     /// Set when the program calls any libSystem symbol (`_write`, `_exit`,
     /// `_malloc`, `_free`, `_pthread_create`, `_pthread_join`, `_sched_yield`),
     /// triggering emission of PIE GOT stubs bound to `/usr/lib/libSystem.B.dylib`.
@@ -469,7 +477,7 @@ pub const Aarch64NativeCodegen = struct {
     }
 
     fn emitOsExit(self: *Aarch64NativeCodegen) CodegenError!void {
-        switch (builtin.os.tag) {
+        switch (self.target.os) {
             .macos => {
                 // Call libSystem `_exit(x0)` via GOT stub (or external relocation in --emit=obj)
                 // instead of raw `svc #0x80` (#796).
@@ -485,12 +493,11 @@ pub const Aarch64NativeCodegen = struct {
                     try self.assembler.svc(0);
                 }
             },
-            else => return error.UnsupportedPlatform,
         }
     }
 
     fn emitOsWrite(self: *Aarch64NativeCodegen) CodegenError!void {
-        switch (builtin.os.tag) {
+        switch (self.target.os) {
             .macos => {
                 // Call libSystem `_write(x0, x1, x2)` via GOT stub (or external relocation in --emit=obj)
                 // instead of raw `svc #0x80` (#796).
@@ -506,7 +513,6 @@ pub const Aarch64NativeCodegen = struct {
                     try self.assembler.svc(0);
                 }
             },
-            else => return error.UnsupportedPlatform,
         }
     }
 
@@ -572,7 +578,7 @@ pub const Aarch64NativeCodegen = struct {
         // are known (including calls into `__ext__*` stubs and spawn thunks).
         for (self.pending_calls.items) |pc| {
             if (self.emit_object) {
-                if (externSymbolFromStub(pc.callee, builtin.os.tag == .macos)) |ext_sym| {
+                if (externSymbolFromStub(pc.callee, self.target.os == .macos)) |ext_sym| {
                     const owned_sym = try self.allocator.dupe(u8, ext_sym);
                     errdefer self.allocator.free(owned_sym);
                     try self.object_relocs.append(self.allocator, .{
@@ -621,7 +627,7 @@ pub const Aarch64NativeCodegen = struct {
         const src_name = if (self.source_file) |sf| std.fs.path.basename(sf) else "main.home";
         const comp_dir = self.source_root orelse ".";
 
-        switch (builtin.os.tag) {
+        switch (self.target.os) {
             .macos => {
                 var writer = macho.MachOWriter.initArm64(self.allocator, code, data);
                 writer.io = self.io;
@@ -644,7 +650,6 @@ pub const Aarch64NativeCodegen = struct {
                 writer.entry_point = 0x1000 + main_offset;
                 try writer.write(path);
             },
-            else => return error.UnsupportedPlatform,
         }
     }
 
@@ -659,7 +664,7 @@ pub const Aarch64NativeCodegen = struct {
         const src_name = if (self.source_file) |sf| std.fs.path.basename(sf) else "main.home";
         const comp_dir = self.source_root orelse ".";
 
-        switch (builtin.os.tag) {
+        switch (self.target.os) {
             .macos => {
                 var writer = macho.MachOWriter.initArm64(self.allocator, code, data);
                 writer.io = self.io;
@@ -678,7 +683,6 @@ pub const Aarch64NativeCodegen = struct {
                 writer.comp_dir = comp_dir;
                 try writer.writeObject(path);
             },
-            else => return error.UnsupportedPlatform,
         }
     }
 
@@ -1643,7 +1647,7 @@ pub const Aarch64NativeCodegen = struct {
         }
         if (std.mem.eql(u8, callee_name, "alloc") or std.mem.eql(u8, callee_name, "heap_alloc")) {
             if (call.args.len != 1) return error.NotImplemented;
-            if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
+            if (self.target.os != .macos) return error.UnsupportedPlatform;
             self.uses_threading = true;
             try self.generateExpr(call.args[0]);
             try self.emitPendingBl("__ext__malloc");
@@ -1651,7 +1655,7 @@ pub const Aarch64NativeCodegen = struct {
         }
         if (std.mem.eql(u8, callee_name, "free") or std.mem.eql(u8, callee_name, "heap_free") or std.mem.eql(u8, callee_name, "drop")) {
             if (call.args.len != 1) return error.NotImplemented;
-            if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
+            if (self.target.os != .macos) return error.UnsupportedPlatform;
             self.uses_threading = true;
             try self.generateExpr(call.args[0]);
             try self.emitPendingBl("__ext__free");
@@ -1905,7 +1909,7 @@ pub const Aarch64NativeCodegen = struct {
     ///   [+8]  i64 return value
     ///   [+16] i64 arg0 .. [+72] i64 arg7
     fn generateSpawnExpr(self: *Aarch64NativeCodegen, sp: *ast.SpawnExpr) CodegenError!void {
-        if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
+        if (self.target.os != .macos) return error.UnsupportedPlatform;
         const call = switch (sp.expression.*) {
             .CallExpr => |c| c,
             else => return error.NotImplemented,
@@ -1974,7 +1978,7 @@ pub const Aarch64NativeCodegen = struct {
 
     /// Lower `handle.join()` to `_pthread_join` + result load + `_free`.
     fn generateJoinCall(self: *Aarch64NativeCodegen, handle_expr: *ast.Expr) CodegenError!void {
-        if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
+        if (self.target.os != .macos) return error.UnsupportedPlatform;
         self.uses_threading = true;
 
         try self.generateExpr(handle_expr); // x0 = pkt

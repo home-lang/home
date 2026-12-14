@@ -156,7 +156,8 @@ pub fn parse(args: []const [:0]const u8) ParseResult {
             }
         } else if (!std.mem.eql(u8, value, "browser") and
             !std.mem.eql(u8, value, "bun") and
-            !std.mem.eql(u8, value, "node"))
+            !std.mem.eql(u8, value, "node") and
+            codegen.NativeTarget.parse(value) == null)
         {
             return .{ .err = .{ .kind = .unsupported_target, .argument = value } };
         }
@@ -311,6 +312,30 @@ test "build options support --emit=obj and reject invalid emit modes" {
     const bad = [_][:0]const u8{ "app.home", "--emit=wat" };
     switch (parse(&bad)) {
         .err => |e| try std.testing.expectEqual(ErrorKind.unsupported_emit, e.kind),
+        .ok => return error.ExpectedBuildParseError,
+    }
+}
+
+test "build options accept native cross-compilation --target triples (#795)" {
+    const triples = [_][:0]const u8{
+        "x86_64-linux",
+        "x86_64-linux-musl",
+        "aarch64-linux-gnu",
+        "x86_64-macos",
+        "arm64-apple-darwin",
+    };
+    for (triples) |triple| {
+        const args = [_][:0]const u8{ "app.home", "--target", triple };
+        const opts = switch (parse(&args)) {
+            .ok => |v| v,
+            .err => return error.ExpectedBuildOptions,
+        };
+        try std.testing.expectEqualStrings(triple, opts.target.?);
+    }
+
+    const bad_target = [_][:0]const u8{ "app.home", "--target=mips64-plan9" };
+    switch (parse(&bad_target)) {
+        .err => |e| try std.testing.expectEqual(ErrorKind.unsupported_target, e.kind),
         .ok => return error.ExpectedBuildParseError,
     }
 }

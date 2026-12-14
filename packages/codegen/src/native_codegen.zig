@@ -5,6 +5,8 @@ pub const x64 = @import("x64.zig");
 const elf = @import("elf.zig");
 const macho = @import("macho.zig");
 const dwarf = @import("dwarf.zig");
+const native_target = @import("native_target.zig");
+const NativeTarget = native_target.NativeTarget;
 const builtin = @import("builtin");
 const move_checker_mod = @import("move_checker.zig");
 pub const MoveChecker = move_checker_mod.MoveChecker;
@@ -760,6 +762,12 @@ pub const NativeCodegen = struct {
     // I/O handle for Zig 0.16 Dir/File operations
     /// Optional I/O handle for filesystem operations (imports, etc.)
     io: ?Io = null,
+    /// Explicit target OS/ABI for cross-compilation (#795). Defaults to host OS on x86_64.
+    target: NativeTarget = .{
+        .arch = .x86_64,
+        .os = if (builtin.os.tag == .macos) .macos else .linux,
+        .abi = if (builtin.os.tag == .macos) .none else .gnu,
+    },
     /// When true (`--emit=obj`), emits C-callable functions (`ret` even for `main`)
     /// into a relocatable Mach-O `MH_OBJECT` or ELF `ET_REL`.
     emit_object: bool = false,
@@ -3479,8 +3487,8 @@ pub const NativeCodegen = struct {
         const src_name = if (self.source_file) |sf| std.fs.path.basename(sf) else "main.home";
         const comp_dir = self.source_root orelse ".";
 
-        // Use platform-appropriate binary format
-        switch (builtin.os.tag) {
+        // Use target-appropriate binary format (#795)
+        switch (self.target.os) {
             .macos => {
                 var writer = macho.MachOWriter.init(self.allocator, emitted.code, emitted.data);
                 writer.io = self.io;
@@ -3500,10 +3508,6 @@ pub const NativeCodegen = struct {
                 writer.entry_point = 0x1000 + main_offset;
                 try writer.write(path);
             },
-            else => {
-                std.debug.print("Unsupported platform: {s}\n", .{@tagName(builtin.os.tag)});
-                return error.UnsupportedPlatform;
-            },
         }
     }
 
@@ -3518,7 +3522,7 @@ pub const NativeCodegen = struct {
         const src_name = if (self.source_file) |sf| std.fs.path.basename(sf) else "main.home";
         const comp_dir = self.source_root orelse ".";
 
-        switch (builtin.os.tag) {
+        switch (self.target.os) {
             .macos => {
                 var writer = macho.MachOWriter.init(self.allocator, emitted.code, emitted.data);
                 writer.io = self.io;
@@ -3537,7 +3541,6 @@ pub const NativeCodegen = struct {
                 writer.comp_dir = comp_dir;
                 try writer.writeObject(path);
             },
-            else => return error.UnsupportedPlatform,
         }
     }
 
@@ -3620,11 +3623,7 @@ pub const NativeCodegen = struct {
                     if (std.mem.eql(u8, func_name, "main") and !self.emit_object) {
                         // Use rax (the return value) as exit code.
                         try self.assembler.movRegReg(.rdi, .rax);
-                        const exit_syscall: u64 = switch (builtin.os.tag) {
-                            .macos => 0x2000001,
-                            .linux => 60,
-                            else => 60,
-                        };
+                        const exit_syscall = self.target.x64SyscallExit();
                         try self.assembler.movRegImm64(.rax, exit_syscall);
                         try self.assembler.syscall();
                     } else {
@@ -4775,16 +4774,8 @@ pub const NativeCodegen = struct {
                 try self.assembler.jnzRel32(0); // Placeholder - jump if condition is true
 
                 // Pick the right syscall numbers per platform.
-                const write_syscall: u64 = switch (builtin.os.tag) {
-                    .macos => 0x2000004,
-                    .linux => 1,
-                    else => 1,
-                };
-                const exit_syscall: u64 = switch (builtin.os.tag) {
-                    .macos => 0x2000001,
-                    .linux => 60,
-                    else => 60,
-                };
+                const write_syscall = self.target.x64SyscallWrite();
+                const exit_syscall = self.target.x64SyscallExit();
 
                 // Condition is false - print message if provided and abort
                 if (assert_stmt.message) |message_expr| {
@@ -5686,21 +5677,9 @@ pub const NativeCodegen = struct {
     fn emitHeapAllocatorHelpers(self: *NativeCodegen) !void {
         if (self.functions.contains("__home_heap_alloc")) return;
 
-        const mmap_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x20000C5,
-            .linux => 9,
-            else => 9,
-        };
-        const munmap_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x2000049,
-            .linux => 11,
-            else => 11,
-        };
-        const mmap_flags: u64 = switch (builtin.os.tag) {
-            .macos => 0x1002, // MAP_ANON | MAP_PRIVATE
-            .linux => 0x22, // MAP_ANONYMOUS | MAP_PRIVATE
-            else => 0x22,
-        };
+        const mmap_syscall = self.target.x64SyscallMmap();
+        const munmap_syscall = self.target.x64SyscallMunmap();
+        const mmap_flags = self.target.x64MmapFlags();
 
         // ------------------------------------------------------------
         // __home_heap_alloc(rdi = requested_size) -> rax = user_ptr
@@ -5891,11 +5870,7 @@ pub const NativeCodegen = struct {
     /// silent. That's still strictly better than silently reading
     /// adjacent heap memory.
     fn emitBoundsPanic(self: *NativeCodegen) !void {
-        const exit_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x2000001,
-            .linux => 60,
-            else => 60,
-        };
+        const exit_syscall = self.target.x64SyscallExit();
         try self.assembler.movRegImm64(.rax, exit_syscall);
         try self.assembler.movRegImm64(.rdi, 101);
         try self.assembler.syscall();
@@ -6102,11 +6077,7 @@ pub const NativeCodegen = struct {
         try self.emitWriteStderrStaticBuf(buf);
 
         // exit(101) — matches Rust's panic exit code.
-        const exit_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x2000001,
-            .linux => 60,
-            else => 60,
-        };
+        const exit_syscall = self.target.x64SyscallExit();
         try self.assembler.movRegImm64(.rax, exit_syscall);
         try self.assembler.movRegImm64(.rdi, 101);
         try self.assembler.syscall();
@@ -6233,11 +6204,7 @@ pub const NativeCodegen = struct {
         try self.emitWriteStderrCStr();
         try self.emitWriteStderrStatic("\n");
 
-        const exit_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x2000001,
-            .linux => 60,
-            else => 60,
-        };
+        const exit_syscall = self.target.x64SyscallExit();
         try self.assembler.movRegImm64(.rax, exit_syscall);
         try self.assembler.movRegImm64(.rdi, 101);
         try self.assembler.syscall();
@@ -6248,11 +6215,7 @@ pub const NativeCodegen = struct {
     fn emitWriteStderrStaticBuf(self: *NativeCodegen, buf: []const u8) !void {
         if (buf.len == 0) return;
         const data_offset = try self.registerStringLiteral(buf);
-        const write_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x2000004,
-            .linux => 1,
-            else => 1,
-        };
+        const write_syscall = self.target.x64SyscallWrite();
         try self.assembler.movRegImm64(.rax, write_syscall);
         try self.assembler.movRegImm64(.rdi, 2);
         const lea_pos = try self.assembler.leaRipRel(.rsi, 0);
@@ -6280,11 +6243,7 @@ pub const NativeCodegen = struct {
         try self.stringLength(.rsi); // rax = strlen
         try self.assembler.movRegReg(.rdx, .rax); // rdx = len
         try self.assembler.movRegImm64(.rdi, 2); // stderr
-        const write_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x2000004,
-            .linux => 1,
-            else => 1,
-        };
+        const write_syscall = self.target.x64SyscallWrite();
         try self.assembler.movRegImm64(.rax, write_syscall);
         try self.assembler.syscall();
     }
@@ -6299,11 +6258,7 @@ pub const NativeCodegen = struct {
         try self.intToDecimalString();
         try self.emitWriteStderrCStr();
         try self.emitWriteStderrStatic("\n");
-        const exit_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x2000001,
-            .linux => 60,
-            else => 60,
-        };
+        const exit_syscall = self.target.x64SyscallExit();
         try self.assembler.movRegImm64(.rax, exit_syscall);
         try self.assembler.movRegImm64(.rdi, 101);
         try self.assembler.syscall();
@@ -6396,11 +6351,7 @@ pub const NativeCodegen = struct {
         try self.emitWriteStderrStatic("\n");
 
         // exit(101)
-        const exit_syscall: u64 = switch (builtin.os.tag) {
-            .macos => 0x2000001,
-            .linux => 60,
-            else => 60,
-        };
+        const exit_syscall = self.target.x64SyscallExit();
         try self.assembler.movRegImm64(.rax, exit_syscall);
         try self.assembler.movRegImm64(.rdi, 101);
         try self.assembler.syscall();
@@ -6947,16 +6898,16 @@ pub const NativeCodegen = struct {
         try self.assembler.jneRel32(0);
 
         // Pending: yield to the OS scheduler instead of 100% CPU busy-polling.
-        switch (builtin.os.tag) {
+        switch (self.target.os) {
             .macos => {
                 // Mach trap swtch_pri(0): rdi=0, rax=0x100003b, syscall
                 try self.assembler.movRegImm64(.rdi, 0);
-                try self.assembler.movRegImm64(.rax, 0x100003b);
+                try self.assembler.movRegImm64(.rax, self.target.x64SyscallYield());
                 try self.assembler.syscall();
             },
-            else => {
+            .linux => {
                 // Linux x86-64 __NR_sched_yield = 24
-                try self.assembler.movRegImm64(.rax, 24);
+                try self.assembler.movRegImm64(.rax, self.target.x64SyscallYield());
                 try self.assembler.syscall();
             },
         }
@@ -7459,11 +7410,7 @@ pub const NativeCodegen = struct {
                 // Implicit main epilogue: exit with code 0. Explicit
                 // `return N` in main uses N as the exit code via the
                 // ReturnStmt handler.
-                const exit_syscall: u64 = switch (builtin.os.tag) {
-                    .macos => 0x2000001,
-                    .linux => 60,
-                    else => 60,
-                };
+                const exit_syscall = self.target.x64SyscallExit();
                 try self.assembler.movRegImm64(.rdi, 0);
                 try self.assembler.movRegImm64(.rax, exit_syscall);
                 try self.assembler.syscall();
@@ -8152,11 +8099,7 @@ pub const NativeCodegen = struct {
 
                         // Division by zero: exit with code 1 and a message.
                         try self.assembler.movRegImm64(.rdi, 1);
-                        const dz_exit: u64 = switch (builtin.os.tag) {
-                            .macos => 0x2000001,
-                            .linux => 60,
-                            else => 60,
-                        };
+                        const dz_exit = self.target.x64SyscallExit();
                         try self.assembler.movRegImm64(.rax, dz_exit);
                         try self.assembler.syscall();
 
@@ -9277,11 +9220,7 @@ pub const NativeCodegen = struct {
                             try self.stringLength(.rsi);
                             try self.assembler.movRegReg(.rdx, .rax);
                             try self.assembler.movRegImm64(.rdi, 1); // stdout
-                            const write_syscall: u64 = switch (builtin.os.tag) {
-                                .macos => 0x2000004,
-                                .linux => 1,
-                                else => 1,
-                            };
+                            const write_syscall = self.target.x64SyscallWrite();
                             try self.assembler.movRegImm64(.rax, write_syscall);
                             try self.assembler.syscall();
                         }
@@ -9366,11 +9305,7 @@ pub const NativeCodegen = struct {
                             try self.assembler.jnzRel32(0);
 
                             // Condition false - exit with code 1
-                            const exit_syscall: u64 = switch (builtin.os.tag) {
-                                .macos => 0x2000001,
-                                .linux => 60,
-                                else => 60,
-                            };
+                            const exit_syscall = self.target.x64SyscallExit();
                             try self.assembler.movRegImm64(.rax, exit_syscall);
                             try self.assembler.movRegImm64(.rdi, 1); // exit code 1
                             try self.assembler.syscall();
