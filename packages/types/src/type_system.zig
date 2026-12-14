@@ -1889,6 +1889,17 @@ pub const TypeChecker = struct {
                             decl.name,
                             bounds_checking.BoundsInfo.constant(value.ArrayLiteral.elements.len),
                         );
+                    } else if (value.* == .ArrayRepeat) {
+                        self.bounds_tracker.forgetBounds(decl.name);
+                        if (value.ArrayRepeat.count_expr) |count| {
+                            if (self.knownIntegerRange(count)) |range| {
+                                if (range.min == range.max) {
+                                    if (std.math.cast(usize, range.min)) |length| {
+                                        try self.bounds_tracker.setBounds(decl.name, bounds_checking.BoundsInfo.constant(length));
+                                    }
+                                }
+                            }
+                        }
                     } else if (value.* == .Identifier) {
                         const source_bounds = self.bounds_tracker.getBounds(value.Identifier.name);
                         if (source_bounds.known_length) |_| {
@@ -3238,6 +3249,7 @@ pub const TypeChecker = struct {
                 .undefined_value => eff_hint orelse Type.Unknown,
             },
             .ArrayLiteral => |array| try self.inferArrayLiteralWithHint(array, eff_hint),
+            .ArrayRepeat => |rep| try self.inferArrayRepeat(rep, eff_hint),
             .IfExpr => |ie| try self.inferIfExprWithHint(ie, eff_hint),
             .MatchExpr => |me| try self.inferMatchExprWithHint(me, eff_hint),
             .ClosureExpr => |closure| try self.inferClosureExprWithHint(closure, eff_hint),
@@ -3246,6 +3258,34 @@ pub const TypeChecker = struct {
             .ReflectExpr => |reflect| try self.inferReflectExpression(reflect, eff_hint),
             else => try self.inferExpression(expr),
         };
+    }
+
+    fn inferArrayRepeat(self: *TypeChecker, rep: *const ast.ArrayRepeat, hint: ?Type) TypeError!Type {
+        if (rep.count_expr) |count| {
+            const count_type = try self.inferExpression(count);
+            if (count_type != .Unknown and !isIntegerType(count_type)) {
+                try self.addError("Array repeat count must be an integer", rep.node.loc);
+                return error.TypeMismatch;
+            }
+            if (self.knownIntegerRange(count)) |range| {
+                if (range.max < 0) {
+                    try self.addError("Array repeat count cannot be negative", rep.node.loc);
+                    return error.TypeMismatch;
+                }
+            }
+        }
+
+        // Repetition evaluates its initializer once, even for large counts.
+        const element_hint: ?Type = if (hint != null and hint.? == .Array) hint.?.Array.element_type.* else null;
+        const element = try self.inferExpressionWithHint(rep.value, element_hint);
+        if (element_hint) |expected| {
+            try self.checkExpressionAgainst(rep.value, expected, element);
+        }
+        const ptr = try self.allocator.create(Type);
+        errdefer self.allocator.destroy(ptr);
+        ptr.* = element_hint orelse element;
+        try self.allocated_types.append(self.allocator, ptr);
+        return Type{ .Array = .{ .element_type = ptr } };
     }
 
     /// Hint-aware array literal inference. If the hint is `Array(T)`,
@@ -3821,6 +3861,7 @@ pub const TypeChecker = struct {
                 break :blk Type.Void;
             },
             .ArrayLiteral => |array| try self.inferArrayLiteral(array),
+            .ArrayRepeat => |rep| try self.inferArrayRepeat(rep, null),
             .Identifier => |id| {
                 // Check ownership before use
                 self.ownership_tracker.checkUse(id.name, id.node.loc) catch |err| {
@@ -5348,6 +5389,43 @@ pub const TypeChecker = struct {
     }
 
     fn parseTypeName(self: *TypeChecker, name: []const u8) !Type {
+        // The parser normalizes callback annotations to fn(T, U): R.
+        // Split only at the outer level so nested signatures retain commas.
+        if (std.mem.startsWith(u8, name, "fn(")) {
+            var params: std.ArrayList(Type) = .empty;
+            defer params.deinit(self.allocator);
+            var start: usize = 3;
+            var depth: usize = 0;
+            for (name[3..], 3..) |char, i| {
+                switch (char) {
+                    '(', '[', '<', '{' => depth += 1,
+                    ')', ']', '>', '}' => {
+                        if (depth > 0) {
+                            depth -= 1;
+                            continue;
+                        }
+                        if (!std.mem.startsWith(u8, name[i..], "): ")) return Type.Unknown;
+                        if (i > start) try params.append(self.allocator, try self.parseTypeName(name[start..i]));
+                        const result = try self.allocator.create(Type);
+                        errdefer self.allocator.destroy(result);
+                        result.* = try self.parseTypeName(name[i + 3 ..]);
+                        try self.allocated_slices.ensureUnusedCapacity(self.allocator, 1);
+                        try self.allocated_types.ensureUnusedCapacity(self.allocator, 1);
+                        const args = try params.toOwnedSlice(self.allocator);
+                        self.allocated_slices.appendAssumeCapacity(args);
+                        self.allocated_types.appendAssumeCapacity(result);
+                        return Type{ .Function = .{ .params = args, .return_type = result, .required_params = args.len } };
+                    },
+                    ',' => if (depth == 0) {
+                        try params.append(self.allocator, try self.parseTypeName(name[start..i]));
+                        start = i + 2;
+                    },
+                    else => {},
+                }
+            }
+            return Type.Unknown;
+        }
+
         // Built-in primitive types
         if (std.mem.eql(u8, name, "int")) return Type.Int;
         if (std.mem.eql(u8, name, "i8")) return Type.I8;

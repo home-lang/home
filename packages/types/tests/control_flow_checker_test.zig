@@ -920,3 +920,28 @@ test "checker rejects missing static methods" {
         \\}
     ));
 }
+
+test "repeat expressions check their initializer and count" {
+    try std.testing.expect(try checkSourceInMode("fn digits(): u8 { var buf: [20]u8 = [0; 20]\n return buf[0] }", true));
+    try std.testing.expect(try checkSource("fn flags(): bool { let values = [true; 2]\n return values[0] }"));
+    for ([_][]const u8{
+        "fn bad() { let buf: [2]u8 = [true; 2] }",
+        "fn bad() { let buf: [2]u8 = [256; 2] }",
+        "fn bad() { let buf = [0; false] }",
+        "fn bad() { let buf = [0; -1] }",
+        "fn bad() { let buf = [missing; 0] }",
+        "fn bad() { let buf = [true; 2]\n let missing = buf[2] }",
+    }) |source| try std.testing.expect(!try checkSource(source));
+}
+
+test "callback annotations retain argument and result types" {
+    try std.testing.expect(try checkSourceInMode("fn dispatch(h: u64) { var f: fn() void = @ptrFromInt(h)\n f() }", true));
+    try std.testing.expect(try checkSource("fn apply(f: fn(u8, bool): u32): u32 { return f(2, true) }"));
+    try std.testing.expect(try checkSource("fn nested(f: fn(fn(u8, bool): u32, bool): void) {}"));
+    for ([_][]const u8{
+        "fn bad(f: fn() void) { f(1) }",
+        "fn bad(f: fn(bool): u32): u32 { return f(1) }",
+        "fn bad(f: fn(): bool): u32 { return f() }",
+        "fn bad() { var f: fn(Missing): void = undefined }",
+    }) |source| try std.testing.expect(!try checkSource(source));
+}
