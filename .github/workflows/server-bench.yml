@@ -1,0 +1,51 @@
+name: Compiled Server Benchmarks
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      cold_runs:
+        description: "Cold-start spawns per lane"
+        required: false
+        default: "5"
+      requests:
+        description: "HTTP requests per lane"
+        required: false
+        default: "500"
+
+jobs:
+  server-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Home runtime tool
+        run: |
+          zig build home-tool -Doptimize=ReleaseSmall -j2
+
+      - name: Run compiled server benchmark suite
+        run: |
+          bun bench/server/run.mjs \
+            --cold-runs "${{ inputs.cold_runs || '5' }}" \
+            --requests "${{ inputs.requests || '500' }}" \
+            --json bench/server/results/latest.json | tee bench/server/results/latest.md
+
+      - name: Upload server benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-benchmark-results
+          path: |
+            bench/server/results/latest.json
+            bench/server/results/latest.md

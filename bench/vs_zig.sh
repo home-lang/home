@@ -189,24 +189,34 @@ PROGRAMS=("hello" "fib_recursive" "fib_iterative" "strings" "arrays")
 echo "| Program | Home (ms) | Zig (ms) | Speedup |"
 echo "|---------|----------|----------|---------|"
 
+HOME_BIN="${HOME_BIN:-$PROJECT_ROOT/zig-out/bin/home}"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
 for prog in "${PROGRAMS[@]}"; do
     # Home compilation time
-    ION_TIME=$(hyperfine --warmup 3 --runs 10 \
-        "$PROJECT_ROOT/zig-out/bin/ion build $SCRIPT_DIR/programs/${prog}.home -o /tmp/ion_${prog}" \
-        --style none --export-json /tmp/ion_bench.json 2>/dev/null | \
-        jq -r '.results[0].mean * 1000' || echo "N/A")
+    if [ -x "$HOME_BIN" ] && hyperfine --warmup 3 --runs 10 \
+        "$HOME_BIN build $SCRIPT_DIR/programs/${prog}.home -o $WORK_DIR/home_${prog}" \
+        --style none --export-json "$WORK_DIR/home_bench.json" >/dev/null 2>&1; then
+        HOME_TIME=$(jq -r '.results[0].mean * 1000' "$WORK_DIR/home_bench.json")
+    else
+        HOME_TIME="N/A"
+    fi
 
     # Zig compilation time
-    ZIG_TIME=$(hyperfine --warmup 3 --runs 10 \
-        "$ZIG build-exe $SCRIPT_DIR/programs/${prog}.zig -femit-bin=/tmp/zig_${prog} -O ReleaseFast" \
-        --style none --export-json /tmp/zig_bench.json 2>/dev/null | \
-        jq -r '.results[0].mean * 1000' || echo "N/A")
-
-    if [ "$ION_TIME" != "N/A" ] && [ "$ZIG_TIME" != "N/A" ]; then
-        SPEEDUP=$(echo "scale=2; $ZIG_TIME / $ION_TIME" | bc)
-        printf "| %-11s | %8.2f | %8.2f | %6.2fx |\n" "$prog" "$ION_TIME" "$ZIG_TIME" "$SPEEDUP"
+    if [ -x "$ZIG" ] && hyperfine --warmup 3 --runs 10 \
+        "$ZIG build-exe $SCRIPT_DIR/programs/${prog}.zig -femit-bin=$WORK_DIR/zig_${prog} -O ReleaseFast" \
+        --style none --export-json "$WORK_DIR/zig_bench.json" >/dev/null 2>&1; then
+        ZIG_TIME=$(jq -r '.results[0].mean * 1000' "$WORK_DIR/zig_bench.json")
     else
-        printf "| %-11s | %8s | %8s | %7s |\n" "$prog" "$ION_TIME" "$ZIG_TIME" "N/A"
+        ZIG_TIME="N/A"
+    fi
+
+    if [ "$HOME_TIME" != "N/A" ] && [ "$ZIG_TIME" != "N/A" ]; then
+        SPEEDUP=$(echo "scale=2; $ZIG_TIME / $HOME_TIME" | bc)
+        printf "| %-11s | %8.2f | %8.2f | %6.2fx |\n" "$prog" "$HOME_TIME" "$ZIG_TIME" "$SPEEDUP"
+    else
+        printf "| %-11s | %8s | %8s | %7s |\n" "$prog" "$HOME_TIME" "$ZIG_TIME" "N/A"
     fi
 done
 
@@ -221,34 +231,36 @@ echo "|---------|----------|----------|-------|"
 
 for prog in "${PROGRAMS[@]}"; do
     # Build first
-    "$PROJECT_ROOT/zig-out/bin/ion" build "$SCRIPT_DIR/programs/${prog}.home" -o "/tmp/ion_${prog}" 2>/dev/null || true
-    "$ZIG" build-exe "$SCRIPT_DIR/programs/${prog}.zig" -femit-bin="/tmp/zig_${prog}" -O ReleaseFast 2>/dev/null || true
+    if [ -x "$HOME_BIN" ]; then
+        "$HOME_BIN" build "$SCRIPT_DIR/programs/${prog}.home" -o "$WORK_DIR/home_${prog}" 2>/dev/null || true
+    fi
+    if [ -x "$ZIG" ]; then
+        "$ZIG" build-exe "$SCRIPT_DIR/programs/${prog}.zig" -femit-bin="$WORK_DIR/zig_${prog}" -O ReleaseFast 2>/dev/null || true
+    fi
 
     # Home runtime
-    if [ -f "/tmp/ion_${prog}" ]; then
-        ION_RUNTIME=$(hyperfine --warmup 5 --runs 20 \
-            "/tmp/ion_${prog}" \
-            --style none --export-json /tmp/ion_runtime.json 2>/dev/null | \
-            jq -r '.results[0].mean * 1000000' || echo "N/A")
+    if [ -x "$WORK_DIR/home_${prog}" ] && hyperfine --warmup 5 --runs 20 \
+        "$WORK_DIR/home_${prog}" \
+        --style none --export-json "$WORK_DIR/home_runtime.json" >/dev/null 2>&1; then
+        HOME_RUNTIME=$(jq -r '.results[0].mean * 1000000' "$WORK_DIR/home_runtime.json")
     else
-        ION_RUNTIME="N/A"
+        HOME_RUNTIME="N/A"
     fi
 
     # Zig runtime
-    if [ -f "/tmp/zig_${prog}" ]; then
-        ZIG_RUNTIME=$(hyperfine --warmup 5 --runs 20 \
-            "/tmp/zig_${prog}" \
-            --style none --export-json /tmp/zig_runtime.json 2>/dev/null | \
-            jq -r '.results[0].mean * 1000000' || echo "N/A")
+    if [ -x "$WORK_DIR/zig_${prog}" ] && hyperfine --warmup 5 --runs 20 \
+        "$WORK_DIR/zig_${prog}" \
+        --style none --export-json "$WORK_DIR/zig_runtime.json" >/dev/null 2>&1; then
+        ZIG_RUNTIME=$(jq -r '.results[0].mean * 1000000' "$WORK_DIR/zig_runtime.json")
     else
         ZIG_RUNTIME="N/A"
     fi
 
-    if [ "$ION_RUNTIME" != "N/A" ] && [ "$ZIG_RUNTIME" != "N/A" ]; then
-        RATIO=$(echo "scale=2; $ION_RUNTIME / $ZIG_RUNTIME" | bc)
-        printf "| %-11s | %8.2f | %8.2f | %5.2fx |\n" "$prog" "$ION_RUNTIME" "$ZIG_RUNTIME" "$RATIO"
+    if [ "$HOME_RUNTIME" != "N/A" ] && [ "$ZIG_RUNTIME" != "N/A" ]; then
+        RATIO=$(echo "scale=2; $HOME_RUNTIME / $ZIG_RUNTIME" | bc)
+        printf "| %-11s | %8.2f | %8.2f | %5.2fx |\n" "$prog" "$HOME_RUNTIME" "$ZIG_RUNTIME" "$RATIO"
     else
-        printf "| %-11s | %8s | %8s | %5s |\n" "$prog" "$ION_RUNTIME" "$ZIG_RUNTIME" "N/A"
+        printf "| %-11s | %8s | %8s | %5s |\n" "$prog" "$HOME_RUNTIME" "$ZIG_RUNTIME" "N/A"
     fi
 done
 
