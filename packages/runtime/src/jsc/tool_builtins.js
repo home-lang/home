@@ -1947,16 +1947,20 @@
   });
   const bunTestFactory = globalThis.__home_tool_bun_test_factory;
   delete globalThis.__home_tool_bun_test_factory;
-  if (globalThis.__home_tool_test_mode === true && typeof bunTestFactory === 'function') {
+  if (globalThis.__home_tool_test_mode === true) {
     delete globalThis.__home_tool_test_mode;
-    const fullBunTest = bunTestFactory(builtins['bun:test'], nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
-    const runTestsFn = fullBunTest.__runAllTests;
-    const nodeTestApi = fullBunTest.__nodeTest;
-    delete fullBunTest.__runAllTests;
-    delete fullBunTest.__nodeTest;
-    builtins['bun:test'] = fullBunTest;
-    builtins['node:test'] = nodeTestApi;
-    builtins.test = nodeTestApi;
+    let runTestsFn = null;
+    let fullBunTest = null;
+    if (typeof bunTestFactory === 'function') {
+      fullBunTest = bunTestFactory(builtins['bun:test'], nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
+      runTestsFn = fullBunTest.__runAllTests;
+      const nodeTestApi = fullBunTest.__nodeTest;
+      delete fullBunTest.__runAllTests;
+      delete fullBunTest.__nodeTest;
+      builtins['bun:test'] = fullBunTest;
+      builtins['node:test'] = nodeTestApi;
+      builtins.test = nodeTestApi;
+    }
     if (builtins['node:worker_threads'] === undefined) {
       const wt = { isMainThread: true, threadId: 0, workerData: null, resourceLimits: {}, parentPort: null };
       builtins['node:worker_threads'] = wt;
@@ -2322,8 +2326,10 @@
       default: {},
     };
     builtins['bun:internal-for-testing'] = bunInternalTesting;
-    for (const k of ['describe', 'xdescribe', 'test', 'xtest', 'it', 'xit', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'jest', 'vi', 'setDefaultTimeout']) {
-      if (globalThis[k] === undefined) globalThis[k] = fullBunTest[k];
+    if (fullBunTest) {
+      for (const k of ['describe', 'xdescribe', 'test', 'xtest', 'it', 'xit', 'expect', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'jest', 'vi', 'setDefaultTimeout']) {
+        if (globalThis[k] === undefined) globalThis[k] = fullBunTest[k];
+      }
     }
     const savedChildSpawnSync = childProcess.spawnSync;
     const EventEmitterCls = eventsApi.EventEmitter;
@@ -2807,7 +2813,7 @@
         installCompatExt(builtins);
       }
     };
-    globalThis.__home_tool_run_bun_tests = runTestsFn;
+    if (runTestsFn) globalThis.__home_tool_run_bun_tests = runTestsFn;
   } else {
     delete globalThis.__home_tool_install_http_wire;
     delete globalThis.__home_tool_install_compat_ext;

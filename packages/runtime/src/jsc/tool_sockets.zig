@@ -88,10 +88,12 @@ fn configureNonBlocking(fd: c_int) void {
         _ = c.fcntl(fd, c.F.SETFL, flags | O_NONBLOCK_BIT);
     }
     _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    var one: c_int = 1;
     if (comptime builtin.os.tag == .macos) {
-        var one: c_int = 1;
         _ = c.setsockopt(fd, c.SOL.SOCKET, SO_NOSIGPIPE_OPT, &one, @sizeOf(c_int));
     }
+    // Disable Nagle's algorithm on TCP sockets (ignored by non-TCP FDs).
+    _ = c.setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, @sizeOf(c_int));
 }
 
 fn makeJsString(ctx: *JSContextRef, text: []const u8) ?*JSValue {
@@ -517,6 +519,8 @@ fn checkConnect(
     return api.JSValueMakeNumber(cx, 1);
 }
 
+threadlocal var sock_read_scratch: [65536]u8 = undefined;
+
 fn sockRead(
     ctx: ?*JSContextRef,
     _: ?*JSObject,
@@ -532,8 +536,12 @@ fn sockRead(
     const max_bytes: usize = @intCast(@min(@max(max_bytes_i, 1), 1024 * 1024));
 
     const allocator = std.heap.smp_allocator;
-    const buf = allocator.alloc(u8, max_bytes) catch return api.JSValueMakeNull(cx);
-    defer allocator.free(buf);
+    const heap_buf: ?[]u8 = if (max_bytes > sock_read_scratch.len)
+        (allocator.alloc(u8, max_bytes) catch return api.JSValueMakeNull(cx))
+    else
+        null;
+    defer if (heap_buf) |owned| allocator.free(owned);
+    const buf: []u8 = heap_buf orelse sock_read_scratch[0..max_bytes];
 
     const n = c.recv(fd, buf.ptr, buf.len, 0);
     if (n > 0) {
@@ -696,16 +704,31 @@ fn sockPoll(
     const cx = ctx orelse return null;
     if (count < 1 or args[0] == null) return api.JSValueMakeNull(cx);
     const fds_obj = api.JSValueToObject(cx, args[0], null) orelse return api.JSValueMakeNull(cx);
-    const n_fds = api.JSObjectGetTypedArrayLength(cx, fds_obj, null);
+    const n_fds = blk: {
+        const len = api.JSObjectGetTypedArrayLength(cx, fds_obj, null);
+        if (count >= 5 and args[4] != null) {
+            const explicit = argInt(cx, count, args, 4, @intCast(len));
+            if (explicit >= 0 and @as(usize, @intCast(explicit)) <= len) break :blk @as(usize, @intCast(explicit));
+        }
+        break :blk len;
+    };
     if (n_fds == 0) {
+        if (count >= 4 and args[3] != null and api.JSValueGetTypedArrayType(cx, args[3], null) != .kJSTypedArrayTypeNone) {
+            return args[3];
+        }
         return @ptrCast(api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, 0, null) orelse return api.JSValueMakeNull(cx));
     }
     const fds_ptr = api.JSObjectGetTypedArrayBytesPtr(cx, fds_obj, null) orelse return api.JSValueMakeNull(cx);
     const fds_slice: [*]const i32 = @ptrCast(@alignCast(fds_ptr));
 
     const allocator = std.heap.smp_allocator;
-    const pfds = allocator.alloc(PollFd, n_fds) catch return api.JSValueMakeNull(cx);
-    defer allocator.free(pfds);
+    var local_pfds: [64]PollFd = undefined;
+    const heap_pfds: ?[]PollFd = if (n_fds > local_pfds.len)
+        (allocator.alloc(PollFd, n_fds) catch return api.JSValueMakeNull(cx))
+    else
+        null;
+    defer if (heap_pfds) |owned| allocator.free(owned);
+    const pfds: []PollFd = heap_pfds orelse local_pfds[0..n_fds];
 
     const want_out_ptr: ?[*]const u8 = if (count >= 2 and args[1] != null and api.JSValueGetTypedArrayType(cx, args[1], null) != .kJSTypedArrayTypeNone) blk: {
         const wo_obj = api.JSValueToObject(cx, args[1], null) orelse break :blk null;
@@ -720,21 +743,96 @@ fn sockPoll(
     }
 
     const timeout_ms = argInt(cx, count, args, 2, 0);
-    _ = poll(pfds.ptr, @intCast(n_fds), timeout_ms);
+    const pr = poll(pfds.ptr, @intCast(n_fds), timeout_ms);
 
-    const out_ta = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, n_fds, null) orelse return api.JSValueMakeNull(cx);
+    const reused_out: ?*JSObject = if (count >= 4 and args[3] != null and api.JSValueGetTypedArrayType(cx, args[3], null) != .kJSTypedArrayTypeNone) blk: {
+        const out_obj = api.JSValueToObject(cx, args[3], null) orelse break :blk null;
+        if (api.JSObjectGetTypedArrayLength(cx, out_obj, null) < n_fds) break :blk null;
+        break :blk out_obj;
+    } else null;
+    const out_ta = reused_out orelse (api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, n_fds, null) orelse return api.JSValueMakeNull(cx));
     if (api.JSObjectGetTypedArrayBytesPtr(cx, out_ta, null)) |dst_ptr| {
         const dst: [*]u8 = @ptrCast(dst_ptr);
-        for (0..n_fds) |i| {
-            var mask: u8 = 0;
-            if ((pfds[i].revents & POLLIN) != 0) mask |= 1;
-            if ((pfds[i].revents & POLLOUT) != 0) mask |= 2;
-            if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) mask |= 4;
-            if ((pfds[i].revents & POLLHUP) != 0) mask |= 8;
-            dst[i] = mask;
+        if (pr <= 0) {
+            @memset(dst[0..n_fds], 0);
+        } else {
+            for (0..n_fds) |i| {
+                var mask: u8 = 0;
+                if ((pfds[i].revents & POLLIN) != 0) mask |= 1;
+                if ((pfds[i].revents & POLLOUT) != 0) mask |= 2;
+                if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) mask |= 4;
+                if ((pfds[i].revents & POLLHUP) != 0) mask |= 8;
+                dst[i] = mask;
+            }
         }
     }
     return @ptrCast(out_ta);
+}
+
+pub const MAX_TRACKED_POLL_FDS: usize = 256;
+threadlocal var tracked_fds: [MAX_TRACKED_POLL_FDS]c_int = @splat(-1);
+threadlocal var tracked_want_out: [MAX_TRACKED_POLL_FDS]u8 = @splat(0);
+threadlocal var tracked_count: usize = 0;
+
+pub fn resetHostPoll() void {
+    tracked_count = 0;
+}
+
+pub fn appendTrackedPollFds(pfds: []c.pollfd, start_idx: usize) usize {
+    var nfds = start_idx;
+    const count = @min(tracked_count, MAX_TRACKED_POLL_FDS);
+    for (0..count) |i| {
+        if (nfds >= pfds.len) break;
+        const fd = tracked_fds[i];
+        if (fd < 0) continue;
+        const ev: i16 = if (tracked_want_out[i] != 0) (c.POLL.IN | c.POLL.OUT) else c.POLL.IN;
+        pfds[nfds] = .{ .fd = fd, .events = ev, .revents = 0 };
+        nfds += 1;
+    }
+    return nfds;
+}
+
+fn syncHostPoll(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (count == 0 or args[0] == null) {
+        tracked_count = 0;
+        return api.JSValueMakeUndefined(cx);
+    }
+    const fds_obj = api.JSValueToObject(cx, args[0], null) orelse {
+        tracked_count = 0;
+        return api.JSValueMakeUndefined(cx);
+    };
+    const arr_len = api.JSObjectGetTypedArrayLength(cx, fds_obj, null);
+    const explicit = if (count >= 3) argInt(cx, count, args, 2, @intCast(arr_len)) else @as(c_int, @intCast(arr_len));
+    const n_fds: usize = @min(@min(arr_len, @as(usize, @intCast(@max(0, explicit)))), MAX_TRACKED_POLL_FDS);
+    if (n_fds == 0) {
+        tracked_count = 0;
+        return api.JSValueMakeUndefined(cx);
+    }
+    const fds_ptr = api.JSObjectGetTypedArrayBytesPtr(cx, fds_obj, null) orelse {
+        tracked_count = 0;
+        return api.JSValueMakeUndefined(cx);
+    };
+    const fds_slice: [*]const i32 = @ptrCast(@alignCast(fds_ptr));
+    const want_out_ptr: ?[*]const u8 = if (count >= 2 and args[1] != null and api.JSValueGetTypedArrayType(cx, args[1], null) != .kJSTypedArrayTypeNone) blk: {
+        const wo_obj = api.JSValueToObject(cx, args[1], null) orelse break :blk null;
+        if (api.JSObjectGetTypedArrayLength(cx, wo_obj, null) < n_fds) break :blk null;
+        const p = api.JSObjectGetTypedArrayBytesPtr(cx, wo_obj, null) orelse break :blk null;
+        break :blk @ptrCast(p);
+    } else null;
+    for (0..n_fds) |i| {
+        tracked_fds[i] = @intCast(fds_slice[i]);
+        tracked_want_out[i] = if (want_out_ptr != null and want_out_ptr.?[i] != 0) 1 else 0;
+    }
+    tracked_count = n_fds;
+    return api.JSValueMakeUndefined(cx);
 }
 
 fn udpCreate(
@@ -934,6 +1032,7 @@ pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     setFn(ctx, host_obj, "sockAddr", sockAddr);
     setFn(ctx, host_obj, "setOpt", sockSetOpt);
     setFn(ctx, host_obj, "poll", sockPoll);
+    setFn(ctx, host_obj, "syncHostPoll", syncHostPoll);
     setFn(ctx, host_obj, "udpCreate", udpCreate);
     setFn(ctx, host_obj, "udpBind", udpBind);
     setFn(ctx, host_obj, "udpConnect", udpConnect);

@@ -30,15 +30,15 @@ bun run bench:server -- --cold-runs 5 --requests 1000 --concurrency 16 --json be
 - **Process cleanup**: every server runs in its own process group (`detached: true`) and is reaped with `SIGKILL` on its process group in `finally:`.
 - **CI publishing**: `.github/workflows/server-bench.yml` runs on `release: published` and `workflow_dispatch`, uploading both Markdown and JSON artifacts.
 
-## Sample Baseline (`--cold-runs 3 --requests 300 --concurrency 8`)
+## Sample Baseline (`--cold-runs 5 --requests 500 --concurrency 8`)
 
-Measured on **Apple M3 Pro (11 cores)**, `darwin 27.2.0 (arm64)`, 2026-12-14:
+Measured on **Apple M3 Pro (11 cores)**, `darwin 27.2.0 (arm64)`, 2026-12-15:
 
 | Lane | Version | Binary Size | Cold Start (median) | Throughput | Peak RSS |
 | --- | --- | --- | --- | --- | --- |
-| Home `--compile` | `home-tool 1.2.0` (`zig-js`) | 46.83 MB | 91.72 ms | 1489 req/s | 105.4 MB |
-| Home `--compile --bytecode` | `home-tool 1.2.0` (`zig-js`) | 46.83 MB | 92.15 ms (91.16 ms vs 106.93 ms = **1.17x faster** on 400-fn `.ts`) | 1552 req/s | 102.5 MB |
-| Bun `--compile` | `1.4.4` | 85.03 MB | 16.14 ms | 6771 req/s | 32.5 MB |
-| Node.js | `v26.13.1` | runtime | 50.71 ms | 7272 req/s | 69.8 MB |
-| C (`-O3`) | `clang 21.1.8` | 0.03 MB | 1.87 ms | 6858 req/s | 1.7 MB |
-| Rust (`-O`) | `rustc 1.98.1` | 0.47 MB | 2.03 ms | 6224 req/s | 1.9 MB |
+| Home `--compile` | `1.4.0` (`zig-js`) | 32.89 MB | **36.56 ms** | **3666 req/s** | 99.4 MB |
+| Home `--compile --bytecode` | `1.4.0` (`zig-js`) | 32.89 MB | **36.32 ms** | **3503 req/s** | 99.0 MB |
+| Bun `--compile` | `1.4.4` | 85.03 MB | 15.93 ms | 6954 req/s | 35.9 MB |
+| Node.js | `v26.13.1` | runtime | 48.12 ms | 6608 req/s | 69.6 MB |
+| C (`-O3`) | `clang 21.1.8` | 0.03 MB | 2.38 ms | 6067 req/s | 1.7 MB |
+| Rust (`-O`) | `rustc 1.98.1` | 0.47 MB | 2.78 ms | 6671 req/s | 1.9 MB |

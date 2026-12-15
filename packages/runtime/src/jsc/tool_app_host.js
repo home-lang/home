@@ -1667,6 +1667,13 @@
     let didWork = false;
     let hasActive = false;
 
+    // 0. Non-blocking POSIX sockets (node:net, node:http, node:dgram, Bun.listen)
+    if (typeof globalThis.__home_tool_net_pump === 'function') {
+      const netBits = globalThis.__home_tool_net_pump();
+      if (netBits & 1) hasActive = true;
+      if (netBits & 2) didWork = true;
+    }
+
     // 1. POSIX signals
     const sigBits = takeSignals();
     if (sigBits) {
@@ -1819,6 +1826,10 @@
     return (hasActive ? 1 : 0) | (didWork ? 2 : 0);
   }
 
+  globalThis.__home_tool_net_host_integrated = true;
+  if (typeof globalThis.__home_tool_net_sync_host_mode === 'function') {
+    globalThis.__home_tool_net_sync_host_mode();
+  }
   setEventTick(eventTick);
 
   // -------------------------------------------------------------------------

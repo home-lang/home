@@ -23,6 +23,7 @@ const types = @import("opaques.zig");
 const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
 const timers_mod = @import("tool_timers.zig");
+const tool_sockets = @import("tool_sockets.zig");
 
 const c = std.c;
 const JSValue = types.JSValue;
@@ -280,6 +281,9 @@ fn setNonBlocking(fd: c_int) void {
         _ = c.fcntl(fd, c.F.SETFL, flags | nonblock_bit);
     }
     _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    // Disable Nagle's algorithm on TCP sockets (ignored on pipes / non-TCP FDs).
+    var one: c_int = 1;
+    _ = c.setsockopt(fd, 6, 1, &one, @sizeOf(c_int));
 }
 
 fn writeAllFd(fd: c_int, data: []const u8) bool {
@@ -757,7 +761,7 @@ pub const Host = struct {
             self.allocator,
             self.ctx,
             @import("minified_js").tool_app_host,
-            "home:tool-app-host-install",
+            null,
             1,
         ) catch return;
         defer res.deinit(self.allocator);
@@ -767,6 +771,7 @@ pub const Host = struct {
     }
 
     pub fn deinit(self: *Host) void {
+        tool_sockets.resetHostPoll();
         self.stopServer();
         for (&self.conns) |*conn| conn.deinit(self.allocator);
         if (self.event_tick_fn) |fn_obj| {
@@ -1056,7 +1061,7 @@ pub const Host = struct {
             //    HTTP sockets, active child pipe read FDs, and the signal/fetch
             //    wake self-pipe are all kernel-monitored so wakeups are instant
             //    with ~0% idle CPU.
-            var pfds: [2 + MAX_HTTP_CONNS + MAX_PIPE_FDS]c.pollfd = undefined;
+            var pfds: [2 + MAX_HTTP_CONNS + MAX_PIPE_FDS + tool_sockets.MAX_TRACKED_POLL_FDS]c.pollfd = undefined;
             var nfds: usize = 0;
             if (g_wake_pipe[0] >= 0) {
                 pfds[nfds] = .{ .fd = g_wake_pipe[0], .events = c.POLL.IN, .revents = 0 };
@@ -1078,6 +1083,7 @@ pub const Host = struct {
                     nfds += 1;
                 }
             }
+            nfds = tool_sockets.appendTrackedPollFds(&pfds, nfds);
 
             var timeout_ms: i32 = 250;
             if (tstep.next_wait_ms) |wait_ms| {
@@ -1272,22 +1278,33 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     }
     hdr_buf.appendSlice(host.allocator, "\r\n") catch return api.JSValueMakeBoolean(cx, false);
 
-    if (!writeAllFd(conn.fd, hdr_buf.items)) return api.JSValueMakeBoolean(cx, false);
-
-    if (!conn.is_head) {
-        if (file_fd >= 0) {
-            var fbuf: [64 * 1024]u8 = undefined;
-            while (true) {
-                const n = c.read(file_fd, &fbuf, fbuf.len);
-                if (n < 0) {
-                    if (std.posix.errno(n) == .INTR) continue;
-                    break;
-                }
-                if (n == 0) break;
-                if (!writeAllFd(conn.fd, fbuf[0..@intCast(n)])) break;
-            }
-        } else if (body_slice.len > 0) {
+    if (!conn.is_head and file_fd < 0 and body_slice.len > 0 and body_slice.len <= 64 * 1024) {
+        // Coalesce headers + small response body into a single write() syscall.
+        hdr_buf.appendSlice(host.allocator, body_slice) catch {
+            if (!writeAllFd(conn.fd, hdr_buf.items)) return api.JSValueMakeBoolean(cx, false);
             _ = writeAllFd(conn.fd, body_slice);
+            host.gc_work_ops +|= 1;
+            return api.JSValueMakeBoolean(cx, true);
+        };
+        if (!writeAllFd(conn.fd, hdr_buf.items)) return api.JSValueMakeBoolean(cx, false);
+    } else {
+        if (!writeAllFd(conn.fd, hdr_buf.items)) return api.JSValueMakeBoolean(cx, false);
+
+        if (!conn.is_head) {
+            if (file_fd >= 0) {
+                var fbuf: [64 * 1024]u8 = undefined;
+                while (true) {
+                    const n = c.read(file_fd, &fbuf, fbuf.len);
+                    if (n < 0) {
+                        if (std.posix.errno(n) == .INTR) continue;
+                        break;
+                    }
+                    if (n == 0) break;
+                    if (!writeAllFd(conn.fd, fbuf[0..@intCast(n)])) break;
+                }
+            } else if (body_slice.len > 0) {
+                _ = writeAllFd(conn.fd, body_slice);
+            }
         }
     }
 

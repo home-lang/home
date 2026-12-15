@@ -127,7 +127,7 @@ pub fn tryRunEmbeddedStandalone(
     try argv.append(allocator, "home:standalone");
     while (arg_it.next()) |a| try argv.append(allocator, a);
 
-    const code = try runSource(allocator, exec_source, "home:standalone", argv.items, false, false, &.{}, true);
+    const code = try runSourceImpl(allocator, exec_source, "home:standalone", argv.items, false, false, &.{}, true, true);
     if (code != 0) std.process.exit(code);
     return true;
 }
@@ -369,6 +369,39 @@ fn emitTypeScript(allocator: std.mem.Allocator, source: []const u8, is_tsx: bool
     return try allocator.dupe(u8, out_ptr.?[0..out_len]);
 }
 
+fn configureScriptCache(ctx: *tool_runtime.opaques.JSContextRef) void {
+    if (comptime !build_options.use_zig_js) return;
+    if (std.c.getenv("HOME_DISABLE_SCRIPT_CACHE")) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0 and !std.mem.eql(u8, s, "0")) return;
+    }
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir_z: ?[:0]const u8 = blk: {
+        if (std.c.getenv("XDG_CACHE_HOME")) |xdg| {
+            const s = std.mem.span(xdg);
+            if (s.len > 0) {
+                if (std.fmt.bufPrint(dir_buf[0 .. dir_buf.len - 1], "{s}/home-js-ast", .{s})) |p| {
+                    dir_buf[p.len] = 0;
+                    break :blk dir_buf[0..p.len :0];
+                } else |_| {}
+            }
+        }
+        if (std.c.getenv("HOME")) |home_env| {
+            const s = std.mem.span(home_env);
+            if (s.len > 0) {
+                if (std.fmt.bufPrint(dir_buf[0 .. dir_buf.len - 1], "{s}/.cache/home-js-ast", .{s})) |p| {
+                    dir_buf[p.len] = 0;
+                    break :blk dir_buf[0..p.len :0];
+                } else |_| {}
+            }
+        }
+        break :blk null;
+    };
+    if (cache_dir_z) |dir| {
+        _ = tool_runtime.extern_fns.ZJSContextSetScriptCacheDirectory(ctx, dir.ptr);
+    }
+}
+
 fn runSource(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -379,10 +412,25 @@ fn runSource(
     conditions: []const []const u8,
     test_mode: bool,
 ) !u8 {
+    return runSourceImpl(allocator, source, source_url, argv, print_result, module_completion, conditions, test_mode, false);
+}
+
+fn runSourceImpl(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    source_url: []const u8,
+    argv: []const []const u8,
+    print_result: bool,
+    module_completion: bool,
+    conditions: []const []const u8,
+    test_mode: bool,
+    is_app: bool,
+) !u8 {
     var engine = try tool_runtime.Engine.init(allocator);
     defer engine.deinit();
 
     const ctx = engine.currentContext();
+    configureScriptCache(ctx);
     const global = engine.currentGlobalObject();
     var timers = try tool_runtime.timers.Loop.init(allocator, ctx);
     defer timers.deinit();
@@ -422,7 +470,11 @@ fn runSource(
         const enable_test = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "globalThis.__home_tool_test_mode = true;", "home:tool-test-mode", 1);
         enable_test.deinit(allocator);
     }
-    tool_runtime.builtins.install(allocator, ctx);
+    if (is_app) {
+        tool_runtime.builtins.installForApp(allocator, ctx);
+    } else {
+        tool_runtime.builtins.install(allocator, ctx);
+    }
     var app_host: ?tool_runtime.app_host.Host = if (test_mode) tool_runtime.app_host.Host.init(allocator, ctx) else null;
     defer if (app_host) |*h| h.deinit();
     if (app_host) |*h| {

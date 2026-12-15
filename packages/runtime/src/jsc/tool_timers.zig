@@ -225,10 +225,18 @@ pub const Loop = struct {
     }
 
     pub fn checkpoint(self: *Loop, handler: *types.JSValue) !?[]u8 {
+        if (comptime options.use_zig_js) {
+            // Fast microtask checkpoint: avoid JSString allocation and avoid
+            // passing a source_url that would retain a debug-script entry in
+            // the zig-js arena on every event-loop tick.
+            var exception: ?*types.JSValue = null;
+            _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &exception);
+            if (exception) |thrown| return try evaluate.valueToUtf8(self.allocator, self.ctx, thrown);
+            return rejections.checkpoint(self.allocator, self.ctx, handler);
+        }
         const jobs = try evaluate.evaluateUtf8Detailed(self.allocator, self.ctx, "", "home:timer-checkpoint", 1);
         defer jobs.deinit(self.allocator);
         if (jobs.exception) |thrown| return try evaluate.valueToUtf8(self.allocator, self.ctx, thrown);
-        if (comptime options.use_zig_js) return rejections.checkpoint(self.allocator, self.ctx, handler);
         return null;
     }
 

@@ -63,9 +63,6 @@ pub fn evaluateUtf8(
 ) !?*JSValue {
     if (!js_c_api_enabled) return error.JSCDisabled;
 
-    const script = try createUtf8String(allocator, source);
-    defer extern_fns.JSStringRelease(script);
-
     var source_url_string: ?*opaques.JSString = null;
     if (source_url) |url| {
         source_url_string = createUtf8String(allocator, url) catch |err| switch (err) {
@@ -74,6 +71,16 @@ pub fn evaluateUtf8(
         };
     }
     defer if (source_url_string) |url_string| extern_fns.JSStringRelease(url_string);
+
+    // On zig-js, evaluate UTF-8 directly without allocating a NUL-terminated copy
+    // and dual UTF-8/UTF-16 JSString for large builtin and application bundles.
+    if (comptime @hasDecl(build_options, "use_zig_js") and build_options.use_zig_js) {
+        const ptr: [*c]const u8 = if (source.len == 0) "" else source.ptr;
+        return extern_fns.ZJSEvaluateScriptUTF8(ctx, ptr, source.len, null, source_url_string, starting_line_number, exception);
+    }
+
+    const script = try createUtf8String(allocator, source);
+    defer extern_fns.JSStringRelease(script);
 
     return extern_fns.JSEvaluateScript(ctx, script, null, source_url_string, starting_line_number, exception);
 }

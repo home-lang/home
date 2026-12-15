@@ -70,7 +70,47 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   let pollTimer = null;
   let burstScheduled = false;
 
+  let pollEntries = [];
+  let pollCap = 16;
+  let pollFds = new Int32Array(pollCap);
+  let pollWantOut = new Uint8Array(pollCap);
+  let pollRevents = new Uint8Array(pollCap);
+
+  function ensurePollCapacity(n) {
+    if (n > pollCap) {
+      while (pollCap < n) pollCap *= 2;
+      pollFds = new Int32Array(pollCap);
+      pollWantOut = new Uint8Array(pollCap);
+      pollRevents = new Uint8Array(pollCap);
+    }
+  }
+
+  function syncHostFds() {
+    if (typeof native.syncHostPoll !== 'function') return;
+    const n = registry.size;
+    if (n === 0) {
+      native.syncHostPoll(pollFds, pollWantOut, 0);
+      return;
+    }
+    ensurePollCapacity(n);
+    let idx = 0;
+    for (const entry of registry.values()) {
+      pollFds[idx] = entry.fd;
+      pollWantOut[idx] = entry.wantOut() ? 1 : 0;
+      idx++;
+    }
+    native.syncHostPoll(pollFds, pollWantOut, n);
+  }
+
   function syncTimerRef() {
+    if (globalThis.__home_tool_net_host_integrated) {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      syncHostFds();
+      return;
+    }
     if (registry.size === 0) {
       if (pollTimer !== null) {
         clearInterval(pollTimer);
@@ -106,6 +146,10 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   }
 
   function scheduleBurst() {
+    if (globalThis.__home_tool_net_host_integrated) {
+      syncHostFds();
+      return;
+    }
     if (burstScheduled || registry.size === 0) return;
     burstScheduled = true;
     const t = setTimeout(() => {
@@ -115,35 +159,67 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     if (typeof t.unref === 'function') t.unref();
   }
 
-  function pumpOnce() {
+  function pumpOnceInternal(maxIters) {
     if (registry.size === 0) {
       syncTimerRef();
-      return;
+      return 0;
     }
-    const entries = Array.from(registry.values());
-    const n = entries.length;
-    const fds = new Int32Array(n);
-    const wantOut = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-      fds[i] = entries[i].fd;
-      wantOut[i] = entries[i].wantOut() ? 1 : 0;
-    }
-    const revents = native.poll(fds, wantOut, 0);
-    if (!revents) return;
-    let didWork = false;
-    for (let i = 0; i < n; i++) {
-      const mask = revents[i];
-      if (mask !== 0 && registry.has(entries[i].fd)) {
-        didWork = true;
-        try {
-          entries[i].onPoll(mask);
-        } catch (err) {
-          queueMicrotask(() => { throw err; });
+    let anyWork = false;
+    for (let iter = 0; iter < maxIters; iter++) {
+      const n = registry.size;
+      if (n === 0) {
+        syncTimerRef();
+        return anyWork ? 2 : 0;
+      }
+      ensurePollCapacity(n);
+      pollEntries.length = n;
+      let idx = 0;
+      for (const entry of registry.values()) {
+        pollEntries[idx] = entry;
+        pollFds[idx] = entry.fd;
+        pollWantOut[idx] = entry.wantOut() ? 1 : 0;
+        idx++;
+      }
+      const revents = native.poll(pollFds, pollWantOut, 0, pollRevents, n);
+      if (!revents) break;
+      let didWork = false;
+      for (let i = 0; i < n; i++) {
+        const mask = revents[i];
+        if (mask !== 0) {
+          const entry = pollEntries[i];
+          if (registry.has(entry.fd)) {
+            didWork = true;
+            anyWork = true;
+            try {
+              entry.onPoll(mask);
+            } catch (err) {
+              queueMicrotask(() => { throw err; });
+            }
+          }
         }
       }
+      if (!didWork) break;
     }
-    if (didWork && registry.size > 0) scheduleBurst();
+    let anyRefd = false;
+    for (const entry of registry.values()) {
+      if (entry.refd) { anyRefd = true; break; }
+    }
+    if (globalThis.__home_tool_net_host_integrated) {
+      syncHostFds();
+    } else if (anyWork && registry.size > 0) {
+      scheduleBurst();
+    }
+    return (anyRefd ? 1 : 0) | (anyWork ? 2 : 0);
   }
+
+  function pumpOnce() {
+    pumpOnceInternal(4);
+  }
+
+  globalThis.__home_tool_net_pump = function () {
+    return pumpOnceInternal(8);
+  };
+  globalThis.__home_tool_net_sync_host_mode = syncTimerRef;
 
   // ---- node:net ----
   let defaultAutoSelectFamily = true;
@@ -562,10 +638,44 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return false;
       }
       const buf = toBytes(chunk, encoding);
+      // Fast path: write directly when socket is connected and queue is empty
+      // (avoids queue allocation, array shift, and redundant host poll sync).
+      if (this._writeQueue.length === 0 && !this.connecting && this._fd >= 0) {
+        const len = buf.byteLength;
+        if (len === 0) {
+          if (typeof cb === 'function') cb(null);
+          return true;
+        }
+        const n = native.write(this._fd, buf, 0, len);
+        if (n === len) {
+          this.bytesWritten += n;
+          if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+          if (typeof cb === 'function') cb(null);
+          return true;
+        }
+        if (typeof n === 'number' && n < 0) {
+          const err = makeSysError(n, 'write');
+          if (typeof cb === 'function') cb(err);
+          this.destroy(err);
+          return false;
+        }
+        if (typeof n === 'number' && n > 0) {
+          this.bytesWritten += n;
+          if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+          this._writeQueue.push({ buf, cb });
+          this._writeOffset = n;
+          scheduleBurst();
+          return false;
+        }
+        // EAGAIN (n === null) -> fall through to queue
+        this._writeQueue.push({ buf, cb });
+        scheduleBurst();
+        return false;
+      }
       this._writeQueue.push({ buf, cb });
       if (!this.connecting && this._fd >= 0) {
         this._flushWrites();
-        scheduleBurst();
+        if (this._writeQueue.length > 0) scheduleBurst();
       }
       return this._writeQueue.length === 0;
     }
