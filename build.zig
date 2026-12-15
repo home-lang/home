@@ -2666,6 +2666,13 @@ pub fn build(b: *std.Build) void {
         .root_module = ts_aot_bridge_mod,
     });
 
+    // Serialize heavy static archive compilations so bounded-memory builds
+    // never spike by compiling multiple large Zig/LLVM graphs concurrently (#855).
+    if (tool_runner_lib_opt) |tr_lib| {
+        tsc_cli_lib.step.dependOn(&tr_lib.step);
+    }
+    ts_aot_lib.step.dependOn(&tsc_cli_lib.step);
+
     // Add package imports to the main unified `home` executable (hoisted above)
     exe.root_module.addImport("lexer", lexer_pkg);
     exe.root_module.addImport("ast", ast_pkg);

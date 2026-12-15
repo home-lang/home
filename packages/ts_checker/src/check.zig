@@ -4790,10 +4790,26 @@ const KeyofInferenceContext = struct {
     candidates: *std.ArrayListUnmanaged(KeyofInferenceCandidate),
 };
 
+const SourceConstInitEntry = struct {
+    first_string_lit: ?hir_mod.StringId = null,
+    any_direct_symbol: bool = false,
+    first_symbol_like: ?bool = null,
+};
+
 const InferencePairKey = struct {
     param: TypeId,
     arg: TypeId,
     subs_ptr: usize,
+};
+
+const InferenceStackPairKey = struct {
+    param: TypeId,
+    arg: TypeId,
+};
+
+const InferenceOriginPairKey = struct {
+    param_origin: TypeId,
+    arg_origin: TypeId,
 };
 
 pub const Checker = struct {
@@ -5970,6 +5986,13 @@ pub const Checker = struct {
     /// recursive schema signatures) from revisiting the same `(param, arg)`
     /// pair exponentially or diverging (#921).
     active_inference_pairs: std.AutoHashMapUnmanaged(InferencePairKey, void) = .empty,
+    /// Pairs currently on the active `inferFromPair` call stack, independent of
+    /// temporary `subs` maps created by generic callback/overload scopes (#921).
+    active_inference_stack: std.AutoHashMapUnmanaged(InferenceStackPairKey, void) = .empty,
+    /// Count of active generic-instantiation expansions per `(param_origin, arg_origin)`
+    /// on the current inference stack. Terminates freshly-interned expanding
+    /// recursive generic instantiations while preserving nested structural inference (#921).
+    active_inference_origin_expansions: std.AutoHashMapUnmanaged(InferenceOriginPairKey, u8) = .empty,
     inference_depth: u16 = 0,
     /// The enclosing call owns these low-priority candidates. Recursive
     /// inference reaches nested arrays and object members, while this scope
@@ -6378,6 +6401,13 @@ pub const Checker = struct {
     conditional_type_pending: std.ArrayListUnmanaged(TypeId) = .empty,
     conditional_type_visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
     program_exported_values: []const ProgramExportedValue = &.{},
+    program_exported_values_by_path: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
+    program_exported_values_indexed: bool = false,
+    program_exported_classes_by_path: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
+    program_exported_classes_indexed: bool = false,
+    source_const_init_index: std.StringHashMapUnmanaged(SourceConstInitEntry) = .empty,
+    source_const_init_indexed_ptr: ?[*]const u8 = null,
+    source_const_init_indexed_len: usize = 0,
     program_has_ambient_const_enum_routes: bool = false,
     program_exported_types: []const ProgramExportedType = &.{},
     program_global_type_declarations: []const ProgramGlobalTypeDeclaration = &.{},
@@ -7117,15 +7147,63 @@ pub const Checker = struct {
         self.module_interface_augmentations = augmentations;
     }
 
+    fn clearProgramExportedClassesIndex(self: *Checker) void {
+        var it = self.program_exported_classes_by_path.valueIterator();
+        while (it.next()) |list| list.deinit(self.gpa);
+        self.program_exported_classes_by_path.clearRetainingCapacity();
+        self.program_exported_classes_indexed = false;
+    }
+
+    fn clearProgramExportedValuesIndex(self: *Checker) void {
+        var it = self.program_exported_values_by_path.valueIterator();
+        while (it.next()) |list| list.deinit(self.gpa);
+        self.program_exported_values_by_path.clearRetainingCapacity();
+        self.program_exported_values_indexed = false;
+    }
+
+    fn ensureProgramExportedValuesIndex(self: *Checker) CheckError!void {
+        if (self.program_exported_values_indexed) return;
+        for (self.program_exported_values, 0..) |value, idx| {
+            const entry = try self.program_exported_values_by_path.getOrPut(self.gpa, value.target_path);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(self.gpa, @intCast(idx));
+        }
+        self.program_exported_values_indexed = true;
+    }
+
+    fn ensureProgramExportedClassesIndex(self: *Checker) CheckError!void {
+        if (self.program_exported_classes_indexed) return;
+        for (self.program_exported_classes, 0..) |class, idx| {
+            const entry = try self.program_exported_classes_by_path.getOrPut(self.gpa, class.target_path);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(self.gpa, @intCast(idx));
+        }
+        self.program_exported_classes_indexed = true;
+    }
+
+    fn programExportedValueIndicesForPath(self: *Checker, path: []const u8) CheckError![]const u32 {
+        try self.ensureProgramExportedValuesIndex();
+        if (self.program_exported_values_by_path.get(path)) |list| return list.items;
+        return &.{};
+    }
+
+    fn programExportedClassIndicesForPath(self: *Checker, path: []const u8) CheckError![]const u32 {
+        try self.ensureProgramExportedClassesIndex();
+        if (self.program_exported_classes_by_path.get(path)) |list| return list.items;
+        return &.{};
+    }
+
     pub fn setProgramExportedClasses(self: *Checker, classes: []const ProgramExportedClass) void {
         self.clearProgramGenericInstances();
         self.program_schema_support.clearRetainingCapacity();
         self.program_module_namespace_types.clearRetainingCapacity();
+        self.clearProgramExportedClassesIndex();
         self.program_exported_classes = classes;
     }
 
     pub fn setProgramExportedValues(self: *Checker, values: []const ProgramExportedValue) void {
         self.program_module_namespace_types.clearRetainingCapacity();
+        self.clearProgramExportedValuesIndex();
         self.program_exported_values = values;
         self.program_has_ambient_const_enum_routes = false;
         for (values) |value| {
@@ -7292,6 +7370,13 @@ pub const Checker = struct {
         self.symbolic_tuple_layouts.deinit(self.gpa);
         self.infer_type_parameters.deinit(self.gpa);
         self.active_inference_pairs.deinit(self.gpa);
+        self.active_inference_stack.deinit(self.gpa);
+        self.active_inference_origin_expansions.deinit(self.gpa);
+        self.clearProgramExportedValuesIndex();
+        self.program_exported_values_by_path.deinit(self.gpa);
+        self.clearProgramExportedClassesIndex();
+        self.program_exported_classes_by_path.deinit(self.gpa);
+        self.source_const_init_index.deinit(self.gpa);
         self.class_instance_types.deinit(self.gpa);
         self.synthetic_program_class_origins.deinit(self.gpa);
         self.module_augmentation_callback_signatures.deinit(self.gpa);
@@ -48641,27 +48726,56 @@ pub const Checker = struct {
         return null;
     }
 
-    fn sourceConstStringMemberName(self: *Checker, name: []const u8) CheckError!?hir_mod.StringId {
-        const src = self.source orelse return null;
+    fn ensureSourceConstInitIndex(self: *Checker) CheckError!void {
+        const src = self.source orelse {
+            self.source_const_init_index.clearRetainingCapacity();
+            self.source_const_init_indexed_ptr = null;
+            self.source_const_init_indexed_len = 0;
+            return;
+        };
+        if (self.source_const_init_indexed_ptr == src.ptr and self.source_const_init_indexed_len == src.len) return;
+        self.source_const_init_index.clearRetainingCapacity();
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "const")) |const_pos| {
             search_start = const_pos + "const".len;
             if (const_pos > 0 and isJsDocIdentChar(src[const_pos - 1])) continue;
             if (search_start < src.len and isJsDocIdentChar(src[search_start])) continue;
             const after_const = std.mem.trim(u8, src[search_start..], " \t\r\n");
-            if (!std.mem.startsWith(u8, after_const, name)) continue;
-            if (after_const.len > name.len and isJsDocIdentChar(after_const[name.len])) continue;
-            const line_end = std.mem.indexOfScalar(u8, after_const, '\n') orelse after_const.len;
-            const line = after_const[0..line_end];
-            const eq_pos = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-            const rhs = std.mem.trim(u8, line[eq_pos + 1 ..], " \t\r;");
-            if (rhs.len < 2) continue;
-            const quote = rhs[0];
-            if (quote != '"' and quote != '\'') continue;
-            const close = std.mem.indexOfScalarPos(u8, rhs, 1, quote) orelse continue;
-            return self.string_interner.intern(rhs[1..close]) catch return error.OutOfMemory;
+            var name_end: usize = 0;
+            while (name_end < after_const.len and isJsDocIdentChar(after_const[name_end])) : (name_end += 1) {}
+            if (name_end == 0) continue;
+            const ident_name = after_const[0..name_end];
+            const entry = try self.source_const_init_index.getOrPut(self.gpa, ident_name);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+
+            const after_name = std.mem.trim(u8, after_const[name_end..], " \t\r\n");
+            const is_direct_sym = std.mem.startsWith(u8, after_name, "= Symbol(");
+            const is_sym_like = is_direct_sym or std.mem.startsWith(u8, after_name, "= Symbol.");
+            if (is_direct_sym) entry.value_ptr.any_direct_symbol = true;
+            if (entry.value_ptr.first_symbol_like == null) entry.value_ptr.first_symbol_like = is_sym_like;
+
+            if (entry.value_ptr.first_string_lit == null) {
+                const line_end = std.mem.indexOfScalar(u8, after_const, '\n') orelse after_const.len;
+                const line = after_const[0..line_end];
+                if (std.mem.indexOfScalar(u8, line, '=')) |eq_pos| {
+                    const rhs = std.mem.trim(u8, line[eq_pos + 1 ..], " \t\r;");
+                    if (rhs.len >= 2 and (rhs[0] == '"' or rhs[0] == '\'')) {
+                        if (std.mem.indexOfScalarPos(u8, rhs, 1, rhs[0])) |close| {
+                            entry.value_ptr.first_string_lit = self.string_interner.intern(rhs[1..close]) catch return error.OutOfMemory;
+                        }
+                    }
+                }
+            }
         }
-        return null;
+        self.source_const_init_indexed_ptr = src.ptr;
+        self.source_const_init_indexed_len = src.len;
+    }
+
+    fn sourceConstStringMemberName(self: *Checker, name: []const u8) CheckError!?hir_mod.StringId {
+        if (self.source == null) return null;
+        try self.ensureSourceConstInitIndex();
+        const entry = self.source_const_init_index.get(name) orelse return null;
+        return entry.first_string_lit;
     }
 
     fn sourceEnumStringMemberName(
@@ -55073,36 +55187,17 @@ pub const Checker = struct {
     }
 
     fn sourceHasDirectConstSymbolInit(self: *Checker, name: []const u8) bool {
-        const src = self.source orelse return false;
-        var search_start: usize = 0;
-        while (std.mem.indexOfPos(u8, src, search_start, "const")) |const_pos| {
-            search_start = const_pos + "const".len;
-            if (const_pos > 0 and isJsDocIdentChar(src[const_pos - 1])) continue;
-            if (search_start < src.len and isJsDocIdentChar(src[search_start])) continue;
-            const after_const = std.mem.trim(u8, src[search_start..], " \t\r\n");
-            if (!std.mem.startsWith(u8, after_const, name)) continue;
-            if (after_const.len > name.len and isJsDocIdentChar(after_const[name.len])) continue;
-            const after_name = std.mem.trim(u8, after_const[name.len..], " \t\r\n");
-            if (std.mem.startsWith(u8, after_name, "= Symbol(")) return true;
-        }
-        return false;
+        if (self.source == null) return false;
+        self.ensureSourceConstInitIndex() catch return false;
+        const entry = self.source_const_init_index.get(name) orelse return false;
+        return entry.any_direct_symbol;
     }
 
     fn sourceHasConstSymbolLikeInit(self: *Checker, name: []const u8) bool {
-        const src = self.source orelse return false;
-        var search_start: usize = 0;
-        while (std.mem.indexOfPos(u8, src, search_start, "const")) |const_pos| {
-            search_start = const_pos + "const".len;
-            if (const_pos > 0 and isJsDocIdentChar(src[const_pos - 1])) continue;
-            if (search_start < src.len and isJsDocIdentChar(src[search_start])) continue;
-            const after_const = std.mem.trim(u8, src[search_start..], " \t\r\n");
-            if (!std.mem.startsWith(u8, after_const, name)) continue;
-            if (after_const.len > name.len and isJsDocIdentChar(after_const[name.len])) continue;
-            const after_name = std.mem.trim(u8, after_const[name.len..], " \t\r\n");
-            return std.mem.startsWith(u8, after_name, "= Symbol(") or
-                std.mem.startsWith(u8, after_name, "= Symbol.");
-        }
-        return false;
+        if (self.source == null) return false;
+        self.ensureSourceConstInitIndex() catch return false;
+        const entry = self.source_const_init_index.get(name) orelse return false;
+        return entry.first_symbol_like orelse false;
     }
 
     fn sourceCallReturnsTypeofSymbolLike(self: *Checker, call_text: []const u8) CheckError!bool {
@@ -119683,8 +119778,10 @@ pub const Checker = struct {
             const names = resolver.moduleExportNamesForPath(path, self.importer_path) orelse {
                 var known_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
                 defer known_members.deinit(self.gpa);
-                for (self.program_exported_classes) |class| {
-                    if (class.local_only or class.ambient_module_name.len != 0 or !std.mem.eql(u8, class.target_path, path)) continue;
+                const path_class_indices = try self.programExportedClassIndicesForPath(path);
+                for (path_class_indices) |cls_idx| {
+                    const class = self.program_exported_classes[cls_idx];
+                    if (class.local_only or class.ambient_module_name.len != 0) continue;
                     const name = class.exportedName();
                     const class_name = self.string_interner.intern(class.class_name) catch return error.OutOfMemory;
                     try self.appendOrReplaceObjectMember(&known_members, .{
@@ -119695,10 +119792,11 @@ pub const Checker = struct {
                         .is_method = false,
                     });
                 }
-                for (self.program_exported_values) |value| {
+                const path_value_indices = try self.programExportedValueIndicesForPath(path);
+                for (path_value_indices) |val_idx| {
+                    const value = self.program_exported_values[val_idx];
                     if (value.ambient_module_name.len != 0) continue;
                     if (value.namespace_path.len != 0) continue;
-                    if (!std.mem.eql(u8, value.target_path, path)) continue;
                     try self.appendOrReplaceObjectMember(&known_members, .{
                         .name = self.string_interner.intern(value.export_name) catch return error.OutOfMemory,
                         .type = (try self.programExportedValueType(value)) orelse types.Primitive.any,
@@ -119744,18 +119842,22 @@ pub const Checker = struct {
                 } else if (try self.programNamespaceValueType(path, name)) |namespace_type| {
                     member_type = namespace_type;
                 } else {
-                    for (self.program_exported_classes) |class| {
+                    const path_class_indices = try self.programExportedClassIndicesForPath(path);
+                    for (path_class_indices) |cls_idx| {
+                        const class = self.program_exported_classes[cls_idx];
                         if (class.local_only) continue;
-                        if (class.ambient_module_name.len != 0 or !std.mem.eql(u8, class.target_path, path) or
+                        if (class.ambient_module_name.len != 0 or
                             !std.mem.eql(u8, class.exportedName(), name)) continue;
                         const class_name = self.string_interner.intern(class.class_name) catch return error.OutOfMemory;
                         member_type = try self.syntheticProgramClassStaticType(class, class_name, null, anchor);
                         break;
                     } else {
-                        for (self.program_exported_values) |value| {
+                        const path_value_indices = try self.programExportedValueIndicesForPath(path);
+                        for (path_value_indices) |val_idx| {
+                            const value = self.program_exported_values[val_idx];
                             if (value.ambient_module_name.len != 0) continue;
                             if (value.namespace_path.len != 0) continue;
-                            if (!std.mem.eql(u8, value.target_path, path) or !std.mem.eql(u8, value.export_name, name)) continue;
+                            if (!std.mem.eql(u8, value.export_name, name)) continue;
                             member_type = (try self.programExportedValueType(value)) orelse types.Primitive.any;
                             break;
                         }
@@ -119846,10 +119948,11 @@ pub const Checker = struct {
         // Materialize direct declarations before descendant namespaces. A
         // class and its namespace augmentation may arrive in either source
         // order; processing a child first would let the later class replace it.
-        for (self.program_exported_values) |value| {
+        const path_value_indices = try self.programExportedValueIndicesForPath(path);
+        for (path_value_indices) |val_idx| {
+            const value = self.program_exported_values[val_idx];
             if (!value.runtime_value) continue;
             if (!std.mem.eql(u8, value.ambient_module_name, ambient_module)) continue;
-            if (!std.mem.eql(u8, value.target_path, path)) continue;
             if (!std.mem.eql(u8, value.namespace_path, namespace_path)) continue;
             try self.appendOrReplaceObjectMember(&members, .{
                 .name = self.string_interner.intern(value.export_name) catch return error.OutOfMemory,
@@ -119859,10 +119962,10 @@ pub const Checker = struct {
                 .is_method = value.kind == .function,
             });
         }
-        for (self.program_exported_values) |value| {
+        for (path_value_indices) |val_idx| {
+            const value = self.program_exported_values[val_idx];
             if (!value.runtime_value) continue;
             if (!std.mem.eql(u8, value.ambient_module_name, ambient_module)) continue;
-            if (!std.mem.eql(u8, value.target_path, path)) continue;
             if (value.namespace_path.len <= namespace_path.len) continue;
             if (namespace_path.len != 0 and
                 (!std.mem.startsWith(u8, value.namespace_path, namespace_path) or
@@ -152481,7 +152584,7 @@ pub const Checker = struct {
     /// runs in target=esnext, which covers everything).
     fn sourceTargetExcludesLib(self: *Checker, required: []const u8) bool {
         const src = self.source orelse return false;
-        const target_pos = std.mem.indexOf(u8, src, "@target") orelse return false;
+        const target_pos = self.sourceMarkerPosition("@target") orelse return false;
         const line_end = std.mem.indexOfScalarPos(u8, src, target_pos, '\n') orelse src.len;
         var buf: [256]u8 = undefined;
         const raw_line = std.mem.trim(u8, src[target_pos..line_end], " \t\r");
@@ -175063,10 +175166,16 @@ pub const Checker = struct {
             return;
         }
         const is_root = self.inference_depth == 0;
-        defer if (is_root) self.active_inference_pairs.clearRetainingCapacity();
+        defer if (is_root) {
+            self.active_inference_pairs.clearRetainingCapacity();
+            self.active_inference_stack.clearRetainingCapacity();
+            self.active_inference_origin_expansions.clearRetainingCapacity();
+        };
         const is_compound = !self.interner.isDirectTypeParameter(param_t);
+        const stack_key: InferenceStackPairKey = .{ .param = param_t, .arg = arg_t };
         if (is_compound) {
             if (self.inference_depth >= 24) return;
+            if (self.active_inference_stack.contains(stack_key)) return;
             const pair_key: InferencePairKey = .{
                 .param = param_t,
                 .arg = arg_t,
@@ -175074,9 +175183,11 @@ pub const Checker = struct {
             };
             const pair_entry = try self.active_inference_pairs.getOrPut(self.gpa, pair_key);
             if (pair_entry.found_existing) return;
+            try self.active_inference_stack.put(self.gpa, stack_key, {});
             self.inference_depth += 1;
         }
         defer if (is_compound) {
+            _ = self.active_inference_stack.remove(stack_key);
             self.inference_depth -= 1;
         };
         if (try self.inferFromSameGenericInstantiation(param_t, arg_t, subs)) return;
@@ -175084,6 +175195,33 @@ pub const Checker = struct {
         // eagerly flattening nested fields. Inference must inspect the
         // instantiated body when it cannot match the same origin directly.
         if (p_flags.is_instantiation or a_flags.is_instantiation) {
+            const p_origin: TypeId = if (p_flags.is_instantiation and !p_flags.is_union and !p_flags.is_intersection and
+                p_payload < pool.instantiation_payloads.items.len)
+                pool.instantiation_payloads.items[p_payload].origin
+            else
+                types.Primitive.none;
+            const a_payload_idx = pool.payloadOf(arg_t);
+            const a_origin: TypeId = if (a_flags.is_instantiation and !a_flags.is_union and !a_flags.is_intersection and
+                a_payload_idx < pool.instantiation_payloads.items.len)
+                pool.instantiation_payloads.items[a_payload_idx].origin
+            else
+                types.Primitive.none;
+            const has_origin_key = p_origin != types.Primitive.none or a_origin != types.Primitive.none;
+            const origin_key: InferenceOriginPairKey = .{ .param_origin = p_origin, .arg_origin = a_origin };
+            if (has_origin_key) {
+                const prev_count = self.active_inference_origin_expansions.get(origin_key) orelse 0;
+                if (prev_count >= 2) return;
+                try self.active_inference_origin_expansions.put(self.gpa, origin_key, prev_count + 1);
+            }
+            defer if (has_origin_key) {
+                if (self.active_inference_origin_expansions.getPtr(origin_key)) |cnt| {
+                    if (cnt.* <= 1) {
+                        _ = self.active_inference_origin_expansions.remove(origin_key);
+                    } else {
+                        cnt.* -= 1;
+                    }
+                }
+            };
             const parameter = try self.resolveGenericType(param_t);
             const argument = try self.resolveGenericType(arg_t);
             if (parameter != param_t or argument != arg_t)
@@ -175486,6 +175624,32 @@ pub const Checker = struct {
         arg_t: TypeId,
         subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!bool {
+        const pool = &self.interner.pool;
+        if (param_t < pool.typeCount() and arg_t < pool.typeCount()) {
+            const p_flags = pool.flagsOf(param_t);
+            const a_flags = pool.flagsOf(arg_t);
+            if (p_flags.is_instantiation and !p_flags.is_union and !p_flags.is_intersection and
+                a_flags.is_instantiation and !a_flags.is_union and !a_flags.is_intersection)
+            {
+                const p_idx = pool.payloadOf(param_t);
+                const a_idx = pool.payloadOf(arg_t);
+                if (p_idx < pool.instantiation_payloads.items.len and a_idx < pool.instantiation_payloads.items.len) {
+                    const p_inst = pool.instantiation_payloads.items[p_idx];
+                    const a_inst = pool.instantiation_payloads.items[a_idx];
+                    if (p_inst.origin == a_inst.origin and p_inst.args_len > 0 and p_inst.args_len == a_inst.args_len) {
+                        const param_args = try self.gpa.dupe(TypeId, pool.type_arg_pool.items[p_inst.args_start..][0..p_inst.args_len]);
+                        defer self.gpa.free(param_args);
+                        const arg_args = try self.gpa.dupe(TypeId, pool.type_arg_pool.items[a_inst.args_start..][0..a_inst.args_len]);
+                        defer self.gpa.free(arg_args);
+                        for (param_args, arg_args) |param_arg, arg_arg| {
+                            if (!self.containsFreeTypeParameter(param_arg)) continue;
+                            try self.inferFromPair(param_arg, arg_arg, subs);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
         const param_args = self.alias_type_args.get(param_t) orelse return false;
         const arg_args = self.alias_type_args.get(arg_t) orelse return false;
         if (param_args.len == 0 or param_args.len != arg_args.len) return false;
