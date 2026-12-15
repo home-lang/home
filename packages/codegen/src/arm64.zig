@@ -66,27 +66,38 @@ pub const Assembler = struct {
         const imm_u64: u64 = @bitCast(imm);
         const rd = @intFromEnum(dest);
 
+        // Negative immediates with high 1-bits: use MOVN (64-bit: 0x92800000) so
+        // values like -1..-65536 emit 1 instruction instead of 4 (MOVZ + 3x MOVK).
+        if (imm < 0) {
+            const inv = ~imm_u64;
+            if (inv <= 0xFFFF) {
+                const movn = 0x92800000 | (@as(u32, @intCast(inv)) << 5) | rd;
+                try self.emitU32(movn);
+                return;
+            }
+            // Emit MOVN for low chunk and MOVK only for chunks != 0xFFFF.
+            const movn = 0x92800000 | (@as(u32, @intCast(inv & 0xFFFF)) << 5) | rd;
+            try self.emitU32(movn);
+            const h1: u16 = @truncate(imm_u64 >> 16);
+            if (h1 != 0xFFFF) try self.emitU32(0xF2A00000 | (@as(u32, h1) << 5) | rd);
+            const h2: u16 = @truncate(imm_u64 >> 32);
+            if (h2 != 0xFFFF) try self.emitU32(0xF2C00000 | (@as(u32, h2) << 5) | rd);
+            const h3: u16 = @truncate(imm_u64 >> 48);
+            if (h3 != 0xFFFF) try self.emitU32(0xF2E00000 | (@as(u32, h3) << 5) | rd);
+            return;
+        }
+
         // MOVZ - Move with zero (lower 16 bits)
         const movz = 0xD2800000 | (@as(u32, @intCast(imm_u64 & 0xFFFF)) << 5) | rd;
         try self.emitU32(movz);
 
-        // MOVK - Move with keep (bits 16-31)
-        if ((imm_u64 >> 16) != 0) {
-            const movk1 = 0xF2A00000 | (@as(u32, @intCast((imm_u64 >> 16) & 0xFFFF)) << 5) | rd;
-            try self.emitU32(movk1);
-        }
-
-        // MOVK (bits 32-47)
-        if ((imm_u64 >> 32) != 0) {
-            const movk2 = 0xF2C00000 | (@as(u32, @intCast((imm_u64 >> 32) & 0xFFFF)) << 5) | rd;
-            try self.emitU32(movk2);
-        }
-
-        // MOVK (bits 48-63)
-        if ((imm_u64 >> 48) != 0) {
-            const movk3 = 0xF2E00000 | (@as(u32, @intCast((imm_u64 >> 48) & 0xFFFF)) << 5) | rd;
-            try self.emitU32(movk3);
-        }
+        // MOVK only for non-zero 16-bit chunks
+        const h1: u16 = @truncate(imm_u64 >> 16);
+        if (h1 != 0) try self.emitU32(0xF2A00000 | (@as(u32, h1) << 5) | rd);
+        const h2: u16 = @truncate(imm_u64 >> 32);
+        if (h2 != 0) try self.emitU32(0xF2C00000 | (@as(u32, h2) << 5) | rd);
+        const h3: u16 = @truncate(imm_u64 >> 48);
+        if (h3 != 0) try self.emitU32(0xF2E00000 | (@as(u32, h3) << 5) | rd);
     }
 
     /// MOV (register) - Move register to register

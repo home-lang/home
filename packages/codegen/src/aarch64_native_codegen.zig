@@ -182,6 +182,15 @@ pub const Aarch64NativeCodegen = struct {
     /// any payload-bearing variant occupy 2 slots (tag at +0, payload at
     /// +8). Cleared between functions.
     local_enum_types: std.StringHashMap([]const u8),
+    /// Pre-planned callee-saved register assignment (`x19..x28`) for scalar
+    /// params/locals in the current function. Populated before prologue so we
+    /// know exactly which callee-saved registers to save/restore.
+    reg_plan: std.StringHashMap(arm64.Assembler.Register),
+    /// Active promoted scalar locals (populated as params / `let` decls emit
+    /// so use-before-declaration still errors). Cleared between functions.
+    local_regs: std.StringHashMap(arm64.Assembler.Register),
+    /// Number of callee-saved registers (`x19..`) used by the current function.
+    saved_callee_count: u8 = 0,
     /// Next free slot offset (bytes from SP) for the local being allocated.
     /// Reset in generateFnDecl.
     next_slot: u32 = 0,
@@ -248,6 +257,9 @@ pub const Aarch64NativeCodegen = struct {
             .local_struct_types = std.StringHashMap([]const u8).init(allocator),
             .local_array_lens = std.StringHashMap(u32).init(allocator),
             .local_enum_types = std.StringHashMap([]const u8).init(allocator),
+            .reg_plan = std.StringHashMap(arm64.Assembler.Register).init(allocator),
+            .local_regs = std.StringHashMap(arm64.Assembler.Register).init(allocator),
+            .saved_callee_count = 0,
             .pending_calls = std.ArrayList(PendingCall).empty,
             .strings = std.ArrayList(StringLit).empty,
             .string_fixups = std.ArrayList(StringFixup).empty,
@@ -303,6 +315,8 @@ pub const Aarch64NativeCodegen = struct {
         self.local_struct_types.deinit();
         self.local_array_lens.deinit();
         self.local_enum_types.deinit();
+        self.reg_plan.deinit();
+        self.local_regs.deinit();
         for (self.pending_calls.items) |call| self.allocator.free(call.callee);
         self.pending_calls.deinit(self.allocator);
         for (self.strings.items) |str| self.allocator.free(str.bytes);
@@ -748,16 +762,168 @@ pub const Aarch64NativeCodegen = struct {
             },
             .ExprStmt => |expr| {
                 try self.recordLine(exprLine(expr));
-                try self.generateExpr(expr);
+                if (expr.* == .AssignmentExpr) {
+                    try self.generateAssignmentOpts(expr.AssignmentExpr, false);
+                } else {
+                    try self.generateExpr(expr);
+                }
             },
             else => return error.NotImplemented,
         }
     }
 
-    fn emitBranchIfFalse(self: *Aarch64NativeCodegen, cond_expr: *ast.Expr) CodegenError!struct { pos: usize, cond: arm64.Assembler.Cond } {
+    const CALLEE_REGS = [_]arm64.Assembler.Register{
+        .x19, .x20, .x21, .x22, .x23, .x24, .x25, .x26, .x27, .x28,
+    };
+
+    fn exprMayAssign(expr: *const ast.Expr) bool {
+        return switch (expr.*) {
+            .AssignmentExpr => true,
+            .BinaryExpr => |b| exprMayAssign(b.left) or exprMayAssign(b.right),
+            .UnaryExpr => |u| exprMayAssign(u.operand),
+            .CallExpr => |c| blk: {
+                for (c.args) |a| if (exprMayAssign(a)) break :blk true;
+                break :blk false;
+            },
+            .IndexExpr => |ix| exprMayAssign(ix.array) or exprMayAssign(ix.index),
+            .MatchExpr => true,
+            else => false,
+        };
+    }
+
+    fn lookupLocalReg(self: *const Aarch64NativeCodegen, name: []const u8) ?arm64.Assembler.Register {
+        if (self.locals.contains(name)) return null;
+        return self.local_regs.get(name);
+    }
+
+    fn countDeclsInBlock(block: *const ast.BlockStmt, counts: *std.StringHashMap(u32)) !void {
+        for (block.statements) |stmt| {
+            switch (stmt) {
+                .LetDecl => |decl| {
+                    const gop = try counts.getOrPut(decl.name);
+                    gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+                },
+                .IfStmt => |if_stmt| {
+                    try countDeclsInBlock(if_stmt.then_block, counts);
+                    if (if_stmt.else_block) |eb| try countDeclsInBlock(eb, counts);
+                },
+                .WhileStmt => |while_stmt| {
+                    try countDeclsInBlock(while_stmt.body, counts);
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn isPromotableLetDecl(self: *Aarch64NativeCodegen, decl: *const ast.LetDecl) bool {
+        if (decl.is_static) return false;
+        const val = decl.value orelse return false;
+        if (val.* == .NullLiteral and val.NullLiteral.isUndefined()) return false;
+        if (val.* == .StructLiteral or val.* == .ArrayLiteral) return false;
+        if (decl.type_name) |tn| {
+            if (fixedArrayLength(tn) != null) return false;
+            if (self.struct_layouts.contains(tn)) return false;
+            if (self.enum_layouts.contains(tn)) return false;
+        }
+        if (matchEnumConstruction(val, &self.enum_layouts) != null) return false;
+        if (val.* == .CallExpr) {
+            if (isHeapAllocExpr(val)) return false;
+            const cn = switch (val.CallExpr.callee.*) {
+                .Identifier => |id| id.name,
+                else => null,
+            };
+            if (cn) |name| {
+                if (self.fn_decls.get(name)) |fdecl| {
+                    if (self.fnReturnsPayloadEnum(fdecl)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn planRegsInBlock(self: *Aarch64NativeCodegen, block: *const ast.BlockStmt, counts: *const std.StringHashMap(u32), next_reg: *u8) !void {
+        for (block.statements) |stmt| {
+            if (next_reg.* >= CALLEE_REGS.len) return;
+            switch (stmt) {
+                .LetDecl => |decl| {
+                    if ((counts.get(decl.name) orelse 0) == 1 and self.isPromotableLetDecl(decl)) {
+                        try self.reg_plan.put(decl.name, CALLEE_REGS[next_reg.*]);
+                        next_reg.* += 1;
+                    }
+                },
+                .IfStmt => |if_stmt| {
+                    try self.planRegsInBlock(if_stmt.then_block, counts, next_reg);
+                    if (if_stmt.else_block) |eb| try self.planRegsInBlock(eb, counts, next_reg);
+                },
+                .WhileStmt => |while_stmt| {
+                    try self.planRegsInBlock(while_stmt.body, counts, next_reg);
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn planFunctionRegs(self: *Aarch64NativeCodegen, func: *const ast.FnDecl) !void {
+        self.reg_plan.clearRetainingCapacity();
+        self.local_regs.clearRetainingCapacity();
+        self.saved_callee_count = 0;
+
+        var counts = std.StringHashMap(u32).init(self.allocator);
+        defer counts.deinit();
+
+        for (func.params) |param| {
+            const gop = try counts.getOrPut(param.name);
+            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+        }
+        try countDeclsInBlock(func.body, &counts);
+
+        var next_reg: u8 = 0;
+        for (func.params) |param| {
+            if (next_reg >= CALLEE_REGS.len) break;
+            if (self.paramSlotCount(param) != 1) continue;
+            if (self.enum_layouts.contains(param.type_name)) continue;
+            if (self.struct_layouts.contains(param.type_name)) continue;
+            if ((counts.get(param.name) orelse 0) == 1) {
+                try self.reg_plan.put(param.name, CALLEE_REGS[next_reg]);
+                next_reg += 1;
+            }
+        }
+        try self.planRegsInBlock(func.body, &counts, &next_reg);
+        self.saved_callee_count = next_reg;
+    }
+
+    fn emitCalleeRestoreAndEpilogue(self: *Aarch64NativeCodegen) CodegenError!void {
+        if (self.frame_size > 0) {
+            try self.assembler.addRegImm(.sp, .sp, @intCast(self.frame_size));
+        }
+        const pairs: u8 = (self.saved_callee_count + 1) / 2;
+        var p: u8 = pairs;
+        while (p > 0) {
+            p -= 1;
+            try self.assembler.ldpPostIndex(CALLEE_REGS[p * 2], CALLEE_REGS[p * 2 + 1], .sp, 16);
+        }
+        try self.assembler.functionEpilogue();
+    }
+
+    const CondBranch = struct { pos: usize, cond: arm64.Assembler.Cond };
+
+    fn emitCondBranch(
+        self: *Aarch64NativeCodegen,
+        cond_expr: *ast.Expr,
+        branch_on_true: bool,
+        target_pos: ?usize,
+    ) CodegenError!CondBranch {
         if (cond_expr.* == .BinaryExpr) {
             const bin = cond_expr.BinaryExpr;
-            const inv_cond: ?arm64.Assembler.Cond = switch (bin.op) {
+            const cond_opt: ?arm64.Assembler.Cond = if (branch_on_true) switch (bin.op) {
+                .Equal => .eq,
+                .NotEqual => .ne,
+                .Less => .lt,
+                .LessEq => .le,
+                .Greater => .gt,
+                .GreaterEq => .ge,
+                else => null,
+            } else switch (bin.op) {
                 .Equal => .ne,
                 .NotEqual => .eq,
                 .Less => .ge,
@@ -766,11 +932,37 @@ pub const Aarch64NativeCodegen = struct {
                 .GreaterEq => .lt,
                 else => null,
             };
-            if (inv_cond) |ic| {
-                // Fused compare-and-branch: skip cset + cmp #0 and avoid stack spills for leaf RHS.
-                if (tryExtractSmallImm12(bin.right)) |imm| {
+            if (cond_opt) |cc| {
+                // Direct register-resident LHS compare: zero loads, zero moves!
+                const lhs_reg: ?arm64.Assembler.Register = if (bin.left.* == .Identifier)
+                    self.lookupLocalReg(bin.left.Identifier.name)
+                else
+                    null;
+                if (lhs_reg) |lr| {
+                    if (tryExtractSmallImm12(bin.right)) |imm| {
+                        try self.assembler.cmpRegImm(lr, imm);
+                    } else if (bin.right.* == .Identifier and self.lookupLocalReg(bin.right.Identifier.name) != null) {
+                        try self.assembler.cmpRegReg(lr, self.lookupLocalReg(bin.right.Identifier.name).?);
+                    } else if (isLeafExpr(bin.right)) {
+                        try self.loadLeafIntoReg(bin.right, .x1);
+                        try self.assembler.cmpRegReg(lr, .x1);
+                    } else if (!exprMayAssign(bin.right)) {
+                        try self.generateExpr(bin.right);
+                        try self.assembler.cmpRegReg(lr, .x0);
+                    } else {
+                        try self.assembler.pushReg(lr);
+                        self.stack_delta += 16;
+                        try self.generateExpr(bin.right);
+                        try self.assembler.popReg(.x1);
+                        self.stack_delta -= 16;
+                        try self.assembler.cmpRegReg(.x1, .x0);
+                    }
+                } else if (tryExtractSmallImm12(bin.right)) |imm| {
                     try self.generateExpr(bin.left);
                     try self.assembler.cmpRegImm(.x0, imm);
+                } else if (bin.right.* == .Identifier and self.lookupLocalReg(bin.right.Identifier.name) != null) {
+                    try self.generateExpr(bin.left);
+                    try self.assembler.cmpRegReg(.x0, self.lookupLocalReg(bin.right.Identifier.name).?);
                 } else if (isLeafExpr(bin.right)) {
                     try self.generateExpr(bin.left);
                     try self.loadLeafIntoReg(bin.right, .x1);
@@ -785,27 +977,45 @@ pub const Aarch64NativeCodegen = struct {
                     try self.assembler.cmpRegReg(.x1, .x0);
                 }
                 const branch_pos = self.assembler.getPosition();
-                try self.assembler.bcond(ic, 0);
-                return .{ .pos = branch_pos, .cond = ic };
+                const off: i32 = if (target_pos) |tp|
+                    @as(i32, @intCast(tp)) - @as(i32, @intCast(branch_pos))
+                else
+                    0;
+                try self.assembler.bcond(cc, off);
+                return .{ .pos = branch_pos, .cond = cc };
             }
         }
-        try self.generateExpr(cond_expr);
-        try self.assembler.cmpRegImm(.x0, 0);
+        const cond_reg: arm64.Assembler.Register = if (cond_expr.* == .Identifier and self.lookupLocalReg(cond_expr.Identifier.name) != null)
+            self.lookupLocalReg(cond_expr.Identifier.name).?
+        else blk: {
+            try self.generateExpr(cond_expr);
+            break :blk .x0;
+        };
+        try self.assembler.cmpRegImm(cond_reg, 0);
+        const cc: arm64.Assembler.Cond = if (branch_on_true) .ne else .eq;
         const branch_pos = self.assembler.getPosition();
-        try self.assembler.bcond(.eq, 0);
-        return .{ .pos = branch_pos, .cond = .eq };
+        const off: i32 = if (target_pos) |tp|
+            @as(i32, @intCast(tp)) - @as(i32, @intCast(branch_pos))
+        else
+            0;
+        try self.assembler.bcond(cc, off);
+        return .{ .pos = branch_pos, .cond = cc };
+    }
+
+    fn emitBranchIfFalse(self: *Aarch64NativeCodegen, cond_expr: *ast.Expr) CodegenError!CondBranch {
+        return self.emitCondBranch(cond_expr, false, null);
     }
 
     fn generateWhileStmt(self: *Aarch64NativeCodegen, while_stmt: *ast.WhileStmt) CodegenError!void {
-        // Loop layout:
-        //   loop_top:    fused cmp + b.<inv> exit  (or eval cond -> cmp #0 -> b.eq exit)
-        //                <body>
+        // Bottom-tested loop layout (1 branch per iteration instead of 2):
+        //                b cond_check
+        //   body_top:    <body>
         //                <continue-expr>        ; only if present
-        //                b loop_top             ; backward, computed inline
-        //   exit:
-        const loop_top = self.assembler.getPosition();
+        //   cond_check:  fused cmp + b.<true> body_top
+        const entry_jump_pos = self.assembler.getPosition();
+        try self.assembler.b(0); // placeholder -> cond_check
 
-        const exit_br = try self.emitBranchIfFalse(while_stmt.condition);
+        const body_top = self.assembler.getPosition();
 
         const heap_mark = self.owned_heap_locals.items.len;
         for (while_stmt.body.statements) |stmt| {
@@ -816,18 +1026,20 @@ pub const Aarch64NativeCodegen = struct {
         self.owned_heap_locals.items.len = heap_mark;
 
         // Zig-style continue-expression: `while (cond) : (cexpr) { body }`
-        // runs `cexpr` after each iteration, immediately before the back-edge.
         if (while_stmt.continue_expr) |cexpr| {
-            try self.generateExpr(cexpr);
+            if (cexpr.* == .AssignmentExpr) {
+                try self.generateAssignmentOpts(cexpr.AssignmentExpr, false);
+            } else {
+                try self.generateExpr(cexpr);
+            }
         }
 
-        // Unconditional backward branch to the top of the loop.
-        const branch_pos = self.assembler.getPosition();
-        const back_offset: i32 = @as(i32, @intCast(loop_top)) - @as(i32, @intCast(branch_pos));
-        try self.assembler.b(back_offset);
+        // Patch entry jump to land right at the condition check.
+        const cond_pos = self.assembler.getPosition();
+        try self.assembler.patchB(entry_jump_pos, cond_pos);
 
-        // Patch the conditional exit to land just past the back-edge.
-        try self.assembler.patchBcond(exit_br.pos, exit_br.cond, self.assembler.getPosition());
+        // Emit condition and branch back to body_top while true.
+        _ = try self.emitCondBranch(while_stmt.condition, true, body_top);
     }
 
     fn generateIfStmt(self: *Aarch64NativeCodegen, if_stmt: *ast.IfStmt) CodegenError!void {
@@ -898,34 +1110,50 @@ pub const Aarch64NativeCodegen = struct {
         self.stack_delta = 0;
         self.next_slot = 0;
 
-        // Pre-pass: total slot count = parameter slots (scalars 1 each,
-        // payload-bearing-enum params 2 each) + slots required by every
-        // reachable `let` binding (1 for scalars, N for struct-typed,
-        // 2 for payload enums). Over-allocates when if/else branches are
-        // mutually exclusive; an optimal allocator can reuse slots later.
+        // Plan callee-saved register promotion (x19..x28) for up to 10 scalar
+        // params/locals before sizing the stack frame so pure-register functions
+        // avoid allocating stack slots altogether.
+        try self.planFunctionRegs(func);
+
+        // Pre-pass: total slot count = parameter slots + reachable `let` slots
+        // minus scalars promoted to callee-saved registers.
         const let_slot_count: u32 = countSlotsInBlock(func.body, &self.struct_layouts, &self.enum_layouts);
-        const raw_frame: u32 = (total_param_slots + let_slot_count) * 8;
+        const total_slots: u32 = total_param_slots + let_slot_count;
+        const promoted: u32 = self.saved_callee_count;
+        const stack_slots: u32 = if (total_slots > promoted) total_slots - promoted else 0;
+        const raw_frame: u32 = stack_slots * 8;
         self.frame_size = std.mem.alignForward(u32, raw_frame, 16);
         if (self.frame_size > 4095) return error.FrameTooLarge; // single ADD/SUB imm12
 
         // Record DWARF line entry for the function's declaration line at entry.
         try self.recordLine(func.node.loc.line);
 
-        // Prologue: save FP/LR (uniformly, even for `main` — keeps frame layout
-        // consistent and lets us use SP-relative locals directly).
+        // Prologue: save FP/LR, then any callee-saved x19..x28 pairs we use,
+        // then carve the local stack frame (if any).
         try self.assembler.functionPrologue();
+        const save_pairs: u8 = (self.saved_callee_count + 1) / 2;
+        var sp_i: u8 = 0;
+        while (sp_i < save_pairs) : (sp_i += 1) {
+            try self.assembler.stpPreIndex(CALLEE_REGS[sp_i * 2], CALLEE_REGS[sp_i * 2 + 1], .sp, -16);
+        }
         if (self.frame_size > 0) {
             try self.assembler.subRegImm(.sp, .sp, @intCast(self.frame_size));
         }
 
-        // Spill incoming argument registers into local slots so subsequent
-        // expression eval (which clobbers x0/x1) doesn't lose them. Scalar
-        // params occupy one slot; payload-bearing enum params occupy two
-        // (tag at +0, payload at +8) and consume two consecutive arg regs.
+        // Move promoted scalar params into their callee-saved registers, and
+        // spill remaining params into local stack slots.
         var reg_idx: u32 = 0;
         var slot_off: u32 = 0;
         for (func.params) |param| {
             const sc = self.paramSlotCount(param);
+            if (sc == 1) {
+                if (self.reg_plan.get(param.name)) |dest_reg| {
+                    try self.local_regs.put(param.name, dest_reg);
+                    try self.assembler.movRegReg(dest_reg, argRegister(reg_idx));
+                    reg_idx += 1;
+                    continue;
+                }
+            }
             try self.locals.put(param.name, slot_off);
             try self.assembler.strRegMem(argRegister(reg_idx), .sp, @intCast(slot_off));
             if (sc == 2) {
@@ -962,10 +1190,7 @@ pub const Aarch64NativeCodegen = struct {
             if (is_main) {
                 try self.assembler.movRegImm64(.x0, 0);
             }
-            if (self.frame_size > 0) {
-                try self.assembler.addRegImm(.sp, .sp, @intCast(self.frame_size));
-            }
-            try self.assembler.functionEpilogue();
+            try self.emitCalleeRestoreAndEpilogue();
         }
 
         const end_offset = self.assembler.getPosition();
@@ -1056,6 +1281,17 @@ pub const Aarch64NativeCodegen = struct {
         }
 
         // Scalar path.
+        if (self.reg_plan.get(decl.name)) |dest_reg| {
+            if (isLeafExpr(decl.value.?)) {
+                try self.loadLeafIntoReg(decl.value.?, dest_reg);
+            } else {
+                try self.generateExpr(decl.value.?);
+                try self.assembler.movRegReg(dest_reg, .x0);
+            }
+            try self.local_regs.put(decl.name, dest_reg);
+            return;
+        }
+
         try self.generateExpr(decl.value.?);
 
         const slot = self.next_slot;
@@ -1203,11 +1439,8 @@ pub const Aarch64NativeCodegen = struct {
             // x0 already holds the exit code; call OS exit (libSystem `_exit` on macOS).
             try self.emitOsExit();
         } else {
-            // Tear down locals frame, then standard epilogue.
-            if (self.frame_size > 0) {
-                try self.assembler.addRegImm(.sp, .sp, @intCast(self.frame_size));
-            }
-            try self.assembler.functionEpilogue();
+            // Tear down locals frame + callee-saved regs, then standard epilogue.
+            try self.emitCalleeRestoreAndEpilogue();
         }
     }
 
@@ -1253,9 +1486,14 @@ pub const Aarch64NativeCodegen = struct {
                 }
             },
             .Identifier => |ident| {
-                const base = self.locals.get(ident.name) orelse return error.UndefinedIdentifier;
-                const offset: u32 = base + self.stack_delta;
-                try self.assembler.ldrRegMem(.x0, .sp, @intCast(offset));
+                if (self.locals.get(ident.name)) |base| {
+                    const offset: u32 = base + self.stack_delta;
+                    try self.assembler.ldrRegMem(.x0, .sp, @intCast(offset));
+                } else if (self.local_regs.get(ident.name)) |reg| {
+                    try self.assembler.movRegReg(.x0, reg);
+                } else {
+                    return error.UndefinedIdentifier;
+                }
             },
             .BinaryExpr => |bin| try self.generateBinaryExpr(bin),
             .AssignmentExpr => |assign| try self.generateAssignment(assign),
@@ -1628,13 +1866,34 @@ pub const Aarch64NativeCodegen = struct {
             else => return error.NotImplemented,
         };
         const base = self.locals.get(ident) orelse return error.UndefinedIdentifier;
-        if (self.local_array_lens.get(ident) == null) return error.NotAnArrayLocal;
+        const arr_len = self.local_array_lens.get(ident) orelse return error.NotAnArrayLocal;
+
+        // Constant-index fast path: direct [sp, #(base + idx*8 + delta)] in 1 instruction.
+        if (idx.index.* == .IntegerLiteral) {
+            const iv = idx.index.IntegerLiteral.value;
+            if (iv >= 0 and iv < arr_len) {
+                const off: u32 = base + @as(u32, @intCast(iv)) * 8 + self.stack_delta;
+                try self.assembler.ldrRegMem(.x0, .sp, @intCast(off));
+                return;
+            }
+        }
 
         // Evaluate the index → x0, then bias by (base + delta) / 8 so that
         // `[sp, x0, LSL #3]` lands on the right element.
-        try self.generateExpr(idx.index);
         const bias: u32 = (base + self.stack_delta) / 8;
-        try self.assembler.addRegImm(.x0, .x0, @intCast(bias));
+        if (idx.index.* == .Identifier) {
+            if (self.lookupLocalReg(idx.index.Identifier.name)) |ireg| {
+                if (bias == 0) {
+                    try self.assembler.ldrRegRegLsl3(.x0, .sp, ireg);
+                } else {
+                    try self.assembler.addRegImm(.x0, ireg, @intCast(bias));
+                    try self.assembler.ldrRegRegLsl3(.x0, .sp, .x0);
+                }
+                return;
+            }
+        }
+        try self.generateExpr(idx.index);
+        if (bias != 0) try self.assembler.addRegImm(.x0, .x0, @intCast(bias));
         try self.assembler.ldrRegRegLsl3(.x0, .sp, .x0);
     }
 
@@ -1844,6 +2103,75 @@ pub const Aarch64NativeCodegen = struct {
     }
 
     fn generateAssignment(self: *Aarch64NativeCodegen, assign: *ast.AssignmentExpr) CodegenError!void {
+        return self.generateAssignmentOpts(assign, true);
+    }
+
+    fn generateAssignmentOpts(self: *Aarch64NativeCodegen, assign: *ast.AssignmentExpr, need_x0: bool) CodegenError!void {
+        // Ultra-fast 3-address direct register assignment for promoted scalar locals!
+        if (assign.target.* == .Identifier) {
+            const name = assign.target.Identifier.name;
+            if (self.lookupLocalReg(name)) |dest_reg| {
+                var emitted_direct = false;
+                if (isLeafExpr(assign.value)) {
+                    try self.loadLeafIntoReg(assign.value, dest_reg);
+                    emitted_direct = true;
+                } else if (assign.value.* == .BinaryExpr) {
+                    const bin = assign.value.BinaryExpr;
+                    if (bin.left.* == .Identifier) {
+                        if (self.lookupLocalReg(bin.left.Identifier.name)) |lr| {
+                            if ((bin.op == .Add or bin.op == .Sub) and tryExtractSmallImm12(bin.right) != null) {
+                                const imm = tryExtractSmallImm12(bin.right).?;
+                                if (imm == 0) {
+                                    if (dest_reg != lr) try self.assembler.movRegReg(dest_reg, lr);
+                                } else if (bin.op == .Add) {
+                                    try self.assembler.addRegImm(dest_reg, lr, imm);
+                                } else {
+                                    try self.assembler.subRegImm(dest_reg, lr, imm);
+                                }
+                                emitted_direct = true;
+                            } else if (bin.op == .Mul and tryExtractPow2Shift(bin.right) != null) {
+                                const shift = tryExtractPow2Shift(bin.right).?;
+                                if (shift == 0) {
+                                    if (dest_reg != lr) try self.assembler.movRegReg(dest_reg, lr);
+                                } else {
+                                    try self.assembler.lslRegImm(dest_reg, lr, shift);
+                                }
+                                emitted_direct = true;
+                            } else if (bin.right.* == .Identifier and self.lookupLocalReg(bin.right.Identifier.name) != null) {
+                                const rr = self.lookupLocalReg(bin.right.Identifier.name).?;
+                                switch (bin.op) {
+                                    .Add => {
+                                        try self.assembler.addRegReg(dest_reg, lr, rr);
+                                        emitted_direct = true;
+                                    },
+                                    .Sub => {
+                                        try self.assembler.subRegReg(dest_reg, lr, rr);
+                                        emitted_direct = true;
+                                    },
+                                    .Mul => {
+                                        try self.assembler.mulRegReg(dest_reg, lr, rr);
+                                        emitted_direct = true;
+                                    },
+                                    .Div, .IntDiv => {
+                                        try self.assembler.divRegReg(dest_reg, lr, rr);
+                                        emitted_direct = true;
+                                    },
+                                    else => {},
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!emitted_direct) {
+                    try self.generateExpr(assign.value);
+                    try self.assembler.movRegReg(dest_reg, .x0);
+                    return; // x0 already holds the assigned value
+                }
+                if (need_x0) try self.assembler.movRegReg(.x0, dest_reg);
+                return;
+            }
+        }
+
         // Evaluate value into x0, then store to the target's slot. Supports
         // identifier targets and `local.field` member targets.
         try self.generateExpr(assign.value);
@@ -1867,16 +2195,34 @@ pub const Aarch64NativeCodegen = struct {
                 try self.assembler.strRegMem(.x0, .sp, @intCast(total));
             },
             .IndexExpr => |idx| {
-                // arr[i] = value. Value is already in x0; we need to compute
-                // the slot address without losing it.
+                // arr[i] = value. Value is already in x0.
                 const ident = switch (idx.array.*) {
                     .Identifier => |id| id.name,
                     else => return error.NotImplemented,
                 };
                 const base = self.locals.get(ident) orelse return error.UndefinedIdentifier;
-                if (self.local_array_lens.get(ident) == null) return error.NotAnArrayLocal;
+                const arr_len = self.local_array_lens.get(ident) orelse return error.NotAnArrayLocal;
 
-                // Spill value, evaluate index, restore value, store.
+                // Constant-index fast path: direct store, zero spill.
+                if (idx.index.* == .IntegerLiteral) {
+                    const iv = idx.index.IntegerLiteral.value;
+                    if (iv >= 0 and iv < arr_len) {
+                        const off: u32 = base + @as(u32, @intCast(iv)) * 8 + self.stack_delta;
+                        try self.assembler.strRegMem(.x0, .sp, @intCast(off));
+                        return;
+                    }
+                }
+
+                // Leaf-index fast path: load index into x1, zero stack spill!
+                if (isLeafExpr(idx.index)) {
+                    const bias: u32 = (base + self.stack_delta) / 8;
+                    try self.loadLeafIntoReg(idx.index, .x1);
+                    if (bias != 0) try self.assembler.addRegImm(.x1, .x1, @intCast(bias));
+                    try self.assembler.strRegRegLsl3(.x0, .sp, .x1);
+                    return;
+                }
+
+                // General fallback: spill value, evaluate index, restore value, store.
                 try self.assembler.pushReg(.x0);
                 self.stack_delta += 16;
 
@@ -1887,8 +2233,9 @@ pub const Aarch64NativeCodegen = struct {
                 // Now x0 = i, x1 = value, delta back to its outer level.
 
                 const bias: u32 = (base + self.stack_delta) / 8;
-                try self.assembler.addRegImm(.x0, .x0, @intCast(bias));
+                if (bias != 0) try self.assembler.addRegImm(.x0, .x0, @intCast(bias));
                 try self.assembler.strRegRegLsl3(.x1, .sp, .x0);
+                if (need_x0) try self.assembler.movRegReg(.x0, .x1);
             },
             else => return error.NotImplemented,
         }
@@ -1931,9 +2278,14 @@ pub const Aarch64NativeCodegen = struct {
                 try self.assembler.movRegImm64(dest, if (lit.value) 1 else 0);
             },
             .Identifier => |ident| {
-                const base = self.locals.get(ident.name) orelse return error.UndefinedIdentifier;
-                const offset: u32 = base + self.stack_delta;
-                try self.assembler.ldrRegMem(dest, .sp, @intCast(offset));
+                if (self.locals.get(ident.name)) |base| {
+                    const offset: u32 = base + self.stack_delta;
+                    try self.assembler.ldrRegMem(dest, .sp, @intCast(offset));
+                } else if (self.local_regs.get(ident.name)) |reg| {
+                    if (dest != reg) try self.assembler.movRegReg(dest, reg);
+                } else {
+                    return error.UndefinedIdentifier;
+                }
             },
             else => unreachable,
         }
@@ -2003,30 +2355,51 @@ pub const Aarch64NativeCodegen = struct {
             }
         }
 
-        // 2. Immediate & power-of-2 strength reduction fast paths (zero stack traffic).
+        // 2. Immediate & power-of-2 strength reduction fast paths (zero stack traffic,
+        //    and direct 3-address register source when LHS is promoted to x19..x28).
+        const lhs_reg: ?arm64.Assembler.Register = if (bin.left.* == .Identifier)
+            self.lookupLocalReg(bin.left.Identifier.name)
+        else
+            null;
+
         if (bin.op == .Add or bin.op == .Sub) {
             if (tryExtractSmallImm12(bin.right)) |imm| {
-                try self.generateExpr(bin.left);
+                const src = lhs_reg orelse blk: {
+                    try self.generateExpr(bin.left);
+                    break :blk arm64.Assembler.Register.x0;
+                };
                 if (imm != 0) {
                     if (bin.op == .Add)
-                        try self.assembler.addRegImm(.x0, .x0, imm)
+                        try self.assembler.addRegImm(.x0, src, imm)
                     else
-                        try self.assembler.subRegImm(.x0, .x0, imm);
+                        try self.assembler.subRegImm(.x0, src, imm);
+                } else if (src != .x0) {
+                    try self.assembler.movRegReg(.x0, src);
                 }
                 return;
             }
         }
         if (bin.op == .Mul) {
             if (tryExtractPow2Shift(bin.right)) |shift| {
-                try self.generateExpr(bin.left);
-                if (shift != 0) try self.assembler.lslRegImm(.x0, .x0, shift);
+                const src = lhs_reg orelse blk: {
+                    try self.generateExpr(bin.left);
+                    break :blk arm64.Assembler.Register.x0;
+                };
+                if (shift != 0) {
+                    try self.assembler.lslRegImm(.x0, src, shift);
+                } else if (src != .x0) {
+                    try self.assembler.movRegReg(.x0, src);
+                }
                 return;
             }
         }
         if (bin.op == .Equal or bin.op == .NotEqual or bin.op == .Less or bin.op == .LessEq or bin.op == .Greater or bin.op == .GreaterEq) {
             if (tryExtractSmallImm12(bin.right)) |imm| {
-                try self.generateExpr(bin.left);
-                try self.assembler.cmpRegImm(.x0, imm);
+                const src = lhs_reg orelse blk: {
+                    try self.generateExpr(bin.left);
+                    break :blk arm64.Assembler.Register.x0;
+                };
+                try self.assembler.cmpRegImm(src, imm);
                 const cond: arm64.Assembler.Cond = switch (bin.op) {
                     .Equal => .eq,
                     .NotEqual => .ne,
@@ -2041,7 +2414,30 @@ pub const Aarch64NativeCodegen = struct {
             }
         }
 
-        // 3. Leaf RHS register fast path: evaluate LHS -> x0, load leaf RHS -> x1 (no stack spill!).
+        // 3. Direct register-pair or leaf RHS fast path (no stack spill!).
+        if (lhs_reg) |lr| {
+            if (bin.right.* == .Identifier) {
+                if (self.lookupLocalReg(bin.right.Identifier.name)) |rr| {
+                    return self.emitBinaryRegs(bin.op, lr, rr);
+                }
+            }
+            if (isLeafExpr(bin.right)) {
+                try self.loadLeafIntoReg(bin.right, .x1);
+                return self.emitBinaryRegs(bin.op, lr, .x1);
+            }
+            if (!exprMayAssign(bin.right)) {
+                // Non-leaf pure RHS: since lr is callee-saved (x19..x28) and has no
+                // address taken, evaluating RHS into x0 preserves lr with ZERO stack spill!
+                try self.generateExpr(bin.right);
+                return self.emitBinaryRegs(bin.op, lr, .x0);
+            }
+        }
+        if (bin.right.* == .Identifier) {
+            if (self.lookupLocalReg(bin.right.Identifier.name)) |rr| {
+                try self.generateExpr(bin.left);
+                return self.emitBinaryRegs(bin.op, .x0, rr);
+            }
+        }
         if (isLeafExpr(bin.right)) {
             try self.generateExpr(bin.left);
             try self.loadLeafIntoReg(bin.right, .x1);
@@ -2484,9 +2880,11 @@ pub const Aarch64NativeCodegen = struct {
             const ord = parseAtomicOrderArg(call.args, 2);
             try self.generateExpr(call.args[0]);
             try self.assembler.pushReg(.x0);
+            self.stack_delta += 16;
             try self.generateExpr(call.args[1]);
             try self.assembler.movRegReg(.x10, .x0);
             try self.assembler.popReg(.x9);
+            self.stack_delta -= 16;
             try self.assembler.atomicStore(.x10, .x9, width, ord);
             return true;
         }
@@ -2495,9 +2893,11 @@ pub const Aarch64NativeCodegen = struct {
             const ord = parseAtomicOrderArg(call.args, 2);
             try self.generateExpr(call.args[0]);
             try self.assembler.pushReg(.x0);
+            self.stack_delta += 16;
             try self.generateExpr(call.args[1]);
             try self.assembler.movRegReg(.x10, .x0);
             try self.assembler.popReg(.x9);
+            self.stack_delta -= 16;
             try self.assembler.atomicSwap(.x0, .x9, .x10, .x12, width, ord);
             return true;
         }
@@ -2506,12 +2906,16 @@ pub const Aarch64NativeCodegen = struct {
             const ord = parseAtomicOrderArg(call.args, 3);
             try self.generateExpr(call.args[0]);
             try self.assembler.pushReg(.x0);
+            self.stack_delta += 16;
             try self.generateExpr(call.args[1]);
             try self.assembler.pushReg(.x0);
+            self.stack_delta += 16;
             try self.generateExpr(call.args[2]);
             try self.assembler.movRegReg(.x11, .x0);
             try self.assembler.popReg(.x10);
+            self.stack_delta -= 16;
             try self.assembler.popReg(.x9);
+            self.stack_delta -= 16;
             try self.assembler.atomicCas(.x0, .x9, .x10, .x11, .x12, width, ord);
             return true;
         }
@@ -2530,9 +2934,11 @@ pub const Aarch64NativeCodegen = struct {
             const ord = parseAtomicOrderArg(call.args, 2);
             try self.generateExpr(call.args[0]);
             try self.assembler.pushReg(.x0);
+            self.stack_delta += 16;
             try self.generateExpr(call.args[1]);
             try self.assembler.movRegReg(.x10, .x0);
             try self.assembler.popReg(.x9);
+            self.stack_delta -= 16;
             try self.assembler.atomicFetchOp(op, .x0, .x9, .x10, .x11, .x12, width, ord);
             return true;
         }
