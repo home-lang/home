@@ -4,8 +4,30 @@ const std = @import("std");
 const build_options = @import("build_options");
 const _tool_runtime_mod = @import("tool_runtime");
 const tool_runtime = if (@hasDecl(_tool_runtime_mod, "tool_runtime")) _tool_runtime_mod.tool_runtime else _tool_runtime_mod;
-const ts_driver = @import("ts_driver");
-const tsc_main = @import("tsc_main");
+
+const RunCheckCliOverrides = struct {
+    check: ?bool = null,
+    sound: ?bool = null,
+    no_cache: bool = false,
+};
+
+extern fn home_tsc_run_check_entry(
+    env_ptr: *const anyopaque,
+    environ_ptr: *const anyopaque,
+    path_ptr: [*]const u8,
+    path_len: usize,
+    check_override: i8,
+    sound_override: i8,
+    no_cache: u8,
+) callconv(.c) c_int;
+extern fn home_tsc_transpile_cjs(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    is_tsx: u8,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int;
+extern fn home_tsc_free_bytes(ptr: ?[*]u8, len: usize) callconv(.c) void;
 
 const g_io = std.Io.Threaded.global_single_threaded.io();
 
@@ -242,7 +264,7 @@ fn usage() noreturn {
     std.process.exit(2);
 }
 
-fn parseCheckFlag(arg: []const u8, cli: *tsc_main.run_check.CliOverrides) bool {
+fn parseCheckFlag(arg: []const u8, cli: *RunCheckCliOverrides) bool {
     if (std.mem.eql(u8, arg, "--check")) {
         cli.check = true;
         return true;
@@ -267,20 +289,25 @@ fn parseCheckFlag(arg: []const u8, cli: *tsc_main.run_check.CliOverrides) bool {
 }
 
 fn maybeTypeCheckEntry(
-    allocator: std.mem.Allocator,
+    _: std.mem.Allocator,
     entry_path: []const u8,
-    cli: tsc_main.run_check.CliOverrides,
+    cli: RunCheckCliOverrides,
+    minimal_environ: *const std.process.Environ,
     environ: *const std.process.Environ.Map,
 ) !void {
     if (!isTypeScript(entry_path)) return;
-    const settings = tsc_main.run_check.resolveSettings(allocator, g_io, entry_path, cli, environ);
-    if (!settings.check) return;
-    const check_res = try tsc_main.checkEntryGraph(allocator, entry_path, .{
-        .sound = settings.sound,
-        .no_cache = settings.no_cache,
-        .environ = environ,
-    });
-    if (!check_res.ok) std.process.exit(1);
+    const check_ov: i8 = if (cli.check) |b| (if (b) 1 else 0) else -1;
+    const sound_ov: i8 = if (cli.sound) |b| (if (b) 1 else 0) else -1;
+    const rc = home_tsc_run_check_entry(
+        @ptrCast(minimal_environ),
+        @ptrCast(environ),
+        entry_path.ptr,
+        entry_path.len,
+        check_ov,
+        sound_ov,
+        if (cli.no_cache) 1 else 0,
+    );
+    if (rc != 0) std.process.exit(1);
 }
 
 fn isTypeScript(path: []const u8) bool {
@@ -291,17 +318,13 @@ fn isTypeScript(path: []const u8) bool {
 }
 
 fn emitTypeScript(allocator: std.mem.Allocator, source: []const u8, is_tsx: bool) ![]u8 {
-    var compilation = try ts_driver.prepareSource(allocator, source, .{
-        .continue_on_error = false,
-        .is_tsx = is_tsx,
-        .jsx_option_present = is_tsx,
-        .emit = .{ .module_kind = .commonjs },
-    });
-    defer {
-        compilation.deinit();
-        allocator.destroy(compilation);
+    var out_ptr: ?[*]u8 = null;
+    var out_len: usize = 0;
+    if (home_tsc_transpile_cjs(source.ptr, source.len, if (is_tsx) 1 else 0, &out_ptr, &out_len) != 0 or out_ptr == null) {
+        return error.TranspileFailed;
     }
-    return ts_driver.emitPreparedSource(compilation, .{ .module_kind = .commonjs });
+    defer home_tsc_free_bytes(out_ptr, out_len);
+    return try allocator.dupe(u8, out_ptr.?[0..out_len]);
 }
 
 fn runSource(
@@ -435,7 +458,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     _ = iterator.next();
     var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
     defer conditions.deinit(allocator);
-    var check_cli: tsc_main.run_check.CliOverrides = .{};
+    var check_cli: RunCheckCliOverrides = .{};
     var command = iterator.next() orelse usage();
     while (true) {
         if (std.mem.eql(u8, command, "--conditions")) {
@@ -519,7 +542,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         // relatively. Entry guards compare argv[1] with the module filename.
         const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
         defer allocator.free(entry_path);
-        try maybeTypeCheckEntry(allocator, entry_path, check_cli, init.environ_map);
+        try maybeTypeCheckEntry(allocator, entry_path, check_cli, &init.minimal.environ, init.environ_map);
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
         try argv.append(allocator, "home");
@@ -591,7 +614,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         defer allocator.free(cwd);
         const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, command });
         defer allocator.free(entry_path);
-        try maybeTypeCheckEntry(allocator, entry_path, check_cli, init.environ_map);
+        try maybeTypeCheckEntry(allocator, entry_path, check_cli, &init.minimal.environ, init.environ_map);
         var argv: std.ArrayListUnmanaged([]const u8) = .empty;
         defer argv.deinit(allocator);
         try argv.append(allocator, "home");

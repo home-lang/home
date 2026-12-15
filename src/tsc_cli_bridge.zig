@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const tsc_main = @import("tsc_main");
 const ts_lsp_server = @import("ts_lsp_server");
+const ts_driver = @import("ts_driver");
+const hir_mod = @import("hir");
 
 const c_alloc = std.heap.c_allocator;
 
@@ -130,4 +132,248 @@ export fn home_tsc_lsp_take_diag(
 export fn home_tsc_free_bytes(ptr: ?[*]u8, len: usize) callconv(.c) void {
     const p = ptr orelse return;
     c_alloc.free(p[0..len]);
+}
+
+export fn home_tsc_transpile_cjs(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    is_tsx: u8,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int {
+    out_ptr.* = null;
+    out_len.* = 0;
+    const tsx = is_tsx != 0;
+    var compilation = ts_driver.prepareSource(c_alloc, src_ptr[0..src_len], .{
+        .continue_on_error = false,
+        .is_tsx = tsx,
+        .jsx_option_present = tsx,
+        .emit = .{ .module_kind = .commonjs },
+    }) catch return 1;
+    defer {
+        compilation.deinit();
+        c_alloc.destroy(compilation);
+    }
+    const emitted = ts_driver.emitPreparedSource(compilation, .{ .module_kind = .commonjs }) catch return 1;
+    out_ptr.* = emitted.ptr;
+    out_len.* = emitted.len;
+    return 0;
+}
+
+fn hasTopLevelAwait(hir: *const hir_mod.Hir) bool {
+    for (hir.kinds.items, 0..) |kind, index| {
+        const node: hir_mod.NodeId = @intCast(index);
+        if (kind != .await_expr and !(kind == .for_of_stmt and hir_mod.forInOf(hir, node).is_await)) continue;
+        var child = node;
+        var parent = hir.parentOf(child);
+        var in_function = false;
+        while (parent != hir_mod.none_node_id) : ({
+            child = parent;
+            parent = hir.parentOf(parent);
+        }) {
+            switch (hir.kindOf(parent)) {
+                .fn_decl, .fn_expr, .arrow_fn => {
+                    const function = hir_mod.fnDeclOf(hir, parent);
+                    if (child == function.body or hir.kindOf(child) == .parameter) {
+                        in_function = true;
+                        break;
+                    }
+                },
+                else => {},
+            }
+        }
+        if (!in_function) return true;
+    }
+    return false;
+}
+
+pub const TranspileModuleOut = extern struct {
+    emitted_ptr: ?[*]u8 = null,
+    emitted_len: usize = 0,
+    meta_ptr: ?[*]u8 = null,
+    meta_len: usize = 0,
+    module_ptr: ?[*]u8 = null,
+    module_len: usize = 0,
+    import_ptr: ?[*]u8 = null,
+    import_len: usize = 0,
+    dynamic_ptr: ?[*]u8 = null,
+    dynamic_len: usize = 0,
+    static_imports_ptr: ?[*]u8 = null,
+    static_imports_len: usize = 0,
+    is_esm: u8 = 0,
+    top_await: u8 = 0,
+};
+
+export fn home_tsc_transpile_module(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    path_ptr: [*]const u8,
+    path_len: usize,
+    out: *TranspileModuleOut,
+) callconv(.c) c_int {
+    out.* = .{};
+    const source = src_ptr[0..src_len];
+    const path = path_ptr[0..path_len];
+    const is_tsx = std.mem.endsWith(u8, path, ".tsx");
+    var options: ts_driver.CompileOptions = .{
+        .continue_on_error = false,
+        .report_jsdoc_diagnostics = false,
+        .is_tsx = is_tsx,
+        .jsx_option_present = is_tsx,
+        .importer_path = path,
+        .emit = .{ .module_kind = .commonjs },
+    };
+    var compilation = ts_driver.prepareSource(c_alloc, source, options) catch return 1;
+    defer {
+        compilation.deinit();
+        c_alloc.destroy(compilation);
+    }
+    var imports: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer imports.deinit(c_alloc);
+    const top_await = hasTopLevelAwait(&compilation.hir);
+    const extension = std.fs.path.extension(path);
+    var is_esm = std.mem.eql(u8, extension, ".mjs") or std.mem.eql(u8, extension, ".mts") or
+        (top_await and !std.mem.eql(u8, extension, ".cjs") and !std.mem.eql(u8, extension, ".cts"));
+    if (compilation.root != hir_mod.none_node_id) {
+        for (hir_mod.blockStmts(&compilation.hir, compilation.root)) |statement| {
+            if (compilation.hir.kindOf(statement) == .import_decl) {
+                const imp = hir_mod.importOf(&compilation.hir, statement);
+                if (imp.is_require_equals) continue;
+                is_esm = true;
+                if (!imp.is_type_only) imports.append(c_alloc, compilation.interner.get(imp.module)) catch return 1;
+            } else if (compilation.hir.kindOf(statement) == .export_decl) {
+                const ex = hir_mod.exportOf(&compilation.hir, statement);
+                if (ex.is_export_equals) continue;
+                is_esm = true;
+                const target = compilation.interner.get(ex.module);
+                if (!ex.is_type_only and target.len != 0) imports.append(c_alloc, target) catch return 1;
+            }
+        }
+    }
+    const static_json = std.json.Stringify.valueAlloc(c_alloc, imports.items, .{}) catch return 1;
+    errdefer c_alloc.free(static_json);
+
+    if (compilation.has_syntactic_parse_diagnostics) {
+        for (compilation.diagnostics.items) |diagnostic| {
+            if (diagnostic.is_syntactic) {
+                std.debug.print("{s}:{d}: {s} (TS{d})\n", .{ path, diagnostic.pos, diagnostic.message, diagnostic.code });
+                break;
+            }
+        }
+    }
+
+    var buffer: [80]u8 = undefined;
+    var suffix: usize = 0;
+    var meta_binding: []u8 = &.{};
+    while (true) : (suffix += 1) {
+        const name = std.fmt.bufPrint(&buffer, "__home_import_meta_{d}", .{suffix}) catch return 1;
+        if (compilation.interner.lookup(name) == null) {
+            meta_binding = c_alloc.dupe(u8, name) catch return 1;
+            break;
+        }
+    }
+    errdefer c_alloc.free(meta_binding);
+    options.emit.import_meta_binding = meta_binding;
+
+    suffix = 0;
+    var dynamic_binding: []u8 = &.{};
+    while (true) : (suffix += 1) {
+        const name = std.fmt.bufPrint(&buffer, "__home_dynamic_import_{d}", .{suffix}) catch return 1;
+        if (compilation.interner.lookup(name) == null) {
+            dynamic_binding = c_alloc.dupe(u8, name) catch return 1;
+            break;
+        }
+    }
+    errdefer c_alloc.free(dynamic_binding);
+    options.emit.commonjs_dynamic_import_binding = dynamic_binding;
+
+    var module_binding: ?[]u8 = null;
+    errdefer if (module_binding) |b| c_alloc.free(b);
+    var import_binding: ?[]u8 = null;
+    errdefer if (import_binding) |b| c_alloc.free(b);
+
+    if (is_esm) {
+        suffix = 0;
+        while (true) : (suffix += 1) {
+            const name = std.fmt.bufPrint(&buffer, "__home_module_{d}", .{suffix}) catch return 1;
+            if (compilation.interner.lookup(name) == null) {
+                module_binding = c_alloc.dupe(u8, name) catch return 1;
+                break;
+            }
+        }
+        options.emit.commonjs_module_binding = module_binding;
+        suffix = 0;
+        while (true) : (suffix += 1) {
+            const name = std.fmt.bufPrint(&buffer, "__home_static_import_{d}", .{suffix}) catch return 1;
+            if (compilation.interner.lookup(name) == null) {
+                import_binding = c_alloc.dupe(u8, name) catch return 1;
+                break;
+            }
+        }
+        options.emit.commonjs_import_binding = import_binding;
+    }
+
+    const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch return 1;
+    out.* = .{
+        .emitted_ptr = emitted.ptr,
+        .emitted_len = emitted.len,
+        .meta_ptr = meta_binding.ptr,
+        .meta_len = meta_binding.len,
+        .module_ptr = if (module_binding) |b| b.ptr else null,
+        .module_len = if (module_binding) |b| b.len else 0,
+        .import_ptr = if (import_binding) |b| b.ptr else null,
+        .import_len = if (import_binding) |b| b.len else 0,
+        .dynamic_ptr = dynamic_binding.ptr,
+        .dynamic_len = dynamic_binding.len,
+        .static_imports_ptr = static_json.ptr,
+        .static_imports_len = static_json.len,
+        .is_esm = if (is_esm) 1 else 0,
+        .top_await = if (top_await) 1 else 0,
+    };
+    return 0;
+}
+
+/// Returns: 0 = ok (source in out), 1 = syntax error (message in out), 2 = error (error name in out).
+export fn home_tsc_transpile_esm_source(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int {
+    out_ptr.* = null;
+    out_len.* = 0;
+    const options: ts_driver.CompileOptions = .{
+        .continue_on_error = false,
+        .report_jsdoc_diagnostics = false,
+        .bind_only = true,
+        .no_resolve = true,
+        .no_lib = true,
+        .emit = .{ .module_kind = .esm, .es_target = .esnext },
+    };
+    const compilation = ts_driver.prepareSource(c_alloc, src_ptr[0..src_len], options) catch |err| {
+        const msg = c_alloc.dupe(u8, @errorName(err)) catch return 2;
+        out_ptr.* = msg.ptr;
+        out_len.* = msg.len;
+        return 2;
+    };
+    defer {
+        compilation.deinit();
+        c_alloc.destroy(compilation);
+    }
+    for (compilation.diagnostics.items) |diagnostic| {
+        if (!diagnostic.isSyntactic()) continue;
+        const message = std.fmt.allocPrint(c_alloc, "{s} (TS{d}, byte {d})", .{ diagnostic.message, diagnostic.code, diagnostic.pos }) catch return 2;
+        out_ptr.* = message.ptr;
+        out_len.* = message.len;
+        return 1;
+    }
+    const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch |err| {
+        const msg = c_alloc.dupe(u8, @errorName(err)) catch return 2;
+        out_ptr.* = msg.ptr;
+        out_len.* = msg.len;
+        return 2;
+    };
+    out_ptr.* = emitted.ptr;
+    out_len.* = emitted.len;
+    return 0;
 }

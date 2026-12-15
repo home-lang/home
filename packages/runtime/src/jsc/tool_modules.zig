@@ -10,9 +10,39 @@ const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
 const extern_fns = @import("extern_fns.zig");
 const opaques = @import("opaques.zig");
-const ts_driver = @import("ts_driver");
-const hir_mod = @import("hir");
 const package_exports = @import("tool_package_exports.zig");
+
+const TranspileModuleOut = extern struct {
+    emitted_ptr: ?[*]u8 = null,
+    emitted_len: usize = 0,
+    meta_ptr: ?[*]u8 = null,
+    meta_len: usize = 0,
+    module_ptr: ?[*]u8 = null,
+    module_len: usize = 0,
+    import_ptr: ?[*]u8 = null,
+    import_len: usize = 0,
+    dynamic_ptr: ?[*]u8 = null,
+    dynamic_len: usize = 0,
+    static_imports_ptr: ?[*]u8 = null,
+    static_imports_len: usize = 0,
+    is_esm: u8 = 0,
+    top_await: u8 = 0,
+};
+
+extern fn home_tsc_transpile_module(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    path_ptr: [*]const u8,
+    path_len: usize,
+    out: *TranspileModuleOut,
+) callconv(.c) c_int;
+extern fn home_tsc_transpile_esm_source(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int;
+extern fn home_tsc_free_bytes(ptr: ?[*]u8, len: usize) callconv(.c) void;
 
 const JSValue = opaques.JSValue;
 const JSContextRef = opaques.JSContextRef;
@@ -309,36 +339,6 @@ fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_pat
     return resolvePackage(allocator, specifier, parent_dir, mode, conditions);
 }
 
-// Await belongs to module evaluation only outside a function's body/parameters.
-// Inspect HIR ancestry rather than source text (strings, comments and method
-// computed names are not function bodies).
-fn hasTopLevelAwait(hir: *const hir_mod.Hir) bool {
-    for (hir.kinds.items, 0..) |kind, index| {
-        const node: hir_mod.NodeId = @intCast(index);
-        if (kind != .await_expr and !(kind == .for_of_stmt and hir_mod.forInOf(hir, node).is_await)) continue;
-        var child = node;
-        var parent = hir.parentOf(child);
-        var in_function = false;
-        while (parent != hir_mod.none_node_id) : ({
-            child = parent;
-            parent = hir.parentOf(parent);
-        }) {
-            switch (hir.kindOf(parent)) {
-                .fn_decl, .fn_expr, .arrow_fn => {
-                    const function = hir_mod.fnDeclOf(hir, parent);
-                    if (child == function.body or hir.kindOf(child) == .parameter) {
-                        in_function = true;
-                        break;
-                    }
-                },
-                else => {},
-            }
-        }
-        if (!in_function) return true;
-    }
-    return false;
-}
-
 fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, meta_binding: *?[]u8, module_binding: *?[]u8, import_binding: *?[]u8, dynamic_binding: *?[]u8, is_esm: *bool, top_await: *bool, static_imports: *?[]u8) ?[]u8 {
     meta_binding.* = null;
     module_binding.* = null;
@@ -349,93 +349,25 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
     static_imports.* = null;
     if (std.mem.eql(u8, std.fs.path.extension(path), ".json"))
         return allocator.dupe(u8, source) catch null;
-    const is_tsx = std.mem.endsWith(u8, path, ".tsx");
-    var options: ts_driver.CompileOptions = .{
-        .continue_on_error = false,
-        .report_jsdoc_diagnostics = false,
-        .is_tsx = is_tsx,
-        .jsx_option_present = is_tsx,
-        .importer_path = path,
-        .emit = .{ .module_kind = .commonjs },
-    };
-    var compilation = ts_driver.prepareSource(allocator, source, options) catch return null;
+    var out: TranspileModuleOut = .{};
+    if (home_tsc_transpile_module(source.ptr, source.len, path.ptr, path.len, &out) != 0) return null;
     defer {
-        compilation.deinit();
-        allocator.destroy(compilation);
+        home_tsc_free_bytes(out.emitted_ptr, out.emitted_len);
+        home_tsc_free_bytes(out.meta_ptr, out.meta_len);
+        home_tsc_free_bytes(out.module_ptr, out.module_len);
+        home_tsc_free_bytes(out.import_ptr, out.import_len);
+        home_tsc_free_bytes(out.dynamic_ptr, out.dynamic_len);
+        home_tsc_free_bytes(out.static_imports_ptr, out.static_imports_len);
     }
-    var imports: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer imports.deinit(allocator);
-    top_await.* = hasTopLevelAwait(&compilation.hir);
-    const extension = std.fs.path.extension(path);
-    is_esm.* = std.mem.eql(u8, extension, ".mjs") or std.mem.eql(u8, extension, ".mts") or
-        (top_await.* and !std.mem.eql(u8, extension, ".cjs") and !std.mem.eql(u8, extension, ".cts"));
-    if (compilation.root != hir_mod.none_node_id) {
-        for (hir_mod.blockStmts(&compilation.hir, compilation.root)) |statement| {
-            if (compilation.hir.kindOf(statement) == .import_decl) {
-                const imp = hir_mod.importOf(&compilation.hir, statement);
-                if (imp.is_require_equals) continue;
-                is_esm.* = true;
-                if (!imp.is_type_only) imports.append(allocator, compilation.interner.get(imp.module)) catch return null;
-            } else if (compilation.hir.kindOf(statement) == .export_decl) {
-                const ex = hir_mod.exportOf(&compilation.hir, statement);
-                if (ex.is_export_equals) continue;
-                is_esm.* = true;
-                const target = compilation.interner.get(ex.module);
-                if (!ex.is_type_only and target.len != 0) imports.append(allocator, target) catch return null;
-            }
-        }
-    }
-    static_imports.* = std.json.Stringify.valueAlloc(allocator, imports.items, .{}) catch return null;
-    if (compilation.has_syntactic_parse_diagnostics) {
-        for (compilation.diagnostics.items) |diagnostic| {
-            if (diagnostic.is_syntactic) {
-                std.debug.print("{s}:{d}: {s} (TS{d})\n", .{ path, diagnostic.pos, diagnostic.message, diagnostic.code });
-                break;
-            }
-        }
-    }
-    // Choose from parsed identifiers, including escaped and nested bindings, so
-    // host metadata remains lexical even when a function shadows `module`.
-    var buffer: [80]u8 = undefined;
-    var suffix: usize = 0;
-    while (true) : (suffix += 1) {
-        const name = std.fmt.bufPrint(&buffer, "__home_import_meta_{d}", .{suffix}) catch return null;
-        if (compilation.interner.lookup(name) == null) {
-            meta_binding.* = allocator.dupe(u8, name) catch return null;
-            break;
-        }
-    }
-    options.emit.import_meta_binding = meta_binding.*;
-    suffix = 0;
-    while (true) : (suffix += 1) {
-        const name = std.fmt.bufPrint(&buffer, "__home_dynamic_import_{d}", .{suffix}) catch return null;
-        if (compilation.interner.lookup(name) == null) {
-            dynamic_binding.* = allocator.dupe(u8, name) catch return null;
-            break;
-        }
-    }
-    options.emit.commonjs_dynamic_import_binding = dynamic_binding.*;
-    if (is_esm.*) {
-        suffix = 0;
-        while (true) : (suffix += 1) {
-            const name = std.fmt.bufPrint(&buffer, "__home_module_{d}", .{suffix}) catch return null;
-            if (compilation.interner.lookup(name) == null) {
-                module_binding.* = allocator.dupe(u8, name) catch return null;
-                break;
-            }
-        }
-        options.emit.commonjs_module_binding = module_binding.*;
-        suffix = 0;
-        while (true) : (suffix += 1) {
-            const name = std.fmt.bufPrint(&buffer, "__home_static_import_{d}", .{suffix}) catch return null;
-            if (compilation.interner.lookup(name) == null) {
-                import_binding.* = allocator.dupe(u8, name) catch return null;
-                break;
-            }
-        }
-        options.emit.commonjs_import_binding = import_binding.*;
-    }
-    return ts_driver.emitPreparedSource(compilation, options.emit) catch null;
+    const emitted_p = out.emitted_ptr orelse return null;
+    is_esm.* = out.is_esm != 0;
+    top_await.* = out.top_await != 0;
+    if (out.meta_ptr) |p| meta_binding.* = allocator.dupe(u8, p[0..out.meta_len]) catch return null;
+    if (out.module_ptr) |p| module_binding.* = allocator.dupe(u8, p[0..out.module_len]) catch return null;
+    if (out.import_ptr) |p| import_binding.* = allocator.dupe(u8, p[0..out.import_len]) catch return null;
+    if (out.dynamic_ptr) |p| dynamic_binding.* = allocator.dupe(u8, p[0..out.dynamic_len]) catch return null;
+    if (out.static_imports_ptr) |p| static_imports.* = allocator.dupe(u8, p[0..out.static_imports_len]) catch return null;
+    return allocator.dupe(u8, emitted_p[0..out.emitted_len]) catch null;
 }
 
 fn resolveModuleNative(
@@ -547,35 +479,20 @@ fn transformTypeScriptNative(
     const source = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(source);
     const result = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
-    const options: ts_driver.CompileOptions = .{
-        .continue_on_error = false,
-        .report_jsdoc_diagnostics = false,
-        .bind_only = true,
-        .no_resolve = true,
-        .no_lib = true,
-        .emit = .{ .module_kind = .esm, .es_target = .esnext },
-    };
-    const compilation = ts_driver.prepareSource(allocator, source, options) catch |err| {
-        setProperty(c, result, "error", stringValue(c, @errorName(err)));
-        return @ptrCast(result);
-    };
-    defer {
-        compilation.deinit();
-        allocator.destroy(compilation);
-    }
-    for (compilation.diagnostics.items) |diagnostic| {
-        if (!diagnostic.isSyntactic()) continue;
-        const message = std.fmt.allocPrint(allocator, "{s} (TS{d}, byte {d})", .{ diagnostic.message, diagnostic.code, diagnostic.pos }) catch return extern_fns.JSValueMakeNull(c);
-        defer allocator.free(message);
-        setProperty(c, result, "syntax", stringValue(c, message));
+    var out_ptr: ?[*]u8 = null;
+    var out_len: usize = 0;
+    const rc = home_tsc_transpile_esm_source(source.ptr, source.len, &out_ptr, &out_len);
+    defer home_tsc_free_bytes(out_ptr, out_len);
+    const out_slice: []const u8 = if (out_ptr) |p| p[0..out_len] else "";
+    if (rc == 1) {
+        setProperty(c, result, "syntax", stringValue(c, out_slice));
         return @ptrCast(result);
     }
-    const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch |err| {
-        setProperty(c, result, "error", stringValue(c, @errorName(err)));
+    if (rc != 0) {
+        setProperty(c, result, "error", stringValue(c, if (out_slice.len > 0) out_slice else "TranspileFailed"));
         return @ptrCast(result);
-    };
-    defer allocator.free(emitted);
-    setProperty(c, result, "source", stringValue(c, emitted));
+    }
+    setProperty(c, result, "source", stringValue(c, out_slice));
     return @ptrCast(result);
 }
 

@@ -1,6 +1,6 @@
 //! Runtime tsconfig paths using Home's owned JSONC/extends implementation.
 const std = @import("std");
-const config_graph = @import("ts_program").config_graph;
+const config_graph = @import("ts_config_graph");
 const tsconfig = @import("tsconfig");
 const resolver = @import("ts_resolver");
 const io = std.Io.Threaded.global_single_threaded.io();

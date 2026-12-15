@@ -868,9 +868,7 @@ pub fn build(b: *std.Build) void {
     // binaries; Epic #1070 Phase 7). Unsupported tool backends must not
     // prevent independent build targets such as home-tsc from configuring on
     // Linux or Windows.
-    var tool_runner_pkg_opt: ?*std.Build.Module = null;
     var tool_runner_lib_opt: ?*std.Build.Step.Compile = null;
-    var tool_runtime_pkg_opt: ?*std.Build.Module = null;
     var tool_compat_pkg_opt: ?*std.Build.Module = null;
     var tool_yaml_parser_pkg_opt: ?*std.Build.Module = null;
     var tool_errno_mod_opt: ?*std.Build.Module = null;
@@ -928,11 +926,17 @@ pub fn build(b: *std.Build) void {
         tool_runtime_pkg.addImport("tool_glob_matcher", tool_glob_matcher_pkg);
         tool_runtime_pkg.addImport("tool_markdown_parser", tool_markdown_parser_pkg);
         tool_runtime_pkg.addImport("build_options", tool_build_options_module);
-        tool_runtime_pkg.addImport("ts_driver", ts_driver_pkg);
-        tool_runtime_pkg.addImport("hir", hir_pkg);
         tool_runtime_pkg.addImport("tsconfig", tsconfig_pkg);
         tool_runtime_pkg.addImport("ts_resolver", ts_resolver_pkg);
-        tool_runtime_pkg_opt = tool_runtime_pkg;
+        const ts_config_graph_pkg = b.createModule(.{
+            .root_source_file = b.path("packages/ts_program/src/config_graph.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        ts_config_graph_pkg.addImport("tsconfig", tsconfig_pkg);
+        ts_config_graph_pkg.addImport("ts_resolver", ts_resolver_pkg);
+        tool_runtime_pkg.addImport("ts_config_graph", ts_config_graph_pkg);
+        tool_runtime_pkg.strip = strip_executables;
         tool_runtime_pkg.addImport("tool_yaml_parser", tool_yaml_parser_pkg);
         // Minify embedded JS runtime shims at build time (ASI-safe comment and
         // whitespace stripping) to cut binary size and cold-boot JS parse cost.
@@ -1000,12 +1004,11 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("packages/runtime/src/jsc/tool_runner.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_executables,
             .link_libc = true,
         });
         tool_runner_pkg.addImport("tool_runtime", tool_runtime_pkg);
-        tool_runner_pkg.addImport("ts_driver", ts_driver_pkg);
         tool_runner_pkg.addImport("build_options", tool_build_options_module);
-        tool_runner_pkg_opt = tool_runner_pkg;
         const tool_runner_lib = b.addLibrary(.{
             .linkage = .static,
             .name = "home-tool-runner",
@@ -2403,12 +2406,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     for (tsc_main_imports) |imp| tsc_main_pkg.addImport(imp[0], imp[1]);
-    if (tool_runtime_pkg_opt) |tool_rt| {
-        tool_rt.addImport("ts_program", ts_program_pkg);
-    }
-    if (tool_runner_pkg_opt) |runner_pkg| {
-        runner_pkg.addImport("tsc_main", tsc_main_pkg);
-    }
 
     const home_tsc_exe = b.addExecutable(.{
         .name = "home-tsc",
@@ -2644,6 +2641,8 @@ pub fn build(b: *std.Build) void {
     });
     tsc_cli_bridge_mod.addImport("tsc_main", tsc_main_pkg);
     tsc_cli_bridge_mod.addImport("ts_lsp_server", ts_lsp_server_pkg);
+    tsc_cli_bridge_mod.addImport("ts_driver", ts_driver_pkg);
+    tsc_cli_bridge_mod.addImport("hir", hir_pkg);
     const tsc_cli_lib = b.addLibrary(.{
         .linkage = .static,
         .name = "home-tsc-cli",

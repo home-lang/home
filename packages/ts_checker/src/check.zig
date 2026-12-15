@@ -80859,6 +80859,21 @@ pub const Checker = struct {
                 return;
             }
         }
+        if (self.hir.kindOf(extends_node) == .type_ref) {
+            const r = hir_mod.typeRefOf(self.hir, extends_node);
+            if (r.qualifier_len == 0 and !self.bareTypeNodeIsTypeParam(extends_node, type_params)) {
+                // A declared interface or class (as opposed to a type alias)
+                // always denotes an object type and can never lower to a union.
+                // Short-circuiting here avoids eagerly substituting large
+                // generic interface hierarchies (e.g. React HTMLAttributes<T>)
+                // solely to ask `flags.is_union` (#842).
+                if (self.generic_aliases.get(r.name)) |info| {
+                    if (!info.is_type_alias) return;
+                } else if (self.class_instance_types.contains(r.name)) {
+                    return;
+                }
+            }
+        }
         const t = self.lowererLowerWithTypeParams(extends_node) catch return;
         if (t == types.Primitive.none) return;
         const flags = self.interner.pool.flagsOf(t);
