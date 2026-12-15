@@ -131,47 +131,53 @@ features:
     <p class="hl-lead">Measured on an Apple M3 Pro (macOS arm64). Lower is better. Every compiler must pass correctness and error checks before timing starts.</p>
     <div class="hl-bench-grid">
       <div class="hl-bench-card">
-        <h3>TypeScript type-checking (<code>home tsc</code>)</h3>
-        <p class="hl-bench-sub">30-run medians on strict <code>--noEmit</code> projects vs <code>tsc</code> 6.0.3 and native <code>tsgo</code> 7.0.2.</p>
+        <h3>TypeScript type-checking (Home vs <code>tsc</code> 7.1)</h3>
+        <p class="hl-bench-sub">15-run interleaved medians on strict <code>--noEmit</code> projects vs native TypeScript <code>7.1.1-rc</code>.</p>
         <table class="hl-bench-table">
           <thead>
             <tr>
               <th>Workload</th>
-              <th class="num">tsc</th>
-              <th class="num">tsgo</th>
+              <th class="num">tsc 7.1</th>
               <th class="num">Home</th>
+              <th class="num">Home vs tsc</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td>Startup (1 small file)</td>
-              <td class="num">255.6 ms</td>
-              <td class="num">28.7 ms</td>
-              <td class="is-highlight num">10.5 ms</td>
+              <td class="num">10.4 ms</td>
+              <td class="is-highlight num">5.3 ms</td>
+              <td class="is-highlight num">1.97× faster</td>
             </tr>
             <tr>
-              <td>Recursive generics</td>
-              <td class="num">194.4 ms</td>
-              <td class="num">47.2 ms</td>
-              <td class="is-highlight num">17.9 ms</td>
-            </tr>
-            <tr>
-              <td>Null-safe access (256)</td>
-              <td class="num">286.9 ms</td>
-              <td class="num">35.9 ms</td>
-              <td class="is-highlight num">29.2 ms</td>
-            </tr>
-            <tr>
-              <td>256 independent files</td>
-              <td class="num">1,067.2 ms</td>
-              <td class="num">93.8 ms</td>
-              <td class="is-highlight num">99.8 ms</td>
+              <td>256 variadic tuples</td>
+              <td class="num">39.2 ms</td>
+              <td class="is-highlight num">37.4 ms</td>
+              <td class="is-highlight num">1.05× faster</td>
             </tr>
             <tr>
               <td>2,048 type predicates</td>
-              <td class="num">3,215.9 ms</td>
-              <td class="num">789.8 ms</td>
-              <td class="is-highlight num">596.0 ms</td>
+              <td class="num">313.3 ms</td>
+              <td class="is-highlight num">301.7 ms</td>
+              <td class="is-highlight num">1.04× faster</td>
+            </tr>
+            <tr>
+              <td>128 structural objects</td>
+              <td class="num">26.8 ms</td>
+              <td class="num">27.0 ms</td>
+              <td class="num">1.01× slower</td>
+            </tr>
+            <tr>
+              <td>Null-safe access (256)</td>
+              <td class="num">26.4 ms</td>
+              <td class="num">29.5 ms</td>
+              <td class="num">1.12× slower</td>
+            </tr>
+            <tr>
+              <td>256 independent files</td>
+              <td class="num">24.4 ms</td>
+              <td class="num">69.7 ms</td>
+              <td class="num">2.86× slower</td>
             </tr>
           </tbody>
         </table>

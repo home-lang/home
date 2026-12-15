@@ -92,7 +92,7 @@ description = "128 async/await families covering awaited generic Promises, custo
 version = "6.0.3"
 
 [compilers.tsgo]
-version = "7.0.2"
+version = "7.1.1-rc"
 
 [compilers.home]
 binary = "zig-out/bin/home-tsc"

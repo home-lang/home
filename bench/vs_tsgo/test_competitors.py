@@ -140,7 +140,7 @@ class RegistryTests(unittest.TestCase):
     def test_exact_version_probe_is_checked_in_addition_to_required_ts_pins(self):
         profile = self.load()
         commands = {"tsc": ["tsc"], "tsgo": ["tsgo"], "home": ["home"], "extra": list(profile.command)}
-        with patch.object(run, "version_output", side_effect=["Version 6.0.3", "Version 7.0.2", "Home 0.1.0"]), patch.object(
+        with patch.object(run, "version_output", side_effect=["Version 6.0.3", "Version 7.1.1-rc", "Home 0.1.0"]), patch.object(
             run.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, profile.expected_version, "")
         ) as probe:
             versions = run.verified_compiler_versions(commands, {"extra": profile})

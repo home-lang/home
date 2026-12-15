@@ -65,7 +65,7 @@ Home measures TypeScript compatibility directly against the upstream TypeScript 
 | Upstream conformance corpus (coarse) | **3,748 / 3,817 runnable (98.2%)** | [Test Suite Roadmap](/docs/COMPATIBILITY_STATUS) |
 | CLI & checker parity vs `tsc` and `tsgo` | **30 / 30 suites (100%)** | `scripts/run-ts-cli-compat.py` |
 | Diagnostic codes emitted | **1,620 / 2,079** (0 reachable targets left) | [Diagnostic Reachability](/docs/TS_DIAGNOSTIC_REACHABILITY) |
-| Type-checking speed vs `tsc` 6.0.3 | **5×–24× faster** across 20 workloads | [Benchmarks](/docs/TS_PERFORMANCE) |
+| Type-checking speed vs native `tsc` 7.1.1-rc | **1.97× faster startup**; faster on **3 / 20** workloads | [Benchmarks](/docs/TS_PERFORMANCE) |
 
 Notes on diagnostic codes: the remaining ~455 catalog entries are dead in the reference compiler (superseded wording it never emits), plus 4 gated on unwired subsystems.
 
