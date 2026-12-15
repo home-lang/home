@@ -592,6 +592,86 @@ fn sockWrite(
     return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
 }
 
+threadlocal var sock_write_str_scratch: [65536]u8 = undefined;
+
+/// Direct JS string -> UTF-8 -> c.send() fast path: zero JS Buffer allocation
+/// and zero heap allocation for strings up to 64 KB.
+/// Returns:
+///   >= 0  : number of UTF-8 bytes written (if == total UTF-8 length, caller is done!)
+///   null  : EAGAIN / would block (or string > 64 KB — caller falls back to Buffer path)
+///   < 0   : negative errno
+/// Note: returns `[written, total_utf8_len]` only on partial write, OR single number
+/// `written` when `written == total_utf8_len` (99.99% of HTTP responses!).
+fn sockWriteString(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const fd = argInt(cx, count, args, 0, -1);
+    if (fd < 0 or count < 2 or args[1] == null) {
+        return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(c.E.BADF))));
+    }
+    const js_str = api.JSValueToStringCopy(cx, args[1], null) orelse return api.JSValueMakeNull(cx);
+    defer api.JSStringRelease(js_str);
+    const u16_len = api.JSStringGetLength(js_str);
+    if (u16_len == 0) return api.JSValueMakeNumber(cx, 0);
+    // Quick worst-case UTF-8 size check (3 bytes per UTF-16 unit).
+    if (u16_len * 3 > sock_write_str_scratch.len) return api.JSValueMakeNull(cx);
+
+    const chars = api.JSStringGetCharactersPtr(js_str)[0..u16_len];
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < chars.len) {
+        const ch = chars[i];
+        if (ch < 0x80) {
+            sock_write_str_scratch[out_len] = @intCast(ch);
+            out_len += 1;
+            i += 1;
+        } else if (ch < 0x800) {
+            sock_write_str_scratch[out_len] = @intCast(0xC0 | (ch >> 6));
+            sock_write_str_scratch[out_len + 1] = @intCast(0x80 | (ch & 0x3F));
+            out_len += 2;
+            i += 1;
+        } else if (ch >= 0xD800 and ch <= 0xDBFF and i + 1 < chars.len and chars[i + 1] >= 0xDC00 and chars[i + 1] <= 0xDFFF) {
+            const cp: u21 = 0x10000 + ((@as(u21, ch - 0xD800) << 10) | @as(u21, chars[i + 1] - 0xDC00));
+            sock_write_str_scratch[out_len] = @intCast(0xF0 | (cp >> 18));
+            sock_write_str_scratch[out_len + 1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+            sock_write_str_scratch[out_len + 2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+            sock_write_str_scratch[out_len + 3] = @intCast(0x80 | (cp & 0x3F));
+            out_len += 4;
+            i += 2;
+        } else {
+            sock_write_str_scratch[out_len] = @intCast(0xE0 | (ch >> 12));
+            sock_write_str_scratch[out_len + 1] = @intCast(0x80 | ((ch >> 6) & 0x3F));
+            sock_write_str_scratch[out_len + 2] = @intCast(0x80 | (ch & 0x3F));
+            out_len += 3;
+            i += 1;
+        }
+    }
+
+    const n = c.send(fd, &sock_write_str_scratch, out_len, MSG_NOSIGNAL_FLAG);
+    if (n == @as(isize, @intCast(out_len))) {
+        return api.JSValueMakeNumber(cx, @floatFromInt(out_len));
+    }
+    if (n >= 0) {
+        // Partial write: hand back remaining bytes as a Uint8Array so JS queues only the unsent tail.
+        const sent: usize = @intCast(n);
+        const rem = out_len - sent;
+        const ta = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, rem, null) orelse return api.JSValueMakeNull(cx);
+        if (api.JSObjectGetTypedArrayBytesPtr(cx, ta, null)) |dst| {
+            @memcpy(@as([*]u8, @ptrCast(dst))[0..rem], sock_write_str_scratch[sent..out_len]);
+        }
+        return @ptrCast(ta);
+    }
+    const err = getErrno();
+    if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(err)));
+}
+
 fn sockShutdownWrite(
     ctx: ?*JSContextRef,
     _: ?*JSObject,
@@ -721,6 +801,35 @@ fn sockPoll(
     const fds_ptr = api.JSObjectGetTypedArrayBytesPtr(cx, fds_obj, null) orelse return api.JSValueMakeNull(cx);
     const fds_slice: [*]const i32 = @ptrCast(@alignCast(fds_ptr));
 
+    const timeout_ms = argInt(cx, count, args, 2, 0);
+    const reused_out: ?*JSObject = if (count >= 4 and args[3] != null and api.JSValueGetTypedArrayType(cx, args[3], null) != .kJSTypedArrayTypeNone) blk: {
+        const out_obj = api.JSValueToObject(cx, args[3], null) orelse break :blk null;
+        if (api.JSObjectGetTypedArrayLength(cx, out_obj, null) < n_fds) break :blk null;
+        break :blk out_obj;
+    } else null;
+
+    // Fast path: reuse revents captured by tool_app_host.zig's kernel poll()
+    // when the FD list matches, avoiding a redundant 2nd poll() syscall per tick!
+    if (timeout_ms == 0 and has_cached_revents and n_fds == tracked_count) {
+        var matches = true;
+        for (0..n_fds) |i| {
+            if (tracked_fds[i] != @as(c_int, @intCast(fds_slice[i]))) {
+                matches = false;
+                break;
+            }
+        }
+        has_cached_revents = false;
+        if (matches) {
+            const out_ta = reused_out orelse (api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, n_fds, null) orelse return api.JSValueMakeNull(cx));
+            if (api.JSObjectGetTypedArrayBytesPtr(cx, out_ta, null)) |dst_ptr| {
+                const dst: [*]u8 = @ptrCast(dst_ptr);
+                @memcpy(dst[0..n_fds], tracked_revents[0..n_fds]);
+            }
+            return @ptrCast(out_ta);
+        }
+    }
+    has_cached_revents = false;
+
     const allocator = std.heap.smp_allocator;
     var local_pfds: [64]PollFd = undefined;
     const heap_pfds: ?[]PollFd = if (n_fds > local_pfds.len)
@@ -742,14 +851,7 @@ fn sockPoll(
         pfds[i] = .{ .fd = @intCast(fds_slice[i]), .events = ev, .revents = 0 };
     }
 
-    const timeout_ms = argInt(cx, count, args, 2, 0);
     const pr = poll(pfds.ptr, @intCast(n_fds), timeout_ms);
-
-    const reused_out: ?*JSObject = if (count >= 4 and args[3] != null and api.JSValueGetTypedArrayType(cx, args[3], null) != .kJSTypedArrayTypeNone) blk: {
-        const out_obj = api.JSValueToObject(cx, args[3], null) orelse break :blk null;
-        if (api.JSObjectGetTypedArrayLength(cx, out_obj, null) < n_fds) break :blk null;
-        break :blk out_obj;
-    } else null;
     const out_ta = reused_out orelse (api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, n_fds, null) orelse return api.JSValueMakeNull(cx));
     if (api.JSObjectGetTypedArrayBytesPtr(cx, out_ta, null)) |dst_ptr| {
         const dst: [*]u8 = @ptrCast(dst_ptr);
@@ -772,10 +874,17 @@ fn sockPoll(
 pub const MAX_TRACKED_POLL_FDS: usize = 256;
 threadlocal var tracked_fds: [MAX_TRACKED_POLL_FDS]c_int = @splat(-1);
 threadlocal var tracked_want_out: [MAX_TRACKED_POLL_FDS]u8 = @splat(0);
+threadlocal var tracked_revents: [MAX_TRACKED_POLL_FDS]u8 = @splat(0);
 threadlocal var tracked_count: usize = 0;
+threadlocal var has_cached_revents: bool = false;
 
 pub fn resetHostPoll() void {
     tracked_count = 0;
+    has_cached_revents = false;
+}
+
+pub fn trackedCount() usize {
+    return tracked_count;
 }
 
 pub fn appendTrackedPollFds(pfds: []c.pollfd, start_idx: usize) usize {
@@ -790,6 +899,35 @@ pub fn appendTrackedPollFds(pfds: []c.pollfd, start_idx: usize) usize {
         nfds += 1;
     }
     return nfds;
+}
+
+pub fn captureTrackedPollRevents(pfds: []const c.pollfd, start_idx: usize, ready_rc: c_int) void {
+    const count = @min(tracked_count, MAX_TRACKED_POLL_FDS);
+    if (count == 0) {
+        has_cached_revents = false;
+        return;
+    }
+    var p_idx = start_idx;
+    for (0..count) |i| {
+        const fd = tracked_fds[i];
+        if (fd < 0 or p_idx >= pfds.len) {
+            tracked_revents[i] = 0;
+            continue;
+        }
+        if (ready_rc <= 0) {
+            tracked_revents[i] = 0;
+        } else {
+            const rev = pfds[p_idx].revents;
+            var mask: u8 = 0;
+            if ((rev & c.POLL.IN) != 0) mask |= 1;
+            if ((rev & c.POLL.OUT) != 0) mask |= 2;
+            if ((rev & (c.POLL.ERR | c.POLL.NVAL)) != 0) mask |= 4;
+            if ((rev & c.POLL.HUP) != 0) mask |= 8;
+            tracked_revents[i] = mask;
+        }
+        p_idx += 1;
+    }
+    has_cached_revents = true;
 }
 
 fn syncHostPoll(
@@ -832,6 +970,7 @@ fn syncHostPoll(
         tracked_want_out[i] = if (want_out_ptr != null and want_out_ptr.?[i] != 0) 1 else 0;
     }
     tracked_count = n_fds;
+    has_cached_revents = false;
     return api.JSValueMakeUndefined(cx);
 }
 
@@ -1027,6 +1166,7 @@ pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     setFn(ctx, host_obj, "checkConnect", checkConnect);
     setFn(ctx, host_obj, "read", sockRead);
     setFn(ctx, host_obj, "write", sockWrite);
+    setFn(ctx, host_obj, "writeString", sockWriteString);
     setFn(ctx, host_obj, "shutdownWrite", sockShutdownWrite);
     setFn(ctx, host_obj, "close", sockClose);
     setFn(ctx, host_obj, "sockAddr", sockAddr);

@@ -208,6 +208,14 @@ fn valueToUtf8Z(allocator: std.mem.Allocator, ctx: *JSContextRef, val: ?*JSValue
 }
 
 fn makeJsString(ctx: *JSContextRef, text: []const u8) ?*JSValue {
+    var stack_z: [4096]u8 = undefined;
+    if (text.len < stack_z.len) {
+        @memcpy(stack_z[0..text.len], text);
+        stack_z[text.len] = 0;
+        const s = api.JSStringCreateWithUTF8CString(@ptrCast(&stack_z)) orelse return api.JSValueMakeNull(ctx);
+        defer api.JSStringRelease(s);
+        return api.JSValueMakeString(ctx, s);
+    }
     const allocator = std.heap.smp_allocator;
     const z = allocator.dupeSentinel(u8, text, 0) catch return api.JSValueMakeNull(ctx);
     defer allocator.free(z);
@@ -288,14 +296,16 @@ fn setNonBlocking(fd: c_int) void {
 
 fn writeAllFd(fd: c_int, data: []const u8) bool {
     var off: usize = 0;
-    const deadline_ms = nowMs() + 10_000;
+    var deadline_ms: i64 = 0;
     while (off < data.len) {
         const n = c.write(fd, data.ptr + off, data.len - off);
         if (n < 0) {
             const err = std.posix.errno(n);
             if (err == .INTR) continue;
             if (err == .AGAIN) {
-                const remaining = deadline_ms - nowMs();
+                const now = nowMs();
+                if (deadline_ms == 0) deadline_ms = now + 10_000;
+                const remaining = deadline_ms - now;
                 if (remaining <= 0) return false;
                 var pfd = c.pollfd{ .fd = fd, .events = c.POLL.OUT, .revents = 0 };
                 const prc = c.poll(@ptrCast(&pfd), 1, @intCast(@min(remaining, 2000)));
@@ -336,6 +346,7 @@ const HttpConn = struct {
     content_length: usize = 0,
     last_activity_ms: i64 = 0,
     is_head: bool = false,
+    keep_alive: bool = false,
 
     fn reset(self: *HttpConn, allocator: std.mem.Allocator) void {
         if (self.fd >= 0) {
@@ -353,6 +364,25 @@ const HttpConn = struct {
         self.content_length = 0;
         self.last_activity_ms = 0;
         self.is_head = false;
+        self.keep_alive = false;
+    }
+
+    /// Reuse an open TCP socket for the next HTTP/1.1 keep-alive request.
+    fn reuseForNextRequest(self: *HttpConn, next_req_id: u64) void {
+        const consumed = (self.header_end orelse 0) + self.content_length;
+        if (consumed < self.read_buf.items.len) {
+            const rem = self.read_buf.items.len - consumed;
+            std.mem.copyForwards(u8, self.read_buf.items[0..rem], self.read_buf.items[consumed..]);
+            self.read_buf.items.len = rem;
+        } else {
+            self.read_buf.clearRetainingCapacity();
+        }
+        self.state = .reading;
+        self.req_id = next_req_id;
+        self.header_end = null;
+        self.content_length = 0;
+        self.is_head = false;
+        self.keep_alive = false;
     }
 
     fn deinit(self: *HttpConn, allocator: std.mem.Allocator) void {
@@ -656,6 +686,7 @@ pub const Host = struct {
     listen_fd: c_int = -1,
     listen_port: u16 = 0,
     http_handler: ?*JSObject = null,
+    http_handler_raw: ?*JSObject = null,
     conns: [MAX_HTTP_CONNS]HttpConn = @splat(.{}),
     next_req_id: u64 = 1,
     // Event-loop tick hook registered by tool_app_host.js
@@ -702,7 +733,9 @@ pub const Host = struct {
 
         // HTTP server
         callback.registerCallback(self.ctx, global, "__home_app_http_serve", httpServeNative);
+        callback.registerCallback(self.ctx, global, "__home_app_http_serve_raw", httpServeRawNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_finish", httpFinishNative);
+        callback.registerCallback(self.ctx, global, "__home_app_http_finish_raw", httpFinishRawNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_stream_start", httpStreamStartNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_stream_chunk", httpStreamChunkNative);
         callback.registerCallback(self.ctx, global, "__home_app_http_stream_end", httpStreamEndNative);
@@ -791,6 +824,10 @@ pub const Host = struct {
             api.JSValueUnprotect(self.ctx, @ptrCast(h));
             self.http_handler = null;
         }
+        if (self.http_handler_raw) |h| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(h));
+            self.http_handler_raw = null;
+        }
         for (&self.conns) |*conn| conn.reset(self.allocator);
     }
 
@@ -818,6 +855,8 @@ pub const Host = struct {
             const fd = c.accept(self.listen_fd, @ptrCast(&addr), &addr_len);
             if (fd < 0) break;
             setNonBlocking(fd);
+            const nodelay_one: c_int = 1;
+            _ = c.setsockopt(fd, 6, 1, &nodelay_one, @sizeOf(c_int)); // IPPROTO_TCP, TCP_NODELAY
             var placed = false;
             for (&self.conns) |*conn| {
                 if (conn.state == .free) {
@@ -844,6 +883,14 @@ pub const Host = struct {
     }
 
     fn readConnections(self: *Host, uncaught_handler: *JSValue) !bool {
+        var any_reading = false;
+        for (&self.conns) |*conn| {
+            if (conn.state == .reading and conn.fd >= 0) {
+                any_reading = true;
+                break;
+            }
+        }
+        if (!any_reading) return false;
         var progressed = false;
         const now = nowMs();
         var tmp: [16 * 1024]u8 = undefined;
@@ -906,11 +953,6 @@ pub const Host = struct {
     }
 
     fn dispatchHttpConn(self: *Host, conn: *HttpConn, uncaught_handler: *JSValue) !void {
-        const handler = self.http_handler orelse {
-            _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            conn.reset(self.allocator);
-            return;
-        };
         const hend = conn.header_end orelse {
             conn.reset(self.allocator);
             return;
@@ -918,6 +960,49 @@ pub const Host = struct {
         const header_block = conn.read_buf.items[0 .. hend - 4];
         const body_end = @min(conn.read_buf.items.len, hend + conn.content_length);
         const body_bytes = conn.read_buf.items[hend..body_end];
+
+        // Fast raw HTTP dispatch path for node:http.createServer: skips JSON header
+        // serialization, full_url allocation, and Web Request/Response wrapper overhead.
+        if (self.http_handler_raw) |raw_handler| {
+            const first_crlf = std.mem.indexOf(u8, header_block, "\r\n");
+            const req_line = if (first_crlf) |idx| header_block[0..idx] else header_block;
+            const raw_headers = if (first_crlf) |idx| header_block[idx + 2 ..] else "";
+            var parts = std.mem.splitScalar(u8, req_line, ' ');
+            const method = parts.next() orelse "GET";
+            const target = parts.next() orelse "/";
+            const proto = parts.next() orelse "HTTP/1.1";
+
+            conn.is_head = std.ascii.eqlIgnoreCase(method, "HEAD");
+            conn.keep_alive = requestWantsKeepAlive(proto, raw_headers);
+            conn.state = .waiting_js;
+
+            const args = [_]?*JSValue{
+                api.JSValueMakeNumber(self.ctx, @floatFromInt(conn.req_id)),
+                makeJsString(self.ctx, method),
+                makeJsString(self.ctx, target),
+                makeJsString(self.ctx, raw_headers),
+                if (body_bytes.len > 0) makeJsUint8Array(self.ctx, body_bytes) else api.JSValueMakeNull(self.ctx),
+            };
+            var exc: ?*JSValue = null;
+            _ = api.JSObjectCallAsFunction(self.ctx, raw_handler, null, args.len, &args, &exc);
+            if (exc) |thrown| {
+                const msg = evaluate.valueToUtf8(self.allocator, self.ctx, thrown) catch null;
+                defer if (msg) |m| self.allocator.free(m);
+                std.debug.print("home-app http handler error: {s}\n", .{msg orelse "exception"});
+                if (conn.state == .waiting_js and conn.fd >= 0) {
+                    _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error");
+                    conn.reset(self.allocator);
+                }
+                _ = uncaught_handler;
+            }
+            return;
+        }
+
+        const handler = self.http_handler orelse {
+            _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            conn.reset(self.allocator);
+            return;
+        };
 
         // Parse request line: METHOD SP target SP HTTP/1.x
         var lines = std.mem.splitSequence(u8, header_block, "\r\n");
@@ -1007,26 +1092,44 @@ pub const Host = struct {
     /// and POSIX signals until no referenced handle remains.
     pub fn runEventLoop(self: *Host, timers: *timers_mod.Loop, uncaught_handler: *JSValue) !?[]u8 {
         var idle_iters: u32 = 0;
+        var need_initial_checkpoint = true;
         while (true) {
             var did_work = false;
+            var js_already_drained = false;
 
             // 1. Timers + immediates + microtasks
-            const tstep = try timers.stepOnce(uncaught_handler);
+            const tstep = try timers.stepOnceFast(uncaught_handler, need_initial_checkpoint);
+            need_initial_checkpoint = false;
             if (tstep.diagnostic) |diag| return diag;
-            if (tstep.progressed) did_work = true;
+            if (tstep.progressed) {
+                did_work = true;
+                js_already_drained = true;
+            }
 
             // 2. Accept & read HTTP connections
             if (self.acceptConnections()) did_work = true;
-            if (try self.readConnections(uncaught_handler)) did_work = true;
+            if (try self.readConnections(uncaught_handler)) {
+                did_work = true;
+                js_already_drained = true;
+            }
 
-            // 3. JS event tick (pipes, async children, background fetches, POSIX signals)
+            // 3. JS event tick (sockets, pipes, async children, background fetches, POSIX signals)
             const tick = try self.callEventTick(uncaught_handler);
-            if (tick.worked) did_work = true;
+            if (tick.worked) {
+                did_work = true;
+                js_already_drained = true;
+            }
 
-            // 4. Drain microtasks whenever anything happened
+            // 4. Drain microtasks / unhandled rejections whenever anything happened.
+            //    Note: JSObjectCallAsFunction on zig-js already drains microtasks before
+            //    returning, so when JS just ran we only need the fast rejection check!
             if (did_work) {
                 self.gc_work_ops +|= 1;
-                if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
+                if (js_already_drained) {
+                    if (try timers.checkpointRejectionsOnly(uncaught_handler)) |diag| return diag;
+                } else {
+                    if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
+                }
                 idle_iters = 0;
                 continue;
             }
@@ -1034,10 +1137,10 @@ pub const Host = struct {
             // 4b. Quiescent garbage collection: safe because no JS frame is on
             //     the stack here. Reclaims per-request / per-scan allocations
             //     so long-running desktop agents stay at a flat memory footprint.
-            if (self.gc_requested or self.gc_work_ops > 0) {
+            if (self.gc_requested or self.gc_work_ops >= 32) {
                 const now = nowMs();
                 const elapsed = now - self.last_gc_ms;
-                if (self.gc_requested or (self.gc_work_ops >= 8 and elapsed >= 500) or elapsed >= 2500) {
+                if (self.gc_requested or (self.gc_work_ops >= 32 and elapsed >= 500) or elapsed >= 2500) {
                     self.gc_requested = false;
                     self.gc_work_ops = 0;
                     self.last_gc_ms = now;
@@ -1083,6 +1186,7 @@ pub const Host = struct {
                     nfds += 1;
                 }
             }
+            const tracked_start = nfds;
             nfds = tool_sockets.appendTrackedPollFds(&pfds, nfds);
 
             var timeout_ms: i32 = 250;
@@ -1092,7 +1196,8 @@ pub const Host = struct {
             if (g_pending_signals.load(.acquire) != 0) timeout_ms = 0;
 
             if (nfds > 0) {
-                _ = c.poll(@ptrCast(&pfds), @intCast(nfds), timeout_ms);
+                const prc = c.poll(@ptrCast(&pfds), @intCast(nfds), timeout_ms);
+                tool_sockets.captureTrackedPollRevents(pfds[0..nfds], tracked_start, prc);
                 drainWakePipe();
                 // Clear SIGCHLD-only wake bit after waking so we don't spin if
                 // a child exited and was already reaped (e.g. spawnSync).
@@ -1130,7 +1235,7 @@ fn currentHost(ctx: *JSContextRef) ?*Host {
 // Native Callbacks — HTTP Server
 // ---------------------------------------------------------------------------
 
-fn httpServeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+fn httpServeImpl(ctx: ?*JSContextRef, argc: usize, argv: [*c]const ?*JSValue, is_raw: bool) ?*JSValue {
     const cx = ctx orelse return null;
     const host = currentHost(cx) orelse return api.JSValueMakeNull(cx);
     if (argc < 3) return api.JSValueMakeNull(cx);
@@ -1174,9 +1279,235 @@ fn httpServeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
     api.JSValueProtect(cx, @ptrCast(handler_obj));
     host.listen_fd = fd;
     host.listen_port = actual_port;
-    host.http_handler = handler_obj;
+    if (is_raw) {
+        host.http_handler_raw = handler_obj;
+    } else {
+        host.http_handler = handler_obj;
+    }
 
     return api.JSValueMakeNumber(cx, @floatFromInt(actual_port));
+}
+
+fn httpServeNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    return httpServeImpl(ctx, argc, argv, false);
+}
+
+fn httpServeRawNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    return httpServeImpl(ctx, argc, argv, true);
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn requestWantsKeepAlive(proto: []const u8, raw_headers: []const u8) bool {
+    const is_http11 = std.mem.endsWith(u8, proto, "1.1");
+    var pos: usize = 0;
+    while (pos < raw_headers.len) {
+        const line_end = std.mem.indexOfPos(u8, raw_headers, pos, "\r\n") orelse raw_headers.len;
+        const line = raw_headers[pos..line_end];
+        if (line.len > 11 and line[10] == ':' and std.ascii.eqlIgnoreCase(line[0..10], "connection")) {
+            const val = std.mem.trim(u8, line[11..], " \t");
+            if (containsIgnoreCase(val, "close")) return false;
+            if (containsIgnoreCase(val, "keep-alive")) return true;
+        }
+        pos = if (line_end + 2 <= raw_headers.len) line_end + 2 else raw_headers.len;
+    }
+    return is_http11;
+}
+
+fn responseForcesClose(raw_headers: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < raw_headers.len) {
+        const line_end = std.mem.indexOfPos(u8, raw_headers, pos, "\r\n") orelse raw_headers.len;
+        const line = raw_headers[pos..line_end];
+        if (line.len > 11 and line[10] == ':' and std.ascii.eqlIgnoreCase(line[0..10], "connection")) {
+            const val = std.mem.trim(u8, line[11..], " \t");
+            if (containsIgnoreCase(val, "close")) return true;
+        }
+        pos = if (line_end + 2 <= raw_headers.len) line_end + 2 else raw_headers.len;
+    }
+    return false;
+}
+
+fn containsHeaderIgnoreCase(raw_headers: []const u8, needle: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < raw_headers.len) {
+        const line_end = std.mem.indexOfPos(u8, raw_headers, pos, "\r\n") orelse raw_headers.len;
+        const line = raw_headers[pos..line_end];
+        if (line.len > needle.len and line[needle.len] == ':' and std.ascii.eqlIgnoreCase(line[0..needle.len], needle)) {
+            return true;
+        }
+        pos = if (line_end + 2 <= raw_headers.len) line_end + 2 else raw_headers.len;
+    }
+    return false;
+}
+
+/// Zero-JSON, stack-buffered raw HTTP/1.1 response writer for node:http.createServer.
+/// Args: (reqId, status, rawHeadersStr, bodyStrOrUint8ArrayOrNull, hasContentLengthBool, hasConnectionBool)
+fn httpFinishRawNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeBoolean(cx, false);
+    if (argc < 3) return api.JSValueMakeBoolean(cx, false);
+
+    const req_id: u64 = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    var target: ?*HttpConn = null;
+    for (&host.conns) |*conn| {
+        if (conn.state == .waiting_js and conn.req_id == req_id) {
+            target = conn;
+            break;
+        }
+    }
+    const conn = target orelse return api.JSValueMakeBoolean(cx, false);
+    var keep_conn = false;
+    defer if (!keep_conn) conn.reset(host.allocator);
+    if (conn.fd < 0) return api.JSValueMakeBoolean(cx, false);
+
+    const status_f = api.JSValueToNumber(cx, argv[1], null);
+    const status: u16 = if (std.math.isFinite(status_f) and status_f >= 100 and status_f <= 599) @intFromFloat(status_f) else 200;
+
+    // Extract raw headers into a stack buffer when <= 4 KB (zero heap alloc).
+    var raw_hdr_stack: [4096]u8 = undefined;
+    var raw_hdr_heap: ?[]u8 = null;
+    defer if (raw_hdr_heap) |h| host.allocator.free(h);
+    var raw_headers: []const u8 = "";
+    if (argv[2] != null and !api.JSValueIsNull(cx, argv[2]) and !api.JSValueIsUndefined(cx, argv[2])) {
+        if (api.JSValueToStringCopy(cx, argv[2], null)) |hstr| {
+            defer api.JSStringRelease(hstr);
+            const max_len = api.JSStringGetMaximumUTF8CStringSize(hstr);
+            if (max_len <= raw_hdr_stack.len) {
+                const n = api.JSStringGetUTF8CString(hstr, &raw_hdr_stack, raw_hdr_stack.len);
+                raw_headers = if (n > 0) raw_hdr_stack[0 .. n - 1] else "";
+            } else {
+                const buf = host.allocator.alloc(u8, max_len) catch return api.JSValueMakeBoolean(cx, false);
+                raw_hdr_heap = buf;
+                const n = api.JSStringGetUTF8CString(hstr, buf.ptr, buf.len);
+                raw_headers = if (n > 0) buf[0 .. n - 1] else "";
+            }
+        }
+    }
+
+    // Extract body directly from either a JS string (into stack buffer if <= 4 KB) or a Uint8Array/Buffer.
+    var body_stack: [4096]u8 = undefined;
+    var body_heap: ?[]u8 = null;
+    defer if (body_heap) |b| host.allocator.free(b);
+    var body_slice: []const u8 = "";
+    if (argc >= 4 and argv[3] != null and !api.JSValueIsNull(cx, argv[3]) and !api.JSValueIsUndefined(cx, argv[3])) {
+        if (api.JSValueIsString(cx, argv[3])) {
+            if (api.JSValueToStringCopy(cx, argv[3], null)) |bstr| {
+                defer api.JSStringRelease(bstr);
+                const max_len = api.JSStringGetMaximumUTF8CStringSize(bstr);
+                if (max_len <= body_stack.len) {
+                    const n = api.JSStringGetUTF8CString(bstr, &body_stack, body_stack.len);
+                    body_slice = if (n > 0) body_stack[0 .. n - 1] else "";
+                } else {
+                    const buf = host.allocator.alloc(u8, max_len) catch return api.JSValueMakeBoolean(cx, false);
+                    body_heap = buf;
+                    const n = api.JSStringGetUTF8CString(bstr, buf.ptr, buf.len);
+                    body_slice = if (n > 0) buf[0 .. n - 1] else "";
+                }
+            }
+        } else if (getTypedArraySlice(cx, argv[3])) |slice| {
+            body_slice = slice;
+        }
+    }
+
+    const has_cl = if (argc >= 5 and argv[4] != null and api.JSValueIsBoolean(cx, argv[4]))
+        api.JSValueToBoolean(cx, argv[4])
+    else
+        containsHeaderIgnoreCase(raw_headers, "content-length");
+    const has_conn = if (argc >= 6 and argv[5] != null and api.JSValueIsBoolean(cx, argv[5]))
+        api.JSValueToBoolean(cx, argv[5])
+    else
+        containsHeaderIgnoreCase(raw_headers, "connection");
+
+    var status_buf: [64]u8 = undefined;
+    const status_line = std.fmt.bufPrint(&status_buf, "HTTP/1.1 {d} {s}\r\n", .{ status, statusReason(status) }) catch "HTTP/1.1 200 OK\r\n";
+    var cl_buf: [48]u8 = undefined;
+    const cl_line: []const u8 = if (!has_cl)
+        (std.fmt.bufPrint(&cl_buf, "Content-Length: {d}\r\n", .{body_slice.len}) catch "")
+    else
+        "";
+    const keep_open = conn.keep_alive and !responseForcesClose(raw_headers);
+    // If the client requested Connection: close (keep_open == false) but the handler
+    // wrote a `connection: keep-alive` header, replace it with `Connection: close` so
+    // HTTP/1.1 clients never attempt to reuse a socket we are closing.
+    var filtered_hdr_stack: [4096]u8 = undefined;
+    var effective_headers: []const u8 = raw_headers;
+    var effective_has_conn = has_conn;
+    if (!keep_open and has_conn and raw_headers.len <= filtered_hdr_stack.len) {
+        var foff: usize = 0;
+        var pos: usize = 0;
+        while (pos < raw_headers.len) {
+            const line_end = std.mem.indexOfPos(u8, raw_headers, pos, "\r\n") orelse raw_headers.len;
+            const line = raw_headers[pos..line_end];
+            const next_pos = if (line_end + 2 <= raw_headers.len) line_end + 2 else raw_headers.len;
+            if (!(line.len > 10 and line[10] == ':' and std.ascii.eqlIgnoreCase(line[0..10], "connection"))) {
+                const seg = raw_headers[pos..next_pos];
+                @memcpy(filtered_hdr_stack[foff .. foff + seg.len], seg);
+                foff += seg.len;
+            }
+            pos = next_pos;
+        }
+        effective_headers = filtered_hdr_stack[0..foff];
+        effective_has_conn = false;
+    }
+    const conn_line: []const u8 = if (!effective_has_conn)
+        (if (keep_open) "Connection: keep-alive\r\n" else "Connection: close\r\n")
+    else
+        "";
+    const body_to_send: []const u8 = if (conn.is_head) "" else body_slice;
+
+    var write_ok = false;
+    const total_len = status_line.len + effective_headers.len + cl_line.len + conn_line.len + 2 + body_to_send.len;
+    var out_stack: [8192]u8 = undefined;
+    if (total_len <= out_stack.len) {
+        var off: usize = 0;
+        @memcpy(out_stack[off .. off + status_line.len], status_line);
+        off += status_line.len;
+        @memcpy(out_stack[off .. off + effective_headers.len], effective_headers);
+        off += effective_headers.len;
+        @memcpy(out_stack[off .. off + cl_line.len], cl_line);
+        off += cl_line.len;
+        @memcpy(out_stack[off .. off + conn_line.len], conn_line);
+        off += conn_line.len;
+        out_stack[off] = '\r';
+        out_stack[off + 1] = '\n';
+        off += 2;
+        if (body_to_send.len > 0) {
+            @memcpy(out_stack[off .. off + body_to_send.len], body_to_send);
+            off += body_to_send.len;
+        }
+        write_ok = writeAllFd(conn.fd, out_stack[0..off]);
+    } else {
+        // Large response fallback
+        var hdr_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer hdr_buf.deinit(host.allocator);
+        if (hdr_buf.ensureTotalCapacity(host.allocator, status_line.len + effective_headers.len + cl_line.len + conn_line.len + 2)) {
+            hdr_buf.appendSliceAssumeCapacity(status_line);
+            hdr_buf.appendSliceAssumeCapacity(effective_headers);
+            hdr_buf.appendSliceAssumeCapacity(cl_line);
+            hdr_buf.appendSliceAssumeCapacity(conn_line);
+            hdr_buf.appendSliceAssumeCapacity("\r\n");
+            if (writeAllFd(conn.fd, hdr_buf.items)) {
+                write_ok = if (body_to_send.len > 0) writeAllFd(conn.fd, body_to_send) else true;
+            }
+        } else |_| {}
+    }
+
+    if (write_ok and keep_open) {
+        const next_id = host.next_req_id;
+        host.next_req_id += 1;
+        conn.reuseForNextRequest(next_id);
+        keep_conn = true;
+    }
+    host.gc_work_ops +|= 1;
+    return api.JSValueMakeBoolean(cx, write_ok);
 }
 
 fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
@@ -1243,8 +1574,8 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
 
     var hdr_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer hdr_buf.deinit(host.allocator);
-    const status_line = std.fmt.allocPrint(host.allocator, "HTTP/1.1 {d} {s}\r\n", .{ status, statusReason(status) }) catch return api.JSValueMakeBoolean(cx, false);
-    defer host.allocator.free(status_line);
+    var status_stack: [64]u8 = undefined;
+    const status_line = std.fmt.bufPrint(&status_stack, "HTTP/1.1 {d} {s}\r\n", .{ status, statusReason(status) }) catch "HTTP/1.1 200 OK\r\n";
     hdr_buf.appendSlice(host.allocator, status_line) catch return api.JSValueMakeBoolean(cx, false);
 
     var has_content_length = false;
@@ -1269,8 +1600,8 @@ fn httpFinishNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     } else |_| {}
 
     if (!has_content_length) {
-        const cl = std.fmt.allocPrint(host.allocator, "Content-Length: {d}\r\n", .{body_len}) catch return api.JSValueMakeBoolean(cx, false);
-        defer host.allocator.free(cl);
+        var cl_stack: [48]u8 = undefined;
+        const cl = std.fmt.bufPrint(&cl_stack, "Content-Length: {d}\r\n", .{body_len}) catch "Content-Length: 0\r\n";
         hdr_buf.appendSlice(host.allocator, cl) catch return api.JSValueMakeBoolean(cx, false);
     }
     if (!has_connection) {
@@ -2697,6 +3028,13 @@ fn bufToStringNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
         },
         4, 5 => {
             const mask: u16 = if (enc_code == 4) 0x7f else 0xff;
+            var stack_u16: [4096]u16 = undefined;
+            if (sub.len <= stack_u16.len) {
+                for (sub, 0..) |b, idx| stack_u16[idx] = @as(u16, b) & mask;
+                const js_s = api.JSStringCreateWithCharacters(&stack_u16, sub.len) orelse return makeJsString(cx, "");
+                defer api.JSStringRelease(js_s);
+                return api.JSValueMakeString(cx, js_s);
+            }
             const out = allocator.alloc(u16, sub.len) catch return makeJsString(cx, "");
             defer allocator.free(out);
             for (sub, 0..) |b, idx| out[idx] = @as(u16, b) & mask;

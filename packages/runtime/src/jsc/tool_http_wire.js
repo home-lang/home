@@ -508,12 +508,12 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       this.statusCode = code;
       if (typeof statusMessage === 'string') {
-        if (/[^\t\x20-\x7e\x80-\xff]/.test(statusMessage)) {
+        if (hasInvalidHeaderChar(statusMessage)) {
           throw makeErr('ERR_INVALID_CHAR', 'Invalid character in statusMessage', TypeError);
         }
         this.statusMessage = statusMessage;
       } else {
-        if (typeof this.statusMessage === 'string' && /[^\t\x20-\x7e\x80-\xff]/.test(this.statusMessage)) {
+        if (typeof this.statusMessage === 'string' && hasInvalidHeaderChar(this.statusMessage)) {
           throw makeErr('ERR_INVALID_CHAR', 'Invalid character in statusMessage', TypeError);
         }
         headers = statusMessage;
@@ -523,8 +523,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
           this.setHeader(String(headers[i]), headers[i + 1]);
         }
       } else if (headers && typeof headers === 'object') {
-        for (const [k, v] of Object.entries(headers)) {
-          if (v !== undefined) this.setHeader(k, v);
+        for (const k in headers) {
+          if (Object.prototype.hasOwnProperty.call(headers, k)) {
+            const v = headers[k];
+            if (v !== undefined) this.setHeader(k, v);
+          }
         }
       }
       this.headersSent = true;
@@ -657,11 +660,15 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       }
       const isUtf8StringChunk = typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8');
       const buf = (chunk !== undefined && chunk !== null && !isUtf8StringChunk) ? toBuf(chunk, encoding) : null;
-      const chunkByteLen = isUtf8StringChunk ? Buffer.byteLength(chunk, 'utf8') : (buf ? buf.byteLength : 0);
-      if (!this._hasBody() && this._rejectNonStandardBodyWrites && chunkByteLen > 0) {
+      const hasBody = this._hasBody();
+      const needByteLen = !isUtf8StringChunk || !hasBody || this.strictContentLength || !this.hasHeader('content-length');
+      const chunkByteLen = needByteLen
+        ? (isUtf8StringChunk ? Buffer.byteLength(chunk, 'utf8') : (buf ? buf.byteLength : 0))
+        : chunk.length;
+      if (!hasBody && this._rejectNonStandardBodyWrites && chunkByteLen > 0) {
         throw makeErr('ERR_HTTP_BODY_NOT_ALLOWED', 'Adding content for this request method or response status is not allowed.');
       }
-      if (this._hasBody() && this.strictContentLength && this.hasHeader('content-length')) {
+      if (hasBody && this.strictContentLength && this.hasHeader('content-length')) {
         const expected = Number(this.getHeader('content-length'));
         const total = this._bytesWritten + chunkByteLen;
         if (Number.isFinite(expected) && total !== expected) {
@@ -730,10 +737,13 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const done = this._onFinished;
       this._onFinished = null;
       if (typeof done === 'function') done();
-      queueMicrotask(() => {
-        this.emit('finish');
-        this.emit('close');
-      });
+      const ev = this._events;
+      if (ev && ((ev.finish && ev.finish.length > 0) || (ev.close && ev.close.length > 0))) {
+        queueMicrotask(() => {
+          this.emit('finish');
+          this.emit('close');
+        });
+      }
       return this;
     }
 
@@ -1006,12 +1016,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             return;
           }
           const [method, url, proto] = parts;
-          const verParts = proto.slice(5).split('.');
-          const major = Number(verParts[0]);
-          const minor = Number(verParts[1]);
-          if (!Number.isInteger(major) || !Number.isInteger(minor)) {
-            handleClientError(makeErr('HPE_INVALID_VERSION', 'Parse Error: Invalid HTTP version'));
-            return;
+          let major = 1;
+          let minor = 1;
+          if (proto !== 'HTTP/1.1') {
+            if (proto === 'HTTP/1.0') {
+              major = 1;
+              minor = 0;
+            } else {
+              const verParts = proto.slice(5).split('.');
+              major = Number(verParts[0]);
+              minor = Number(verParts[1]);
+              if (!Number.isInteger(major) || !Number.isInteger(minor)) {
+                handleClientError(makeErr('HPE_INVALID_VERSION', 'Parse Error: Invalid HTTP version'));
+                return;
+              }
+            }
           }
 
           const parsed = parseHeaderLines(lines, 1);

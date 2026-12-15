@@ -75,6 +75,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   let pollFds = new Int32Array(pollCap);
   let pollWantOut = new Uint8Array(pollCap);
   let pollRevents = new Uint8Array(pollCap);
+  let lastSyncedCount = -1;
+  let hostFdsDirty = true;
 
   function ensurePollCapacity(n) {
     if (n > pollCap) {
@@ -85,21 +87,32 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
   }
 
-  function syncHostFds() {
+  function syncHostFds(force) {
     if (typeof native.syncHostPoll !== 'function') return;
     const n = registry.size;
+    if (!force && !hostFdsDirty && n === lastSyncedCount) return;
     if (n === 0) {
-      native.syncHostPoll(pollFds, pollWantOut, 0);
+      if (lastSyncedCount !== 0) native.syncHostPoll(pollFds, pollWantOut, 0);
+      lastSyncedCount = 0;
+      hostFdsDirty = false;
       return;
     }
     ensurePollCapacity(n);
     let idx = 0;
+    let changed = hostFdsDirty || n !== lastSyncedCount;
     for (const entry of registry.values()) {
-      pollFds[idx] = entry.fd;
-      pollWantOut[idx] = entry.wantOut() ? 1 : 0;
+      const fd = entry.fd;
+      const wo = entry.wantOut() ? 1 : 0;
+      if (pollFds[idx] !== fd || pollWantOut[idx] !== wo) changed = true;
+      pollFds[idx] = fd;
+      pollWantOut[idx] = wo;
       idx++;
     }
-    native.syncHostPoll(pollFds, pollWantOut, n);
+    if (changed) {
+      native.syncHostPoll(pollFds, pollWantOut, n);
+      lastSyncedCount = n;
+    }
+    hostFdsDirty = false;
   }
 
   function syncTimerRef() {
@@ -108,7 +121,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         clearInterval(pollTimer);
         pollTimer = null;
       }
-      syncHostFds();
+      syncHostFds(false);
       return;
     }
     if (registry.size === 0) {
@@ -135,6 +148,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   function registerFd(entry) {
     if (entry.fd < 0) return;
     registry.set(entry.fd, entry);
+    hostFdsDirty = true;
     syncTimerRef();
     scheduleBurst();
   }
@@ -142,12 +156,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   function unregisterFd(fd) {
     if (fd < 0) return;
     registry.delete(fd);
+    hostFdsDirty = true;
     syncTimerRef();
   }
 
   function scheduleBurst() {
     if (globalThis.__home_tool_net_host_integrated) {
-      syncHostFds();
+      hostFdsDirty = true;
+      syncHostFds(false);
       return;
     }
     if (burstScheduled || registry.size === 0) return;
@@ -205,7 +221,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (entry.refd) { anyRefd = true; break; }
     }
     if (globalThis.__home_tool_net_host_integrated) {
-      syncHostFds();
+      if (anyWork || hostFdsDirty || registry.size !== lastSyncedCount) syncHostFds(false);
     } else if (anyWork && registry.size > 0) {
       scheduleBurst();
     }
@@ -410,9 +426,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
               break;
             }
           } else {
-            this.bytesRead += res.byteLength;
-            this._resetTimeout();
-            const buf = Buffer.from(res.buffer, res.byteOffset, res.byteLength);
+            const rlen = res.byteLength;
+            this.bytesRead += rlen;
+            if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+            // res is a freshly allocated exclusive Uint8Array from native.read:
+            // wrap it as a Buffer in-place instead of going through Buffer.from().
+            Object.setPrototypeOf(res, Buffer.prototype);
+            const buf = res;
             const hasDataListener = this.listenerCount('data') > 0;
             const hasReadableListener = this.listenerCount('readable') > 0;
             if (hasDataListener) {
@@ -420,13 +440,15 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
               this.emit('data', payload);
             } else if (hasReadableListener) {
               this._readChunks.push(buf);
-              this._readByteLen += buf.byteLength;
+              this._readByteLen += rlen;
               this.emit('readable');
             } else {
               // Buffer until a 'data' or 'readable' listener is attached
               this._readChunks.push(buf);
-              this._readByteLen += buf.byteLength;
+              this._readByteLen += rlen;
             }
+            // Short read (< 64 KB): socket buffer is drained; avoid a guaranteed EAGAIN recv().
+            if (rlen < 65536) break;
           }
         }
       }
@@ -637,6 +659,38 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         else queueMicrotask(() => this.emit('error', err));
         return false;
       }
+      // Ultra-fast path for UTF-8 strings: encode into native thread-local scratch
+      // and send() in one C-API call with zero JS Buffer allocation!
+      if (typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8') &&
+          this._writeQueue.length === 0 && !this.connecting && this._fd >= 0 &&
+          typeof native.writeString === 'function') {
+        if (chunk.length === 0) {
+          if (typeof cb === 'function') cb(null);
+          return true;
+        }
+        const res = native.writeString(this._fd, chunk);
+        if (typeof res === 'number') {
+          if (res >= 0) {
+            this.bytesWritten += res;
+            if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+            if (typeof cb === 'function') cb(null);
+            return true;
+          }
+          const err = makeSysError(res, 'write');
+          if (typeof cb === 'function') cb(err);
+          this.destroy(err);
+          return false;
+        }
+        if (res !== null && res instanceof Uint8Array) {
+          // Partial write: res holds only the unsent tail bytes.
+          if (this._timeoutMs > 0 || this._timeoutTimer !== null) this._resetTimeout();
+          this._writeQueue.push({ buf: res, cb });
+          this._writeOffset = 0;
+          scheduleBurst();
+          return false;
+        }
+        // null -> EAGAIN or > 64KB: fall through to Buffer path below.
+      }
       const buf = toBytes(chunk, encoding);
       // Fast path: write directly when socket is connected and queue is empty
       // (avoids queue allocation, array shift, and redundant host poll sync).
@@ -758,12 +812,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     ref() {
+      if (this._refd) return this;
       this._refd = true;
       syncTimerRef();
       return this;
     }
 
     unref() {
+      if (!this._refd) return this;
       this._refd = false;
       syncTimerRef();
       return this;
@@ -968,12 +1024,14 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     ref() {
+      if (this._refd) return this;
       this._refd = true;
       syncTimerRef();
       return this;
     }
 
     unref() {
+      if (!this._refd) return this;
       this._refd = false;
       syncTimerRef();
       return this;

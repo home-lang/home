@@ -34,6 +34,7 @@ const g_io = std.Io.Threaded.global_single_threaded.io();
 const STANDALONE_TRAILER_MAGIC = "HOMESTA1";
 const STANDALONE_TRAILER_SIZE: usize = 24; // payload_len(u64) + flags(u64) + magic(8)
 const STANDALONE_FLAG_BYTECODE: u64 = 1;
+const STANDALONE_FLAG_PREEMITTED: u64 = 2;
 const BYTECODE_SECTION_MAGIC = "HOMEBC01";
 const BYTECODE_SECTION_HEADER_SIZE: usize = 8 + 4 + 32 + 8; // 52 bytes
 
@@ -101,6 +102,8 @@ pub fn tryRunEmbeddedStandalone(
             }
         }
         break :blk code_slice;
+    } else if ((flags & STANDALONE_FLAG_PREEMITTED) != 0) blk: {
+        break :blk payload;
     } else blk: {
         owned_emitted = try emitTypeScript(allocator, payload, false);
         break :blk owned_emitted.?;
@@ -247,8 +250,17 @@ fn runBuildCompileCommand(
         @memcpy(payload[BYTECODE_SECTION_HEADER_SIZE..], emitted);
         flags = STANDALONE_FLAG_BYTECODE;
     } else {
-        payload = try allocator.dupe(u8, combined.items);
-        flags = 0;
+        // Pre-emit plain JS/ESM inputs at compile time (skipping transpiler on cold start).
+        // Keep .ts/.tsx source un-preemitted unless --bytecode is passed so `--compile --bytecode`
+        // preserves its documented AOT-transpile cold-start contract over `--compile`.
+        const is_ts = std.mem.endsWith(u8, entry_path, ".ts") or std.mem.endsWith(u8, entry_path, ".tsx");
+        if (is_ts) {
+            payload = try allocator.dupe(u8, combined.items);
+            flags = 0;
+        } else {
+            payload = try emitTypeScript(allocator, combined.items, false);
+            flags = STANDALONE_FLAG_PREEMITTED;
+        }
     }
     defer allocator.free(payload);
 
@@ -465,17 +477,18 @@ fn runSourceImpl(
     defer databases.deinit();
     databases.install(global);
     tool_runtime.util_types.install(ctx, global);
-    if (test_mode) {
+    const enable_app_host = test_mode or is_app;
+    const include_compat = test_mode and !is_app;
+    if (include_compat) {
         tool_runtime.sockets.install(ctx, global);
         const enable_test = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "globalThis.__home_tool_test_mode = true;", "home:tool-test-mode", 1);
         enable_test.deinit(allocator);
+    } else if (is_app) {
+        const enable_app = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "globalThis.__home_tool_app_mode = true;", "home:tool-app-mode", 1);
+        enable_app.deinit(allocator);
     }
-    if (is_app) {
-        tool_runtime.builtins.installForApp(allocator, ctx);
-    } else {
-        tool_runtime.builtins.install(allocator, ctx);
-    }
-    var app_host: ?tool_runtime.app_host.Host = if (test_mode) tool_runtime.app_host.Host.init(allocator, ctx) else null;
+    tool_runtime.builtins.installWithMode(allocator, ctx, is_app, include_compat);
+    var app_host: ?tool_runtime.app_host.Host = if (enable_app_host) tool_runtime.app_host.Host.init(allocator, ctx) else null;
     defer if (app_host) |*h| h.deinit();
     if (app_host) |*h| {
         h.install(global, true);

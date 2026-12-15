@@ -132,22 +132,34 @@
   EventEmitter.prototype.prependOnceListener = function prependOnceListener(type, listener) {
     return addOnce(this, type, listener, true);
   };
-  EventEmitter.prototype.emit = function emit(type, ...args) {
-    const events = eventsFor(this);
+  EventEmitter.prototype.emit = function emit(type, a1, a2) {
+    const argc = arguments.length;
+    const events = this._events;
     const key = keyFor(type);
-    if (key === 'error' && events[errorMonitor]) this.emit(errorMonitor, ...args);
-    const listeners = eventsFor(this)[key];
-    if (!listeners || !listeners.length) {
+    if (key === 'error' && events && events[errorMonitor]) {
+      if (argc === 1) this.emit(errorMonitor);
+      else if (argc === 2) this.emit(errorMonitor, a1);
+      else if (argc === 3) this.emit(errorMonitor, a1, a2);
+      else {
+        const emArgs = new Array(argc);
+        emArgs[0] = errorMonitor;
+        for (let i = 1; i < argc; i++) emArgs[i] = arguments[i];
+        this.emit.apply(this, emArgs);
+      }
+    }
+    const curEvents = this._events;
+    const listeners = curEvents ? curEvents[key] : undefined;
+    if (!listeners || listeners.length === 0) {
       if (key === 'error') {
-        if (args[0] instanceof Error) throw args[0];
+        if (a1 instanceof Error) throw a1;
         let msg = 'Unhandled error event';
         if (isTestMode) {
-          if (args.length === 0 || args[0] === undefined) {
+          if (argc < 2 || a1 === undefined) {
             msg = 'Unhandled error.';
           } else {
             let formatted;
             try {
-              const ctx = args[0];
+              const ctx = a1;
               if (typeof ctx === 'string') {
                 formatted = `'${ctx.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
               } else if (ctx && typeof ctx === 'object' && typeof ctx[Symbol.for('nodejs.util.inspect.custom')] === 'function') {
@@ -157,14 +169,14 @@
                 formatted = typeof inspectFn === 'function' ? inspectFn(ctx).replace(/"([^"\\]*)"/g, "'$1'") : String(ctx);
               }
             } catch (_) {
-              formatted = Object.prototype.toString.call(args[0]);
+              formatted = Object.prototype.toString.call(a1);
             }
             msg = `Unhandled error. (${formatted})`;
           }
         }
         const error = new Error(msg);
         error.code = 'ERR_UNHANDLED_ERROR';
-        error.context = args[0];
+        error.context = a1;
         throw error;
       }
       return false;
@@ -172,13 +184,42 @@
     // Event dispatch sees the registration snapshot even when callbacks add
     // or remove listeners. Exceptions and arbitrary thrown values propagate.
     const shouldCapture = isTestMode && key !== 'error' && (this._captureRejections === true || (this._captureRejections === undefined && captureRejections === true));
-    for (const listener of listeners.slice()) {
-      const ret = listener.apply(this, args);
+    // Hot path: single listener (no snapshot slice() allocation, no rest-args array).
+    if (listeners.length === 1) {
+      const listener = listeners[0];
+      let ret;
+      if (argc === 1) ret = listener.call(this);
+      else if (argc === 2) ret = listener.call(this, a1);
+      else if (argc === 3) ret = listener.call(this, a1, a2);
+      else {
+        const rest = new Array(argc - 1);
+        for (let i = 1; i < argc; i++) rest[i - 1] = arguments[i];
+        ret = listener.apply(this, rest);
+      }
+      if (shouldCapture && ret && typeof ret.then === 'function') {
+        const self = this;
+        const capArgs = new Array(argc - 1);
+        for (let i = 1; i < argc; i++) capArgs[i - 1] = arguments[i];
+        ret.then(undefined, (err) => {
+          if (typeof self[captureRejectionSymbol] === 'function') {
+            self[captureRejectionSymbol](err, type, ...capArgs);
+          } else {
+            self.emit('error', err);
+          }
+        });
+      }
+      return true;
+    }
+    const snap = listeners.slice();
+    const rest = new Array(argc - 1);
+    for (let i = 1; i < argc; i++) rest[i - 1] = arguments[i];
+    for (let i = 0; i < snap.length; i++) {
+      const ret = snap[i].apply(this, rest);
       if (shouldCapture && ret && typeof ret.then === 'function') {
         const self = this;
         ret.then(undefined, (err) => {
           if (typeof self[captureRejectionSymbol] === 'function') {
-            self[captureRejectionSymbol](err, type, ...args);
+            self[captureRejectionSymbol](err, type, ...rest);
           } else {
             self.emit('error', err);
           }

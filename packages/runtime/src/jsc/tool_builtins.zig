@@ -12,7 +12,7 @@ fn evalBuiltin(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, source:
     return res.exception == null;
 }
 
-fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptime is_app: bool) void {
+fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptime is_app: bool, include_compat: bool) void {
     if (!evalBuiltin(allocator, ctx, minified_js.tool_events, "home:tool-events-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_buffer, "home:tool-buffer-factory-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_string_decoder, "home:tool-string-decoder-factory-install")) return;
@@ -39,21 +39,33 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
     if (!evalBuiltin(allocator, ctx, minified_js.tool_parse_args, "home:tool-parse-args-factory-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_node_extras, "home:tool-node-extras-factory-install")) return;
     if (!evalBuiltin(allocator, ctx, minified_js.tool_bun_extras, "home:tool-bun-extras-factory-install")) return;
-    if (!is_app) {
+    if (!is_app and include_compat) {
         if (!evalBuiltin(allocator, ctx, minified_js.tool_bun_test, "home:tool-bun-test-factory-install")) return;
     }
-    if (!evalBuiltin(allocator, ctx, minified_js.tool_net_dgram, "home:tool-net-dgram-install")) return;
-    if (!evalBuiltin(allocator, ctx, minified_js.tool_http_wire, "home:tool-http-wire-install")) return;
-    if (!evalBuiltin(allocator, ctx, minified_js.tool_node_compat_ext, "home:tool-node-compat-ext-install")) return;
+    // Skip ~668 KB of net_dgram + http_wire + node_compat_ext when test_mode is off
+    // (tool_builtins.js would otherwise immediately delete these hooks unused).
+    if (include_compat) {
+        if (!evalBuiltin(allocator, ctx, minified_js.tool_net_dgram, "home:tool-net-dgram-install")) return;
+        if (!evalBuiltin(allocator, ctx, minified_js.tool_http_wire, "home:tool-http-wire-install")) return;
+        if (!evalBuiltin(allocator, ctx, minified_js.tool_node_compat_ext, "home:tool-node-compat-ext-install")) return;
+    }
     _ = evalBuiltin(allocator, ctx, minified_js.tool_builtins, "home:tool-builtins-install");
 }
 
 pub fn install(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef) void {
-    installImpl(allocator, ctx, false);
+    installImpl(allocator, ctx, false, true);
+}
+
+pub fn installWithMode(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, is_app: bool, include_compat: bool) void {
+    if (is_app) {
+        installImpl(allocator, ctx, true, include_compat);
+    } else {
+        installImpl(allocator, ctx, false, include_compat);
+    }
 }
 
 /// Slim installer for standalone `home-app` binaries: omits test-runner shims
 /// (`bun:test`, `function_mocks`) that standalone applications never execute.
 pub fn installForApp(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef) void {
-    installImpl(allocator, ctx, true);
+    installImpl(allocator, ctx, true, true);
 }

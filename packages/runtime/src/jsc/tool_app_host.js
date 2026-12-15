@@ -6,7 +6,9 @@
   'use strict';
 
   const httpServe = globalThis.__home_app_http_serve;
+  const httpServeRaw = globalThis.__home_app_http_serve_raw;
   const httpFinish = globalThis.__home_app_http_finish;
+  const httpFinishRaw = globalThis.__home_app_http_finish_raw;
   const httpStreamStart = globalThis.__home_app_http_stream_start;
   const httpStreamChunk = globalThis.__home_app_http_stream_chunk;
   const httpStreamEnd = globalThis.__home_app_http_stream_end;
@@ -53,7 +55,7 @@
   const fullAppMode = Boolean(globalThis.__home_app_full_mode);
 
   const internalNames = [
-    '__home_app_http_serve', '__home_app_http_finish', '__home_app_http_stream_start',
+    '__home_app_http_serve', '__home_app_http_serve_raw', '__home_app_http_finish', '__home_app_http_finish_raw', '__home_app_http_stream_start',
     '__home_app_http_stream_chunk', '__home_app_http_stream_end', '__home_app_http_stream_open',
     '__home_app_http_stop', '__home_app_listen_open', '__home_app_listen_close',
     '__home_app_fetch_start', '__home_app_fetch_poll',
@@ -71,6 +73,9 @@
   ];
   for (let i = 0; i < internalNames.length; i++) {
     try { delete globalThis[internalNames[i]]; } catch {}
+  }
+  if (typeof httpServeRaw === 'function' && typeof httpFinishRaw === 'function') {
+    globalThis.__home_app_http_raw = { serve: httpServeRaw, finish: httpFinishRaw, stop: httpStop };
   }
 
   const builtins = globalThis.__home_tool_builtins || {};
@@ -220,7 +225,22 @@
         if (code === 4 || code === 5) return value.length;
         if (code === 6) return value.length * 2;
         if (code === 1) return Math.floor(value.length / 2);
-        if (code === 0) return bufFromStringNative(value, 0).byteLength;
+        if (code === 0) {
+          // Zero-allocation UTF-8 byte length calculation (avoids allocating a full Uint8Array).
+          let len = 0;
+          const n = value.length;
+          for (let i = 0; i < n; i++) {
+            const c = value.charCodeAt(i);
+            if (c < 0x80) len += 1;
+            else if (c < 0x800) len += 2;
+            else if (c >= 0xd800 && c <= 0xdbff && i + 1 < n) {
+              const c2 = value.charCodeAt(i + 1);
+              if (c2 >= 0xdc00 && c2 <= 0xdfff) { len += 4; i++; }
+              else len += 3;
+            } else len += 3;
+          }
+          return len;
+        }
       }
       return origByteLength(value, enc);
     };

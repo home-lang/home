@@ -1947,9 +1947,12 @@
   });
   const bunTestFactory = globalThis.__home_tool_bun_test_factory;
   delete globalThis.__home_tool_bun_test_factory;
-  if (globalThis.__home_tool_test_mode === true) {
-    delete globalThis.__home_tool_test_mode;
-    let runTestsFn = null;
+  const isTestMode = globalThis.__home_tool_test_mode === true;
+  const isAppMode = globalThis.__home_tool_app_mode === true;
+  if (isTestMode) delete globalThis.__home_tool_test_mode;
+  if (isAppMode) delete globalThis.__home_tool_app_mode;
+  let runTestsFn = null;
+  if (isTestMode) {
     let fullBunTest = null;
     if (typeof bunTestFactory === 'function') {
       fullBunTest = bunTestFactory(builtins['bun:test'], nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
@@ -2331,9 +2334,13 @@
         if (globalThis[k] === undefined) globalThis[k] = fullBunTest[k];
       }
     }
+  }
+  if (isTestMode || isAppMode) {
     const savedChildSpawnSync = childProcess.spawnSync;
     const EventEmitterCls = eventsApi.EventEmitter;
     globalThis.__home_tool_test_post_app_host = function postAppHost() {
+      const rawHttpApi = globalThis.__home_app_http_raw || null;
+      if (rawHttpApi) delete globalThis.__home_app_http_raw;
       // Preserve spec-tested native child_process.spawnSync
       if (typeof savedChildSpawnSync === 'function') {
         childProcess.spawnSync = savedChildSpawnSync;
@@ -2376,6 +2383,28 @@
           503: 'Service Unavailable', 504: 'Gateway Timeout',
         };
         const METHODS = ['DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT', 'TRACE', 'CONNECT'];
+        const SHARED_SOCKET = { remoteAddress: '127.0.0.1', remotePort: 0, remoteFamily: 'IPv4', destroy() {}, end() {}, setTimeout() {} };
+        function parseRawHeaderLines(raw) {
+          const headers = Object.create(null);
+          const rawHeaders = [];
+          if (!raw) return { headers, rawHeaders };
+          let pos = 0;
+          const len = raw.length;
+          while (pos < len) {
+            let nl = raw.indexOf('\r\n', pos);
+            if (nl === -1) nl = len;
+            const colon = raw.indexOf(':', pos);
+            if (colon > pos && colon < nl) {
+              const k = raw.slice(pos, colon).trim();
+              const v = raw.slice(colon + 1, nl).trim();
+              const lk = k.toLowerCase();
+              headers[lk] = lk in headers ? headers[lk] + ', ' + v : v;
+              rawHeaders.push(k, v);
+            }
+            pos = nl + 2;
+          }
+          return { headers, rawHeaders };
+        }
         class IncomingMessage extends EventEmitterCls {
           constructor(init) {
             super();
@@ -2386,23 +2415,41 @@
             this.url = (init && init.url) || '/';
             this.statusCode = init && init.statusCode !== undefined ? init.statusCode : null;
             this.statusMessage = init && init.statusMessage !== undefined ? init.statusMessage : null;
-            this.headers = Object.create(null);
-            this.rawHeaders = [];
-            if (init && init.headers) {
-              for (const [k, v] of init.headers) {
-                const lk = String(k).toLowerCase();
-                this.headers[lk] = lk in this.headers ? `${this.headers[lk]}, ${v}` : String(v);
-                this.rawHeaders.push(String(k), String(v));
+            this._rawHeaderStr = init && typeof init.rawHeaderStr === 'string' ? init.rawHeaderStr : null;
+            this._headersParsed = null;
+            if (this._rawHeaderStr === null) {
+              this.headers = Object.create(null);
+              this.rawHeaders = [];
+              if (init && init.headers) {
+                for (const [k, v] of init.headers) {
+                  const lk = String(k).toLowerCase();
+                  this.headers[lk] = lk in this.headers ? `${this.headers[lk]}, ${v}` : String(v);
+                  this.rawHeaders.push(String(k), String(v));
+                }
               }
             }
             this.complete = false;
             this.aborted = false;
             this.readableEnded = false;
-            this.socket = { remoteAddress: '127.0.0.1', remotePort: 0, remoteFamily: 'IPv4', destroy() {}, end() {}, setTimeout() {} };
-            this.connection = this.socket;
+            this.socket = SHARED_SOCKET;
+            this.connection = SHARED_SOCKET;
             this._enc = null;
             this._bodyBytes = (init && init.bodyBytes) || null;
             this._delivered = false;
+          }
+          get headers() {
+            if (!this._headersParsed) this._headersParsed = parseRawHeaderLines(this._rawHeaderStr);
+            return this._headersParsed.headers;
+          }
+          set headers(v) {
+            Object.defineProperty(this, 'headers', { value: v, writable: true, enumerable: true, configurable: true });
+          }
+          get rawHeaders() {
+            if (!this._headersParsed) this._headersParsed = parseRawHeaderLines(this._rawHeaderStr);
+            return this._headersParsed.rawHeaders;
+          }
+          set rawHeaders(v) {
+            Object.defineProperty(this, 'rawHeaders', { value: v, writable: true, enumerable: true, configurable: true });
           }
           setEncoding(enc) { this._enc = enc; return this; }
           resume() { this._deliverBody(); return this; }
@@ -2437,7 +2484,7 @@
           }
         }
         class ServerResponse extends EventEmitterCls {
-          constructor(onFinish) {
+          constructor(onFinish, rawReqId, rawFinishFn) {
             super();
             this.statusCode = 200;
             this.statusMessage = '';
@@ -2445,28 +2492,61 @@
             this.writableEnded = false;
             this.writableFinished = false;
             this.finished = false;
-            this._headers = new Map();
-            this._chunks = [];
+            this._headers = null;
+            this._rawHdrLines = '';
+            this._hasCL = false;
+            this._hasConn = false;
+            this._chunks = null;
             this._onFinish = onFinish;
+            this._rawReqId = rawReqId || 0;
+            this._rawFinishFn = rawFinishFn || null;
+          }
+          _ensureHeaders() {
+            if (!this._headers) this._headers = Object.create(null);
+            return this._headers;
           }
           setHeader(name, value) {
-            this._headers.set(String(name).toLowerCase(), [String(name), Array.isArray(value) ? value.join(', ') : String(value)]);
+            const orig = String(name);
+            const lk = orig.toLowerCase();
+            this._ensureHeaders()[lk] = [orig, Array.isArray(value) ? value.join(', ') : String(value)];
             return this;
           }
-          getHeader(name) { const e = this._headers.get(String(name).toLowerCase()); return e ? e[1] : undefined; }
-          getHeaders() { const o = Object.create(null); for (const [k, v] of this._headers) o[k] = v[1]; return o; }
-          getHeaderNames() { return Array.from(this._headers.keys()); }
-          hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
-          removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
+          getHeader(name) {
+            if (!this._headers) return undefined;
+            const e = this._headers[String(name).toLowerCase()];
+            return e ? e[1] : undefined;
+          }
+          getHeaders() {
+            const o = Object.create(null);
+            if (this._headers) {
+              for (const k in this._headers) o[k] = this._headers[k][1];
+            }
+            return o;
+          }
+          getHeaderNames() { return this._headers ? Object.keys(this._headers) : []; }
+          hasHeader(name) { return this._headers ? (String(name).toLowerCase() in this._headers) : false; }
+          removeHeader(name) { if (this._headers) delete this._headers[String(name).toLowerCase()]; }
           writeHead(statusCode, statusMessage, headers) {
             this.statusCode = Number(statusCode);
             if (typeof statusMessage === 'object' && statusMessage !== null) { headers = statusMessage; statusMessage = undefined; }
             if (typeof statusMessage === 'string') this.statusMessage = statusMessage;
             if (headers && typeof headers === 'object') {
-              if (Array.isArray(headers)) {
+              if (this._rawFinishFn && !this._headers && !Array.isArray(headers)) {
+                let lines = this._rawHdrLines;
+                for (const k in headers) {
+                  const v = headers[k];
+                  if (v === undefined) continue;
+                  const lk = k.toLowerCase();
+                  if (lk === 'content-length') this._hasCL = true;
+                  else if (lk === 'connection') this._hasConn = true;
+                  else if (lk === 'transfer-encoding') continue;
+                  lines += k + ': ' + (Array.isArray(v) ? v.join(', ') : String(v)) + '\r\n';
+                }
+                this._rawHdrLines = lines;
+              } else if (Array.isArray(headers)) {
                 for (let i = 0; i + 1 < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
               } else {
-                for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
+                for (const k in headers) this.setHeader(k, headers[k]);
               }
             }
             this.headersSent = true;
@@ -2475,6 +2555,7 @@
           write(chunk, encoding, cb) {
             if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
             if (chunk !== undefined && chunk !== null) {
+              if (!this._chunks) this._chunks = [];
               const buf = bufferApi.Buffer.isBuffer(chunk) ? chunk : (ArrayBuffer.isView(chunk) ? bufferApi.Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : bufferApi.Buffer.from(String(chunk), encoding || 'utf8'));
               this._chunks.push(buf);
             }
@@ -2485,21 +2566,70 @@
           end(chunk, encoding, cb) {
             if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
             else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-            if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
             if (this.writableEnded) { if (typeof cb === 'function') queueMicrotask(cb); return this; }
             this.headersSent = true;
             this.writableEnded = true;
             this.writableFinished = true;
             this.finished = true;
-            const body = bufferApi.Buffer.concat(this._chunks);
+
+            if (this._rawFinishFn) {
+              let rawHdrs = this._rawHdrLines;
+              let hasCL = this._hasCL;
+              let hasConn = this._hasConn;
+              if (this._headers) {
+                for (const lk in this._headers) {
+                  if (lk === 'transfer-encoding') continue;
+                  if (lk === 'content-length') hasCL = true;
+                  else if (lk === 'connection') hasConn = true;
+                  const pair = this._headers[lk];
+                  rawHdrs += pair[0] + ': ' + pair[1] + '\r\n';
+                }
+              }
+              let bodyArg = null;
+              if (!this._chunks) {
+                if (typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8')) {
+                  bodyArg = chunk;
+                } else if (chunk instanceof Uint8Array) {
+                  bodyArg = chunk;
+                } else if (chunk !== undefined && chunk !== null) {
+                  bodyArg = ArrayBuffer.isView(chunk)
+                    ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+                    : bufferApi.Buffer.from(String(chunk), encoding || 'utf8');
+                }
+              } else {
+                if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+                bodyArg = this._chunks.length === 1 ? this._chunks[0] : bufferApi.Buffer.concat(this._chunks);
+              }
+              this._rawFinishFn(this._rawReqId, this.statusCode, rawHdrs, bodyArg, hasCL, hasConn);
+              const ev = this._events;
+              if (typeof cb === 'function' || (ev && (ev.finish || ev.close))) {
+                queueMicrotask(() => {
+                  this.emit('finish');
+                  this.emit('close');
+                  if (typeof cb === 'function') cb();
+                });
+              }
+              return this;
+            }
+
+            if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+            const body = this._chunks ? (this._chunks.length === 1 ? this._chunks[0] : bufferApi.Buffer.concat(this._chunks)) : new Uint8Array(0);
             const hdrs = {};
-            for (const [, [origName, val]] of this._headers) hdrs[origName] = val;
+            if (this._headers) {
+              for (const lk in this._headers) {
+                const pair = this._headers[lk];
+                hdrs[pair[0]] = pair[1];
+              }
+            }
             if (this._onFinish) this._onFinish(new Response(body, { status: this.statusCode, statusText: this.statusMessage || STATUS_CODES[this.statusCode] || '', headers: hdrs }));
-            queueMicrotask(() => {
-              this.emit('finish');
-              this.emit('close');
-              if (typeof cb === 'function') cb();
-            });
+            const ev = this._events;
+            if (typeof cb === 'function' || (ev && (ev.finish || ev.close))) {
+              queueMicrotask(() => {
+                this.emit('finish');
+                this.emit('close');
+                if (typeof cb === 'function') cb();
+              });
+            }
             return this;
           }
           flushHeaders() { this.headersSent = true; }
@@ -2542,39 +2672,66 @@
           if (typeof cb === 'function') this.once('listening', cb);
           const self = this;
           try {
-            this._srv = bunApi.serve({
-              port,
-              hostname,
-              async fetch(webReq) {
-                let bodyBytes = null;
-                if (webReq.method !== 'GET' && webReq.method !== 'HEAD') {
-                  try { bodyBytes = new Uint8Array(await webReq.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
-                }
-                const parsedUrl = new URL(webReq.url);
+            if (rawHttpApi) {
+              const finishRaw = rawHttpApi.finish;
+              const actualPort = rawHttpApi.serve(hostname, port, function onRawHttp(reqId, method, targetUrl, rawHeadersStr, bodyBytes) {
                 const req = new IncomingMessage({
-                  method: webReq.method,
-                  url: parsedUrl.pathname + parsedUrl.search,
-                  headers: Array.from(webReq.headers.entries()),
+                  method,
+                  url: targetUrl,
+                  rawHeaderStr: rawHeadersStr,
                   bodyBytes,
                 });
-                return await new Promise(resolve => {
-                  let done = false;
-                  const finish = response => {
-                    if (done) return;
-                    done = true;
-                    self._pendingResolves.delete(finish);
-                    resolve(response);
-                  };
-                  self._pendingResolves.add(finish);
-                  const res = new ServerResponse(finish);
-                  try {
-                    self.emit('request', req, res);
-                  } catch {
-                    finish(new Response('', { status: 500 }));
+                const res = new ServerResponse(null, reqId, finishRaw);
+                try {
+                  self.emit('request', req, res);
+                } catch {
+                  if (!res.writableEnded) {
+                    res.writableEnded = true;
+                    finishRaw(reqId, 500, '', '', false, false);
                   }
-                });
-              },
-            });
+                }
+              });
+              if (actualPort === null || actualPort === undefined) {
+                const err = new Error(`Failed to start server on ${hostname}:${port}`);
+                err.code = 'EADDRINUSE';
+                throw err;
+              }
+              this._srv = { port: actualPort, hostname, stop() { rawHttpApi.stop(); } };
+            } else {
+              this._srv = bunApi.serve({
+                port,
+                hostname,
+                async fetch(webReq) {
+                  let bodyBytes = null;
+                  if (webReq.method !== 'GET' && webReq.method !== 'HEAD') {
+                    try { bodyBytes = new Uint8Array(await webReq.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
+                  }
+                  const parsedUrl = new URL(webReq.url);
+                  const req = new IncomingMessage({
+                    method: webReq.method,
+                    url: parsedUrl.pathname + parsedUrl.search,
+                    headers: Array.from(webReq.headers.entries()),
+                    bodyBytes,
+                  });
+                  return await new Promise(resolve => {
+                    let done = false;
+                    const finish = response => {
+                      if (done) return;
+                      done = true;
+                      self._pendingResolves.delete(finish);
+                      resolve(response);
+                    };
+                    self._pendingResolves.add(finish);
+                    const res = new ServerResponse(finish);
+                    try {
+                      self.emit('request', req, res);
+                    } catch {
+                      finish(new Response('', { status: 500 }));
+                    }
+                  });
+                },
+              });
+            }
             this.listening = true;
             queueMicrotask(() => this.emit('listening'));
           } catch (err) {

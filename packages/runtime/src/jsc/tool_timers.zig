@@ -80,14 +80,22 @@ const Task = struct {
 pub const Loop = struct {
     allocator: std.mem.Allocator,
     ctx: *types.JSContextRef,
-    kernel: Kernel,
+    kernel: ?Kernel = null,
+    noop_fn: ?*types.JSObject = null,
     tasks: std.ArrayListUnmanaged(Task) = .empty,
     immediates: std.ArrayListUnmanaged(Task) = .empty,
     next_id: u64 = 1,
     previous: ?*Loop = null,
 
     pub fn init(allocator: std.mem.Allocator, ctx: *types.JSContextRef) !Loop {
-        return .{ .allocator = allocator, .ctx = ctx, .kernel = try Kernel.init() };
+        return .{ .allocator = allocator, .ctx = ctx };
+    }
+
+    fn ensureKernel(self: *Loop) !Kernel {
+        if (self.kernel) |k| return k;
+        const k = try Kernel.init();
+        self.kernel = k;
+        return k;
     }
 
     pub fn install(self: *Loop, global: *types.JSGlobalObject) void {
@@ -108,7 +116,14 @@ pub const Loop = struct {
         self.tasks.deinit(self.allocator);
         for (self.immediates.items) |task| self.release(task);
         self.immediates.deinit(self.allocator);
-        _ = std.c.close(self.kernel.fd);
+        if (self.noop_fn) |nf| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(nf));
+            self.noop_fn = null;
+        }
+        if (self.kernel) |k| {
+            _ = std.c.close(k.fd);
+            self.kernel = null;
+        }
     }
 
     fn enqueue(self: *Loop, function: *types.JSObject, milliseconds: u64, referenced: bool, repeat: bool) !u64 {
@@ -148,8 +163,21 @@ pub const Loop = struct {
     /// microtask checkpoints. Designed to integrate with an outer poll() loop
     /// (HTTP server, async pipes, background fetches, POSIX signals).
     pub fn stepOnce(self: *Loop, handler: *types.JSValue) !StepResult {
+        return self.stepOnceWithCheckpoint(handler, true);
+    }
+
+    pub fn stepOnceFast(self: *Loop, handler: *types.JSValue, run_initial_checkpoint: bool) !StepResult {
+        return self.stepOnceWithCheckpoint(handler, run_initial_checkpoint);
+    }
+
+    fn stepOnceWithCheckpoint(self: *Loop, handler: *types.JSValue, run_initial_checkpoint: bool) !StepResult {
         var progressed = false;
-        if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+        if (run_initial_checkpoint) {
+            if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
+        }
+        if (self.tasks.items.len == 0 and self.immediates.items.len == 0) {
+            return .{ .progressed = false, .diagnostic = null, .next_wait_ms = null };
+        }
         const timer_cutoff = self.next_id - 1;
         const phase_time = try now();
         while (self.earliestTimer(timer_cutoff, phase_time)) |index| {
@@ -224,13 +252,33 @@ pub const Loop = struct {
         return null;
     }
 
+    fn ensureNoopFn(self: *Loop) ?*types.JSObject {
+        if (self.noop_fn) |nf| return nf;
+        var exc: ?*types.JSValue = null;
+        const src = "(function(){})";
+        const val = api.ZJSEvaluateScriptUTF8(self.ctx, src.ptr, src.len, null, null, 1, &exc) orelse return null;
+        const obj = api.JSValueToObject(self.ctx, val, null) orelse return null;
+        api.JSValueProtect(self.ctx, @ptrCast(obj));
+        self.noop_fn = obj;
+        return obj;
+    }
+
+    pub fn checkpointRejectionsOnly(self: *Loop, handler: *types.JSValue) !?[]u8 {
+        if (comptime options.use_zig_js) return rejections.checkpoint(self.allocator, self.ctx, handler);
+        return null;
+    }
+
     pub fn checkpoint(self: *Loop, handler: *types.JSValue) !?[]u8 {
         if (comptime options.use_zig_js) {
-            // Fast microtask checkpoint: avoid JSString allocation and avoid
-            // passing a source_url that would retain a debug-script entry in
-            // the zig-js arena on every event-loop tick.
+            // Fast microtask checkpoint: invoke a cached no-op JS function so zig-js
+            // runs drainHostMicrotasks() without lexing, parsing, compiling, or
+            // allocating AST/bytecode into the realm arena on every event-loop tick.
             var exception: ?*types.JSValue = null;
-            _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &exception);
+            if (self.ensureNoopFn()) |nf| {
+                _ = api.JSObjectCallAsFunction(self.ctx, nf, null, 0, null, &exception);
+            } else {
+                _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &exception);
+            }
             if (exception) |thrown| return try evaluate.valueToUtf8(self.allocator, self.ctx, thrown);
             return rejections.checkpoint(self.allocator, self.ctx, handler);
         }
@@ -274,7 +322,8 @@ pub const Loop = struct {
             }
             if (!progressed) {
                 const index = self.earliestTimer(std.math.maxInt(u64), std.math.maxInt(u64)) orelse return null;
-                try self.kernel.waitUntil(self.tasks.items[index].deadline);
+                const k = try self.ensureKernel();
+                try k.waitUntil(self.tasks.items[index].deadline);
             }
         }
         return null;
