@@ -1,94 +1,77 @@
 ---
 title: Documentation
-description: Guides, feature references and parity status for the Home programming language.
+description: Guides, feature references, benchmarks, and parity status for the Home programming language and TypeScript toolchain.
 ---
 
 # Documentation
 
-Home is a modern programming language for systems, apps and games, plus a
-toolchain that also type-checks and builds TypeScript. Start with the guide if
-you are new; the rest of this page is a map.
+Home is a native systems programming language paired with a drop-in TypeScript compiler, a whole-program JS/TS AOT compiler, a unified runtime, and a WebAssembly backend — all in one binary.
 
-Every page says plainly what is usable today and what is still maturing. The
-[capability matrix](/docs/CAPABILITY_MATRIX) is the single honest reference if
-you only read one thing, and [parity status](/docs/PARITY-STATUS) has every
-published number with the harness that produces it.
+New here? Start with [Getting Started](/docs/guide/getting-started) or pick a path below.
 
-## Start here
+| If you want to… | Start here |
+|---|---|
+| Install Home and compile your first program | [Getting Started](/docs/guide/getting-started) |
+| Drop `home tsc` into an existing TypeScript repo | [TypeScript Compiler](/docs/features/typescript) |
+| Compile TypeScript or JS to small native binaries | [TypeScript AOT](/docs/TS_AOT_SUBSET) |
+| Try Home in the browser via WebAssembly | [Web Playground](/docs/playground) |
+| See verified speed & compatibility numbers | [Benchmarks](/docs/TS_PERFORMANCE) · [Parity Status](/docs/PARITY-STATUS) |
+| Check what is stable vs maturing | [Capability Matrix](/docs/CAPABILITY_MATRIX) |
 
-- [Getting Started](/docs/guide/getting-started) - install the toolchain, build
-  your first binary.
-- [Variables](/docs/guide/variables), [Control Flow](/docs/guide/control-flow),
-  [Functions](/docs/guide/functions) - the basics, in order.
-- [Structs & Enums](/docs/guide/structs-enums) and [Traits](/docs/guide/traits) -
-  how data and shared behaviour are modelled.
+## Language guide
 
-## Language features
+Read these in order to learn `.home` syntax and idioms:
 
-- [Pattern Matching](/docs/features/pattern-matching) - exhaustive match with
-  guards, ranges and destructuring.
-- [Type System](/docs/features/type-system) - inference, unions, null safety and
-  Result types.
-- [Generics](/docs/features/generics) - monomorphized generics with trait bounds.
-- [Macros](/docs/features/macros) - hygienic macros over the real AST.
-- [FFI](/docs/features/ffi) - calling C without a binding generator.
+1. [Getting Started](/docs/guide/getting-started) — install Home and build your first binary.
+2. [Variables](/docs/guide/variables) — bindings, mutability, constants, and types.
+3. [Control Flow](/docs/guide/control-flow) — `if`, loops, ranges, and expressions.
+4. [Functions](/docs/guide/functions) — parameters, defaults, return types, and closures.
+5. [Structs & Enums](/docs/guide/structs-enums) — modeling data cleanly.
+6. [Traits](/docs/guide/traits) — shared behavior without inheritance.
 
-## Systems concerns
+## Core features
 
-- [Memory](/docs/advanced/memory) - ownership and borrowing, no collector.
-- [Comptime](/docs/advanced/comptime) - running real code during compilation.
-- [Async](/docs/advanced/async) - tasks, channels and the scheduler.
-- [Error Handling](/docs/advanced/error-handling) - errors as values.
-- [Performance](/docs/advanced/performance) and
-  [Metaprogramming](/docs/advanced/metaprogramming).
+- [Pattern Matching](/docs/features/pattern-matching) — exhaustive `match` with guards, ranges, and destructuring.
+- [Type System](/docs/features/type-system) — inference, unions, null safety (`?.`, `?:`, `??`), and `Result` types.
+- [Generics](/docs/features/generics) — monomorphized generic types and functions with trait bounds.
+- [Macros](/docs/features/macros) — hygienic macros over the real AST.
+- [FFI](/docs/features/ffi) — calling C libraries without a binding generator.
+
+## Systems & performance
+
+- [Memory Model](/docs/advanced/memory) — ownership and borrowing with no garbage collector.
+- [Comptime](/docs/advanced/comptime) — running real Home code during compilation.
+- [Async & Concurrency](/docs/advanced/async) — `async`/`await`, tasks, and channels.
+- [Error Handling](/docs/advanced/error-handling) — `Result<T, E>` and `?` propagation.
+- [Performance](/docs/advanced/performance) & [Metaprogramming](/docs/advanced/metaprogramming).
+- [Kernel Features](/docs/KERNEL_FEATURES) & [Kernel Architecture](/docs/KERNEL_ARCHITECTURE) — freestanding OS targets.
+
+## TypeScript, AOT & toolchain
+
+- [TypeScript Compiler](/docs/features/typescript) — `home tsc` checking, emit, watch mode, and `-b` builds.
+- [TypeScript AOT](/docs/TS_AOT_SUBSET) — whole-program `--aot` and zero-runtime `--pure-native` native compilation.
+- [Web Playground (WASM)](/docs/playground) — `wasm32-wasi` backend and browser compiler.
+- [Editor & CLI Tooling](/docs/features/tooling) — `home lsp --stdio`, `home fmt`, `home fix`, `home test`, `home docs`.
+- [DX Commands](/docs/DX_COMMANDS) & [Configuration](/docs/CONFIGURATION) — CLI and `home.toml` reference.
+- [Package Management](/docs/PACKAGE-MANAGEMENT) & [Pantry](/docs/PANTRY) — dependencies and pinned toolchains.
+- [Testing Matchers](/docs/MATCHERS_REFERENCE) — assertions in `home test`.
 
 ## Language reference
 
-Per-feature pages that go deeper than the guide, roughly in the order you meet
-them.
+Deep-dive pages on individual language mechanics:
 
-- [Type Inference](/docs/TYPE_INFERENCE) and [Traits](/docs/TRAITS) - how types
-  and shared behaviour are resolved.
-- [Closures](/docs/CLOSURES), [Default Parameters](/docs/DEFAULT_PARAMETERS),
-  [Named Parameters](/docs/NAMED_PARAMETERS) and
-  [Variadic Functions](/docs/VARIADIC_FUNCTIONS) - the full call surface.
-- [Struct Literals](/docs/STRUCT_LITERALS),
-  [Array Comprehensions](/docs/ARRAY_COMPREHENSIONS) and
-  [Splat Operators](/docs/SPLAT_OPERATORS) - building values concisely.
-- [Operator Overloading](/docs/OPERATOR_OVERLOADING) and
-  [Multiple Dispatch](/docs/MULTIPLE_DISPATCH) - extending behaviour over types.
-- [Home Declarations](/docs/HOME_DECLARATIONS) - `.d.hm` files, the `.d.ts`
-  analogue for Home.
-- [Error Messages](/docs/ERROR_MESSAGES) - what the diagnostics look like and
-  why they are worded that way.
+- [Type Inference](/docs/TYPE_INFERENCE) · [Traits](/docs/TRAITS) · [Closures](/docs/CLOSURES)
+- [Default Parameters](/docs/DEFAULT_PARAMETERS) · [Named Parameters](/docs/NAMED_PARAMETERS) · [Variadic Functions](/docs/VARIADIC_FUNCTIONS)
+- [Struct Literals](/docs/STRUCT_LITERALS) · [Array Comprehensions](/docs/ARRAY_COMPREHENSIONS) · [Splat Operators](/docs/SPLAT_OPERATORS)
+- [Operator Overloading](/docs/OPERATOR_OVERLOADING) · [Multiple Dispatch](/docs/MULTIPLE_DISPATCH)
+- [Home Declarations (`.d.hm`)](/docs/HOME_DECLARATIONS) · [Error Messages](/docs/ERROR_MESSAGES)
 
 ## Standard library
 
-- [Standard Library status](/docs/reference/stdlib) - the stable
-  language-facing boundary and the experimental areas.
-- [Stdlib Modules](/docs/STDLIB-MODULES) - an implementation-source inventory
-  with validation caveats.
-- [Basics Zig Module](/docs/BASICS_MODULE_GUIDE) - the implementation-side Zig
-  wrapper used by explicitly wired packages.
-- [Typed ORM Guide](/docs/TYPED_ORM_GUIDE) - building a data-backed service end
-  to end.
-- [Kernel Features](/docs/KERNEL_FEATURES) and
-  [Kernel Architecture](/docs/KERNEL_ARCHITECTURE) - freestanding and OS work.
-
-## Toolchain
-
-- [TypeScript Compiler](/docs/features/typescript) - what `home tsc` does and how
-  its parity is measured.
-- [Editor & CLI Tooling](/docs/features/tooling) - language server, formatter,
-  test runner, package commands.
-- [Tooling Index](/docs/TOOLING_INDEX) - every tool in the repo, with its state.
-- [DX Commands](/docs/DX_COMMANDS) - the full command reference.
-- [Configuration](/docs/CONFIGURATION) - project and compiler settings.
-- [Package Management](/docs/PACKAGE-MANAGEMENT),
-  [Pantry](/docs/PANTRY) and
-  [Pantry Integration](/docs/PANTRY_INTEGRATION) - how dependencies are resolved.
-- [Testing Matchers](/docs/MATCHERS_REFERENCE) - the assertion surface of
-  `home test`.
+- [Standard Library Overview](/docs/reference/stdlib) — stable surfaces and experimental modules.
+- [Stdlib Modules](/docs/STDLIB-MODULES) — full module inventory.
+- [Basics Module](/docs/BASICS_MODULE_GUIDE) — core Zig module conventions.
+- [Typed ORM Guide](/docs/TYPED_ORM_GUIDE) — database access end to end.
 
 ## Use cases
 
@@ -99,34 +82,16 @@ them.
 - [CLI Tools](/docs/use-cases/cli-tools)
 - [TypeScript Migration](/docs/use-cases/typescript-migration)
 
-## Status and parity
+## Benchmarks, status & parity
 
-- [Parity Status](/docs/PARITY-STATUS) - every published number and the harness
-  behind it.
-- [Capability Matrix](/docs/CAPABILITY_MATRIX) - every language, codegen,
-  tooling and stdlib row with status.
-- [TypeScript](/docs/PARITY-TYPESCRIPT), [Node.js](/docs/PARITY-NODE),
-  [Bun](/docs/PARITY-BUN) and the
-  [Bun compat shim](/docs/PARITY-BUN-COMPAT) - feature-by-feature parity.
-- [TypeScript Performance](/docs/TS_PERFORMANCE) - benchmark methodology,
-  results and the correctness audits that gate them.
-- [Diagnostic Code Status](/docs/TS_DIAGNOSTIC_CODE_STATUS) and
-  [Diagnostic Reachability](/docs/TS_DIAGNOSTIC_REACHABILITY) - which `TSxxxx`
-  codes Home emits, and which are dead in the reference compiler.
-- [Roadmap](/docs/ROADMAP-WEB-COMPETITIVE) - where the runtime work is going.
+- [Benchmarks & Performance](/docs/TS_PERFORMANCE) — simple summary plus full 5-compiler matrix and archives.
+- [Parity Status](/docs/PARITY-STATUS) — headline numbers and reproduction commands.
+- [Capability Matrix](/docs/CAPABILITY_MATRIX) — every feature marked stable, maturing, or planned.
+- [TypeScript Parity](/docs/PARITY-TYPESCRIPT) · [Node.js Parity](/docs/PARITY-NODE) · [Bun Parity](/docs/PARITY-BUN) · [Test Suite Roadmap](/docs/COMPATIBILITY_STATUS)
+- [Diagnostic Codes](/docs/TS_DIAGNOSTIC_CODE_STATUS) · [Diagnostic Reachability](/docs/TS_DIAGNOSTIC_REACHABILITY)
 
-## Project internals
+## Compiler internals
 
-For contributors, or anyone who wants to know how the compiler is put together.
-
-- [Architecture](/docs/ARCHITECTURE) and
-  [Compiler Pipeline](/docs/COMPILER_PIPELINE) - how a source file becomes a
-  binary.
-- [Monorepo Structure](/docs/MONOREPO-STRUCTURE) - what lives in which package.
-- [Technical Decisions](/docs/DECISIONS) - the choices behind the design, and
-  why.
-- [Native Runtime Bindings](/docs/NATIVE_RUNTIME_BINDINGS) - how the Zig runtime
-  is exposed to JavaScript.
-- [Security Policy](/docs/SECURITY) and
-  [Security Hardening](/docs/LANGUAGE_SECURITY_HARDENING) - reporting issues and
-  the language-level guarantees.
+- [Architecture](/docs/ARCHITECTURE) · [Compiler Pipeline](/docs/COMPILER_PIPELINE) · [Monorepo Structure](/docs/MONOREPO-STRUCTURE)
+- [Technical Decisions](/docs/DECISIONS) · [Native Runtime Bindings](/docs/NATIVE_RUNTIME_BINDINGS)
+- [Security Policy](/docs/SECURITY) · [Security Hardening](/docs/LANGUAGE_SECURITY_HARDENING)

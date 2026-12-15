@@ -1,18 +1,21 @@
 ---
 layout: home
 title: Home Programming Language
-description: A systems language with native binaries, no garbage collector, and a toolchain that also type-checks and builds your TypeScript.
+description: Build native executables with no garbage collector, drop in for tsc, compile JS/TS ahead of time, and target WebAssembly from one binary.
 hero:
   text: Systems code that reads like TypeScript
-  tagline: Native binaries with no garbage collector. The same toolchain type-checks and builds the TypeScript you already have.
+  tagline: Native binaries with no garbage collector. The same single binary checks, runs, and compiles your TypeScript ahead of time.
   announcement:
     tag: Parity
-    text: See how Home measures against tsc, Node and Bun
+    text: See verified benchmarks and parity against tsc, Node, and Bun
     link: /docs/PARITY-STATUS
   actions:
     - theme: brand
-      text: Get started
+      text: Start the guide
       link: /docs/guide/getting-started
+    - theme: alt
+      text: Web Playground
+      link: /docs/playground
     - theme: alt
       text: GitHub
       link: https://github.com/home-lang/home
@@ -39,7 +42,7 @@ hero:
     - file: server.ts
       lang: ts
       content: |
-        // Plain TypeScript, run by the same binary.
+        // Plain TypeScript, checked and compiled by the same binary.
         import { readFile } from 'node:fs/promises'
 
         interface Config {
@@ -54,41 +57,46 @@ hero:
     - file: terminal
       lang: bash
       content: |
-        # A native binary, with no runtime beside it
+        # Native executable with no runtime shipped beside it
         home build src/main.home -o app
 
-        # The same toolchain checks your TypeScript
+        # Drop-in TypeScript checking using your tsconfig.json
         home tsc --noEmit
 
-        # And runs it on Home's own JS runtime
-        home run server.ts
+        # Ahead-of-time native binary from TypeScript or JS
+        home compile server.ts --aot --trim -o server
 features:
   - title: One compiler, two languages
     span: 2
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z"/><path d="M8 10h4M10 10v5M14 15h3v-5h-3"/></svg>'
-    details: Home compiles Home. It also parses, type-checks and emits TypeScript, so a mixed codebase needs one toolchain instead of two.
+    details: Home compiles .home files and also parses, type-checks, and emits TypeScript. Mixed codebases run on one binary, one cache, and one language server.
     link: /docs/features/typescript
-    linkText: How the TypeScript path works
-  - title: Every case, or it does not compile
+    linkText: How the TypeScript compiler works
+  - title: Exhaustive pattern matching
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h5l3 5 3-5h5M4 17h5l3-5"/></svg>'
-    details: Exhaustive match over enums, tuples and ranges, with guards and bindings. A missing branch is a compile error, not a runtime surprise.
+    details: Match over enums, tuples, structs, and ranges with guards and bindings. Missing a branch fails at compile time.
     link: /docs/features/pattern-matching
     linkText: See pattern matching
   - title: Memory without a collector
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="10" rx="2"/><path d="M8 7V5M12 7V5M16 7V5M8 19v-2M12 19v-2M16 19v-2"/></svg>'
-    details: Ownership and borrowing settle lifetimes at compile time. No pauses, no hand-rolled arenas, no runtime to ship beside the binary.
+    details: Ownership and borrowing settle lifetimes at compile time. Predictable latency, zero collector pauses, and freestanding kernel support.
     link: /docs/advanced/memory
     linkText: See the memory model
   - title: Compile time is just code
     span: 2
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>'
-    details: Comptime runs real Home during compilation. Build lookup tables, specialise generics and validate configuration before the binary exists.
+    details: Comptime runs real Home during compilation alongside hygienic AST macros. Compute tables, specialize generics, and validate config before the binary exists.
     link: /docs/advanced/comptime
     linkText: See comptime
-  - title: A Bun and Node compatible runtime, in progress
-    span: 3
+  - title: Whole-program JS/TS AOT and WebAssembly
+    span: 2
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>'
+    details: Compile TypeScript and JavaScript ahead of time into small native binaries with no JIT warmup, or target wasm32-wasi directly in the browser playground.
+    link: /docs/TS_AOT_SUBSET
+    linkText: Read the AOT specification
+  - title: Bun and Node compatible runtime
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>'
-    details: JavaScript runs through Home's own JavaScriptCore realm rather than a bundled Node. 24 of 47 node modules are callable today, alongside a broad Bun API surface, and the work is tracked module by module in the open.
+    details: Run TypeScript and JavaScript through Home's unified runtime. 24 of 47 node modules and a growing Bun API surface are callable today.
     link: /docs/PARITY-BUN
     linkText: Follow the runtime port
 ---
@@ -106,37 +114,133 @@ features:
       <span class="hl-metric-label">TypeScript CLI &amp; checker parity suites vs tsc / tsgo</span>
     </div>
     <div>
-      <span class="hl-metric-value">24 / 47</span>
-      <span class="hl-metric-label">node modules callable on Home's own runtime</span>
+      <span class="hl-metric-value">5.8 ms / 34 KB</span>
+      <span class="hl-metric-label">JS/TS AOT cold start and binary size on ast_transform</span>
     </div>
     <div>
       <span class="hl-metric-value">76 / ~80</span>
-      <span class="hl-metric-label">Language-server methods routed</span>
+      <span class="hl-metric-label">LSP methods routed for TypeScript and .home</span>
     </div>
   </div>
-  <p class="hl-metrics-note">Every figure is measured directly from the repository's parity harnesses and benchmark runs with pinned hardware and repeat counts. <a href="/docs/PARITY-STATUS">Read how each one is produced</a>.</p>
+  <p class="hl-metrics-note">Every figure comes directly from the repository's parity and benchmark harnesses on pinned hardware. <a href="/docs/PARITY-STATUS">See how each number is produced</a>.</p>
+</section>
+
+<section class="hl-section">
+  <div class="hl-inner">
+    <h2 class="hl-title">Benchmarks at a glance</h2>
+    <p class="hl-lead">Measured on an Apple M3 Pro (macOS arm64). Lower is better. Every compiler must pass correctness and error checks before timing starts.</p>
+    <div class="hl-bench-grid">
+      <div class="hl-bench-card">
+        <h3>TypeScript type-checking (<code>home tsc</code>)</h3>
+        <p class="hl-bench-sub">30-run medians on strict <code>--noEmit</code> projects vs <code>tsc</code> 6.0.3 and native <code>tsgo</code> 7.0.2.</p>
+        <table class="hl-bench-table">
+          <thead>
+            <tr>
+              <th>Workload</th>
+              <th class="num">tsc</th>
+              <th class="num">tsgo</th>
+              <th class="num">Home</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Startup (1 small file)</td>
+              <td class="num">255.6 ms</td>
+              <td class="num">28.7 ms</td>
+              <td class="is-highlight num">10.5 ms</td>
+            </tr>
+            <tr>
+              <td>Recursive generics</td>
+              <td class="num">194.4 ms</td>
+              <td class="num">47.2 ms</td>
+              <td class="is-highlight num">17.9 ms</td>
+            </tr>
+            <tr>
+              <td>Null-safe access (256)</td>
+              <td class="num">286.9 ms</td>
+              <td class="num">35.9 ms</td>
+              <td class="is-highlight num">29.2 ms</td>
+            </tr>
+            <tr>
+              <td>256 independent files</td>
+              <td class="num">1,067.2 ms</td>
+              <td class="num">93.8 ms</td>
+              <td class="is-highlight num">99.8 ms</td>
+            </tr>
+            <tr>
+              <td>2,048 type predicates</td>
+              <td class="num">3,215.9 ms</td>
+              <td class="num">789.8 ms</td>
+              <td class="is-highlight num">596.0 ms</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="hl-bench-card">
+        <h3>JS/TS ahead-of-time build (<code>--aot --trim</code>)</h3>
+        <p class="hl-bench-sub">5-run medians on <code>ast_transform</code> (98,298 AST nodes, byte-identical checksums).</p>
+        <table class="hl-bench-table">
+          <thead>
+            <tr>
+              <th>Variant</th>
+              <th class="num">Cold start</th>
+              <th class="num">Memory</th>
+              <th class="num">Binary</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Home AOT</strong></td>
+              <td class="is-highlight num">5.8 ms</td>
+              <td class="is-highlight num">3.7 MiB</td>
+              <td class="is-highlight num">34 KB</td>
+            </tr>
+            <tr>
+              <td>Bun run</td>
+              <td class="num">14.8 ms</td>
+              <td class="num">11.1 MiB</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td>Node.js</td>
+              <td class="num">64.6 ms</td>
+              <td class="num">41.6 MiB</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td>Legacy bytecode</td>
+              <td class="num">261.5 ms</td>
+              <td class="num">106.1 MiB</td>
+              <td class="num">46.9 MiB</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <a class="hl-status-link" href="/docs/TS_PERFORMANCE">Read the full methodology and 5-compiler matrix</a>
+  </div>
 </section>
 
 <section class="hl-band">
   <div class="hl-band-grid">
     <div>
       <h2 class="hl-title">Your TypeScript already compiles here</h2>
-      <p class="hl-lead">Home did not stop at a new language. The same binary that builds <code>.home</code> files runs a full TypeScript front end, checked against the upstream conformance corpus rather than against our own tests.</p>
+      <p class="hl-lead">The same binary that builds <code>.home</code> files runs a full TypeScript front end, checked against the upstream conformance corpus.</p>
       <ul class="hl-band-points">
-        <li><strong>Byte-for-byte diagnostics.</strong> Errors are compared against baselines generated by the reference compiler, not approximated.</li>
-        <li><strong>One command, one config.</strong> <code>home tsc</code> reads the <code>tsconfig.json</code> you already have.</li>
-        <li><strong>Drop-in by name.</strong> Symlink <code>home</code> as <code>tsc</code> and the scripts that call <code>tsc</code> keep working.</li>
+        <li><strong>Matching diagnostics.</strong> Same <code>TSxxxx</code> codes, wording, and exit status so existing CI matchers keep working.</li>
+        <li><strong>One command, one config.</strong> <code>home tsc</code> reads the <code>tsconfig.json</code> already in your repo.</li>
+        <li><strong>Drop-in by name.</strong> Symlink <code>home</code> as <code>tsc</code> for scripts that call <code>tsc</code> directly.</li>
       </ul>
     </div>
     <div class="hl-code">
-      <div class="hl-code-head">migrating an existing project</div>
+      <div class="hl-code-head">existing TypeScript project</div>
 
 ```bash
-# Point the Home toolchain at the project you already have
+# Point Home at the project you already have
 cd my-typescript-app
 home tsc --noEmit
 
-# Same diagnostics, same codes, same exit status
+# Same diagnostics, codes, and exit status
 # error TS2345: Argument of type 'string' is not
 # assignable to parameter of type 'number'.
 
@@ -150,49 +254,49 @@ home tsc --watch
 
 <section class="hl-section">
   <div class="hl-inner">
-    <h2 class="hl-title">What people build with it</h2>
-    <p class="hl-lead">Home targets the places where a runtime is a liability: fixed frame budgets, freestanding binaries, and services that have to start instantly.</p>
+    <h2 class="hl-title">What you can build with Home</h2>
+    <p class="hl-lead">Built for places where a heavy runtime gets in the way: tight frame budgets, freestanding binaries, fast CLIs, and mixed TypeScript repositories.</p>
     <div class="hl-cases">
       <a class="hl-case" href="/docs/use-cases/systems">
         <span class="hl-case-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span>
         <span>
           <span class="hl-case-title">Systems programming</span>
-          <span class="hl-case-text">Native binaries with predictable latency and direct access to the machine.</span>
+          <span class="hl-case-text">Native x86-64 and AArch64 binaries with predictable latency and direct C FFI.</span>
         </span>
       </a>
       <a class="hl-case" href="/docs/use-cases/games">
         <span class="hl-case-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="4"/><path d="M7 11v2M6 12h2M16 11h.01M18 13h.01"/></svg></span>
         <span>
           <span class="hl-case-title">Game development</span>
-          <span class="hl-case-text">A 16ms budget survives when nothing decides to collect garbage mid-frame.</span>
+          <span class="hl-case-text">Hold a 16ms frame budget with zero garbage-collection pauses.</span>
         </span>
       </a>
       <a class="hl-case" href="/docs/use-cases/web-services">
         <span class="hl-case-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18"/></svg></span>
         <span>
           <span class="hl-case-title">Web services</span>
-          <span class="hl-case-text">HTTP routing, database access and JSON in the standard library, in one binary.</span>
+          <span class="hl-case-text">HTTP routing, typed database access, and JSON compiled into one binary.</span>
         </span>
       </a>
       <a class="hl-case" href="/docs/use-cases/cli-tools">
         <span class="hl-case-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg></span>
         <span>
           <span class="hl-case-title">CLI tools</span>
-          <span class="hl-case-text">One file to ship, no interpreter to install, and start-up you can measure in microseconds.</span>
+          <span class="hl-case-text">Single-file distribution with instant cold start and kilobyte-scale AOT binaries.</span>
         </span>
       </a>
       <a class="hl-case" href="/docs/use-cases/operating-systems">
         <span class="hl-case-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4z"/><path d="M4 9h16M9 9v11"/></svg></span>
         <span>
           <span class="hl-case-title">Operating systems</span>
-          <span class="hl-case-text">Freestanding builds with no allocator and no runtime assumed underneath.</span>
+          <span class="hl-case-text">Freestanding <code>--kernel</code> builds with no allocator and no runtime underneath.</span>
         </span>
       </a>
       <a class="hl-case" href="/docs/use-cases/typescript-migration">
         <span class="hl-case-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h12l-3-3M20 16H8l3 3"/></svg></span>
         <span>
           <span class="hl-case-title">TypeScript migration</span>
-          <span class="hl-case-text">Type-check the code you have today, move the hot paths to Home when you are ready.</span>
+          <span class="hl-case-text">Check existing TypeScript today, compile hot paths ahead of time, move to Home at your own pace.</span>
         </span>
       </a>
     </div>
@@ -201,23 +305,21 @@ home tsc --watch
 
 <section class="hl-section">
   <div class="hl-inner">
-    <h2 class="hl-title">From clone to binary</h2>
-    <p class="hl-lead">Home builds itself with a Pantry-pinned Zig toolchain, so the setup is two commands and no global installs.</p>
+    <h2 class="hl-title">From install to native binary</h2>
+    <p class="hl-lead">Install a release binary in one line, or build from source using the Pantry-pinned Zig toolchain.</p>
     <div class="hl-steps">
       <div class="hl-step">
         <div>
           <div class="hl-step-head">
             <span class="hl-step-index">01</span>
-            <h3 class="hl-step-title">Install the toolchain</h3>
+            <h3 class="hl-step-title">Install Home</h3>
           </div>
-          <p class="hl-step-text">Pantry pins the exact Zig version the compiler is built against, inside the project.</p>
+          <p class="hl-step-text">Installs the unified <code>home</code> binary for macOS, Linux, or Windows (Git Bash / WSL).</p>
         </div>
         <div class="hl-code">
 
 ```bash
-git clone https://github.com/home-lang/home.git
-cd home && pantry install
-./pantry/.bin/zig build
+curl -fsSL https://raw.githubusercontent.com/home-lang/home/main/install.sh | bash
 ```
 
   </div>
@@ -228,7 +330,7 @@ cd home && pantry install
             <span class="hl-step-index">02</span>
             <h3 class="hl-step-title">Write a program</h3>
           </div>
-          <p class="hl-step-text">Functions, types and string interpolation behave the way you would guess.</p>
+          <p class="hl-step-text">Functions, types, and string interpolation behave the way you expect.</p>
         </div>
         <div class="hl-code">
 
@@ -246,14 +348,14 @@ fn main() {
         <div>
           <div class="hl-step-head">
             <span class="hl-step-index">03</span>
-            <h3 class="hl-step-title">Build and run it</h3>
+            <h3 class="hl-step-title">Build and run</h3>
           </div>
-          <p class="hl-step-text">The output is a native executable with nothing to install alongside it.</p>
+          <p class="hl-step-text">Produces a standalone native executable with nothing to install alongside it.</p>
         </div>
         <div class="hl-code">
 
 ```bash
-./zig-out/bin/home build hello.home
+home build hello.home
 ./hello
 # Hello, Home!
 ```
@@ -266,28 +368,33 @@ fn main() {
 
 <section class="hl-section">
   <div class="hl-inner">
-    <h2 class="hl-title">Where Home actually is</h2>
-    <p class="hl-lead">The compiler is under active development and the docs say so on every page. Here is the short version, so you can decide what to trust it with.</p>
+    <h2 class="hl-title">Where Home stands today</h2>
+    <p class="hl-lead">Home is under active development, and every page says plainly what works today and what is still maturing.</p>
     <div class="hl-status">
       <div class="hl-status-row">
         <span class="hl-status-name">Lexer, parser, type inference</span>
         <span class="hl-pill is-ready">Usable today</span>
-        <span class="hl-status-note">The front end handles the whole documented language surface and is regression-gated on every change.</span>
+        <span class="hl-status-note">Handles the documented language surface and is regression-gated on every change.</span>
       </div>
       <div class="hl-status-row">
-        <span class="hl-status-name">TypeScript checking</span>
+        <span class="hl-status-name">TypeScript checking (<code>home tsc</code>)</span>
         <span class="hl-pill is-ready">Usable today</span>
-        <span class="hl-status-note">3,748 of 3,817 runnable conformance cases (98.2%) and 30/30 CLI &amp; checker parity suites pass against pinned tsc 5.9/6.0 and native TS 7.0.2 baselines.</span>
+        <span class="hl-status-note">3,748 / 3,817 runnable conformance cases (98.2%), 30 / 30 CLI &amp; checker suites, and 0 reachable diagnostic codes remaining.</span>
       </div>
       <div class="hl-status-row">
-        <span class="hl-status-name">Native code generation</span>
-        <span class="hl-pill is-progress">Maturing</span>
-        <span class="hl-status-note">Single-entrypoint native builds work through LLVM. Bundling the full module graph and cross-target builds are in progress.</span>
+        <span class="hl-status-name">WebAssembly &amp; browser playground</span>
+        <span class="hl-pill is-ready">Usable today</span>
+        <span class="hl-status-note">Pure Zig <code>wasm32-wasi</code> backend and ~358 KiB client-side browser compiler with WAT, AST, and shareable links.</span>
       </div>
       <div class="hl-status-row">
-        <span class="hl-status-name">Bun-compatible runtime</span>
+        <span class="hl-status-name">Native &amp; JS/TS AOT codegen</span>
         <span class="hl-pill is-progress">Maturing</span>
-        <span class="hl-status-note">JavaScript runs through Home's own JavaScriptCore realm, with 24 node modules callable so far.</span>
+        <span class="hl-status-note">Direct x86-64 and AArch64 emitters, freestanding <code>--kernel</code> builds, and whole-program JS/TS AOT with zero-JIT <code>libhome-aot-rt</code>.</span>
+      </div>
+      <div class="hl-status-row">
+        <span class="hl-status-name">Bun &amp; Node.js runtime</span>
+        <span class="hl-pill is-progress">Maturing</span>
+        <span class="hl-status-note">Unified runtime with 24 of 47 <code>node:*</code> modules callable today and 552 / 1,193 Bun runtime files integrated.</span>
       </div>
     </div>
     <a class="hl-status-link" href="/docs/CAPABILITY_MATRIX">Read the full capability matrix</a>
@@ -295,11 +402,11 @@ fn main() {
 </section>
 
 <section class="hl-close">
-  <h2 class="hl-title">Try it on something small</h2>
-  <p class="hl-lead">A CLI tool, a parser, one service. Half an hour is enough to know whether the language fits your head.</p>
+  <h2 class="hl-title">Try Home on something small</h2>
+  <p class="hl-lead">Run <code>home tsc --noEmit</code> on a TypeScript repo, or build a small CLI in <code>.home</code>. Fifteen minutes is enough to see how it feels.</p>
   <div class="hl-close-actions">
-    <a class="BPButton BPButton-brand" href="/docs/guide/getting-started">Get started</a>
-    <a class="BPButton BPButton-alt" href="/docs/features/typescript">Read the TypeScript story</a>
+    <a class="BPButton BPButton-brand" href="/docs/guide/getting-started">Start the guide</a>
+    <a class="BPButton BPButton-alt" href="/docs/features/typescript">Explore the TypeScript compiler</a>
   </div>
 </section>
 

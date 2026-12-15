@@ -1,5 +1,6 @@
 ---
-description: "Specification for the statically resolvable TypeScript subset lowered ahead-of-time from type-checked HIR to native code without a JS runtime."
+title: TypeScript AOT Compilation
+description: "Specification for whole-program JS/TS ahead-of-time compilation and the statically resolvable pure-native TypeScript subset."
 ---
 
 # TypeScript AOT Compilation & Pure-Native Subset Specification

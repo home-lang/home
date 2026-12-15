@@ -1,224 +1,143 @@
 ---
 title: Getting Started
-description: Install Home's pinned toolchain, build the compiler, and create, compile, and run your first Home program.
+description: Install Home in one command or build from source, then compile your first .home binary and run home tsc on TypeScript.
 ---
 
 # Getting Started
 
-This guide will walk you through installing the Home compiler and writing your first program.
+Get Home installed and run your first native program or TypeScript check in under five minutes.
 
-## Prerequisites
+## 1. Install Home
 
-Home is written in Zig and is built with the Pantry-pinned Zig 0.17 dev toolchain.
-
-### Installing the Toolchain
+Install the latest release binary (macOS, Linux, or Windows via Git Bash / WSL):
 
 ```bash
-pantry install
+curl -fsSL https://raw.githubusercontent.com/home-lang/home/main/install.sh | bash
 ```
 
-Verify your installation:
+Verify it is on your `PATH`:
 
 ```bash
-./pantry/ziglang.org/v0.17.0-dev.263+0add2dfc4/zig version
-# Should output: 0.17.0-dev.263+0add2dfc4
+home --version
 ```
 
-## Building the Compiler
+### Building from source instead
 
-Clone the Home repository and build the compiler:
+Home pins its own Zig toolchain through Pantry, so nothing needs to be installed globally:
 
 ```bash
 git clone https://github.com/home-lang/home.git
 cd home
 pantry install
-./pantry/ziglang.org/v0.17.0-dev.263+0add2dfc4/zig build
-```
-
-This will create the Home compiler at `./zig-out/bin/home`.
-
-### Verify Installation
-
-```bash
+./pantry/.bin/zig build
 ./zig-out/bin/home --version
 ```
 
-## Hello World
+## 2. Write and compile a `.home` program
 
-Create a new file called `hello.home`:
+Source files use `.home` (or `.hm` for short). Create `hello.home`:
 
 ```home
 // hello.home
 fn main() {
-  print("Hello, Home!")
+  let name = "Home"
+  print("Hello, {name}!")
 }
 ```
 
-Build and run your program:
+Compile it to a native executable and run it:
 
 ```bash
-./zig-out/bin/home build hello.home
+home build hello.home
 ./hello
+# Hello, Home!
 ```
 
-You should see:
+Or run it directly without writing a binary to disk:
 
+```bash
+home run hello.home
 ```
-Hello, Home!
-```
 
-## Your First Real Program
-
-Let's write something more interesting - a Fibonacci calculator:
+### A slightly bigger example
 
 ```home
 // fibonacci.home
-
 fn fib(n: int): int {
-  if (n <= 1) {
-    return n
-  }
+  if (n <= 1) { return n }
   return fib(n - 1) + fib(n - 2)
 }
 
 fn main() {
   let result = fib(10)
-  print("Fibonacci(10) = {result}")
+  print("fib(10) = {result}")
 }
 ```
 
-Build and run:
+```bash
+home build fibonacci.home && ./fibonacci
+# fib(10) = 55
+```
+
+## 3. Use Home on an existing TypeScript project
+
+The same `home` binary includes a drop-in TypeScript compiler, runtime, and ahead-of-time native compiler:
 
 ```bash
-./zig-out/bin/home build fibonacci.home
-./fibonacci
+# Type-check with your existing tsconfig.json
+home tsc --noEmit
+
+# Watch for changes
+home tsc --watch
+
+# Run a TypeScript or JavaScript file directly
+home run server.ts
+
+# Compile TypeScript or JavaScript ahead of time to a small native binary
+home compile app.ts --aot --trim -o app
 ```
 
-Output:
+To make existing scripts use Home automatically, symlink `home` as `tsc`:
 
+```bash
+ln -s "$(command -v home)" /usr/local/bin/tsc
 ```
-Fibonacci(10) = 55
-```
 
-## Project Structure
+## 4. Common commands
 
-A typical Home project looks like this:
+| Command | What it does |
+|---|---|
+| `home build main.home` | Compile to a native executable |
+| `home build main.home --target=aarch64-linux` | Cross-compile to another target |
+| `home run main.home` | Run directly (`.home`, `.ts`, or `.js`) |
+| `home check src/` | Type-check without emitting |
+| `home tsc --noEmit` | Type-check a TypeScript project |
+| `home compile app.ts --aot --trim` | Ahead-of-time native JS/TS binary |
+| `home test` | Run the test suite |
+| `home fmt src/` | Format source files |
+| `home lsp --stdio` | Start the language server for `.home` and TS/JS |
 
-```
+## Project layout
+
+```text
 my-project/
 ├── src/
 │   ├── main.home       # Entry point
-│   ├── lib.home        # Library code
-│   └── utils/
-│       └── helpers.home
+│   └── lib.home        # Shared code
 ├── tests/
-│   └── test_lib.home
-├── examples/
-│   └── demo.home
-└── pantry.json         # Package manifest (optional)
+│   └── main_test.home  # Tests
+└── pantry.json         # Optional dependency manifest
 ```
 
-### The Home Compiler Structure
+## Next steps
 
-The Home compiler itself follows this structure:
-
-```
-home/
-├── src/main.zig           # CLI entry point
-├── packages/
-│   ├── lexer/             # Tokenization
-│   ├── parser/            # AST generation
-│   ├── ast/               # Syntax tree types
-│   ├── types/             # Type system
-│   ├── codegen/           # Native code generation (x64)
-│   ├── interpreter/       # Direct execution
-│   ├── diagnostics/       # Error reporting
-│   └── ...
-├── examples/              # Example programs
-├── tests/                 # Integration tests
-└── stdlib/                # Standard library
-```
-
-## Running Programs
-
-There are two ways to run Home programs:
-
-### Compiled Execution (Recommended)
-
-Build to a native executable:
-
-```bash
-./zig-out/bin/home build myprogram.home
-./myprogram
-```
-
-### Interpreted Execution
-
-Run directly without compilation (useful for development):
-
-```bash
-./zig-out/bin/home run myprogram.home
-```
-
-## File Extensions
-
-Home supports two file extensions:
-
-- `.home` - Standard source file extension (recommended)
-- `.hm` - Short alternative
-
-## Build Commands
-
-```bash
-# Build a program
-./zig-out/bin/home build program.home
-
-# Run without building
-./zig-out/bin/home run program.home
-
-# Run tests
-./zig-out/bin/home test tests/
-
-# Format code
-./zig-out/bin/home fmt src/
-```
-
-## Next Steps
-
-Now that you have Home installed, explore these topics:
-
-- [Variables and Types](/docs/guide/variables) - Learn about Home's type system
-- [Functions](/docs/guide/functions) - Define and call functions
-- [Control Flow](/docs/guide/control-flow) - Conditionals and loops
-- [Error Handling](/docs/advanced/error-handling) - Work with Result types
+- Learn the language in order: [Variables](/docs/guide/variables) → [Control Flow](/docs/guide/control-flow) → [Functions](/docs/guide/functions) → [Structs & Enums](/docs/guide/structs-enums)
+- Explore [Pattern Matching](/docs/features/pattern-matching) and [Error Handling](/docs/advanced/error-handling)
+- Read the [TypeScript Compiler](/docs/features/typescript) and [TypeScript AOT](/docs/TS_AOT_SUBSET) guides
+- Try the [Web Playground](/docs/playground) or check [Capability Matrix](/docs/CAPABILITY_MATRIX) for what is stable today
 
 ## Troubleshooting
 
-### Common Issues
-
-#### Pantry Zig not found
-
-Install the pinned toolchain through Pantry:
-
-```bash
-pantry install
-./pantry/.bin/zig version
-```
-
-#### Build fails with memory error
-
-Try increasing stack size or check for infinite recursion in your code.
-
-#### Permission denied
-
-Make sure the built executable has execute permissions:
-
-```bash
-chmod +x ./myprogram
-```
-
-### Getting Help
-
-- Check the [examples](https://github.com/home-lang/home/tree/main/examples) directory
-- Read the [architecture documentation](https://github.com/home-lang/home/blob/main/ARCHITECTURE.md)
-- Open an issue on [GitHub](https://github.com/home-lang/home/issues)
+- **Pantry Zig not found**: Run `pantry install`, then verify with `./pantry/.bin/zig version`.
+- **Permission denied when running a built binary**: Run `chmod +x ./hello`.
+- **Questions or bugs**: Check [examples](https://github.com/home-lang/home/tree/main/examples), read [Architecture](/docs/ARCHITECTURE), or open an issue on [GitHub](https://github.com/home-lang/home/issues).
