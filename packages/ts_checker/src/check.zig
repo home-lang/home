@@ -84165,9 +84165,64 @@ pub const Checker = struct {
                 }
 
                 try self.reportInferRefsOutsideTrueBranch(c.extends, c.check, c.false_branch);
-                const check = try self.lowererLowerWithTypeParams(c.check);
+                const raw_check = try self.lowererLowerWithTypeParams(c.check);
+                const is_naked_tp = self.conditionalCheckNodeIsNakedTypeParameter(c.check, raw_check);
+                const check = if (is_naked_tp and raw_check < self.interner.pool.typeCount() and
+                    (self.interner.pool.flagsOf(raw_check).is_instantiation or
+                        self.interner.pool.flagsOf(raw_check).is_keyof))
+                    self.resolveGenericType(raw_check) catch raw_check
+                else
+                    raw_check;
                 try self.registerInferNames(c.extends, types.Primitive.none);
                 const ext = try self.lowererLowerWithTypeParams(c.extends);
+                if (is_naked_tp and
+                    check < self.interner.pool.typeCount() and
+                    self.interner.pool.flagsOf(check).is_union and
+                    (!self.containsFreeTypeParameter(ext) or self.containsInferTypeParameter(ext)))
+                {
+                    const check_name: ?hir_mod.StringId = switch (self.hir.kindOf(c.check)) {
+                        .identifier => hir_mod.identifierOf(self.hir, c.check).name,
+                        .type_ref => blk_cn: {
+                            const r = hir_mod.typeRefOf(self.hir, c.check);
+                            if (r.qualifier_len != 0 or r.args_len != 0) break :blk_cn null;
+                            break :blk_cn r.name;
+                        },
+                        else => null,
+                    };
+                    if (check_name) |param_name| {
+                        if (self.lookupNarrow(param_name) == raw_check) {
+                            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(check));
+                            defer self.gpa.free(members);
+                            var built: std.ArrayListUnmanaged(TypeId) = .empty;
+                            defer built.deinit(self.gpa);
+                            const has_infer = self.typeNodeContainsInfer(c.extends);
+                            for (members) |member| {
+                                try self.pushNarrowScope();
+                                defer self.popNarrowScope();
+                                try self.recordNarrow(param_name, member);
+                                if (has_infer) try self.registerInferNames(c.extends, types.Primitive.none);
+                                const member_ext = try self.lowererLowerWithTypeParams(c.extends);
+                                const member_res = if (!has_infer and
+                                    !self.containsFreeTypeParameter(member) and
+                                    !self.containsFreeTypeParameter(member_ext))
+                                blk_member: {
+                                    const ok = try self.conditionalExtendsRelation(member, member_ext);
+                                    const selected = if (ok) c.true_branch else c.false_branch;
+                                    break :blk_member try self.lowerSpeculativeConditionalBranch(c.check, selected);
+                                } else blk_member: {
+                                    const member_tt = try self.lowerSpeculativeConditionalBranch(c.check, c.true_branch);
+                                    const member_ff = try self.lowerSpeculativeConditionalBranch(c.check, c.false_branch);
+                                    break :blk_member try self.evalConditionalWithDistribution(member, member_ext, member_tt, member_ff, has_infer, false);
+                                };
+                                if (member_res == types.Primitive.never) continue;
+                                try built.append(self.gpa, member_res);
+                            }
+                            if (built.items.len == 0) return types.Primitive.never;
+                            if (built.items.len == 1) return built.items[0];
+                            return self.interner.internUnion(built.items) catch return error.OutOfMemory;
+                        }
+                    }
+                }
                 if (!self.typeNodeContainsInfer(c.extends) and
                     !self.containsFreeTypeParameter(check) and
                     !self.containsFreeTypeParameter(ext) and
@@ -84185,7 +84240,7 @@ pub const Checker = struct {
                     tt,
                     ff,
                     self.typeNodeContainsInfer(c.extends),
-                    self.conditionalCheckNodeIsNakedTypeParameter(c.check, check) or
+                    is_naked_tp or
                         (check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(check).is_union),
                 );
             },
@@ -112481,6 +112536,20 @@ pub const Checker = struct {
             }
             if (resolved.items.len == 0) return null;
             if (resolved.items.len == 1) return resolved.items[0];
+            // `unknown` is the identity element of intersection (`T & unknown === T`).
+            // Strip `unknown` constituents (e.g. from `Record<string, unknown>`) when
+            // another constituent defines the property so `issue.values` stays `T`
+            // rather than `unknown & T`.
+            var non_unknown_len: usize = 0;
+            for (resolved.items) |resolved_t| {
+                if (resolved_t != types.Primitive.unknown) {
+                    resolved.items[non_unknown_len] = resolved_t;
+                    non_unknown_len += 1;
+                }
+            }
+            if (non_unknown_len == 0) return types.Primitive.unknown;
+            resolved.items.len = non_unknown_len;
+            if (resolved.items.len == 1) return resolved.items[0];
             var has_non_nullish_constituent = false;
             for (resolved.items) |resolved_t| {
                 if (!self.typeIsPossiblyNullishStrict(resolved_t)) {
@@ -112499,12 +112568,16 @@ pub const Checker = struct {
             return try self.refreshDeferredCallableReturns(t);
         }
         if (self.typeIsMappedPayloadType(obj_t)) {
+            const mapped = self.interner.mappedPayload(obj_t);
             if (self.builtinMappedSourceType(obj_t)) |source_t| {
-                if ((try self.lookupObjectMember(source_t, name)) != null) {
+                const is_homomorphic_keyof = mapped.constraint < self.interner.pool.typeCount() and
+                    self.interner.pool.flagsOf(mapped.constraint).is_keyof;
+                if ((is_homomorphic_keyof or try self.mappedConstraintDefinitelyIncludesProperty(mapped.constraint, name)) and
+                    (try self.lookupObjectMember(source_t, name)) != null)
+                {
                     return try self.mappedPropertyTargetType(obj_t, name);
                 }
             }
-            const mapped = self.interner.mappedPayload(obj_t);
             if (try self.mappedConstraintDefinitelyIncludesProperty(mapped.constraint, name)) {
                 return try self.mappedPropertyTargetType(obj_t, name);
             }
@@ -120872,20 +120945,54 @@ pub const Checker = struct {
             return combined;
         }
         if (flags.is_type_parameter) {
-            const key_t = self.interner.internFreshTypeParameterWithFlags(
-                self.string_interner.intern("__home_contextual_read_key") catch return error.OutOfMemory,
-                self.interner.internKeyof(source_t) catch return error.OutOfMemory,
-                types.Primitive.none,
-                .bivariant,
-                false,
-            ) catch return error.OutOfMemory;
-            const mapped = self.interner.internMappedWithParameter(
-                self.interner.pool.type_parameter_payloads.items[self.interner.pool.payloadOf(key_t)].constraint,
-                self.interner.internIndexedAccess(source_t, key_t) catch return error.OutOfMemory,
-                key_t,
-                .none,
-                .add,
-            ) catch return error.OutOfMemory;
+            const source_keys = self.interner.internKeyof(source_t) catch return error.OutOfMemory;
+            const mapped: TypeId = if (!optional_all and optional_keys_t != types.Primitive.none) blk_partial_keys: {
+                const omit_keys = try self.evalConditional(source_keys, optional_keys_t, types.Primitive.never, source_keys, false);
+                const omit_key_t = self.interner.internFreshTypeParameterWithFlags(
+                    self.string_interner.intern("__home_contextual_read_key") catch return error.OutOfMemory,
+                    omit_keys,
+                    types.Primitive.none,
+                    .bivariant,
+                    false,
+                ) catch return error.OutOfMemory;
+                const omit_mapped = self.interner.internMappedWithParameter(
+                    omit_keys,
+                    self.interner.internIndexedAccess(source_t, omit_key_t) catch return error.OutOfMemory,
+                    omit_key_t,
+                    .none,
+                    .none,
+                ) catch return error.OutOfMemory;
+                const pick_key_t = self.interner.internFreshTypeParameterWithFlags(
+                    self.string_interner.intern("__home_contextual_read_key") catch return error.OutOfMemory,
+                    optional_keys_t,
+                    types.Primitive.none,
+                    .bivariant,
+                    false,
+                ) catch return error.OutOfMemory;
+                const pick_mapped = self.interner.internMappedWithParameter(
+                    optional_keys_t,
+                    self.interner.internIndexedAccess(source_t, pick_key_t) catch return error.OutOfMemory,
+                    pick_key_t,
+                    .none,
+                    .add,
+                ) catch return error.OutOfMemory;
+                break :blk_partial_keys self.interner.internIntersection(&.{ omit_mapped, pick_mapped }) catch return error.OutOfMemory;
+            } else blk_uniform: {
+                const key_t = self.interner.internFreshTypeParameterWithFlags(
+                    self.string_interner.intern("__home_contextual_read_key") catch return error.OutOfMemory,
+                    source_keys,
+                    types.Primitive.none,
+                    .bivariant,
+                    false,
+                ) catch return error.OutOfMemory;
+                break :blk_uniform self.interner.internMappedWithParameter(
+                    source_keys,
+                    self.interner.internIndexedAccess(source_t, key_t) catch return error.OutOfMemory,
+                    key_t,
+                    .none,
+                    if (optional_all) .add else .none,
+                ) catch return error.OutOfMemory;
+            };
             const projection = if (string_index_t != types.Primitive.none) blk: {
                 const index = self.interner.internObjectTypeWithIndexAndSymbol(&.{}, string_index_t, types.Primitive.none, types.Primitive.none) catch return error.OutOfMemory;
                 break :blk self.interner.internIntersection(&.{ mapped, index }) catch return error.OutOfMemory;
@@ -147921,7 +148028,7 @@ pub const Checker = struct {
                     static_t = constraint;
                     f = self.interner.pool.flagsOf(static_t);
                 }
-                if (!f.is_union and !f.is_object_type) return;
+                if (!f.is_union and !f.is_object_type and !f.is_intersection) return;
                 try self.applyDiscriminatedNarrowByType(obj_id.name, static_t, prop, lit_t, positive);
             },
             else => {},
@@ -181025,10 +181132,17 @@ pub const Checker = struct {
             // evaluation. If the check is now concrete, this
             // collapses to the picked branch.
             const c = self.interner.conditionalPayload(t);
-            if (c.check_type < self.interner.pool.typeCount() and
+            if (c.is_distributive and
+                c.check_type < self.interner.pool.typeCount() and
                 self.interner.pool.flagsOf(c.check_type).is_type_parameter)
             {
-                if (subs.get(c.check_type)) |check_sub| {
+                if (subs.get(c.check_type)) |raw_check_sub| {
+                    const check_sub = if (raw_check_sub < self.interner.pool.typeCount() and
+                        (self.interner.pool.flagsOf(raw_check_sub).is_instantiation or
+                            self.interner.pool.flagsOf(raw_check_sub).is_keyof))
+                        self.resolveGenericType(raw_check_sub) catch raw_check_sub
+                    else
+                        raw_check_sub;
                     if (check_sub < self.interner.pool.typeCount() and
                         self.interner.pool.flagsOf(check_sub).is_union)
                     {

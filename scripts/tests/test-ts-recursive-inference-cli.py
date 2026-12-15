@@ -233,6 +233,124 @@ export { ok, bad };
         self.assertNotIn("main.ts(14,", combined)
         self.assertLess(dt_h, 5.0)
 
+    def test_distributive_conditional_narrowing_local_and_cross_file(self) -> None:
+        tsconfig = self.write_project(
+            "distributive_narrow",
+            {
+                "util.ts": """
+export type Identity<T> = T;
+export type Flatten<T> = Identity<{ [k in keyof T]: T[k] }>;
+export type MakePartial<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
+""",
+                "errors.ts": """
+import type * as util from "./util.js";
+export interface IssueBase { readonly code?: string; readonly message: string; readonly path?: PropertyKey[]; }
+export interface IssueInvalidValue extends IssueBase { readonly code: "invalid_value"; readonly values: string[]; }
+export interface IssueTooBig extends IssueBase { readonly code: "too_big"; readonly maximum: number; }
+export type Issue = IssueInvalidValue | IssueTooBig;
+export type InternalIssue<T extends IssueBase = Issue> = T extends any ? RawIssue<T> : never;
+type RawIssue<T extends IssueBase> = T extends any
+  ? util.Flatten<util.MakePartial<T, "message" | "path"> & { readonly input: unknown } & Record<string, unknown>>
+  : never;
+export type RawIssuePublic<T extends IssueBase = Issue> = InternalIssue<T>;
+export interface ErrorMap<T extends IssueBase = Issue> {
+  (issue: RawIssuePublic<T>): string | undefined;
+}
+""",
+                "local_and_cross.ts": """
+import type * as errors from "./errors.js";
+
+interface LocalA { readonly code: "a"; readonly items: string[]; }
+interface LocalB { readonly code: "b"; readonly limit: number; }
+type LocalU = LocalA | LocalB;
+type LocalFlatten<T> = { [K in keyof T]: T[K] } & {};
+type LocalRaw<T extends { code: string }> = T extends any ? LocalFlatten<T & Record<string, unknown>> : never;
+
+export function checkLocal(issue: LocalRaw<LocalU>): number {
+  if (issue.code === "a") {
+    return issue.items.length;
+  }
+  return issue.limit;
+}
+
+export const crossErrorMap: () => errors.ErrorMap = () => {
+  return (issue) => {
+    switch (issue.code) {
+      case "invalid_value": {
+        const n: number = issue.values.length;
+        return String(n);
+      }
+      case "too_big": {
+        const s: string = issue.maximum.toString();
+        return s;
+      }
+    }
+    return undefined;
+  };
+};
+""",
+            },
+        )
+        rc_h, out_h, err_h, dt_h = run_bounded(
+            [
+                *home_tsc_cmd(),
+                "--project",
+                str(tsconfig),
+                "--noEmit",
+                "--pretty",
+                "false",
+                "--home-list-unmodeled-any",
+            ],
+            tsconfig.parent,
+            timeout=15.0,
+        )
+        combined_h = out_h + err_h
+        self.assertEqual(rc_h, 0, f"positive distributive narrowing failed ({dt_h:.2f}s): {combined_h}")
+        self.assertNotIn("HM9002", combined_h)
+        if Path(TSC_BIN).is_file():
+            rc_r, out_r, err_r, _ = run_bounded(
+                [TSC_BIN, "--project", str(tsconfig), "--noEmit", "--pretty", "false"],
+                tsconfig.parent,
+            )
+            self.assertEqual(rc_r, 0, f"positive reference tsc failed: {out_r}{err_r}")
+
+        neg_tsconfig = self.write_project(
+            "distributive_narrow_neg",
+            {
+                "main.ts": """
+interface LocalA { readonly code: "a"; readonly items: string[]; }
+interface LocalB { readonly code: "b"; readonly limit: number; }
+type LocalU = LocalA | LocalB;
+type LocalFlatten<T> = { [K in keyof T]: T[K] } & {};
+type LocalRaw<T extends { code: string }> = T extends any ? LocalFlatten<T & Record<string, unknown>> : never;
+
+export function badNarrow(issue: LocalRaw<LocalU>): number {
+  if (issue.code === "a") {
+    const wrong: number = issue.items;
+    return wrong;
+  }
+  const wrong2: string = issue.limit;
+  return wrong2.length;
+}
+""",
+            },
+        )
+        rc_n, out_n, err_n, _ = run_bounded(
+            [*home_tsc_cmd(), "--project", str(neg_tsconfig), "--noEmit", "--pretty", "false"],
+            neg_tsconfig.parent,
+            timeout=15.0,
+        )
+        combined_n = out_n + err_n
+        self.assertNotEqual(rc_n, 0, f"negative distributive narrowing unexpectedly passed: {combined_n}")
+        self.assertGreaterEqual(combined_n.count("TS2322"), 2, combined_n)
+        if Path(TSC_BIN).is_file():
+            rc_rn, out_rn, err_rn, _ = run_bounded(
+                [TSC_BIN, "--project", str(neg_tsconfig), "--noEmit", "--pretty", "false"],
+                neg_tsconfig.parent,
+            )
+            self.assertNotEqual(rc_rn, 0)
+            self.assertGreaterEqual((out_rn + err_rn).count("TS2322"), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
