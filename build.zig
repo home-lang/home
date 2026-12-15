@@ -2404,7 +2404,27 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/ts_cli/src/tsc_main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_home_tsc,
+        .error_tracing = if (strip_home_tsc) false else null,
     });
+    if (strip_home_tsc) {
+        // Propagate strip and disable per-module error tracing across the
+        // heavy TypeScript frontend modules so Zig does not emit DWARF debug
+        // info and error-return-trace metadata for 300K+ lines of ts_checker
+        // when `-Dstrip=true` / `-Dhome-tsc-strip=true` is requested (#855).
+        for ([_]*std.Build.Module{
+            ts_checker_pkg,
+            ts_emit_pkg,
+            ts_driver_pkg,
+            ts_program_pkg,
+            ts_cli_pkg,
+            ts_lsp_pkg,
+            ts_lsp_server_pkg,
+        }) |mod| {
+            mod.strip = true;
+            mod.error_tracing = false;
+        }
+    }
     for (tsc_main_imports) |imp| tsc_main_pkg.addImport(imp[0], imp[1]);
 
     const home_tsc_exe = b.addExecutable(.{
@@ -2414,6 +2434,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .strip = strip_home_tsc,
+            .error_tracing = if (strip_home_tsc) false else null,
         }),
     });
     // Deep recursive generic libraries (e.g. Zod 4.x) exceed macOS's 8 MiB
