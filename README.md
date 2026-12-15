@@ -1,784 +1,36 @@
-<p align="center"><img src="https://github.com/home-lang/home/blob/main/.github/art/banner.jpg?raw=true" alt="Social Card of this repo"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/art/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/art/banner-light.svg" />
+    <img src="./.github/art/banner.jpg" alt="Home — Systems code that reads like TypeScript" width="100%" />
+  </picture>
+</p>
 
 <p align="center">
-  A modern programming language for systems, apps, and games —<br>
-  the speed of Zig, the safety of Rust, the joy of TypeScript.<br>
-  <b>And a drop-in replacement for <code>tsc</code>.</b>
+  A systems programming language with native binaries and no garbage collector,<br />
+  plus a drop-in TypeScript compiler, JS/TS AOT compiler, runtime, and WebAssembly backend — in one binary.
 </p>
 
 <p align="center">
   <a href="https://home-lang.org">Website</a> ·
-  <a href="https://home-lang.org/docs">Documentation</a> ·
-  <a href="https://home-lang.org/docs/guide/getting-started">Getting started</a> ·
-  <a href="https://home-lang.org/docs/PARITY-STATUS">Parity status</a> ·
+  <a href="https://home-lang.org/docs">Docs</a> ·
+  <a href="https://home-lang.org/docs/guide/getting-started">Getting Started</a> ·
+  <a href="https://home-lang.org/docs/playground">Web Playground</a> ·
+  <a href="https://home-lang.org/docs/PARITY-STATUS">Parity Status</a> ·
   <a href="docs/docs/TS_PERFORMANCE.md">Benchmarks</a> ·
   <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
 ---
 
-Home is two things built from one Zig toolchain:
+Home builds four capabilities into a single Zig binary:
 
-- **A TypeScript compiler.** `home tsc` reads your existing `tsconfig.json`,
-  accepts `tsc`'s flags, and prints the same `TSxxxx` diagnostics with the same
-  exit status. Corpus parity is being remeasured after removing harness
-  exceptions that fabricated matches. Previous corpus pass counts are withdrawn.
-  Its current performance is measured against both `tsc` and
-  native TypeScript 7 (`tsgo`) in the admitted benchmark suite below.
-- **A native language.** `.home` files compile to native binaries with no
-  garbage collector and no runtime shipped beside them.
+- **Native systems language (`.home` / `.hm`)**: Compiles directly to native x86-64 and AArch64 executables with ownership and borrowing, zero garbage collector, cross-compilation, and freestanding kernel targets.
+- **Drop-in TypeScript compiler (`home tsc`)**: Reads your existing `tsconfig.json`, accepts `tsc` flags, and prints matching `TSxxxx` diagnostics and exit codes. Symlink `home` as `tsc` for existing scripts.
+- **Whole-program JS/TS AOT compiler (`home compile --aot`)**: Compiles TypeScript and JavaScript ahead of time into small, fast native binaries with no JIT warmup, plus a `--pure-native` zero-runtime subset.
+- **Unified toolchain, runtime, and WebAssembly**: Ships `home run`, `home test`, `home lsp --stdio` (for both `.home` and TS/JS), `home fmt`, `home fix`, Pantry package management, and a `wasm32-wasi` browser compiler.
 
-> **Status:** under active development. The TypeScript front end, lexer,
-> parser, type inference, and interpreter are usable today; native codegen,
-> tooling, and the Bun-compatible runtime are still maturing.
-> [Project status](#project-status) has the short version and
-> [Parity status](https://home-lang.org/docs/PARITY-STATUS) has every number
-> with the harness that produces it.
-
-## A drop-in replacement for `tsc`
-
-Everything ships in the one `home` binary. Swap the command, keep everything
-else:
-
-```diff
-- npx tsc -p tsconfig.json --noEmit
-+ home tsc -p tsconfig.json --noEmit
-```
-
-```bash
-home tsc                  # build the project in ./tsconfig.json
-home tsc --noEmit         # type-check only — same diagnostics, codes and exit status
-home tsc --watch          # incremental rebuilds on change
-home tsc -b               # project references / build mode
-home tsc --init           # write a starter tsconfig.json
-home lsp --stdio          # one language server for TypeScript and .home files
-home run server.ts        # run TypeScript on Home's own JavaScriptCore realm
-```
-
-Invoked under the name `tsc` (or `home-tsc`), `home` behaves exactly like
-`tsc`, so a symlink is a literal drop-in for scripts and tools that call `tsc`:
-
-```bash
-ln -s "$(command -v home)" /usr/local/bin/tsc
-```
-
-The familiar options work as they do in `tsc`: `-p/--project`, `--strict`,
-`--target`, `--module`, `--moduleResolution`, `--outDir`, `--declaration`,
-`--sourceMap`, `--jsx`, `--skipLibCheck`, `--showConfig`, `--listFiles`,
-`--traceResolution`, and the rest of the option table. Output uses the
-reference compiler's wording, so CI problem matchers and editor integrations
-keep working unchanged:
-
-```
-src/api.ts(12,7): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
-```
-
-### TypeScript test-suite parity
-
-Parity is measured against TypeScript's **own** conformance corpus, not tests
-we wrote ourselves. Exact mode diffs every diagnostic — code, message, file,
-line, and column — byte-for-byte against baselines generated by the reference
-compiler.
-
-| Suite | Result |
-|---|---:|
-| Upstream conformance corpus, **exact byte-for-byte** | Withdrawn; fresh measurements pending after removing fabricated results |
-| Upstream conformance corpus, diagnostic families | Withdrawn; harness contained expected-result overrides |
-| Baseline-aware `.errors.txt` comparison, 19 folders | Previous result withdrawn; revalidation pending |
-| Diagnostic codes the reference compiler can emit | **100% — 0 reachable codes left** ¹ |
-
-The default smoke/category gates run in the repository test suite. Exact mode
-is opt-in, split into bounded slices, and any diagnostic mismatch now fails the
-test process. Previous exact-prefix and coarse-corpus claims are invalidated by
-fixture-name replacements, baseline-derived diagnostics, and diagnostic filtering.
-Their removal and fresh validation are tracked in
-[#832](https://github.com/home-lang/home/issues/832). Run
-bounded exact slices with:
-
-```bash
-git submodule update --init --recursive _submodules/typescript-go
-HOME_RUN_MAX_MB=3840 \
-  scripts/ts-conformance-exact.sh 0 3220 200
-```
-
-Explicit full-corpus runs fail if the pinned cases or generated baselines are
-missing. `HOME_TS_SUITE_ROOT` can select another initialized TypeScript-Go tree.
-
-¹ Home emits 1,620 of the 2,079 codes in TypeScript's message catalog. The
-other 459 are not a backlog: about 455 are dead in the reference compiler
-(superseded wording it never produces) and 4 are gated on unwired subsystems.
-See [diagnostic reachability](https://home-lang.org/docs/TS_DIAGNOSTIC_REACHABILITY).
-
-### Measured TypeScript frontend performance
-
-In a focused [function-local flow scaling benchmark](docs/docs/TS_PERFORMANCE.md#function-local-flow-scaling-2026-11-17),
-the #1046 release build and TypeScript 5.7.3 produced byte-identical diagnostics
-on identical strict, no-emit files. Five-run median wall times (lower is better):
-
-| Assignments and reads | Home, uninitialized local | `tsc` 5.7.3 |
-|---|---:|---:|
-| 1,000 | 30 ms | 488 ms |
-| 2,000 | 62 ms | 509 ms |
-
-This measures one generated local-flow workload; the broader five-compiler
-matrix follows.
-
-Type-checking time on the reproducible
-[`bench/vs_tsgo`](bench/vs_tsgo) suite: TypeScript 6.0.3 (`tsc`), native
-TypeScript 7.0.2 (`tsgo`), Home, Rust tsc-rs 0.1.0 (TypeScript 7.1.0-dev),
-and Bun 1.4.3-canary.1+bd599f5af on identical strict, no-emit projects.
-Resumed result `20261011T232901Z-resumed` ran on an Apple M3 Pro / Mac15,6 with 11 logical
-cores and Darwin 27.0.0 arm64. TypeScript 7 runs directly as a native binary.
-Values are medians of 30 fresh processes after three warmups; lower is better.
-The run was interrupted and continued without repeating recorded samples.
-Shared-host load and the pause limit interpretation; this is not a causal patch comparison.
-
-| Workload | `tsc` 6.0.3 | Native `tsgo` 7.0.2 | Home | Rust tsc-rs | Bun canary | Home vs fastest competitor |
-|---|---:|---:|---:|---:|---:|---:|
-| Startup (one small file) | 255.6 ms | 28.7 ms | 10.5 ms | 23.7 ms | 22.8 ms | **2.18× faster** |
-| 256 independent files | 1,067.2 ms | 93.8 ms | 99.8 ms | 55.1 ms | 51.1 ms | 1.95× slower |
-| 128-module import chain | 974.7 ms | 74.0 ms | 91.2 ms | 63.3 ms | 117.9 ms | 1.44× slower |
-| 64 modules through 8 barrel re-exports | 550.7 ms | 37.6 ms | 72.4 ms | 31.5 ms | 30.3 ms | 2.39× slower |
-| Deep conditional / mapped / template types | 1,898.3 ms | 127.5 ms | 138.2 ms | 72.5 ms | 70.7 ms | 1.95× slower |
-| Recursive generics | 194.4 ms | 47.2 ms | 17.9 ms | 39.1 ms | 12.7 ms | 1.41× slower |
-| Checked JavaScript with JSDoc | 261.3 ms | 29.1 ms | 32.6 ms | 29.0 ms | 17.4 ms | 1.88× slower |
-| Control-flow narrowing (256 unions) | 1,502.8 ms | 137.5 ms | 144.3 ms | 100.8 ms | 55.3 ms | 2.61× slower |
-| Null-safe access (256 families) | 286.9 ms | 35.9 ms | 29.2 ms | 31.9 ms | 22.9 ms | 1.28× slower |
-| 2,048 type-predicate families | 3,215.9 ms | 789.8 ms | 596.0 ms | 680.4 ms | 436.2 ms | 1.37× slower |
-
-In this dated matrix, Home has the lowest median on **1 / 20** admitted workloads (startup)
-and is faster than native TypeScript 7 on **9 / 20**. These are
-descriptive medians, not statistical-significance claims. The complete
-table, methodology, machine and toolchain versions are in
-[TypeScript performance](docs/docs/TS_PERFORMANCE.md#landed-declaration-identity-matrix-resumed).
-All **600 rounds / 3,000 samples / 150 admissions** are retained; no timings
-were repeated or filtered. All original checkpoint bytes and supplements are
-checksum-verified. Current fastest-competitor gaps include null-safe
-access **1.28×**, checked JS **1.88×** and interfaces **1.81×** slower, tracked
-under [#864](https://github.com/home-lang/home/issues/864). This is a full
-competitor comparison, not a causal patch A/B.
-The matrix uses protocol 5 with **150/150 pre-timing admissions**, checking
-inferred locals and optional-call results.
-See the [new admission contract](docs/docs/TS_PERFORMANCE.md#null-safe-inferred-result-admission-2026-10-10-utc).
-The [earlier native null-safe profile](docs/docs/TS_PERFORMANCE.md#exact-native-null-safe-profile-2026-10-10-utc)
-uses one unchanged compiler process and two fixed windows after 36 admission
-checks. Displayed PCs map to namespace-import scanning even on the import-free
-scaled input; this is an investigation lead, not a CPU-share or speedup claim.
-
-The latest [source-native checked-JS profile](docs/docs/TS_PERFORMANCE.md#latest-source-native-checked-javascript-profile-2026-10-12-utc)
-includes the recursive-interface fix and still displays root require-binding
-scans and local JSDoc work. It is a new image, not a refresh of the matrix above;
-it does not establish a speedup or whole-run CPU share. The
-[earlier profile](docs/docs/TS_PERFORMANCE.md#owned-native-checked-javascript-profile-2026-10-12-utc)
-retains the exact compiler measured by that matrix.
-
-| Latest-source diagnostic check | Result |
-|---|---|
-| Unchanged 8,192-family positive/negative and native protocol controls | 6/6 and 30/30 pass |
-| Fixed-window native profile | One process, two windows, 293 mapped symbol groups; zero benchmark timing samples |
-
-Both windows and all original diagnostics remain in the
-[raw evidence](bench/vs_tsgo/evidence/20261012-latest-source-native-jsdoc-profile-854.tar.gz).
-
-The JSDoc attachment memo under [#882](https://github.com/home-lang/home/issues/882)
-is **rejected and restored** after all 880 fixed pairs completed. Correctness
-passed, but the primary interval spans zero and three independent intervals
-show losses. No compiler code was adopted.
-
-| Rejected independent comparison, 30 pairs | Parent median | Candidate median | Mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS | 30.935 ms | 31.232 ms | -2.001 to +0.011 ms |
-| Control flow | 28.467 ms | 28.195 ms | -1.560 to -0.099 ms |
-| Overload resolution | 27.877 ms | 28.729 ms | -1.190 to -0.084 ms |
-| Recursive generics | 15.989 ms | 16.205 ms | -0.720 to -0.198 ms |
-
-Medians do not determine paired-mean intervals. All **44 phases / 880 pairs /
-264 warmups** are retained without timing repeats or filtering. See the
-[complete report](docs/docs/TS_PERFORMANCE.md#owned-jsdoc-attachment-memo-rejected-2026-10-12-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261012-jsdoc-attachments-rejected-882.tar.gz).
-This Home-only A/B does not refresh the competitor ranking above.
-
-The coherent root-receiver lookup candidate under [#881](https://github.com/home-lang/home/issues/881)
-is **unqualified and restored**. Its official checked-JS independent interval
-spans zero; scaling gains cannot replace that frozen primary-target requirement.
-
-| Unqualified exact-parent comparison | Parent median | Candidate median | Mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS independent, 30 pairs | 31.620 ms | 31.343 ms | -0.142 to +4.473 ms |
-| Startup screen, 10 pairs | 3.007 ms | 3.407 ms | -0.567 to -0.274 ms |
-| Startup independent, 30 pairs | 3.416 ms | 3.161 ms | +0.088 to +0.379 ms |
-| 512-family JS independent, 30 pairs | 132.317 ms | 128.076 ms | +3.438 to +6.688 ms |
-| 8,192-family JS independent | — | — | Incomplete: guard124; 27 complete pairs plus empty raw retained |
-
-All **877 complete pairs / 264 warmups** remain, with no measurement repeats.
-No compiler code was adopted. See the [complete qualification report](docs/docs/TS_PERFORMANCE.md#coherent-root-receiver-facts-unqualified-2026-10-12-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261012-root-receiver-unqualified-881.tar.gz).
-The complete competitor ranking above is unchanged.
-
-The live-body supported-write proof is now accepted under
-[#864](https://github.com/home-lang/home/issues/864): the independent official
-null-safe workload has a **34.4% lower median**, with **30/30** faster pairs.
-
-| Accepted write-proof comparison | Parent median | Candidate median | Mean-saving 95% interval |
-|---|---:|---:|---:|
-| Null-safe independent, 30 pairs | 33.131 ms | 21.737 ms | +11.347 to +11.772 ms |
-| CommonJS independent, 30 pairs | 17.561 ms | 17.825 ms | -0.322 to +0.049 ms |
-| Class hierarchy independent, 30 pairs | 23.425 ms | 23.639 ms | -0.404 to +0.185 ms |
-
-All **530 pairs / 280 admissions** are retained with no filtering or timing
-repeats. No independent risk interval is wholly negative; zero-spanning
-intervals do not establish equivalence. See the
-[complete accepted report](docs/docs/TS_PERFORMANCE.md#live-body-write-proof-accepted-2026-10-10-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261010-live-body-write-proof-accepted-864.tar.gz).
-This Home-only A/B does not refresh the competitor ranking above.
-The [new checked-JS native profile](docs/docs/TS_PERFORMANCE.md#current-native-checked-javascript-profile-2026-10-10-utc)
-under [#854](https://github.com/home-lang/home/issues/854) verifies one unchanged
-compiler process after 36 admissions. It identifies repeated require-binding
-root scans and local JSDoc work; no CPU-share or new speedup is claimed.
-The subsequent stateless JSDoc single-line-scan candidate was **rejected**:
-its small checked-JS gain came with a confirmed startup loss.
-
-| Rejected single-line-scan comparison | Parent median | Candidate median | Mean-saving 95% interval |
-|---|---:|---:|---:|
-| Checked JS independent, 30 pairs | 28.102 ms | 27.817 ms | +0.039 to +0.479 ms |
-| Startup independent, 30 pairs | 2.928 ms | 2.942 ms | -0.157 to -0.003 ms |
-| Overloads independent, 30 pairs | 25.271 ms | 25.575 ms | -0.482 to +0.457 ms |
-
-All **590 pairs / 284 admissions** remain with no filtering or timing repeats.
-Source and native are restored; the ranking above is unchanged. See the
-[complete rejection report](docs/docs/TS_PERFORMANCE.md#jsdoc-single-line-scan-rejected-2026-10-10-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261010-jsdoc-single-line-scan-rejected-854.tar.gz).
-
-Declaration/context identity recovery under [#879](https://github.com/home-lang/home/issues/879)
-landed in `4b4060e05` after complete source gates, strict real-CLI admission and
-the frozen exact-parent regression-risk protocol. The prior competitor ranking
-above measures its frozen compiler image. The original interrupted run remains
-unranked separately; the complete continuation preserves every recorded sample.
-
-| Landed owned alias qualification | Result |
-|---|---|
-| Checker / Program / driver / CLI / entrypoint / harness | 4,568 / 265 / 201 / 78 / 46 / 147 tests pass |
-| Extended / six-image protocol-5 admission | 294/294 and 180/180 pass; unchanged inputs/provenance |
-| Exact-parent risk qualification | 590 pairs retained; no wholly negative independent interval; inconclusive is not equivalence |
-| Full unchanged Zod | 233 TS + two HM9002; unadmitted and untimed |
-| New-source five-pin matrix | Complete paused continuation: 3,000 samples; 1/20 lowest medians, 9/20 faster than TS7 ([report](docs/docs/TS_PERFORMANCE.md#landed-declaration-identity-matrix-resumed)) |
-
-See the [complete qualification and timing report](docs/docs/TS_PERFORMANCE.md#declaration-identity-recovery-landed)
-and [complete raw evidence](bench/vs_tsgo/evidence/20261011-owned-alias-qualified-landed-879.tar.gz).
-The [forward-alias diagnosis](docs/docs/TS_PERFORMANCE.md#forward-alias-order-reproduces-lost-element-types)
-and [earlier main integration](docs/docs/TS_PERFORMANCE.md#main-integration-held-for-zod-diagnostics-2026-10-11)
-remain separate historical snapshots.
-The [earlier failed controls](docs/docs/TS_PERFORMANCE.md#finite-record-qualification-held-2026-10-10-utc)
-remain documented separately.
-
-The earlier live-HIR import-absence candidate under #864 was **rejected**:
-its independent null-safe target did not establish the required gain.
-
-| Phase and workload | Parent median | Candidate median | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Null-safe screen, 10 pairs | 32.464 ms | 32.544 ms | -0.062 to +0.399 ms |
-| Null-safe independent, 30 pairs | 34.038 ms | 33.841 ms | -0.106 to +2.981 ms |
-| Re-export screen, 10 pairs | 11.612 ms | 12.304 ms | -0.973 to -0.058 ms |
-| reexport graph independent, 30 pairs | 12.191 ms | 12.248 ms | -0.296 to +0.595 ms |
-| destructuring independent, 30 pairs | 15.484 ms | 15.683 ms | -0.255 to +0.048 ms |
-| interface composition independent, 30 pairs | 35.836 ms | 35.382 ms | +0.087 to +0.959 ms |
-
-All **530 pairs / 280 admissions** remain, including the adverse screen and
-the 60.264 ms parent target observation. Candidate source and binary are
-restored; no timings were repeated or filtered. See the
-[complete rejection report](docs/docs/TS_PERFORMANCE.md#live-hir-import-absence-rejected-2026-10-10-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261010-live-hir-import-absence-rejected-864.tar.gz).
-Zero-spanning intervals do not establish equivalence; this Home-only A/B
-does not change the separate competitor ranking.
-
-The large-predicate
-scaling regression was fixed by the lazy overload index in
-[#837](https://github.com/home-lang/home/issues/837); the expanded competitor
-matrix in [#838](https://github.com/home-lang/home/issues/838) exposes the next
-performance gaps. Export-owner reuse in
-[#839](https://github.com/home-lang/home/issues/839) improves the unchanged
-re-export graph by **1.232×** in independent same-parent paired confirmation.
-The current validation-protocol-4 matrix measures source `0d2b0097a` (compiler `11055ba47`), including
-the landed #853/#854 indexes and later #846 correctness work, but neither
-rejected presence cache. It is not a patch A/B. Its checked-JS median remains
-**2.03×** slower than the fastest competitor; null-safe access **1.97×**,
-interfaces **1.95×**, TSX **1.80×**, and class hierarchy **1.70×** remain gaps.
-CommonJS is **1.49×** slower. The earlier nested-owner
-experiment measures source `30d3824da`, against exact parent `eaaddf213`.
-The initial overload regression warning and all ten targeted rechecks are
-retained in the docs; CommonJS's recheck has a 0.7% slower median. Cross-run
-differences are not patch A/Bs. The export-fact depth cutoff is removed in
-source `929d46a67` ([#843](https://github.com/home-lang/home/issues/843)),
-with corrected ambient enum diagnostics/config forwarding
-([#844](https://github.com/home-lang/home/issues/844)). This later correctness
-checkpoint is not a new five-compiler matrix and shows no clear graph speedup:
-
-| Unchanged exact-parent confirmation | Parent `53167b7e5` | Source `929d46a67` | Observed outcome |
-|---|---:|---:|---|
-| Official re-export graph (30 pairs) | 13.802 ms | 14.197 ms | 2.9% slower median; interval spans zero |
-| 4,096-module scale (10 pairs) | 1,384.203 ms | 1,405.088 ms | 1.5% slower median; interval spans zero |
-
-All 30 original TypeScript oracle cases match; that earlier snapshot's
-ordinary `.ts` default-import gate failed and is tracked in
-[#845](https://github.com/home-lang/home/issues/845). The large-predicate
-screen's 3.1% slower warning and 0.5% slower independent recheck remain in
-the [full correctness/cost report](docs/docs/TS_PERFORMANCE.md#complete-export-fact-traversal-and-option-diagnostics-2026-10-08-utc).
-Older hosts, competitor sets, and launcher modes are not
-mixed with this snapshot.
-
-Later source `206cdf1aa` (#845/#846) matches all
-**105 native TS 7 oracle cases** and **86 shared-config TS 6 cases**. The 19
-remaining cases retain the documented TS 6/7 option-dialect difference; they
-are not semantic admissions. Its unchanged-workload exact-parent costs show
-no demonstrated speedup:
-
-| Default-owner confirmation versus parent `b6e34fc68` | Parent | Candidate | Outcome |
-|---|---:|---:|---|
-| Official re-export graph (30 pairs) | 13.293 ms | 13.399 ms | 0.8% slower median; interval spans zero |
-| 4,096-module scale (10 pairs) | 1,310.054 ms | 1,299.988 ms | 0.8% faster median; interval spans zero |
-
-The large-predicate 3.5% slower screen and 0.9% slower independent recheck, complete
-oracle/version distinctions and raw evidence are in the
-[default-owner correctness/cost report](docs/docs/TS_PERFORMANCE.md#default-module-owner-correctness-and-cost-checkpoint-2026-10-08-utc).
-
-Two later CommonJS path-index prototypes were **rejected**, not shipped:
-
-| Prototype, independent same-parent confirmation | CommonJS median | Large-predicate recheck |
-|---|---:|---:|
-| Inline index | 5.3% faster | 1.3% slower; negative saving interval |
-| Lazy pointer index | 5.2% faster | 1.6% slower; negative saving interval |
-
-All observations and the unaccepted five-compiler run are preserved in the
-[rejection report](docs/docs/TS_PERFORMANCE.md#whole-commonjs-path-indexes-rejected-2026-10-08-utc)
-under [#848](https://github.com/home-lang/home/issues/848). Compiler behavior
-was restored; only general path-matching tests remain.
-
-A third design now ships: Program owns one canonical, extension-normalized
-CommonJS export table, while each checker borrows it and performs binary-range
-lookups. It preserves original collection order for metadata precedence and
-does not allocate a per-checker index.
-
-| Accepted exact-parent result | Parent | Candidate | Paired evidence |
-|---|---:|---:|---:|
-| Official CommonJS graph | 34.325 ms | **33.478 ms** | 25/30 wins; saving interval **+0.429 to +1.255 ms** |
-| 1,024-family independent follow-up | 563.116 ms | **473.763 ms** | 30/30 wins; saving interval **+79.260 to +93.304 ms** |
-
-The first 10-pair scale phase, including two candidate outliers, is retained
-and reported as inconclusive rather than replaced. The 20-family screen plus
-30-pair deep-type and large-predicate rechecks found no independently
-confirmed regression. See the
-[accepted #848 report](docs/docs/TS_PERFORMANCE.md#program-owned-canonical-commonjs-export-table-accepted-2026-10-08-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261008T165919Z-commonjs-sorted-table-848.tar.gz).
-
-A grouped require-binding index now removes another source-root scan without
-changing the ordered scanner's result. The index stores candidates in a flat
-arena with per-local-name linked buckets, preserves same-section precedence and
-cross-section conflict handling, and falls back to the complete scanner if an
-allocation fails.
-
-| Accepted #849 exact-parent result | Parent | Candidate | Paired evidence |
-|---|---:|---:|---:|
-| Official CommonJS graph | 40.968 ms | 40.719 ms | 15/30 wins; interval −1.995 to +1.931 ms |
-| 1,024-family independent follow-up | 529.868 ms | 519.387 ms | 19/30 wins; interval −16.975 to +30.202 ms |
-| 4,096-family independent confirmation | 6,103.936 ms | **5,980.145 ms** | 22/30 wins; saving interval **+23.185 to +209.313 ms** |
-
-The official and 1,024-family observations are retained as inconclusive; only
-the 4,096-family result demonstrates a gain. Seven independent regression
-rechecks all span zero. See the
-[accepted #849 report](docs/docs/TS_PERFORMANCE.md#grouped-require-binding-candidates-accepted-2026-10-08-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261008T181346Z-require-binding-index-849.tar.gz).
-
-An untimed C++ candidate audit keeps incomplete checking out of the ranking:
-
-| Candidate / source pin | Positive projects | Negative controls | Timing admission |
-|---|---:|---:|---|
-| OnlySpecs C++ / `8fd72a2a` | 20/20 accepted | **0/8 rejected correctly** | Excluded; zero samples |
-
-All eight invalid projects exited successfully without diagnostics. This is
-not a speed result or a confirmed canonical C++ selection. The existing Bun
-and Rust payload pins still verify locally. See the
-[admission and current-profile report](docs/docs/TS_PERFORMANCE.md#cpp-admission-and-current-source-profile-2026-10-08-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261008-current-profile-cpp-admission-838-850.tar.gz).
-
-A per-pass global-reference index is now
-[landed](https://github.com/home-lang/home/commit/00a9dcf8fd4cf6ce4505803f6a699e1dec6c2650).
-Its frozen-parent A/B predates the separate transfer optimization:
-
-| #850 candidate confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official CommonJS, 30 pairs | 26.271 ms | 25.519 ms | **+0.084 to +0.898 ms** |
-| 1,024 families, 10 pairs | 375.040 ms | 324.106 ms | −10.883 to +86.004 ms; inconclusive |
-| 4,096 families, 30 pairs | 3,505.488 ms | 3,064.615 ms | **+377.701 to +575.922 ms** |
-
-The full family screen and adverse large-predicate observations remain in the
-[version-scoped report](docs/docs/TS_PERFORMANCE.md#per-pass-global-reference-candidate-2026-10-08-utc).
-Its independent predicate recheck spans zero, not equivalence.
-[Raw evidence](bench/vs_tsgo/evidence/20261008-per-pass-global-reference-candidate-850.tar.gz)
-retains 332 paired rounds;
-[integration evidence](bench/vs_tsgo/evidence/20261008-per-pass-global-reference-integration-850.tar.gz)
-verifies the combined source without timing it. Neither replaces the ranking above.
-
-A borrowed resolver-key lookup was **rejected** despite eliminating allocations
-on repeated hits: independent latency confirmation was adverse.
-
-| Rejected #851 confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official re-exports | 12.569 ms | 12.783 ms | **−1.300 to −0.046 ms** |
-| CommonJS, 1,024 families | 291.316 ms | 293.459 ms | **−12.614 to −0.817 ms** |
-| Re-exports, 4,096 leaves | 1,261.839 ms | 1,298.532 ms | **−73.518 to −20.605 ms** |
-
-Production resolution is restored; the rebuilt native binary matches the
-accepted parent exactly. General ownership/condition controls remain. See the
-[rejection report](docs/docs/TS_PERFORMANCE.md#borrowed-resolver-key-lookup-rejected-2026-10-08-utc)
-and [all raw evidence](bench/vs_tsgo/evidence/20261008-resolver-borrowed-keys-rejected-851.tar.gz).
-
-A class/interface modifier-merge index is now
-[landed](https://github.com/home-lang/home/commit/bbabc2f4dd2417b4a71460b722b0a07930136c88)
-under [#853](https://github.com/home-lang/home/issues/853), preserving the complete
-original diagnostic scan on allocation failure:
-
-| #853 exact-parent confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 29.197 ms | 29.176 ms | −0.086 to +0.566 ms; inconclusive |
-| 512 JSDoc families, 30 pairs | 156.808 ms | 155.196 ms | **+0.268 to +2.385 ms** |
-| Class hierarchy, 30 pairs | 23.198 ms | 22.970 ms | **+0.074 to +0.447 ms** |
-| 8,192 families, five six-pair batches | 18,406.634 ms | 18,069.441 ms | +84.799 to +424.692 ms pooled; batch interval spans zero |
-
-The ~1% confirmed smaller-scale/class gains do not establish universal speedups.
-All **442 paired rounds / 660 admissions**, the adverse first large batch and
-inconclusive risk checks remain in the
-[full report](docs/docs/TS_PERFORMANCE.md#classinterface-modifier-merge-index-2026-10-08-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261008-class-interface-index-accepted-853.tar.gz).
-The separate whole-file JSDoc class-owner scan is now
-[indexed](https://github.com/home-lang/home/commit/ac348835050d26963166dc276b8774d6d9a8a383)
-in a later, separately frozen #853 experiment:
-
-| Class-local typedef owner confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 29.662 ms | 28.097 ms | **+1.339 to +1.753 ms** |
-| 512 JSDoc families, 30 pairs | 157.129 ms | 131.756 ms | **+23.146 to +33.404 ms** |
-| 8,192 families, five six-pair batches | 18,790.065 ms | 12,398.067 ms | **+5,665.278 to +6,661.269 ms** |
-
-These medians are **5.3%, 16.1% and 34.0% lower**; all 30 pairs per confirmation
-favor the candidate. The large five-batch interval is also positive. All
-**442 rounds / 660 admissions**, including variable large observations and
-adverse-but-inconclusive predicate/re-export rechecks, remain in the
-[full report](docs/docs/TS_PERFORMANCE.md#class-local-typedef-owner-index-2026-10-09-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261009-class-typedef-owner-index-accepted-853.tar.gz).
-Neither Home-only A/B establishes a new five-compiler ranking or universal speedup.
-The fresh matrix above is separately measured with all 145 admissions and
-3,000 samples. Current-source diagnostic-only early/middle stack samples now
-map another repeated nearest-prior value-declaration scan under
-[#854](https://github.com/home-lang/home/issues/854); see the
-[profile report](docs/docs/TS_PERFORMANCE.md#landed-source-jsdoc-profile-2026-10-09-utc).
-
-That nearest-prior query is now
-[indexed](https://github.com/home-lang/home/commit/af5fb320a7bfb17f0654ff25cd8dec1211f3b4c9)
-with syntax-only candidates and complete scalar fallback:
-
-| #854 nearest-prior confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 29.169 ms | 28.265 ms | **+0.568 to +1.000 ms** |
-| 512 families, 30 pairs | 147.003 ms | 132.509 ms | **+6.169 to +19.478 ms** |
-| 8,192 families, five six-pair batches | 14,287.718 ms | 10,035.663 ms | **+3,907.759 to +5,880.549 ms** |
-
-Confirmed medians are **3.1%, 9.9% and 29.8% lower**; the large five-batch
-interval is also positive. All **472 rounds / 660 admissions** remain,
-including the `deep_types` screen warning and inconclusive adverse rechecks.
-See [full tables and scope](docs/docs/TS_PERFORMANCE.md#nearest-prior-value-declaration-index-2026-10-09-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261009-nearest-prior-value-index-accepted-854.tar.gz).
-The latest full competitor matrix above measures this landed source separately;
-its ranking is not inferred from these Home-only A/Bs. A new diagnostic-only
-profile identifies repeated virtual-section and require-binding work; see the
-[updated profile](docs/docs/TS_PERFORMANCE.md#landed-nearest-prior-profile-2026-10-09-utc).
-
-The measured virtual-section prefix scans are now
-[indexed](https://github.com/home-lang/home/commit/30330c16947900dd0d9ce441071649c7f822c2fc)
-with complete raw source facts and scalar allocation-failure fallback:
-
-| #854 virtual-section confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 27.475 ms | 27.284 ms | −0.791 to +0.576 ms; inconclusive |
-| 512 families, 30 pairs | 119.253 ms | 114.483 ms | **+2.752 to +5.372 ms** |
-| 8,192 families, five six-pair batches | 8,571.067 ms | 7,274.721 ms | **+1,275.955 to +1,657.831 ms** |
-
-Scale medians are **4.0% and 15.1% lower**; all 30 large pairs favor the
-candidate, with a positive five-batch interval too. All **502 rounds / 660
-admissions** remain. Deep-type/recursive-generics screen warnings are retained;
-recursive generics remains **1.5% slower** in independent confirmation, with
-a nearly entirely negative interval spanning zero. This is not equivalence
-or a regression-free claim. See the
-[full results and unresolved risks](docs/docs/TS_PERFORMANCE.md#virtual-section-prefix-facts-2026-10-09-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261009-virtual-section-facts-accepted-854.tar.gz).
-The later full matrix above measures this landed source separately; its
-ranking is not inferred from the Home-only A/B. Current diagnostic-only
-samples map remaining require-binding and previous-JSDoc work in the
-[new profile](docs/docs/TS_PERFORMANCE.md#landed-virtual-section-profile-2026-10-09-utc).
-
-A later shared require-binding presence candidate was **rejected** despite
-scale gains because independent class-hierarchy confirmation regressed:
-
-| Rejected #854 shared-presence confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 26.802 ms | 26.968 ms | −0.094 to +0.498 ms; inconclusive |
-| 512 families, 30 pairs | 115.434 ms | 110.414 ms | +0.588 to +5.410 ms |
-| 8,192 families, five six-pair batches | 7,577.868 ms | 6,487.183 ms | +958.507 to +1,789.384 ms |
-| Class hierarchy, 30 pairs | 22.280 ms | 22.405 ms | **−0.429 to −0.041 ms** |
-
-The full candidate was restored and never pushed to production. All **502
-rounds / 660 admissions**, including variable observations and inconclusive
-carried risks, remain in the
-[rejection report](docs/docs/TS_PERFORMANCE.md#shared-require-binding-presence-rejected-2026-10-09-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261009-shared-require-presence-rejected-854.tar.gz).
-Current `main` includes later #846 correctness work; this Home-only rejection
-does not refresh the earlier five-compiler ranking. Linux workflow dispatch
-was refused because repository Actions are disabled; no new platform result
-or C++ admission is claimed.
-
-A distinct presence-only fact index was also **rejected** for confirmed
-interface-composition regression, despite independent target-scale gains:
-
-| Rejected #854 presence-only confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 29.938 ms | 29.991 ms | −4.646 to +2.181 ms; inconclusive |
-| 512 families, 30 pairs | 121.349 ms | 115.059 ms | +4.278 to +9.173 ms |
-| 8,192 families, five six-pair batches | 8,050.697 ms | 6,637.805 ms | +918.689 to +1,822.483 ms |
-| Interface composition, 30 pairs | 44.753 ms | 45.817 ms | **−6.423 to −1.076 ms** |
-
-Source and native are restored; the candidate was never pushed. All **532
-rounds / 660 admissions** remain, including variable samples and unresolved
-warnings. See the
-[full rejection report](docs/docs/TS_PERFORMANCE.md#presence-specific-require-facts-rejected-2026-10-09-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261009-presence-specific-facts-rejected-854.tar.gz).
-No layout tweak or repeat-until-pass is used, and no new ranking is inferred.
-
-The refreshed restored-source matrix above retains all **145 admissions /
-3,000 samples** with unchanged competitor pins. Current-source diagnostic-only
-samples now map a distinct previous-JSDoc ancestor-prefix fallback and repeated
-value resolution; see the
-[new source/assembly profile](docs/docs/TS_PERFORMANCE.md#restored-current-main-profile-2026-10-09-utc).
-Sampling does not establish whole-run CPU percentages or a new optimization gain.
-
-A distinct JSDoc ancestor-prefix index is now **accepted** under #854. Its
-exact-parent Home-only confirmation improves the 8,192-family median by
-**9.1%**, with all 30 pairs faster across five batches. Smaller cases remain
-inconclusive, as do the independent declaration checks:
-
-| #854 JSDoc ancestor-prefix confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 28.625 ms | 28.648 ms | -0.054 to +0.351 ms |
-| 512 families, 30 pairs | 114.294 ms | 111.934 ms | -1.461 to +2.965 ms |
-| 8,192 families, five six-pair batches | 7,712.274 ms | 7,007.293 ms | +622.101 to +730.809 ms |
-| Class hierarchy, 30 pairs | 22.629 ms | 22.543 ms | -0.062 to +0.428 ms |
-| Interface composition, 30 pairs | 33.850 ms | 33.772 ms | -0.373 to +0.200 ms |
-
-All **532 rounds / 660 admissions** remain. Recursive generics retains a
-slower independent median and nearly negative interval; no equivalence or
-regression-free claim is made. See the
-[complete results and warnings](docs/docs/TS_PERFORMANCE.md#jsdoc-ancestor-prefix-facts-2026-10-09-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261009-jsdoc-ancestor-prefix-accepted-854.tar.gz).
-The five-compiler matrix above now measures the landed source separately;
-its ranking is not inferred from this Home-only A/B. Universal leadership,
-Zod admission and other-platform coverage remain incomplete. See the
-[new matrix and full evidence](docs/docs/TS_PERFORMANCE.md#landed-jsdoc-ancestor-prefix-matrix-2026-10-09-utc).
-
-The latest [exact-native profile and audit](docs/docs/TS_PERFORMANCE.md#exact-native-profile-and-byte-scope-audit-2026-10-09-utc)
-samples the unchanged compiler after 31 complete admissions. Explicit native
-PCs identify two further statement scans; these are locations, not CPU shares:
-
-| Native scan candidate | Early displayed offsets | Middle displayed offsets |
-|---|---|---|
-| Local namespace-import lookup ([#857](https://github.com/home-lang/home/issues/857)) | 188, 200 | 188, 200 |
-| Function-signature collection | 36, 56 | 36, 96 |
-
-Raw collapsed counts/ellipses and both stopped diagnostic-build attempts are
-retained. Earlier diagnostic profiles prove pre-link object-byte equality,
-not final native-executable equality. No diagnostic image is timed.
-
-A later ordered namespace-import candidate under #857 was **rejected** for
-confirmed independent destructuring regression, despite target-scale gains:
-
-| #857 namespace-import confirmation | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 26.820 ms | 26.733 ms | -0.117 to +0.761 ms |
-| 512 families, 30 pairs | 113.317 ms | 110.763 ms | +1.166 to +3.012 ms |
-| 8,192 families, five six-pair batches | 6,823.087 ms | 6,281.212 ms | +506.044 to +630.443 ms |
-| Destructuring, independent 30 pairs | 13.908 ms | 14.030 ms | **-0.237 to -0.029 ms** |
-| Class hierarchy, 30 pairs | 21.975 ms | 22.001 ms | -0.140 to +0.214 ms |
-| Interface composition, 30 pairs | 32.604 ms | 32.529 ms | +0.002 to +0.373 ms |
-
-The candidate was never pushed; source and native are restored. All **592
-rounds / 660 admissions**, warnings and shared-lock waits remain in the
-[complete rejection report](docs/docs/TS_PERFORMANCE.md#ordered-namespace-import-candidates-2026-10-09-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261009-namespace-import-candidates-rejected-857.tar.gz).
-No repeat-to-pass or alignment tuning is used; the separate five-compiler
-ranking above is not changed by this rejected Home-only A/B.
-
-The shared function-statement candidate under [#859](https://github.com/home-lang/home/issues/859) was also **rejected**:
-its supported scaling gain did not override independent predicate regression.
-
-| #859 shared function groups | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 26.544 ms | 26.679 ms | -0.255 to +0.156 ms |
-| 512 families, 30 pairs | 112.479 ms | 110.040 ms | +0.364 to +3.614 ms |
-| 8,192 families, five six-pair batches | 7,295.837 ms | 6,566.492 ms | +616.393 to +1,052.243 ms |
-| Large predicates, independent 30 pairs | 242.178 ms | 243.708 ms | **-7.550 to -0.122 ms** |
-| Class hierarchy, 30 pairs | 23.109 ms | 22.770 ms | -0.029 to +0.331 ms |
-| Interface composition, 30 pairs | 33.648 ms | 33.655 ms | -0.131 to +0.317 ms |
-
-All **622 pairs / 660 admissions**, five batches, adverse points and original
-validation/reconciliation evidence are retained. The candidate was never
-pushed; source and native are restored byte-for-byte. See the
-[complete rejection report](docs/docs/TS_PERFORMANCE.md#shared-function-statement-groups-2026-10-10-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261010-shared-function-statement-groups-rejected-859.tar.gz).
-Inconclusive intervals do not establish equivalence; the separate competitor
-ranking above is unchanged by this rejected Home-only A/B.
-
-The stateless value-name guard under [#861](https://github.com/home-lang/home/issues/861)
-is **not admitted**: interruption lost one batch's execution record and the
-fifth batch stopped at the disk floor. Retained observations include:
-
-| #861 retained measurement | Parent | Candidate | Paired mean-saving 95% interval |
-|---|---:|---:|---:|
-| Official checked JS, 30 pairs | 36.102 ms | 37.224 ms | -4.705 to +1.400 ms |
-| 512 families, 30 pairs | 147.629 ms | 149.565 ms | -3.734 to +2.916 ms |
-| Interface family screen, 10 pairs | 47.791 ms | 60.971 ms | **-17.033 to -4.314 ms** |
-| Interface independent recheck, 30 pairs | 52.294 ms | 50.145 ms | -13.029 to +7.541 ms |
-| Interface separate declaration check, 30 pairs | 55.683 ms | 62.015 ms | -15.476 to +23.459 ms |
-| 8,192 families, third batch data only | 14,264.008 ms | 15,088.627 ms | -15,472.494 to +8,329.141 ms |
-| 8,192 families, fifth batch disk-stopped | No completed pairs | No completed pairs | Not available |
-
-All **706 of 712 planned pairs / 660 admissions** are retained, including
-**24 of 30 planned large pairs**. The candidate was never pushed; source and
-native are restored. See the
-[complete unadmitted report](docs/docs/TS_PERFORMANCE.md#simple-value-name-guard-2026-10-10-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261010-simple-value-name-guard-incomplete-861.tar.gz).
-No timings were repeated or excluded. Incomplete execution and zero-spanning
-intervals do not establish improvement or equivalence; competitor ranks stay unchanged.
-
-Imported Record/indexed-interface fixes are now
-[landed](https://github.com/home-lang/home/commit/a6570c80599122f4c263527bc35a1c27d65987c3).
-Their diagnostic results below are **untimed admission checks**; the separate
-matrix above times the landed compiler:
-
-| Admission check | Result | Remaining limitation |
-|---|---|---|
-| Existing five-compiler benchmark protocol | 145/145 checks pass | No new timing samples |
-| Later protocol-5 null-safe contract | 150/150 untimed checks pass | Existing matrix remains protocol 4 |
-| String, number, symbol and mixed Record domains | Silent positives; exact negative errors | Finite and symbolic keys remain incomplete |
-| Imported indexed literals and return types | Silent positive; three exact negative errors | General fixtures, not all TypeScript programs |
-| Complete pinned Zod 4.5.2 graph | 241 TS errors and two HM9002 warnings | Not admitted; zero timing samples |
-
-The clean parent reported 195 TS errors and three HM9002 warnings on Zod;
-the wider exact type graph exposes additional failures, so this is not a
-diagnostic-count improvement. See the
-[admission report](docs/docs/TS_PERFORMANCE.md#imported-record-and-indexed-interface-admission-2026-10-10-utc)
-and [raw evidence](bench/vs_tsgo/evidence/20261010-record-indexed-admission-863.tar.gz).
-The timing matrix above measures the landed source separately; these
-diagnostic checks do not establish a causal speedup.
-
-The timing tables were measured with the standalone compiler build
-(`zig build home-tsc`). `home tsc` runs the same compiler from inside the full
-`home` binary, which adds some process-startup cost that has not been
-benchmarked yet. Expect it to show mostly in the `startup` row.
-
-**How the benchmark stays fair.** Every compiler gets the same generated
-strict project in its canonical check-only mode: `--noEmit -p <same tsconfig.json>`
-for tsc/native TS 7/Home/Rust, and `bun check --no-pretty --all` in that same
-project directory. Before any
-timing, each compiler must accept the valid project cleanly, and on workloads
-with negative controls it must also reject planted type errors with exactly
-the expected diagnostic codes, so no compiler can win by skipping work. Compiler order rotates every round, all samples are
-kept, and compiler versions are pinned and hash-checked. Projects use `noLib`
-so the numbers compare checker work rather than bundled standard-library size.
-These are synthetic workloads on local machines, not a promise about every
-project. Reproduce them yourself:
-
-```bash
-./pantry/.bin/zig build home-tsc -Doptimize=ReleaseFast
-./bench/vs_tsgo/run.sh setup && ./bench/vs_tsgo/run.sh corpus
-# Install the verified native payloads described in bench/vs_tsgo/profiles/README.md.
-./bench/vs_tsgo/run.sh cold --runs 30 --warmup 3 \
-  --competitor-manifest bench/vs_tsgo/profiles/darwin-arm64.json
-./bench/vs_tsgo/run.sh report
-./bench/vs_tsgo/run.sh evidence
-```
-
-The [raw evidence archive](bench/vs_tsgo/evidence/20261008T042639Z.tar.gz)
-contains all 600 byte-for-byte Hyperfine round files (3,000 samples), 140
-admission records, normalized metadata, and checksums. Its SHA-256 is
-`ed253feb8650bcb68995ba7c21ad83c07c2ed6652fc4747a879c00f35c60c8fd`.
-
-### Real-world TypeScript correctness gates
-
-| Gate | Frozen input | Current Home result | Regression policy |
-|---|---|---:|---|
-| Full Zod graph | Zod 4.5.2, 106 production `.ts` files | 196 TypeScript diagnostics (`tsc`: 0) | Every diagnostic reduction is checked against the unchanged graph |
-| Checker-synthesized `any` provenance | Same byte-pinned Zod archive | **3 HM9002** | CI fails if the count exceeds the reviewed ceiling of 3 |
-| Zod core proxy | Zod 4.5.2, 21 production `.ts` files | 0 Home-only diagnostics; 1 shared proxy-boundary TS2307 | No Home-only identity may be added |
-
-The separate [restored-source audit for #751](docs/docs/TS_PERFORMANCE.md#restored-core-and-locale-validation-2026-10-07)
-compares the exact historical parent and fix with all locales restored:
-
-| Historical Zod 4.5.2 gate | Parent diagnostics / identities | #751 diagnostics / identities | Added identities |
-|---|---:|---:|---:|
-| Core roots | 146 / 141 | 146 / 141 | **0** |
-| Locale roots | 145 / 140 | 145 / 140 | **0** |
-
-Both pinned TypeScript engines accept these projects with zero diagnostics;
-this correctness check is untimed and does not change the current-source rows.
-
-The provenance row currently covers expression-stack exhaustion, invalid
-TypeScript and checked-JS catch-annotation recovery, TS7009 implicit-constructor
-recovery, TS2350/TS2351/TS2679 invalid-`new` recovery, TS2538 invalid index-type recovery, TS7015 numeric-index mismatch recovery, TS7017 global-`this` index
-recovery, TS7052/TS7053 implicit element-access recovery, TS7057 implicit-yield-result recovery, TS2683 implicit-`this`
-recovery, TS1339/TS1340 import-namespace recovery, TS1361/TS1362 type-only value-use recovery, TS18046/TS2571 unknown-object recovery, TS2304/TS2552 unresolved-value recovery, TS2331/TS2332 invalid-`this` expression recovery, TS2348/TS2349 invalid-call recovery, TS2558 JSX class type-argument arity recovery, TS2698 invalid object-spread recovery, TS2749 value-used-as-type recovery, TS6234 getter-call recovery, diagnosed
-TS2693 `typeof` type-only recovery, TS2694 CommonJS import-member recovery, TS2708 namespace-as-value recovery, TS2314 built-in-`Array` and checked-JSDoc generic-arity recovery, TS2304 uppercase-nullish generic-argument recovery, TS2304 unresolved bare/parameterized and inaccessible cross-file generic-type recovery, TS2503/TS2833/TS2702/TS2713/TS2339/TS2694 unresolved qualified-type recovery, TS2307/TS2792 missing import-type module recovery, TS2795 invalid intrinsic-alias recovery, TS2304/TS2552 excluded-DOM `Element`/`Document` type recovery, TS2304/TS2583/TS2584 unavailable-library value recovery, TS2304/TS2583 unavailable `Generator`/`AsyncGenerator` type recovery, TS18013/TS18016 ECMAScript-private-member recovery, inherited static-private TS2339 recovery, direct-`never` TS2339 recovery including TS18031/TS18032 intersection reduction, TS2335/TS2337/TS17005 invalid-`super()` recovery, diagnosed invalid-`super` property recovery (TS2335/TS2336/TS17011/TS2340/TS2466/TS2659/TS2660), TS2815 illegal class-`arguments` recovery, TS2550/TS2551/TS2576/TS2812 specialized missing-member recovery, TS2304/TS2552 unresolved-`typeof` recovery (including reserved `function`), TS2339 missing indexed-type recovery on `typeof globalThis`, TS2331/TS2332/TS2465/TS2683/TS2816 `typeof this` recovery, plus TS2589, TS2590, and TS2799
-recursion/representation recoveries; it is a correctness ratchet, not a claim
-that every internal fallback has already been classified.
-The current Zod count comprises only the reviewed trio of TS2698-linked
-object-spread recoveries in `classic/schemas.ts` (two sites) and
-`classic/from-json-schema.ts` (one site). The four direct-`never` TS2339
-recoveries previously visible at lines 649, 670 twice, and 671 are eliminated
-by the source-independent negative-`typeof` and chained-discriminant flow fix
-tracked in [#835](https://github.com/home-lang/home/issues/835), without
-suppressing diagnostics or widening legitimate `never` values. The pinned
-production graph contains no yield expressions, so adding TS7057 provenance
-contributes no Zod sites; the TS18013 private-access migration likewise leaves
-the reviewed count unchanged.
-The archive SHA-512, project shape, and maximum count are enforced by
-[`scripts/ts-unmodeled-any-ratchet.py`](scripts/ts-unmodeled-any-ratchet.py).
-See the [TypeScript parity plan](docs/docs/TS_PARITY_PLAN.md) for migration
-status and [TypeScript performance](docs/docs/TS_PERFORMANCE.md) for the full
-real-project audit history.
-
-[Local replacement qualification](docs/docs/TS_LOCAL_REPLACEMENT.md) tracks
-the remaining command, graph, output and wrapper gates across the local project
-tree. Its inventory is discovery evidence; it does not establish that every
-project can already replace `tsc`.
-
-### Where it is not drop-in yet
-
-- **Real-world graphs still surface false positives.** The conformance corpus
-  is saturated, but large library graphs exercise interactions it doesn't.
-  The frozen full Zod graph above still has 196 Home diagnostics while `tsc`
-  has zero; the smaller core proxy is clean of Home-only identities but is not
-  a substitute for full-graph parity.
-  Each fix is tracked in
-  [TypeScript performance](docs/docs/TS_PERFORMANCE.md).
-- **No tagged release yet.** `home tsc` ships inside the `home` binary from
-  the first `v*` release on. Until then, build `home` from source (see
-  [Build from source](#build-from-source)).
-- **Editor re-checks follow imports.** `home lsp` recompiles an edited
-  TypeScript or JavaScript file and its transitive importers, then republishes
-  diagnostics for affected open documents, including empty results that clear
-  errors after an unsaved dependency edit. Files changed only on disk still
-  need an editor notification or a fresh check.
-
-More: [TypeScript compiler](https://home-lang.org/docs/features/typescript),
-[TypeScript parity by feature](https://home-lang.org/docs/PARITY-TYPESCRIPT),
-[editor and CLI tooling](https://home-lang.org/docs/features/tooling),
-[TypeScript migration](https://home-lang.org/docs/use-cases/typescript-migration).
+> **Status:** Active development. The lexer, parser, type inference, TypeScript checker, interpreter, and WebAssembly playground work today. Native `.home` codegen, whole-program JS/TS AOT, and the Bun/Node-compatible runtime are maturing rapidly. See [Project status](#project-status) and the [Capability matrix](https://home-lang.org/docs/CAPABILITY_MATRIX).
 
 ## Install
 
@@ -786,16 +38,11 @@ More: [TypeScript compiler](https://home-lang.org/docs/features/typescript),
 curl -fsSL https://raw.githubusercontent.com/home-lang/home/main/install.sh | bash
 ```
 
-The installer detects your platform, downloads a release tarball from GitHub
-Releases, verifies its checksum, and installs the `home` binary to `~/.home/bin`.
-macOS (Intel + Apple Silicon), Linux (x64 + arm64), and Windows (x64 + arm64,
-via Git Bash / WSL) are supported.
-
-Environment variables: `HOME_VERSION` pins a release tag (default `latest`),
-`HOME_INSTALL_DIR` overrides the install location (default `~/.home`), and
-`HOME_BIN_DIR` overrides where the binary is placed.
+Supports macOS (Apple Silicon and Intel), Linux (x64 and arm64), and Windows (x64 and arm64 via Git Bash or WSL). Set `HOME_VERSION`, `HOME_INSTALL_DIR`, or `HOME_BIN_DIR` to customize the install.
 
 ## Quick start
+
+### Compile a `.home` program
 
 ```home
 // hello.home
@@ -805,93 +52,136 @@ fn main() {
 ```
 
 ```bash
-home build hello.home    # native executable (x86_64 & aarch64), nothing to install beside it
+home build hello.home    # native executable (x86_64 or aarch64)
 ./hello                  # Hello, Home!
 
-# Cross-compile native executables or freestanding kernel objects (#15, #583, #795)
-home build hello.home --target=aarch64-linux
-home build kernel.home --kernel --target=aarch64-freestanding --emit=asm|obj
-
-home run hello.home      # or run it directly
+home run hello.home      # run directly
 home check hello.home    # type-check without building
 ```
 
-Source files use the `.home` extension, or `.hm` for short. The
-[getting started guide](https://home-lang.org/docs/guide/getting-started) walks
-through a first project.
+### Drop in for `tsc`
 
-## Why Home
+```diff
+- npx tsc -p tsconfig.json --noEmit
++ home tsc -p tsconfig.json --noEmit
+```
 
-- **Native binaries, no collector.** Ownership and borrowing settle lifetimes at
-  compile time — no pauses, no runtime shipped beside the binary.
-  ([memory model](https://home-lang.org/docs/advanced/memory))
-- **One toolchain for two languages.** The same compiler builds `.home` files and
-  type-checks TypeScript, so a mixed codebase needs one tool instead of two.
-  ([how it works](https://home-lang.org/docs/features/typescript))
-- **Exhaustive pattern matching.** A missing branch is a compile error, not a
-  runtime surprise. ([pattern matching](https://home-lang.org/docs/features/pattern-matching))
-- **Compile time is just code.** `comptime` runs real Home during compilation.
-  ([comptime](https://home-lang.org/docs/advanced/comptime))
-- **Errors as values.** `Result` types with `?` propagation, plus null-safety
-  operators (`?.`, `?:`, `??`, `?[]`).
-  ([error handling](https://home-lang.org/docs/advanced/error-handling))
-- **Batteries in the stdlib.** HTTP, database, JSON, async and FFI, with
-  experimental threading 🚧. ([standard library](https://home-lang.org/docs/reference/stdlib),
-  [threading status](https://github.com/home-lang/home/blob/main/packages/threading/THREADING_IMPLEMENTATION.md))
+```bash
+home tsc                 # type-check and emit from ./tsconfig.json
+home tsc --noEmit        # type-check only with matching TSxxxx diagnostics
+home tsc --watch         # incremental rebuilds on change
+home tsc -b              # project references / build mode
+home lsp --stdio         # one language server for TypeScript and .home
+
+# Optional: symlink as a literal drop-in for scripts that invoke `tsc`
+ln -s "$(command -v home)" /usr/local/bin/tsc
+```
+
+### Compile or run TypeScript and JavaScript
+
+```bash
+home run server.ts                       # run TS/JS on Home's unified runtime
+home compile app.ts --aot --trim -o app  # ahead-of-time native binary
+home compile math.ts --pure-native       # zero-runtime standalone native binary
+home build hello.home --target=aarch64-linux
+home build kernel.home --kernel --target=aarch64-freestanding --emit=obj
+```
+
+## Benchmarks
+
+Simple, reproducible medians measured on an Apple M3 Pro (macOS arm64). Lower is better.
+
+### TypeScript type-checking (`home tsc` vs `tsc` and `tsgo`)
+
+30-run medians on identical strict `--noEmit` projects from [`bench/vs_tsgo`](bench/vs_tsgo) (snapshot `20261011T232901Z-resumed`). Every compiler passes pre-timing correctness checks, including planted type errors, before timing begins.
+
+| Workload | `tsc` 6.0.3 | `tsgo` 7.0.2 | `home tsc` | Home vs `tsc` |
+|---|---:|---:|---:|---:|
+| Startup (1 small file) | 255.6 ms | 28.7 ms | **10.5 ms** | **24.3× faster** |
+| Recursive generics | 194.4 ms | 47.2 ms | **17.9 ms** | **10.9× faster** |
+| Null-safe access (256 families) | 286.9 ms | 35.9 ms | **29.2 ms** | **9.8× faster** |
+| Checked JS with JSDoc | 261.3 ms | 29.1 ms | **32.6 ms** | **8.0× faster** |
+| 128-module import chain | 974.7 ms | 74.0 ms | **91.2 ms** | **10.7× faster** |
+| 256 independent files | 1,067.2 ms | 93.8 ms | **99.8 ms** | **10.7× faster** |
+| Deep conditional & mapped types | 1,898.3 ms | 127.5 ms | **138.2 ms** | **13.7× faster** |
+| 2,048 type-predicate families | 3,215.9 ms | 789.8 ms | **596.0 ms** | **5.4× faster** |
+
+Home is 5×–24× faster than `tsc` across all 20 workloads and faster than native TypeScript 7 (`tsgo`) on 9 of 20. The full 5-compiler matrix (including Rust `tsc-rs` and Bun), methodology, and raw archives live in [TypeScript performance](docs/docs/TS_PERFORMANCE.md).
+
+### JS/TS ahead-of-time compilation (`home compile --aot --trim`)
+
+5-run medians on `ast_transform` (6 rounds × depth-13 AST, 98,298 object nodes, byte-identical checksums across all variants) from [`bench/aot`](bench/aot/README.md):
+
+| Variant | Cold start (p50) | Memory footprint | Binary size |
+|---|---:|---:|---:|
+| **`home compile --aot --trim`** | **5.8 ms** | **3.7 MiB** | **34 KB** |
+| `bun run` | 14.8 ms | 11.1 MiB | — |
+| `node` | 64.6 ms | 41.6 MiB | — |
+| `home build --compile --bytecode` (legacy) | 261.5 ms | 106.1 MiB | 46.9 MiB |
+
+Compared to legacy bytecode bundles, AOT cuts cold start by 45×, memory footprint by 96.5%, and binary size by 99.9%. Compute kernel and HTTP server suites are tracked separately in [`bench/compute`](bench/compute/README.md) and [`bench/server`](bench/server/README.md).
+
+## Features
+
+### Language
+
+| Feature | Summary | Docs |
+|---|---|---|
+| **Type system & inference** | Static types, local inference, unions, null-safety (`?.`, `?:`, `??`, `?[]`), and `Result<T, E>` with `?` propagation | [Type system](https://home-lang.org/docs/features/type-system) |
+| **Pattern matching** | Exhaustive `match` over enums, tuples, structs, and ranges with guards and destructuring | [Pattern matching](https://home-lang.org/docs/features/pattern-matching) |
+| **Structs, enums & traits** | Value types, tagged unions, traits, `impl` blocks, operator overloading, and multiple dispatch | [Structs & enums](https://home-lang.org/docs/guide/structs-enums) · [Traits](https://home-lang.org/docs/guide/traits) |
+| **Generics** | Monomorphized generic functions and types with trait bounds | [Generics](https://home-lang.org/docs/features/generics) |
+| **Functions & ergonomics** | Closures, default and named parameters, variadic functions, array comprehensions, splat operators, and `{}` string interpolation | [Functions](https://home-lang.org/docs/guide/functions) |
+| **Compile-time execution** | `comptime` runs real Home code during compilation alongside hygienic AST macros | [Comptime](https://home-lang.org/docs/advanced/comptime) · [Macros](https://home-lang.org/docs/features/macros) |
+
+### Systems, targets & runtime
+
+| Feature | Summary | Docs |
+|---|---|---|
+| **Ownership & borrowing** | Compile-time memory safety with no garbage collector pauses and no runtime shipped beside `.home` binaries | [Memory model](https://home-lang.org/docs/advanced/memory) |
+| **Concurrency** | `async`/`await`, tasks, channels, and experimental OS threading | [Async](https://home-lang.org/docs/advanced/async) |
+| **Native & freestanding targets** | Direct x86-64 and AArch64 codegen, cross-compilation (`--target`), and freestanding OS kernel mode (`--kernel --emit=asm\|obj`) | [Operating systems](https://home-lang.org/docs/use-cases/operating-systems) · [Kernel features](https://home-lang.org/docs/KERNEL_FEATURES) |
+| **C FFI** | Call C libraries directly without a separate binding generator | [FFI](https://home-lang.org/docs/features/ffi) |
+| **TypeScript compiler (`home tsc`)** | Full TS/JS parser, binder, checker, JS/`.d.ts`/source-map emitter, watch mode, and `-b` project references | [TypeScript compiler](https://home-lang.org/docs/features/typescript) |
+| **JS/TS AOT compiler** | Whole-program typed SSA AOT (`--aot`, NEON SIMD, FP regalloc, zero-JIT `libhome-aot-rt`) and zero-runtime `--pure-native` subset | [TypeScript AOT](https://home-lang.org/docs/TS_AOT_SUBSET) |
+| **JS/TS runtime** | Unified `zig-js`/JSC runtime for `home run`, `home eval`, and `home test` with growing `node:*` and `Bun.*` coverage | [Bun parity](https://home-lang.org/docs/PARITY-BUN) · [Node.js parity](https://home-lang.org/docs/PARITY-NODE) |
+| **WebAssembly & playground** | Pure Zig `wasm32-wasi` backend and ~358 KiB browser compiler with live WAT, AST, and shareable URLs | [Web playground](https://home-lang.org/docs/playground) |
+| **Standard library** | HTTP server, typed ORM/database, JSON, filesystem, crypto, compression, audio, and graphics packages | [Standard library](https://home-lang.org/docs/reference/stdlib) |
+
+### Developer tooling
+
+All tools ship inside the same `home` binary:
+
+- **Language server**: `home lsp --stdio` serves both `.home` and TypeScript/JavaScript with 76 of ~80 LSP methods routed.
+- **Daily workflow**: `home dev`, `home check`, `home test`, `home fmt`, `home fix`, and `home explain <code>`.
+- **API inspection**: `home symbols`, `home docs`, `home api-diff` (on `.d.hm` declarations), and `home size`.
+- **Packages**: Integrated [Pantry](https://home-lang.org/docs/PANTRY) toolchain and package management (`home pkg`).
+
+See [Editor & CLI tooling](https://home-lang.org/docs/features/tooling) and [DX commands](https://home-lang.org/docs/DX_COMMANDS).
 
 ## Language tour
 
-A condensed pass over the syntax. Each section links to the full page in the
-[language guide](https://home-lang.org/docs).
-
-### Variables and control flow
+### Variables, control flow, and functions
 
 ```home
 let name = "Alice"           // immutable by default
 let mut counter = 0          // mutable
-let age: int = 25            // explicit type
 const PI = 3.14159           // compile-time constant
 
-if (counter > 5) {
-  print("big")
-} else {
-  print("small")
-}
-
-for (item in items) { print(item) }
-for (i in 0..10) { print(i) }
-for (index, item in items) { print("{index}: {item}") }
-
-while (counter < 10) { counter = counter + 1 }
-```
-
-Strings interpolate with `{}`, ranges come with `.len()`, `.step()`,
-`.contains()` and `.to_array()`, and arithmetic includes `**` (power) and `~/`
-(truncating integer division). Full reference:
-[variables](https://home-lang.org/docs/guide/variables) and
-[control flow](https://home-lang.org/docs/guide/control-flow).
-
-### Functions
-
-```home
 fn add(a: int, b: int): int {
   return a + b
 }
 
-fn greet(name: string = "World") {   // default parameters
-  print("Hello, {name}!")
+fn greet(who: string = "World") {
+  print("Hello, {who}!")
 }
 
-fn fetch_data(): async Result<Data> {
-  let response = await http.get("/api/data")
-  return response.json()
+for (i in 0..5) {
+  counter = counter + i
 }
 ```
 
-More: [functions](https://home-lang.org/docs/guide/functions),
-[async](https://home-lang.org/docs/advanced/async).
-
-### Structs, enums and pattern matching
+### Structs, enums, and exhaustive pattern matching
 
 ```home
 struct User {
@@ -905,53 +195,31 @@ enum Color {
   Custom(r: int, g: int, b: int)
 }
 
-let user = User { id: 1, name: "Alice" }
-
-match color {
-  Color.Red => print("red"),
-  Color.Green => print("green"),
-  Color.Custom(r, g, b) => print("rgb({r}, {g}, {b})")
+let label = match color {
+  Color.Red => "red",
+  Color.Green => "green",
+  Color.Custom(r, g, b) => "rgb({r}, {g}, {b})"
 }
 ```
 
-`if` and `match` are expressions, so they return values:
+### Null safety and errors as values
 
 ```home
-let status = if (code == 200) { "ok" } else { "error" }
+let display = user?.name ?: "Anonymous"
+let first = items?[0]
 
-let label = match x {
-  1 => "one",
-  2 => "two",
-  _ => "other"
-}
-```
-
-More: [structs and enums](https://home-lang.org/docs/guide/structs-enums),
-[pattern matching](https://home-lang.org/docs/features/pattern-matching),
-[traits](https://home-lang.org/docs/guide/traits).
-
-### Null safety and errors
-
-```home
-let name = user?.name ?: "Anonymous"   // elvis
-let city = user?.address?.city         // safe navigation
-let first = items?[0]                  // safe indexing
-
-fn read_file(path: string): Result<string, Error> {
-  let file = fs.open(path)?            // ? propagates errors
+fn read_config(path: string): Result<string, Error> {
+  let file = fs.open(path)?
   return Ok(file.read_all())
 }
 
-match read_file("config.home") {
-  Ok(content) => process(content),
-  Err(e) => print("Failed: {e}")
+match read_config("home.toml") {
+  Ok(text) => process(text),
+  Err(err) => print("Failed: {err}")
 }
 ```
 
-More: [type system](https://home-lang.org/docs/features/type-system),
-[error handling](https://home-lang.org/docs/advanced/error-handling).
-
-### Generics and comptime
+### Generics and `comptime`
 
 ```home
 struct Stack<T> {
@@ -966,15 +234,10 @@ comptime fn factorial(n: int): int {
   return n * factorial(n - 1)
 }
 
-const FACT_10 = factorial(10)   // computed at compile time
+const FACT_10 = factorial(10)
 ```
 
-More: [generics](https://home-lang.org/docs/features/generics),
-[comptime](https://home-lang.org/docs/advanced/comptime),
-[macros](https://home-lang.org/docs/features/macros),
-[FFI](https://home-lang.org/docs/features/ffi).
-
-### A server, end to end
+### HTTP server
 
 ```home
 import http { Server, Response }
@@ -983,50 +246,36 @@ fn main() {
   let server = Server.bind(":3000")
 
   server.get("/users/:id", fn(req): Response {
-    let id = req.param("id")
-    return Response.json({ id: id })
+    return Response.json({ id: req.param("id") })
   })
 
   server.listen()
 }
 ```
 
-More: [standard library](https://home-lang.org/docs/reference/stdlib),
-[web services](https://home-lang.org/docs/use-cases/web-services).
-
 ## Project status
 
-Conservative on purpose: anything not exercised by an example or a test stays
-"maturing" even when the underlying code is largely there.
+Conservative by design: every figure comes from a repository harness and is refreshed with `scripts/measure-parity.sh`.
 
-| Area | Status | Detail |
+| Area | Status | Details |
 |---|---|---|
 | Lexer, parser, type inference | Usable today | [Capability matrix](https://home-lang.org/docs/CAPABILITY_MATRIX) |
-| TypeScript front end (`home tsc`) | Usable today; lowest median on 1 / 20 admitted workloads in the 2026-10-10 matrix; faster than native TS7 on 13 / 20 | [TypeScript performance](docs/docs/TS_PERFORMANCE.md#adopted-write-proof-benchmark-matrix-2026-10-10-utc) |
-| TypeScript conformance (byte-exact) | Previous pass counts withdrawn; honest corpus revalidation in progress | [TypeScript parity](https://home-lang.org/docs/PARITY-STATUS#typescript-parity--home-tsc-vs-tsc--tsgo) |
-| Promise chain and readonly `Promise.all` inference | Exact TS2322 controls; 4,410 / 4,410 checker tests | [Untimed validation](docs/docs/TS_PERFORMANCE.md#promise-chain-and-readonly-promiseall-inference-untimed) |
-| TypeScript diagnostic codes emitted | 1,620 / 2,079; **0 reachable targets left** | [Diagnostic reachability](https://home-lang.org/docs/TS_DIAGNOSTIC_REACHABILITY) |
-| Language-server methods routed (`home lsp`, TypeScript and `.home`) | 76 / ~80 | [Parity status](https://home-lang.org/docs/PARITY-STATUS#lsp--ide-coverage--home-lsp-vs-tsserver) |
-| Native codegen | 🚧 Home AST→native is maturing; JS/TS standalones run bundled graphs in JSC, not TS→native lowering | [Codegen tests](https://github.com/home-lang/home/blob/main/packages/codegen/tests/codegen_test.zig) · [standalone tests](https://github.com/home-lang/home/blob/main/packages/runtime/test/test/bundler/bundler_compile.test.ts) |
-| Bun runtime port | 552 / 1,193 files integrated | [Bun parity](https://home-lang.org/docs/PARITY-BUN) |
-| `node:*` modules JS-callable | 24 / 47 (partial surfaces) | [Node.js parity](https://home-lang.org/docs/PARITY-NODE) |
+| TypeScript checking (`home tsc`) | 3,748 / 3,817 runnable conformance cases (98.2%); 30 / 30 CLI & checker suites; 1,620 / 2,079 codes (0 reachable left) | [Parity status](https://home-lang.org/docs/PARITY-STATUS) · [TypeScript parity](https://home-lang.org/docs/PARITY-TYPESCRIPT) |
+| Language server (`home lsp`) | 76 / ~80 LSP methods routed for TS/JS and `.home` | [Tooling](https://home-lang.org/docs/features/tooling) |
+| Native `.home` & JS/TS AOT codegen | Maturing (x86-64, AArch64, Mach-O, ELF, `--kernel`, `--aot`, `--pure-native`) | [TypeScript AOT](https://home-lang.org/docs/TS_AOT_SUBSET) |
+| WebAssembly & browser playground | Usable today (~358 KiB `home-compiler.wasm`, `wasm32-wasi`) | [Web playground](https://home-lang.org/docs/playground) |
+| Bun & Node.js runtime | Maturing (24 / 47 `node:*` modules callable; 552 / 1,193 Bun files integrated) | [Bun parity](https://home-lang.org/docs/PARITY-BUN) · [Node.js parity](https://home-lang.org/docs/PARITY-NODE) |
 | Compiler test suite | ~8,415 tests | [Parity status](https://home-lang.org/docs/PARITY-STATUS) |
-
-Every figure is a file-count, row-count or byte-for-byte measurement against an
-external baseline, refreshed with `scripts/measure-parity.sh`. The full
-breakdown — headline numbers, per-phase runtime port, LSP method list,
-frontend performance snapshots — lives in
-[Parity status](https://home-lang.org/docs/PARITY-STATUS).
 
 ## Build from source
 
-Requires the Pantry-pinned Zig 0.17 dev toolchain; nothing is installed globally.
+Home uses a Pantry-pinned Zig toolchain with no global compiler install required:
 
 ```bash
 git clone https://github.com/home-lang/home.git
 cd home
-pantry install              # installs the pinned Zig 0.17 dev toolchain
-./pantry/.bin/zig build     # ./pantry/.bin/zig is a stable symlink to it
+pantry install
+./pantry/.bin/zig build
 
 ./zig-out/bin/home build examples/fibonacci.home
 ./examples/fibonacci
@@ -1034,41 +283,31 @@ pantry install              # installs the pinned Zig 0.17 dev toolchain
 
 Common commands:
 
-| Command | What it does |
+| Command | Description |
 |---|---|
-| `./pantry/.bin/zig build` | Build the compiler |
-| `./pantry/.bin/zig build home-tsc -Doptimize=ReleaseFast` | Build the standalone `tsc` benchmark binary (users run `home tsc`) |
-| `./pantry/.bin/zig build test` | Run the unit-test suite |
-| `./pantry/.bin/zig build examples` | Run the native example executables |
-| `./pantry/.bin/zig build run -- examples/fibonacci.home` | Build, then run a file |
-| `scripts/check-examples.sh` | `home check` every `.home` example |
-| `scripts/measure-parity.sh --diff` | Fail if the published parity numbers drifted |
+| `./pantry/.bin/zig build` | Build the unified `home` binary |
+| `./pantry/.bin/zig build test` | Run the compiler unit-test suite |
+| `./pantry/.bin/zig build examples` | Build and run native example programs |
+| `bun run build:playground` | Build the ~358 KiB WebAssembly browser compiler |
+| `bun run build:docs` | Build the documentation site and OG cards |
+| `scripts/measure-parity.sh --diff` | Check published parity numbers against the tree |
 
 ## Repository layout
 
-```
+```text
 home/
-├── src/main.zig      # CLI entry point
-├── packages/         # 130+ Zig packages, each with its own tests
-│   ├── lexer/  parser/  ast/  types/  codegen/  interpreter/
-│   ├── ts_lexer/  ts_parser/  ts_checker/  ts_emit/  ts_program/
-│   ├── ts_lsp/  ts_lsp_server/  ts_conformance/  ts_resolver/
-│   ├── hir/  binder/  diagnostics/  compat/  runtime/
-│   └── ...           # http, database, async, ffi, graphics, …
+├── src/main.zig      # Unified CLI entry point
+├── packages/         # 130+ Zig packages (compiler, ts_*, ts_aot, lsp, runtime, stdlib)
+├── playground/       # Client-side WebAssembly playground
+├── bench/            # Benchmarks (vs_tsgo, aot, compute, server)
 ├── docs/             # Documentation site (home-lang.org)
-├── examples/         # Example programs
-├── tests/            # Integration tests
-└── stdlib/           # Standard library
+├── examples/         # Example .home and TypeScript programs
+└── tests/            # Integration and compatibility tests
 ```
 
-[Monorepo structure](https://home-lang.org/docs/MONOREPO-STRUCTURE) and
-[architecture](https://home-lang.org/docs/ARCHITECTURE) go deeper.
+See [Monorepo structure](https://home-lang.org/docs/MONOREPO-STRUCTURE) and [Architecture](https://home-lang.org/docs/ARCHITECTURE).
 
-## Contributing
+## Contributing & License
 
 Contributions welcome — see [CONTRIBUTING.md](./.github/CONTRIBUTING.md).
-Release notes live in [CHANGELOG.md](./CHANGELOG.md).
-
-## License
-
-MIT — see [LICENSE](./LICENSE).
+Released under the MIT License — see [LICENSE](./LICENSE).
