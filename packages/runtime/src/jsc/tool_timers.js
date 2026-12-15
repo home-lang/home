@@ -61,9 +61,30 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     const handle = new Timeout();
     const hasContext = typeof getContext === 'function' && typeof swapContext === 'function';
     const context = hasContext ? getContext() : undefined;
+    const ah = globalThis.__home_async_hooks_internal;
+    const asyncId = ah ? ah.allocId() : 0;
+    const triggerId = ah ? ah.executionAsyncId() : 0;
+    if (ah && asyncId > 0) ah.emitInit(asyncId, 'Timeout', triggerId, handle);
+    let destroyed = false;
+    const emitDestroyed = () => {
+      if (!destroyed && ah && asyncId > 0) {
+        destroyed = true;
+        ah.emitDestroy(asyncId);
+      }
+    };
     // The engine hooks require active JS execution. This protected closure
     // retains the actual engine snapshot, not a parallel JS context store.
     const id = schedule(function(uncaught) {
+      if (ah && asyncId > 0) {
+        try {
+          ah.runWithScope(asyncId, triggerId, handle, context, callback, handle, args);
+        } catch (error) {
+          uncaught(error);
+        } finally {
+          if (!repeat) emitDestroyed();
+        }
+        return;
+      }
       const previous = hasContext ? swapContext(context) : undefined;
       try {
         try {
@@ -78,7 +99,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       }
     }, milliseconds, true, repeat);
     if (!(id > 0)) throw new Error('Native timer registration failed');
-    states.set(handle, { id, refed: true });
+    states.set(handle, { id, refed: true, emitDestroyed });
     return handle;
   }
   function setTimeout(callback, after, ...args) {
@@ -90,7 +111,10 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
   function clearTimeout(handle) {
     const state = handle !== null && typeof handle === 'object' ? states.get(handle) : undefined;
     const id = state ? state.id : typeof handle === 'number' || typeof handle === 'string' ? +handle : NaN;
-    if (Number.isSafeInteger(id) && id > 0) control(false, id);
+    if (Number.isSafeInteger(id) && id > 0) {
+      control(false, id);
+      if (state && typeof state.emitDestroyed === 'function') state.emitDestroyed();
+    }
   }
   function clearInterval(handle) {
     clearTimeout(handle);
@@ -121,9 +145,31 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
     immediateStates.set(handle, state);
     const hasContext = typeof getContext === 'function' && typeof swapContext === 'function';
     const context = hasContext ? getContext() : undefined;
+    const ah = globalThis.__home_async_hooks_internal;
+    const asyncId = ah ? ah.allocId() : 0;
+    const triggerId = ah ? ah.executionAsyncId() : 0;
+    if (ah && asyncId > 0) ah.emitInit(asyncId, 'Immediate', triggerId, handle);
+    let destroyed = false;
+    const emitDestroyed = () => {
+      if (!destroyed && ah && asyncId > 0) {
+        destroyed = true;
+        ah.emitDestroy(asyncId);
+      }
+    };
+    state.emitDestroyed = emitDestroyed;
     const id = scheduleImmediate(function(uncaught) {
       state.active = false;
       state.refed = false;
+      if (ah && asyncId > 0) {
+        try {
+          ah.runWithScope(asyncId, triggerId, handle, context, callback, handle, args);
+        } catch (error) {
+          uncaught(error);
+        } finally {
+          emitDestroyed();
+        }
+        return;
+      }
       const previous = hasContext ? swapContext(context) : undefined;
       try {
         try { Reflect.apply(callback, handle, args); }

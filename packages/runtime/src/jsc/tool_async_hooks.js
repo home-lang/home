@@ -4,6 +4,65 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
   const fromClone = Symbol('fromClone');
   let nextAsyncId = 2;
 
+  // Real execution async ID stack + active lifecycle hook registry (#877, #856).
+  const rootResource = Object.create(null);
+  const execStack = [{ asyncId: 1, triggerAsyncId: 0, resource: rootResource }];
+  const activeHooks = new Set();
+
+  function currentFrameInfo() {
+    return execStack[execStack.length - 1];
+  }
+  function executionAsyncId() {
+    return currentFrameInfo().asyncId;
+  }
+  function triggerAsyncId() {
+    return currentFrameInfo().triggerAsyncId;
+  }
+  function executionAsyncResource() {
+    return currentFrameInfo().resource;
+  }
+
+  function emitHook(name, a, b, c, d) {
+    if (activeHooks.size === 0) return;
+    const snapshot = Array.from(activeHooks);
+    for (let i = 0; i < snapshot.length; i++) {
+      const fn = snapshot[i][name];
+      if (typeof fn === 'function') {
+        fn(a, b, c, d);
+      }
+    }
+  }
+
+  function createHook(callbacks) {
+    if (callbacks === null || typeof callbacks !== 'object') {
+      const err = new TypeError('The "callbacks" argument must be of type object.');
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    const hookCallbacks = {};
+    for (const key of ['init', 'before', 'after', 'destroy', 'promiseResolve']) {
+      if (callbacks[key] !== undefined) {
+        if (typeof callbacks[key] !== 'function') {
+          const err = new TypeError(`The "callbacks.${key}" property must be of type function.`);
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
+        hookCallbacks[key] = callbacks[key];
+      }
+    }
+    const handle = {
+      enable() {
+        activeHooks.add(hookCallbacks);
+        return this;
+      },
+      disable() {
+        activeHooks.delete(hookCallbacks);
+        return this;
+      },
+    };
+    return handle;
+  }
+
   function stateFor(owner) {
     const state = states.get(owner);
     if (!state) throw new TypeError('Invalid AsyncLocalStorage receiver');
@@ -148,30 +207,58 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
         err.code = 'ERR_INVALID_ARG_TYPE';
         throw err;
       }
+      let triggerId = executionAsyncId();
+      if (typeof triggerAsyncIdOrOptions === 'number') {
+        if (!Number.isSafeInteger(triggerAsyncIdOrOptions) || triggerAsyncIdOrOptions < -1) {
+          const err = new RangeError('Invalid triggerAsyncId');
+          err.code = 'ERR_INVALID_ASYNC_ID';
+          throw err;
+        }
+        triggerId = triggerAsyncIdOrOptions;
+      } else if (triggerAsyncIdOrOptions !== undefined && triggerAsyncIdOrOptions !== null) {
+        if (typeof triggerAsyncIdOrOptions !== 'object') {
+          const err = new TypeError('The "triggerAsyncId" argument must be of type number or object.');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
+        if (triggerAsyncIdOrOptions.triggerAsyncId !== undefined) {
+          const tid = triggerAsyncIdOrOptions.triggerAsyncId;
+          if (typeof tid !== 'number' || !Number.isSafeInteger(tid) || tid < -1) {
+            const err = new RangeError('Invalid triggerAsyncId');
+            err.code = 'ERR_INVALID_ASYNC_ID';
+            throw err;
+          }
+          triggerId = tid;
+        }
+      }
       this._type = type;
       this._asyncId = nextAsyncId++;
-      this._triggerAsyncId = typeof triggerAsyncIdOrOptions === 'number'
-        ? triggerAsyncIdOrOptions
-        : (triggerAsyncIdOrOptions && typeof triggerAsyncIdOrOptions.triggerAsyncId === 'number'
-          ? triggerAsyncIdOrOptions.triggerAsyncId
-          : 1);
+      this._triggerAsyncId = triggerId;
       this._destroyed = false;
       this._frame = getContext();
+      emitHook('init', this._asyncId, this._type, this._triggerAsyncId, this);
     }
     asyncId() { return this._asyncId; }
     triggerAsyncId() { return this._triggerAsyncId; }
     runInAsyncScope(fn, thisArg, ...args) {
       callable(fn);
       const previous = swapContext(this._frame);
+      execStack.push({ asyncId: this._asyncId, triggerAsyncId: this._triggerAsyncId, resource: this });
+      emitHook('before', this._asyncId);
       try {
         return Reflect.apply(fn, thisArg, args);
       }
       finally {
+        emitHook('after', this._asyncId);
+        execStack.pop();
         swapContext(previous);
       }
     }
     emitDestroy() {
-      this._destroyed = true;
+      if (!this._destroyed) {
+        this._destroyed = true;
+        emitHook('destroy', this._asyncId);
+      }
       return this;
     }
     bind(fn, thisArg) {
@@ -189,19 +276,108 @@ globalThis.__home_tool_async_hooks_factory = function(getContext, swapContext) {
     }
   }
 
+  // Internal bridge for timers, WebSockets, Workers, and Streams (#877, #856)
+  globalThis.__home_async_hooks_internal = {
+    allocId() { return nextAsyncId++; },
+    executionAsyncId,
+    emitInit(id, type, triggerId, resource) {
+      emitHook('init', id, type, triggerId, resource);
+    },
+    runWithScope(id, triggerId, resource, frame, fn, thisArg, args) {
+      const previous = swapContext(frame);
+      execStack.push({ asyncId: id, triggerAsyncId: triggerId, resource });
+      emitHook('before', id);
+      try {
+        return Reflect.apply(fn, thisArg, args);
+      }
+      finally {
+        emitHook('after', id);
+        execStack.pop();
+        swapContext(previous);
+      }
+    },
+    emitDestroy(id) {
+      emitHook('destroy', id);
+    },
+    captureFrame() {
+      return getContext();
+    },
+    swapFrame(frame) {
+      return swapContext(frame);
+    },
+  };
+
+  // Web Scheduler API singleton (`scheduler.yield()` / `scheduler.wait()`, #877)
+  if (typeof globalThis.Scheduler !== 'function') {
+    const schedulerToken = Symbol('Scheduler');
+    class Scheduler {
+      constructor(secret) {
+        if (secret !== schedulerToken) {
+          throw new TypeError('Illegal constructor');
+        }
+      }
+      yield() {
+        const frame = getContext();
+        return new Promise((resolve) => {
+          const done = () => {
+            const prev = swapContext(frame);
+            try { resolve(); } finally { swapContext(prev); }
+          };
+          if (typeof globalThis.setTimeout === 'function') globalThis.setTimeout(done, 0);
+          else queueMicrotask(done);
+        });
+      }
+      wait(delay = 0, options = undefined) {
+        if (options !== undefined && options !== null && typeof options !== 'object') {
+          return Promise.reject(new TypeError('The "options" argument must be of type object.'));
+        }
+        const signal = options && options.signal;
+        if (signal && signal.aborted) {
+          return Promise.reject(signal.reason !== undefined ? signal.reason : Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+        }
+        const ms = Math.max(0, Number(delay) || 0);
+        const frame = getContext();
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          let timer = null;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null && typeof globalThis.clearTimeout === 'function') globalThis.clearTimeout(timer);
+            const prev = swapContext(frame);
+            try {
+              reject(signal.reason !== undefined ? signal.reason : Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+            } finally {
+              swapContext(prev);
+            }
+          };
+          if (signal && typeof signal.addEventListener === 'function') {
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+          timer = globalThis.setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            if (signal && typeof signal.removeEventListener === 'function') {
+              signal.removeEventListener('abort', onAbort);
+            }
+            const prev = swapContext(frame);
+            try { resolve(); } finally { swapContext(prev); }
+          }, ms);
+        });
+      }
+    }
+    Object.defineProperty(Scheduler.prototype, Symbol.toStringTag, { value: 'Scheduler', configurable: true });
+    globalThis.Scheduler = Scheduler;
+    globalThis.scheduler = new Scheduler(schedulerToken);
+  }
+
   return {
     AsyncLocalStorage,
     AsyncResource,
     AsyncContextFrame,
-    executionAsyncId() { return 1; },
-    triggerAsyncId() { return 0; },
-    executionAsyncResource() { return {}; },
-    createHook(callbacks) {
-      return {
-        enable() { return this; },
-        disable() { return this; },
-        _callbacks: callbacks,
-      };
-    },
+    executionAsyncId,
+    triggerAsyncId,
+    executionAsyncResource,
+    createHook,
   };
 };

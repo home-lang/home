@@ -1262,6 +1262,9 @@
         }
         const headersJson = JSON.stringify(headersToPairs(reqHeaders));
         const followRedirects = redirect === 'follow';
+        const perfStartTime = (globalThis.performance && typeof globalThis.performance.now === 'function') ? globalThis.performance.now() : 0;
+        const ah = globalThis.__home_async_hooks_internal;
+        const fetchFrame = ah ? ah.captureFrame() : undefined;
         const id = fetchStart(method, url, headersJson, reqBody, false, followRedirects, decompress);
         if (id < 0) {
           reject(new TypeError('fetch failed: unable to start HTTP request'));
@@ -1276,7 +1279,7 @@
               }
             }
           : resolve;
-        const entry = { id, resolve: resolveWrapped, reject, signal, done: false };
+        const entry = { id, url, perfStartTime, fetchFrame, resolve: resolveWrapped, reject, signal, done: false };
         if (signal && typeof signal.addEventListener === 'function') {
           signal.addEventListener('abort', () => {
             if (entry.done) return;
@@ -1525,21 +1528,40 @@
         continue;
       }
       f.done = true;
-      if (res.error) {
-        f.reject(new TypeError(res.error));
-      } else {
-        let hdrs = [];
-        try { hdrs = JSON.parse(res.headersJson || '[]'); } catch {}
-        const resp = new HomeResponse(res.body || null, {
-          status: res.status || 200,
-          headers: hdrs,
-          url: res.url || '',
-        });
-        if (res.bodyFile) {
-          resp._bodyBytes = null;
-          resp._bodyFileTemp = res.bodyFile;
+      const ah = globalThis.__home_async_hooks_internal;
+      const prevFrame = ah && f.fetchFrame !== undefined ? ah.swapFrame(f.fetchFrame) : undefined;
+      try {
+        if (res.error) {
+          f.reject(new TypeError(res.error));
+        } else {
+          let hdrs = [];
+          try { hdrs = JSON.parse(res.headersJson || '[]'); } catch {}
+          const resp = new HomeResponse(res.body || null, {
+            status: res.status || 200,
+            headers: hdrs,
+            url: res.url || f.url || '',
+          });
+          if (res.bodyFile) {
+            resp._bodyBytes = null;
+            resp._bodyFileTemp = res.bodyFile;
+          }
+          if (globalThis.performance && typeof globalThis.performance.markResourceTiming === 'function') {
+            const endTime = globalThis.performance.now();
+            const byteLen = res.body ? res.body.byteLength : 0;
+            globalThis.performance.markResourceTiming(
+              { startTime: f.perfStartTime || endTime, endTime },
+              res.url || f.url || '',
+              'fetch',
+              globalThis,
+              '',
+              { encodedBodySize: byteLen, decodedBodySize: byteLen },
+              resp.status,
+            );
+          }
+          f.resolve(resp);
         }
-        f.resolve(resp);
+      } finally {
+        if (ah && f.fetchFrame !== undefined) ah.swapFrame(prevFrame);
       }
     }
 

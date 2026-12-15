@@ -1863,6 +1863,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.onerror = null;
         this.onclose = null;
 
+        const ah = globalThis.__home_async_hooks_internal;
+        const wsFrame = ah ? ah.captureFrame() : undefined;
+        const wsAsyncId = ah ? ah.allocId() : 0;
+        const wsTriggerId = ah ? ah.executionAsyncId() : 0;
+        if (ah && wsAsyncId > 0) ah.emitInit(wsAsyncId, 'WebSocket', wsTriggerId, this);
+        const runInWsScope = (fn) => {
+          if (ah && wsAsyncId > 0) {
+            return ah.runWithScope(wsAsyncId, wsTriggerId, this, wsFrame, fn, this, []);
+          }
+          return fn();
+        };
+        this._runInWsScope = runInWsScope;
+        this._wsAsyncId = wsAsyncId;
+
         const port = Number(u.port) || (u.protocol === 'wss:' ? 443 : 80);
         const host = u.hostname || '127.0.0.1';
         const key = crypto.randomBytes(16).toString('base64');
@@ -1887,14 +1901,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const head = buf.subarray(0, idx).toString('utf8');
             buf = buf.subarray(idx + 4);
             if (!head.startsWith('HTTP/1.1 101')) {
-              this._fail(new Error('WebSocket handshake failed'));
+              runInWsScope(() => this._fail(new Error('WebSocket handshake failed')));
               return;
             }
             upgraded = true;
             this.readyState = 1; // OPEN
             const ev = new Event('open');
-            if (typeof this.onopen === 'function') this.onopen(ev);
-            this.dispatchEvent(ev);
+            runInWsScope(() => {
+              if (typeof this.onopen === 'function') this.onopen(ev);
+              this.dispatchEvent(ev);
+            });
           }
           // Parse RFC 6455 frames
           while (buf.byteLength >= 2) {
@@ -2738,6 +2754,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this._refd = true;
         this.onmessage = null;
         this.onmessageerror = null;
+        const ah = globalThis.__home_async_hooks_internal;
+        this._creationFrame = ah ? ah.captureFrame() : undefined;
       }
       postMessage(value, _transferList) {
         if (this._closed || !this._peer || this._peer._closed) return;
@@ -2750,10 +2768,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       _drain() {
         if (this._closed) return;
-        while (this._queue.length > 0 && (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function')) {
-          const msg = this._queue.shift();
-          if (typeof this.onmessage === 'function') this.onmessage({ data: msg });
-          this.emit('message', msg);
+        const ah = globalThis.__home_async_hooks_internal;
+        const prev = ah ? ah.swapFrame(this._creationFrame) : undefined;
+        try {
+          while (this._queue.length > 0 && (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function')) {
+            const msg = this._queue.shift();
+            if (typeof this.onmessage === 'function') this.onmessage({ data: msg });
+            this.emit('message', msg);
+          }
+        } finally {
+          if (ah) ah.swapFrame(prev);
         }
       }
       start() {
@@ -2818,18 +2842,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           try { env.HOME_WORKER_DATA = JSON.stringify(options.workerData); } catch {}
         }
 
+        const ah = globalThis.__home_async_hooks_internal;
+        const workerFrame = ah ? ah.captureFrame() : undefined;
+        const workerAsyncId = ah ? ah.allocId() : 0;
+        const workerTriggerId = ah ? ah.executionAsyncId() : 0;
+        if (ah && workerAsyncId > 0) ah.emitInit(workerAsyncId, 'Worker', workerTriggerId, this);
+        const emitInWorkerScope = (ev, arg) => {
+          if (ah && workerAsyncId > 0) {
+            ah.runWithScope(workerAsyncId, workerTriggerId, this, workerFrame, () => this.emit(ev, arg), this, []);
+          } else {
+            this.emit(ev, arg);
+          }
+        };
+
         const cp = builtins.child_process;
         if (cp && typeof cp.spawn === 'function') {
           const child = cp.spawn(process.execPath, childArgs, { env });
           this._child = child;
-          queueMicrotask(() => { if (!this._terminated) this.emit('online'); });
+          queueMicrotask(() => { if (!this._terminated) emitInWorkerScope('online'); });
           child.on('exit', (code) => {
             this._exitCode = code ?? 0;
-            this.emit('exit', this._exitCode);
+            emitInWorkerScope('exit', this._exitCode);
+            if (ah && workerAsyncId > 0) ah.emitDestroy(workerAsyncId);
           });
-          child.on('error', (err) => this.emit('error', err));
+          child.on('error', (err) => emitInWorkerScope('error', err));
         } else {
-          queueMicrotask(() => { this.emit('online'); this.emit('exit', 0); });
+          queueMicrotask(() => {
+            emitInWorkerScope('online');
+            emitInWorkerScope('exit', 0);
+            if (ah && workerAsyncId > 0) ah.emitDestroy(workerAsyncId);
+          });
         }
       }
       postMessage(_value) {}
@@ -9330,9 +9372,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // 27c. Web performance API (mark, measure, getEntries*, clearResourceTimings, setResourceTimingBufferSize, non-constructor now)
+  // 27c. Unified Web & Node Performance API, PerformanceObserver, EventLoopUtilization,
+  // independent monitorEventLoopDelay histograms, and unified ResourceTiming (#869, #873)
   if (globalThis.performance) {
     const perf = globalThis.performance;
+    const nativeMonotonicNs = globalThis.__home_tool_monotonic_nanos;
+    const nativeRusageMs = globalThis.__home_tool_rusage_ms;
     if (!Array.isArray(perf._entries)) perf._entries = [];
     const origNow = typeof perf.now === 'function' ? perf.now.bind(perf) : () => Date.now();
     // Non-constructor wrapper so `new performance.now()` throws TypeError
@@ -9343,20 +9388,208 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         Object.defineProperty(perf, 'timeOrigin', { value: Date.now() - perf.now(), configurable: true, enumerable: true });
       } catch {}
     }
-    if (typeof perf.clearResourceTimings !== 'function') {
-      perf.clearResourceTimings = function clearResourceTimings() {
-        perf._entries = perf._entries.filter(e => e.entryType !== 'resource');
-      };
+
+    const activeObservers = new Set();
+    const PerfEntryBase = globalThis.PerformanceEntry || class PerformanceEntry {
+      toJSON() {
+        return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
+      }
+    };
+
+    function defineEntryFields(target, name, entryType, startTime, duration) {
+      Object.defineProperties(target, {
+        name: { value: String(name), enumerable: true, configurable: true },
+        entryType: { value: String(entryType), enumerable: true, configurable: true },
+        startTime: { value: Number(startTime) || 0, enumerable: true, configurable: true },
+        duration: { value: Number(duration) || 0, enumerable: true, configurable: true },
+      });
     }
-    if (typeof perf.setResourceTimingBufferSize !== 'function') {
-      perf._resourceTimingBufferSize = 250;
-      perf.setResourceTimingBufferSize = function setResourceTimingBufferSize(maxSize) {
-        perf._resourceTimingBufferSize = Number(maxSize) || 0;
-      };
+
+    class PerformanceMeasure {
+      constructor(name, startTime, duration, detail) {
+        defineEntryFields(this, name, 'measure', startTime, duration);
+        this.detail = detail;
+      }
+      toJSON() {
+        return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail };
+      }
     }
+    Object.setPrototypeOf(PerformanceMeasure.prototype, PerfEntryBase.prototype);
+    globalThis.PerformanceMeasure = PerformanceMeasure;
+
+    class PerformanceResourceTiming {
+      constructor(init) {
+        const startTime = Number(init.startTime) || 0;
+        const duration = Math.max(0, Number(init.duration) || 0);
+        defineEntryFields(this, init.name || '', 'resource', startTime, duration);
+        this.initiatorType = String(init.initiatorType || 'fetch');
+        this.deliveryType = String(init.deliveryType || '');
+        this.nextHopProtocol = String(init.nextHopProtocol || 'http/1.1');
+        this.workerStart = Number(init.workerStart) || 0;
+        this.redirectStart = Number(init.redirectStart) || 0;
+        this.redirectEnd = Number(init.redirectEnd) || 0;
+        this.fetchStart = Number(init.fetchStart !== undefined ? init.fetchStart : startTime);
+        this.domainLookupStart = Number(init.domainLookupStart !== undefined ? init.domainLookupStart : this.fetchStart);
+        this.domainLookupEnd = Number(init.domainLookupEnd !== undefined ? init.domainLookupEnd : this.domainLookupStart);
+        this.connectStart = Number(init.connectStart !== undefined ? init.connectStart : this.domainLookupEnd);
+        this.connectEnd = Number(init.connectEnd !== undefined ? init.connectEnd : this.connectStart);
+        this.secureConnectionStart = Number(init.secureConnectionStart) || 0;
+        this.requestStart = Number(init.requestStart !== undefined ? init.requestStart : this.connectEnd);
+        this.responseStart = Number(init.responseStart !== undefined ? init.responseStart : this.requestStart);
+        this.responseEnd = Number(init.responseEnd !== undefined ? init.responseEnd : (startTime + duration));
+        this.transferSize = Number(init.transferSize) || 0;
+        this.encodedBodySize = Number(init.encodedBodySize) || 0;
+        this.decodedBodySize = Number(init.decodedBodySize) || 0;
+        this.responseStatus = Number(init.responseStatus) || 0;
+        this.serverTiming = Array.isArray(init.serverTiming) ? init.serverTiming : [];
+      }
+      toJSON() {
+        return {
+          name: this.name,
+          entryType: this.entryType,
+          startTime: this.startTime,
+          duration: this.duration,
+          initiatorType: this.initiatorType,
+          nextHopProtocol: this.nextHopProtocol,
+          fetchStart: this.fetchStart,
+          requestStart: this.requestStart,
+          responseStart: this.responseStart,
+          responseEnd: this.responseEnd,
+          transferSize: this.transferSize,
+          encodedBodySize: this.encodedBodySize,
+          decodedBodySize: this.decodedBodySize,
+          responseStatus: this.responseStatus,
+        };
+      }
+    }
+    Object.setPrototypeOf(PerformanceResourceTiming.prototype, PerfEntryBase.prototype);
+    globalThis.PerformanceResourceTiming = PerformanceResourceTiming;
+
+    class PerformanceObserverEntryList {
+      constructor(entries = []) { this._entries = entries.slice(); }
+      getEntries() { return this._entries.slice(); }
+      getEntriesByType(t) { return this._entries.filter(e => e.entryType === String(t)); }
+      getEntriesByName(n, t) { return this._entries.filter(e => e.name === String(n) && (t === undefined || e.entryType === String(t))); }
+    }
+    globalThis.PerformanceObserverEntryList = PerformanceObserverEntryList;
+
+    function notifyPerfObservers(entry) {
+      if (activeObservers.size === 0) return;
+      for (const obs of activeObservers) {
+        if (!obs._types.has(entry.entryType)) continue;
+        obs._queue.push(entry);
+        if (!obs._scheduled) {
+          obs._scheduled = true;
+          queueMicrotask(() => {
+            obs._scheduled = false;
+            if (!obs._connected || obs._queue.length === 0) return;
+            const batch = obs._queue.splice(0, obs._queue.length);
+            const list = new PerformanceObserverEntryList(batch);
+            try { obs._cb(list, obs); } catch {}
+          });
+        }
+      }
+    }
+
+    class PerformanceObserver {
+      constructor(callback) {
+        if (typeof callback !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        }
+        this._cb = callback;
+        this._types = new Set();
+        this._queue = [];
+        this._connected = false;
+        this._scheduled = false;
+      }
+      observe(options) {
+        if (!options || typeof options !== 'object') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        if (options.entryTypes !== undefined && options.type !== undefined) {
+          throw new TypeError('Cannot specify both "entryTypes" and "type" in PerformanceObserver.observe()');
+        }
+        if (Array.isArray(options.entryTypes)) {
+          if (options.entryTypes.length === 0) throw new TypeError('entryTypes must not be empty');
+          this._types = new Set(options.entryTypes.map(String));
+        } else if (typeof options.type === 'string') {
+          this._types.add(options.type);
+          if (options.buffered) {
+            const existing = perf._entries.filter(e => e.entryType === options.type);
+            if (existing.length > 0) {
+              this._queue.push(...existing);
+              if (!this._scheduled) {
+                this._scheduled = true;
+                queueMicrotask(() => {
+                  this._scheduled = false;
+                  if (!this._connected || this._queue.length === 0) return;
+                  const batch = this._queue.splice(0, this._queue.length);
+                  try { this._cb(new PerformanceObserverEntryList(batch), this); } catch {}
+                });
+              }
+            }
+          }
+        } else {
+          throw new TypeError('PerformanceObserver.observe() requires "entryTypes" or "type"');
+        }
+        this._connected = true;
+        activeObservers.add(this);
+      }
+      disconnect() {
+        this._connected = false;
+        this._queue.length = 0;
+        this._types.clear();
+        activeObservers.delete(this);
+      }
+      takeRecords() {
+        return this._queue.splice(0, this._queue.length);
+      }
+    }
+    PerformanceObserver.supportedEntryTypes = Object.freeze(['mark', 'measure', 'resource', 'function', 'http', 'http2', 'net', 'dns', 'gc']);
+    globalThis.PerformanceObserver = PerformanceObserver;
+
+    perf._resourceTimingBufferSize = 250;
+    perf.clearResourceTimings = function clearResourceTimings() {
+      perf._entries = perf._entries.filter(e => e.entryType !== 'resource');
+    };
+    perf.setResourceTimingBufferSize = function setResourceTimingBufferSize(maxSize) {
+      // WebIDL unsigned long conversion (ToUint32) (#873)
+      const n = Number(maxSize);
+      perf._resourceTimingBufferSize = Number.isFinite(n) && n > 0 ? (n >>> 0) : 0;
+    };
     if (!('onresourcetimingbufferfull' in perf)) {
       perf.onresourcetimingbufferfull = null;
     }
+
+    perf.markResourceTiming = function markResourceTiming(timingInfo, requestedUrl, initiatorType, _global, _cacheMode, bodyInfo, responseStatus) {
+      const ti = timingInfo && typeof timingInfo === 'object' ? timingInfo : {};
+      const bi = bodyInfo && typeof bodyInfo === 'object' ? bodyInfo : {};
+      const startTime = typeof ti.startTime === 'number' ? ti.startTime : perf.now();
+      const endTime = typeof ti.endTime === 'number' ? ti.endTime : perf.now();
+      const entry = new PerformanceResourceTiming({
+        name: String(requestedUrl || ti.name || ''),
+        startTime,
+        duration: Math.max(0, endTime - startTime),
+        initiatorType: String(initiatorType || 'fetch'),
+        fetchStart: typeof ti.startTime === 'number' ? ti.startTime : startTime,
+        requestStart: typeof ti.finalConnectionTimingInfo?.domainLookupStartTime === 'number' ? ti.finalConnectionTimingInfo.domainLookupStartTime : startTime,
+        responseStart: typeof ti.postRedirectStartTime === 'number' ? ti.postRedirectStartTime : endTime,
+        responseEnd: endTime,
+        encodedBodySize: Number(bi.encodedBodySize) || 0,
+        decodedBodySize: Number(bi.decodedBodySize) || 0,
+        transferSize: Number(bi.encodedBodySize) || 0,
+        responseStatus: Number(responseStatus) || 0,
+      });
+      const currentResources = perf._entries.reduce((acc, e) => acc + (e.entryType === 'resource' ? 1 : 0), 0);
+      if (currentResources < perf._resourceTimingBufferSize) {
+        perf._entries.push(entry);
+      } else if (typeof perf.onresourcetimingbufferfull === 'function') {
+        try { perf.onresourcetimingbufferfull({ type: 'resourcetimingbufferfull', target: perf }); } catch {}
+      }
+      notifyPerfObservers(entry);
+      return entry;
+    };
+
     perf.mark = function mark(name, options) {
       const startTime = (options && typeof options.startTime === 'number') ? options.startTime : perf.now();
       const entry = {
@@ -9367,7 +9600,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         detail: options && 'detail' in options ? options.detail : null,
         toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail }; },
       };
+      Object.setPrototypeOf(entry, (globalThis.PerformanceMark || PerfEntryBase).prototype);
       perf._entries.push(entry);
+      notifyPerfObservers(entry);
       return entry;
     };
     perf.measure = function measure(name, startOrOptions, endMark) {
@@ -9393,15 +9628,56 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof startOrOptions === 'string') startTime = findMarkTime(startOrOptions);
         if (typeof endMark === 'string') endTime = findMarkTime(endMark);
       }
-      const entry = {
-        name: String(name),
-        entryType: 'measure',
-        startTime,
-        duration: endTime - startTime,
-        detail,
-        toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail }; },
-      };
+      const entry = new PerformanceMeasure(name, startTime, endTime - startTime, detail);
       perf._entries.push(entry);
+      notifyPerfObservers(entry);
+      return entry;
+    };
+    perf.timerify = function timerify(fn, _options) {
+      if (typeof fn !== 'function') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
+      }
+      const wrapped = function timerified(...args) {
+        const startTime = perf.now();
+        try {
+          return Reflect.apply(fn, this, args);
+        } finally {
+          const duration = Math.max(0, perf.now() - startTime);
+          const entry = {
+            name: fn.name || 'anonymous',
+            entryType: 'function',
+            startTime,
+            duration,
+            detail: args,
+            toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; },
+          };
+          Object.setPrototypeOf(entry, PerfEntryBase.prototype);
+          perf._entries.push(entry);
+          notifyPerfObservers(entry);
+        }
+      };
+      Object.defineProperty(wrapped, 'name', { value: `timerified ${fn.name}`, configurable: true });
+      Object.defineProperty(wrapped, 'length', { value: fn.length, configurable: true });
+      return wrapped;
+    };
+    perf.eventLoopUtilization = function eventLoopUtilization(u1, u2) {
+      const wallMs = Math.max(0, perf.now());
+      const ru = typeof nativeRusageMs === 'function' ? nativeRusageMs() : null;
+      const activeMs = ru ? Math.min(wallMs, Math.max(0, ru.totalMs)) : 0;
+      const idleMs = Math.max(0, wallMs - activeMs);
+      if (u1 !== undefined) {
+        const base = u2 !== undefined ? u2 : { idle: idleMs, active: activeMs };
+        const dIdle = Math.max(0, (u2 !== undefined ? u1.idle - u2.idle : base.idle - u1.idle));
+        const dActive = Math.max(0, (u2 !== undefined ? u1.active - u2.active : base.active - u1.active));
+        const sum = dIdle + dActive;
+        return { idle: dIdle, active: dActive, utilization: sum > 0 ? dActive / sum : 0 };
+      }
+      const sum = idleMs + activeMs;
+      return { idle: idleMs, active: activeMs, utilization: sum > 0 ? activeMs / sum : 0 };
+    };
+    perf._recordEntry = function _recordEntry(entry) {
+      perf._entries.push(entry);
+      notifyPerfObservers(entry);
       return entry;
     };
     perf.getEntries = function getEntries() { return perf._entries.slice(); };
@@ -9415,7 +9691,137 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     perf.clearMeasures = function clearMeasures(name) {
       perf._entries = perf._entries.filter(e => e.entryType !== 'measure' || (name !== undefined && e.name !== String(name)));
     };
-    if (builtins.perf_hooks) builtins.perf_hooks.performance = perf;
+
+    // #869: Independent EventLoopDelayMonitor histograms backed by native monotonic nanoseconds
+    class IntervalHistogram {
+      constructor(resolutionMs) {
+        this._resolutionMs = resolutionMs;
+        this._resolutionNs = resolutionMs * 1_000_000;
+        this._enabled = false;
+        this._timer = null;
+        this._lastNs = 0;
+        this._samples = [];
+        this._exceeds = 0;
+      }
+      _nowNs() {
+        return typeof nativeMonotonicNs === 'function' ? nativeMonotonicNs() : perf.now() * 1_000_000;
+      }
+      enable() {
+        if (this._enabled) return false;
+        this._enabled = true;
+        this._lastNs = this._nowNs();
+        this._timer = setInterval(() => {
+          if (!this._enabled) return;
+          const now = this._nowNs();
+          const elapsed = now - this._lastNs;
+          this._lastNs = now;
+          const delay = Math.max(0, Math.round(elapsed - this._resolutionNs));
+          if (delay > 3_600_000_000_000) this._exceeds++;
+          else this._samples.push(delay);
+        }, this._resolutionMs);
+        if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+        return true;
+      }
+      disable() {
+        if (!this._enabled) return false;
+        this._enabled = false;
+        if (this._timer !== null) {
+          clearInterval(this._timer);
+          this._timer = null;
+        }
+        return true;
+      }
+      reset() {
+        this._samples.length = 0;
+        this._exceeds = 0;
+        this._lastNs = this._nowNs();
+      }
+      get count() { return this._samples.length; }
+      get exceeds() { return this._exceeds; }
+      get min() {
+        if (this._samples.length === 0) return Number.MAX_SAFE_INTEGER;
+        let m = this._samples[0];
+        for (let i = 1; i < this._samples.length; i++) if (this._samples[i] < m) m = this._samples[i];
+        return m;
+      }
+      get max() {
+        if (this._samples.length === 0) return 0;
+        let m = this._samples[0];
+        for (let i = 1; i < this._samples.length; i++) if (this._samples[i] > m) m = this._samples[i];
+        return m;
+      }
+      get mean() {
+        if (this._samples.length === 0) return NaN;
+        let s = 0;
+        for (let i = 0; i < this._samples.length; i++) s += this._samples[i];
+        return s / this._samples.length;
+      }
+      get stddev() {
+        if (this._samples.length === 0) return NaN;
+        const m = this.mean;
+        let sumSq = 0;
+        for (let i = 0; i < this._samples.length; i++) {
+          const d = this._samples[i] - m;
+          sumSq += d * d;
+        }
+        return Math.sqrt(sumSq / this._samples.length);
+      }
+      percentile(p) {
+        if (typeof p !== 'number' || Number.isNaN(p) || p <= 0 || p > 100) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "percentile" is out of range. It must be > 0 and <= 100.', RangeError);
+        }
+        if (this._samples.length === 0) return 0;
+        const sorted = this._samples.slice().sort((a, b) => a - b);
+        const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+        return sorted[idx];
+      }
+      get percentiles() {
+        const map = new Map();
+        for (const p of [50, 75, 90, 99, 99.9, 100]) {
+          map.set(p, this.percentile(p));
+        }
+        return map;
+      }
+    }
+
+    function monitorEventLoopDelay(options = {}) {
+      if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      const res = options && options.resolution !== undefined ? options.resolution : 10;
+      if (typeof res !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.resolution" property must be of type number.', TypeError);
+      }
+      if (!Number.isInteger(res) || res < 1 || res > 2147483647) {
+        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.resolution" is out of range.', RangeError);
+      }
+      return new IntervalHistogram(res);
+    }
+
+    if (builtins.perf_hooks) {
+      builtins.perf_hooks.performance = perf;
+      builtins.perf_hooks.PerformanceEntry = PerfEntryBase;
+      builtins.perf_hooks.PerformanceMark = globalThis.PerformanceMark;
+      builtins.perf_hooks.PerformanceMeasure = PerformanceMeasure;
+      builtins.perf_hooks.PerformanceResourceTiming = PerformanceResourceTiming;
+      builtins.perf_hooks.PerformanceObserver = PerformanceObserver;
+      builtins.perf_hooks.PerformanceObserverEntryList = PerformanceObserverEntryList;
+      builtins.perf_hooks.monitorEventLoopDelay = monitorEventLoopDelay;
+      builtins.perf_hooks.createHistogram = function createHistogram() { return new IntervalHistogram(10); };
+      builtins.perf_hooks.constants = Object.freeze({
+        NODE_PERFORMANCE_GC_MAJOR: 4,
+        NODE_PERFORMANCE_GC_MINOR: 1,
+        NODE_PERFORMANCE_GC_INCREMENTAL: 8,
+        NODE_PERFORMANCE_GC_WEAKCB: 16,
+        NODE_PERFORMANCE_GC_FLAGS_NO: 0,
+        NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED: 2,
+        NODE_PERFORMANCE_GC_FLAGS_FORCED: 4,
+        NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING: 8,
+        NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE: 16,
+        NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY: 32,
+        NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE: 64,
+      });
+    }
   }
   if (builtins['bun:jsc'] && typeof builtins['bun:jsc'].estimateShallowMemoryUsageOf === 'function') {
     const origEst = builtins['bun:jsc'].estimateShallowMemoryUsageOf;
