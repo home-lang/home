@@ -1324,37 +1324,30 @@ pub const Resolver = struct {
     /// TS6096 "File 'X' does not exist."). Repeated probes use the
     /// lookup cache traces TS6239/TS6240. No-op tracing when no sink.
     fn fileExistsTraced(self: *Resolver, path: []const u8) ResolveError!bool {
-        if (self.trace != null) {
-            if (self.file_exists_cache.get(path)) |exists| {
+        if (self.file_exists_cache.get(path)) |exists| {
+            if (self.trace != null) {
                 if (exists) {
                     self.traceMsg(6239, "File '{s}' exists according to earlier cached lookups.", .{path});
                 } else {
                     self.traceMsg(6240, "File '{s}' does not exist according to earlier cached lookups.", .{path});
                 }
-                if (!exists) try self.recordWatchFailedLookup(path);
-                return exists;
             }
+            if (!exists) try self.recordWatchFailedLookup(path);
+            return exists;
         }
         if (self.relativeDirectoryFileExists(path)) |exists| {
             if (!exists) try self.recordWatchFailedLookup(path);
-            if (self.trace != null) {
-                const key = self.ar().dupe(u8, path) catch {
-                    self.traceFileExists(path, exists);
-                    return exists;
-                };
+            if (self.ar().dupe(u8, path)) |key| {
                 self.file_exists_cache.put(self.gpa, key, exists) catch {};
-            }
+            } else |_| {}
             self.traceFileExists(path, exists);
             return exists;
         }
         const exists = self.fs.fileExists(path);
         if (!exists) try self.recordWatchFailedLookup(path);
-        if (self.trace == null) return exists;
-        const key = self.ar().dupe(u8, path) catch {
-            self.traceFileExists(path, exists);
-            return exists;
-        };
-        self.file_exists_cache.put(self.gpa, key, exists) catch {};
+        if (self.ar().dupe(u8, path)) |key| {
+            self.file_exists_cache.put(self.gpa, key, exists) catch {};
+        } else |_| {}
         self.traceFileExists(path, exists);
         return exists;
     }

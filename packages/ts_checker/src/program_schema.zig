@@ -245,12 +245,20 @@ pub const Schema = struct {
     }
 
     pub fn declarationSupported(declaration: *const Declaration, gpa: std.mem.Allocator) !bool {
+        return declarationSupportedWithCache(declaration, gpa, null);
+    }
+
+    pub fn declarationSupportedWithCache(
+        declaration: *const Declaration,
+        gpa: std.mem.Allocator,
+        cache: ?*const std.AutoHashMapUnmanaged(*const Declaration, bool),
+    ) !bool {
         var pending: std.ArrayListUnmanaged(*const Expression) = .empty;
         defer pending.deinit(gpa);
         var visited: std.AutoHashMapUnmanaged(*const Expression, void) = .empty;
         defer visited.deinit(gpa);
         try appendDeclaration(gpa, &pending, declaration);
-        return pendingSupported(gpa, &pending, &visited, declaration.contextual_only, declaration.is_function);
+        return pendingSupported(gpa, &pending, &visited, declaration.contextual_only, declaration.is_function, cache);
     }
 
     /// Check one prospective leaf before it is embedded in a larger schema.
@@ -261,7 +269,7 @@ pub const Schema = struct {
         var visited: std.AutoHashMapUnmanaged(*const Expression, void) = .empty;
         defer visited.deinit(gpa);
         try pending.append(gpa, expression);
-        return pendingSupported(gpa, &pending, &visited, false, false);
+        return pendingSupported(gpa, &pending, &visited, false, false, null);
     }
 
     /// Closed primitive domains and finite property literals have exact
@@ -334,6 +342,7 @@ pub const Schema = struct {
         visited: *std.AutoHashMapUnmanaged(*const Expression, void),
         allow_opaque: bool,
         allow_readonly_record: bool,
+        cache: ?*const std.AutoHashMapUnmanaged(*const Declaration, bool),
     ) !bool {
         while (pending.pop()) |expr| {
             const entry = try visited.getOrPut(gpa, expr);
@@ -400,6 +409,17 @@ pub const Schema = struct {
                         continue;
                     }
                     if (ref.projection_only and !allow_opaque) return false;
+                    if (!allow_opaque and !allow_readonly_record) {
+                        if (cache) |memo| {
+                            if (!ref.declaration.contextual_only and !ref.declaration.is_function) {
+                                if (memo.get(ref.declaration)) |known| {
+                                    if (!known) return false;
+                                    try pending.appendSlice(gpa, ref.arguments);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     try appendDeclaration(gpa, pending, ref.declaration);
                     try pending.appendSlice(gpa, ref.arguments);
                 },

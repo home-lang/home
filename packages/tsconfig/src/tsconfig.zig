@@ -369,7 +369,7 @@ pub const ProjectInputPriorityRelation = enum {
     candidate_preferred,
 };
 
-const ProjectInputExtensionPriority = struct {
+pub const ProjectInputExtensionPriority = struct {
     stem: []const u8,
     group: u2,
     rank: u3,
@@ -377,7 +377,7 @@ const ProjectInputExtensionPriority = struct {
     javascript: bool,
 };
 
-fn projectInputExtensionPriority(path: []const u8, allow_js: bool) ?ProjectInputExtensionPriority {
+pub fn projectInputExtensionPriority(path: []const u8, allow_js: bool) ?ProjectInputExtensionPriority {
     const Candidate = struct {
         suffix: []const u8,
         group: u2,

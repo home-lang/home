@@ -1774,6 +1774,7 @@ pub const Scanner = struct {
     pub fn tokenize(self: *Scanner, gpa: std.mem.Allocator) ScanError!std.ArrayList(Token) {
         var tokens: std.ArrayList(Token) = .empty;
         errdefer tokens.deinit(gpa);
+        try tokens.ensureTotalCapacity(gpa, self.source.len / 4 + 8);
         while (true) {
             const tok_ = self.next(gpa) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

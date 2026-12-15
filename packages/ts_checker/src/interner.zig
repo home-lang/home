@@ -410,6 +410,10 @@ pub const Interner = struct {
     pool: Pool,
     /// 64 dedup shards, addressed by `wyhash(TypeKey) & 0x3F`.
     shards: [N_SHARDS]Shard,
+    /// True when this interner is exclusively owned by a single-threaded
+    /// compilation (`initExclusive`): uses shard 0 directly with no atomic
+    /// lock/unlock overhead and skips initializing shards 1..63.
+    exclusive: bool = false,
     /// Single mutex serializing writes to `pool` (header + payload
     /// appends). Reads of `pool.headers.items[id]` etc. are lock-free
     /// because `Pool.init` pre-reserves enough capacity that growth
@@ -428,8 +432,16 @@ pub const Interner = struct {
     /// Checker reads use `unionAliasInfo` because writers may rehash the map.
     union_alias_info: std.AutoHashMapUnmanaged(TypeId, types.UnionAliasIdentity) = .empty,
 
+    inline fn lockPool(self: *Interner) void {
+        if (!self.exclusive) self.pool_mu.lock();
+    }
+
+    inline fn unlockPool(self: *Interner) void {
+        if (!self.exclusive) self.pool_mu.unlock();
+    }
+
     pub fn init(gpa: std.mem.Allocator) !Interner {
-        return initWithHeaderCapacity(gpa, POOL_INITIAL_CAPACITY);
+        return initWithHeaderCapacity(gpa, POOL_INITIAL_CAPACITY, false);
     }
 
     /// Demand-sized storage for an exclusively owned compilation. The caller
@@ -438,29 +450,32 @@ pub const Interner = struct {
     /// Unlike the shared-reader mode, preparing many files does not reserve a
     /// million headers for each file before any types have been checked.
     pub fn initExclusive(gpa: std.mem.Allocator) !Interner {
-        return initWithHeaderCapacity(gpa, types.Primitive.first_dynamic);
+        return initWithHeaderCapacity(gpa, types.Primitive.first_dynamic, true);
     }
 
-    fn initWithHeaderCapacity(gpa: std.mem.Allocator, capacity: u32) !Interner {
+    fn initWithHeaderCapacity(gpa: std.mem.Allocator, capacity: u32, exclusive: bool) !Interner {
         var self: Interner = .{
             .gpa = gpa,
             .pool = try Pool.init(gpa),
             .shards = undefined,
+            .exclusive = exclusive,
         };
         errdefer self.pool.deinit();
         // Shared-reader callers reserve generous capacity; exclusively owned
         // compilations start with primitives and grow as their graph is checked.
         try self.pool.headers.ensureTotalCapacity(gpa, capacity);
+        const shard_count: u32 = if (exclusive) 1 else N_SHARDS;
         var i: u32 = 0;
-        while (i < N_SHARDS) : (i += 1) {
+        while (i < shard_count) : (i += 1) {
             self.shards[i] = Shard.init(gpa);
         }
         return self;
     }
 
     pub fn deinit(self: *Interner) void {
+        const shard_count: u32 = if (self.exclusive) 1 else N_SHARDS;
         var i: u32 = 0;
-        while (i < N_SHARDS) : (i += 1) {
+        while (i < shard_count) : (i += 1) {
             self.shards[i].deinit(self.gpa);
         }
         self.enum_literal_info.deinit(self.gpa);
@@ -632,8 +647,8 @@ pub const Interner = struct {
     /// A copied identity is safe after the lock is released. Hash-map storage
     /// can move when another checker interns a different named union.
     pub fn unionAliasInfo(self: *Interner, id: TypeId) ?types.UnionAliasIdentity {
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
         return self.union_alias_info.get(id);
     }
 
@@ -679,8 +694,8 @@ pub const Interner = struct {
     /// must complete the definition before exposing the graph to consumers.
     /// Unlike structural keys, separate declarations must never deduplicate.
     pub fn reserveGenericDefinition(self: *Interner) !TypeId {
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
         try self.pool.generic_definition_payloads.ensureUnusedCapacity(self.gpa, 1);
         try self.pool.headers.ensureUnusedCapacity(self.gpa, 1);
         const payload: u32 = @intCast(self.pool.generic_definition_payloads.items.len);
@@ -696,8 +711,8 @@ pub const Interner = struct {
     /// body instead, while the caller removes failed declaration caches.
     /// This cleanup allocates nothing and can also run after allocation errors.
     pub fn abandonGenericDefinition(self: *Interner, definition: TypeId) void {
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
         const current = self.genericDefinition(definition) orelse unreachable;
         if (current.body != Primitive.none) return;
         self.pool.generic_definition_payloads.items[self.pool.payloadOf(definition)].body = Primitive.unknown;
@@ -720,8 +735,8 @@ pub const Interner = struct {
         // parameter slice and leaves the definition safely retryable.
         const owned = try self.gpa.dupe(TypeId, parameters);
         defer self.gpa.free(owned);
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
         try self.pool.type_arg_pool.ensureUnusedCapacity(self.gpa, owned.len);
         const start: u32 = @intCast(self.pool.type_arg_pool.items.len);
         self.pool.type_arg_pool.appendSliceAssumeCapacity(owned);
@@ -752,6 +767,17 @@ pub const Interner = struct {
     fn internOwnedGraphKey(self: *Interner, key: TypeKey, flags: types.TypeFlags) !TypeId {
         const h = key.hash();
         const probe: PrehashedTypeKey = .{ .key = key, .hash = h };
+        if (self.exclusive) {
+            const shard = &self.shards[0];
+            if (shard.table.getAdapted(probe, PrehashedTypeKeyContext{})) |id| return id;
+            const allocator = shard.key_arena.allocator();
+            const owned: TypeKey = switch (key) {
+                .tuple => |elements| .{ .tuple = try allocator.dupe(types.TupleElement, elements) },
+                .instantiation => |value| .{ .instantiation = .{ .origin = value.origin, .args = try allocator.dupe(TypeId, value.args) } },
+                else => unreachable,
+            };
+            return self.publishKeyLocked(shard, owned, flags, h);
+        }
         const shard = &self.shards[shardIndexFor(h)];
         shard.mu.lockShared();
         if (shard.table.getAdapted(probe, PrehashedTypeKeyContext{})) |id| {
@@ -778,6 +804,15 @@ pub const Interner = struct {
         const probe: TypeKey = .{ .template_literal = .{ .texts = texts, .types = type_parts } };
         const h = probe.hash();
         const prehashed: PrehashedTypeKey = .{ .key = probe, .hash = h };
+        if (self.exclusive) {
+            const shard = &self.shards[0];
+            if (shard.table.getAdapted(prehashed, PrehashedTypeKeyContext{})) |found| return found;
+            const ka = shard.key_arena.allocator();
+            const owned_texts = try ka.dupe(StringId, texts);
+            const owned_types = try ka.dupe(TypeId, type_parts);
+            const owned_key: TypeKey = .{ .template_literal = .{ .texts = owned_texts, .types = owned_types } };
+            return try self.publishKeyLocked(shard, owned_key, .{ .is_string = true, .is_template_literal = true }, h);
+        }
         const shard_idx = shardIndexFor(h);
         const shard = &self.shards[shard_idx];
 
@@ -935,8 +970,8 @@ pub const Interner = struct {
         variance: types.Variance,
         is_const: bool,
     ) !TypeId {
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
 
         const payload_idx: u32 = @intCast(self.pool.type_parameter_payloads.items.len);
         try self.pool.type_parameter_payloads.append(self.gpa, .{
@@ -1044,8 +1079,8 @@ pub const Interner = struct {
         // checker after creation. Sharing a TypeId here lets one callable's
         // metadata change another's behavior. Structural compatibility is
         // the relation engine's job, not proof that these owners are equal.
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
         // Rebuilding a signature often borrows signatureParams from this
         // very column. Preserve its offset before reserve can relocate it.
         const borrowed_offset: ?usize = blk: {
@@ -1127,8 +1162,8 @@ pub const Interner = struct {
     /// Distinct generic arguments may reduce to the same object TypeId, but
     /// the caller still needs separate ownership of alias arguments.
     pub fn cloneObjectType(self: *Interner, source: TypeId) error{OutOfMemory}!TypeId {
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
         std.debug.assert(source < self.pool.headers.items.len);
         const header = self.pool.headers.items[source];
         std.debug.assert(header.flags.is_object_type and !header.flags.is_union and !header.flags.is_intersection);
@@ -1172,8 +1207,8 @@ pub const Interner = struct {
         number_index_type: TypeId,
         symbol_index_type: TypeId,
     ) !void {
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
         std.debug.assert(self.pool.flagsOf(id).is_object_type);
         const index = self.pool.payloadOf(id);
         std.debug.assert(self.pool.object_type_payloads.items[index].members_len == 0);
@@ -1226,8 +1261,8 @@ pub const Interner = struct {
         // anonymous object types. Identity comparison in `relation.zig`
         // tolerates unsorted members via name-based lookup.
 
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
 
         const member_start: u32 = @intCast(self.pool.object_member_pool.items.len);
         // A caller can intern a copy of an existing object's members. Snapshot
@@ -1376,6 +1411,11 @@ pub const Interner = struct {
     fn internKey(self: *Interner, key: TypeKey, flags: types.TypeFlags) !TypeId {
         const h = key.hash();
         const probe: PrehashedTypeKey = .{ .key = key, .hash = h };
+        if (self.exclusive) {
+            const shard = &self.shards[0];
+            if (shard.table.getAdapted(probe, PrehashedTypeKeyContext{})) |found| return found;
+            return try self.publishKeyLocked(shard, key, flags, h);
+        }
         const shard_idx = shardIndexFor(h);
         const shard = &self.shards[shard_idx];
 
@@ -1413,6 +1453,17 @@ pub const Interner = struct {
         };
         const h = probe.hash();
         const prehashed: PrehashedTypeKey = .{ .key = probe, .hash = h };
+        if (self.exclusive) {
+            const shard = &self.shards[0];
+            if (shard.table.getAdapted(prehashed, PrehashedTypeKeyContext{})) |found| return found;
+            const owned = try shard.key_arena.allocator().dupe(TypeId, canonical);
+            const owned_key: TypeKey = switch (tag) {
+                .union_t => .{ .union_t = .{ .members = owned, .alias = alias } },
+                .intersection => .{ .intersection = owned },
+                else => unreachable,
+            };
+            return try self.publishKeyLocked(shard, owned_key, flags, h);
+        }
         const shard_idx = shardIndexFor(h);
         const shard = &self.shards[shard_idx];
 
@@ -1453,8 +1504,8 @@ pub const Interner = struct {
         hash: u64,
     ) !TypeId {
         try shard.table.ensureUnusedCapacity(self.gpa, 1);
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.lockPool();
+        defer self.unlockPool();
         if (key == .union_t) {
             if (key.union_t.alias != null) {
                 // Reserve before publishing the header: an OOM here must not

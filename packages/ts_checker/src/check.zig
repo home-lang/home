@@ -38,6 +38,7 @@ const source_markers_mod = @import("source_markers.zig");
 const string_literal_text = @import("string_literal.zig");
 const number_literal_text = @import("number_literal.zig");
 const string_interner = @import("string_interner");
+const perf_prof = @import("perf_prof.zig");
 const binder_mod = @import("binder");
 
 pub const TypeId = types.TypeId;
@@ -4875,6 +4876,45 @@ pub const Checker = struct {
     /// (alias, args) pair exponentially: the depth/count backstop only
     /// bounds DEPTH, and the blowup is WIDTH. Keys are gpa-owned.
     alias_instantiation_memo: std.StringHashMapUnmanaged(TypeId) = .empty,
+    /// Zero-allocation fast-path memo for 1-parameter generic aliases:
+    /// key = (@as(u64, body_node) << 32) | arg0.
+    alias_instantiation_memo_1: std.AutoHashMapUnmanaged(u64, TypeId) = .empty,
+    /// Single-pass per-file HIR index built once in `checkSourceFile(root)` to
+    /// eliminate repeated O(N) scans over `blockStmts(hir, root)` and `0..hir.nodeCount()`.
+    hir_index_root: NodeId = hir_mod.none_node_id,
+    root_import_decls: std.ArrayListUnmanaged(NodeId) = .empty,
+    root_import_local_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    root_assignment_stmts: std.ArrayListUnmanaged(NodeId) = .empty,
+    root_declare_global_decls: std.ArrayListUnmanaged(NodeId) = .empty,
+    root_namespace_decls: std.ArrayListUnmanaged(NodeId) = .empty,
+    root_namespace_by_first: std.AutoHashMapUnmanaged(hir_mod.StringId, std.ArrayListUnmanaged(NodeId)) = .empty,
+    root_fn_by_name: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId) = .empty,
+    root_var_by_name: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId) = .empty,
+    root_class_by_name: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId) = .empty,
+    root_direct_class_by_name: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId) = .empty,
+    root_iface_decls: std.AutoHashMapUnmanaged(hir_mod.StringId, std.ArrayListUnmanaged(NodeId)) = .empty,
+    root_type_alias_by_name: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId) = .empty,
+    hir_class_decls: std.AutoHashMapUnmanaged(hir_mod.StringId, std.ArrayListUnmanaged(NodeId)) = .empty,
+    hir_namespace_by_first: std.AutoHashMapUnmanaged(hir_mod.StringId, std.ArrayListUnmanaged(NodeId)) = .empty,
+    hir_object_pattern_call_var_decls: std.ArrayListUnmanaged(NodeId) = .empty,
+    hir_write_nodes: std.ArrayListUnmanaged(NodeId) = .empty,
+    hir_namespace_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    hir_ambient_namespace_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    hir_class_or_iface_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty,
+    root_ext_module_cached: bool = false,
+    root_ext_module_marker_count: u32 = 0,
+    root_ext_module_single_marker: NodeId = hir_mod.none_node_id,
+    hir_has_try_stmt: bool = false,
+    hir_has_typeof_type: bool = false,
+    hir_has_class_decl: bool = false,
+    hir_has_for_in_or_of: bool = false,
+    hir_has_loop_stmt: bool = false,
+    hir_has_annotated_pattern_decl: bool = false,
+    has_any_this_type_param: bool = false,
+    checked_this_tp_count: usize = 0,
+    narrow_scope_pool: std.ArrayListUnmanaged(std.AutoHashMapUnmanaged(hir_mod.StringId, TypeId)) = .empty,
+    member_narrow_scope_pool: std.ArrayListUnmanaged(std.AutoHashMapUnmanaged(MemberKey, TypeId)) = .empty,
+    perf_caches: PerfCaches = .{},
     /// Distinct object identities for generic alias arguments that reduce to
     /// one already materialized object. Keys own the source TypeId and the
     /// argument TypeIds; the produced object carries its own alias ownership.
@@ -7528,6 +7568,32 @@ pub const Checker = struct {
             var memo_it = self.alias_instantiation_memo.keyIterator();
             while (memo_it.next()) |k| self.gpa.free(k.*);
             self.alias_instantiation_memo.deinit(self.gpa);
+            self.alias_instantiation_memo_1.deinit(self.gpa);
+            self.clearFileHirIndex();
+            self.root_import_decls.deinit(self.gpa);
+            self.root_import_local_names.deinit(self.gpa);
+            self.root_assignment_stmts.deinit(self.gpa);
+            self.root_declare_global_decls.deinit(self.gpa);
+            self.root_namespace_decls.deinit(self.gpa);
+            self.root_namespace_by_first.deinit(self.gpa);
+            self.root_fn_by_name.deinit(self.gpa);
+            self.root_var_by_name.deinit(self.gpa);
+            self.root_class_by_name.deinit(self.gpa);
+            self.root_direct_class_by_name.deinit(self.gpa);
+            self.root_iface_decls.deinit(self.gpa);
+            self.root_type_alias_by_name.deinit(self.gpa);
+            self.hir_class_decls.deinit(self.gpa);
+            self.hir_namespace_by_first.deinit(self.gpa);
+            self.hir_object_pattern_call_var_decls.deinit(self.gpa);
+            self.hir_write_nodes.deinit(self.gpa);
+            self.hir_namespace_names.deinit(self.gpa);
+            self.hir_ambient_namespace_names.deinit(self.gpa);
+            self.hir_class_or_iface_names.deinit(self.gpa);
+            for (self.narrow_scope_pool.items) |*s| s.deinit(self.gpa);
+            self.narrow_scope_pool.deinit(self.gpa);
+            for (self.member_narrow_scope_pool.items) |*s| s.deinit(self.gpa);
+            self.member_narrow_scope_pool.deinit(self.gpa);
+            self.perf_caches.deinit(self.gpa);
             var object_instances = self.alias_object_instances.keyIterator();
             while (object_instances.next()) |key| self.gpa.free(key.*);
             self.alias_object_instances.deinit(self.gpa);
@@ -7750,7 +7816,272 @@ pub const Checker = struct {
 
     /// Check a complete source file. The HIR root must be a
     /// block_stmt of top-level statements.
+    fn clearFileHirIndex(self: *Checker) void {
+        self.hir_index_root = hir_mod.none_node_id;
+        self.root_import_decls.clearRetainingCapacity();
+        self.root_import_local_names.clearRetainingCapacity();
+        self.root_assignment_stmts.clearRetainingCapacity();
+        self.root_declare_global_decls.clearRetainingCapacity();
+        self.root_namespace_decls.clearRetainingCapacity();
+        {
+            var it = self.root_namespace_by_first.valueIterator();
+            while (it.next()) |list| list.deinit(self.gpa);
+            self.root_namespace_by_first.clearRetainingCapacity();
+        }
+        self.root_fn_by_name.clearRetainingCapacity();
+        self.root_var_by_name.clearRetainingCapacity();
+        self.root_class_by_name.clearRetainingCapacity();
+        self.root_direct_class_by_name.clearRetainingCapacity();
+        {
+            var it = self.root_iface_decls.valueIterator();
+            while (it.next()) |list| list.deinit(self.gpa);
+            self.root_iface_decls.clearRetainingCapacity();
+        }
+        self.root_type_alias_by_name.clearRetainingCapacity();
+        {
+            var it = self.hir_class_decls.valueIterator();
+            while (it.next()) |list| list.deinit(self.gpa);
+            self.hir_class_decls.clearRetainingCapacity();
+        }
+        {
+            var it = self.hir_namespace_by_first.valueIterator();
+            while (it.next()) |list| list.deinit(self.gpa);
+            self.hir_namespace_by_first.clearRetainingCapacity();
+        }
+        self.hir_object_pattern_call_var_decls.clearRetainingCapacity();
+        self.hir_write_nodes.clearRetainingCapacity();
+        self.hir_namespace_names.clearRetainingCapacity();
+        self.hir_ambient_namespace_names.clearRetainingCapacity();
+        self.hir_class_or_iface_names.clearRetainingCapacity();
+        self.root_ext_module_cached = false;
+        self.root_ext_module_marker_count = 0;
+        self.root_ext_module_single_marker = hir_mod.none_node_id;
+        self.hir_has_try_stmt = false;
+        self.hir_has_typeof_type = false;
+        self.hir_has_class_decl = false;
+        self.hir_has_for_in_or_of = false;
+        self.hir_has_loop_stmt = false;
+        self.hir_has_annotated_pattern_decl = false;
+        self.perf_caches.hir_has_computed_binding_key = false;
+    }
+
+    fn buildFileHirIndex(self: *Checker, root: NodeId) CheckError!void {
+        self.clearFileHirIndex();
+        if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
+        const stmts = hir_mod.blockStmts(self.hir, root);
+        const has_sections = self.sourceHasVirtualFilenameSections();
+        var ext_count: u32 = 0;
+        var ext_single: NodeId = hir_mod.none_node_id;
+        for (stmts) |raw| {
+            const rk = self.hir.kindOf(raw);
+            if (rk == .import_decl) {
+                try self.root_import_decls.append(self.gpa, raw);
+                const imp = hir_mod.importOf(self.hir, raw);
+                if (imp.default_binding != hir_mod.none_node_id and self.hir.kindOf(imp.default_binding) == .identifier) {
+                    try self.root_import_local_names.put(self.gpa, hir_mod.identifierOf(self.hir, imp.default_binding).name, {});
+                }
+                if (imp.namespace_binding != hir_mod.none_node_id and self.hir.kindOf(imp.namespace_binding) == .identifier) {
+                    try self.root_import_local_names.put(self.gpa, hir_mod.identifierOf(self.hir, imp.namespace_binding).name, {});
+                }
+                for (hir_mod.importNamed(self.hir, raw)) |spec_node| {
+                    if (self.hir.kindOf(spec_node) == .import_specifier) {
+                        try self.root_import_local_names.put(self.gpa, hir_mod.importSpecifierOf(self.hir, spec_node).local, {});
+                    }
+                }
+                if (!has_sections) {
+                    ext_count += 1;
+                    ext_single = raw;
+                }
+            } else if (rk == .export_decl and !has_sections) {
+                ext_count += 1;
+                ext_single = raw;
+            }
+            if (rk == .assignment) {
+                try self.root_assignment_stmts.append(self.gpa, raw);
+            }
+            if (rk == .class_decl or rk == .class_expr) {
+                const c = hir_mod.classOf(self.hir, raw);
+                if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+                    const cname = hir_mod.identifierOf(self.hir, c.name).name;
+                    const gop = try self.root_direct_class_by_name.getOrPut(self.gpa, cname);
+                    if (!gop.found_existing) gop.value_ptr.* = raw;
+                }
+            }
+            const decl = self.unwrapExportDecl(raw);
+            if (decl == hir_mod.none_node_id) continue;
+            switch (self.hir.kindOf(decl)) {
+                .assignment => {
+                    if (decl != raw) try self.root_assignment_stmts.append(self.gpa, raw);
+                },
+                .namespace_decl => {
+                    try self.root_namespace_decls.append(self.gpa, raw);
+                    const ns = hir_mod.namespaceOf(self.hir, decl);
+                    if (ns.name != hir_mod.none_node_id and self.hir.kindOf(ns.name) == .identifier) {
+                        const raw_ns_name = hir_mod.identifierOf(self.hir, ns.name).name;
+                        const ns_text = self.string_interner.get(raw_ns_name);
+                        const first_seg = if (std.mem.indexOfScalar(u8, ns_text, '.')) |dot|
+                            self.string_interner.intern(ns_text[0..dot]) catch return error.OutOfMemory
+                        else
+                            raw_ns_name;
+                        const gop = try self.root_namespace_by_first.getOrPut(self.gpa, first_seg);
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
+                        try gop.value_ptr.append(self.gpa, raw);
+                    }
+                    if (self.namespaceIsDeclareGlobalAugmentation(decl)) {
+                        try self.root_declare_global_decls.append(self.gpa, raw);
+                    }
+                },
+                .fn_decl => {
+                    const f = hir_mod.fnDeclOf(self.hir, decl);
+                    if (f.name != hir_mod.none_node_id and self.hir.kindOf(f.name) == .identifier) {
+                        const fname = hir_mod.identifierOf(self.hir, f.name).name;
+                        const gop = try self.root_fn_by_name.getOrPut(self.gpa, fname);
+                        if (!gop.found_existing) gop.value_ptr.* = decl;
+                    }
+                },
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, decl);
+                    if (v.name != hir_mod.none_node_id and self.hir.kindOf(v.name) == .identifier) {
+                        const vname = hir_mod.identifierOf(self.hir, v.name).name;
+                        const gop = try self.root_var_by_name.getOrPut(self.gpa, vname);
+                        if (!gop.found_existing) gop.value_ptr.* = decl;
+                    }
+                },
+                .class_decl, .class_expr => {
+                    const c = hir_mod.classOf(self.hir, decl);
+                    if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+                        const cname = hir_mod.identifierOf(self.hir, c.name).name;
+                        const gop = try self.root_class_by_name.getOrPut(self.gpa, cname);
+                        if (!gop.found_existing) gop.value_ptr.* = decl;
+                    }
+                },
+                .interface_decl => {
+                    const it = hir_mod.interfaceOf(self.hir, decl);
+                    if (it.name != hir_mod.none_node_id and self.hir.kindOf(it.name) == .identifier) {
+                        const iname = hir_mod.identifierOf(self.hir, it.name).name;
+                        const gop = try self.root_iface_decls.getOrPut(self.gpa, iname);
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
+                        try gop.value_ptr.append(self.gpa, decl);
+                    }
+                },
+                .type_alias_decl => {
+                    const ta = hir_mod.typeAliasOf(self.hir, decl);
+                    if (ta.name != hir_mod.none_node_id and self.hir.kindOf(ta.name) == .identifier) {
+                        const tname = hir_mod.identifierOf(self.hir, ta.name).name;
+                        const gop = try self.root_type_alias_by_name.getOrPut(self.gpa, tname);
+                        if (!gop.found_existing) gop.value_ptr.* = decl;
+                    }
+                },
+                else => {},
+            }
+        }
+        const total = self.hir.nodeCount();
+        var node: NodeId = 1;
+        while (node < total) : (node += 1) {
+            switch (self.hir.kindOf(node)) {
+                .class_decl, .class_expr => {
+                    self.hir_has_class_decl = true;
+                    const c = hir_mod.classOf(self.hir, node);
+                    if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+                        const cname = hir_mod.identifierOf(self.hir, c.name).name;
+                        const gop = try self.hir_class_decls.getOrPut(self.gpa, cname);
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
+                        try gop.value_ptr.append(self.gpa, node);
+                        try self.hir_class_or_iface_names.put(self.gpa, cname, {});
+                    }
+                },
+                .interface_decl => {
+                    if (self.declarationName(node)) |iname| {
+                        try self.hir_class_or_iface_names.put(self.gpa, iname, {});
+                    }
+                },
+                .namespace_decl => {
+                    const ns = hir_mod.namespaceOf(self.hir, node);
+                    if (ns.name != hir_mod.none_node_id and self.hir.kindOf(ns.name) == .identifier) {
+                        const raw_ns_name = hir_mod.identifierOf(self.hir, ns.name).name;
+                        const ns_text = self.string_interner.get(raw_ns_name);
+                        const first_seg = if (std.mem.indexOfScalar(u8, ns_text, '.')) |dot|
+                            self.string_interner.intern(ns_text[0..dot]) catch return error.OutOfMemory
+                        else
+                            raw_ns_name;
+                        const gop = try self.hir_namespace_by_first.getOrPut(self.gpa, first_seg);
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
+                        try gop.value_ptr.append(self.gpa, node);
+                    }
+                    if (self.declarationName(node)) |nname| {
+                        try self.hir_namespace_names.put(self.gpa, nname, {});
+                        if (self.virtualSectionIsDeclarationFile(node)) {
+                            try self.hir_ambient_namespace_names.put(self.gpa, nname, {});
+                        }
+                    }
+                },
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, node);
+                    if (v.name != hir_mod.none_node_id) {
+                        const nk = self.hir.kindOf(v.name);
+                        if (nk == .object_pattern and
+                            v.init != hir_mod.none_node_id and self.hir.kindOf(v.init) == .call_expr)
+                        {
+                            try self.hir_object_pattern_call_var_decls.append(self.gpa, node);
+                        }
+                        if (v.type_annotation != hir_mod.none_node_id and (nk == .object_pattern or nk == .array_pattern)) {
+                            self.hir_has_annotated_pattern_decl = true;
+                        }
+                    }
+                },
+                .assignment, .update_op => {
+                    try self.hir_write_nodes.append(self.gpa, node);
+                },
+                .for_in_stmt, .for_of_stmt => {
+                    self.hir_has_for_in_or_of = true;
+                    self.hir_has_loop_stmt = true;
+                    try self.hir_write_nodes.append(self.gpa, node);
+                },
+                .for_stmt, .while_stmt, .do_while_stmt => self.hir_has_loop_stmt = true,
+                .try_stmt => self.hir_has_try_stmt = true,
+                .typeof_type => self.hir_has_typeof_type = true,
+                .parameter => {
+                    if (hir_mod.parameterOf(self.hir, node).flags.is_computed_binding_key) {
+                        self.perf_caches.hir_has_computed_binding_key = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        self.root_ext_module_cached = !has_sections;
+        self.root_ext_module_marker_count = ext_count;
+        self.root_ext_module_single_marker = ext_single;
+        self.hir_index_root = root;
+    }
+
+    inline fn rootImportDeclsFor(self: *const Checker, root: NodeId) []const NodeId {
+        if (self.hir_index_root == root) return self.root_import_decls.items;
+        return hir_mod.blockStmts(self.hir, root);
+    }
+
+    inline fn rootAssignmentStmtsFor(self: *const Checker, root: NodeId) []const NodeId {
+        if (self.hir_index_root == root) return self.root_assignment_stmts.items;
+        return hir_mod.blockStmts(self.hir, root);
+    }
+
+    inline fn rootDeclareGlobalDeclsFor(self: *const Checker, root: NodeId) []const NodeId {
+        if (self.hir_index_root == root) return self.root_declare_global_decls.items;
+        return hir_mod.blockStmts(self.hir, root);
+    }
+
+    inline fn rootNamespaceDeclsFor(self: *const Checker, root: NodeId) []const NodeId {
+        if (self.hir_index_root == root) return self.root_namespace_decls.items;
+        return hir_mod.blockStmts(self.hir, root);
+    }
+
+    inline fn nameMayBeRootImportLocal(self: *const Checker, name: hir_mod.StringId) bool {
+        if (self.hir_index_root == hir_mod.none_node_id) return true;
+        if (self.root_import_decls.items.len == 0) return false;
+        return self.root_import_local_names.contains(name);
+    }
+
     pub fn checkSourceFile(self: *Checker, root: NodeId) CheckError!void {
+        try self.buildFileHirIndex(root);
         self.clearSingleNamedFunctionDecls();
         // Rechecking the same HIR may have changed cached expression types.
         self.clearEvolvingAnyBlockCursors();
@@ -7776,28 +8107,41 @@ pub const Checker = struct {
         self.engine.indexed_access_constraint = .{ .context = self, .resolve = indexedAccessConstraintForEngine };
         self.engine.indexed_access_write_constraint = .{ .context = self, .resolve = indexedAccessWriteConstraintForEngine };
         self.engine.setThisTypeMarkers(&self.this_type_markers);
+        const t_chk_pre = perf_prof.nowNs();
+        const t_pre_dir = perf_prof.nowNs();
         if (self.source) |src| try self.scanDirectives(src);
         try self.checkReferenceLibDirectives(root);
         try self.checkRemovedCompilerOptionDirectives(root);
+        perf_prof.addElapsed(&perf_prof.chk_pre_directives_ns, t_pre_dir);
         const stmts = hir_mod.blockStmts(self.hir, root);
+        const t_pre_ds = perf_prof.nowNs();
         try self.checkNamespaceFunctionMergeOrder(stmts);
         try self.checkDeclarationSpaceDiagnostics(stmts);
-        try self.checkJsDocTypedefCrossModuleDuplicates(root, stmts);
+        perf_prof.addElapsed(&perf_prof.chk_pre_decl_space_ns, t_pre_ds);
+        const t_pre_jsd = perf_prof.nowNs();
+        const has_jsdoc_comment = self.sourceMarkerPosition("/**") != null;
+        if (has_jsdoc_comment) {
+            try self.checkJsDocTypedefCrossModuleDuplicates(root, stmts);
+        }
         if (!self.sourceHasModuleDirective("umd")) {
             try self.checkMultipleDefaultExports(stmts);
         }
-        try self.checkJSDocTypedefMissingTypeTags(root);
-        try self.checkJSDocTypedefMissingNames(root);
-        try self.checkJsDocTemplateDeclarations(root);
-        try self.checkJSDocTypedefTypeTags(root);
-        try self.checkJSDocUnsupportedNamepathTypes(root);
-        try self.checkJSDocLegacyModuleNamepathTypes(root);
-        try self.checkJSDocClosureFunctionTypes(root);
-        try self.checkJSDocTagTokensInTypeExpressions(root);
-        try self.checkJSDocUnsupportedTypedefWrapping(root);
-        try self.checkJSDocMalformedSatisfiesTags(root);
-        try self.checkJSDocParamTagsOnVariableFunctionLists(root);
-        try self.checkMultipleAttachedJsDocExtendsTags();
+        if (has_jsdoc_comment) {
+            try self.checkJSDocTypedefMissingTypeTags(root);
+            try self.checkJSDocTypedefMissingNames(root);
+            try self.checkJsDocTemplateDeclarations(root);
+            try self.checkJSDocTypedefTypeTags(root);
+            try self.checkJSDocUnsupportedNamepathTypes(root);
+            try self.checkJSDocLegacyModuleNamepathTypes(root);
+            try self.checkJSDocClosureFunctionTypes(root);
+            try self.checkJSDocTagTokensInTypeExpressions(root);
+            try self.checkJSDocUnsupportedTypedefWrapping(root);
+            try self.checkJSDocMalformedSatisfiesTags(root);
+            try self.checkJSDocParamTagsOnVariableFunctionLists(root);
+            try self.checkMultipleAttachedJsDocExtendsTags();
+        }
+        perf_prof.addElapsed(&perf_prof.chk_pre_jsdoc_ns, t_pre_jsd);
+        const t_pre_oth = perf_prof.nowNs();
         try self.checkDefaultExportMerges(stmts);
         try self.checkImportLocalConflicts(stmts);
         try self.checkDeclarationFileTypeOnlyExportValueUses(root);
@@ -7806,14 +8150,19 @@ pub const Checker = struct {
         try self.checkExportAssignmentExclusivity(stmts);
         try self.checkCommonJsDefinePropertyDeclarationPrivacy();
         try self.checkAmbientModuleExportAssignments(stmts);
-        try self.checkJSDocMalformedImportAttributes(root);
-        try self.checkJSDocTypeOnlyImportAttributes(root);
-        try self.checkJSDocImportLocalConflicts(root);
-        try self.checkJSDocImportRequireSyntax(root);
-        try self.checkJSDocImportTypeModuleTargets(root);
+        if (has_jsdoc_comment) {
+            try self.checkJSDocMalformedImportAttributes(root);
+            try self.checkJSDocTypeOnlyImportAttributes(root);
+            try self.checkJSDocImportLocalConflicts(root);
+            try self.checkJSDocImportRequireSyntax(root);
+            try self.checkJSDocImportTypeModuleTargets(root);
+        }
         try self.reportLargeControlFlowBodyIfNeeded(stmts);
         try self.checkCircularBaseExpressions();
         try self.preRegisterTopLevelClassAccessibility(stmts);
+        perf_prof.addElapsed(&perf_prof.chk_pre_other_ns, t_pre_oth);
+        perf_prof.addElapsed(&perf_prof.chk_pre_passes_ns, t_chk_pre);
+        const t_chk_prereg = perf_prof.nowNs();
         // Pre-register top-level type aliases so recursive and mutually
         // recursive references (`type Tree<T> = { children: Tree<T>[] }`,
         // `type A = { b: B }; type B = { a: A }`) resolve to a stub body
@@ -7829,15 +8178,32 @@ pub const Checker = struct {
                 }
             }
         }
+        perf_prof.addElapsed(&perf_prof.chk_prereg_ns, t_chk_prereg);
+        const t_chk_stmts = perf_prof.nowNs();
         {
             try self.pushNarrowScope();
             defer self.popNarrowScope();
             for (stmts) |s| {
+                const t_stmt = perf_prof.nowNs();
+                const sk = self.hir.kindOf(self.unwrapExportDecl(s));
                 try self.checkStatement(s);
                 try self.applyAssertionFlow(s);
                 try self.applyLogicalAssignmentFlow(s);
+                if (perf_prof.enabled) {
+                    switch (sk) {
+                        .type_alias_decl => perf_prof.addElapsed(&perf_prof.chk_type_alias_ns, t_stmt),
+                        .interface_decl => perf_prof.addElapsed(&perf_prof.chk_iface_decl_ns, t_stmt),
+                        .class_decl => perf_prof.addElapsed(&perf_prof.chk_class_decl_ns, t_stmt),
+                        .fn_decl => perf_prof.addElapsed(&perf_prof.chk_fn_decl_ns, t_stmt),
+                        .var_decl, .let_decl, .const_decl => perf_prof.addElapsed(&perf_prof.chk_var_decl_ns, t_stmt),
+                        else => {},
+                    }
+                }
             }
         }
+        perf_prof.addElapsed(&perf_prof.chk_stmts_ns, t_chk_stmts);
+        const t_chk_post = perf_prof.nowNs();
+        const t_post_other1 = perf_prof.nowNs();
         try self.reportLegacyImportOptionAssertions(root);
         try self.checkCommonJsWholeExportDeclarationPrivacy();
         try self.anchorJsDocValueUsedAsTypeDiagnostics();
@@ -7847,11 +8213,21 @@ pub const Checker = struct {
         try self.checkVerbatimCommonJsExportModifier(stmts);
         try self.checkIsolatedScriptNamespaces(stmts);
         try self.checkTopLevelDecoratorDiagnostics(stmts);
+        perf_prof.addElapsed(&perf_prof.chk_post_other_ns, t_post_other1);
+        const t_post_unreach = perf_prof.nowNs();
         try self.checkUnreachableCode(stmts);
+        perf_prof.addElapsed(&perf_prof.chk_post_unreachable_ns, t_post_unreach);
+        const t_post_uba = perf_prof.nowNs();
         try self.checkUsedBeforeAssignment(stmts);
+        perf_prof.addElapsed(&perf_prof.chk_post_uba_ns, t_post_uba);
+        const t_post_scoped = perf_prof.nowNs();
         try self.checkScopedVariableUseBeforeDeclaration();
+        perf_prof.addElapsed(&perf_prof.chk_post_scoped_ns, t_post_scoped);
+        const t_post_expando = perf_prof.nowNs();
         try self.checkExpandoPropertyUsedBeforeAssignment(stmts);
         try self.checkExpandoPropertyCircularInference(stmts);
+        perf_prof.addElapsed(&perf_prof.chk_post_expando_ns, t_post_expando);
+        const t_post_other2 = perf_prof.nowNs();
         try self.checkUnsupportedJsPrototypeReplacementMembers();
         try self.checkOutOfOrderJsConstructorThisDiagnostics();
         try self.checkJsDocTemplateConstructorFunctionThisDiagnostics();
@@ -7866,8 +8242,12 @@ pub const Checker = struct {
         try self.detectThisInStaticContext();
         try self.detectBigIntLiteralTargetDiagnostics();
         self.removeContextualReturnDiagnosticsFromDuplicateGetters();
+        perf_prof.addElapsed(&perf_prof.chk_post_other_ns, t_post_other2);
+        const t_post_unused = perf_prof.nowNs();
         try self.checkUnusedTopLevelImports(stmts);
         try self.checkUnusedTopLevelFunctions(root, stmts);
+        perf_prof.addElapsed(&perf_prof.chk_post_unused_ns, t_post_unused);
+        const t_post_rec = perf_prof.nowNs();
         self.removeUntypedTypeArgumentCascadesAfterMissingProperty();
         self.removeTypeArgumentCountDiagnosticsInJs();
         self.removeJsDocObjectMethodTypeMismatchCascades();
@@ -7876,16 +8256,8 @@ pub const Checker = struct {
         self.removePropertyMissingDiagnosticsSupersededBySuggestion();
         try self.restoreRecoveredJsxImplicitAnyDiagnostics(root);
         self.applyExplicitNoImplicitThisDirective();
-        // Whole-file cleanup can force deferred expressions and discover new
-        // recovery origins. Run Home rules after those passes, but before
-        // source directives so their suppression behavior stays unchanged.
         try self.checkHomeRules();
         try self.checkCrossFrontendHomeCalls(stmts);
-        // Detection passes above append diagnostics in node-id
-        // (i.e. AST-construction) order rather than source-position
-        // order. Re-sort so the output matches tsc's per-source-line
-        // emission and the conformance ratchet's exact-baseline diff
-        // doesn't trip on ordering alone.
         self.sortDiagnosticsByPosition();
         if (self.source != null) {
             try self.applyDirectives(root);
@@ -7893,6 +8265,9 @@ pub const Checker = struct {
             self.sortDiagnosticsByPosition();
         }
         try self.completeLocalInterfaceReferences();
+        perf_prof.addElapsed(&perf_prof.chk_post_reconcile_ns, t_post_rec);
+        perf_prof.addElapsed(&perf_prof.chk_post_passes_ns, t_chk_post);
+        const t_chk_pub = perf_prof.nowNs();
         for (stmts) |statement| {
             const declaration = self.unwrapExportDecl(statement);
             if (self.hir.kindOf(declaration) != .namespace_decl or
@@ -7904,6 +8279,7 @@ pub const Checker = struct {
             // Retain that value graph in the existing relocated side table.
             _ = try self.namespaceValueObjectType(declaration);
         }
+        perf_prof.addElapsed(&perf_prof.chk_publish_ns, t_chk_pub);
     }
 
     fn publishGlobalNamespaceTypes(self: *Checker, node: NodeId, prefix: []const u8) CheckError!void {
@@ -8613,6 +8989,14 @@ pub const Checker = struct {
 
     fn anchorJsDocValueUsedAsTypeDiagnostics(self: *Checker) CheckError!void {
         if (!self.sourceHasCheckJsDirective()) return;
+        var has_value_as_type_diag = false;
+        for (self.diagnostics.items) |d| {
+            if (d.code == TsCodes.value_used_as_type_did_you_mean_typeof) {
+                has_value_as_type_diag = true;
+                break;
+            }
+        }
+        if (!has_value_as_type_diag) return;
         const src = self.source orelse return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
@@ -8656,6 +9040,7 @@ pub const Checker = struct {
     fn checkUnsupportedJsPrototypeReplacementMembers(self: *Checker) CheckError!void {
         if (!self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOf(u8, src, "prototype") == null) return;
         var candidate: NodeId = 1;
         while (candidate < self.hir.nodeCount()) : (candidate += 1) {
             if (self.hir.kindOf(candidate) != .assignment) continue;
@@ -8681,6 +9066,9 @@ pub const Checker = struct {
 
     fn checkOutOfOrderJsConstructorThisDiagnostics(self: *Checker) CheckError!void {
         if (!self.sourceHasCheckJsDirective()) return;
+        if (self.source) |src| {
+            if (std.mem.indexOf(u8, src, "prototype") == null) return;
+        }
         var function_node: NodeId = 1;
         while (function_node < self.hir.nodeCount()) : (function_node += 1) {
             if (self.hir.kindOf(function_node) != .fn_decl or
@@ -8763,6 +9151,10 @@ pub const Checker = struct {
 
     fn checkJsDocTemplateConstructorFunctionThisDiagnostics(self: *Checker) CheckError!void {
         if (!self.sourceHasCheckJsDirective()) return;
+        if (self.source) |src| {
+            if (std.mem.indexOf(u8, src, "@constructor") == null and
+                std.mem.indexOf(u8, src, "@class") == null) return;
+        }
         var candidate: NodeId = 1;
         while (candidate < self.hir.nodeCount()) : (candidate += 1) {
             const kind = self.hir.kindOf(candidate);
@@ -8906,6 +9298,10 @@ pub const Checker = struct {
 
     fn checkJsDocConstructTargetAssignments(self: *Checker) CheckError!void {
         if (!self.sourceHasCheckJsDirective()) return;
+        if (self.source) |src| {
+            if (std.mem.indexOf(u8, src, "@type") == null or
+                std.mem.indexOf(u8, src, "new ") == null) return;
+        }
         var candidate: NodeId = 1;
         while (candidate < self.hir.nodeCount()) : (candidate += 1) {
             const kind = self.hir.kindOf(candidate);
@@ -9487,6 +9883,7 @@ pub const Checker = struct {
     fn checkJSDocTypedefMissingTypeTags(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOf(u8, src, "@typedef") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -9508,6 +9905,7 @@ pub const Checker = struct {
     fn checkJSDocTypedefMissingNames(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOf(u8, src, "@typedef") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -9545,6 +9943,7 @@ pub const Checker = struct {
     fn checkJSDocImportRequireSyntax(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (self.sourceMarkerPosition("@import") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -9595,6 +9994,7 @@ pub const Checker = struct {
     fn checkJSDocImportLocalConflicts(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (self.sourceMarkerPosition("@import") == null) return;
         var bindings: std.ArrayListUnmanaged(JsDocImportBinding) = .empty;
         defer bindings.deinit(self.gpa);
 
@@ -9701,6 +10101,7 @@ pub const Checker = struct {
     fn checkJSDocMalformedImportAttributes(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (self.sourceMarkerPosition("@import") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -9765,6 +10166,7 @@ pub const Checker = struct {
     fn checkJSDocTypeOnlyImportAttributes(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (self.sourceMarkerPosition("@import") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -9832,6 +10234,8 @@ pub const Checker = struct {
             search_start = comment_end + 2;
             if (!self.sourcePositionIsJsLike(comment_start)) continue;
             const body = src[body_start..comment_end];
+            if (std.mem.indexOf(u8, body, "@typedef") == null and
+                std.mem.indexOf(u8, body, "@template") == null) continue;
             const tags = ts_parser.jsdoc.parse(self.gpa, body) catch continue;
             defer self.gpa.free(tags);
             try self.reportInvalidJsDocTemplateReferences(src, body, tags, root);
@@ -9889,15 +10293,29 @@ pub const Checker = struct {
                 }
                 _ = try self.jsDocTypeTextToTypeAt(src, tag.type_text, root);
                 if (!has_template) {
-                    try self.checkJsDocTypedefPropertyTypes(src, body, root);
+                    var validated_properties = false;
                     if (tag.name.len > 0) {
-                        if (try self.jsDocObjectSkeletonFromPropertyTags(src, body)) |typedef_t| {
-                            const typedef_name = self.string_interner.intern(tag.name) catch return error.OutOfMemory;
-                            if (!self.type_names.contains(typedef_name)) {
-                                try self.putTypeName(typedef_name, typedef_t);
-                                try self.registerAliasDisplayText(typedef_t, tag.name);
+                        const typedef_name = self.string_interner.intern(tag.name) catch return error.OutOfMemory;
+                        const needs_skeleton = (!self.source_has_virtual_sections and !self.jsdoc_typedef_object_types.contains(typedef_name)) or
+                            !self.type_names.contains(typedef_name);
+                        if (needs_skeleton) {
+                            const prev_anchor = self.jsdoc_diagnostic_anchor;
+                            self.jsdoc_diagnostic_anchor = root;
+                            defer self.jsdoc_diagnostic_anchor = prev_anchor;
+                            validated_properties = true;
+                            if (try self.jsDocObjectSkeletonFromPropertyTags(src, body)) |typedef_t| {
+                                if (!self.source_has_virtual_sections and !self.jsdoc_typedef_object_types.contains(typedef_name)) {
+                                    try self.jsdoc_typedef_object_types.put(self.gpa, typedef_name, typedef_t);
+                                }
+                                if (!self.type_names.contains(typedef_name)) {
+                                    try self.putTypeName(typedef_name, typedef_t);
+                                    try self.registerAliasDisplayText(typedef_t, tag.name);
+                                }
                             }
                         }
+                    }
+                    if (!validated_properties) {
+                        try self.checkJsDocTypedefPropertyTypes(src, body, root);
                     }
                 }
             }
@@ -10131,6 +10549,7 @@ pub const Checker = struct {
     fn checkJsDocTemplateDeclarations(self: *Checker, root: NodeId) CheckError!void {
         if (!self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOf(u8, src, "@template") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -10139,6 +10558,7 @@ pub const Checker = struct {
             search_start = comment_end + 2;
             if (!self.sourcePositionIsJsLike(comment_start)) continue;
             const body = src[body_start..comment_end];
+            if (std.mem.indexOf(u8, body, "@template") == null) continue;
             const tags = ts_parser.jsdoc.parse(self.gpa, body) catch continue;
             defer self.gpa.free(tags);
 
@@ -10292,6 +10712,7 @@ pub const Checker = struct {
     fn checkJSDocUnsupportedNamepathTypes(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOfScalar(u8, src, '~') == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -10385,6 +10806,9 @@ pub const Checker = struct {
     fn checkJSDocClosureFunctionTypes(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        const has_fn_word = std.mem.indexOf(u8, src, "function") != null;
+        const has_empty_type_args = std.mem.indexOf(u8, src, "<>") != null;
+        if (!has_fn_word and !has_empty_type_args) return;
         const MissingTypedef = struct {
             pos: u32,
         };
@@ -10396,8 +10820,9 @@ pub const Checker = struct {
             const close_rel = std.mem.indexOf(u8, src[body_start..], "*/") orelse return;
             const comment_end = body_start + close_rel;
             search_start = comment_end + 2;
-            if (!self.sourcePositionIsJsLike(comment_start)) continue;
             const body = src[body_start..comment_end];
+            if (std.mem.indexOf(u8, body, "function") == null and std.mem.indexOf(u8, body, "<>") == null) continue;
+            if (!self.sourcePositionIsJsLike(comment_start)) continue;
             var scan: usize = 0;
             while (std.mem.indexOfScalarPos(u8, body, scan, '{')) |open| {
                 const type_len = jsDocBalancedBraceLen(body[open..]);
@@ -10501,6 +10926,7 @@ pub const Checker = struct {
     fn checkJSDocTagTokensInTypeExpressions(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (self.sourceMarkerPosition("@import") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -10528,14 +10954,16 @@ pub const Checker = struct {
     fn checkJSDocUnsupportedTypedefWrapping(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOf(u8, src, "@typedef") == null or std.mem.indexOf(u8, src, "{{") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
             const close_rel = std.mem.indexOf(u8, src[body_start..], "*/") orelse return;
             const comment_end = body_start + close_rel;
             search_start = comment_end + 2;
-            if (!self.sourcePositionIsJsLike(comment_start)) continue;
             const body = src[body_start..comment_end];
+            if (std.mem.indexOf(u8, body, "{{") == null) continue;
+            if (!self.sourcePositionIsJsLike(comment_start)) continue;
             var scan: usize = 0;
             while (std.mem.indexOfPos(u8, body, scan, "@typedef")) |tag_pos| {
                 scan = tag_pos + "@typedef".len;
@@ -10583,6 +11011,7 @@ pub const Checker = struct {
     fn checkJSDocMalformedSatisfiesTags(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOf(u8, src, "@satisfies") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
@@ -10629,15 +11058,16 @@ pub const Checker = struct {
     fn checkJSDocParamTagsOnVariableFunctionLists(self: *Checker, root: NodeId) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOf(u8, src, "@param") == null or std.mem.indexOf(u8, src, "function") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
             const close_rel = std.mem.indexOf(u8, src[body_start..], "*/") orelse return;
             const comment_end = body_start + close_rel;
             search_start = comment_end + 2;
-            if (!self.sourcePositionIsJsLike(comment_start)) continue;
             const body = src[body_start..comment_end];
             if (std.mem.indexOf(u8, body, "@param") == null) continue;
+            if (!self.sourcePositionIsJsLike(comment_start)) continue;
             const stmt_start = jsDocNextNonTrivia(src, comment_end + 2);
             if (!sourceStartsWithVarKeyword(src, stmt_start)) continue;
             const stmt_end = std.mem.indexOfScalarPos(u8, src, stmt_start, ';') orelse src.len;
@@ -10871,6 +11301,7 @@ pub const Checker = struct {
     fn checkMultipleAttachedJsDocExtendsTags(self: *Checker) CheckError!void {
         if (!self.check_js_enabled and !self.sourceHasCheckJsDirective()) return;
         const src = self.source orelse return;
+        if (std.mem.indexOf(u8, src, "@extends") == null and std.mem.indexOf(u8, src, "@augments") == null) return;
         var node: NodeId = 0;
         while (node < self.hir.nodeCount()) : (node += 1) {
             const kind = self.hir.kindOf(node);
@@ -12746,7 +13177,7 @@ pub const Checker = struct {
     ) bool {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const node = self.unwrapExportDecl(raw);
             if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, node);
@@ -14009,7 +14440,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(node);
         const name = path[0];
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -14841,6 +15272,23 @@ pub const Checker = struct {
         var cand_path: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
         defer cand_path.deinit(self.gpa);
 
+        if (self.hir_index_root != hir_mod.none_node_id) {
+            const list = self.hir_namespace_by_first.get(own_path.items[0]) orelse return false;
+            for (list.items) |i| {
+                if (i == ns_node) continue;
+                cand_path.clearRetainingCapacity();
+                self.collectNamespaceOwnPath(i, &cand_path) catch continue;
+                if (cand_path.items.len == 0 or cand_path.items.len > own_path.items.len) continue;
+                if (!qualifiedPathsEqual(cand_path.items, own_path.items[0..cand_path.items.len])) continue;
+                if (cand_path.items.len == own_path.items.len) {
+                    if (self.namespaceBodyExportsValueName(hir_mod.namespaceBody(self.hir, i), name)) return true;
+                    continue;
+                }
+                if (self.namespaceBodyDeclaresValueName(hir_mod.namespaceBody(self.hir, i), name)) return true;
+            }
+            return false;
+        }
+
         var i: hir_mod.NodeId = 1;
         while (i < self.hir.nodeCount()) : (i += 1) {
             if (self.hir.kindOf(i) != .namespace_decl) continue;
@@ -14868,6 +15316,25 @@ pub const Checker = struct {
         if (receiver == hir_mod.none_node_id) return false;
         if (self.hir.kindOf(receiver) != .identifier) return false;
         const receiver_name = hir_mod.identifierOf(self.hir, receiver).name;
+        if (self.hir_index_root != hir_mod.none_node_id) {
+            const list = self.hir_namespace_by_first.get(receiver_name) orelse return false;
+            for (list.items) |i| {
+                const ns = hir_mod.namespaceOf(self.hir, i);
+                if (ns.name == hir_mod.none_node_id) continue;
+                if (self.hir.kindOf(ns.name) != .identifier) continue;
+                if (hir_mod.identifierOf(self.hir, ns.name).name != receiver_name) continue;
+                for (hir_mod.namespaceBody(self.hir, i)) |raw| {
+                    const stmt = self.unwrapExportDecl(raw);
+                    if (stmt == hir_mod.none_node_id) continue;
+                    if (self.hir.kindOf(stmt) != .class_decl) continue;
+                    const cls = hir_mod.classOf(self.hir, stmt);
+                    if (!cls.is_abstract) continue;
+                    if (cls.name == hir_mod.none_node_id or self.hir.kindOf(cls.name) != .identifier) continue;
+                    if (hir_mod.identifierOf(self.hir, cls.name).name == member_name) return true;
+                }
+            }
+            return false;
+        }
         var i: hir_mod.NodeId = 1;
         while (i < self.hir.nodeCount()) : (i += 1) {
             if (self.hir.kindOf(i) != .namespace_decl) continue;
@@ -14949,6 +15416,7 @@ pub const Checker = struct {
     fn rootHasDeclareGlobalAugmentation(self: *Checker, anchor: NodeId) bool {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
+        if (self.hir_index_root == root) return self.root_declare_global_decls.items.len > 0;
         for (hir_mod.blockStmts(self.hir, root)) |raw| {
             const node = self.unwrapExportDecl(raw);
             if (self.namespaceIsDeclareGlobalAugmentation(node)) return true;
@@ -15079,6 +15547,19 @@ pub const Checker = struct {
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         if (self.sourceContainsImportMeta()) return true;
+        if (self.hir_index_root == root and self.root_ext_module_cached) {
+            if (self.root_ext_module_marker_count == 0) return false;
+            if (self.root_ext_module_marker_count >= 2) return true;
+            const stmt = self.root_ext_module_single_marker;
+            if (stmt == node) return false;
+            if (self.hir.kindOf(stmt) == .import_decl) return true;
+            const ex = hir_mod.exportOf(self.hir, stmt);
+            if (ex.decl == node) {
+                const src = self.source orelse return false;
+                if (!sourceIdentifierKeywordAt(src, self.hir.spanOf(stmt).start, "export")) return false;
+            }
+            return true;
+        }
         const has_sections = self.sourceHasVirtualFilenameSections();
         const section = if (has_sections) self.virtualSectionStartForNode(node) else 0;
         for (hir_mod.blockStmts(self.hir, root)) |stmt| {
@@ -16348,6 +16829,16 @@ pub const Checker = struct {
         for (hir_mod.interfaceExtends(self.hir, node)) |ext_node| {
             const ext_name = self.unqualifiedTypeRefName(ext_node) orelse continue;
             if (ext_name == target_name) return true;
+            if (self.hir_index_root != hir_mod.none_node_id and
+                stmts.ptr == hir_mod.blockStmts(self.hir, self.hir_index_root).ptr)
+            {
+                if (self.root_iface_decls.get(ext_name)) |list| {
+                    for (list.items) |candidate| {
+                        if (self.interfaceHeritageReachesName(candidate, target_name, stmts, depth + 1)) return true;
+                    }
+                }
+                continue;
+            }
             for (stmts) |raw| {
                 const candidate = self.unwrapExportDecl(raw);
                 if (candidate == hir_mod.none_node_id or self.hir.kindOf(candidate) != .interface_decl) continue;
@@ -18754,7 +19245,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return .unknown;
         const section = self.virtualSectionStartForNode(node);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -19370,6 +19861,9 @@ pub const Checker = struct {
     fn rootHasFunctionDeclarationNamed(self: *Checker, node: NodeId, name: hir_mod.StringId) bool {
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
+        if (self.hir_index_root == root and !self.sourceHasVirtualFilenameSections()) {
+            return self.root_fn_by_name.contains(name);
+        }
         const section = self.virtualSectionStartForNode(node);
         for (hir_mod.blockStmts(self.hir, root)) |stmt| {
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != section) continue;
@@ -19942,6 +20436,8 @@ pub const Checker = struct {
     /// the matching variant inside that case's body. The default
     /// case sees `x` narrowed to the union minus every listed case.
     fn checkSwitchStatement(self: *Checker, node: NodeId) CheckError!void {
+        const t_sw = perf_prof.nowNs();
+        defer perf_prof.addElapsed(&perf_prof.chk_switch_ns, t_sw);
         const sw = hir_mod.switchOf(self.hir, node);
         const discriminant_t = try self.checkExpression(sw.discriminant);
         // For the per-case comparability check (TS2678) we narrow the
@@ -20048,7 +20544,18 @@ pub const Checker = struct {
                 }
                 if (!self.switchCaseStatementsDefinitelyExit(stmts)) all_value_cases_exit = false;
                 const comparable_discriminant_t = loop_alias_declared_t orelse discriminant_lit_t;
-                const case_is_comparable = self.intersectionReducesToNeverForAssignability(comparable_discriminant_t) or
+                const fast_literal_member_comparable = case_t == comparable_discriminant_t or
+                    (comparable_discriminant_t >= types.Primitive.first_dynamic and
+                        comparable_discriminant_t < self.interner.pool.typeCount() and
+                        self.interner.pool.flagsOf(comparable_discriminant_t).is_union and
+                        blk_flm: {
+                            for (self.interner.unionMembers(comparable_discriminant_t)) |um| {
+                                if (um == case_t) break :blk_flm true;
+                            }
+                            break :blk_flm false;
+                        });
+                const case_is_comparable = fast_literal_member_comparable or
+                    self.intersectionReducesToNeverForAssignability(comparable_discriminant_t) or
                     try self.typesHaveComparableOverlap(comparable_discriminant_t, case_t);
                 if (!case_is_comparable) {
                     const discriminant_diag_t = if (ident_discriminant_diag_t != types.Primitive.none) ident_discriminant_diag_t else discriminant_lit_t;
@@ -20061,7 +20568,9 @@ pub const Checker = struct {
                     );
                 }
                 if (case_is_comparable and is_disc_narrowable) {
-                    try self.applyDiscriminatedNarrow(sw.discriminant, case_p.value, true);
+                    if (case_literal_t) |lit_t| {
+                        try self.applyDiscriminatedNarrowWithLiteralType(sw.discriminant, lit_t, true, lit_t == types.Primitive.undefined_t);
+                    }
                 } else if (case_is_comparable and is_ident_narrowable) {
                     if (fallthrough_case_types.items.len != 0) {
                         const id = hir_mod.identifierOf(self.hir, sw.discriminant);
@@ -20089,17 +20598,72 @@ pub const Checker = struct {
                 // with `positive=false` consults the current narrow
                 // (via `typeOfIdentifier`), so successive calls
                 // accumulate.
-                for (cases) |other| {
-                    const other_p = hir_mod.switchCaseOf(self.hir, other);
-                    if (other_p.value == hir_mod.none_node_id) continue;
-                    try self.applyDiscriminatedNarrow(sw.discriminant, other_p.value, false);
-                }
-                if (try self.switchCasesCoverLiteralType(discriminant_lit_t, cases) or
-                    try self.discriminatedSwitchCasesCoverObject(sw.discriminant, cases))
-                {
-                    const member = hir_mod.memberOf(self.hir, sw.discriminant);
-                    const object_id = hir_mod.identifierOf(self.hir, member.object);
-                    try self.recordNarrow(object_id.name, types.Primitive.never);
+                const member_sw = hir_mod.memberOf(self.hir, sw.discriminant);
+                const object_id_sw = hir_mod.identifierOf(self.hir, member_sw.object);
+                if (case_idx + 1 == cases.len and case_literal_types.items.len > 0) {
+                    var static_t = self.lookupNarrow(object_id_sw.name) orelse self.typeOfIdentifier(member_sw.object);
+                    static_t = try self.resolveGenericType(static_t);
+                    if (static_t != types.Primitive.never and static_t < self.interner.pool.typeCount()) {
+                        const sf = self.interner.pool.flagsOf(static_t);
+                        if (sf.is_union) {
+                            const src_members = self.interner.unionMembers(static_t);
+                            var stack_keep: [16]TypeId = undefined;
+                            var keep_len: usize = 0;
+                            var heap_keep: std.ArrayListUnmanaged(TypeId) = .empty;
+                            defer heap_keep.deinit(self.gpa);
+                            const use_heap = src_members.len > stack_keep.len;
+                            for (src_members) |variant| {
+                                const candidate = self.resolveGenericType(variant) catch variant;
+                                const disc_t = (try self.lookupObjectMember(candidate, member_sw.name)) orelse continue;
+                                var excluded = false;
+                                for (case_literal_types.items) |lit_t| {
+                                    if (self.engine.isAssignableTo(disc_t, lit_t) catch false) {
+                                        excluded = true;
+                                        break;
+                                    }
+                                }
+                                if (!excluded) {
+                                    if (use_heap) {
+                                        try heap_keep.append(self.gpa, candidate);
+                                    } else {
+                                        stack_keep[keep_len] = candidate;
+                                        keep_len += 1;
+                                    }
+                                }
+                            }
+                            const kept = if (use_heap) heap_keep.items else stack_keep[0..keep_len];
+                            const narrowed: TypeId = if (kept.len == 0)
+                                types.Primitive.never
+                            else if (kept.len == 1)
+                                kept[0]
+                            else
+                                self.interner.internUnion(kept) catch static_t;
+                            try self.recordNarrow(object_id_sw.name, narrowed);
+                        } else {
+                            for (cases) |other| {
+                                const other_p = hir_mod.switchCaseOf(self.hir, other);
+                                if (other_p.value == hir_mod.none_node_id) continue;
+                                try self.applyDiscriminatedNarrow(sw.discriminant, other_p.value, false);
+                            }
+                        }
+                    }
+                    if ((self.lookupNarrow(object_id_sw.name) orelse types.Primitive.none) != types.Primitive.never and
+                        (self.switchLiteralUnionIsCovered(discriminant_lit_t, case_literal_types.items) or
+                            try self.discriminatedSwitchCasesCoverObject(sw.discriminant, cases)))
+                    {
+                        try self.recordNarrow(object_id_sw.name, types.Primitive.never);
+                    }
+                } else {
+                    for (cases) |other| {
+                        const other_p = hir_mod.switchCaseOf(self.hir, other);
+                        if (other_p.value == hir_mod.none_node_id) continue;
+                        try self.applyDiscriminatedNarrow(sw.discriminant, other_p.value, false);
+                    }
+                    if (try self.switchCasesCoverLiteralType(discriminant_lit_t, cases) or
+                        try self.discriminatedSwitchCasesCoverObject(sw.discriminant, cases))
+                    {
+                        try self.recordNarrow(object_id_sw.name, types.Primitive.never);
+                    }
                 }
             } else if (is_ident_narrowable) {
                 has_default = true;
@@ -20147,15 +20711,18 @@ pub const Checker = struct {
         }
 
         if (case_literal_types.items.len > 0) {
-            var remaining = discriminant_lit_t;
-            for (case_literal_types.items) |lit_t| {
-                remaining = self.subtractTypeByPredicate(remaining, lit_t) catch remaining;
-            }
-            if (remaining == types.Primitive.never or
-                self.switchLiteralUnionIsCovered(discriminant_lit_t, case_literal_types.items) or
-                self.switchEnumMembersAreCovered(discriminant_t, cases))
-            {
+            if (self.switchLiteralUnionIsCovered(discriminant_lit_t, case_literal_types.items)) {
                 try self.exhaustive_switches.put(self.gpa, node, {});
+            } else {
+                var remaining = discriminant_lit_t;
+                for (case_literal_types.items) |lit_t| {
+                    remaining = self.subtractTypeByPredicate(remaining, lit_t) catch remaining;
+                }
+                if (remaining == types.Primitive.never or
+                    self.switchEnumMembersAreCovered(discriminant_t, cases))
+                {
+                    try self.exhaustive_switches.put(self.gpa, node, {});
+                }
             }
         }
 
@@ -20898,7 +21465,8 @@ pub const Checker = struct {
         try self.checkGrammarArrowFunctionMtsCts(node);
         try self.checkExportedFunctionPrivateNames(node);
         try self.checkExportedTypeParamPrivateNames(node, hir_mod.fnTypeParams(self.hir, node), .function);
-        const had_type_params = hir_mod.fnTypeParams(self.hir, node).len > 0 or self.fnHasJsDocTemplateTags(node);
+        const has_jsdoc_in_file = self.sourceMarkerPosition("/**") != null;
+        const had_type_params = hir_mod.fnTypeParams(self.hir, node).len > 0 or (has_jsdoc_in_file and self.fnHasJsDocTemplateTags(node));
         if (try self.reuseFunctionSignatureForBody(node) == null) {
             _ = try self.checkFnSignatureOnly(node);
         }
@@ -20907,15 +21475,15 @@ pub const Checker = struct {
         const js_constructor = self.virtualSectionIsJsLike(node) and
             !f.flags.is_arrow and !f.flags.is_method and !f.flags.is_constructor and
             !f.flags.is_getter and !f.flags.is_setter and
-            (self.checkJsFunctionHasConstructThisAssignment(node) or self.fnHasJsDocTag(node, "@constructor")) and
+            (self.checkJsFunctionHasConstructThisAssignment(node) or (has_jsdoc_in_file and self.fnHasJsDocTag(node, "@constructor"))) and
             (function_parent == hir_mod.none_node_id or self.hir.kindOf(function_parent) != .object_property or
-                self.fnHasJsDocTag(node, "@constructor"));
+                (has_jsdoc_in_file and self.fnHasJsDocTag(node, "@constructor")));
         if (js_constructor and !self.functionDeclHasExplicitThisParam(node)) {
             const initial_instance = try self.jsConstructorInstanceTypeForFunction(node);
             try self.contextual_function_this_types.put(self.gpa, node, initial_instance);
         }
         try self.seedRepeatedVarsFromPolymorphicThisParameters(node);
-        const jsdoc_declared_return = if (f.return_type == hir_mod.none_node_id)
+        const jsdoc_declared_return = if (has_jsdoc_in_file and f.return_type == hir_mod.none_node_id)
             try self.jsDocDeclaredReturnForFunction(node)
         else
             null;
@@ -20928,8 +21496,10 @@ pub const Checker = struct {
                 }
             }
         }
-        try self.checkJsDocFunctionTypeTag(node);
-        try self.checkJsDocOverloadImplicitAnyReturns(node);
+        if (has_jsdoc_in_file) {
+            try self.checkJsDocFunctionTypeTag(node);
+            try self.checkJsDocOverloadImplicitAnyReturns(node);
+        }
         const contextual_return = if (f.return_type == hir_mod.none_node_id and
             self.fnBodyHasReturnValueSyntax(f.body))
             try self.contextualReturnTypeForFunctionKind(node, f.flags.is_async)
@@ -20974,7 +21544,7 @@ pub const Checker = struct {
 
         const type_params = hir_mod.fnTypeParams(self.hir, node);
         if (type_params.len == 0) {
-            if (self.fnHasJsDocTemplateTags(node)) return null;
+            if (self.sourceMarkerPosition("/**") != null and self.fnHasJsDocTemplateTags(node)) return null;
             return sig;
         }
         const cached_params = self.generic_signature_params.get(sig) orelse return null;
@@ -22280,14 +22850,16 @@ pub const Checker = struct {
             try self.recordNarrow(tid, this_t);
             break;
         };
-        for (fn_params) |p| {
-            if (self.hir.kindOf(p) != .parameter) continue;
-            const pp = hir_mod.parameterOf(self.hir, p);
-            if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
-            const id = hir_mod.identifierOf(self.hir, pp.name);
-            if (this_name_id != null and id.name == this_name_id.?) continue;
-            if (try self.jsDocParamTypeForFunctionParam(node, self.string_interner.get(id.name))) |param_t| {
-                try self.recordNarrow(id.name, param_t);
+        if (self.sourceMarkerPosition("/**") != null) {
+            for (fn_params) |p| {
+                if (self.hir.kindOf(p) != .parameter) continue;
+                const pp = hir_mod.parameterOf(self.hir, p);
+                if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
+                const id = hir_mod.identifierOf(self.hir, pp.name);
+                if (this_name_id != null and id.name == this_name_id.?) continue;
+                if (try self.jsDocParamTypeForFunctionParam(node, self.string_interner.get(id.name))) |param_t| {
+                    try self.recordNarrow(id.name, param_t);
+                }
             }
         }
         for (fn_params) |p| {
@@ -22403,8 +22975,10 @@ pub const Checker = struct {
             } else blk: {
                 const jsdoc_return_for_body: ?JsDocDeclaredReturn = if (cached_jsdoc_return) |jsdoc_return|
                     jsdoc_return
+                else if (self.sourceMarkerPosition("/**") != null)
+                    try self.jsDocDeclaredReturnForFunction(node)
                 else
-                    try self.jsDocDeclaredReturnForFunction(node);
+                    null;
                 if (jsdoc_return_for_body) |jsdoc_return| {
                     if (jsdoc_return.origin == .contextual_type_owner and
                         self.hir.kindOf(f.body) == .block_stmt)
@@ -26084,6 +26658,10 @@ pub const Checker = struct {
 
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
+        if (!has_sections and self.root_ext_module_cached and self.hir_index_root == root) {
+            if (self.root_ext_module_marker_count > 0) return true;
+            return self.has_parse_diagnostics and self.sourceTextRangeIsModule(text, start, end);
+        }
         for (hir_mod.blockStmts(self.hir, root)) |stmt| {
             if (has_sections and self.virtualSectionStartForNode(stmt) != start) continue;
             if (self.topLevelStatementMarksExternalModule(stmt)) return true;
@@ -28265,7 +28843,11 @@ pub const Checker = struct {
         const class_name = self.declarationName(class_node) orelse return;
         const root = self.rootBlockFor(class_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        const iface_candidates: []const NodeId = if (self.hir_index_root == root)
+            (if (self.root_iface_decls.get(class_name)) |list| list.items else return)
+        else
+            hir_mod.blockStmts(self.hir, root);
+        for (iface_candidates) |raw| {
             const decl = self.unwrapExportDecl(raw);
             if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .interface_decl) continue;
             const it = hir_mod.interfaceOf(self.hir, decl);
@@ -28303,6 +28885,10 @@ pub const Checker = struct {
         const iface_name = hir_mod.identifierOf(self.hir, it.name).name;
         const root = self.rootBlockFor(interface_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
+        if (self.hir_index_root == root) {
+            const decl = self.root_class_by_name.get(iface_name) orelse return false;
+            return decl != interface_node;
+        }
         for (hir_mod.blockStmts(self.hir, root)) |raw| {
             const decl = self.unwrapExportDecl(raw);
             if (decl == hir_mod.none_node_id or decl == interface_node) continue;
@@ -31342,9 +31928,10 @@ pub const Checker = struct {
     }
 
     fn objectBindingElementComputedKeyNode(self: *Checker, elem_node: NodeId) ?NodeId {
+        if (self.hir_index_root != hir_mod.none_node_id and !self.perf_caches.hir_has_computed_binding_key) return null;
         const pattern = self.hir.parentOf(elem_node);
         if (pattern != hir_mod.none_node_id and self.hir.kindOf(pattern) == .object_pattern) {
-            if (self.objectBindingElementComputedKeyNodeInPattern(pattern, elem_node)) |key| return key;
+            return self.objectBindingElementComputedKeyNodeInPattern(pattern, elem_node);
         }
         var candidate: NodeId = 0;
         while (candidate < self.hir.nodeCount()) : (candidate += 1) {
@@ -32273,7 +32860,7 @@ pub const Checker = struct {
     fn moduleNamespaceTypeForLocalImport(self: *Checker, name: hir_mod.StringId, anchor: NodeId) CheckError!?TypeId {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             const binding = if (imp.namespace_binding != hir_mod.none_node_id)
@@ -32762,6 +33349,7 @@ pub const Checker = struct {
         initial_base_t: TypeId,
     ) CheckError!?TypeId {
         if (!self.sourceHasCheckJsDirective() or
+            self.sourceMarkerPosition("defineProperty") == null or
             !self.identifierNamesUntypedObjectLiteralBindingInScope(object_name, anchor)) return null;
         const declaration = self.findLocalValueDeclBeforeExpression(anchor, object_name) orelse return null;
         var base_t = initial_base_t;
@@ -32810,7 +33398,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(target);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(target);
-        for (hir_mod.blockStmts(self.hir, root)) |statement| {
+        for (self.rootImportDeclsFor(root)) |statement| {
             if (self.virtualSectionStartForNode(statement) != section or
                 self.hir.kindOf(statement) != .import_decl) continue;
             const import = hir_mod.importOf(self.hir, statement);
@@ -40028,12 +40616,15 @@ pub const Checker = struct {
         // Surface JS-file TS-only signature syntax. Type parameter
         // lists are syntax errors even without `@checkJs`; annotations
         // stay gated to checked JS below.
+        const has_jsdoc_in_file = self.sourceMarkerPosition("/**") != null;
         try self.checkJsOnlySignatureAnnotations(node);
-        try self.checkJsDocThisTagOnArrowFunction(node);
-        try self.checkUnmatchedJsDocParameters(node);
-        try self.checkJsDocTemplateBracketedName(node);
+        if (has_jsdoc_in_file) {
+            try self.checkJsDocThisTagOnArrowFunction(node);
+            try self.checkUnmatchedJsDocParameters(node);
+            try self.checkJsDocTemplateBracketedName(node);
+        }
         const type_params = hir_mod.fnTypeParams(self.hir, node);
-        const has_jsdoc_templates = self.fnHasJsDocTemplateTags(node);
+        const has_jsdoc_templates = has_jsdoc_in_file and self.fnHasJsDocTemplateTags(node);
         try self.checkTypeParameterDeclList(type_params);
         try self.checkFunctionSignatureLocalTypeVisibility(node, type_params);
         if (type_params.len > 0 or has_jsdoc_templates) try self.pushNarrowScope();
@@ -40075,7 +40666,7 @@ pub const Checker = struct {
             try self.recordNarrow(tpp.name, tp_id);
             try captured_tp_ids.append(self.gpa, tp_id);
         }
-        try self.recordJsDocTemplateTypeParams(node, &captured_tp_ids);
+        if (has_jsdoc_templates) try self.recordJsDocTemplateTypeParams(node, &captured_tp_ids);
 
         var param_types: std.ArrayListUnmanaged(TypeId) = .empty;
         defer param_types.deinit(self.gpa);
@@ -40088,18 +40679,18 @@ pub const Checker = struct {
         var param_nullish_array_defaults: std.ArrayListUnmanaged(bool) = .empty;
         defer param_nullish_array_defaults.deinit(self.gpa);
         const params = hir_mod.fnParams(self.hir, node);
-        const malformed_closure_jsdoc_type = self.functionOrOwnerHasMalformedClosureJsDocTypeTag(node);
-        const invalid_jsdoc_template_type = self.functionOrOwnerHasInvalidJsDocTemplateTypeCombination(node);
-        const jsdoc_context_sig = if (malformed_closure_jsdoc_type or invalid_jsdoc_template_type)
+        const malformed_closure_jsdoc_type = has_jsdoc_in_file and self.functionOrOwnerHasMalformedClosureJsDocTypeTag(node);
+        const invalid_jsdoc_template_type = has_jsdoc_in_file and self.functionOrOwnerHasInvalidJsDocTemplateTypeCombination(node);
+        const jsdoc_context_sig = if (!has_jsdoc_in_file or malformed_closure_jsdoc_type or invalid_jsdoc_template_type)
             null
         else
             try self.jsDocContextualSignatureForFunction(node);
-        const has_jsdoc_type_tag = try self.jsDocFunctionHasTypeTag(node);
+        const has_jsdoc_type_tag = if (has_jsdoc_in_file) try self.jsDocFunctionHasTypeTag(node) else false;
         var has_rest_param = false;
         var explicit_this_t: TypeId = types.Primitive.none;
         var value_param_index: u16 = 0;
         var previous_jsdoc_optional_param = false;
-        if (params.len == 0 and self.sourceHasCheckJsDirective()) try self.applyArgumentsJsDocParamTags(node);
+        if (has_jsdoc_in_file and params.len == 0 and self.sourceHasCheckJsDirective()) try self.applyArgumentsJsDocParamTags(node);
         // Pre-scan: if this is an accessor (`get`/`set`) and any
         // parameter is a `this:` param (which is invalid ÃÂ¢ÃÂÃÂ TS2784
         // already fires), upstream tsc also suppresses TS7006 for any
@@ -40172,7 +40763,7 @@ pub const Checker = struct {
             }
             // checkJs controls diagnostics in JS owners, not whether their
             // JSDoc parameter types constrain TypeScript importers.
-            const jsdoc_param_info: ?JsDocParamInfo = if (!has_anno and !is_this_param and
+            const jsdoc_param_info: ?JsDocParamInfo = if (has_jsdoc_in_file and !has_anno and !is_this_param and
                 (self.sourceHasCheckJsDirective() or self.virtualSectionIsJsLike(node)))
                 if (pp.name != hir_mod.none_node_id and self.hir.kindOf(pp.name) == .identifier)
                     try self.jsDocParamInfoForFunctionParam(
@@ -41083,13 +41674,25 @@ pub const Checker = struct {
                     return;
                 }
                 if (self.typeParamNameMatches(r.name, type_params)) return;
+                const raw = self.string_interner.get(r.name);
+                if (r.args_len == 0 and isPrimitiveTypeNameText(raw)) return;
+                if (!self.sourceHasVirtualFilenameSections()) {
+                    if (r.args_len != 0) {
+                        if (self.generic_aliases.contains(r.name)) return;
+                    } else if (self.type_names.contains(r.name) or self.generic_aliases.contains(r.name)) {
+                        return;
+                    }
+                }
                 if (self.nameHasEnclosingTypeParameter(r.name, type_node)) return;
                 if (try self.resolveUnqualifiedImportEqualsTypeRef(type_node, r.name)) |_| return;
-                if (try self.importedTypeRefForLocal(r.name, type_node)) |_| return;
+                if (self.nameMayBeRootImportLocal(r.name)) {
+                    if (try self.importedTypeRefForLocal(r.name, type_node)) |_| return;
+                }
                 if (try self.umdGlobalTypeForName(r.name, type_node)) |_| return;
-                if (try self.importedReferenceLibTypeForLocal(r.name, type_node)) |_| return;
-                if (try self.programExportedClassInstanceTypeForImportedName(r.name, type_node)) |_| return;
-                const raw = self.string_interner.get(r.name);
+                if (self.nameMayBeRootImportLocal(r.name)) {
+                    if (try self.importedReferenceLibTypeForLocal(r.name, type_node)) |_| return;
+                    if (try self.programExportedClassInstanceTypeForImportedName(r.name, type_node)) |_| return;
+                }
                 if (std.mem.eql(u8, raw, "super")) {
                     try self.reportCannotFindNamePlainOnce(type_node, r.name);
                     return;
@@ -41847,7 +42450,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -44842,6 +45445,20 @@ pub const Checker = struct {
         instance_field_initializers: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId) = .empty,
         static_field_initializers: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId) = .empty,
 
+        noinline fn clearRetainingCapacity(self: *ClassCheckTemporaries, gpa: std.mem.Allocator) void {
+            inline for (comptime std.meta.fieldNames(ClassCheckTemporaries)) |name| {
+                if (comptime std.mem.eql(u8, name, "method_seen") or std.mem.eql(u8, name, "static_method_seen")) {
+                    var entries = @field(self, name).iterator();
+                    while (entries.next()) |entry| {
+                        entry.value_ptr.prior_nodes.deinit(gpa);
+                        entry.value_ptr.prior_abstractness.deinit(gpa);
+                        entry.value_ptr.prior_visibilities.deinit(gpa);
+                    }
+                }
+                @field(self, name).clearRetainingCapacity();
+            }
+        }
+
         noinline fn deinit(self: *ClassCheckTemporaries, gpa: std.mem.Allocator) void {
             // Preserve reverse declaration order, including nested overload
             // lists. Published maps are reset to empty by their transfer sites.
@@ -44860,22 +45477,68 @@ pub const Checker = struct {
         }
     };
 
+    const JsDocGenericTypedefMemo1Key = struct {
+        name: hir_mod.StringId,
+        arg0: TypeId,
+    };
+
+    const PerfCaches = struct {
+        class_temps_pool: std.ArrayListUnmanaged(ClassCheckTemporaries) = .empty,
+        canonical_memo_arg_cache: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
+        canonical_anon_object_by_hash: std.AutoHashMapUnmanaged(u128, TypeId) = .empty,
+        jsdoc_inline_type_cache: std.StringHashMapUnmanaged(TypeId) = .empty,
+        iface_body_uses_receiver: std.AutoHashMapUnmanaged(TypeId, bool) = .empty,
+        iface_extends_no_index_sig: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+        no_polymorphic_this_types: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+        jsdoc_generic_typedef_memo_1: std.AutoHashMapUnmanaged(JsDocGenericTypedefMemo1Key, TypeId) = .empty,
+        any_interface_added_index_sig: bool = false,
+        hir_has_computed_binding_key: bool = false,
+        source_has_exports: ?bool = null,
+        defer_object_literal_this_method_node: NodeId = hir_mod.none_node_id,
+
+        fn deinit(self: *PerfCaches, gpa: std.mem.Allocator) void {
+            for (self.class_temps_pool.items) |*ct| ct.deinit(gpa);
+            self.class_temps_pool.deinit(gpa);
+            self.canonical_memo_arg_cache.deinit(gpa);
+            self.canonical_anon_object_by_hash.deinit(gpa);
+            var jit = self.jsdoc_inline_type_cache.keyIterator();
+            while (jit.next()) |k| gpa.free(k.*);
+            self.jsdoc_inline_type_cache.deinit(gpa);
+            self.iface_body_uses_receiver.deinit(gpa);
+            self.iface_extends_no_index_sig.deinit(gpa);
+            self.no_polymorphic_this_types.deinit(gpa);
+            self.jsdoc_generic_typedef_memo_1.deinit(gpa);
+        }
+    };
+
+    fn sourceHasExportsKeyword(self: *Checker) bool {
+        if (self.perf_caches.source_has_exports) |cached| return cached;
+        const src = self.source orelse return true;
+        const result = std.mem.indexOf(u8, src, "exports") != null;
+        self.perf_caches.source_has_exports = result;
+        return result;
+    }
+
     fn checkClassDecl(self: *Checker, node: NodeId) CheckError!void {
         if (self.checked_class_decls.contains(node)) return;
+        const t_cp1 = perf_prof.nowNs();
         try self.checked_class_decls.put(self.gpa, node, {});
         defer _ = self.checked_class_decls.remove(node);
 
         const c = hir_mod.classOf(self.hir, node);
         const class_privacy_key = try self.classPrivacyKey(node);
         const members = hir_mod.classMembers(self.hir, node);
+        const has_jsdoc_in_file = self.sourceMarkerPosition("/**") != null;
         try self.checkClassMemberDecoratorDiagnostics(members);
         try self.detectClassMemberDuplicates(members);
         try self.checkAccessorPairAccessibility(members);
         try self.checkClassNamedObjectInLegacyModule(node);
         try self.checkHeritagePrivateNames(node, self.declarationName(node), true);
         try self.checkExportedClassMemberPrivateNames(node);
-        try self.checkJsDocTemplateBracketedName(node);
-        try self.checkJsDocReadonlyConstructors(node, members);
+        if (has_jsdoc_in_file) {
+            try self.checkJsDocTemplateBracketedName(node);
+            try self.checkJsDocReadonlyConstructors(node, members);
+        }
         const type_params = self.hir.childSlice(c.type_params_start, c.type_params_len);
         try self.checkExportedTypeParamPrivateNames(node, type_params, .class);
         try self.checkJsOnlyTypeParameters(node, type_params);
@@ -44903,7 +45566,7 @@ pub const Checker = struct {
         var class_param_ids: std.ArrayListUnmanaged(TypeId) = .empty;
         var class_param_ids_moved = false;
         defer if (!class_param_ids_moved) class_param_ids.deinit(self.gpa);
-        const class_jsdoc_template_scope = self.sourceHasCheckJsDirective() and
+        const class_jsdoc_template_scope = has_jsdoc_in_file and self.sourceHasCheckJsDirective() and
             type_params.len == 0 and self.fnHasJsDocTemplateTags(node);
         if (class_jsdoc_template_scope) try self.pushNarrowScope();
         defer if (class_jsdoc_template_scope) self.popNarrowScope();
@@ -45024,8 +45687,15 @@ pub const Checker = struct {
         else
             null;
         const override_base_class_name = self.overrideBaseClassDiagnosticNameFromExtends(c.extends);
-        var temporaries: ClassCheckTemporaries = .{};
-        defer temporaries.deinit(self.gpa);
+        var temporaries: ClassCheckTemporaries = self.perf_caches.class_temps_pool.pop() orelse .{};
+        defer {
+            if (self.perf_caches.class_temps_pool.items.len < 4) {
+                temporaries.clearRetainingCapacity(self.gpa);
+                self.perf_caches.class_temps_pool.append(self.gpa, temporaries) catch temporaries.deinit(self.gpa);
+            } else {
+                temporaries.deinit(self.gpa);
+            }
+        }
         var ctor_sig: TypeId = types.Primitive.none;
         var has_explicit_ctor = false;
         var ctor_visibility: ConstructorVisibility = .public_;
@@ -47023,6 +47693,7 @@ pub const Checker = struct {
                 else => {},
             }
         }
+        const t_cp1_fin = perf_prof.nowNs();
         try self.checkUnusedPrivateClassMembers(node, &temporaries.unused_private_member_candidates);
         try self.checkClassMethodMissingImplementations(node, &temporaries.method_seen);
         try self.checkClassMethodMissingImplementations(node, &temporaries.static_method_seen);
@@ -47654,14 +48325,18 @@ pub const Checker = struct {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_static_private_members.put(self.gpa, cid.name, temporaries.static_private_names);
-            temporaries.static_private_names = .empty;
+            if (temporaries.static_private_names.count() > 0) {
+                try self.class_static_private_members.put(self.gpa, cid.name, temporaries.static_private_names);
+                temporaries.static_private_names = .empty;
+            }
             if (self.class_static_protected_members.fetchRemove(cid.name)) |old| {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_static_protected_members.put(self.gpa, cid.name, temporaries.static_protected_names);
-            temporaries.static_protected_names = .empty;
+            if (temporaries.static_protected_names.count() > 0) {
+                try self.class_static_protected_members.put(self.gpa, cid.name, temporaries.static_protected_names);
+                temporaries.static_protected_names = .empty;
+            }
             if (self.class_instance_member_names.fetchRemove(cid.name)) |old| {
                 var owned = old.value;
                 owned.deinit(self.gpa);
@@ -47672,8 +48347,10 @@ pub const Checker = struct {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_static_member_names.put(self.gpa, cid.name, temporaries.static_member_names_local);
-            temporaries.static_member_names_local = .empty;
+            if (temporaries.static_member_names_local.count() > 0) {
+                try self.class_static_member_names.put(self.gpa, cid.name, temporaries.static_member_names_local);
+                temporaries.static_member_names_local = .empty;
+            }
             // Register abstract-member set for this class so subclass
             // checks can consult it. Replace any prior entry. We also
             // fold in each unimplemented abstract member inherited
@@ -47753,20 +48430,26 @@ pub const Checker = struct {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_accessor_members.put(self.gpa, cid.name, temporaries.accessor_names);
-            temporaries.accessor_names = .empty;
+            if (temporaries.accessor_names.count() > 0) {
+                try self.class_accessor_members.put(self.gpa, cid.name, temporaries.accessor_names);
+                temporaries.accessor_names = .empty;
+            }
             if (self.class_getter_members.fetchRemove(cid.name)) |old| {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_getter_members.put(self.gpa, cid.name, temporaries.getter_names);
-            temporaries.getter_names = .empty;
+            if (temporaries.getter_names.count() > 0) {
+                try self.class_getter_members.put(self.gpa, cid.name, temporaries.getter_names);
+                temporaries.getter_names = .empty;
+            }
             if (self.class_static_getter_members.fetchRemove(cid.name)) |old| {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_static_getter_members.put(self.gpa, cid.name, temporaries.static_getter_names);
-            temporaries.static_getter_names = .empty;
+            if (temporaries.static_getter_names.count() > 0) {
+                try self.class_static_getter_members.put(self.gpa, cid.name, temporaries.static_getter_names);
+                temporaries.static_getter_names = .empty;
+            }
             if (self.class_method_members.fetchRemove(cid.name)) |old| {
                 var owned = old.value;
                 owned.deinit(self.gpa);
@@ -47777,26 +48460,34 @@ pub const Checker = struct {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_private_method_members.put(self.gpa, cid.name, temporaries.private_method_names);
-            temporaries.private_method_names = .empty;
+            if (temporaries.private_method_names.count() > 0) {
+                try self.class_private_method_members.put(self.gpa, cid.name, temporaries.private_method_names);
+                temporaries.private_method_names = .empty;
+            }
             if (self.class_static_private_method_members.fetchRemove(cid.name)) |old| {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_static_private_method_members.put(self.gpa, cid.name, temporaries.static_private_method_names);
-            temporaries.static_private_method_names = .empty;
+            if (temporaries.static_private_method_names.count() > 0) {
+                try self.class_static_private_method_members.put(self.gpa, cid.name, temporaries.static_private_method_names);
+                temporaries.static_private_method_names = .empty;
+            }
             if (self.class_private_set_only_accessors.fetchRemove(cid.name)) |old| {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_private_set_only_accessors.put(self.gpa, cid.name, temporaries.private_set_only_accessor_names);
-            temporaries.private_set_only_accessor_names = .empty;
+            if (temporaries.private_set_only_accessor_names.count() > 0) {
+                try self.class_private_set_only_accessors.put(self.gpa, cid.name, temporaries.private_set_only_accessor_names);
+                temporaries.private_set_only_accessor_names = .empty;
+            }
             if (self.class_static_private_set_only_accessors.fetchRemove(cid.name)) |old| {
                 var owned = old.value;
                 owned.deinit(self.gpa);
             }
-            try self.class_static_private_set_only_accessors.put(self.gpa, cid.name, temporaries.static_private_set_only_accessor_names);
-            temporaries.static_private_set_only_accessor_names = .empty;
+            if (temporaries.static_private_set_only_accessor_names.count() > 0) {
+                try self.class_static_private_set_only_accessors.put(self.gpa, cid.name, temporaries.static_private_set_only_accessor_names);
+                temporaries.static_private_set_only_accessor_names = .empty;
+            }
             if (c.extends != hir_mod.none_node_id) {
                 if (self.classExtendsName(c.extends)) |ext_name| {
                     if (self.class_instance_types.contains(ext_name)) {
@@ -48035,6 +48726,10 @@ pub const Checker = struct {
         try self.registerConstBoundClassExpression(node, instance_t, static_t);
 
         // Pass 2: re-run each method through `checkFnDecl` (which
+        perf_prof.addElapsed(&perf_prof.chk_cp1_fin_ns, t_cp1_fin);
+        perf_prof.addElapsed(&perf_prof.chk_class_p1_ns, t_cp1);
+        const t_cp2 = perf_prof.nowNs();
+        defer perf_prof.addElapsed(&perf_prof.chk_class_p2_ns, t_cp2);
         // re-derives the signature idempotently and walks the body)
         // with `this` bound to the instance type and `super` bound
         // to the parent class's instance type (when this class
@@ -48043,12 +48738,14 @@ pub const Checker = struct {
         // matching object type's member table.
         const this_id = self.string_interner.intern("this") catch return error.OutOfMemory;
         const super_id = self.string_interner.intern("super") catch return error.OutOfMemory;
-        const super_t = if (c.extends != hir_mod.none_node_id)
+        const super_t = if (parent_instance_t != null)
+            parent_instance_t
+        else if (c.extends != hir_mod.none_node_id)
             self.classExtendsInstanceType(c.extends) catch null
         else
             null;
         const static_super_t = if (c.extends != hir_mod.none_node_id and self.hir.kindOf(c.extends) != .literal_null)
-            (self.classExtendsStaticType(c.extends) catch null) orelse types.Primitive.any
+            (parent_static_t orelse (self.classExtendsStaticType(c.extends) catch null) orelse types.Primitive.any)
         else
             null;
         const instance_this_t = try self.classThisTypeForNode(node, instance_t);
@@ -48096,15 +48793,11 @@ pub const Checker = struct {
                     }
                 }
                 try self.checkFnDecl(m);
-                if (c.extends != hir_mod.none_node_id and fn_p.flags.is_constructor and
+                const derived_ctor_non_null = c.extends != hir_mod.none_node_id and fn_p.flags.is_constructor and
                     fn_p.body != hir_mod.none_node_id and
-                    !self.expressionContainsSuperCall(fn_p.body) and
-                    // `class D extends null { constructor(){} }` is
-                    // valid: extends-null is a no-super-required
-                    // derived class form. Mirrors
-                    // `superCallBeforeThisAccessing5`.
-                    self.hir.kindOf(c.extends) != .literal_null)
-                {
+                    self.hir.kindOf(c.extends) != .literal_null;
+                const ctor_has_super_call = if (derived_ctor_non_null) self.expressionContainsSuperCall(fn_p.body) else false;
+                if (derived_ctor_non_null and !ctor_has_super_call) {
                     try self.report(m, TsCodes.derived_constructor_missing_super, "Constructors for derived classes must contain a 'super' call.");
                 }
                 // TS17009 ÃÂ¢ÃÂÃÂ `this` accessed before super in a derived
@@ -48115,11 +48808,7 @@ pub const Checker = struct {
                 // `classDeclarationExtendsNull`, which suppresses the
                 // pre-super flow check entirely ÃÂ¢ÃÂÃÂ fixture
                 // `superCallBeforeThisAccessing4`).
-                if (c.extends != hir_mod.none_node_id and fn_p.flags.is_constructor and
-                    fn_p.body != hir_mod.none_node_id and
-                    self.hir.kindOf(c.extends) != .literal_null and
-                    self.expressionContainsSuperCall(fn_p.body))
-                {
+                if (derived_ctor_non_null and ctor_has_super_call) {
                     var found_super = false;
                     const bad_this = self.findThisBeforeSuperInCtor(fn_p.body, &found_super);
                     if (bad_this != hir_mod.none_node_id) {
@@ -48171,10 +48860,28 @@ pub const Checker = struct {
             else => {},
         };
 
+        var has_refinable_method = false;
+        for (members) |m| {
+            const k = self.hir.kindOf(m);
+            if (k == .object_property) {
+                const op = hir_mod.objectPropertyOf(self.hir, m);
+                if (op.is_method and op.value != hir_mod.none_node_id) {
+                    has_refinable_method = true;
+                    break;
+                }
+            } else if (k == .fn_decl or k == .fn_expr or k == .arrow_fn) {
+                const fn_p = hir_mod.fnDeclOf(self.hir, m);
+                if (fn_p.body != hir_mod.none_node_id and fn_p.return_type == hir_mod.none_node_id and !fn_p.flags.is_constructor) {
+                    has_refinable_method = true;
+                    break;
+                }
+            }
+        }
         var refined_members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
         defer refined_members.deinit(self.gpa);
         var changed = false;
-        for (temporaries.instance_members.items) |im| {
+        if (has_refinable_method) {
+            for (temporaries.instance_members.items) |im| {
             var next = im;
             if (im.is_method) {
                 for (members) |m| {
@@ -48205,6 +48912,7 @@ pub const Checker = struct {
                 }
             }
             try refined_members.append(self.gpa, next);
+            }
         }
         // Mirror the instance-method refinement for STATIC methods.
         // Pass 1 derives a static method's signature with `this` bound
@@ -48214,7 +48922,8 @@ pub const Checker = struct {
         // surface. Re-read the pass-2 type (derived with `this` =
         // `static_t`) for body-inferred static methods. Mirrors
         // `typeOfThisInStaticMembers`.
-        for (temporaries.static_members.items) |*sm| {
+        if (has_refinable_method) {
+            for (temporaries.static_members.items) |*sm| {
             if (!sm.is_method) continue;
             for (members) |m| {
                 const k = self.hir.kindOf(m);
@@ -48242,6 +48951,7 @@ pub const Checker = struct {
                     changed = true;
                 }
                 break;
+            }
             }
         }
         if (changed) {
@@ -48346,7 +49056,7 @@ pub const Checker = struct {
             try self.checkExtendedMemberOverrides(node, c.extends, self.interner.objectMembers(instance_t), &own_names, instance_this_t, true);
         }
 
-        if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+        if (has_jsdoc_in_file and c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
             const cid = hir_mod.identifierOf(self.hir, c.name);
             try self.checkJsDocClassImplements(node, instance_t, cid.name);
         }
@@ -48661,6 +49371,7 @@ pub const Checker = struct {
         candidates: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
         names: *std.AutoHashMapUnmanaged(hir_mod.StringId, void),
     ) CheckError!void {
+        if (candidates.count() == 0) return;
         const f = hir_mod.fnDeclOf(self.hir, ctor_node);
         if (f.body == hir_mod.none_node_id) return;
         var it = candidates.iterator();
@@ -48948,6 +49659,7 @@ pub const Checker = struct {
         ctor_node: NodeId,
         candidates: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
     ) CheckError!void {
+        if (candidates.count() == 0) return;
         const f = hir_mod.fnDeclOf(self.hir, ctor_node);
         if (f.body == hir_mod.none_node_id) return;
         var assigned: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
@@ -49781,7 +50493,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(callee);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(callee);
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             if (self.virtualSectionStartForNode(raw) != section) continue;
             const ns_node = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(ns_node) != .namespace_decl) continue;
@@ -49825,7 +50537,7 @@ pub const Checker = struct {
         {
             return null;
         }
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const ns_node = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(ns_node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, ns_node);
@@ -49903,7 +50615,7 @@ pub const Checker = struct {
         var contributions: std.ArrayListUnmanaged(TypeId) = .empty;
         defer contributions.deinit(self.gpa);
 
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const ns_node = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(ns_node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, ns_node);
@@ -49947,7 +50659,7 @@ pub const Checker = struct {
             return null;
         }
         var found: NodeId = hir_mod.none_node_id;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const ns_node = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(ns_node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, ns_node);
@@ -50269,15 +50981,17 @@ pub const Checker = struct {
         src: []const u8,
         out: *std.ArrayListUnmanaged(JsDocGlobalDeclEntry),
     ) CheckError!void {
+        if (std.mem.indexOf(u8, src, "@typedef") == null) return;
         var search_start: usize = 0;
         while (std.mem.indexOfPos(u8, src, search_start, "/**")) |comment_start| {
             const body_start = comment_start + 3;
             const end = std.mem.indexOfPos(u8, src, body_start, "*/") orelse return;
             search_start = end + 2;
+            const body = src[body_start..end];
+            if (std.mem.indexOf(u8, body, "@typedef") == null) continue;
             if (self.sourceFunctionContainingPos(comment_start) != null) continue;
             const section = self.virtualSectionStartForPos(comment_start);
             if (!self.virtualSectionStartIsJsLike(section)) continue;
-            const body = src[body_start..end];
             const tags = ts_parser.jsdoc.parse(self.gpa, body) catch continue;
             defer self.gpa.free(tags);
             for (tags) |tag| {
@@ -51888,6 +52602,13 @@ pub const Checker = struct {
     }
 
     fn classParentNameFromSyntax(self: *Checker, class_name: hir_mod.StringId) ?hir_mod.StringId {
+        if (self.hir_index_root != hir_mod.none_node_id) {
+            const list = self.hir_class_decls.get(class_name) orelse return null;
+            if (list.items.len == 0) return null;
+            const c = hir_mod.classOf(self.hir, list.items[0]);
+            if (c.extends == hir_mod.none_node_id) return null;
+            return self.classExtendsName(c.extends);
+        }
         var node: NodeId = 0;
         while (node < self.hir.nodeCount()) : (node += 1) {
             const kind = self.hir.kindOf(node);
@@ -51907,63 +52628,70 @@ pub const Checker = struct {
         prop_name: hir_mod.StringId,
         is_static: bool,
     ) ?types.MemberVisibility {
-        var node: NodeId = 0;
-        while (node < self.hir.nodeCount()) : (node += 1) {
-            const kind = self.hir.kindOf(node);
-            if (kind != .class_decl and kind != .class_expr) continue;
-            const c = hir_mod.classOf(self.hir, node);
-            if (c.name == hir_mod.none_node_id or self.hir.kindOf(c.name) != .identifier) continue;
-            if (hir_mod.identifierOf(self.hir, c.name).name != class_name) continue;
-            for (hir_mod.classMembers(self.hir, node)) |member| {
-                const member_info: ?struct { name: hir_mod.StringId, is_static: bool, visibility: types.MemberVisibility } = switch (self.hir.kindOf(member)) {
-                    .fn_decl, .fn_expr => blk: {
-                        const f = hir_mod.fnDeclOf(self.hir, member);
-                        if (f.flags.is_constructor and !is_static) {
-                            for (hir_mod.fnParams(self.hir, member)) |param_node| {
-                                if (self.hir.kindOf(param_node) != .parameter) continue;
-                                const param = hir_mod.parameterOf(self.hir, param_node);
-                                if (!param.flags.is_parameter_property or
-                                    param.name == hir_mod.none_node_id or
-                                    self.hir.kindOf(param.name) != .identifier)
-                                {
-                                    continue;
-                                }
-                                if (hir_mod.identifierOf(self.hir, param.name).name != prop_name) continue;
-                                return if (param.flags.is_private)
-                                    .private
-                                else if (param.flags.is_protected)
-                                    .protected
-                                else
-                                    .public;
-                            }
-                        }
-                        const name = (self.classMemberNameFromFunctionName(f.name) catch null) orelse continue;
-                        break :blk .{
-                            .name = name,
-                            .is_static = f.flags.is_static,
-                            .visibility = if (f.flags.is_private)
-                                .private
-                            else if (f.flags.is_protected)
-                                .protected
-                            else
-                                .public,
-                        };
-                    },
-                    .object_property => blk: {
-                        const op = hir_mod.objectPropertyOf(self.hir, member);
-                        const name = (self.classMemberNameFromPropertyKey(op.key, op.is_computed) catch null) orelse continue;
-                        break :blk .{
-                            .name = name,
-                            .is_static = op.is_static,
-                            .visibility = @fromBackingInt(@intCast(@backingInt(op.visibility))),
-                        };
-                    },
-                    else => continue,
-                };
-                const info = member_info orelse continue;
-                if (info.name == prop_name and info.is_static == is_static) return info.visibility;
+        const target_node: NodeId = if (self.hir_index_root != hir_mod.none_node_id) blk: {
+            const list = self.hir_class_decls.get(class_name) orelse return null;
+            if (list.items.len == 0) return null;
+            break :blk list.items[0];
+        } else blk: {
+            var node: NodeId = 0;
+            while (node < self.hir.nodeCount()) : (node += 1) {
+                const kind = self.hir.kindOf(node);
+                if (kind != .class_decl and kind != .class_expr) continue;
+                const c = hir_mod.classOf(self.hir, node);
+                if (c.name == hir_mod.none_node_id or self.hir.kindOf(c.name) != .identifier) continue;
+                if (hir_mod.identifierOf(self.hir, c.name).name != class_name) continue;
+                break :blk node;
             }
             return null;
+        };
+        for (hir_mod.classMembers(self.hir, target_node)) |member| {
+            const member_info: ?struct { name: hir_mod.StringId, is_static: bool, visibility: types.MemberVisibility } = switch (self.hir.kindOf(member)) {
+                .fn_decl, .fn_expr => blk: {
+                    const f = hir_mod.fnDeclOf(self.hir, member);
+                    if (f.flags.is_constructor and !is_static) {
+                        for (hir_mod.fnParams(self.hir, member)) |param_node| {
+                            if (self.hir.kindOf(param_node) != .parameter) continue;
+                            const param = hir_mod.parameterOf(self.hir, param_node);
+                            if (!param.flags.is_parameter_property or
+                                param.name == hir_mod.none_node_id or
+                                self.hir.kindOf(param.name) != .identifier)
+                            {
+                                continue;
+                            }
+                            if (hir_mod.identifierOf(self.hir, param.name).name != prop_name) continue;
+                            return if (param.flags.is_private)
+                                .private
+                            else if (param.flags.is_protected)
+                                .protected
+                            else
+                                .public;
+                        }
+                    }
+                    const name = (self.classMemberNameFromFunctionName(f.name) catch null) orelse continue;
+                    break :blk .{
+                        .name = name,
+                        .is_static = f.flags.is_static,
+                        .visibility = if (f.flags.is_private)
+                            .private
+                        else if (f.flags.is_protected)
+                            .protected
+                        else
+                            .public,
+                    };
+                },
+                .object_property => blk: {
+                    const op = hir_mod.objectPropertyOf(self.hir, member);
+                    const name = (self.classMemberNameFromPropertyKey(op.key, op.is_computed) catch null) orelse continue;
+                    break :blk .{
+                        .name = name,
+                        .is_static = op.is_static,
+                        .visibility = @fromBackingInt(@intCast(@backingInt(op.visibility))),
+                    };
+                },
+                else => continue,
+            };
+            const info = member_info orelse continue;
+            if (info.name == prop_name and info.is_static == is_static) return info.visibility;
         }
         return null;
     }
@@ -52431,6 +53159,10 @@ pub const Checker = struct {
     fn findClassDeclByName(self: *Checker, ctx_node: NodeId, name: hir_mod.StringId) NodeId {
         const root = self.rootBlockFor(ctx_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return hir_mod.none_node_id;
+        if (self.hir_index_root == root) {
+            const decl = self.root_class_by_name.get(name) orelse return hir_mod.none_node_id;
+            if (self.hir.kindOf(decl) == .class_decl) return decl;
+        }
         for (hir_mod.blockStmts(self.hir, root)) |stmt| {
             const k = self.hir.kindOf(stmt);
             const decl = if (k == .class_decl) stmt else blk: {
@@ -52780,7 +53512,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const section = if (has_sections) self.virtualSectionStartForNode(object) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -58996,8 +59728,40 @@ pub const Checker = struct {
         // to this mapper. Preserve that identity instead of rebuilding it
         // and eagerly rendering an unchanged argument's structural surface.
         const initial_flags = self.interner.pool.flagsOf(t);
-        if ((initial_flags.is_object_type or initial_flags.is_signature) and
-            try self.substitutionGraphUnchanged(t, subs)) return t;
+        if (initial_flags.is_object_type or initial_flags.is_signature) {
+            var direct_hit = false;
+            if (initial_flags.is_signature) {
+                if (self.generic_signature_params.get(t)) |gtps| {
+                    for (gtps) |gtp| {
+                        if (subs.contains(gtp)) {
+                            direct_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (!direct_hit) {
+                    if (self.interner.signatureReturn(t)) |ret_t| {
+                        if (subs.contains(ret_t)) direct_hit = true;
+                    }
+                }
+                if (!direct_hit) {
+                    for (self.interner.signatureParams(t)) |pt| {
+                        if (subs.contains(pt)) {
+                            direct_hit = true;
+                            break;
+                        }
+                    }
+                }
+            } else if (!initial_flags.is_union and !initial_flags.is_intersection) {
+                for (self.interner.objectMembers(t)) |om| {
+                    if (subs.contains(om.type)) {
+                        direct_hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!direct_hit and try self.substitutionGraphUnchanged(t, subs)) return t;
+        }
         if (visited.contains(t)) return t;
         try visited.put(self.gpa, t, {});
         const flags = self.interner.pool.flagsOf(t);
@@ -64178,7 +64942,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootImportDeclsFor(root)) |raw| {
             if (self.virtualSectionStartForNode(raw) != section or self.hir.kindOf(raw) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, raw);
             for (hir_mod.importNamed(self.hir, raw)) |import_spec_node| {
@@ -64470,7 +65234,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(node);
         const node_start = self.hir.spanOf(node).start;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.spanOf(stmt).start >= node_start) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
@@ -64555,7 +65319,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -66386,7 +67150,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -66604,7 +67368,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -67297,7 +68061,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -67451,7 +68215,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -67529,7 +68293,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -67583,7 +68347,7 @@ pub const Checker = struct {
         const src = self.source orelse return null;
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             if (!self.virtualSectionMatchesSpecifier(src, raw, spec)) continue;
             if (self.hir.kindOf(raw) != .assignment) continue;
             const a = hir_mod.assignmentOf(self.hir, raw);
@@ -67617,7 +68381,7 @@ pub const Checker = struct {
         const src = self.source orelse return null;
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             if (!self.virtualSectionMatchesSpecifier(src, raw, spec) or
                 self.hir.kindOf(raw) != .assignment or
                 self.commonJsExportsAssignmentName(raw) != member_name) continue;
@@ -67655,7 +68419,7 @@ pub const Checker = struct {
         defer self.gpa.free(resolved);
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |statement| {
+        for (self.rootAssignmentStmtsFor(root)) |statement| {
             if (!self.virtualSectionMatchesResolvedModule(statement, resolved, spec) or
                 self.hir.kindOf(statement) != .assignment) continue;
             if (self.commonJsExportsAssignmentName(statement) == member_name) return true;
@@ -67700,7 +68464,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(object);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(object) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |statement| {
+        for (self.rootImportDeclsFor(root)) |statement| {
             if (self.sourceHasVirtualFilenameSections() and
                 self.virtualSectionStartForNode(statement) != section) continue;
             if (self.hir.kindOf(statement) != .import_decl or !self.importDeclIsRequireAssignment(statement)) continue;
@@ -68235,7 +68999,7 @@ pub const Checker = struct {
         const direct_key = try self.commonJsModuleExportsDirectKey();
         const wants_whole_export = key.obj_name == direct_key.obj_name and key.prop_name == direct_key.prop_name;
         var initializer_t: ?TypeId = null;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.hir.spanOf(stmt).start >= anchor_start) continue;
             if (self.hir.kindOf(stmt) != .assignment) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != section) continue;
@@ -68683,7 +69447,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(object_node) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -68703,7 +69467,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(object_node) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -68727,7 +69491,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -68755,7 +69519,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -68949,7 +69713,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -68971,7 +69735,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -69002,7 +69766,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl or self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             if (self.importDeclIsRequireAssignment(stmt) or imp.default_binding == hir_mod.none_node_id or
@@ -69260,7 +70024,7 @@ pub const Checker = struct {
             !std.mem.endsWith(u8, self.importer_path, ".d.cts")) return;
         const src = self.source orelse return;
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             if (imp.is_type_only) continue;
@@ -69361,7 +70125,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |statement| {
+        for (self.rootImportDeclsFor(root)) |statement| {
             if (self.hir.kindOf(statement) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(statement) != section) continue;
             if (self.importDeclBindsLocal(statement, local_name)) return true;
@@ -69374,7 +70138,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -69458,7 +70222,7 @@ pub const Checker = struct {
     ) CheckError!?TypeId {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const ns_node = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(ns_node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, ns_node);
@@ -69874,7 +70638,7 @@ pub const Checker = struct {
     fn importTypeModuleExportAssignmentTargetsTypeOnly(self: *Checker, anchor: NodeId, spec: []const u8) CheckError!bool {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootNamespaceDeclsFor(root)) |stmt| {
             const local = self.unwrapExportDecl(stmt);
             if (local == hir_mod.none_node_id or self.hir.kindOf(local) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, local);
@@ -70561,6 +71325,8 @@ pub const Checker = struct {
         const declared_symbol_idx = symbol_idx;
         // `interface B extends A { ... }` ÃÂ¢ÃÂÃÂ merge each parent's
         // members into the child. Child decls win on name conflict.
+        var extends_type_cache: [8]?TypeId = @splat(null);
+        var extends_all_plain_no_index = extends.len > 0;
         if (extends.len > 0) {
             const iface_name_for_extends: ?hir_mod.StringId = if (it.name != hir_mod.none_node_id and self.hir.kindOf(it.name) == .identifier)
                 hir_mod.identifierOf(self.hir, it.name).name
@@ -70570,8 +71336,28 @@ pub const Checker = struct {
             const own_number_idx = number_idx;
             const own_symbol_idx = symbol_idx;
             try self.mergeInterfaceExtends(extends, iface_name_for_extends, &iface_members, &string_idx, &number_idx, &symbol_idx);
-            for (extends) |extends_node| {
-                const parent_t = self.lowererLowerWithTypeParams(extends_node) catch continue;
+            for (extends, 0..) |extends_node, ext_idx| {
+                const parent_t = self.lowererLowerWithTypeParams(extends_node) catch {
+                    extends_all_plain_no_index = false;
+                    continue;
+                };
+                if (ext_idx < extends_type_cache.len) extends_type_cache[ext_idx] = parent_t;
+                if (extends_all_plain_no_index) {
+                    const is_plain_no_idx = parent_t >= types.Primitive.first_dynamic and
+                        parent_t < self.interner.pool.typeCount() and
+                        blk_pni: {
+                            const pf = self.interner.pool.flagsOf(parent_t);
+                            if (!pf.is_object_type or pf.is_union or pf.is_intersection or
+                                pf.is_type_parameter or pf.is_instantiation or pf.is_mapped or pf.is_conditional)
+                            {
+                                break :blk_pni false;
+                            }
+                            break :blk_pni self.interner.objectStringIndex(parent_t) == types.Primitive.none and
+                                self.interner.objectNumberIndex(parent_t) == types.Primitive.none and
+                                self.interner.objectSymbolIndex(parent_t) == types.Primitive.none;
+                        };
+                    if (!is_plain_no_idx) extends_all_plain_no_index = false;
+                }
                 // Pattern index signatures are inherited like the other
                 // index signatures. A base whose patterns are all mutable has
                 // no readonly-domain entry, so this precedes that lookup.
@@ -70598,6 +71384,11 @@ pub const Checker = struct {
                 if (own_symbol_idx == types.Primitive.none and self.interner.objectSymbolIndex(parent_t) != types.Primitive.none)
                     readonly_domains.symbol = readonly_domains.symbol or parent_domains.symbol;
             }
+        }
+        if (string_idx != types.Primitive.none or number_idx != types.Primitive.none or symbol_idx != types.Primitive.none) {
+            self.perf_caches.any_interface_added_index_sig = true;
+        } else if (extends_all_plain_no_index and !self.perf_caches.any_interface_added_index_sig) {
+            try self.perf_caches.iface_extends_no_index_sig.put(self.gpa, node, {});
         }
         if (validate_declaration) {
             try self.checkIndexSignatureMemberCompatibility(node, iface_members.items, string_idx, number_idx, symbol_idx);
@@ -70633,8 +71424,9 @@ pub const Checker = struct {
         try self.registerIndexParamNames(iface_t, index_names);
         try self.registerPatternIndexSignatures(iface_t, pattern_indexes.items);
         try self.recordMemberPredicatesForReceiver(iface_t, &iface_member_predicates);
-        for (extends) |extends_node| {
-            const parent_t = self.lowererLowerWithTypeParams(extends_node) catch continue;
+        for (extends, 0..) |extends_node, ext_idx| {
+            const parent_t = (if (ext_idx < extends_type_cache.len) extends_type_cache[ext_idx] else null) orelse
+                (self.lowererLowerWithTypeParams(extends_node) catch continue);
             try self.copyMemberPredicatesFromReceiver(iface_t, parent_t);
             // tsc's `getNormalizedType` collapses a single-base,
             // zero-own-member interface to its base inside relation
@@ -70937,27 +71729,70 @@ pub const Checker = struct {
         subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
     ) CheckError!TypeId {
         if (subs.count() == 0) return body;
+        const t_ii = perf_prof.nowNs();
+        perf_prof.add(&perf_prof.chk_inst_iface_cnt, 1);
+        defer perf_prof.addElapsed(&perf_prof.chk_inst_iface_ns, t_ii);
         // A reentrant substitution can return only its cycle-closing
         // reference. That edge is valid inside a body, but is not the
         // completed instance that callers of this memo must receive.
         const body_was_active = self.subst_active.contains(body);
-        var parameters: std.ArrayListUnmanaged(TypeId) = .empty;
-        defer parameters.deinit(self.gpa);
-        var entries = subs.keyIterator();
-        while (entries.next()) |parameter| try parameters.append(self.gpa, parameter.*);
-        std.mem.sort(TypeId, parameters.items, {}, std.sort.asc(TypeId));
-        const key = try self.gpa.alloc(u8, 4 + parameters.items.len * 8);
-        var owned = true;
-        defer if (owned) self.gpa.free(key);
-        std.mem.writeInt(TypeId, key[0..4], body, .little);
-        for (parameters.items, 0..) |parameter, index| {
-            std.mem.writeInt(TypeId, key[4 + index * 8 ..][0..4], parameter, .little);
-            std.mem.writeInt(TypeId, key[8 + index * 8 ..][0..4], subs.get(parameter).?, .little);
+        var stack_key_buf: [36]u8 = undefined;
+        var stack_params: [4]TypeId = undefined;
+        var heap_params: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer heap_params.deinit(self.gpa);
+        var heap_key: ?[]u8 = null;
+        defer if (heap_key) |k| self.gpa.free(k);
+        var params_slice: []const TypeId = undefined;
+        var lookup_key: []const u8 = undefined;
+        const sub_count = subs.count();
+        if (sub_count == 1) {
+            var it = subs.iterator();
+            const entry = it.next().?;
+            stack_params[0] = entry.key_ptr.*;
+            params_slice = stack_params[0..1];
+            const canon_v = self.canonicalMemoArgType(entry.value_ptr.*);
+            std.mem.writeInt(TypeId, stack_key_buf[0..4], body, .little);
+            std.mem.writeInt(TypeId, stack_key_buf[4..8], entry.key_ptr.*, .little);
+            std.mem.writeInt(TypeId, stack_key_buf[8..12], canon_v, .little);
+            lookup_key = stack_key_buf[0..12];
+        } else if (sub_count <= stack_params.len) {
+            var entries = subs.keyIterator();
+            var idx: usize = 0;
+            while (entries.next()) |parameter| {
+                stack_params[idx] = parameter.*;
+                idx += 1;
+            }
+            const ps = stack_params[0..sub_count];
+            std.mem.sort(TypeId, ps, {}, std.sort.asc(TypeId));
+            params_slice = ps;
+            const key_len = 4 + sub_count * 8;
+            std.mem.writeInt(TypeId, stack_key_buf[0..4], body, .little);
+            for (ps, 0..) |parameter, index| {
+                std.mem.writeInt(TypeId, stack_key_buf[4 + index * 8 ..][0..4], parameter, .little);
+                std.mem.writeInt(TypeId, stack_key_buf[8 + index * 8 ..][0..4], self.canonicalMemoArgType(subs.get(parameter).?), .little);
+            }
+            lookup_key = stack_key_buf[0..key_len];
+        } else {
+            var entries = subs.keyIterator();
+            while (entries.next()) |parameter| try heap_params.append(self.gpa, parameter.*);
+            std.mem.sort(TypeId, heap_params.items, {}, std.sort.asc(TypeId));
+            params_slice = heap_params.items;
+            const k = try self.gpa.alloc(u8, 4 + params_slice.len * 8);
+            heap_key = k;
+            std.mem.writeInt(TypeId, k[0..4], body, .little);
+            for (params_slice, 0..) |parameter, index| {
+                std.mem.writeInt(TypeId, k[4 + index * 8 ..][0..4], parameter, .little);
+                std.mem.writeInt(TypeId, k[8 + index * 8 ..][0..4], self.canonicalMemoArgType(subs.get(parameter).?), .little);
+            }
+            lookup_key = k;
         }
-        if (self.interface_instantiation_memo.get(key)) |cached| return cached;
+        if (self.interface_instantiation_memo.get(lookup_key)) |cached| return cached;
         const before = self.instantiation_defer_events;
         const result = if (self.declaration_this_types.get(body)) |receiver_binder| blk: {
             if (subs.contains(receiver_binder)) break :blk try self.substituteTypeWithFreshMemo(body, subs);
+            if (self.perf_caches.iface_body_uses_receiver.get(body)) |uses_receiver| {
+                if (!uses_receiver) break :blk try self.substituteTypeWithFreshMemo(body, subs);
+            }
             // A receiver is a reference to the generic instance, including its
             // authored arguments. Keeping those arguments on the cycle lets a
             // later outer mapper specialize Box<U>.clone() alongside Box<U>.
@@ -70966,11 +71801,18 @@ pub const Checker = struct {
             try receiver_subs.put(self.gpa, receiver_binder, receiver_binder);
             // A declared receiver need not occur in the member graph. Such
             // a type still instantiates every authored argument normally.
-            if (try self.substitutionGraphUnchanged(body, &receiver_subs))
+            if (try self.substitutionGraphUnchanged(body, &receiver_subs)) {
+                if (!body_was_active) {
+                    self.perf_caches.iface_body_uses_receiver.put(self.gpa, body, false) catch {};
+                }
                 break :blk try self.substituteTypeWithFreshMemo(body, subs);
+            }
+            if (!body_was_active) {
+                self.perf_caches.iface_body_uses_receiver.put(self.gpa, body, true) catch {};
+            }
             const definition = try self.interner.reserveGenericDefinition();
             errdefer self.interner.abandonGenericDefinition(definition);
-            const receiver_template = try self.interner.internInstantiation(definition, parameters.items);
+            const receiver_template = try self.interner.internInstantiation(definition, params_slice);
             try self.generic_polymorphic_this_types.put(self.gpa, receiver_template, {});
             receiver_subs.putAssumeCapacity(receiver_binder, receiver_template);
             const template = try self.substituteTypeWithFreshMemo(body, &receiver_subs);
@@ -70984,13 +71826,13 @@ pub const Checker = struct {
             // This fresh template binds the implicit receiver explicitly;
             // its source declaration remains the owner of the original binder.
             _ = self.declaration_this_types.remove(template);
-            self.interner.completeGenericDefinition(definition, parameters.items, template) catch |err| switch (err) {
+            self.interner.completeGenericDefinition(definition, params_slice, template) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidTypeGraph => unreachable,
             };
-            const arguments = try self.gpa.alloc(TypeId, parameters.items.len);
+            const arguments = try self.gpa.alloc(TypeId, params_slice.len);
             defer self.gpa.free(arguments);
-            for (parameters.items, arguments) |parameter, *argument| argument.* = subs.get(parameter).?;
+            for (params_slice, arguments) |parameter, *argument| argument.* = subs.get(parameter).?;
             const receiver = try self.interner.internInstantiation(definition, arguments);
             try self.generic_polymorphic_this_types.put(self.gpa, receiver, {});
             const instance = try self.substituteTypeWithFreshMemo(template, subs);
@@ -70998,10 +71840,23 @@ pub const Checker = struct {
             break :blk instance;
         } else try self.substituteTypeWithFreshMemo(body, subs);
         if (!body_was_active and before == self.instantiation_defer_events and !self.type_instantiation_overflow) {
-            const entry = try self.interface_instantiation_memo.getOrPut(self.gpa, key);
-            if (!entry.found_existing) {
-                entry.value_ptr.* = result;
-                owned = false;
+            if (heap_key) |k| {
+                const entry = try self.interface_instantiation_memo.getOrPut(self.gpa, k);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = result;
+                    heap_key = null;
+                }
+            } else {
+                const owned_key = try self.gpa.dupe(u8, lookup_key);
+                const entry = self.interface_instantiation_memo.getOrPut(self.gpa, owned_key) catch |err| {
+                    self.gpa.free(owned_key);
+                    return err;
+                };
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = result;
+                } else {
+                    self.gpa.free(owned_key);
+                }
             }
         }
         return result;
@@ -72920,7 +73775,12 @@ pub const Checker = struct {
         const class_name = self.unqualifiedTypeRefName(extends_node) orelse return;
         const root = self.rootBlockFor(iface_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        const single_class = if (self.hir_index_root == root)
+            [_]NodeId{self.root_class_by_name.get(class_name) orelse return}
+        else
+            [_]NodeId{hir_mod.none_node_id};
+        const class_stmts: []const NodeId = if (self.hir_index_root == root) &single_class else hir_mod.blockStmts(self.hir, root);
+        for (class_stmts) |stmt| {
             const decl = self.unwrapExportDecl(stmt);
             if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .class_decl) continue;
             const found_name = self.declarationName(decl) orelse continue;
@@ -74310,6 +75170,7 @@ pub const Checker = struct {
         if (self.findTypeAliasDeclInScope(anchor, name)) |decl| return decl;
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        if (self.hir_index_root == root) return self.root_type_alias_by_name.get(name);
         for (hir_mod.blockStmts(self.hir, root)) |raw| {
             const decl = self.unwrapExportDecl(raw);
             if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .type_alias_decl) continue;
@@ -74441,6 +75302,11 @@ pub const Checker = struct {
         if (self.hir.kindOf(decl) != .interface_decl) return null;
         const extends = hir_mod.interfaceExtends(self.hir, decl);
         if (extends.len == 0) return null;
+        if (!self.perf_caches.any_interface_added_index_sig and
+            self.perf_caches.iface_extends_no_index_sig.contains(decl))
+        {
+            return null;
+        }
         const refresh_key = try self.gpa.alloc(u8, @sizeOf(NodeId) + @sizeOf(TypeId) * (params.len + 1));
         var owns_refresh_key = true;
         defer if (owns_refresh_key) self.gpa.free(refresh_key);
@@ -75166,23 +76032,39 @@ pub const Checker = struct {
         ref_node: NodeId,
         name: hir_mod.StringId,
     ) ?TypeId {
+        if (self.hir_index_root != hir_mod.none_node_id and self.hir_object_pattern_call_var_decls.items.len == 0) {
+            return null;
+        }
         const ref_start = self.hir.spanOf(ref_node).start;
         var factory_name: ?hir_mod.StringId = null;
-        var node: NodeId = 0;
-        while (node < self.hir.nodeCount()) : (node += 1) {
-            const kind = self.hir.kindOf(node);
-            if (kind != .var_decl and kind != .let_decl and kind != .const_decl) continue;
-            if (self.hir.spanOf(node).start >= ref_start) continue;
-            const variable = hir_mod.varDeclOf(self.hir, node);
-            if (variable.name == hir_mod.none_node_id or self.hir.kindOf(variable.name) != .object_pattern) continue;
-            if (!self.bindingPatternDeclaresName(variable.name, name)) continue;
-            if (variable.init == hir_mod.none_node_id or self.hir.kindOf(variable.init) != .call_expr) continue;
-            const callee = hir_mod.callOf(self.hir, variable.init).callee;
-            if (callee == hir_mod.none_node_id or self.hir.kindOf(callee) != .identifier) continue;
-            factory_name = hir_mod.identifierOf(self.hir, callee).name;
-            break;
+        if (self.hir_index_root != hir_mod.none_node_id) {
+            for (self.hir_object_pattern_call_var_decls.items) |node| {
+                if (self.hir.spanOf(node).start >= ref_start) continue;
+                const variable = hir_mod.varDeclOf(self.hir, node);
+                if (!self.bindingPatternDeclaresName(variable.name, name)) continue;
+                const callee = hir_mod.callOf(self.hir, variable.init).callee;
+                if (callee == hir_mod.none_node_id or self.hir.kindOf(callee) != .identifier) continue;
+                factory_name = hir_mod.identifierOf(self.hir, callee).name;
+                break;
+            }
+        } else {
+            var node: NodeId = 0;
+            while (node < self.hir.nodeCount()) : (node += 1) {
+                const kind = self.hir.kindOf(node);
+                if (kind != .var_decl and kind != .let_decl and kind != .const_decl) continue;
+                if (self.hir.spanOf(node).start >= ref_start) continue;
+                const variable = hir_mod.varDeclOf(self.hir, node);
+                if (variable.name == hir_mod.none_node_id or self.hir.kindOf(variable.name) != .object_pattern) continue;
+                if (!self.bindingPatternDeclaresName(variable.name, name)) continue;
+                if (variable.init == hir_mod.none_node_id or self.hir.kindOf(variable.init) != .call_expr) continue;
+                const callee = hir_mod.callOf(self.hir, variable.init).callee;
+                if (callee == hir_mod.none_node_id or self.hir.kindOf(callee) != .identifier) continue;
+                factory_name = hir_mod.identifierOf(self.hir, callee).name;
+                break;
+            }
         }
         const origin_name = factory_name orelse return null;
+        var node: NodeId = 0;
         var factory_fn: NodeId = hir_mod.none_node_id;
         node = 0;
         while (node < self.hir.nodeCount()) : (node += 1) {
@@ -75411,7 +76293,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -76076,7 +76958,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (has_sections and self.virtualSectionStartForNode(stmt) != section) continue;
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -76169,7 +77051,7 @@ pub const Checker = struct {
     ) ?NodeId {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const ns_node = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(ns_node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, ns_node);
@@ -78616,6 +79498,12 @@ pub const Checker = struct {
         }
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        if (self.hir_index_root == root) {
+            const decl = self.root_class_by_name.get(name) orelse return null;
+            if (self.nodeHasAncestor(anchor, decl)) return null;
+            try self.preRegisterClassInstanceShape(decl);
+            return self.class_instance_types.get(name);
+        }
         for (hir_mod.blockStmts(self.hir, root)) |raw| {
             const decl = self.unwrapExportDecl(raw);
             if (decl == hir_mod.none_node_id) continue;
@@ -79976,7 +80864,7 @@ pub const Checker = struct {
             .{ source_signature[0..arrow], source_signature[arrow + " => ".len ..] },
         );
         var found_static = false;
-        for (hir_mod.blockStmts(self.hir, root)) |statement| {
+        for (self.rootAssignmentStmtsFor(root)) |statement| {
             if (self.hir.kindOf(statement) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, statement);
             if (assignment.op != null or assignment.value == hir_mod.none_node_id) continue;
@@ -80519,6 +81407,37 @@ pub const Checker = struct {
         return null;
     }
 
+    fn indexPatternSameNameValueBindings(
+        self: *Checker,
+        container: NodeId,
+        decl: NodeId,
+        pattern: NodeId,
+        section: usize,
+    ) void {
+        if (pattern == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(pattern)) {
+            .identifier => {
+                const name = hir_mod.identifierOf(self.hir, pattern).name;
+                const gop = self.visible_same_name_value_decls.getOrPut(self.gpa, .{
+                    .container = container,
+                    .name = name,
+                    .virtual_section_start = section,
+                }) catch return;
+                if (!gop.found_existing) gop.value_ptr.* = decl;
+            },
+            .object_pattern, .array_pattern => {
+                for (hir_mod.patternElements(self.hir, pattern)) |elem| {
+                    if (self.hir.kindOf(elem) == .parameter) {
+                        self.indexPatternSameNameValueBindings(container, decl, hir_mod.parameterOf(self.hir, elem).name, section);
+                    } else {
+                        self.indexPatternSameNameValueBindings(container, decl, elem, section);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
     fn indexVisibleSameNameValueBindings(
         self: *Checker,
         container: NodeId,
@@ -80529,7 +81448,8 @@ pub const Checker = struct {
 
         for (stmts) |raw| {
             const decl = self.unwrapExportDecl(raw);
-            switch (self.hir.kindOf(decl)) {
+            const dk = self.hir.kindOf(decl);
+            switch (dk) {
                 .var_decl,
                 .let_decl,
                 .const_decl,
@@ -80539,8 +81459,18 @@ pub const Checker = struct {
                 => {},
                 else => continue,
             }
-            const decl_name = self.declarationName(decl) orelse continue;
             const section = if (has_virtual_sections) self.virtualSectionStartForNode(decl) else 0;
+            if (dk == .var_decl or dk == .let_decl or dk == .const_decl) {
+                const v = hir_mod.varDeclOf(self.hir, decl);
+                if (v.name != hir_mod.none_node_id) {
+                    const nk = self.hir.kindOf(v.name);
+                    if (nk == .object_pattern or nk == .array_pattern) {
+                        self.indexPatternSameNameValueBindings(container, decl, v.name, section);
+                        continue;
+                    }
+                }
+            }
+            const decl_name = self.declarationName(decl) orelse continue;
             const gop = self.visible_same_name_value_decls.getOrPut(self.gpa, .{
                 .container = container,
                 .name = decl_name,
@@ -82011,22 +82941,101 @@ pub const Checker = struct {
     /// computed while a cycle-deferral/overflow event fired (context-
     /// dependent — see `instantiation_defer_events`), and results that
     /// still carry a free type parameter.
+    const AliasMemoKey = union(enum) {
+        none,
+        single: u64,
+        multi: []u8,
+    };
+
+    fn canonicalMemoArgType(self: *Checker, t: TypeId) TypeId {
+        return self.canonicalMemoArgTypeInner(t, 0);
+    }
+
+    fn canonicalMemoArgTypeInner(self: *Checker, t: TypeId, depth: u8) TypeId {
+        if (depth >= 8 or t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return t;
+        if (self.perf_caches.canonical_memo_arg_cache.get(t)) |cached| return cached;
+        const flags = self.interner.pool.flagsOf(t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_tuple) return t;
+        if (self.class_name_by_instance.contains(t) or
+            self.class_name_by_static.contains(t) or
+            self.alias_display_names.contains(t) or
+            self.local_named_type_decl_by_id.contains(t) or
+            self.isActualTupleType(t) or
+            self.containsFreeTypeParameter(t))
+        {
+            return t;
+        }
+        const members = self.interner.objectMembers(t);
+        if (members.len > 16) return t;
+        var h1: u64 = 0xcbf29ce484222325;
+        var h2: u64 = 0x100000001b3;
+        const mix = struct {
+            inline fn f(a: *u64, b: *u64, v: u64) void {
+                a.* = (a.* ^ v) *% 0x100000001b3;
+                b.* = std.math.rotl(u64, b.* ^ (v *% 0x9e3779b97f4a7c15), 27) *% 0x94d049bb133111eb;
+            }
+        }.f;
+        const is_arr: u64 = @intFromBool(self.array_origin_types.contains(t));
+        const ro_bits: u64 = if (self.readonly_index_types.get(t)) |rd|
+            (@as(u64, @intFromBool(rd.string)) |
+                (@as(u64, @intFromBool(rd.number)) << 1) |
+                (@as(u64, @intFromBool(rd.symbol)) << 2) |
+                (@as(u64, @intFromBool(rd.pattern)) << 3) |
+                0x10)
+        else
+            0;
+        mix(&h1, &h2, is_arr | (ro_bits << 8) | (@as(u64, members.len) << 16));
+        const s_idx = self.canonicalMemoArgTypeInner(self.interner.objectStringIndex(t), depth + 1);
+        const n_idx = self.canonicalMemoArgTypeInner(self.interner.objectNumberIndex(t), depth + 1);
+        const sym_idx = self.canonicalMemoArgTypeInner(self.interner.objectSymbolIndex(t), depth + 1);
+        mix(&h1, &h2, s_idx);
+        mix(&h1, &h2, n_idx);
+        mix(&h1, &h2, sym_idx);
+        for (members) |m| {
+            if (m.is_method or m.visibility != .public or m.write_type != null or m.key_type != types.Primitive.none) return t;
+            const mt = self.canonicalMemoArgTypeInner(m.type, depth + 1);
+            mix(&h1, &h2, (@as(u64, m.name) << 32) | @as(u64, mt));
+            mix(&h1, &h2, (@as(u64, @intFromBool(m.is_optional))) | (@as(u64, @intFromBool(m.is_readonly)) << 1));
+        }
+        const key: u128 = (@as(u128, h1) << 64) | @as(u128, h2);
+        const gop = self.perf_caches.canonical_anon_object_by_hash.getOrPut(self.gpa, key) catch return t;
+        const canonical = if (gop.found_existing) gop.value_ptr.* else blk_new: {
+            gop.value_ptr.* = t;
+            break :blk_new t;
+        };
+        self.perf_caches.canonical_memo_arg_cache.put(self.gpa, t, canonical) catch {};
+        return canonical;
+    }
+
     fn memoPutAliasInstantiation(
         self: *Checker,
-        memo_key: *?[]u8,
+        memo_key: *AliasMemoKey,
         defer_baseline: u64,
         result: TypeId,
         body: TypeId,
     ) void {
-        const key = memo_key.* orelse return;
+        if (memo_key.* == .none) return;
         if (result == body or types.Primitive.isAnyLike(result)) return;
-        if (self.instantiation_defer_events != defer_baseline) return;
+        if (self.instantiation_defer_events != defer_baseline) {
+            perf_prof.add(&perf_prof.chk_alias_memo_skip, 1);
+            return;
+        }
         if (self.type_instantiation_overflow) return;
         if (self.containsFreeTypeParameter(result)) return;
-        const gop = self.alias_instantiation_memo.getOrPut(self.gpa, key) catch return;
-        if (gop.found_existing) return;
-        gop.value_ptr.* = result;
-        memo_key.* = null;
+        switch (memo_key.*) {
+            .none => return,
+            .single => |k| {
+                const gop = self.alias_instantiation_memo_1.getOrPut(self.gpa, k) catch return;
+                if (!gop.found_existing) gop.value_ptr.* = result;
+                memo_key.* = .none;
+            },
+            .multi => |key| {
+                const gop = self.alias_instantiation_memo.getOrPut(self.gpa, key) catch return;
+                if (gop.found_existing) return;
+                gop.value_ptr.* = result;
+                memo_key.* = .none;
+            },
+        }
     }
 
     /// Recursion-guarded wrapper around the eager type-instantiation
@@ -83553,25 +84562,53 @@ pub const Checker = struct {
                         // fires for module-scope aliases with fully-
                         // concrete arguments and no speculative
                         // conditional lowering in flight.
-                        var memo_key: ?[]u8 = null;
-                        defer if (memo_key) |k| self.gpa.free(k);
+                        var memo_key: AliasMemoKey = .none;
+                        defer if (memo_key == .multi) self.gpa.free(memo_key.multi);
                         var memo_defer_baseline: u64 = 0;
                         memo: {
                             if (info.body_node == hir_mod.none_node_id) break :memo;
                             if (!self.aliasInstantiationMemoizable(info.body_node)) break :memo;
+                            if (info.params.len == 1) {
+                                const at = subs.get(info.params[0]) orelse break :memo;
+                                if (self.containsFreeTypeParameter(at)) break :memo;
+                                const canon_at = self.canonicalMemoArgType(at);
+                                const k: u64 = (@as(u64, info.body_node) << 32) | @as(u64, canon_at);
+                                if (self.alias_instantiation_memo_1.get(k)) |hit| {
+                                    perf_prof.add(&perf_prof.chk_alias_memo_hit, 1);
+                                    if (allow_alias_display and !self.alias_display_names.contains(hit) and
+                                        !self.mappedAliasUsesCanonicalArrayDisplay(info.body_node, hit))
+                                    {
+                                        try self.registerAliasDisplayNameInner(hit, r.name, alias_arg_list.items, false);
+                                    }
+                                    return hit;
+                                }
+                                perf_prof.add(&perf_prof.chk_alias_memo_miss, 1);
+                                memo_key = .{ .single = k };
+                                memo_defer_baseline = self.instantiation_defer_events;
+                                break :memo;
+                            }
                             for (info.params) |p| {
                                 const at = subs.get(p) orelse break :memo;
                                 if (self.containsFreeTypeParameter(at)) break :memo;
                             }
-                            var kb: std.ArrayListUnmanaged(u8) = .empty;
-                            defer kb.deinit(self.gpa);
-                            var nbuf: [24]u8 = undefined;
-                            kb.appendSlice(self.gpa, std.fmt.bufPrint(&nbuf, "{d}", .{info.body_node}) catch break :memo) catch break :memo;
-                            for (info.params) |p| {
+                            var stack_buf: [64]u8 = undefined;
+                            const need_len = 4 + info.params.len * 4;
+                            var heap_buf: ?[]u8 = null;
+                            defer if (heap_buf) |hb| self.gpa.free(hb);
+                            const key_slice: []u8 = if (need_len <= stack_buf.len)
+                                stack_buf[0..need_len]
+                            else blk_kb: {
+                                const hb = self.gpa.alloc(u8, need_len) catch break :memo;
+                                heap_buf = hb;
+                                break :blk_kb hb;
+                            };
+                            std.mem.writeInt(u32, key_slice[0..4], info.body_node, .little);
+                            for (info.params, 0..) |p, idx| {
                                 const at = subs.get(p) orelse break :memo;
-                                kb.appendSlice(self.gpa, std.fmt.bufPrint(&nbuf, ",{d}", .{at}) catch break :memo) catch break :memo;
+                                std.mem.writeInt(u32, key_slice[4 + idx * 4 ..][0..4], self.canonicalMemoArgType(at), .little);
                             }
-                            if (self.alias_instantiation_memo.get(kb.items)) |hit| {
+                            if (self.alias_instantiation_memo.get(key_slice)) |hit| {
+                                perf_prof.add(&perf_prof.chk_alias_memo_hit, 1);
                                 if (allow_alias_display and !self.alias_display_names.contains(hit) and
                                     !self.mappedAliasUsesCanonicalArrayDisplay(info.body_node, hit))
                                 {
@@ -83579,7 +84616,14 @@ pub const Checker = struct {
                                 }
                                 return hit;
                             }
-                            memo_key = kb.toOwnedSlice(self.gpa) catch break :memo;
+                            perf_prof.add(&perf_prof.chk_alias_memo_miss, 1);
+                            if (heap_buf) |hb| {
+                                memo_key = .{ .multi = hb };
+                                heap_buf = null;
+                            } else {
+                                const duped = self.gpa.dupe(u8, key_slice) catch break :memo;
+                                memo_key = .{ .multi = duped };
+                            }
                             memo_defer_baseline = self.instantiation_defer_events;
                         }
 
@@ -84216,7 +85260,34 @@ pub const Checker = struct {
                                 blk_member: {
                                     const ok = try self.conditionalExtendsRelation(member, member_ext);
                                     const selected = if (ok) c.true_branch else c.false_branch;
-                                    break :blk_member try self.lowerSpeculativeConditionalBranch(c.check, selected);
+                                    break :blk_member try self.lowererLowerWithTypeParams(selected);
+                                } else if (has_infer and
+                                    !self.containsFreeTypeParameter(member) and
+                                    !self.containsOrdinaryTypeParameter(member_ext))
+                                blk_member: {
+                                    var infer_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                                    defer infer_subs.deinit(self.gpa);
+                                    const infer_check = (try self.resolveExactIndexedAccessForInfer(member, 0)) orelse member;
+                                    const matched = self.matchInfer(infer_check, member_ext, &infer_subs) catch false;
+                                    if (matched and infer_subs.count() > 0) {
+                                        if (self.typeNodeContainsTupleSpread(c.true_branch)) {
+                                            const member_tt = try self.lowererLowerWithTypeParams(c.true_branch);
+                                            break :blk_member try self.substituteType(member_tt, &infer_subs);
+                                        }
+                                        var it = infer_subs.iterator();
+                                        while (it.next()) |entry| {
+                                            if (self.interner.typeParameterName(entry.key_ptr.*)) |tp_name| {
+                                                try self.recordNarrow(tp_name, entry.value_ptr.*);
+                                            }
+                                        }
+                                        break :blk_member try self.lowererLowerWithTypeParams(c.true_branch);
+                                    }
+                                    if (!matched and self.containsInferTypeParameter(member_ext)) {
+                                        break :blk_member try self.lowererLowerWithTypeParams(c.false_branch);
+                                    }
+                                    const member_tt = try self.lowerSpeculativeConditionalBranch(c.check, c.true_branch);
+                                    const member_ff = try self.lowerSpeculativeConditionalBranch(c.check, c.false_branch);
+                                    break :blk_member try self.evalConditionalWithDistribution(member, member_ext, member_tt, member_ff, has_infer, false);
                                 } else blk_member: {
                                     const member_tt = try self.lowerSpeculativeConditionalBranch(c.check, c.true_branch);
                                     const member_ff = try self.lowerSpeculativeConditionalBranch(c.check, c.false_branch);
@@ -84231,15 +85302,43 @@ pub const Checker = struct {
                         }
                     }
                 }
-                if (!self.typeNodeContainsInfer(c.extends) and
+                const has_infer_ext = self.typeNodeContainsInfer(c.extends);
+                if (!has_infer_ext and
                     !self.containsFreeTypeParameter(check) and
                     !self.containsFreeTypeParameter(ext) and
                     !(check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(check).is_union))
                 {
                     const ok = try self.conditionalExtendsRelation(check, ext);
                     const selected = if (ok) c.true_branch else c.false_branch;
-                    return try self.lowerSpeculativeConditionalBranch(c.check, selected);
+                    return try self.lowererLowerWithTypeParams(selected);
                 }
+                if (has_infer_ext and
+                    !self.containsFreeTypeParameter(check) and
+                    !self.containsOrdinaryTypeParameter(ext) and
+                    !(check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(check).is_union))
+                {
+                    var infer_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                    defer infer_subs.deinit(self.gpa);
+                    const infer_check = (try self.resolveExactIndexedAccessForInfer(check, 0)) orelse check;
+                    const matched = self.matchInfer(infer_check, ext, &infer_subs) catch false;
+                    if (matched and infer_subs.count() > 0) {
+                        if (self.typeNodeContainsTupleSpread(c.true_branch)) {
+                            const tt_only = try self.lowererLowerWithTypeParams(c.true_branch);
+                            return self.substituteType(tt_only, &infer_subs);
+                        }
+                        var it = infer_subs.iterator();
+                        while (it.next()) |entry| {
+                            if (self.interner.typeParameterName(entry.key_ptr.*)) |tp_name| {
+                                try self.recordNarrow(tp_name, entry.value_ptr.*);
+                            }
+                        }
+                        return try self.lowererLowerWithTypeParams(c.true_branch);
+                    }
+                    if (!matched and self.containsInferTypeParameter(ext)) {
+                        return try self.lowererLowerWithTypeParams(c.false_branch);
+                    }
+                }
+                perf_prof.add(&perf_prof.chk_cond_both_branches, 1);
                 const tt = try self.lowerSpeculativeConditionalBranch(c.check, c.true_branch);
                 const ff = try self.lowerSpeculativeConditionalBranch(c.check, c.false_branch);
                 return self.evalConditionalWithDistribution(
@@ -84247,7 +85346,7 @@ pub const Checker = struct {
                     ext,
                     tt,
                     ff,
-                    self.typeNodeContainsInfer(c.extends),
+                    has_infer_ext,
                     is_naked_tp or
                         (check < self.interner.pool.typeCount() and self.interner.pool.flagsOf(check).is_union),
                 );
@@ -84814,18 +85913,17 @@ pub const Checker = struct {
     }
 
     fn isPrimitiveTypeNameText(text: []const u8) bool {
-        const names = [_][]const u8{
-            "any",       "unknown",
-            "never",     "void",
-            "string",    "number",
-            "boolean",   "bigint",
-            "symbol",    "object",
-            "undefined", "null",
+        return switch (text.len) {
+            3 => std.mem.eql(u8, text, "any"),
+            4 => std.mem.eql(u8, text, "void") or std.mem.eql(u8, text, "null"),
+            5 => std.mem.eql(u8, text, "never"),
+            6 => std.mem.eql(u8, text, "string") or std.mem.eql(u8, text, "number") or
+                std.mem.eql(u8, text, "bigint") or std.mem.eql(u8, text, "symbol") or
+                std.mem.eql(u8, text, "object"),
+            7 => std.mem.eql(u8, text, "boolean") or std.mem.eql(u8, text, "unknown"),
+            9 => std.mem.eql(u8, text, "undefined"),
+            else => false,
         };
-        for (names) |name| {
-            if (std.mem.eql(u8, text, name)) return true;
-        }
-        return false;
     }
 
     fn globalNamespaceTypeName(self: *Checker, path: []const hir_mod.StringId, name: hir_mod.StringId) CheckError![]u8 {
@@ -85882,7 +86980,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -86797,7 +87895,14 @@ pub const Checker = struct {
     ) ?NodeId {
         if (self.source != null and !self.source_may_have_namespace_declaration) return null;
         if (path.len == 0) return null;
-        for (stmts) |raw| {
+        const scan_stmts: []const NodeId = if (self.hir_index_root != hir_mod.none_node_id and
+            (stmts.ptr == self.root_namespace_decls.items.ptr or
+                stmts.ptr == hir_mod.blockStmts(self.hir, self.hir_index_root).ptr))
+        blk_ns: {
+            const list = self.root_namespace_by_first.get(path[0]) orelse return null;
+            break :blk_ns list.items;
+        } else stmts;
+        for (scan_stmts) |raw| {
             const node = self.unwrapExportDecl(raw);
             if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, node);
@@ -86881,7 +87986,12 @@ pub const Checker = struct {
         path: []const hir_mod.StringId,
     ) ?NodeId {
         if (path.len == 0) return null;
-        for (root_stmts) |raw| {
+        const scan_stmts: []const NodeId = if (self.hir_index_root != hir_mod.none_node_id and
+            root_stmts.ptr == hir_mod.blockStmts(self.hir, self.hir_index_root).ptr)
+            self.root_namespace_decls.items
+        else
+            root_stmts;
+        for (scan_stmts) |raw| {
             const node = self.unwrapExportDecl(raw);
             if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, node);
@@ -87285,7 +88395,7 @@ pub const Checker = struct {
         const root_text = self.string_interner.get(root_name);
         const member_text = self.string_interner.get(member_name);
         var found_root = false;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const decl = self.unwrapExportDecl(raw);
             if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, decl);
@@ -87842,6 +88952,7 @@ pub const Checker = struct {
         allow_infer_match: bool,
         is_distributive: bool,
     ) CheckError!TypeId {
+        perf_prof.add(&perf_prof.chk_eval_cond_cnt, 1);
         // Keep a conditional whose extends-side still depends on an ordinary
         // generic parameter intact. Distributing a large concrete check union
         // here would manufacture one deferred conditional per member, even
@@ -88716,6 +89827,14 @@ pub const Checker = struct {
             try self.walkAndRegisterInfer(hir_mod.restTypeOf(self.hir, node).operand);
             return;
         }
+        if (k == .readonly_type) {
+            try self.walkAndRegisterInfer(hir_mod.readonlyTypeOf(self.hir, node).operand);
+            return;
+        }
+        if (k == .optional_type) {
+            try self.walkAndRegisterInfer(hir_mod.optionalTypeOf(self.hir, node).operand);
+            return;
+        }
         if (k == .keyof_type) {
             try self.walkAndRegisterInfer(hir_mod.keyofTypeOf(self.hir, node).operand);
             return;
@@ -88919,11 +90038,45 @@ pub const Checker = struct {
             // Snapshot `ext`'s members first: the recursive
             // `objectMember` lookups can grow `object_member_pool` and
             // invalidate the borrowed slice.
-            const ext_members = self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(ext)) catch return false;
-            defer self.gpa.free(ext_members);
+            const borrowed_ext_members = self.interner.objectMembers(ext);
+            var ext_members_stack: [8]types.ObjectMember = undefined;
+            const ext_members_heap = if (borrowed_ext_members.len > ext_members_stack.len)
+                (self.gpa.dupe(types.ObjectMember, borrowed_ext_members) catch return false)
+            else
+                null;
+            defer if (ext_members_heap) |hm| self.gpa.free(hm);
+            const ext_members: []const types.ObjectMember = if (ext_members_heap) |hm| hm else blk_em: {
+                @memcpy(ext_members_stack[0..borrowed_ext_members.len], borrowed_ext_members);
+                break :blk_em ext_members_stack[0..borrowed_ext_members.len];
+            };
             for (ext_members) |em| {
                 const cm_t = self.interner.objectMember(check, em.name) orelse return false;
                 if (!try self.matchInfer(cm_t, em.type, subs)) return false;
+            }
+            const ext_num_idx = self.interner.objectNumberIndex(ext);
+            if (ext_num_idx != types.Primitive.none) {
+                if (self.array_origin_types.contains(ext) and
+                    !self.readonly_index_types.contains(ext) and
+                    self.readonly_index_types.contains(check))
+                {
+                    return false;
+                }
+                const check_num_idx = blk_cni: {
+                    const direct = self.interner.objectNumberIndex(check);
+                    if (direct != types.Primitive.none) break :blk_cni direct;
+                    if (self.isActualTupleType(check)) {
+                        break :blk_cni self.arrayElementType(check) catch types.Primitive.none;
+                    }
+                    break :blk_cni types.Primitive.none;
+                };
+                if (check_num_idx == types.Primitive.none) return false;
+                if (!try self.matchInfer(check_num_idx, ext_num_idx, subs)) return false;
+            }
+            const ext_str_idx = self.interner.objectStringIndex(ext);
+            if (ext_str_idx != types.Primitive.none and self.containsInferTypeParameter(ext_str_idx)) {
+                const check_str_idx = self.interner.objectStringIndex(check);
+                if (check_str_idx == types.Primitive.none) return false;
+                if (!try self.matchInfer(check_str_idx, ext_str_idx, subs)) return false;
             }
             return true;
         }
@@ -90826,6 +91979,7 @@ pub const Checker = struct {
     }
 
     fn evalMappedType(self: *Checker, node: NodeId) CheckError!TypeId {
+        perf_prof.add(&perf_prof.chk_eval_mapped_cnt, 1);
         const m = hir_mod.mappedTypeOf(self.hir, node);
         if (m.constraint == hir_mod.none_node_id or m.value == hir_mod.none_node_id) {
             // TS7039 — a well-formed mapped type with no template
@@ -91424,6 +92578,53 @@ pub const Checker = struct {
     /// `number`), so mapped materialization must keep seeing no object keys
     /// for one. `keyof string` itself still resolves to `String`'s keys
     /// (#995); only the mapping over it is preserved.
+    fn typeNodeContainsTupleSpread(self: *const Checker, node: NodeId) bool {
+        if (node == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(node)) {
+            .rest_type => true,
+            .tuple_type => blk: {
+                for (hir_mod.tupleTypeElements(self.hir, node)) |elem| {
+                    if (self.typeNodeContainsTupleSpread(elem)) break :blk true;
+                }
+                break :blk false;
+            },
+            .readonly_type => self.typeNodeContainsTupleSpread(hir_mod.readonlyTypeOf(self.hir, node).operand),
+            .array_type => self.typeNodeContainsTupleSpread(hir_mod.arrayTypeOf(self.hir, node).element),
+            .union_type => blk: {
+                for (hir_mod.unionTypeMembers(self.hir, node)) |m| {
+                    if (self.typeNodeContainsTupleSpread(m)) break :blk true;
+                }
+                break :blk false;
+            },
+            .intersection_type => blk: {
+                for (hir_mod.intersectionTypeMembers(self.hir, node)) |m| {
+                    if (self.typeNodeContainsTupleSpread(m)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    fn arrayKeyofPrototype(self: *Checker, t: TypeId) CheckError!?TypeId {
+        if (!self.configured_no_lib and !self.sourceHasNoLibTrueDirective()) {
+            var elem_t = self.interner.objectNumberIndex(t);
+            if (elem_t == types.Primitive.none) elem_t = types.Primitive.any;
+            return try self.arrayPrototypeForReceiver(t, elem_t);
+        }
+        const proto_name = if (self.typeIsReadonlyArrayLike(t)) "ReadonlyArray" else "Array";
+        const sid = self.string_interner.lookup(proto_name) orelse return null;
+        var proto = self.type_names.get(sid) orelse self.programGlobalType(sid) orelse return null;
+        if (proto < types.Primitive.first_dynamic or proto >= self.interner.pool.typeCount()) return null;
+        const pflags = self.interner.pool.flagsOf(proto);
+        if (pflags.is_instantiation and !pflags.is_union and !pflags.is_intersection) {
+            proto = self.resolveGenericType(proto) catch return null;
+        }
+        if (proto < types.Primitive.first_dynamic or proto >= self.interner.pool.typeCount()) return null;
+        if (!self.interner.pool.flagsOf(proto).is_object_type) return null;
+        return proto;
+    }
+
     fn collectKeyofObjectKeys(
         self: *Checker,
         t: TypeId,
@@ -91483,11 +92684,10 @@ pub const Checker = struct {
             try self.appendUniqueKeyofName(out, member.name);
         }
         if (self.typeHasArrayPrototype(t)) {
-            var elem_t = self.interner.objectNumberIndex(t);
-            if (elem_t == types.Primitive.none) elem_t = types.Primitive.any;
-            const proto = try self.arrayPrototypeForReceiver(t, elem_t);
-            for (self.interner.objectMembers(proto)) |member| {
-                try self.appendUniqueKeyofName(out, member.name);
+            if (try self.arrayKeyofPrototype(t)) |proto| {
+                for (self.interner.objectMembers(proto)) |member| {
+                    try self.appendUniqueKeyofName(out, member.name);
+                }
             }
         }
         return true;
@@ -91559,15 +92759,14 @@ pub const Checker = struct {
             try self.appendUniqueTypeId(out, key);
         }
         if (self.typeHasArrayPrototype(t)) {
-            var elem_t = self.interner.objectNumberIndex(t);
-            if (elem_t == types.Primitive.none) elem_t = types.Primitive.any;
-            const proto = try self.arrayPrototypeForReceiver(t, elem_t);
-            for (self.interner.objectMembers(proto)) |member| {
-                const key = if (member.key_type != types.Primitive.none)
-                    member.key_type
-                else
-                    self.interner.internStringLiteral(member.name) catch return error.OutOfMemory;
-                try self.appendUniqueTypeId(out, key);
+            if (try self.arrayKeyofPrototype(t)) |proto| {
+                for (self.interner.objectMembers(proto)) |member| {
+                    const key = if (member.key_type != types.Primitive.none)
+                        member.key_type
+                    else
+                        self.interner.internStringLiteral(member.name) catch return error.OutOfMemory;
+                    try self.appendUniqueTypeId(out, key);
+                }
             }
         }
         return true;
@@ -92296,6 +93495,7 @@ pub const Checker = struct {
     /// inference: the literal must be a key guaranteed by T's constraint.
     /// Numeric tuple elements widen before this relation, unlike string keys.
     fn reportTupleLiteralKeyWriteMismatches(self: *Checker, init_node: NodeId, tuple_node: NodeId) CheckError!bool {
+        if (self.interner.pool.keyof_payloads.items.len == 0) return false;
         const elements = hir_mod.arrayLiteralElements(self.hir, init_node);
         var reported = false;
         for (elements, 0..) |element, index| {
@@ -93887,13 +95087,67 @@ pub const Checker = struct {
         return null;
     }
 
+    fn collectPatternVarDeclMaxStart(
+        self: *const Checker,
+        pattern: NodeId,
+        decl_start: u32,
+        map: *std.AutoHashMapUnmanaged(hir_mod.StringId, u32),
+    ) CheckError!void {
+        if (pattern == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(pattern)) {
+            .identifier => {
+                const name = hir_mod.identifierOf(self.hir, pattern).name;
+                const gop = try map.getOrPut(self.gpa, name);
+                if (!gop.found_existing or decl_start > gop.value_ptr.*) {
+                    gop.value_ptr.* = decl_start;
+                }
+            },
+            .object_pattern, .array_pattern => {
+                const p = hir_mod.patternOf(self.hir, pattern);
+                for (self.hir.childSlice(p.elements_start, p.elements_len)) |elem| {
+                    if (elem == hir_mod.none_node_id) continue;
+                    if (self.hir.kindOf(elem) == .parameter) {
+                        const pp = hir_mod.parameterOf(self.hir, elem);
+                        try self.collectPatternVarDeclMaxStart(pp.name, decl_start, map);
+                    } else {
+                        try self.collectPatternVarDeclMaxStart(elem, decl_start, map);
+                    }
+                }
+            },
+            .parameter => {
+                const pp = hir_mod.parameterOf(self.hir, pattern);
+                try self.collectPatternVarDeclMaxStart(pp.name, decl_start, map);
+            },
+            else => {},
+        }
+    }
+
     fn checkScopedVariableUseBeforeDeclaration(self: *Checker) CheckError!void {
         if (self.has_parse_diagnostics) return;
+        // Pre-index the maximum declaration byte-start for every let/const/var
+        // name in this file. An identifier whose name is never var-declared or
+        // whose position is >= the latest declaration of that name can never
+        // satisfy `spanOf(node).start < spanOf(decl).start`.
+        var max_var_decl_start: std.AutoHashMapUnmanaged(hir_mod.StringId, u32) = .empty;
+        defer max_var_decl_start.deinit(self.gpa);
+        const total_nodes = self.hir.nodeCount();
+        var scan_node: NodeId = 1;
+        while (scan_node < total_nodes) : (scan_node += 1) {
+            const k = self.hir.kindOf(scan_node);
+            if (k != .let_decl and k != .const_decl and k != .var_decl) continue;
+            const variable = hir_mod.varDeclOf(self.hir, scan_node);
+            try self.collectPatternVarDeclMaxStart(variable.name, self.hir.spanOf(scan_node).start, &max_var_decl_start);
+        }
+        if (max_var_decl_start.count() == 0) return;
+
         var node: NodeId = 1;
-        while (node < self.hir.nodeCount()) : (node += 1) {
-            if (self.hir.kindOf(node) != .identifier or self.isDeclNameSlot(node) or
-                self.hir.typeOf(node) == types.Primitive.none) continue;
+        while (node < total_nodes) : (node += 1) {
+            if (self.hir.kindOf(node) != .identifier) continue;
             const name = hir_mod.identifierOf(self.hir, node).name;
+            const max_start = max_var_decl_start.get(name) orelse continue;
+            if (self.hir.spanOf(node).start >= max_start) continue;
+            if (self.isDeclNameSlot(node) or
+                self.hir.typeOf(node) == types.Primitive.none) continue;
             const decl = self.nearestScopedValueBinding(node, name) orelse continue;
             const kind = self.hir.kindOf(decl);
             if (kind != .let_decl and kind != .const_decl and kind != .var_decl) continue;
@@ -96903,11 +98157,8 @@ pub const Checker = struct {
         // Only fire when this is the first declarator on the line
         // (anchor matches tsc ÃÂ¢ÃÂÃÂ column = `await` keyword start) and
         // we're not inside an enclosing function.
-        const starts_await_using_statement = if (self.source) |src|
-            self.sourceSpanStartsWithKeyword(src, self.hir.spanOf(node).start, "await")
-        else
-            true;
-        if (v.is_await_using and starts_await_using_statement and
+        if (v.is_await_using and
+            (if (self.source) |src| self.sourceSpanStartsWithKeyword(src, self.hir.spanOf(node).start, "await") else true) and
             !self.nodeIsInsideFunctionLike(node) and
             self.sourceTargetDisallowsTopLevelAwait())
         {
@@ -96946,10 +98197,18 @@ pub const Checker = struct {
         }
 
         // Lower type annotation first (so we can check init against it).
+        const t_vann = perf_prof.nowNs();
         var declared_type: TypeId = types.Primitive.none;
         if (v.type_annotation != hir_mod.none_node_id) {
             const unresolved_type_annotation = self.typeAnnotationContainsUnresolvedRef(v.type_annotation);
-            try self.reportUnresolvedBareTypeRefsInAnnotation(v.type_annotation);
+            const skip_bare_report = !unresolved_type_annotation and
+                self.hir.kindOf(v.type_annotation) == .type_ref and blk_skip: {
+                const tr = hir_mod.typeRefOf(self.hir, v.type_annotation);
+                break :blk_skip tr.args_len == 0 and tr.qualifier_len == 0;
+            };
+            if (!skip_bare_report) {
+                try self.reportUnresolvedBareTypeRefsInAnnotation(v.type_annotation);
+            }
             declared_type = if (unresolved_type_annotation)
                 types.Primitive.any
             else if (v.name != hir_mod.none_node_id and self.hir.kindOf(v.name) == .identifier)
@@ -96965,8 +98224,10 @@ pub const Checker = struct {
                 jsdoc_t;
             self.hir.setType(node, declared_type);
         }
+        perf_prof.addElapsed(&perf_prof.chk_var_ann_ns, t_vann);
 
         // Type the initializer.
+        const t_vinit = perf_prof.nowNs();
         var init_type: TypeId = if (v.is_ambient) types.Primitive.any else types.Primitive.undefined_t;
         if (declared_type == types.Primitive.none and
             v.init == hir_mod.none_node_id and
@@ -97221,6 +98482,9 @@ pub const Checker = struct {
         }
 
         // If both are present, check assignability.
+        perf_prof.addElapsed(&perf_prof.chk_var_init_ns, t_vinit);
+        const t_vassign = perf_prof.nowNs();
+        defer perf_prof.addElapsed(&perf_prof.chk_var_assign_ns, t_vassign);
         const final_type: TypeId = if (declared_type != types.Primitive.none) declared_type else init_type;
         if (decl_kind == .const_decl and
             v.name != hir_mod.none_node_id and
@@ -97232,7 +98496,26 @@ pub const Checker = struct {
                 null;
             try self.recordDependentBindingsFromRoot(v.name, final_type, initializer_root);
         }
+        var decl_assign_ok = false;
         if (declared_type != types.Primitive.none and v.init != hir_mod.none_node_id) {
+            const init_kind_fast = self.hir.kindOf(v.init);
+            const identical_non_literal_fast = init_type == declared_type and
+                init_type != types.Primitive.any and
+                init_type != types.Primitive.unknown and
+                init_kind_fast != .object_literal and
+                init_kind_fast != .array_literal and
+                init_kind_fast != .arrow_fn and
+                init_kind_fast != .fn_expr and
+                init_kind_fast != .fn_decl and
+                !self.strict_flags.exact_optional_property_types and
+                self.interner.enumLiteralInfo(init_type) == null and
+                self.enumIdentityInfo(init_type) == null and
+                self.directKeyofOperand(declared_type) == null and
+                !self.templateLiteralToTypeParameterNeedsInstantiationCheck(init_type, declared_type) and
+                !(v.type_annotation != hir_mod.none_node_id and self.hir.kindOf(v.type_annotation) == .mapped_type);
+            if (identical_non_literal_fast) {
+                decl_assign_ok = true;
+            } else {
             if (self.hir.kindOf(v.init) == .array_literal and
                 v.type_annotation != hir_mod.none_node_id and
                 self.unionAnnotationSourceNode(v.type_annotation) != null and
@@ -97426,6 +98709,7 @@ pub const Checker = struct {
                 )) break :blk true;
                 break :blk try self.checkerAssignableTo(init_type, declared_type);
             };
+            decl_assign_ok = ok;
             const sound_violation = if (!ok and self.home_rule_options.sound)
                 self.engine.consumeSoundViolation()
             else
@@ -97659,6 +98943,7 @@ pub const Checker = struct {
             // `undefined` flowing into an optional-but-not-undefined
             // property.
             try self.checkExactOptionalProperties(v.init, declared_type);
+            }
         } else if (declared_type == types.Primitive.none) {
             self.hir.setType(node, init_type);
         }
@@ -97703,8 +98988,6 @@ pub const Checker = struct {
             else
                 null;
             const flow_t = contextual_array_flow_t orelse try self.flowTypeForAssignmentValue(v.init, init_type);
-            const flow_ok = (try self.literalExpressionAssignableToTarget(v.init, final_type)) or
-                (self.engine.isAssignableTo(flow_t, final_type) catch true);
             const mutable_unannotated_decl = v.type_annotation == hir_mod.none_node_id and
                 self.hir.kindOf(node) != .const_decl;
             const record_t = if (straight_line_decl)
@@ -97729,10 +99012,15 @@ pub const Checker = struct {
                 record_t != types.Primitive.unknown and
                 final_type != types.Primitive.any and
                 final_type != types.Primitive.unknown and
-                records and
-                flow_ok)
+                records)
             {
-                try self.recordNarrow(id.name, record_t);
+                const flow_ok = flow_t == final_type or
+                    (decl_assign_ok and flow_t == init_type) or
+                    (try self.literalExpressionAssignableToTarget(v.init, final_type)) or
+                    (self.engine.isAssignableTo(flow_t, final_type) catch true);
+                if (flow_ok) {
+                    try self.recordNarrow(id.name, record_t);
+                }
             }
         }
         if (v.name != hir_mod.none_node_id) {
@@ -97855,7 +99143,10 @@ pub const Checker = struct {
     }
 
     fn checkUninitializedVariableImplicitAny(self: *Checker, node: NodeId, declared_type: TypeId) CheckError!void {
+        if (declared_type != types.Primitive.none) return;
         const v = hir_mod.varDeclOf(self.hir, node);
+        if (v.type_annotation != hir_mod.none_node_id or v.init != hir_mod.none_node_id or
+            v.name == hir_mod.none_node_id or self.hir.kindOf(v.name) != .identifier) return;
         // Automatic variables acquire TS7034 from unresolved captured reads,
         // not from the declaration alone. Ambient/exported/const bindings
         // cannot evolve and own TS7005 at their declaration instead.
@@ -97864,6 +99155,7 @@ pub const Checker = struct {
         // `.suggestion`-category hints TS7043/TS7046 fire instead.
         const var_implicit_any_report = self.strict_flags.no_implicit_any or
             (self.emit_implicit_any_suggestions and !self.strict_flags.no_implicit_any);
+        if (!var_implicit_any_report) return;
         const recovered_private_indexed_access = self.varDeclIsRecoveredPrivateIndexedAccess(node, v.name);
         const non_evolving_binding = v.is_ambient or self.whole_file_is_declaration_file or
             self.variableHasAmbientNamespaceContext(node) or self.declarationNodeIsExported(node) or
@@ -103471,7 +104763,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -104062,9 +105354,45 @@ pub const Checker = struct {
         return end >= src.len or !asciiIdentifierContinue(src[end]);
     }
 
+    fn isJsDocPlainIdentifier(text: []const u8) bool {
+        if (text.len == 0 or !isJsDocIdentStart(text[0])) return false;
+        for (text[1..]) |ch| {
+            if (!isJsDocIdentChar(ch)) return false;
+        }
+        return true;
+    }
+
     fn jsDocTypeTextToType(self: *Checker, src: []const u8, type_text: []const u8) CheckError!?TypeId {
         const trimmed = jsDocTrimOuterParens(std.mem.trim(u8, type_text, " \t\r\n"));
         if (trimmed.len == 0) return null;
+        if (isJsDocPlainIdentifier(trimmed) and !std.mem.eql(u8, trimmed, "this")) {
+            if (try self.jsDocPrimitiveType(trimmed)) |prim| return prim;
+            if (!self.source_has_virtual_sections) {
+                const plain_id = self.string_interner.intern(trimmed) catch return error.OutOfMemory;
+                if (self.jsdoc_callback_signatures.get(plain_id)) |cached_cb| {
+                    try self.registerAliasDisplayText(cached_cb, trimmed);
+                    return cached_cb;
+                }
+                if (self.jsdoc_typedef_object_types.get(plain_id)) |cached_td| return cached_td;
+            }
+        } else if (!self.source_has_virtual_sections and
+            self.narrow_scopes.items.len <= 1 and
+            trimmed.len >= 2 and
+            trimmed[0] == '{' and
+            trimmed[trimmed.len - 1] == '}' and
+            std.mem.indexOf(u8, trimmed, "this") == null and
+            std.mem.indexOf(u8, trimmed, "typeof") == null and
+            std.mem.indexOf(u8, trimmed, "import") == null and
+            std.mem.indexOf(u8, trimmed, " in ") == null)
+        {
+            if (self.perf_caches.jsdoc_inline_type_cache.get(trimmed)) |cached_obj| return cached_obj;
+            if (try self.jsDocObjectSkeletonFromTypeText(trimmed)) |obj| {
+                if (self.gpa.dupe(u8, trimmed)) |owned_key| {
+                    self.perf_caches.jsdoc_inline_type_cache.put(self.gpa, owned_key, obj) catch self.gpa.free(owned_key);
+                } else |_| {}
+                return obj;
+            }
+        }
         if (trimmed.len > 1 and trimmed[trimmed.len - 1] == '=') {
             const inner_text = std.mem.trim(u8, trimmed[0 .. trimmed.len - 1], " \t\r\n");
             if (inner_text.len > 0) {
@@ -105713,6 +107041,16 @@ pub const Checker = struct {
             try arg_types.append(self.gpa, arg_t);
             try arg_positions.append(self.gpa, self.sliceStartPos(src, arg_text));
         }
+        const can_memo_jsdoc_1 = !self.source_has_virtual_sections and arg_types.items.len == 1;
+        if (can_memo_jsdoc_1) {
+            if (self.perf_caches.jsdoc_generic_typedef_memo_1.get(.{
+                .name = alias_name,
+                .arg0 = arg_types.items[0],
+            })) |cached_t| {
+                return cached_t;
+            }
+        }
+        const memo_diag_start = self.diagnostics.items.len;
         var search_start: usize = if (self.canUseJsDocNamedDeclarationIndex(src)) blk: {
             const declaration = (try self.indexedJsDocNamedDeclaration(
                 name,
@@ -105840,6 +107178,12 @@ pub const Checker = struct {
                 try display_args.append(self.gpa, subs.get(param_t) orelse param_t);
             }
             try self.registerAliasDisplayName(typedef_t, alias_name, display_args.items);
+            if (can_memo_jsdoc_1 and self.diagnostics.items.len == memo_diag_start) {
+                try self.perf_caches.jsdoc_generic_typedef_memo_1.put(self.gpa, .{
+                    .name = alias_name,
+                    .arg0 = arg_types.items[0],
+                }, typedef_t);
+            }
             return typedef_t;
         }
         return null;
@@ -106053,6 +107397,16 @@ pub const Checker = struct {
             try arg_types.append(self.gpa, arg_t);
             try arg_positions.append(self.gpa, self.sliceStartPos(src, arg_text));
         }
+        const can_memo_jsdoc_1 = !self.source_has_virtual_sections and arg_types.items.len == 1;
+        if (can_memo_jsdoc_1) {
+            if (self.perf_caches.jsdoc_generic_typedef_memo_1.get(.{
+                .name = alias_name,
+                .arg0 = arg_types.items[0],
+            })) |cached_t| {
+                return cached_t;
+            }
+        }
+        const memo_diag_start = self.diagnostics.items.len;
         if (arg_types.items.len == 0) return base_t;
 
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
@@ -107777,6 +109131,7 @@ pub const Checker = struct {
         var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
         defer members.deinit(self.gpa);
         const has_template = blk: {
+            if (std.mem.indexOf(u8, body, "@template") == null) break :blk false;
             const tags = ts_parser.jsdoc.parse(self.gpa, body) catch break :blk false;
             defer self.gpa.free(tags);
             for (tags) |tag| {
@@ -109867,7 +111222,7 @@ pub const Checker = struct {
         var has_runtime_namespace = false;
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const ns_node = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(ns_node) != .namespace_decl) continue;
             const ns = hir_mod.namespaceOf(self.hir, ns_node);
@@ -112237,7 +113592,7 @@ pub const Checker = struct {
     /// Only declarations in global scope contribute to Object.prototype.
     /// A module-local or nested interface named Object must not shadow it.
     fn sourceGlobalInterfaceMember(self: *Checker, interface_name: hir_mod.StringId, member_name: hir_mod.StringId) CheckError!?TypeId {
-        const root = if (self.module) |module| module.root.introducing_node else blk: {
+        const root = if (self.hir_index_root != hir_mod.none_node_id) self.hir_index_root else if (self.module) |module| module.root.introducing_node else blk: {
             var node: NodeId = 1;
             while (node < self.hir.nodeCount()) : (node += 1) {
                 if (self.hir.kindOf(node) == .block_stmt and self.hir.parentOf(node) == hir_mod.none_node_id) break :blk node;
@@ -112245,6 +113600,25 @@ pub const Checker = struct {
             return null;
         };
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        if (self.hir_index_root == root) {
+            for (self.root_declare_global_decls.items) |raw_decl| {
+                const declaration = self.unwrapExportDecl(raw_decl);
+                for (hir_mod.namespaceBody(self.hir, declaration)) |body_raw| {
+                    const iface = self.unwrapExportDecl(body_raw);
+                    if (self.hir.kindOf(iface) != .interface_decl or self.declarationName(iface) != interface_name) continue;
+                    if (self.hir.typeOf(iface) == types.Primitive.none) try self.checkInterfaceDecl(iface);
+                    if (try self.lookupObjectMember(self.hir.typeOf(iface), member_name)) |member| return member;
+                }
+            }
+            if (self.root_iface_decls.get(interface_name)) |list| {
+                for (list.items) |declaration| {
+                    if (self.rootHasTopLevelExternalModuleMarker(declaration)) continue;
+                    if (self.hir.typeOf(declaration) == types.Primitive.none) try self.checkInterfaceDecl(declaration);
+                    if (try self.lookupObjectMember(self.hir.typeOf(declaration), member_name)) |member| return member;
+                }
+            }
+            return null;
+        }
         for (hir_mod.blockStmts(self.hir, root)) |raw| {
             const declaration = self.unwrapExportDecl(raw);
             if (self.namespaceIsDeclareGlobalAugmentation(declaration)) {
@@ -114746,7 +116120,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -116518,16 +117892,17 @@ pub const Checker = struct {
     }
 
     fn lookupDeclareGlobalArrayMember(self: *Checker, elem_t: TypeId, name: hir_mod.StringId, readonly: bool) CheckError!?TypeId {
-        var root = hir_mod.none_node_id;
-        var node: NodeId = 1;
-        while (node < self.hir.nodeCount()) : (node += 1) {
-            if (self.hir.kindOf(node) == .block_stmt and self.hir.parentOf(node) == hir_mod.none_node_id) {
-                root = node;
-                break;
+        const root = if (self.hir_index_root != hir_mod.none_node_id) self.hir_index_root else blk: {
+            var node: NodeId = 1;
+            while (node < self.hir.nodeCount()) : (node += 1) {
+                if (self.hir.kindOf(node) == .block_stmt and self.hir.parentOf(node) == hir_mod.none_node_id) {
+                    break :blk node;
+                }
             }
-        }
+            break :blk hir_mod.none_node_id;
+        };
         if (root == hir_mod.none_node_id) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootDeclareGlobalDeclsFor(root)) |raw| {
             const ns_node = self.unwrapExportDecl(raw);
             if (!self.namespaceIsDeclareGlobalAugmentation(ns_node)) continue;
             for (hir_mod.namespaceBody(self.hir, ns_node)) |body_raw| {
@@ -117739,10 +119114,14 @@ pub const Checker = struct {
     }
 
     fn namespaceDeclarationExists(self: *Checker, name: hir_mod.StringId) bool {
-        var node: NodeId = 1;
-        while (node < self.hir.nodeCount()) : (node += 1) {
-            if (self.hir.kindOf(node) != .namespace_decl) continue;
-            if ((self.declarationName(node) orelse continue) == name) return true;
+        if (self.hir_index_root != hir_mod.none_node_id) {
+            if (self.hir_namespace_names.contains(name)) return true;
+        } else {
+            var node: NodeId = 1;
+            while (node < self.hir.nodeCount()) : (node += 1) {
+                if (self.hir.kindOf(node) != .namespace_decl) continue;
+                if ((self.declarationName(node) orelse continue) == name) return true;
+            }
         }
         if (self.module) |module| {
             if (module.root.lookup(name)) |symbol| {
@@ -117753,6 +119132,9 @@ pub const Checker = struct {
     }
 
     fn ambientNamespaceDeclarationExists(self: *Checker, name: hir_mod.StringId) bool {
+        if (self.hir_index_root != hir_mod.none_node_id) {
+            return self.hir_ambient_namespace_names.contains(name);
+        }
         var node: NodeId = 1;
         while (node < self.hir.nodeCount()) : (node += 1) {
             if (self.hir.kindOf(node) != .namespace_decl or
@@ -118218,7 +119600,7 @@ pub const Checker = struct {
         }
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |statement| {
+        for (self.rootImportDeclsFor(root)) |statement| {
             if (self.hir.kindOf(statement) != .import_decl) continue;
             const import = hir_mod.importOf(self.hir, statement);
             if (import.default_binding != hir_mod.none_node_id and self.hir.kindOf(import.default_binding) == .identifier and
@@ -118461,7 +119843,7 @@ pub const Checker = struct {
         if (self.findVisibleNamedTypeDecl(type_node, reference.name) != null) return null;
         const root = self.rootBlockFor(type_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |statement| {
+        for (self.rootImportDeclsFor(root)) |statement| {
             if (self.hir.kindOf(statement) != .import_decl) continue;
             const import = hir_mod.importOf(self.hir, statement);
             for (hir_mod.importNamed(self.hir, statement)) |specifier| {
@@ -119719,7 +121101,7 @@ pub const Checker = struct {
         }
         const root = self.rootBlockFor(type_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |statement| {
+        for (self.rootImportDeclsFor(root)) |statement| {
             if (self.hir.kindOf(statement) != .import_decl) continue;
             const import = hir_mod.importOf(self.hir, statement);
             var imported_name: ?hir_mod.StringId = null;
@@ -120387,6 +121769,25 @@ pub const Checker = struct {
     fn resolveGenericType(self: *Checker, t: TypeId) CheckError!TypeId {
         if (t >= self.interner.pool.typeCount()) return t;
         const flags = self.interner.pool.flagsOf(t);
+        if (!flags.is_keyof and !flags.is_instantiation and !flags.is_union and !flags.is_intersection) return t;
+        if (flags.is_union or flags.is_intersection) {
+            const members = if (flags.is_union) self.interner.unionMembers(t) else self.interner.intersectionMembers(t);
+            var needs_resolve = false;
+            const tc = self.interner.pool.typeCount();
+            for (members) |member| {
+                if (member < tc) {
+                    const mf = self.interner.pool.flagsOf(member);
+                    if (mf.is_keyof or mf.is_instantiation or mf.is_union or mf.is_intersection) {
+                        needs_resolve = true;
+                        break;
+                    }
+                }
+            }
+            if (!needs_resolve) return t;
+        }
+        const t_rg = perf_prof.nowNs();
+        perf_prof.add(&perf_prof.chk_resolve_generic_cnt, 1);
+        defer perf_prof.addElapsed(&perf_prof.chk_resolve_generic_ns, t_rg);
         if (flags.is_keyof and !flags.is_union and !flags.is_intersection) {
             // A recursive receiver's key query can be created before its
             // generic body is complete. Resolve its keys on demand once the
@@ -120412,17 +121813,28 @@ pub const Checker = struct {
             const members = if (flags.is_union) self.interner.unionMembers(t) else self.interner.intersectionMembers(t);
             const own = self.ordered_overload_types.get(t);
             const own_index = if (own != null and own.? != t) std.mem.indexOfScalar(TypeId, members, own.?) else null;
-            const snapshot = try self.gpa.dupe(TypeId, members);
-            defer self.gpa.free(snapshot);
-            for (snapshot) |*member| member.* = try self.resolveGenericType(member.*);
-            const result = if (flags.is_union) blk: {
+            var stack_snap: [16]TypeId = undefined;
+            const heap_snap = if (members.len > stack_snap.len) try self.gpa.dupe(TypeId, members) else null;
+            defer if (heap_snap) |hs| self.gpa.free(hs);
+            const snapshot: []TypeId = if (heap_snap) |hs| hs else blk_sn: {
+                @memcpy(stack_snap[0..members.len], members);
+                break :blk_sn stack_snap[0..members.len];
+            };
+            var changed = false;
+            for (snapshot) |*member| {
+                const prev = member.*;
+                const next = try self.resolveGenericType(prev);
+                member.* = next;
+                if (next != prev) changed = true;
+            }
+            const result = if (!changed) t else if (flags.is_union) blk: {
                 const union_t = try self.interner.internUnion(snapshot);
                 if (self.interner.unionAliasInfo(t)) |identity| {
                     break :blk try self.interner.internAliasedUnion(union_t, identity);
                 }
                 break :blk union_t;
             } else try self.interner.internIntersection(snapshot);
-            if (own != null) try self.ordered_overload_types.put(self.gpa, result, if (own_index) |i| snapshot[i] else result);
+            if (own != null and result != t) try self.ordered_overload_types.put(self.gpa, result, if (own_index) |i| snapshot[i] else result);
             if (defer_before != self.instantiation_defer_events or self.type_instantiation_overflow) return result;
             try self.generic_instances.put(self.gpa, t, result);
             return result;
@@ -121896,7 +123308,7 @@ pub const Checker = struct {
         }
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (try self.programExportedClassForImportBinding(stmt, local_name)) |class| {
                 if (try self.programGenericClassReference(class, anchor)) |instance| return instance;
@@ -122851,16 +124263,28 @@ pub const Checker = struct {
                     std.mem.eql(u8, self.string_interner.get(hir_mod.identifierOf(self.hir, a.target).name), "arguments") and
                     !self.immediateFunctionLocalsContain(a.target, hir_mod.identifierOf(self.hir, a.target).name) and
                     self.hasNonArrowFunctionAncestor(a.target);
-                const catch_target_t = if (target_kind == .identifier)
+                const catch_target_t = if (target_kind == .identifier and
+                    (self.hir_index_root == hir_mod.none_node_id or self.hir_has_try_stmt))
                     self.enclosingCatchBindingType(a.target, hir_mod.identifierOf(self.hir, a.target).name)
                 else
                     null;
+                const fast_ident_annotated_t: ?TypeId = if (target_kind == .identifier and
+                    !target_is_eval and
+                    !target_is_implicit_arguments and
+                    catch_target_t == null)
+                blk_fia: {
+                    const tname = self.string_interner.get(hir_mod.identifierOf(self.hir, a.target).name);
+                    if ((tname.len == 4 and std.mem.eql(u8, tname, "this")) or
+                        (tname.len == 5 and std.mem.eql(u8, tname, "await")) or
+                        (tname.len > 0 and tname[0] == '#')) break :blk_fia null;
+                    break :blk_fia self.visibleActiveAnnotatedIdentifierType(a.target);
+                } else null;
                 var target_t = if (target_is_eval)
                     types.Primitive.any
                 else if (target_is_implicit_arguments)
                     try self.argumentsObjectType()
                 else if (target_kind == .identifier)
-                    catch_target_t orelse self.typeOfIdentifierDeclared(a.target)
+                    catch_target_t orelse fast_ident_annotated_t orelse self.typeOfIdentifierDeclared(a.target)
                 else if (target_kind == .array_literal or target_kind == .object_literal)
                     types.Primitive.none
                 else blk_target: {
@@ -122906,11 +124330,13 @@ pub const Checker = struct {
                         try self.commonjs_whole_export_declared_types.put(self.gpa, node, declared_t);
                     }
                 }
-                if (target_kind == .identifier and !target_is_implicit_arguments and catch_target_t == null) {
+                if (target_kind == .identifier and !target_is_implicit_arguments and catch_target_t == null and fast_ident_annotated_t == null) {
                     if (self.visibleActiveAnnotatedIdentifierType(a.target)) |annotated_t| {
                         target_t = annotated_t;
-                    } else if (self.visibleAnnotatedIdentifierType(a.target)) |annotated_t| {
-                        target_t = annotated_t;
+                    } else if (self.hir_index_root == hir_mod.none_node_id or self.hir_has_typeof_type) {
+                        if (self.visibleAnnotatedIdentifierType(a.target)) |annotated_t| {
+                            target_t = annotated_t;
+                        }
                     }
                 }
                 // For synth-update expressions (`x++` / `x--` desugared to
@@ -124268,45 +125694,37 @@ pub const Checker = struct {
                 var constructor_accessibility_failed = false;
                 if (self.hir.kindOf(c.callee) == .identifier) {
                     const id = hir_mod.identifierOf(self.hir, c.callee);
-                    const constructor_class_display_owned = if (self.findVisibleNamedClassDecl(c.callee, id.name)) |class_decl|
-                        try self.classDisplayNameFromNode(class_decl)
-                    else
-                        null;
-                    defer if (constructor_class_display_owned) |display| self.gpa.free(display);
-                    const constructor_class_display = constructor_class_display_owned orelse self.string_interner.get(id.name);
                     if (std.mem.eql(u8, self.string_interner.get(id.name), "Symbol")) {
                         try self.report(node, TsCodes.new_expression_not_void, "Only a void function can be called with the 'new' keyword.");
                     }
-                    // TS2673 / TS2674 — instantiating a class whose
-                    // constructor is `private` (only within the class) or
-                    // `protected` (within the class or a subclass) from
-                    // outside is an error. Mirrors upstream
-                    // `checkConstructorAccessibility`. The protected case is
-                    // suppressed inside the declaring class body
-                    // (`nodeIsInsideClass`) AND inside any subclass body
-                    // (`nodeIsInsideSubclassOf`, walking the extends chain),
-                    // so `new Base()` in a `class Derived extends Base`
-                    // method is allowed while an unrelated class still errors.
-                    if (self.private_constructor_classes.contains(id.name) and
-                        !self.nodeIsInsideClass(node, id.name))
-                    {
-                        const msg = try std.fmt.allocPrint(
-                            self.diag_arena.allocator(),
-                            "Constructor of class '{s}' is private and only accessible within the class declaration.",
-                            .{constructor_class_display},
-                        );
-                        try self.report(node, TsCodes.constructor_is_private, msg);
-                        constructor_accessibility_failed = true;
-                    } else if (self.protected_constructor_classes.contains(id.name) and
+                    const is_priv_ctor = self.private_constructor_classes.contains(id.name) and
+                        !self.nodeIsInsideClass(node, id.name);
+                    const is_prot_ctor = !is_priv_ctor and
+                        self.protected_constructor_classes.contains(id.name) and
                         !self.nodeIsInsideClass(node, id.name) and
-                        !self.nodeIsInsideSubclassOf(node, id.name))
-                    {
-                        const msg = try std.fmt.allocPrint(
-                            self.diag_arena.allocator(),
-                            "Constructor of class '{s}' is protected and only accessible within the class declaration.",
-                            .{constructor_class_display},
-                        );
-                        try self.report(node, TsCodes.constructor_is_protected, msg);
+                        !self.nodeIsInsideSubclassOf(node, id.name);
+                    if (is_priv_ctor or is_prot_ctor) {
+                        const constructor_class_display_owned = if (self.findVisibleNamedClassDecl(c.callee, id.name)) |class_decl|
+                            try self.classDisplayNameFromNode(class_decl)
+                        else
+                            null;
+                        defer if (constructor_class_display_owned) |display| self.gpa.free(display);
+                        const constructor_class_display = constructor_class_display_owned orelse self.string_interner.get(id.name);
+                        if (is_priv_ctor) {
+                            const msg = try std.fmt.allocPrint(
+                                self.diag_arena.allocator(),
+                                "Constructor of class '{s}' is private and only accessible within the class declaration.",
+                                .{constructor_class_display},
+                            );
+                            try self.report(node, TsCodes.constructor_is_private, msg);
+                        } else {
+                            const msg = try std.fmt.allocPrint(
+                                self.diag_arena.allocator(),
+                                "Constructor of class '{s}' is protected and only accessible within the class declaration.",
+                                .{constructor_class_display},
+                            );
+                            try self.report(node, TsCodes.constructor_is_protected, msg);
+                        }
                         constructor_accessibility_failed = true;
                     }
                     // Accessibility rejects the call without changing the
@@ -124827,6 +126245,8 @@ pub const Checker = struct {
                     types.Primitive.any;
             },
             .call_expr => blk: {
+                const t_ce = perf_prof.nowNs();
+                defer perf_prof.addElapsed(&perf_prof.chk_call_expr_ns, t_ce);
                 const c = hir_mod.callOf(self.hir, node);
                 const synchronous_iife = self.isSynchronousDirectIife(c.callee);
                 defer if (synchronous_iife) self.applySynchronousIifeAssignmentFlow(c.callee) catch {};
@@ -125000,6 +126420,29 @@ pub const Checker = struct {
                     array_static_source_t = selected.first_arg_t;
                 }
                 const commonjs_define_property_call = (try self.commonJsDefinePropertyCall(node)) != null;
+                const t_call_args = perf_prof.nowNs();
+                const type_arg_nodes_early = hir_mod.callTypeArgs(self.hir, node);
+                const can_defer_generic_callback = !call_is_instantiation_expression and
+                    !commonjs_define_property_call and
+                    array_static_source_t == types.Primitive.none and
+                    type_arg_nodes_early.len == 0 and
+                    self.sourceMarkerPosition("/**") == null and
+                    self.hir.kindOf(c.callee) == .identifier and
+                    self.interner.isSignature(callee_t) and
+                    !self.rest_signatures.contains(callee_t) and
+                    self.signatureThisParam(callee_t) == null and
+                    blk_df: {
+                        const cname = hir_mod.identifierOf(self.hir, c.callee).name;
+                        if (self.overloads.get(cname)) |ov| {
+                            if (ov.items.len > 1) break :blk_df false;
+                        }
+                        break :blk_df self.generic_fns.contains(cname) or self.generic_signature_params.contains(callee_t);
+                    };
+                const defer_callee_params: []const TypeId = if (can_defer_generic_callback)
+                    self.interner.signatureParams(callee_t)
+                else
+                    &.{};
+                var deferred_arg_mask: u64 = 0;
                 var arg_types: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer arg_types.deinit(self.gpa);
                 for (args, 0..) |arg, arg_index| {
@@ -125011,9 +126454,50 @@ pub const Checker = struct {
                         try arg_types.append(self.gpa, array_static_source_t);
                         continue;
                     }
+                    if (can_defer_generic_callback and
+                        arg_index < 64 and
+                        arg_index < defer_callee_params.len and
+                        defer_callee_params[arg_index] < self.interner.pool.typeCount() and
+                        self.interner.pool.flagsOf(defer_callee_params[arg_index]).is_signature and
+                        self.hir.kindOf(arg) == .arrow_fn)
+                    {
+                        const af = hir_mod.fnDeclOf(self.hir, arg);
+                        if (!af.flags.is_async and !af.flags.is_generator and
+                            af.return_type == hir_mod.none_node_id and af.type_params_len == 0 and
+                            !self.callbackHasQualifiedTypeofInstantiationReturn(arg))
+                        {
+                            const af_params = hir_mod.fnParams(self.hir, arg);
+                            if (af_params.len > 0) {
+                                var all_simple_unannotated = true;
+                                for (af_params) |ap| {
+                                    if (self.hir.kindOf(ap) != .parameter) {
+                                        all_simple_unannotated = false;
+                                        break;
+                                    }
+                                    const app = hir_mod.parameterOf(self.hir, ap);
+                                    if (app.type_annotation != hir_mod.none_node_id or
+                                        app.default_value != hir_mod.none_node_id or
+                                        app.flags.is_rest or
+                                        app.name == hir_mod.none_node_id or
+                                        self.hir.kindOf(app.name) != .identifier or
+                                        self.isThisParameter(ap))
+                                    {
+                                        all_simple_unannotated = false;
+                                        break;
+                                    }
+                                }
+                                if (all_simple_unannotated) {
+                                    deferred_arg_mask |= (@as(u64, 1) << @intCast(arg_index));
+                                    try arg_types.append(self.gpa, types.Primitive.none);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     const t = try self.checkExpression(arg);
                     try arg_types.append(self.gpa, t);
                 }
+                perf_prof.addElapsed(&perf_prof.chk_call_args_ns, t_call_args);
                 if (raw_callee_t == types.Primitive.unknown) {
                     if (callee_is_zero_arg_getter_access) {
                         try self.reportGetterNotCallable(c.callee, raw_callee_t);
@@ -125219,6 +126703,14 @@ pub const Checker = struct {
                     try self.ensureForwardOverloadSet(c.callee, callee_name);
                     if (self.overloads.get(callee_name)) |overload_list| {
                         if (overload_list.items.len > 1) {
+                            if (deferred_arg_mask != 0) {
+                                for (args, 0..) |arg, ai| {
+                                    if (ai < 64 and (deferred_arg_mask & (@as(u64, 1) << @intCast(ai))) != 0) {
+                                        arg_types.items[ai] = try self.checkExpression(arg);
+                                    }
+                                }
+                                deferred_arg_mask = 0;
+                            }
                             const has_impl = self.overload_has_implementation.contains(callee_name);
                             const visible_len = if (has_impl) overload_list.items.len - 1 else overload_list.items.len;
                             const overloads = overload_list.items[0..visible_len];
@@ -125312,28 +126804,76 @@ pub const Checker = struct {
                                 break :blk try self.optionalChainResult(types.Primitive.any, call_is_optional_chain);
                             }
                             var selected_applicable: TypeId = types.Primitive.none;
+                            const has_non_tuple_spread = self.callHasNonTupleSpread(args, arg_types.items);
+                            var has_any_arg = false;
+                            for (arg_types.items) |at| {
+                                if (at == types.Primitive.any) {
+                                    has_any_arg = true;
+                                    break;
+                                }
+                            }
+                            var arg_has_spread = false;
+                            for (args) |arg| {
+                                if (self.hir.kindOf(arg) == .spread) {
+                                    arg_has_spread = true;
+                                    break;
+                                }
+                            }
+                            var cached_arg_lits: [8]?TypeId = @splat(null);
+                            const cached_lit_count = if (!arg_has_spread) @min(args.len, cached_arg_lits.len) else 0;
+                            for (0..cached_lit_count) |ai| {
+                                cached_arg_lits[ai] = try self.expressionNarrowLiteralType(args[ai]);
+                            }
                             for (overloads) |sig| {
                                 if (overload_type_arg_nodes.len > 0 and overload_type_arg_count_matches and
                                     !self.signatureTypeArgCountMatches(sig, overload_type_arg_nodes.len)) continue;
                                 if (overload_type_arg_nodes.len > 0 and
                                     !try self.explicitTypeArgsSatisfySignatureConstraints(node, sig, overload_type_arg_nodes)) continue;
-                                if (try self.signatureDefinitelyRejectsLiteralArguments(sig, args, arg_types.items)) continue;
+                                if (!arg_has_spread and args.len <= cached_arg_lits.len) {
+                                    const sig_params = self.interner.signatureParams(sig);
+                                    const sig_variadic = self.rest_signatures.contains(sig) and sig_params.len > 0;
+                                    const sig_fixed = if (sig_variadic) sig_params.len - 1 else sig_params.len;
+                                    const check_n = @min(cached_lit_count, sig_fixed);
+                                    var lit_rejected = false;
+                                    for (0..check_n) |ai| {
+                                        const arg_lit = cached_arg_lits[ai] orelse continue;
+                                        const pt = sig_params[ai];
+                                        if (pt >= self.interner.pool.typeCount()) continue;
+                                        const pf = self.interner.pool.flagsOf(pt);
+                                        if (!pf.is_literal or pf.is_enum_literal) continue;
+                                        if (arg_lit == pt) continue;
+                                        const plit = self.interner.literalOfOrNull(pt) orelse continue;
+                                        switch (plit) {
+                                            .string_lit, .number_lit, .boolean_lit => {},
+                                            else => continue,
+                                        }
+                                        if (!self.switchLiteralUnitsAreEqual(arg_lit, pt)) {
+                                            lit_rejected = true;
+                                            break;
+                                        }
+                                    }
+                                    if (lit_rejected) continue;
+                                } else if (try self.signatureDefinitelyRejectsLiteralArguments(sig, args, arg_types.items)) {
+                                    continue;
+                                }
                                 const effective_sig = if (overload_type_arg_nodes.len > 0) blk_eff: {
                                     var used_explicit_type_args = false;
-                                    break :blk_eff try self.instantiateSignatureWithExplicitTypeArgsUnchecked(node, sig, overload_type_arg_nodes, &used_explicit_type_args);
-                                } else try self.instantiateSignatureFromArgs(sig, args, arg_types.items);
+                                    const inst = try self.instantiateSignatureWithExplicitTypeArgsUnchecked(node, sig, overload_type_arg_nodes, &used_explicit_type_args);
+                                    if (!try self.inferredCallSatisfiesGenericConstraints(sig, args, arg_types.items)) continue;
+                                    break :blk_eff inst;
+                                } else (try self.instantiateSignatureFromArgsIfConstraintsSatisfied(sig, args, arg_types.items)) orelse continue;
                                 const prefers_rest_for_array_spread =
-                                    self.callHasNonTupleSpread(args, arg_types.items) and
+                                    has_non_tuple_spread and
                                     self.rest_signatures.contains(effective_sig) and
                                     (selected_applicable == types.Primitive.none or
                                         !self.rest_signatures.contains(selected_applicable));
-                                if (try self.inferredCallSatisfiesGenericConstraints(sig, args, arg_types.items) and
-                                    try self.signatureAccepts(node, effective_sig, args, arg_types.items) and
+                                if (try self.signatureAccepts(node, effective_sig, args, arg_types.items) and
                                     (selected_applicable == types.Primitive.none or
                                         prefers_rest_for_array_spread or
-                                        self.signatureHasMoreExactAnyMatches(effective_sig, selected_applicable, args, arg_types.items)))
+                                        (has_any_arg and self.signatureHasMoreExactAnyMatches(effective_sig, selected_applicable, args, arg_types.items))))
                                 {
                                     selected_applicable = effective_sig;
+                                    if (!has_non_tuple_spread and !has_any_arg) break;
                                 }
                             }
                             if (selected_applicable != types.Primitive.none) {
@@ -125425,9 +126965,32 @@ pub const Checker = struct {
                         break :blk_super self.superPropertyObjectType(visible_super_t);
                     } else if (try self.staticClassMemberAccess(m.object, m.name)) |static_access|
                         static_access.receiver_t
+                    else if (self.hir.typeOf(m.object) != types.Primitive.none)
+                        self.hir.typeOf(m.object)
                     else
                         try self.checkExpression(m.object);
-                    if (!self.callCalleeAlreadyHasMissingPropertyDiagnostic(c.callee)) {
+                    const skip_member_sig_recollect = self.interner.isSignature(effective_callee_t) and
+                        (self.generic_polymorphic_this_types.count() == 0 and
+                            (!self.hasAnyThisTypeParameter() or
+                                self.perf_caches.no_polymorphic_this_types.contains(effective_callee_t) or
+                                self.signatureIsPrimitiveOnlyNoThis(effective_callee_t))) and
+                        receiver_t >= types.Primitive.first_dynamic and
+                        receiver_t < self.interner.pool.typeCount() and
+                        blk_smr: {
+                            const rf = self.interner.pool.flagsOf(receiver_t);
+                            if (!rf.is_object_type or rf.is_union or rf.is_intersection) break :blk_smr false;
+                            var match_count: usize = 0;
+                            for (self.interner.objectMembers(receiver_t)) |mem| {
+                                if (mem.name != m.name) continue;
+                                if (mem.type != effective_callee_t) break :blk_smr false;
+                                match_count += 1;
+                                if (match_count > 1) break :blk_smr false;
+                            }
+                            break :blk_smr match_count == 1;
+                        };
+                    if (skip_member_sig_recollect) {
+                        recovered_declared_signature = true;
+                    } else if (!self.callCalleeAlreadyHasMissingPropertyDiagnostic(c.callee)) {
                         var member_sigs: std.ArrayListUnmanaged(TypeId) = .empty;
                         defer member_sigs.deinit(self.gpa);
                         try self.collectNamedMemberSignatures(receiver_t, m.name, &member_sigs);
@@ -125687,9 +127250,18 @@ pub const Checker = struct {
                         !callee_is_non_generic_inference_site and
                         (effective_callee_t == callee_t or callee_has_signature_type_params);
                     if (should_infer_call_signature) {
+                        const t_call_infer = perf_prof.nowNs();
                         const borrowed_param_ts = self.interner.signatureParams(effective_callee_t);
-                        const param_ts = try self.gpa.dupe(TypeId, borrowed_param_ts);
-                        defer self.gpa.free(param_ts);
+                        var stack_call_param_ts: [16]TypeId = undefined;
+                        const heap_call_param_ts = if (borrowed_param_ts.len > stack_call_param_ts.len)
+                            try self.gpa.dupe(TypeId, borrowed_param_ts)
+                        else
+                            null;
+                        defer if (heap_call_param_ts) |owned| self.gpa.free(owned);
+                        const param_ts: []const TypeId = if (heap_call_param_ts) |owned| owned else blk_cpts: {
+                            @memcpy(stack_call_param_ts[0..borrowed_param_ts.len], borrowed_param_ts);
+                            break :blk_cpts stack_call_param_ts[0..borrowed_param_ts.len];
+                        };
                         var call_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
                         defer call_subs.deinit(self.gpa);
                         try self.checkConstructConstrainedArgsBeforeInference(node, args, arg_types.items, effective_callee_t);
@@ -125850,7 +127422,14 @@ pub const Checker = struct {
                                                 {
                                                     inference_arg_t = contextual_evidence;
                                                     arg_types.items[i] = contextual_evidence;
+                                                    if (i < 64) deferred_arg_mask &= ~(@as(u64, 1) << @intCast(i));
                                                 }
+                                            }
+                                            if (i < 64 and (deferred_arg_mask & (@as(u64, 1) << @intCast(i))) != 0) {
+                                                const checked_t = try self.checkExpression(args[i]);
+                                                inference_arg_t = checked_t;
+                                                arg_types.items[i] = checked_t;
+                                                deferred_arg_mask &= ~(@as(u64, 1) << @intCast(i));
                                             }
                                         }
                                         const suppress_generic_callback_inference = if (arg_has_own_type_params)
@@ -125888,6 +127467,14 @@ pub const Checker = struct {
                                     }
                                 }
                             }
+                            if (deferred_arg_mask != 0) {
+                                for (args, 0..) |arg, ai| {
+                                    if (ai < 64 and (deferred_arg_mask & (@as(u64, 1) << @intCast(ai))) != 0) {
+                                        arg_types.items[ai] = try self.checkExpression(arg);
+                                    }
+                                }
+                                deferred_arg_mask = 0;
+                            }
                             // The context-sensitive callback phase can expose
                             // an enclosing, shadowed type parameter through
                             // the callback's provisional signature. Direct
@@ -125921,7 +127508,10 @@ pub const Checker = struct {
                                 &call_subs,
                             );
                         }
+                        perf_prof.addElapsed(&perf_prof.chk_call_infer_ns, t_call_infer);
                         if (call_subs.count() > 0) {
+                            const t_call_subst = perf_prof.nowNs();
+                            defer perf_prof.addElapsed(&perf_prof.chk_call_subst_ns, t_call_subst);
                             try self.normalizeCallInferenceSubstitutions(effective_callee_t, &call_subs);
                             try self.applyInferredConditionalConstraintsFromCallArgs(param_ts, arg_types.items, &call_subs);
                             try self.applyInferredConditionalConstraintsToSubs(effective_callee_t, &call_subs);
@@ -125940,6 +127530,14 @@ pub const Checker = struct {
                             }
                         }
                     }
+                    if (deferred_arg_mask != 0) {
+                        for (args, 0..) |arg, ai| {
+                            if (ai < 64 and (deferred_arg_mask & (@as(u64, 1) << @intCast(ai))) != 0) {
+                                arg_types.items[ai] = try self.checkExpression(arg);
+                            }
+                        }
+                        deferred_arg_mask = 0;
+                    }
                     const repeated_direct_candidates_are_accepted = !used_explicit_type_args and
                         self.repeatedDirectInferenceArgumentsAreAccepted(callee_t, args, arg_types.items);
                     if (used_explicit_type_args and
@@ -125953,6 +127551,7 @@ pub const Checker = struct {
                         );
                     }
                     if (!explicit_type_arg_resolution_failed and !repeated_direct_candidates_are_accepted) {
+                        const t_call_chk = perf_prof.nowNs();
                         const strict_bind_diag_start = self.diagnostics.items.len;
                         try self.checkArgsAgainstSignature(node, args, arg_types.items, effective_callee_t);
                         if (self.diagnosticExists(node, TsCodes.this_context_not_assignable)) {
@@ -125961,6 +127560,7 @@ pub const Checker = struct {
                             }
                         }
                         self.rewriteStrictBindThisMismatch(node, args, effective_callee_t, strict_bind_diag_start);
+                        perf_prof.addElapsed(&perf_prof.chk_call_chk_ns, t_call_chk);
                     }
                     if (try self.builtinPromiseInstanceCallType(c.callee, arg_types.items)) |promise_t| {
                         break :blk try self.optionalChainResult(promise_t, call_is_optional_chain);
@@ -126209,9 +127809,11 @@ pub const Checker = struct {
                         try self.checkExpression(m.object);
                     if (self.hir.kindOf(m.object) == .identifier) {
                         const object_id = hir_mod.identifierOf(self.hir, m.object);
-                        if (self.enclosingCatchBindingType(m.object, object_id.name)) |catch_t| {
+                        if ((self.hir_index_root == hir_mod.none_node_id or self.hir_has_try_stmt) and
+                            self.enclosingCatchBindingType(m.object, object_id.name) != null)
+                        {
                             object_is_catch_binding = true;
-                            obj_t = self.lookupNarrow(object_id.name) orelse catch_t;
+                            obj_t = self.lookupNarrow(object_id.name) orelse self.enclosingCatchBindingType(m.object, object_id.name).?;
                         } else if (self.lookupNarrow(object_id.name)) |flow_t| {
                             // A nested non-arrow function binds its own `this`.
                             // Keep that constructor instance over an outer
@@ -126229,8 +127831,10 @@ pub const Checker = struct {
                         const literal = hir_mod.literalStringOf(self.hir, m.object);
                         obj_t = self.interner.internStringLiteral(literal.value) catch return error.OutOfMemory;
                     }
-                    if (try self.inlineJsDocCastTypeForMemberReceiver(node, m.object, obj_t)) |cast_t| {
-                        obj_t = cast_t;
+                    if (self.sourceMarkerPosition("/**") != null) {
+                        if (try self.inlineJsDocCastTypeForMemberReceiver(node, m.object, obj_t)) |cast_t| {
+                            obj_t = cast_t;
+                        }
                     }
                 }
                 obj_t = self.resolvedRecursiveInterfaceType(obj_t);
@@ -128473,25 +130077,41 @@ pub const Checker = struct {
                 var dist_segments: std.ArrayListUnmanaged(SpreadSeg) = .empty;
                 defer dist_segments.deinit(self.gpa);
                 var dist_eligible = true;
+                var has_spread_prop = false;
+                var all_plain_ident_props = props.len <= 8;
                 var dist_has_union_spread = false;
                 for (props) |pp_scan| {
                     switch (self.hir.kindOf(pp_scan)) {
-                        .spread => {},
+                        .spread => {
+                            has_spread_prop = true;
+                            all_plain_ident_props = false;
+                        },
                         .object_property => {
                             const ops = hir_mod.objectPropertyOf(self.hir, pp_scan);
                             if (ops.is_computed or ops.value == hir_mod.none_node_id or
                                 self.hir.kindOf(ops.key) != .identifier)
                             {
                                 dist_eligible = false;
+                                all_plain_ident_props = false;
                             } else {
                                 const vk = self.hir.kindOf(ops.value);
-                                if (vk == .fn_decl or vk == .fn_expr or vk == .arrow_fn) dist_eligible = false;
+                                if (vk == .fn_decl or vk == .fn_expr or vk == .arrow_fn) {
+                                    dist_eligible = false;
+                                    const af = hir_mod.fnDeclOf(self.hir, ops.value);
+                                    if (af.flags.is_getter or af.flags.is_setter) all_plain_ident_props = false;
+                                }
                             }
                         },
-                        else => dist_eligible = false,
+                        else => {
+                            dist_eligible = false;
+                            all_plain_ident_props = false;
+                        },
                     }
-                    if (!dist_eligible) break;
                 }
+                if (!has_spread_prop) dist_eligible = false;
+                var plain_ident_seen: [8]hir_mod.StringId = undefined;
+                var plain_ident_has_plain: [8]bool = @splat(false);
+                var plain_ident_len: usize = 0;
                 var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
                 defer members.deinit(self.gpa);
                 var explicit_props: std.AutoHashMapUnmanaged(hir_mod.StringId, NodeId) = .empty;
@@ -128590,6 +130210,7 @@ pub const Checker = struct {
                     }
                 }.run;
                 const object_literal_is_destructuring = self.objectLiteralIsDestructuringTarget(node);
+                const obj_has_jsdoc = self.sourceMarkerPosition("/**") != null;
                 var prev_prop_node: NodeId = hir_mod.none_node_id;
                 for (props) |p| {
                     const prior_prop = prev_prop_node;
@@ -128797,7 +130418,7 @@ pub const Checker = struct {
                             ((value_kind == .fn_decl or value_kind == .fn_expr or value_kind == .arrow_fn) and
                                 self.memberSourceLooksMethod(p));
                         const raw_vt = self.widenLogicalNotLiteral(op.value, try self.checkExpression(op.value));
-                        const jsdoc_t = try self.jsDocTypeForLeadingNode(p);
+                        const jsdoc_t = if (obj_has_jsdoc) try self.jsDocTypeForLeadingNode(p) else null;
                         if (jsdoc_t) |target_t| {
                             const jsdoc_ok = try self.jsDocObjectPropertyValueAssignable(op.value, raw_vt, target_t);
                             if (!jsdoc_ok) {
@@ -128895,7 +130516,44 @@ pub const Checker = struct {
                     // `objectLiteralErrors`), anchoring on the later
                     // member's name node. Computed keys are excluded.
                     if (!op.is_computed) {
-                        if (try self.effectivePropertyNameForTs1119(op.key)) |eff_name| {
+                        if (all_plain_ident_props) {
+                            const key_id = hir_mod.identifierOf(self.hir, op.key).name;
+                            var found_idx: ?usize = null;
+                            for (plain_ident_seen[0..plain_ident_len], 0..) |seen_id, si| {
+                                if (seen_id == key_id) {
+                                    found_idx = si;
+                                    break;
+                                }
+                            }
+                            if (found_idx) |si| {
+                                if (!op.is_method and
+                                    !object_literal_is_destructuring and
+                                    !self.objectShorthandHasRecoveredAccessTail(op))
+                                {
+                                    const comma_separated = blk_sep: {
+                                        if (prior_prop == hir_mod.none_node_id) break :blk_sep true;
+                                        const src = self.source orelse break :blk_sep true;
+                                        const prev_end = self.hir.spanOf(prior_prop).end;
+                                        const cur_start = self.hir.spanOf(p).start;
+                                        if (cur_start <= prev_end or cur_start > src.len) break :blk_sep true;
+                                        break :blk_sep std.mem.indexOfScalar(u8, src[prev_end..cur_start], ',') != null;
+                                    };
+                                    if (plain_ident_has_plain[si] and
+                                        comma_separated and
+                                        !suppress_recovered_prefixed_numeric_duplicates)
+                                    {
+                                        try self.report(op.key, TsCodes.object_literal_duplicate_property, "An object literal cannot have multiple properties with the same name.");
+                                    }
+                                    plain_ident_has_plain[si] = true;
+                                }
+                            } else {
+                                plain_ident_seen[plain_ident_len] = key_id;
+                                plain_ident_has_plain[plain_ident_len] = !op.is_method and
+                                    !object_literal_is_destructuring and
+                                    !self.objectShorthandHasRecoveredAccessTail(op);
+                                plain_ident_len += 1;
+                            }
+                        } else if (try self.effectivePropertyNameForTs1119(op.key)) |eff_name| {
                             const member_is_accessor = blk1119: {
                                 const vk = self.hir.kindOf(op.value);
                                 if (vk != .fn_decl and vk != .fn_expr and vk != .arrow_fn) break :blk1119 false;
@@ -129007,7 +130665,7 @@ pub const Checker = struct {
                     {
                         try self.reportObjectLiteralPropertyImplicitAny(p, k.name);
                     }
-                    const jsdoc_t = try self.jsDocTypeForLeadingNode(p);
+                    const jsdoc_t = if (obj_has_jsdoc) try self.jsDocTypeForLeadingNode(p) else null;
                     if (jsdoc_t) |target_t| {
                         const jsdoc_ok = try self.jsDocObjectPropertyValueAssignable(op.value, raw_vt, target_t);
                         if (!jsdoc_ok) {
@@ -129077,7 +130735,7 @@ pub const Checker = struct {
                             if (acc_f.flags.is_setter) gop.value_ptr.has_setter = true;
                         }
                     }
-                    try explicit_props.put(self.gpa, k.name, p);
+                    if (has_spread_prop) try explicit_props.put(self.gpa, k.name, p);
                     try upsert(self.gpa, &members, .{
                         .name = k.name,
                         .type = vt,
@@ -131059,7 +132717,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(tag);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
         const section = self.virtualSectionStartForNode(tag);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section or self.hir.kindOf(stmt) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             if (imp.is_type_only) continue;
@@ -134651,7 +136309,12 @@ pub const Checker = struct {
     fn jsxNamedFunctionPropsType(self: *Checker, anchor: NodeId, tag_name: hir_mod.StringId) CheckError!?TypeId {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        const single_fn = if (self.hir_index_root == root)
+            [_]NodeId{self.root_fn_by_name.get(tag_name) orelse return null}
+        else
+            [_]NodeId{hir_mod.none_node_id};
+        const stmts: []const NodeId = if (self.hir_index_root == root) &single_fn else hir_mod.blockStmts(self.hir, root);
+        for (stmts) |stmt| {
             const decl = if (self.hir.kindOf(stmt) == .export_decl) hir_mod.exportOf(self.hir, stmt).decl else stmt;
             if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .fn_decl) continue;
             const f = hir_mod.fnDeclOf(self.hir, decl);
@@ -134683,7 +136346,12 @@ pub const Checker = struct {
     fn jsxLogicalComponentPropsType(self: *Checker, anchor: NodeId, tag_name: hir_mod.StringId) CheckError!?TypeId {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        const single_var = if (self.hir_index_root == root)
+            [_]NodeId{self.root_var_by_name.get(tag_name) orelse return null}
+        else
+            [_]NodeId{hir_mod.none_node_id};
+        const stmts: []const NodeId = if (self.hir_index_root == root) &single_var else hir_mod.blockStmts(self.hir, root);
+        for (stmts) |stmt| {
             const decl = if (self.hir.kindOf(stmt) == .export_decl) hir_mod.exportOf(self.hir, stmt).decl else stmt;
             if (decl == hir_mod.none_node_id) continue;
             const dk = self.hir.kindOf(decl);
@@ -134766,6 +136434,11 @@ pub const Checker = struct {
         const tag_name = hir_mod.identifierOf(self.hir, tag).name;
         const root = self.rootBlockFor(tag);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        if (self.hir_index_root == root) {
+            const decl = self.root_var_by_name.get(tag_name) orelse return null;
+            const variable = hir_mod.varDeclOf(self.hir, decl);
+            return try self.jsxLogicalNodeFirstPropType(tag, variable.init, prop_name);
+        }
         for (hir_mod.blockStmts(self.hir, root)) |stmt| {
             const decl = if (self.hir.kindOf(stmt) == .export_decl) hir_mod.exportOf(self.hir, stmt).decl else stmt;
             if (decl == hir_mod.none_node_id) continue;
@@ -134808,6 +136481,11 @@ pub const Checker = struct {
         const tag_name = hir_mod.identifierOf(self.hir, tag).name;
         const root = self.rootBlockFor(tag);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        if (self.hir_index_root == root) {
+            const decl = self.root_var_by_name.get(tag_name) orelse return null;
+            const variable = hir_mod.varDeclOf(self.hir, decl);
+            return try self.jsxLogicalNodeFirstMissingPropsType(tag, variable.init, attrs_t);
+        }
         for (hir_mod.blockStmts(self.hir, root)) |stmt| {
             const decl = if (self.hir.kindOf(stmt) == .export_decl) hir_mod.exportOf(self.hir, stmt).decl else stmt;
             if (decl == hir_mod.none_node_id) continue;
@@ -134853,6 +136531,19 @@ pub const Checker = struct {
                 const r = hir_mod.typeRefOf(self.hir, type_node);
                 if (r.qualifier_len != 0) return;
                 if (self.type_names.contains(r.name) or self.generic_aliases.contains(r.name)) return;
+                if (self.hir_index_root == root) {
+                    if (self.root_iface_decls.get(r.name)) |list| {
+                        if (list.items.len > 0) {
+                            try self.checkInterfaceDecl(list.items[0]);
+                            return;
+                        }
+                    }
+                    if (self.root_type_alias_by_name.get(r.name)) |decl| {
+                        try self.checkTypeAliasDecl(decl);
+                        return;
+                    }
+                    return;
+                }
                 for (hir_mod.blockStmts(self.hir, root)) |stmt| {
                     const decl = if (self.hir.kindOf(stmt) == .export_decl) hir_mod.exportOf(self.hir, stmt).decl else stmt;
                     if (decl == hir_mod.none_node_id) continue;
@@ -135467,6 +137158,10 @@ pub const Checker = struct {
         const tag_name = self.string_interner.intern(tag_text) catch return null;
         const root = self.rootBlockFor(tag);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        if (self.hir_index_root == root) {
+            const decl = self.root_fn_by_name.get(tag_name) orelse return null;
+            return .{ .decl = decl, .min_required = self.syntaxRequiredValueParameterCount(decl) };
+        }
         for (hir_mod.blockStmts(self.hir, root)) |raw| {
             const decl = self.unwrapExportDecl(raw);
             if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .fn_decl) continue;
@@ -135483,7 +137178,12 @@ pub const Checker = struct {
         const factory_id = self.string_interner.intern(root_name) catch return null;
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        const single_fn = if (self.hir_index_root == root)
+            [_]NodeId{self.root_fn_by_name.get(factory_id) orelse return null}
+        else
+            [_]NodeId{hir_mod.none_node_id};
+        const stmts: []const NodeId = if (self.hir_index_root == root) &single_fn else hir_mod.blockStmts(self.hir, root);
+        for (stmts) |raw| {
             const decl = self.unwrapExportDecl(raw);
             if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .fn_decl) continue;
             const f = hir_mod.fnDeclOf(self.hir, decl);
@@ -135824,6 +137524,70 @@ pub const Checker = struct {
 
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        if (!has_sections and self.hir_index_root == root) {
+            if (self.root_fn_by_name.get(name)) |decl| {
+                var t = self.hir.typeOf(decl);
+                if (t == types.Primitive.none) {
+                    try self.checkFnSignatureOnlyNoBody(decl);
+                    t = self.hir.typeOf(decl);
+                }
+                if (try self.overloadedFunctionValueType(name)) |overloaded_t| return overloaded_t;
+                if (t != types.Primitive.none) return t;
+            }
+            if (self.root_var_by_name.get(name)) |decl| {
+                var t = self.hir.typeOf(decl);
+                const v = hir_mod.varDeclOf(self.hir, decl);
+                if (t == types.Primitive.none and v.type_annotation != hir_mod.none_node_id) {
+                    t = try self.lowerValueTypeAnnotation(name, v.type_annotation);
+                    self.hir.setType(decl, t);
+                    if (v.name != hir_mod.none_node_id) self.hir.setType(v.name, t);
+                }
+                if (t == types.Primitive.none and v.init != hir_mod.none_node_id) {
+                    t = try self.checkedExpressionType(v.init);
+                    self.hir.setType(decl, t);
+                    if (v.name != hir_mod.none_node_id) self.hir.setType(v.name, t);
+                }
+                if (t != types.Primitive.none) return t;
+            }
+            if (self.root_class_by_name.get(name)) |decl| {
+                if (self.class_static_types.get(name)) |static_t| return static_t;
+                try self.checkClassDecl(decl);
+                if (self.class_static_types.get(name)) |static_t| return static_t;
+                const t = self.hir.typeOf(decl);
+                if (t != types.Primitive.none) return t;
+            }
+            if (self.root_namespace_by_first.get(name)) |list| {
+                for (list.items) |raw_ns| {
+                    const decl = self.unwrapExportDecl(raw_ns);
+                    if ((self.declarationName(decl) orelse continue) != name) continue;
+                    if (self.namespaceHasRuntimeValue(decl)) return try self.namespaceValueObjectType(decl);
+                }
+            }
+            if (self.nameMayBeRootImportLocal(name)) {
+                for (self.root_import_decls.items) |raw| {
+                    const imp = hir_mod.importOf(self.hir, raw);
+                    if (imp.import_equals != hir_mod.none_node_id) {
+                        if (self.importEqualsAliasName(raw)) |alias| {
+                            if (alias == name and self.importEqualsTargetHasRuntimeValue(raw, 0)) return types.Primitive.any;
+                        }
+                        continue;
+                    }
+                    if (!imp.is_type_only) {
+                        if (imp.namespace_binding != hir_mod.none_node_id and self.hir.kindOf(imp.namespace_binding) == .identifier) {
+                            if (hir_mod.identifierOf(self.hir, imp.namespace_binding).name == name) return types.Primitive.any;
+                        }
+                        if (imp.default_binding != hir_mod.none_node_id and self.hir.kindOf(imp.default_binding) == .identifier) {
+                            if (hir_mod.identifierOf(self.hir, imp.default_binding).name == name) return types.Primitive.any;
+                        }
+                        for (hir_mod.importNamed(self.hir, raw)) |spec_node| {
+                            const spec = hir_mod.importSpecifierOf(self.hir, spec_node);
+                            if (!spec.is_type_only and spec.local == name) return types.Primitive.any;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
         for (hir_mod.blockStmts(self.hir, root)) |raw| {
             if (has_sections and self.virtualSectionStartForNode(raw) != anchor_section) continue;
@@ -136686,21 +138450,31 @@ pub const Checker = struct {
     }
 
     fn pushNarrowScope(self: *Checker) !void {
-        const empty: std.AutoHashMapUnmanaged(hir_mod.StringId, TypeId) = .empty;
-        try self.narrow_scopes.append(self.gpa, empty);
-        const empty_mem: std.AutoHashMapUnmanaged(MemberKey, TypeId) = .empty;
-        try self.member_narrow_scopes.append(self.gpa, empty_mem);
+        const scope = self.narrow_scope_pool.pop() orelse
+            std.AutoHashMapUnmanaged(hir_mod.StringId, TypeId).empty;
+        try self.narrow_scopes.append(self.gpa, scope);
+        const mem_scope = self.member_narrow_scope_pool.pop() orelse
+            std.AutoHashMapUnmanaged(MemberKey, TypeId).empty;
+        try self.member_narrow_scopes.append(self.gpa, mem_scope);
     }
 
     fn popNarrowScope(self: *Checker) void {
         if (self.narrow_scopes.items.len == 0) return;
-        var top = self.narrow_scopes.items[self.narrow_scopes.items.len - 1];
-        top.deinit(self.gpa);
-        _ = self.narrow_scopes.pop();
+        var top = self.narrow_scopes.pop().?;
+        if (top.capacity() > 0 and self.narrow_scope_pool.items.len < 64) {
+            top.clearRetainingCapacity();
+            self.narrow_scope_pool.append(self.gpa, top) catch top.deinit(self.gpa);
+        } else {
+            top.deinit(self.gpa);
+        }
         if (self.member_narrow_scopes.items.len == 0) return;
-        var mtop = self.member_narrow_scopes.items[self.member_narrow_scopes.items.len - 1];
-        mtop.deinit(self.gpa);
-        _ = self.member_narrow_scopes.pop();
+        var mtop = self.member_narrow_scopes.pop().?;
+        if (mtop.capacity() > 0 and self.member_narrow_scope_pool.items.len < 64) {
+            mtop.clearRetainingCapacity();
+            self.member_narrow_scope_pool.append(self.gpa, mtop) catch mtop.deinit(self.gpa);
+        } else {
+            mtop.deinit(self.gpa);
+        }
     }
 
     /// Look up the topmost narrowed type for a member access keyed
@@ -136907,6 +138681,7 @@ pub const Checker = struct {
     }
 
     fn commonJsSectionHasWholeExportAssignment(self: *Checker, anchor: NodeId) bool {
+        if (!self.sourceHasExportsKeyword()) return false;
         const section = self.virtualSectionStartForNode(anchor);
         var node: NodeId = 1;
         while (node < self.hir.nodeCount()) : (node += 1) {
@@ -136919,6 +138694,7 @@ pub const Checker = struct {
     }
 
     fn commonJsWholeExportHasDeclaredTypeInSection(self: *Checker, anchor: NodeId) CheckError!bool {
+        if (!self.sourceHasExportsKeyword()) return false;
         const section = self.virtualSectionStartForNode(anchor);
         var node: NodeId = 1;
         while (node < self.hir.nodeCount()) : (node += 1) {
@@ -136950,6 +138726,7 @@ pub const Checker = struct {
     }
 
     fn commonJsWholeExportTypeInSection(self: *Checker, anchor: NodeId) CheckError!?TypeId {
+        if (!self.sourceHasExportsKeyword()) return null;
         const section = self.virtualSectionStartForNode(anchor);
         var candidates: std.ArrayListUnmanaged(TypeId) = .empty;
         defer candidates.deinit(self.gpa);
@@ -136992,7 +138769,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .assignment) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != section) continue;
             const assignment = hir_mod.assignmentOf(self.hir, stmt);
@@ -137017,7 +138794,7 @@ pub const Checker = struct {
         const section = self.virtualSectionStartForNode(receiver);
         const receiver_start = self.hir.spanOf(receiver).start;
         var open = false;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .assignment or
                 self.virtualSectionStartForNode(stmt) != section or
                 self.hir.spanOf(stmt).start >= receiver_start) continue;
@@ -137095,7 +138872,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(raw) != section) continue;
             const stmt = self.unwrapExportDecl(raw);
             if (stmt == hir_mod.none_node_id or self.hir.kindOf(stmt) != .assignment) continue;
@@ -137116,7 +138893,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const use_start = self.hir.spanOf(node).start;
         const section = if (self.sourceHasVirtualFilenameSections()) self.virtualSectionStartForNode(node) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             if (self.hir.spanOf(raw).start <= use_start) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(raw) != section) continue;
             const stmt = self.unwrapExportDecl(raw);
@@ -137169,7 +138946,7 @@ pub const Checker = struct {
 
         const root = self.rootBlockFor(declaration);
         if (root != hir_mod.none_node_id and self.hir.kindOf(root) == .block_stmt) {
-            for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+            for (self.rootAssignmentStmtsFor(root)) |stmt| {
                 if (self.hir.kindOf(stmt) != .assignment or !self.virtualSectionIsJsLike(stmt)) continue;
                 const assignment = hir_mod.assignmentOf(self.hir, stmt);
                 if (assignment.op != null or self.hir.kindOf(assignment.target) != .member_access) continue;
@@ -137354,7 +139131,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const anchor_start = self.hir.spanOf(anchor).start;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             const statement = self.unwrapExportDecl(raw);
             if (self.hir.spanOf(statement).start >= anchor_start or self.hir.kindOf(statement) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, statement);
@@ -137376,7 +139153,7 @@ pub const Checker = struct {
         if (!self.sourceHasCheckJsDirective() or self.hir.nodeCount() <= 1) return false;
         const root = self.rootBlockFor(1);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             const statement = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(statement) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, statement);
@@ -137404,7 +139181,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const prototype_name = self.string_interner.intern("prototype") catch return false;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             const statement = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(statement) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, statement);
@@ -137435,7 +139212,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const node_start = self.hir.spanOf(node).start;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             const statement = self.unwrapExportDecl(raw);
             if (self.hir.spanOf(statement).start <= node_start or self.hir.kindOf(statement) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, statement);
@@ -137473,7 +139250,7 @@ pub const Checker = struct {
         // source order, which tsc still resolves. Pins
         // jsdocTypeReferenceToMergedClass.
         const anchor_section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const node = self.unwrapExportDecl(stmt);
             if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .assignment) continue;
@@ -137516,7 +139293,7 @@ pub const Checker = struct {
         // whole section rather than stopping at the use point.
         const anchor_section = self.virtualSectionStartForNode(anchor);
         const prototype_name = self.string_interner.intern("prototype") catch return error.OutOfMemory;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const node = self.unwrapExportDecl(stmt);
             if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .assignment) continue;
@@ -137880,6 +139657,7 @@ pub const Checker = struct {
     /// binding takes from the function that creates the closure (#1042).
     fn lookupNarrowAt(self: *Checker, node: NodeId, name: hir_mod.StringId) ?TypeId {
         if (self.lookupNarrow(name)) |t| return t;
+        if (self.narrow_lookup_floor == 0) return null;
         if (self.isDeclNameSlot(node) or self.isPlainAssignmentTarget(node)) return null;
         return self.capturedFlowNarrow(node, name) catch null;
     }
@@ -138377,7 +140155,38 @@ pub const Checker = struct {
         var nearest_annotation = hir_mod.none_node_id;
         var nearest_start: u32 = 0;
         const candidates = self.parameter_annotations_by_name.getPtr(name) orelse return hir_mod.none_node_id;
-        for (candidates.items) |candidate| {
+        const items = candidates.items;
+        if (items.len == 0) return hir_mod.none_node_id;
+        // Common case: candidates were indexed in ascending HIR NodeId order,
+        // which is monotonic in span.start. Check endpoints/neighbors via
+        // binary search for O(log N) lookup; fall back if spans aren't sorted.
+        if (items.len >= 8) {
+            var lo: usize = 0;
+            var hi: usize = items.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (self.hir.spanOf(items[mid]).start <= use_start) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo > 0) {
+                const cand = items[lo - 1];
+                const cand_start = self.hir.spanOf(cand).start;
+                if (cand_start <= use_start and
+                    (lo == items.len or self.hir.spanOf(items[lo]).start >= cand_start) and
+                    (lo < 2 or self.hir.spanOf(items[lo - 2]).start <= cand_start))
+                {
+                    return hir_mod.parameterOf(self.hir, cand).type_annotation;
+                }
+            } else if (self.hir.spanOf(items[0]).start > use_start and
+                self.hir.spanOf(items[items.len - 1]).start >= self.hir.spanOf(items[0]).start)
+            {
+                return hir_mod.none_node_id;
+            }
+        }
+        for (items) |candidate| {
             const span = self.hir.spanOf(candidate);
             if (span.start > use_start) continue;
             const parameter = hir_mod.parameterOf(self.hir, candidate);
@@ -138390,6 +140199,7 @@ pub const Checker = struct {
     }
 
     fn recoveredSourceParameterAnnotationType(self: *Checker, node: NodeId, name: hir_mod.StringId) ?TypeId {
+        if (self.recovered_parameter_syntax_built and self.recovered_parameter_syntax.count() == 0) return null;
         const source = self.source orelse return null;
         // This recovery path recognizes TypeScript `name: Type` parameter
         // syntax that was not retained on the HIR node. JavaScript sections
@@ -138489,6 +140299,12 @@ pub const Checker = struct {
         while (parameter_node < self.hir.nodeCount()) : (parameter_node += 1) {
             if (self.hir.kindOf(parameter_node) != .parameter) continue;
             const parameter = hir_mod.parameterOf(self.hir, parameter_node);
+            if (!self.has_parse_diagnostics and parameter.type_annotation != hir_mod.none_node_id) continue;
+            const param_parent = self.hir.parentOf(parameter_node);
+            if (param_parent != hir_mod.none_node_id) {
+                const pk = self.hir.kindOf(param_parent);
+                if (pk == .object_pattern or pk == .array_pattern) continue;
+            }
             if (parameter.name == hir_mod.none_node_id or
                 self.hir.kindOf(parameter.name) != .identifier)
             {
@@ -139006,9 +140822,11 @@ pub const Checker = struct {
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .identifier) return null;
         const id = hir_mod.identifierOf(self.hir, node);
         const use_start = self.hir.spanOf(node).start;
+        var visited_root = false;
         var cur = self.hir.parentOf(node);
         while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
             const k = self.hir.kindOf(cur);
+            if (k == .block_stmt and cur == self.hir_index_root) visited_root = true;
             if (k == .fn_decl or k == .fn_expr or k == .arrow_fn) {
                 for (hir_mod.fnParams(self.hir, cur)) |p| {
                     if (self.hir.kindOf(p) != .parameter) continue;
@@ -139064,7 +140882,9 @@ pub const Checker = struct {
                 }
             }
         }
-        if (self.topLevelAnnotatedVarTypeNodeBefore(node, id.name)) |type_node| return type_node;
+        if (!visited_root) {
+            if (self.topLevelAnnotatedVarTypeNodeBefore(node, id.name)) |type_node| return type_node;
+        }
         if (self.module) |module| {
             if (module.root.lookup(id.name)) |sym| {
                 if (sym.decls.items.len == 0) return null;
@@ -141065,20 +142885,26 @@ pub const Checker = struct {
         }
 
         var selected_sig: TypeId = construct_sigs.items[0];
-        var found_applicable = false;
-        for (construct_sigs.items) |sig| {
-            const effective_sig = try self.instantiateSignatureFromArgs(sig, args, arg_types);
-            if (try self.signatureAccepts(call_node, effective_sig, args, arg_types)) {
-                selected_sig = effective_sig;
-                found_applicable = true;
-                break;
+        if (construct_sigs.items.len == 1) {
+            selected_sig = if (self.generic_signature_params.get(selected_sig) != null)
+                try self.instantiateSignatureFromArgs(selected_sig, args, arg_types)
+            else
+                selected_sig;
+        } else {
+            var found_applicable = false;
+            for (construct_sigs.items) |sig| {
+                const effective_sig = try self.instantiateSignatureFromArgs(sig, args, arg_types);
+                if (try self.signatureAccepts(call_node, effective_sig, args, arg_types)) {
+                    selected_sig = effective_sig;
+                    found_applicable = true;
+                    break;
+                }
+                if (selected_sig == construct_sigs.items[0]) selected_sig = effective_sig;
             }
-            if (selected_sig == construct_sigs.items[0]) selected_sig = effective_sig;
-        }
-
-        if (!found_applicable and construct_sigs.items.len > 1) {
-            try self.report(call_node, TsCodes.no_overload_matches, "No overload matches this call.");
-            return;
+            if (!found_applicable) {
+                try self.report(call_node, TsCodes.no_overload_matches, "No overload matches this call.");
+                return;
+            }
         }
         try self.checkArgsAgainstSignature(call_node, args, arg_types, selected_sig);
     }
@@ -141813,17 +143639,48 @@ pub const Checker = struct {
         var preserve_intersection_order = false;
         var preserve_interface_order = self.ordered_overload_types.contains(callee_t);
         if (self.hir.kindOf(callee) != .member_access and
-            callee_t < self.interner.pool.typeCount() and
-            self.unionMembersAreDirectCallSignatures(callee_t))
+            callee_t < self.interner.pool.typeCount())
         {
-            return null;
+            if (self.interner.isSignature(callee_t) and
+                (arg_types.len == 0 or !self.containsFreeTypeParameter(callee_t)))
+            {
+                return null;
+            }
+            if (self.unionMembersAreDirectCallSignatures(callee_t)) {
+                return null;
+            }
         }
         if (self.hir.kindOf(callee) == .member_access) {
             const m = hir_mod.memberOf(self.hir, callee);
-            const receiver_t = if (try self.staticClassMemberAccess(m.object, m.name)) |static_access|
+            const receiver_t = if (self.nodeIsSuperReference(m.object)) blk_sup: {
+                const super_id = self.string_interner.intern("super") catch return error.OutOfMemory;
+                const visible_super_t = self.lookupNarrow(super_id) orelse break :blk_sup types.Primitive.any;
+                break :blk_sup self.superPropertyObjectType(visible_super_t);
+            } else if (try self.staticClassMemberAccess(m.object, m.name)) |static_access|
                 static_access.receiver_t
+            else if (self.hir.typeOf(m.object) != types.Primitive.none)
+                self.hir.typeOf(m.object)
             else
                 try self.checkExpression(m.object);
+            if (receiver_t >= types.Primitive.first_dynamic and receiver_t < self.interner.pool.typeCount()) {
+                const rf = self.interner.pool.flagsOf(receiver_t);
+                if (rf.is_object_type and !rf.is_union and !rf.is_intersection and !rf.is_type_parameter and !rf.is_instantiation) {
+                    var single_sig: TypeId = types.Primitive.none;
+                    var match_count: usize = 0;
+                    for (self.interner.objectMembers(receiver_t)) |mem| {
+                        if (mem.name != m.name) continue;
+                        match_count += 1;
+                        single_sig = mem.type;
+                        if (match_count > 1) break;
+                    }
+                    if (match_count == 1 and
+                        self.interner.isSignature(single_sig) and
+                        (arg_types.len == 0 or !self.containsFreeTypeParameter(single_sig)))
+                    {
+                        return null;
+                    }
+                }
+            }
             preserve_interface_order = self.ordered_overload_types.contains(receiver_t);
             try self.collectNamedMemberSignatures(receiver_t, m.name, &sigs);
             for (sigs.items) |*signature| {
@@ -141888,8 +143745,7 @@ pub const Checker = struct {
         var selected_raw_sig: TypeId = types.Primitive.none;
         for (sigs.items) |sig| {
             if (try self.signatureDefinitelyRejectsLiteralArguments(sig, args, arg_types)) continue;
-            if (!try self.inferredCallSatisfiesGenericConstraints(sig, args, arg_types)) continue;
-            const effective_sig = try self.instantiateSignatureFromArgs(sig, args, arg_types);
+            const effective_sig = (try self.instantiateSignatureFromArgsIfConstraintsSatisfied(sig, args, arg_types)) orelse continue;
             if (!try self.signatureAccepts(call_node, effective_sig, args, arg_types)) continue;
             if (preserve_intersection_order or preserve_interface_order) {
                 selected_applicable = effective_sig;
@@ -141993,8 +143849,16 @@ pub const Checker = struct {
         const m = hir_mod.memberOf(self.hir, callee);
         const receiver_t = if (try self.staticClassMemberAccess(m.object, m.name)) |static_access|
             static_access.receiver_t
+        else if (self.hir.typeOf(m.object) != types.Primitive.none)
+            self.hir.typeOf(m.object)
         else
             try self.checkExpression(m.object);
+        if (self.interner.isSignature(callee_t) and self.signatureThisParam(callee_t) == null) {
+            const receiver_is_union = receiver_t >= types.Primitive.first_dynamic and
+                receiver_t < self.interner.pool.typeCount() and
+                self.interner.pool.flagsOf(receiver_t).is_union;
+            if (!receiver_is_union) return;
+        }
         var saw_this_param = false;
         var unmet_this: std.ArrayListUnmanaged(TypeId) = .empty;
         defer unmet_this.deinit(self.gpa);
@@ -142247,6 +144111,7 @@ pub const Checker = struct {
         args: []const NodeId,
         arg_types: []const TypeId,
     ) CheckError!void {
+        if (self.interner.isSignature(callee_t) and self.signatureThisParam(callee_t) == null) return;
         var call_sigs: std.ArrayListUnmanaged(TypeId) = .empty;
         defer call_sigs.deinit(self.gpa);
         try self.collectCallSignatures(callee_t, &call_sigs);
@@ -142264,6 +144129,14 @@ pub const Checker = struct {
                 }
             }
         } else {
+            var any_has_this_param = false;
+            for (call_sigs.items) |sig| {
+                if (self.signatureThisParam(sig) != null) {
+                    any_has_this_param = true;
+                    break;
+                }
+            }
+            if (!any_has_this_param) return;
             for (call_sigs.items) |sig| {
                 if (!try self.signatureAccepts(call_node, sig, args, arg_types)) continue;
                 const this_t = self.signatureThisParam(sig) orelse {
@@ -142360,7 +144233,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(callee);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(callee);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.sourceHasVirtualFilenameSections() and self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -142499,7 +144372,7 @@ pub const Checker = struct {
         defer self.gpa.free(resolved);
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (!self.virtualSectionMatchesResolvedModule(stmt, resolved, spec) or self.hir.kindOf(stmt) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, stmt);
             if (assignment.op != null or !self.memberAccessIsModuleExports(assignment.target) or
@@ -142530,7 +144403,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         var saw_direct_object = false;
         var saw_nested_member = false;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (!self.virtualSectionMatchesResolvedModule(stmt, resolved, spec) or self.hir.kindOf(stmt) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, stmt);
             if (assignment.op != null) continue;
@@ -142562,7 +144435,7 @@ pub const Checker = struct {
         defer self.gpa.free(resolved);
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (!self.virtualSectionMatchesResolvedModule(stmt, resolved, spec) or self.hir.kindOf(stmt) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, stmt);
             if (assignment.op != null or self.commonJsExportsObjectPropertyName(assignment.target) != export_name) continue;
@@ -142965,6 +144838,91 @@ pub const Checker = struct {
         try self.applyInferredConditionalConstraintsFromCallArgs(self.interner.signatureParams(sig), arg_types, &subs);
         try self.applyInferredConditionalConstraintsToSubs(sig, &subs);
         return self.substituteType(sig, &subs) catch sig;
+    }
+
+    fn instantiateSignatureFromArgsIfConstraintsSatisfied(
+        self: *Checker,
+        sig: TypeId,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+    ) CheckError!?TypeId {
+        const declared_params = self.generic_signature_params.get(sig) orelse return sig;
+        var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+        defer subs.deinit(self.gpa);
+        try self.inferCallSubstitutions(sig, args, arg_types, &subs);
+        try self.applyGenericSignatureDefaults(sig, &subs);
+        if (subs.count() > 0) {
+            try self.normalizeCallInferenceSubstitutions(sig, &subs);
+            try self.applyInferredConditionalConstraintsFromCallArgs(self.interner.signatureParams(sig), arg_types, &subs);
+            try self.applyInferredConditionalConstraintsToSubs(sig, &subs);
+        }
+        if (!try self.inferredSubsSatisfyGenericConstraints(sig, declared_params, args, arg_types, &subs)) {
+            return null;
+        }
+        if (subs.count() == 0) return sig;
+        return self.substituteType(sig, &subs) catch sig;
+    }
+
+    fn inferredSubsSatisfyGenericConstraints(
+        self: *Checker,
+        sig: TypeId,
+        declared_params: []const TypeId,
+        args: []const NodeId,
+        arg_types: []const TypeId,
+        subs: *const std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        const sig_params = self.interner.signatureParams(sig);
+        var stack_params: [16]TypeId = undefined;
+        var heap_params: ?[]TypeId = null;
+        defer if (heap_params) |hp| self.gpa.free(hp);
+        const param_ts: []const TypeId = if (sig_params.len <= stack_params.len) blk_p: {
+            @memcpy(stack_params[0..sig_params.len], sig_params);
+            break :blk_p stack_params[0..sig_params.len];
+        } else blk_p: {
+            const hp = try self.gpa.dupe(TypeId, sig_params);
+            heap_params = hp;
+            break :blk_p hp;
+        };
+        var arg_i: usize = 0;
+        while (arg_i < args.len and arg_i < arg_types.len) : (arg_i += 1) {
+            const fixed_pos = self.fixedParamPositionBeforeArg(args, arg_types, arg_i);
+            if (fixed_pos >= param_ts.len) continue;
+            const type_param = param_ts[fixed_pos];
+            if (type_param >= self.interner.pool.typeCount() or
+                !self.interner.pool.flagsOf(type_param).is_type_parameter)
+            {
+                continue;
+            }
+            if (std.mem.indexOfScalar(TypeId, declared_params, type_param) == null) continue;
+            const candidate = subs.get(type_param) orelse arg_types[arg_i];
+            if (candidate == types.Primitive.any or
+                candidate == types.Primitive.unknown or
+                candidate == types.Primitive.never)
+            {
+                continue;
+            }
+            const raw_constraint = self.typeParameterConstraint(type_param) orelse continue;
+            if (raw_constraint == types.Primitive.any or
+                raw_constraint == types.Primitive.unknown or
+                raw_constraint == types.Primitive.none)
+            {
+                continue;
+            }
+            const constraint = self.substituteType(raw_constraint, subs) catch raw_constraint;
+            const array_literal_satisfies = self.hir.kindOf(args[arg_i]) == .array_literal and
+                try self.arrayLiteralAssignableToTarget(args[arg_i], constraint);
+            const object_literal_satisfies = self.hir.kindOf(args[arg_i]) == .object_literal and
+                (self.objectLiteralAssignableToTarget(args[arg_i], arg_types[arg_i], constraint) catch false);
+            const satisfies = !self.strictNullishInferenceExcludedByConstraint(candidate, constraint) and
+                ((try self.literalSatisfiesRecursiveTemplatePathConstraint(raw_constraint, candidate, subs)) or
+                    array_literal_satisfies or
+                    object_literal_satisfies or
+                    self.functionObjectTargetAcceptsArgument(candidate, constraint, 0) or
+                    (!self.builtinFunctionSourceCannotSatisfyCallTarget(candidate, constraint) and
+                        (try self.genericConstraintAssignable(candidate, constraint))));
+            if (!satisfies) return false;
+        }
+        return true;
     }
 
     fn applyGenericSignatureDefaults(
@@ -148295,6 +150253,21 @@ pub const Checker = struct {
         const function = hir_mod.fnDeclOf(self.hir, fn_node);
         if (function.body == hir_mod.none_node_id) return false;
         const body_span = self.hir.spanOf(function.body);
+        if (self.hir_index_root != hir_mod.none_node_id) {
+            for (self.hir_write_nodes.items) |candidate| {
+                const span = self.hir.spanOf(candidate);
+                if (span.start < body_span.start or span.end > body_span.end) continue;
+                if (self.enclosingFunctionLike(candidate) != fn_node) continue;
+                const target = switch (self.hir.kindOf(candidate)) {
+                    .assignment => hir_mod.assignmentOf(self.hir, candidate).target,
+                    .update_op => self.hir.update_payloads.items[self.hir.payloads.items[candidate]].operand,
+                    .for_in_stmt, .for_of_stmt => hir_mod.forInOf(self.hir, candidate).target,
+                    else => continue,
+                };
+                if (self.assignmentTargetTouchesDependentNames(target, names)) return true;
+            }
+            return false;
+        }
         var candidate: NodeId = 0;
         while (candidate < self.hir.nodeCount()) : (candidate += 1) {
             const span = self.hir.spanOf(candidate);
@@ -148732,10 +150705,22 @@ pub const Checker = struct {
             self.interner.unionMembers(static_t)
         else
             single_buf[0..];
-        const members = try self.gpa.dupe(TypeId, source_members);
-        defer self.gpa.free(members);
-        var keep: std.ArrayListUnmanaged(TypeId) = .empty;
-        defer keep.deinit(self.gpa);
+        var stack_members: [16]TypeId = undefined;
+        var heap_members: ?[]TypeId = null;
+        defer if (heap_members) |hm| self.gpa.free(hm);
+        const members: []const TypeId = if (source_members.len <= stack_members.len) blk_m: {
+            @memcpy(stack_members[0..source_members.len], source_members);
+            break :blk_m stack_members[0..source_members.len];
+        } else blk_m: {
+            const hm = try self.gpa.dupe(TypeId, source_members);
+            heap_members = hm;
+            break :blk_m hm;
+        };
+        var stack_keep: [16]TypeId = undefined;
+        var keep_len: usize = 0;
+        var heap_keep: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer heap_keep.deinit(self.gpa);
+        const use_heap_keep = members.len > stack_keep.len;
         for (members) |variant| {
             const candidate = self.resolveGenericType(variant) catch variant;
             const disc_t = (try self.lookupObjectMember(candidate, prop_name)) orelse continue;
@@ -148746,18 +150731,22 @@ pub const Checker = struct {
                 try self.discriminantTypeMatchesLiteral(disc_t, lit_t)
             else
                 !(self.engine.isAssignableTo(disc_t, lit_t) catch false);
-            if (keep_variant) try keep.append(self.gpa, candidate);
+            if (keep_variant) {
+                if (use_heap_keep) {
+                    try heap_keep.append(self.gpa, candidate);
+                } else {
+                    stack_keep[keep_len] = candidate;
+                    keep_len += 1;
+                }
+            }
         }
-        const narrowed: TypeId = if (keep.items.len == 0)
-            // Exhausted: every variant was excluded. The discriminant
-            // is `never` ÃÂ¢ÃÂÃÂ TS uses this for exhaustiveness checks
-            // (e.g. `let x: never = s` in a switch's default branch
-            // after every case is covered).
+        const kept = if (use_heap_keep) heap_keep.items else stack_keep[0..keep_len];
+        const narrowed: TypeId = if (kept.len == 0)
             types.Primitive.never
-        else if (keep.items.len == 1)
-            keep.items[0]
+        else if (kept.len == 1)
+            kept[0]
         else
-            self.interner.internUnion(keep.items) catch return;
+            self.interner.internUnion(kept) catch return;
         try self.recordNarrow(obj_name, narrowed);
     }
 
@@ -149934,14 +151923,18 @@ pub const Checker = struct {
     }
 
     fn typeOfIdentifier(self: *Checker, node: NodeId) TypeId {
+        const t_id = perf_prof.nowNs();
+        perf_prof.add(&perf_prof.chk_ident_cnt, 1);
+        defer perf_prof.addElapsed(&perf_prof.chk_ident_ns, t_id);
         const id = hir_mod.identifierOf(self.hir, node);
         const name_str = self.string_interner.get(id.name);
-        const is_this = std.mem.eql(u8, name_str, "this");
-        if (!self.isDeclNameSlot(node)) {
+        const is_this = name_str.len == 4 and std.mem.eql(u8, name_str, "this");
+        const is_decl_slot = self.isDeclNameSlot(node);
+        if (!is_decl_slot) {
             if (self.automaticArrayReferenceType(node, id.name) catch null) |array_type| return array_type;
         }
         const this_rebound_plain_function = is_this and self.thisInsideNonArrowPlainFunction(node);
-        if (std.mem.eql(u8, name_str, "await") and self.identifierHasClassStaticAwaitContext(node)) {
+        if (name_str.len == 5 and std.mem.eql(u8, name_str, "await") and self.identifierHasClassStaticAwaitContext(node)) {
             if (self.identifierIsObjectLiteralShorthand(node)) {
                 self.reportAt(node, self.hir.spanOf(node).end + 1, 1005, "':' expected.") catch {};
             } else {
@@ -149949,27 +151942,19 @@ pub const Checker = struct {
             }
             return types.Primitive.any;
         }
-        // ECMAScript private-name LHS of `in` operator
-        // (`#field in obj`) is a dedicated syntactic form (ES2022
-        // brand check). The identifier is not a regular value
-        // reference, so suppress the normal TS2304 lookup-failure
-        // path. Mirrors upstream `privateNameInInExpression*`
-        // baselines which expect no TS2304 here.
-        if (std.mem.startsWith(u8, name_str, "#") and self.privateIdentifierIsInExpressionLhs(node)) {
+        if (name_str.len > 0 and name_str[0] == '#' and self.privateIdentifierIsInExpressionLhs(node)) {
             return types.Primitive.any;
         }
-        // Field initializers are evaluated in the constructor's lexical
-        // environment under legacy class-field semantics. Check this before
-        // narrow/module lookup so an outer binding with the same name cannot
-        // hide the constructor-local TS2301.
-        if (self.constructorFieldLocalRef(node, id.name)) |info| {
-            self.reportFieldInitializerConstructorLocalOnce(node, info, id.name) catch {};
-            return types.Primitive.any;
+        if (self.hir_index_root == hir_mod.none_node_id or self.hir_has_class_decl) {
+            if (self.constructorFieldLocalRef(node, id.name)) |info| {
+                self.reportFieldInitializerConstructorLocalOnce(node, info, id.name) catch {};
+                return types.Primitive.any;
+            }
         }
-        // A read inside the variable's own initializer, or its `for...in` /
-        // `for...of` source, sees the binding in its temporal dead zone,
-        // whatever an outer scope binds to the name (#1036).
-        if (!self.isDeclNameSlot(node) and !self.nodeHasAncestorKind(node, .typeof_type)) {
+        if (!is_decl_slot and
+            ((self.hir_index_root != hir_mod.none_node_id and !self.hir_has_typeof_type) or
+                !self.nodeHasAncestorKind(node, .typeof_type)))
+        {
             if (self.selfInitializerBinding(node, id.name) catch null) |binding| {
                 if (self.reportSelfInitializerReference(node, id.name, binding) catch null) |self_t| return self_t;
             }
@@ -150032,7 +152017,7 @@ pub const Checker = struct {
             return types.Primitive.any;
         }
 
-        if (std.mem.eql(u8, name_str, "arguments") and
+        if (name_str.len == 9 and std.mem.eql(u8, name_str, "arguments") and
             !self.immediateFunctionLocalsContain(node, id.name) and
             self.hasNonArrowFunctionAncestor(node) and
             self.argumentsClassContext(node) == .none and
@@ -150044,7 +152029,7 @@ pub const Checker = struct {
 
         // Catch bindings shadow outer annotations and hoisted variables for
         // the whole catch block, including nested functions.
-        if (!self.isDeclNameSlot(node)) {
+        if (!is_decl_slot and (self.hir_index_root == hir_mod.none_node_id or self.hir_has_try_stmt)) {
             if (self.enclosingCatchBindingType(node, id.name)) |catch_t| {
                 return self.lookupNarrowAt(node, id.name) orelse catch_t;
             }
@@ -150062,7 +152047,7 @@ pub const Checker = struct {
             var active_annotation_t: ?TypeId = null;
             var visible_annotation_node: ?NodeId = null;
             var cached_visible_annotation_t: ?TypeId = null;
-            if (!self.isDeclNameSlot(node)) {
+            if (!is_decl_slot and !is_this) {
                 visible_annotation_node = self.visibleAnnotatedIdentifierTypeNode(node);
                 if (visible_annotation_node) |type_node| {
                     cached_visible_annotation_t = self.cachedSimpleAnnotatedIdentifierType(type_node, id.name);
@@ -150076,7 +152061,7 @@ pub const Checker = struct {
                     }
                 }
             }
-            if (!self.isDeclNameSlot(node)) {
+            if (!is_decl_slot and !is_this) {
                 const may_have_evolving_any = self.sourceMayHaveUntypedEvolvingAnyCandidate();
                 const is_evolving_untyped = may_have_evolving_any and self.identifierIsUntypedUninitializedVar(node);
                 const recovered_annotation_t = if (visible_annotation_node == null)
@@ -150139,11 +152124,46 @@ pub const Checker = struct {
                     }
                     return types.Primitive.any;
                 }
-                if (!is_evolving_untyped and self.sourceHasDirectSelfConditionalAssignmentBeforeUse(node, id.name)) {
+                if (may_have_evolving_any and !is_evolving_untyped and self.sourceHasDirectSelfConditionalAssignmentBeforeUse(node, id.name)) {
                     if ((self.recoveredEvolvingAnyFlowTypeAt(node, id.name) catch null) != null) return types.Primitive.any;
                 }
                 active_annotation_t = cached_visible_annotation_t orelse
-                    self.visibleActiveAnnotatedIdentifierTypeInner(node, recovered_annotation_t, true);
+                    if (visible_annotation_node == null and
+                        recovered_annotation_t == null and
+                        self.hir_index_root != hir_mod.none_node_id and
+                        !self.hir_has_for_in_or_of and
+                        !self.hir_has_annotated_pattern_decl)
+                    blk_va: {
+                        if (self.findVisibleSameNameValueBinding(node, id.name) != null) break :blk_va null;
+                        const use_start = self.hir.spanOf(node).start;
+                        const nearest_annotation = self.nearestPriorParameterAnnotation(id.name, use_start);
+                        if (nearest_annotation != hir_mod.none_node_id) {
+                            break :blk_va self.lowerActiveValueTypeAnnotation(id.name, nearest_annotation) catch types.Primitive.any;
+                        }
+                        if (self.module) |module| {
+                            if (module.root.lookup(id.name)) |sym| {
+                                if (sym.decls.items.len > 0) {
+                                    const decl = sym.decls.items[0];
+                                    const dk = self.hir.kindOf(decl);
+                                    if (dk == .var_decl or dk == .let_decl or dk == .const_decl) {
+                                        const v = hir_mod.varDeclOf(self.hir, decl);
+                                        if (v.type_annotation != hir_mod.none_node_id) {
+                                            if (v.name != hir_mod.none_node_id) {
+                                                const name_kind = self.hir.kindOf(v.name);
+                                                if (name_kind == .object_pattern or name_kind == .array_pattern) {
+                                                    const declared_t = (self.lowerActiveValueTypeAnnotation(id.name, v.type_annotation) catch types.Primitive.any) orelse break :blk_va null;
+                                                    if (self.typeOfPatternBinding(v.name, declared_t, id.name)) |bt| break :blk_va bt;
+                                                }
+                                            }
+                                            const active_t = (self.lowerActiveValueTypeAnnotation(id.name, v.type_annotation) catch types.Primitive.any) orelse break :blk_va null;
+                                            break :blk_va self.adjustAmbientUnresolvedBareTypeAnnotation(v.is_ambient, v.type_annotation, active_t) catch types.Primitive.any;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break :blk_va null;
+                    } else self.visibleActiveAnnotatedIdentifierTypeInner(node, recovered_annotation_t, true);
                 // Evolving-any recovery belongs to the binding at this read.
                 // An earlier `let y;` must not supply `undefined` when a
                 // loop initializer declares a new, initialized `const y`.
@@ -150175,8 +152195,10 @@ pub const Checker = struct {
                     }
                 }
             }
-            if (!self.priming_annotated_loop_flow and
-                !self.isDeclNameSlot(node) and
+            if (active_annotation_t != null and
+                !self.priming_annotated_loop_flow and
+                !is_decl_slot and
+                (self.hir_index_root == hir_mod.none_node_id or self.hir_has_loop_stmt) and
                 self.nodeIsInsideSameFunctionLoop(node))
             {
                 if (active_annotation_t) |declared_t| {
@@ -150201,7 +152223,7 @@ pub const Checker = struct {
             // narrow for a name that a class in this file declares anew.
             // Resolve the declaration in this file before consulting that
             // cross-file flow state.
-            if (!self.isDeclNameSlot(node) and
+            if (!is_decl_slot and !is_this and
                 self.sourceHasVirtualFilenameSections() and
                 self.virtualSectionIsJsLike(node))
             {
@@ -150225,11 +152247,11 @@ pub const Checker = struct {
                 // this the narrow (the plain signature) would shadow the
                 // augmented type for later reads. Skip the LHS object of an
                 // expando assignment so we don't recurse needlessly.
-                if (!self.isDeclNameSlot(node)) {
+                if (!is_decl_slot) {
                     if (self.expandoAugmentedNarrowType(id.name, node, t) catch null) |aug_t| return aug_t;
                     if (self.checkJsLocalDefinePropertyAugmentedType(id.name, node, t) catch null) |aug_t| return aug_t;
                 }
-                if ((t == types.Primitive.any or t == types.Primitive.unknown) and !self.isDeclNameSlot(node)) {
+                if ((t == types.Primitive.any or t == types.Primitive.unknown) and !is_decl_slot) {
                     if (active_annotation_t) |declared_t| {
                         // A truthiness guard on `any | null | undefined`
                         // legitimately narrows to `any`. Do not restore the
@@ -150239,21 +152261,23 @@ pub const Checker = struct {
                         if (declared_non_null == t) return t;
                         if (declared_t != types.Primitive.any and declared_t != types.Primitive.unknown) return declared_t;
                     }
-                } else if (!self.isDeclNameSlot(node)) {
+                } else if (!is_decl_slot) {
                     if (active_annotation_t) |declared_t| {
-                        const declared_non_null = self.subtractNullUndefined(declared_t) catch declared_t;
-                        if (self.engine.weakTypeNoCommonProperties(t, declared_t) or
-                            self.engine.weakTypeNoCommonProperties(t, declared_non_null)) return declared_t;
-                        if (declared_t != types.Primitive.any and
-                            declared_t != types.Primitive.unknown and
-                            declared_t != types.Primitive.none and
-                            !self.unionContainsExactType(declared_t, t) and
-                            !self.instanceofFallthroughUnionCoversIntersection(t, declared_t) and
-                            !self.narrowedNamedTypeFitsDeclaredUnion(node, declared_t, t) and
-                            !self.flowTypeFitsDeclaredType(t, declared_t) and
-                            !(self.compoundNarrowFitsDeclaredType(id.name, t, declared_t) catch false))
-                        {
-                            return declared_t;
+                        if (t != declared_t) {
+                            const declared_non_null = self.subtractNullUndefined(declared_t) catch declared_t;
+                            if (self.engine.weakTypeNoCommonProperties(t, declared_t) or
+                                self.engine.weakTypeNoCommonProperties(t, declared_non_null)) return declared_t;
+                            if (declared_t != types.Primitive.any and
+                                declared_t != types.Primitive.unknown and
+                                declared_t != types.Primitive.none and
+                                !self.unionContainsExactType(declared_t, t) and
+                                !self.instanceofFallthroughUnionCoversIntersection(t, declared_t) and
+                                !self.narrowedNamedTypeFitsDeclaredUnion(node, declared_t, t) and
+                                !self.flowTypeFitsDeclaredType(t, declared_t) and
+                                !(self.compoundNarrowFitsDeclaredType(id.name, t, declared_t) catch false))
+                            {
+                                return declared_t;
+                            }
                         }
                     }
                 }
@@ -150454,106 +152478,108 @@ pub const Checker = struct {
         if (std.mem.eql(u8, name_str, "arguments") and self.hasNonArrowFunctionAncestor(node)) {
             return self.argumentsObjectType() catch types.Primitive.any;
         }
-        if (!self.isDeclNameSlot(node) and !self.identifierIsExportEqualsTarget(node) and
-            self.importedNamespaceOnlyValueUse(id.name, node) and
-            // An `export type * as` alias is still a namespace, but the
-            // source restriction takes precedence: TypeScript reports TS1362
-            // at a value use, not the generic namespace-only TS2708.
-            self.externalTypeOnlyOriginKind(id.name, node) != .export_type)
-        {
-            self.reportNamespaceAsValue(node, id.name) catch {};
-            return types.Primitive.any;
-        }
-        if (!self.isDeclNameSlot(node) and !self.identifierIsExportEqualsTarget(node) and
-            !self.nodeHasAncestorKind(node, .typeof_type) and !self.isComputedKeyInAmbientClassMember(node) and
-            !self.isTypeOnlyValueUseInAmbientClassHeritage(node) and
-            !self.isBuiltinName(id.name) and self.typeOnlyImportLocal(id.name, node) and
-            !self.valueNameShadowsImport(id.name, node))
-        {
-            if (self.typeOnlyValueUseCoveredByVerbatimDefaultExport(node)) return types.Primitive.any;
-            // Narrowing re-reads an identifier; TypeScript reports each use once.
-            if (self.diagnosticExists(node, TsCodes.type_only_import_used_as_value)) return types.Primitive.any;
-            const msg = std.fmt.allocPrint(
-                self.diag_arena.allocator(),
-                "'{s}' cannot be used as a value because it was imported using 'import type'.",
-                .{name_str},
-            ) catch return types.Primitive.any;
-            self.diagnostics.append(self.gpa, .{
-                .node = node,
-                .code = TsCodes.type_only_import_used_as_value,
-                .message = msg,
-            }) catch return types.Primitive.any;
-            return types.Primitive.any;
-        }
-        const external_type_only_origin = if (!self.isDeclNameSlot(node) and
-            !self.nodeHasAncestorKind(node, .typeof_type) and
-            !self.isComputedKeyInAmbientClassMember(node) and
-            !self.isTypeOnlyValueUseInAmbientClassHeritage(node))
-            self.externalTypeOnlyOriginKind(id.name, node)
-        else
-            TypeOnlyOriginKind.none;
-        if (!self.isDeclNameSlot(node) and !self.nodeHasAncestorKind(node, .typeof_type) and
-            !self.isComputedKeyInAmbientClassMember(node) and
-            !self.isTypeOnlyValueUseInAmbientClassHeritage(node) and
-            (((self.crossModuleTypeOnlyImportOrigin(id.name, node) catch null) != null and
-                !self.valueNameShadowsImport(id.name, node)) or
-                external_type_only_origin == .import_type))
-        {
-            if (self.diagnosticExists(node, TsCodes.type_only_import_used_as_value)) return types.Primitive.any;
-            const msg = std.fmt.allocPrint(
-                self.diag_arena.allocator(),
-                "'{s}' cannot be used as a value because it was imported using 'import type'.",
-                .{name_str},
-            ) catch return types.Primitive.any;
-            self.diagnostics.append(self.gpa, .{
-                .node = node,
-                .code = TsCodes.type_only_import_used_as_value,
-                .message = msg,
-            }) catch return types.Primitive.any;
-            return types.Primitive.any;
-        }
-        // TS1362 — a name imported normally but exported type-only by its
-        // source module, used as a value (cross-module sibling of TS1361).
-        if (!self.isDeclNameSlot(node) and !self.identifierIsExportEqualsTarget(node) and
-            !self.nodeHasAncestorKind(node, .typeof_type) and !self.isComputedKeyInAmbientClassMember(node) and
-            !self.isTypeOnlyValueUseInAmbientClassHeritage(node) and
-            !self.typeOnlyValueUseCoveredByVerbatimDefaultExport(node) and
-            (if (self.sourceHasVirtualFilenameSections())
-                self.nameIsCrossModuleTypeOnlyExport(id.name, node) and !self.valueNameShadowsImport(id.name, node)
+        if (self.nameMayBeRootImportLocal(id.name)) {
+            if (!self.isDeclNameSlot(node) and !self.identifierIsExportEqualsTarget(node) and
+                self.importedNamespaceOnlyValueUse(id.name, node) and
+                // An `export type * as` alias is still a namespace, but the
+                // source restriction takes precedence: TypeScript reports TS1362
+                // at a value use, not the generic namespace-only TS2708.
+                self.externalTypeOnlyOriginKind(id.name, node) != .export_type)
+            {
+                self.reportNamespaceAsValue(node, id.name) catch {};
+                return types.Primitive.any;
+            }
+            if (!self.isDeclNameSlot(node) and !self.identifierIsExportEqualsTarget(node) and
+                !self.nodeHasAncestorKind(node, .typeof_type) and !self.isComputedKeyInAmbientClassMember(node) and
+                !self.isTypeOnlyValueUseInAmbientClassHeritage(node) and
+                !self.isBuiltinName(id.name) and self.typeOnlyImportLocal(id.name, node) and
+                !self.valueNameShadowsImport(id.name, node))
+            {
+                if (self.typeOnlyValueUseCoveredByVerbatimDefaultExport(node)) return types.Primitive.any;
+                // Narrowing re-reads an identifier; TypeScript reports each use once.
+                if (self.diagnosticExists(node, TsCodes.type_only_import_used_as_value)) return types.Primitive.any;
+                const msg = std.fmt.allocPrint(
+                    self.diag_arena.allocator(),
+                    "'{s}' cannot be used as a value because it was imported using 'import type'.",
+                    .{name_str},
+                ) catch return types.Primitive.any;
+                self.diagnostics.append(self.gpa, .{
+                    .node = node,
+                    .code = TsCodes.type_only_import_used_as_value,
+                    .message = msg,
+                }) catch return types.Primitive.any;
+                return types.Primitive.any;
+            }
+            const external_type_only_origin = if (!self.isDeclNameSlot(node) and
+                !self.nodeHasAncestorKind(node, .typeof_type) and
+                !self.isComputedKeyInAmbientClassMember(node) and
+                !self.isTypeOnlyValueUseInAmbientClassHeritage(node))
+                self.externalTypeOnlyOriginKind(id.name, node)
             else
-                external_type_only_origin == .export_type))
-        {
-            if (self.diagnosticExists(node, TsCodes.type_only_export_used_as_value)) return types.Primitive.any;
-            const msg = std.fmt.allocPrint(
-                self.diag_arena.allocator(),
-                "'{s}' cannot be used as a value because it was exported using 'export type'.",
-                .{name_str},
-            ) catch return types.Primitive.any;
-            // Re-query the resolver (only on this rare firing path) to
-            // anchor the TS1377 "was exported here" cross-file related-info.
-            var related: []const RelatedInfo = &.{};
-            if (self.external_resolver) |resolver| {
-                if (self.plainNamedImport(id.name, node)) |import| {
-                    const imported_name = self.string_interner.get(import.imported);
-                    if (resolver.moduleExport(self.string_interner.get(import.module), self.importer_path, imported_name)) |info| {
-                        related = self.exportedHereRelatedInfo(name_str, info);
+                TypeOnlyOriginKind.none;
+            if (!self.isDeclNameSlot(node) and !self.nodeHasAncestorKind(node, .typeof_type) and
+                !self.isComputedKeyInAmbientClassMember(node) and
+                !self.isTypeOnlyValueUseInAmbientClassHeritage(node) and
+                (((self.crossModuleTypeOnlyImportOrigin(id.name, node) catch null) != null and
+                    !self.valueNameShadowsImport(id.name, node)) or
+                    external_type_only_origin == .import_type))
+            {
+                if (self.diagnosticExists(node, TsCodes.type_only_import_used_as_value)) return types.Primitive.any;
+                const msg = std.fmt.allocPrint(
+                    self.diag_arena.allocator(),
+                    "'{s}' cannot be used as a value because it was imported using 'import type'.",
+                    .{name_str},
+                ) catch return types.Primitive.any;
+                self.diagnostics.append(self.gpa, .{
+                    .node = node,
+                    .code = TsCodes.type_only_import_used_as_value,
+                    .message = msg,
+                }) catch return types.Primitive.any;
+                return types.Primitive.any;
+            }
+            // TS1362 — a name imported normally but exported type-only by its
+            // source module, used as a value (cross-module sibling of TS1361).
+            if (!self.isDeclNameSlot(node) and !self.identifierIsExportEqualsTarget(node) and
+                !self.nodeHasAncestorKind(node, .typeof_type) and !self.isComputedKeyInAmbientClassMember(node) and
+                !self.isTypeOnlyValueUseInAmbientClassHeritage(node) and
+                !self.typeOnlyValueUseCoveredByVerbatimDefaultExport(node) and
+                (if (self.sourceHasVirtualFilenameSections())
+                    self.nameIsCrossModuleTypeOnlyExport(id.name, node) and !self.valueNameShadowsImport(id.name, node)
+                else
+                    external_type_only_origin == .export_type))
+            {
+                if (self.diagnosticExists(node, TsCodes.type_only_export_used_as_value)) return types.Primitive.any;
+                const msg = std.fmt.allocPrint(
+                    self.diag_arena.allocator(),
+                    "'{s}' cannot be used as a value because it was exported using 'export type'.",
+                    .{name_str},
+                ) catch return types.Primitive.any;
+                // Re-query the resolver (only on this rare firing path) to
+                // anchor the TS1377 "was exported here" cross-file related-info.
+                var related: []const RelatedInfo = &.{};
+                if (self.external_resolver) |resolver| {
+                    if (self.plainNamedImport(id.name, node)) |import| {
+                        const imported_name = self.string_interner.get(import.imported);
+                        if (resolver.moduleExport(self.string_interner.get(import.module), self.importer_path, imported_name)) |info| {
+                            related = self.exportedHereRelatedInfo(name_str, info);
+                        }
                     }
                 }
-            }
-            self.diagnostics.append(self.gpa, .{
-                .node = node,
-                .code = TsCodes.type_only_export_used_as_value,
-                .message = msg,
-                .related = related,
-            }) catch return types.Primitive.any;
-            const parent = self.hir.parentOf(node);
-            if (parent != hir_mod.none_node_id and self.hir.kindOf(parent) == .call_expr) {
-                const call = hir_mod.callOf(self.hir, parent);
-                if (call.callee == node) {
-                    self.report(node, TsCodes.not_callable, "This expression is not callable.") catch return types.Primitive.any;
+                self.diagnostics.append(self.gpa, .{
+                    .node = node,
+                    .code = TsCodes.type_only_export_used_as_value,
+                    .message = msg,
+                    .related = related,
+                }) catch return types.Primitive.any;
+                const parent = self.hir.parentOf(node);
+                if (parent != hir_mod.none_node_id and self.hir.kindOf(parent) == .call_expr) {
+                    const call = hir_mod.callOf(self.hir, parent);
+                    if (call.callee == node) {
+                        self.report(node, TsCodes.not_callable, "This expression is not callable.") catch return types.Primitive.any;
+                    }
                 }
+                return types.Primitive.any;
             }
-            return types.Primitive.any;
         }
         // Walk up the parent chain searching for parameters or
         // sibling let/const/var decls in scope.
@@ -150942,9 +152968,12 @@ pub const Checker = struct {
             }
         }
 
-        const local_import_t = (self.moduleNamespaceTypeForLocalImport(id.name, node) catch null) orelse
-            (self.virtualImportTypeForLocal(id.name, node) catch null) orelse
-            (self.virtualDefaultImportTypeForLocal(id.name, node) catch null);
+        const local_import_t = if (self.nameMayBeRootImportLocal(id.name))
+            (self.moduleNamespaceTypeForLocalImport(id.name, node) catch null) orelse
+                (self.virtualImportTypeForLocal(id.name, node) catch null) orelse
+                (self.virtualDefaultImportTypeForLocal(id.name, node) catch null)
+        else
+            null;
         if (local_import_t) |import_value_t| return if (self.valueNameShadowsImport(id.name, node)) types.Primitive.any else import_value_t;
         if (self.globalAugmentedValueType(id.name, node) catch null) |global_t| return global_t;
         if (!self.isDeclNameSlot(node)) {
@@ -150978,7 +153007,7 @@ pub const Checker = struct {
             const root = self.rootBlockFor(node);
             if (root != hir_mod.none_node_id and self.hir.kindOf(root) == .block_stmt) {
                 const one = [_]hir_mod.StringId{id.name};
-                if (self.findNamespaceByPath(hir_mod.blockStmts(self.hir, root), &one)) |ns_node| {
+                if (self.findNamespaceByPath(self.rootNamespaceDeclsFor(root), &one)) |ns_node| {
                     if (self.namespaceHasRuntimeValue(ns_node)) {
                         const ns_t = self.namespaceValueObjectType(ns_node) catch types.Primitive.any;
                         if (self.class_static_types.get(id.name)) |static_t| {
@@ -152181,7 +154210,7 @@ pub const Checker = struct {
         if (self.isDeclNameSlot(node)) return false;
         const root = self.rootBlockFor(node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.topLevelThisAssignmentName(stmt)) |assigned| {
                 if (assigned == name) return true;
             }
@@ -163650,13 +165679,15 @@ pub const Checker = struct {
                     if (self.typeAnnotationContainsUnresolvedRef(arg)) break :blk true;
                 }
                 if (r.qualifier_len != 0 or r.args_len != 0) break :blk false;
+                const raw = self.string_interner.get(r.name);
+                if (isPrimitiveTypeNameText(raw)) break :blk false;
+                if (self.type_names.contains(r.name) or self.generic_aliases.contains(r.name)) break :blk false;
                 if (self.nameHasEnclosingTypeParameter(r.name, type_node)) break :blk false;
                 if (self.localImportBindingExistsAt(r.name, type_node)) break :blk false;
                 if (self.hasUmdNamespaceExport(r.name)) break :blk false;
                 if (self.typeRefNameExists(r.name) or self.visibleTypeDeclarationExistsAt(type_node, r.name)) break :blk false;
                 if (self.hasImportedEnclosingNamespaceType(type_node, r.name)) break :blk false;
-                if (self.globalNamespaceDeclaration(self.string_interner.get(r.name)) != null) break :blk false;
-                const raw = self.string_interner.get(r.name);
+                if (self.globalNamespaceDeclaration(raw) != null) break :blk false;
                 if (std.mem.eql(u8, raw, "super")) break :blk true;
                 if (self.lowerBuiltinObjectType(raw) != null) break :blk false;
                 if (std.mem.eql(u8, raw, "any") or
@@ -165591,6 +167622,10 @@ pub const Checker = struct {
         while (name_end < raw.len and asciiIdentifierContinue(raw[name_end])) name_end += 1;
         if (name_end == 0) return false;
         const raw_name = raw[0..name_end];
+        if (self.hir_index_root != hir_mod.none_node_id) {
+            const sid = self.string_interner.lookup(raw_name) orelse return false;
+            return self.hir_class_or_iface_names.contains(sid);
+        }
         var node: NodeId = 0;
         while (node < self.hir.nodeCount()) : (node += 1) {
             const kind = self.hir.kindOf(node);
@@ -165794,6 +167829,26 @@ pub const Checker = struct {
             const name = self.propertyNameFromKeyNode(property.key) orelse continue;
             const member_t = (try self.contextualObjectLiteralMemberTarget(target_t, name)) orelse continue;
             const signature = self.firstSignatureType(member_t) orelse continue;
+            if (self.hir.typeOf(property.value) == signature and
+                self.signatureThisParam(signature) == null and
+                self.sourceMarkerPosition("/**") == null)
+            {
+                const fn_p = hir_mod.fnDeclOf(self.hir, property.value);
+                if (fn_p.return_type != hir_mod.none_node_id and
+                    !fn_p.flags.is_async and !fn_p.flags.is_generator)
+                {
+                    var all_params_annotated = true;
+                    for (hir_mod.fnParams(self.hir, property.value)) |param_node| {
+                        if (self.hir.kindOf(param_node) != .parameter or
+                            hir_mod.parameterOf(self.hir, param_node).type_annotation == hir_mod.none_node_id)
+                        {
+                            all_params_annotated = false;
+                            break;
+                        }
+                    }
+                    if (all_params_annotated) continue;
+                }
+            }
             const check_member_return = check_return_assignability and
                 !try self.contextualObjectUnionOwnsMemberReturnDiagnostic(property_node);
             try self.checkFunctionWithContextualSignatureMode(property.value, signature, check_member_return, null);
@@ -167409,7 +169464,7 @@ pub const Checker = struct {
         if (self.hir.nodeCount() <= 1) return false;
         const root = self.rootBlockFor(1);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             const statement = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(statement) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, statement);
@@ -167779,6 +169834,12 @@ pub const Checker = struct {
     ) bool {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
+        if (self.hir_index_root == root and
+            !self.root_fn_by_name.contains(wanted) and
+            !self.root_direct_class_by_name.contains(wanted))
+        {
+            return false;
+        }
         for (hir_mod.blockStmts(self.hir, root)) |stmt| {
             const k = self.hir.kindOf(stmt);
             if (k == .fn_decl) {
@@ -168562,6 +170623,18 @@ pub const Checker = struct {
         inherited_this_t: ?TypeId,
     ) CheckError!void {
         const props = hir_mod.objectLiteralProps(self.hir, node);
+        var has_nested_or_fn = false;
+        for (props) |p_scan| {
+            if (self.hir.kindOf(p_scan) != .object_property) continue;
+            const op_scan = hir_mod.objectPropertyOf(self.hir, p_scan);
+            if (op_scan.value == hir_mod.none_node_id) continue;
+            const vk = self.hir.kindOf(op_scan.value);
+            if (vk == .object_literal or vk == .fn_decl or vk == .fn_expr or vk == .arrow_fn) {
+                has_nested_or_fn = true;
+                break;
+            }
+        }
+        if (!has_nested_or_fn) return;
         const this_id = self.string_interner.intern("this") catch return error.OutOfMemory;
         const direct_this_marker = self.thisTypeMarkerConstraint(obj_t);
         var this_t = if (direct_this_marker) |marker_t|
@@ -168578,6 +170651,10 @@ pub const Checker = struct {
             const op = hir_mod.objectPropertyOf(self.hir, p);
             if (op.value == hir_mod.none_node_id) continue;
             const value_kind = self.hir.kindOf(op.value);
+            if (value_kind != .object_literal and
+                value_kind != .fn_decl and
+                value_kind != .fn_expr and
+                value_kind != .arrow_fn) continue;
             const member_name = try self.classMemberNameFromPropertyKey(op.key, op.is_computed);
             const target_member_t = if (member_name) |name|
                 try self.contextualObjectLiteralMemberTarget(obj_t, name)
@@ -170611,7 +172688,7 @@ pub const Checker = struct {
                 if (try self.virtualExportAssignmentNamespaceDisplay(object, resolved, spec)) |display| return display;
                 const root = self.rootBlockFor(object);
                 if (root != hir_mod.none_node_id and self.hir.kindOf(root) == .block_stmt) {
-                    for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+                    for (self.rootAssignmentStmtsFor(root)) |stmt| {
                         if (!self.virtualSectionMatchesResolvedModule(stmt, resolved, spec) or self.hir.kindOf(stmt) != .assignment) continue;
                         const assignment = hir_mod.assignmentOf(self.hir, stmt);
                         if (self.assignmentContainsWholeCommonJsExport(assignment)) return null;
@@ -170637,7 +172714,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(object);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(object);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl or self.virtualSectionStartForNode(stmt) != section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
             const is_require = self.importDeclIsRequireAssignment(stmt) and
@@ -179819,22 +181896,6 @@ pub const Checker = struct {
             try self.substituteType(raw_key_tp, subs)
         else
             types.Primitive.none;
-        const template = if (raw_key_tp != types.Primitive.none) blk: {
-            // A deferred mapped type owns one rebuilt key binder. Substitute
-            // outer parameters and remap the original key to that exact binder
-            // in the same walk, so indexed and conditional templates cannot
-            // retain a disconnected copy. Concrete materialization below still
-            // specializes the original template with outer substitutions and
-            // K -> property in one operation.
-            var template_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
-            defer template_subs.deinit(self.gpa);
-            var outer = subs.iterator();
-            while (outer.next()) |entry| {
-                try template_subs.put(self.gpa, entry.key_ptr.*, entry.value_ptr.*);
-            }
-            try template_subs.put(self.gpa, raw_key_tp, deferred_key_tp);
-            break :blk try self.substituteTypeWithFreshMemo(m.template, &template_subs);
-        } else try self.substituteType(m.template, subs);
         if (constraint == types.Primitive.never) {
             const empty = self.interner.internObjectType(&.{}) catch return error.OutOfMemory;
             return try self.finishSubstitutedTypeMetadata(mapped_t, empty, subs);
@@ -179868,7 +181929,8 @@ pub const Checker = struct {
         // A concrete source does not make a mapped type concrete when its
         // key constraint is still generic. Preserve the mapping so call-site
         // inference can later bind that key parameter.
-        if (self.containsFreeTypeParameter(constraint)) can_materialize = false;
+        const constraint_has_free_tp = self.containsFreeTypeParameter(constraint);
+        if (constraint_has_free_tp) can_materialize = false;
         if (can_materialize and source_obj < self.interner.pool.typeCount()) {
             const source_flags = self.interner.pool.flagsOf(source_obj);
             // `keyof (Fixed & T)` is not closed over Fixed's known keys.
@@ -179880,38 +181942,80 @@ pub const Checker = struct {
                 can_materialize = false;
             }
         }
+        const constraint_has_broad_key = !constraint_has_free_tp and
+            (self.typeContainsBroadKey(constraint, types.Primitive.string_t) or
+                self.typeContainsBroadKey(constraint, types.Primitive.number_t) or
+                self.typeContainsBroadKey(constraint, types.Primitive.symbol_t));
+        const template: TypeId = if (!can_materialize or raw_key_tp == types.Primitive.none or constraint_has_broad_key)
+            (if (raw_key_tp != types.Primitive.none) blk_tpl: {
+                var template_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+                defer template_subs.deinit(self.gpa);
+                var outer = subs.iterator();
+                while (outer.next()) |entry| {
+                    try template_subs.put(self.gpa, entry.key_ptr.*, entry.value_ptr.*);
+                }
+                try template_subs.put(self.gpa, raw_key_tp, deferred_key_tp);
+                break :blk_tpl try self.substituteTypeWithFreshMemo(m.template, &template_subs);
+            } else try self.substituteType(m.template, subs))
+        else
+            types.Primitive.none;
         if (can_materialize) {
             const key_tp = raw_key_tp;
             var members: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
             defer members.deinit(self.gpa);
+            const identity_ia = self.indexedAccessPayloadOrNull(m.template);
+            const identity_obj_sub: TypeId = if (identity_ia) |identity|
+                if (identity.index == raw_key_tp)
+                    try self.substituteType(identity.object, subs)
+                else
+                    types.Primitive.none
+            else
+                types.Primitive.none;
+            const identity_obj_plain = identity_obj_sub >= types.Primitive.first_dynamic and
+                identity_obj_sub < self.interner.pool.typeCount() and
+                blk_iop: {
+                    const f = self.interner.pool.flagsOf(identity_obj_sub);
+                    break :blk_iop f.is_object_type and !f.is_union and !f.is_intersection and
+                        !f.is_type_parameter and !f.is_instantiation and !f.is_mapped and !f.is_conditional;
+                };
+            var shared_key_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
+            defer shared_key_subs.deinit(self.gpa);
+            var shared_key_subs_ready = false;
             for (keys.items) |key| {
                 if (source_is_array_like and !self.isNumericStringId(key)) continue;
                 if (!try self.mappedConstraintAcceptsPropertyName(constraint, key)) continue;
-                const key_lit = self.interner.internStringLiteral(key) catch return error.OutOfMemory;
-                var key_subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
-                defer key_subs.deinit(self.gpa);
-                // Compose the outer alias substitutions with K -> key and
-                // specialize the original template in one memoized walk.
-                var outer_subs = subs.iterator();
-                while (outer_subs.next()) |entry| {
-                    try key_subs.put(self.gpa, entry.key_ptr.*, entry.value_ptr.*);
-                }
-                if (key_tp != types.Primitive.none) try key_subs.put(self.gpa, key_tp, key_lit);
-                var value_t = (if (self.isBuiltinMappedKeyTypeParameter(key_tp) and source_obj != types.Primitive.none)
-                    try self.resolveObjectIndexedAccessType(source_obj, key_lit)
+                const fast_direct_member: ?types.ObjectMember = if (identity_obj_plain)
+                    self.interner.objectMemberInfo(identity_obj_sub, key)
                 else
-                    null) orelse
-                    (if (key_tp != types.Primitive.none)
-                        try self.substituteTypeWithFreshMemo(m.template, &key_subs)
-                    else
-                        template);
-                const source_member = try self.mappedSourceMemberInfo(source_obj, key);
-                if (self.indexedAccessPayloadOrNull(m.template)) |identity| {
-                    if (identity.index == raw_key_tp and
-                        (try self.substituteType(identity.object, subs)) == source_obj)
-                    {
-                        if (source_member) |member| value_t = member.type;
+                    null;
+                var value_t: TypeId = if (fast_direct_member) |dm|
+                    dm.type
+                else blk_val: {
+                    const key_lit = self.interner.internStringLiteral(key) catch return error.OutOfMemory;
+                    if (self.isBuiltinMappedKeyTypeParameter(key_tp) and source_obj != types.Primitive.none) {
+                        if (try self.resolveObjectIndexedAccessType(source_obj, key_lit)) |resolved| {
+                            break :blk_val resolved;
+                        }
                     }
+                    if (key_tp != types.Primitive.none) {
+                        if (!shared_key_subs_ready) {
+                            var outer_subs = subs.iterator();
+                            while (outer_subs.next()) |entry| {
+                                try shared_key_subs.put(self.gpa, entry.key_ptr.*, entry.value_ptr.*);
+                            }
+                            shared_key_subs_ready = true;
+                        }
+                        try shared_key_subs.put(self.gpa, key_tp, key_lit);
+                        break :blk_val try self.substituteTypeWithFreshMemo(m.template, &shared_key_subs);
+                    }
+                    break :blk_val template;
+                };
+                const source_member = if (source_obj != types.Primitive.none)
+                    try self.mappedSourceMemberInfo(source_obj, key)
+                else
+                    null;
+                if (identity_obj_sub != types.Primitive.none and identity_obj_sub == source_obj) {
+                    if (source_member) |member| value_t = member.type;
                 }
                 const is_optional = switch (m.optional) {
                     .add => true,
@@ -179968,7 +182072,10 @@ pub const Checker = struct {
             // A concrete key domain can contain named properties and broad
             // index domains together. Materializing the names must retain
             // the corresponding mapped index signatures as well.
-            const indexes = try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m.optional == .add);
+            const indexes = if (constraint_has_broad_key)
+                try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m.optional == .add)
+            else
+                [_]TypeId{ types.Primitive.none, types.Primitive.none, types.Primitive.none };
             const result = self.interner.internObjectTypeWithIndexAndSymbol(
                 members.items,
                 indexes[0],
@@ -179977,10 +182084,7 @@ pub const Checker = struct {
             ) catch return error.OutOfMemory;
             return try self.finishSubstitutedTypeMetadata(mapped_t, result, subs);
         }
-        if (!self.containsFreeTypeParameter(constraint) and
-            (self.typeContainsBroadKey(constraint, types.Primitive.string_t) or
-                self.typeContainsBroadKey(constraint, types.Primitive.number_t) or
-                self.typeContainsBroadKey(constraint, types.Primitive.symbol_t)))
+        if (constraint_has_broad_key)
         {
             const indexes = try self.substitutedMappedIndexSignatures(constraint, template, deferred_key_tp, m.optional == .add);
             const result = self.interner.internObjectTypeWithIndexAndSymbol(
@@ -180678,8 +182782,40 @@ pub const Checker = struct {
         // recursive graph. Prove independence with an identity walk that also
         // includes hidden predicate, binder and contextual metadata.
         const initial_flags = self.interner.pool.flagsOf(t);
-        if ((initial_flags.is_object_type or initial_flags.is_signature) and
-            try self.substitutionGraphUnchanged(t, subs)) return t;
+        if (initial_flags.is_object_type or initial_flags.is_signature) {
+            var direct_hit = false;
+            if (initial_flags.is_signature) {
+                if (self.generic_signature_params.get(t)) |gtps| {
+                    for (gtps) |gtp| {
+                        if (subs.contains(gtp)) {
+                            direct_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (!direct_hit) {
+                    if (self.interner.signatureReturn(t)) |ret_t| {
+                        if (subs.contains(ret_t)) direct_hit = true;
+                    }
+                }
+                if (!direct_hit) {
+                    for (self.interner.signatureParams(t)) |pt| {
+                        if (subs.contains(pt)) {
+                            direct_hit = true;
+                            break;
+                        }
+                    }
+                }
+            } else if (!initial_flags.is_union and !initial_flags.is_intersection) {
+                for (self.interner.objectMembers(t)) |om| {
+                    if (subs.contains(om.type)) {
+                        direct_hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!direct_hit and try self.substitutionGraphUnchanged(t, subs)) return t;
+        }
         // Close a recursive edge with its exact substitution environment.
         // An owned reference is independent of the ambient active stack and
         // therefore does not invalidate memoization of completed ancestors.
@@ -181445,14 +183581,47 @@ pub const Checker = struct {
         return try self.internTupleFromTypes(elements.items, self.typeIsReadonlyArrayLike(t));
     }
 
+    fn hasAnyThisTypeParameter(self: *Checker) bool {
+        const total = self.interner.pool.type_parameter_payloads.items.len;
+        if (self.checked_this_tp_count < total) {
+            const items = self.interner.pool.type_parameter_payloads.items;
+            while (self.checked_this_tp_count < total) : (self.checked_this_tp_count += 1) {
+                const name = self.string_interner.get(items[self.checked_this_tp_count].name);
+                if (name.len == 4 and std.mem.eql(u8, name, "this")) {
+                    self.has_any_this_type_param = true;
+                }
+            }
+        }
+        return self.has_any_this_type_param;
+    }
+
+    fn signatureIsPrimitiveOnlyNoThis(self: *Checker, t: TypeId) bool {
+        if (t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return false;
+        if (!self.interner.isSignature(t)) return false;
+        if (self.signatureThisParam(t) != null) return false;
+        if (self.interner.signatureReturn(t)) |r| {
+            if (r >= types.Primitive.first_dynamic) return false;
+        }
+        for (self.interner.signatureParams(t)) |p| {
+            if (p >= types.Primitive.first_dynamic) return false;
+        }
+        return true;
+    }
+
     fn substitutePolymorphicThisForReceiver(self: *Checker, ret: TypeId, receiver_t: TypeId) CheckError!TypeId {
-        if (ret >= self.interner.pool.typeCount()) return ret;
+        if (ret < types.Primitive.first_dynamic or ret >= self.interner.pool.typeCount()) return ret;
+        if (self.generic_polymorphic_this_types.count() == 0 and !self.hasAnyThisTypeParameter()) return ret;
+        if (self.perf_caches.no_polymorphic_this_types.contains(ret)) return ret;
+        if (self.signatureIsPrimitiveOnlyNoThis(ret)) return ret;
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
         defer subs.deinit(self.gpa);
         var visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
         defer visited.deinit(self.gpa);
         try self.collectThisTypeParameterSubs(ret, receiver_t, &subs, &visited);
-        if (subs.count() == 0) return ret;
+        if (subs.count() == 0) {
+            self.perf_caches.no_polymorphic_this_types.put(self.gpa, ret, {}) catch {};
+            return ret;
+        }
         return self.substituteType(ret, &subs) catch ret;
     }
 
@@ -182179,8 +184348,17 @@ pub const Checker = struct {
         union_composite: bool,
     ) CheckError!void {
         if (try self.tryReportRecursiveIndexedAliasCallOverflow(call_node)) return;
-        const param_ts = try self.gpa.dupe(TypeId, self.interner.signatureParams(sig));
-        defer self.gpa.free(param_ts);
+        const borrowed_param_ts = self.interner.signatureParams(sig);
+        var stack_param_ts: [16]TypeId = undefined;
+        const heap_param_ts = if (borrowed_param_ts.len > stack_param_ts.len)
+            try self.gpa.dupe(TypeId, borrowed_param_ts)
+        else
+            null;
+        defer if (heap_param_ts) |owned| self.gpa.free(owned);
+        const param_ts: []const TypeId = if (heap_param_ts) |owned| owned else blk_pts: {
+            @memcpy(stack_param_ts[0..borrowed_param_ts.len], borrowed_param_ts);
+            break :blk_pts stack_param_ts[0..borrowed_param_ts.len];
+        };
         const is_variadic = self.rest_signatures.contains(sig) and param_ts.len > 0;
         // For rest signatures, the trailing slot accepts any number of
         // args (including zero), each typed against the array-element
@@ -182469,6 +184647,24 @@ pub const Checker = struct {
                 try self.checkObjectLiteralMethodsWithContextualType(args[i], param_t);
             }
             var arg_t = arg_types[i];
+            const arg_kind_fast = self.hir.kindOf(args[i]);
+            if (arg_t == param_t and
+                arg_t != types.Primitive.any and
+                arg_t != types.Primitive.unknown and
+                !self.strict_flags.exact_optional_property_types and
+                declared_param_predicate == null and
+                qualified_param_t == null and
+                constrained_type_parameter_target == null and
+                arg_kind_fast != .spread and
+                arg_kind_fast != .object_literal and
+                arg_kind_fast != .array_literal and
+                arg_kind_fast != .satisfies_expr and
+                arg_kind_fast != .arrow_fn and
+                arg_kind_fast != .fn_expr and
+                arg_kind_fast != .fn_decl)
+            {
+                continue;
+            }
             var augmentation_contextual_callback = false;
             if (self.isContextualFunctionExpressionLike(args[i])) {
                 if (self.firstSignatureType(param_t)) |contextual_sig| {
@@ -182834,25 +185030,27 @@ pub const Checker = struct {
             const preserve_optional_spread_display = self.hir.kindOf(args[i]) == .spread and
                 !self.isTupleShapedTarget(arg_types[i]);
             if (ok) {
-                const display_param_t = if ((union_composite or fixed_pos >= fixed_min_required) and
-                    self.typeIncludesUndefined(param_t) and
-                    !preserve_optional_spread_display)
-                blk: {
-                    const without_undefined = self.subtractType(param_t, types.Primitive.undefined_t) catch param_t;
-                    break :blk if (without_undefined == types.Primitive.never or without_undefined == types.Primitive.none)
-                        param_t
-                    else
-                        without_undefined;
-                } else param_t;
-                const diagnostic_arg_t = (try self.contextualFunctionExpressionDiagnosticSignature(args[i], arg_t, display_param_t)) orelse arg_t;
-                if (try self.formatExactOptionalArgumentNotAssignable(diagnostic_arg_t, display_param_t)) |exact_optional_msg| {
-                    try self.diagnostics.append(self.gpa, .{
-                        .node = args[i],
-                        .code = TsCodes.exact_optional_argument_type_mismatch,
-                        .message = exact_optional_msg,
-                    });
-                    stop_after_arg_mismatch = true;
-                    continue;
+                if (self.strict_flags.exact_optional_property_types) {
+                    const display_param_t = if ((union_composite or fixed_pos >= fixed_min_required) and
+                        self.typeIncludesUndefined(param_t) and
+                        !preserve_optional_spread_display)
+                    blk: {
+                        const without_undefined = self.subtractType(param_t, types.Primitive.undefined_t) catch param_t;
+                        break :blk if (without_undefined == types.Primitive.never or without_undefined == types.Primitive.none)
+                            param_t
+                        else
+                            without_undefined;
+                    } else param_t;
+                    const diagnostic_arg_t = (try self.contextualFunctionExpressionDiagnosticSignature(args[i], arg_t, display_param_t)) orelse arg_t;
+                    if (try self.formatExactOptionalArgumentNotAssignable(diagnostic_arg_t, display_param_t)) |exact_optional_msg| {
+                        try self.diagnostics.append(self.gpa, .{
+                            .node = args[i],
+                            .code = TsCodes.exact_optional_argument_type_mismatch,
+                            .message = exact_optional_msg,
+                        });
+                        stop_after_arg_mismatch = true;
+                        continue;
+                    }
                 }
                 if (self.hir.kindOf(args[i]) == .object_literal) {
                     const instantiated_param_t = self.resolveGenericType(param_t) catch param_t;
@@ -196665,7 +198863,7 @@ pub const Checker = struct {
     ) CheckError!void {
         const root = self.rootBlockFor(fn_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .assignment) continue;
             var final_value = stmt;
             while (self.hir.kindOf(final_value) == .assignment) {
@@ -196891,6 +199089,7 @@ pub const Checker = struct {
         object_t: TypeId,
     ) CheckError!bool {
         if (self.sourceHasCheckJsDirective() or self.hir.kindOf(object_node) != .identifier) return false;
+        if (!self.hirMayHaveExpandoPropertyAssignment()) return false;
         const object = hir_mod.identifierOf(self.hir, object_node);
         const decl = self.findLocalValueDeclBeforeExpression(node, object.name) orelse return false;
         var display: ?[]const u8 = null;
@@ -196972,7 +199171,7 @@ pub const Checker = struct {
     ) bool {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, stmt);
             if (assignment.target == hir_mod.none_node_id or self.hir.kindOf(assignment.target) != .member_access) continue;
@@ -197428,7 +199627,7 @@ pub const Checker = struct {
         const section = self.virtualSectionStartForNode(prototype_assignment);
         const assignment_start = self.hir.spanOf(prototype_assignment).start;
         var constructor: ?NodeId = null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootAssignmentStmtsFor(root)) |raw| {
             if (self.virtualSectionStartForNode(raw) != section or
                 self.hir.spanOf(raw).start >= assignment_start) continue;
             const prior = self.unwrapExportDecl(raw);
@@ -200655,7 +202854,7 @@ pub const Checker = struct {
             else
                 null;
             if (declaration == null) {
-                for (hir_mod.blockStmts(self.hir, root)) |raw| {
+                for (self.rootDeclareGlobalDeclsFor(root)) |raw| {
                     const node = self.unwrapExportDecl(raw);
                     if (!self.namespaceIsDeclareGlobalAugmentation(node)) continue;
                     declaration = self.topLevelGlobalTypeDecl(hir_mod.namespaceBody(self.hir, node), name);
@@ -211707,6 +213906,9 @@ pub const Checker = struct {
         // on depth keeps pathological recursive aliases (e.g.
         // `conditionalTypeDoesntSpinForever`) tractable without
         // affecting prose for ordinary shallow instantiations.
+        const t_rd = perf_prof.nowNs();
+        perf_prof.add(&perf_prof.chk_reg_display_cnt, 1);
+        defer perf_prof.addElapsed(&perf_prof.chk_reg_display_ns, t_rd);
         if (self.instantiation_depth > display_name_depth_limit) return;
         if (self.alias_display_names.contains(t)) {
             var refresh_unknown_args = false;
@@ -212238,7 +214440,7 @@ pub const Checker = struct {
         if (self.source != null and !self.source_may_have_namespace_declaration) return null;
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
-        for (hir_mod.blockStmts(self.hir, root)) |raw| {
+        for (self.rootNamespaceDeclsFor(root)) |raw| {
             const namespace_decl = self.unwrapExportDecl(raw);
             if (self.hir.kindOf(namespace_decl) != .namespace_decl) continue;
             const name = self.declarationName(namespace_decl) orelse continue;
@@ -212266,7 +214468,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const section = self.virtualSectionStartForNode(node);
         var rebinds_exports = false;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootAssignmentStmtsFor(root)) |stmt| {
             if (self.virtualSectionStartForNode(stmt) != section or self.hir.kindOf(stmt) != .assignment) continue;
             const assignment = hir_mod.assignmentOf(self.hir, stmt);
             if (assignment.op != null or self.hir.kindOf(assignment.target) != .identifier) continue;
@@ -212343,7 +214545,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -212367,7 +214569,7 @@ pub const Checker = struct {
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return false;
         const has_sections = self.sourceHasVirtualFilenameSections();
         const anchor_section = if (has_sections) self.virtualSectionStartForNode(anchor) else 0;
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (has_sections and self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -212400,7 +214602,7 @@ pub const Checker = struct {
         const root = self.rootBlockFor(anchor);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
         const anchor_section = self.virtualSectionStartForNode(anchor);
-        for (hir_mod.blockStmts(self.hir, root)) |stmt| {
+        for (self.rootImportDeclsFor(root)) |stmt| {
             if (self.hir.kindOf(stmt) != .import_decl) continue;
             if (self.virtualSectionStartForNode(stmt) != anchor_section) continue;
             const imp = hir_mod.importOf(self.hir, stmt);
@@ -213654,6 +215856,7 @@ pub const Checker = struct {
     fn findTopLevelClassDecl(self: *Checker, from_node: NodeId, class_name: hir_mod.StringId) ?NodeId {
         const root = self.rootBlockFor(from_node);
         if (root == hir_mod.none_node_id or self.hir.kindOf(root) != .block_stmt) return null;
+        if (self.hir_index_root == root) return self.root_direct_class_by_name.get(class_name);
         for (hir_mod.blockStmts(self.hir, root)) |stmt| {
             const k = self.hir.kindOf(stmt);
             if (k != .class_decl and k != .class_expr) continue;

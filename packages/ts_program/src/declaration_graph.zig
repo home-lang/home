@@ -1404,27 +1404,30 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
             if (sources[owner].compilation.hir.kindOf(node) == .namespace_decl or
                 sources[owner].compilation.hir.kindOf(node) == .class_decl) continue;
             const declaration = try builder.declaration(.{ .source = owner, .node = node });
-            const entry = try supported.getOrPut(arena, declaration);
-            if (!entry.found_existing) entry.value_ptr.* = try driver.ProgramClassSchema.Schema.declarationSupported(declaration, gpa);
+            const is_supported = supported.get(declaration) orelse blk_sup: {
+                const computed = try driver.ProgramClassSchema.Schema.declarationSupportedWithCache(declaration, gpa, &supported);
+                try supported.put(arena, declaration, computed);
+                break :blk_sup computed;
+            };
             if (space == 0) {
                 try types.append(arena, .{
                     .target_path = sources[binding.source].path,
                     .export_name = binding.name,
                     .declaration = declaration,
                     .contextual_only = declaration.contextual_only,
-                    .projection_only = !entry.value_ptr.*,
+                    .projection_only = !is_supported,
                 });
             } else {
                 // Parse-diagnostic files publish only the closed literal
                 // recovery surface below. An unsupported declaration from a
                 // malformed statement is not trustworthy projection metadata.
-                if (!entry.value_ptr.* and sources[binding.source].compilation.has_syntactic_parse_diagnostics) continue;
+                if (!is_supported and sources[binding.source].compilation.has_syntactic_parse_diagnostics) continue;
                 try values.append(arena, .{
                     .target_path = sources[binding.source].path,
                     .export_name = binding.name,
                     .kind = if (declaration.is_function) .function else .variable,
                     .declaration = declaration,
-                    .projection_only = !entry.value_ptr.*,
+                    .projection_only = !is_supported,
                 });
             }
         }

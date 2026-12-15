@@ -8,7 +8,7 @@ pub const patterns = &[_][]const u8{
     "import",           "=",                                                     "@import",          "require",                          "module",           "global",                "class",           "enum",                                   "type",
     "prototype",        "[",                                                     "{",                ".prototype",                       "protected",        "@",                     "@noLib",          "@nolib",                                 "@ts-check",
     "@check",           "@allow",                                                "@lib",             "import.meta",                      "?",                "/**",                   "<reference",      "@strict: false",                         "@strict:false",
-    "if",               "@target",                                               "@noImplicitThis",  "instanceof",                       "interface",        "exports",
+    "if",               "@target",                                               "@noImplicitThis",  "instanceof",                       "interface",        "exports",               "defineProperty",
     // Every exact diagnostic-reconciliation branch requires at least one of
     // these sentinels. Keeping them in the shared index avoids another scan.
              "obj.unknownLiteralKey", "kind: \"hdpvd\"", "literalFreshnessPropagationOnNarrowing", "function f5()",
@@ -42,29 +42,6 @@ pub fn Matcher(comptime needles: []const []const u8) type {
             }
         }
         break :blk .{ .classes = classes, .count = count };
-    };
-    const root_byte_count = blk: {
-        var present: [256]bool = @splat(false);
-        var count: usize = 0;
-        for (needles) |needle| {
-            if (present[needle[0]]) continue;
-            present[needle[0]] = true;
-            count += 1;
-        }
-        break :blk count;
-    };
-    const root_bytes = blk: {
-        var present: [256]bool = @splat(false);
-        var result: [root_byte_count]u8 = undefined;
-        var count: usize = 0;
-        for (needles) |needle| {
-            const byte = needle[0];
-            if (present[byte]) continue;
-            present[byte] = true;
-            result[count] = byte;
-            count += 1;
-        }
-        break :blk result;
     };
     return struct {
         const Self = @This();
@@ -119,27 +96,53 @@ pub fn Matcher(comptime needles: []const []const u8) type {
             break :blk result;
         };
 
+        const root_table = blk: {
+            var table: [256]u16 = @splat(0);
+            for (0..256) |b| {
+                table[b] = automaton.transitions[0][alphabet.classes[b]];
+            }
+            break :blk table;
+        };
+
         pub fn scan(source: []const u8) Self {
             var result: Self = .{};
             var state: u16 = 0;
             var seen: u64 = 0;
             var i: usize = 0;
-            while (i < source.len) : (i += 1) {
-                // At the root, a byte outside this exact start set cannot
-                // enter any marker prefix. Let the standard-library search
-                // skip that guaranteed root-state gap in bulk.
+            const len = source.len;
+            while (i < len) {
                 if (state == 0) {
-                    i = std.mem.indexOfAnyPos(u8, source, i, &root_bytes) orelse break;
+                    while (i < len) : (i += 1) {
+                        const next = root_table[source[i]];
+                        if (next != 0) {
+                            state = next;
+                            var fresh = automaton.outputs[state] & ~seen;
+                            if (fresh != 0) {
+                                seen |= fresh;
+                                while (fresh != 0) {
+                                    const index = @ctz(fresh);
+                                    result.positions[index] = i + 1 - needles[index].len;
+                                    fresh &= fresh - 1;
+                                }
+                            }
+                            i += 1;
+                            break;
+                        }
+                    }
+                    continue;
                 }
                 const byte = source[i];
                 state = automaton.transitions[state][alphabet.classes[byte]];
                 var fresh = automaton.outputs[state] & ~seen;
-                seen |= fresh;
-                while (fresh != 0) {
-                    const index = @ctz(fresh);
-                    result.positions[index] = i + 1 - needles[index].len;
-                    fresh &= fresh - 1;
+                if (fresh != 0) {
+                    seen |= fresh;
+                    while (fresh != 0) {
+                        const index = @ctz(fresh);
+                        result.positions[index] = i + 1 - needles[index].len;
+                        fresh &= fresh - 1;
+                    }
                 }
+                i += 1;
             }
             return result;
         }

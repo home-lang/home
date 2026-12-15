@@ -155,9 +155,16 @@ pub const Query = struct {
         context: *const anyopaque,
         allows: *const fn (*const anyopaque, []const u8) bool,
     };
+    pub const CompilationLookup = struct {
+        context: *const anyopaque,
+        lookup: *const fn (*const anyopaque, []const u8) ?*driver.Compilation,
+    };
     /// A compiler host may resolve physical paths that are outside its
     /// current Program. Apply admission before consulting cached owners too.
     source_filter: ?SourceFilter = null,
+    /// Optional lookup into an already-prepared Program so transitive re-export
+    /// walks borrow existing bound compilations instead of reparsing from disk.
+    compilation_lookup: ?CompilationLookup = null,
     gpa: std.mem.Allocator,
     resolver: *resolver_mod.Resolver,
     files: std.StringHashMapUnmanaged(Entry) = .empty,
@@ -215,6 +222,14 @@ pub const Query = struct {
     pub fn compilation(self: *Query, path: []const u8) !?*driver.Compilation {
         if (!self.sourceAllowed(path)) return null;
         if (self.files.get(path)) |entry| return entry.compilation;
+        if (self.compilation_lookup) |provider| {
+            if (provider.lookup(provider.context, path)) |existing| {
+                try self.ordered_files.ensureUnusedCapacity(self.gpa, 1);
+                try self.files.put(self.gpa, path, .{ .compilation = existing, .owned = false });
+                self.ordered_files.appendAssumeCapacity(path);
+                return existing;
+            }
+        }
         const raw_source = self.resolver.fs.readFile(self.gpa, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,

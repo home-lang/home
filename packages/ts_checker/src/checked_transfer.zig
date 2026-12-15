@@ -304,10 +304,13 @@ pub const Selection = struct {
         for (roots.declarations) |node| try self.addDeclaration(node);
         try self.payloads.include(roots.types);
         inline for (comptime std.meta.fieldNames(check.CheckedTypes)) |name| {
-            const field = @field(Table, name);
-            const list = self.rows.getPtr(field);
-            try list.resize(allocator, @field(checked, name).count());
-            @memset(list.items, false);
+            const count = @field(checked, name).count();
+            if (count != 0) {
+                const field = @field(Table, name);
+                const list = self.rows.getPtr(field);
+                try list.resize(allocator, count);
+                @memset(list.items, false);
+            }
         }
         while (true) {
             const before = self.payloads.ids.items.len + self.names.count() + self.declarations.count() + self.selected_rows;
@@ -321,29 +324,31 @@ pub const Selection = struct {
             }
             inline for (comptime std.meta.fieldNames(check.CheckedTypes)) |name| {
                 const field = @field(Table, name);
-                const shape = comptime tableShape(field);
                 const included = self.rows.getPtr(field).items;
-                var entries = @field(checked, name).iterator();
-                var index: usize = 0;
-                while (entries.next()) |entry| : (index += 1) {
-                    if (included[index]) continue;
-                    const reverse_name = comptime shape.key == .string_id and shape.value == .type_id;
-                    if (!self.matches(shape.key, entry.key_ptr.*) and
-                        !(reverse_name and self.matches(shape.value, entry.value_ptr.*))) continue;
-                    included[index] = true;
-                    self.selected_rows += 1;
-                    try self.collect(shape.key, entry.key_ptr.*);
-                    try self.collect(shape.value, entry.value_ptr.*);
-                    // Only declaration identity names participate in selection.
-                    // Parameter/member spellings still transfer, but must not
-                    // select unrelated same-spelled globals.
-                    if (comptime shape.key == .string_id) try self.addName(entry.key_ptr.*);
-                    if (comptime field == .class_name_by_instance or field == .class_name_by_static or
-                        field == .named_type_by_id or field == .enum_nominal_names or
-                        field == .substituted_interface_display_names or field == .synthetic_program_class_origins or
-                        field == .class_parent or field == .interface_extends_visibility_class)
-                    {
-                        try self.addName(entry.value_ptr.*);
+                if (included.len != 0) {
+                    const shape = comptime tableShape(field);
+                    var entries = @field(checked, name).iterator();
+                    var index: usize = 0;
+                    while (entries.next()) |entry| : (index += 1) {
+                        if (included[index]) continue;
+                        const reverse_name = comptime shape.key == .string_id and shape.value == .type_id;
+                        if (!self.matches(shape.key, entry.key_ptr.*) and
+                            !(reverse_name and self.matches(shape.value, entry.value_ptr.*))) continue;
+                        included[index] = true;
+                        self.selected_rows += 1;
+                        try self.collect(shape.key, entry.key_ptr.*);
+                        try self.collect(shape.value, entry.value_ptr.*);
+                        // Only declaration identity names participate in selection.
+                        // Parameter/member spellings still transfer, but must not
+                        // select unrelated same-spelled globals.
+                        if (comptime shape.key == .string_id) try self.addName(entry.key_ptr.*);
+                        if (comptime field == .class_name_by_instance or field == .class_name_by_static or
+                            field == .named_type_by_id or field == .enum_nominal_names or
+                            field == .substituted_interface_display_names or field == .synthetic_program_class_origins or
+                            field == .class_parent or field == .interface_extends_visibility_class)
+                        {
+                            try self.addName(entry.value_ptr.*);
+                        }
                     }
                 }
             }
@@ -425,23 +430,27 @@ fn cloneSelected(allocator: std.mem.Allocator, source: *const check.CheckedTypes
     var result: check.CheckedTypes = .{};
     errdefer result.deinit(allocator);
     inline for (comptime std.meta.fieldNames(check.CheckedTypes)) |name| {
-        const shape = comptime tableShape(@field(Table, name));
         const included = selection.rows.get(@field(Table, name)).items;
-        const destination = &@field(result, name);
-        var count: u32 = 0;
-        for (included) |yes| if (yes) {
-            count += 1;
-        };
-        try destination.ensureTotalCapacity(allocator, count);
-        var entries = @field(source, name).iterator();
-        var index: usize = 0;
-        while (entries.next()) |entry| : (index += 1) {
-            if (!included[index]) continue;
-            const key = try copier.copy(@TypeOf(entry.key_ptr.*), shape.key, entry.key_ptr.*);
-            errdefer release(allocator, @TypeOf(key), shape.key, key);
-            if (destination.contains(key)) return error.MetadataCollision;
-            const value = try copier.copy(@TypeOf(entry.value_ptr.*), shape.value, entry.value_ptr.*);
-            destination.putAssumeCapacityNoClobber(key, value);
+        if (included.len != 0) {
+            var count: u32 = 0;
+            for (included) |yes| if (yes) {
+                count += 1;
+            };
+            if (count != 0) {
+                const shape = comptime tableShape(@field(Table, name));
+                const destination = &@field(result, name);
+                try destination.ensureTotalCapacity(allocator, count);
+                var entries = @field(source, name).iterator();
+                var index: usize = 0;
+                while (entries.next()) |entry| : (index += 1) {
+                    if (!included[index]) continue;
+                    const key = try copier.copy(@TypeOf(entry.key_ptr.*), shape.key, entry.key_ptr.*);
+                    errdefer release(allocator, @TypeOf(key), shape.key, key);
+                    if (destination.contains(key)) return error.MetadataCollision;
+                    const value = try copier.copy(@TypeOf(entry.value_ptr.*), shape.value, entry.value_ptr.*);
+                    destination.putAssumeCapacityNoClobber(key, value);
+                }
+            }
         }
     }
     return result;

@@ -16,6 +16,7 @@ const ts_cli = @import("ts_cli");
 const ts_program = @import("ts_program");
 const ts_resolver = @import("ts_resolver");
 const ts_driver = @import("ts_driver");
+const perf_prof = ts_driver.perf_prof;
 const ts_diagnostics = @import("ts_diagnostics");
 const ts_emit = @import("ts_emit");
 const tsconfig_mod = @import("tsconfig");
@@ -1829,8 +1830,33 @@ fn prepareCaseOnlyInputFiles(
     // paths can retain the latest spelling without changing comparison identities.
     const authored = try gpa.dupe([]const u8, input_files);
     defer gpa.free(authored);
+    const AsciiCaseCtx = struct {
+        pub fn hash(_: @This(), s: []const u8) u64 {
+            var h = std.hash.Wyhash.init(0);
+            var buf: [64]u8 = undefined;
+            var off: usize = 0;
+            while (off < s.len) {
+                const n = @min(buf.len, s.len - off);
+                for (0..n) |k| buf[k] = std.ascii.toLower(s[off + k]);
+                h.update(buf[0..n]);
+                off += n;
+            }
+            return h.final();
+        }
+        pub fn eql(_: @This(), a: []const u8, b: []const u8) bool {
+            return std.ascii.eqlIgnoreCase(a, b);
+        }
+    };
+    var seen_ci: std.HashMapUnmanaged([]const u8, usize, AsciiCaseCtx, 80) = .empty;
+    defer seen_ci.deinit(gpa);
+    try seen_ci.ensureTotalCapacity(gpa, @intCast(authored.len));
     var first_mismatch: ?CaseOnlyInputFileMismatch = null;
     next_input: for (authored, 0..) |path, i| {
+        const gop = seen_ci.getOrPutAssumeCapacity(path);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = i;
+            continue;
+        }
         var has_case_candidate = false;
         for (authored[0..i], 0..) |previous, j| {
             if (std.mem.eql(u8, previous, path)) {
@@ -3384,12 +3410,21 @@ const CheckerResolverAdapter = struct {
         self.* = CheckerResolverAdapter.init(gpa, resolver);
         self.admitted_program = program;
         self.export_origin_query.source_filter = .{ .context = program, .allows = programSourceAllowed };
+        self.export_origin_query.compilation_lookup = .{ .context = program, .lookup = programCompilationLookup };
         self.js_sources_enabled = options.allow_js or options.check_js;
     }
 
     fn programSourceAllowed(context: *const anyopaque, path: []const u8) bool {
         const program: *const ts_program.Program = @ptrCast(@alignCast(context));
         return !program.no_resolve or program.lookupPath(path) != null;
+    }
+
+    fn programCompilationLookup(context: *const anyopaque, path: []const u8) ?*ts_driver.Compilation {
+        const program: *const ts_program.Program = @ptrCast(@alignCast(context));
+        const id = program.lookupPath(path) orelse return null;
+        const file = program.fileById(id);
+        if (!file.present or file.redirect_target != null) return null;
+        return file.compilation;
     }
 
     fn sourceAllowed(self: *const CheckerResolverAdapter, path: []const u8) bool {
@@ -3969,6 +4004,8 @@ pub fn main(init: std.process.Init) !void {
 /// Run the compiler with `tsc`-style `args`, excluding the program name.
 /// Shared by the standalone binary and the `home tsc` subcommand.
 pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) !void {
+    if (environ.get("HOME_TSC_PROFILE") != null) perf_prof.enabled = true;
+    const t_cli_start = perf_prof.nowNs();
     const debug_mode = comptime if (@hasField(std.builtin.OptimizeMode, "debug")) std.builtin.OptimizeMode.debug else std.builtin.OptimizeMode.Debug;
     var gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
     defer {
@@ -4566,25 +4603,102 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     );
     defer root_diagnostics.deinit(gpa);
 
-    for (root_selection.roots) |root| {
-        const path = root.authored_name;
-        const class = classifyExtension(path);
-        if (!acceptsRootExtension(class, allow_js)) continue;
-        const src = RealFs.readWithIo(gpa, source_io, root.file_name) catch |err| {
-            if (err == error.FileNotFound and root_file_reason != .none) {
-                try root_diagnostics.appendMissing(gpa, path, root_file_reason, diagnostic_cwd);
-                continue;
+    perf_prof.addElapsed(&perf_prof.cli_setup_ns, t_cli_start);
+    const t_cli_roots = perf_prof.nowNs();
+    if (root_selection.roots.len >= 16 and builtin.mode != debug_mode) {
+        const ReadResult = union(enum) {
+            skipped,
+            ok: []const u8,
+            err: anyerror,
+        };
+        const results = try gpa.alloc(ReadResult, root_selection.roots.len);
+        defer {
+            for (results) |r| {
+                if (r == .ok) gpa.free(r.ok);
             }
-            std.debug.print("error reading {s}: {s}\n", .{ path, @errorName(err) });
-            std.process.exit(1);
+            gpa.free(results);
+        }
+        @memset(results, .skipped);
+        var cursor = std.atomic.Value(usize).init(0);
+        const ReadWorker = struct {
+            fn run(
+                alloc: std.mem.Allocator,
+                io: std.Io,
+                roots: []const ts_resolver.root_inputs.Root,
+                allow_js_flag: bool,
+                out_results: []ReadResult,
+                cur: *std.atomic.Value(usize),
+            ) void {
+                while (true) {
+                    const idx = cur.fetchAdd(1, .monotonic);
+                    if (idx >= roots.len) return;
+                    const root = roots[idx];
+                    const class = classifyExtension(root.authored_name);
+                    if (!acceptsRootExtension(class, allow_js_flag)) continue;
+                    const bytes = RealFs.readWithIo(alloc, io, root.file_name) catch |err| {
+                        out_results[idx] = .{ .err = err };
+                        continue;
+                    };
+                    out_results[idx] = .{ .ok = bytes };
+                }
+            }
         };
-        defer gpa.free(src);
-        _ = program.add(root.file_name, src) catch |err| {
-            std.debug.print("error adding file: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
-        };
+        const cpu_count = std.Thread.getCpuCount() catch 1;
+        const worker_count = @min(@max(1, @min(cpu_count, 8)), root_selection.roots.len);
+        if (worker_count <= 1) {
+            ReadWorker.run(gpa, source_io, root_selection.roots, allow_js, results, &cursor);
+        } else {
+            const helper_count = worker_count - 1;
+            var threads_buf: [7]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (threads_buf[0..helper_count]) |*t| {
+                t.* = std.Thread.spawn(.{}, ReadWorker.run, .{ gpa, source_io, root_selection.roots, allow_js, results, &cursor }) catch break;
+                spawned += 1;
+            }
+            ReadWorker.run(gpa, source_io, root_selection.roots, allow_js, results, &cursor);
+            for (threads_buf[0..spawned]) |t| t.join();
+        }
+        for (root_selection.roots, results) |root, res| {
+            switch (res) {
+                .skipped => continue,
+                .err => |err| {
+                    if (err == error.FileNotFound and root_file_reason != .none) {
+                        try root_diagnostics.appendMissing(gpa, root.authored_name, root_file_reason, diagnostic_cwd);
+                        continue;
+                    }
+                    std.debug.print("error reading {s}: {s}\n", .{ root.authored_name, @errorName(err) });
+                    std.process.exit(1);
+                },
+                .ok => |src| {
+                    _ = program.add(root.file_name, src) catch |err| {
+                        std.debug.print("error adding file: {s}\n", .{@errorName(err)});
+                        std.process.exit(1);
+                    };
+                },
+            }
+        }
+    } else {
+        for (root_selection.roots) |root| {
+            const path = root.authored_name;
+            const class = classifyExtension(path);
+            if (!acceptsRootExtension(class, allow_js)) continue;
+            const src = RealFs.readWithIo(gpa, source_io, root.file_name) catch |err| {
+                if (err == error.FileNotFound and root_file_reason != .none) {
+                    try root_diagnostics.appendMissing(gpa, path, root_file_reason, diagnostic_cwd);
+                    continue;
+                }
+                std.debug.print("error reading {s}: {s}\n", .{ path, @errorName(err) });
+                std.process.exit(1);
+            };
+            defer gpa.free(src);
+            _ = program.add(root.file_name, src) catch |err| {
+                std.debug.print("error adding file: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+        }
     }
     root_diagnostics.sort();
+    perf_prof.addElapsed(&perf_prof.cli_read_roots_ns, t_cli_roots);
 
     var compile_opts: ts_driver.CompileOptions = if (loaded_cfg) |*c|
         ts_driver.optionsFromConfig(c)
@@ -4613,7 +4727,9 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     // Discover and bind every source before choosing a diagnostic phase.
     // A syntax failure in any file precedes options and semantic diagnostics.
     discovery_options.bind_only = true;
+    const t_cli_closure = perf_prof.nowNs();
     _ = program.loadImportClosureParallel(discovery_options, null) catch {};
+    perf_prof.addElapsed(&perf_prof.cli_closure_ns, t_cli_closure);
     if (trace_sink) |*sink| printTraceEntries(sink, &printed_trace_entries);
 
     // Stream diagnostics as each file finishes compiling. Brings
@@ -4654,10 +4770,23 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     // path but never asks for semantic diagnostics. Preserve streaming for
     // ordinary clean configs; defer only for these exceptional paths.
     var syntax_probe: SyntaxDiagnosticProbe = .{};
-    program.compileAllStreaming(discovery_options, &syntax_probe, SyntaxDiagnosticProbe.receive) catch |err| {
-        std.debug.print("compile error: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
+    var all_prepared = true;
+    for (program.files.items) |f| {
+        if (!f.present or f.redirect_target != null) continue;
+        if (f.compilation) |c| {
+            syntax_probe.receive(f.path, c.diagnostics.items);
+        } else {
+            all_prepared = false;
+            break;
+        }
+    }
+    if (!all_prepared) {
+        syntax_probe = .{};
+        program.compileAllStreaming(discovery_options, &syntax_probe, SyntaxDiagnosticProbe.receive) catch |err| {
+            std.debug.print("compile error: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+    }
     const defer_program_diagnostics = option_diagnostics_present or opts.list_files_only or syntax_probe.has_errors;
     if (defer_program_diagnostics) {
         if (syntax_probe.has_errors) {
@@ -4698,15 +4827,25 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     } else {
         // TypeScript sorts the whole program's diagnostics by file path and
         // source position before printing. Keep the incremental/watch path
-        // streaming, but defer one-shot CLI printing until all dependency-
-        // ordered compilations finish; the Program already owns the results.
-        var compile_ctx = stream_ctx;
-        if (!opts.watch) compile_ctx.filter = .none;
-        program.compileAllStreaming(compile_opts, &compile_ctx, streamDiagsCallback) catch |err| {
-            std.debug.print("compile error: {s}\n", .{@errorName(err)});
-            std.process.exit(1);
-        };
-        if (!opts.watch) try streamProgramDiagnosticsSorted(&stream_ctx);
+        // streaming, and run one-shot CLI checking across workers in parallel
+        // before printing sorted diagnostics.
+        if (!opts.watch) {
+            const t_cli_compile = perf_prof.nowNs();
+            program.compileAllParallel(compile_opts, null) catch |err| {
+                std.debug.print("compile error: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            perf_prof.addElapsed(&perf_prof.cli_compile_ns, t_cli_compile);
+            const t_cli_post = perf_prof.nowNs();
+            try streamProgramDiagnosticsSorted(&stream_ctx);
+            perf_prof.addElapsed(&perf_prof.cli_post_ns, t_cli_post);
+        } else {
+            var compile_ctx = stream_ctx;
+            program.compileAllStreaming(compile_opts, &compile_ctx, streamDiagsCallback) catch |err| {
+                std.debug.print("compile error: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+        }
     }
     // Emission may still need checked metadata and JS buffers after syntax
     // or option diagnostics. Compute those only when outputs are selected;
@@ -5087,6 +5226,13 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         else
             ts_cli.diagnosticsExitCode(emit_skipped or output_collision_count != 0);
         std.process.exit(@backingInt(status));
+    }
+    // In non-debug one-shot CLI runs, let the OS reclaim process memory in O(1)
+    // instead of running a single-threaded teardown of every Compilation.
+    if (builtin.mode != debug_mode and !opts.watch) {
+        perf_prof.addElapsed(&perf_prof.cli_total_ns, t_cli_start);
+        perf_prof.dump();
+        std.process.exit(0);
     }
 }
 
@@ -5653,35 +5799,80 @@ fn expandProjectGlobs(
     // Match results belong to their first admitting include bucket. Apply
     // extension priority in authored bucket order, retaining encounter order
     // within each bucket and each selected path's original source index.
+    // Index by canonical path and stem so priority checks stay O(N) instead of
+    // O(N^2) across large projects.
     std.sort.pdq(WildcardInput, candidates.items, {}, WildcardInput.before);
+    const fn_ctx = ts_resolver.FileNameContext{ .case_sensitive = case_sensitive_file_names };
+    var seen_paths: std.HashMapUnmanaged([]const u8, void, ts_resolver.FileNameContext, 80) = .empty;
+    defer seen_paths.deinit(gpa);
+    try seen_paths.ensureTotalCapacityContext(gpa, @intCast(candidates.items.len), fn_ctx);
+    var stem_buckets: std.HashMapUnmanaged([]const u8, std.ArrayListUnmanaged(usize), ts_resolver.FileNameContext, 80) = .empty;
+    defer {
+        var it = stem_buckets.valueIterator();
+        while (it.next()) |bucket| bucket.deinit(gpa);
+        stem_buckets.deinit(gpa);
+    }
+    var removed: std.ArrayListUnmanaged(bool) = .empty;
+    defer removed.deinit(gpa);
+    try wildcard_files.ensureTotalCapacity(gpa, candidates.items.len);
+    try removed.ensureTotalCapacity(gpa, candidates.items.len);
+
     for (candidates.items) |candidate| {
+        if (seen_paths.containsContext(candidate.path, fn_ctx)) continue;
         var keep_candidate = true;
-        var selected_index: usize = 0;
-        while (selected_index < wildcard_files.items.len) {
-            switch (tsconfig_mod.projectInputPriorityRelation(
-                wildcard_files.items[selected_index].path,
-                candidate.path,
-                allow_js,
-                case_sensitive_file_names,
-            )) {
-                .same_path, .existing_preferred => {
-                    keep_candidate = false;
-                    break;
-                },
-                .candidate_preferred => {
-                    _ = wildcard_files.orderedRemove(selected_index);
-                },
-                .unrelated, .coexist => selected_index += 1,
+        const maybe_prio = tsconfig_mod.projectInputExtensionPriority(candidate.path, allow_js);
+        if (maybe_prio) |prio| {
+            if (stem_buckets.getPtrContext(prio.stem, fn_ctx)) |bucket| {
+                var b_idx: usize = 0;
+                while (b_idx < bucket.items.len) {
+                    const sel_idx = bucket.items[b_idx];
+                    if (removed.items[sel_idx]) {
+                        _ = bucket.swapRemove(b_idx);
+                        continue;
+                    }
+                    switch (tsconfig_mod.projectInputPriorityRelation(
+                        wildcard_files.items[sel_idx].path,
+                        candidate.path,
+                        allow_js,
+                        case_sensitive_file_names,
+                    )) {
+                        .same_path, .existing_preferred => {
+                            keep_candidate = false;
+                            break;
+                        },
+                        .candidate_preferred => {
+                            removed.items[sel_idx] = true;
+                            _ = seen_paths.removeContext(wildcard_files.items[sel_idx].path, fn_ctx);
+                            _ = bucket.swapRemove(b_idx);
+                        },
+                        .unrelated, .coexist => b_idx += 1,
+                    }
+                }
             }
         }
-        if (keep_candidate) try wildcard_files.append(gpa, candidate);
+        if (keep_candidate) {
+            const new_idx = wildcard_files.items.len;
+            wildcard_files.appendAssumeCapacity(candidate);
+            removed.appendAssumeCapacity(false);
+            try seen_paths.putContext(gpa, candidate.path, {}, fn_ctx);
+            if (maybe_prio) |prio| {
+                const gop = try stem_buckets.getOrPutContext(gpa, prio.stem, fn_ctx);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(gpa, new_idx);
+            }
+        }
     }
-    try out.ensureUnusedCapacity(gpa, wildcard_files.items.len);
+    var active_count: usize = 0;
+    for (removed.items) |is_removed| {
+        if (!is_removed) active_count += 1;
+    }
+    try out.ensureUnusedCapacity(gpa, active_count);
     if (include_indices) |indices| {
         std.debug.assert(indices.items.len == out.items.len);
-        try indices.ensureUnusedCapacity(gpa, wildcard_files.items.len);
+        try indices.ensureUnusedCapacity(gpa, active_count);
     }
-    for (wildcard_files.items) |input| {
+    for (wildcard_files.items, removed.items) |input, is_removed| {
+        if (is_removed) continue;
         out.appendAssumeCapacity(input.path);
         if (include_indices) |indices| indices.appendAssumeCapacity(input.include_index);
     }

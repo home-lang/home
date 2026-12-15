@@ -62,6 +62,10 @@ pub const Result = enum(u2) {
 };
 
 /// Pack `(relation, source, target)` into a u64 for cache keys.
+fn orderTypeId(context: TypeId, item: TypeId) std.math.Order {
+    return std.math.order(context, item);
+}
+
 /// Layout: `rel:8 | source:28 | target:28`.
 pub fn packKey(rel: Relation, src: TypeId, tgt: TypeId) u64 {
     return (@as(u64, @backingInt(rel)) << 56) |
@@ -121,21 +125,21 @@ pub const L1Cache = struct {
     }
 
     pub fn initWithCapacity(gpa: std.mem.Allocator, cap: u32) !L1Cache {
-        const ring = try gpa.alloc(u64, cap);
         return .{
             .gpa = gpa,
             .table = .empty,
-            .ring = ring,
+            .ring = &.{},
             .cap = cap,
         };
     }
 
     pub fn deinit(self: *L1Cache) void {
         self.table.deinit(self.gpa);
-        self.gpa.free(self.ring);
+        if (self.ring.len > 0) self.gpa.free(self.ring);
     }
 
     pub fn lookup(self: *const L1Cache, key: u64) Result {
+        if (self.table.count() == 0) return .miss;
         return self.table.get(key) orelse .miss;
     }
 
@@ -161,8 +165,26 @@ pub const L1Cache = struct {
             // tombstones, making misses probe the entire backing capacity.
             // Rehash in place after the batch; no entry pointers escape here.
             self.table.rehash(std.hash_map.AutoContext(u64){});
+        } else if (self.ring_len >= self.ring.len) {
+            const initial: u32 = @min(self.cap, 256);
+            const grown: u32 = if (self.ring.len == 0)
+                initial
+            else
+                @min(self.cap, @as(u32, @intCast(self.ring.len)) *| 2);
+            const new_ring = try self.gpa.alloc(u64, grown);
+            if (self.ring_len > 0) {
+                const old_len: u32 = @intCast(self.ring.len);
+                const first = @min(self.ring_len, old_len - self.ring_head);
+                @memcpy(new_ring[0..first], self.ring[self.ring_head..][0..first]);
+                if (first < self.ring_len) {
+                    @memcpy(new_ring[first..self.ring_len], self.ring[0 .. self.ring_len - first]);
+                }
+            }
+            if (self.ring.len > 0) self.gpa.free(self.ring);
+            self.ring = new_ring;
+            self.ring_head = 0;
         }
-        const tail = (self.ring_head + self.ring_len) % self.cap;
+        const tail = (self.ring_head + self.ring_len) % @as(u32, @intCast(self.ring.len));
         self.ring[tail] = key;
         self.ring_len += 1;
     }
@@ -178,6 +200,7 @@ pub const L1Cache = struct {
 pub const L2Cache = struct {
     gpa: std.mem.Allocator,
     mu: SpinMutex = .{},
+    has_entries: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     table: std.AutoHashMapUnmanaged(u64, Result),
     ring: []u64,
     ring_head: u32 = 0,
@@ -189,21 +212,21 @@ pub const L2Cache = struct {
     }
 
     pub fn initWithCapacity(gpa: std.mem.Allocator, cap: u32) !L2Cache {
-        const ring = try gpa.alloc(u64, cap);
         return .{
             .gpa = gpa,
             .table = .empty,
-            .ring = ring,
+            .ring = &.{},
             .cap = cap,
         };
     }
 
     pub fn deinit(self: *L2Cache) void {
         self.table.deinit(self.gpa);
-        self.gpa.free(self.ring);
+        if (self.ring.len > 0) self.gpa.free(self.ring);
     }
 
     pub fn lookup(self: *L2Cache, key: u64) Result {
+        if (!self.has_entries.load(.acquire)) return .miss;
         self.mu.lock();
         defer self.mu.unlock();
         return self.table.get(key) orelse .miss;
@@ -212,8 +235,12 @@ pub const L2Cache = struct {
     pub fn insert(self: *L2Cache, key: u64, r: Result) !void {
         self.mu.lock();
         defer self.mu.unlock();
+        if (self.ring.len == 0) {
+            self.ring = try self.gpa.alloc(u64, self.cap);
+        }
         const entry = try self.table.getOrPut(self.gpa, key);
         entry.value_ptr.* = r;
+        self.has_entries.store(true, .release);
         if (entry.found_existing) return;
         if (self.ring_len >= self.cap) {
             const drop = self.cap / 2;
@@ -254,12 +281,22 @@ pub const TwoLevelCache = struct {
     /// Counts L1 inserts; promotes to L2 when `% stride == 0`.
     promotion_counter: u32 = 0,
     promotion_stride: u32 = L2_PROMOTION_STRIDE,
+    enable_l2: bool = true,
 
     pub fn init(gpa: std.mem.Allocator) !TwoLevelCache {
         var first = try L1Cache.init(gpa);
         errdefer first.deinit();
         const second = try L2Cache.init(gpa);
-        return .{ .l1 = first, .l2 = second };
+        return .{ .l1 = first, .l2 = second, .enable_l2 = true };
+    }
+
+    /// Single-owner relation cache for per-file Engines: avoids allocating an
+    /// unshared 128 KB L2 ring and spinlock while giving L1 generous headroom.
+    pub fn initLocal(gpa: std.mem.Allocator) !TwoLevelCache {
+        var first = try L1Cache.initWithCapacity(gpa, L2_CAPACITY);
+        errdefer first.deinit();
+        const second = try L2Cache.initWithCapacity(gpa, 0);
+        return .{ .l1 = first, .l2 = second, .enable_l2 = false };
     }
 
     pub fn deinit(self: *TwoLevelCache) void {
@@ -273,6 +310,7 @@ pub const TwoLevelCache = struct {
         const key = packKey(rel, src, tgt);
         const l1_hit = self.l1.lookup(key);
         if (l1_hit != .miss) return l1_hit;
+        if (!self.enable_l2) return .miss;
         const l2_hit = self.l2.lookup(key);
         if (l2_hit != .miss) {
             // Best-effort L1 backfill; allocation failure is non-fatal.
@@ -285,6 +323,7 @@ pub const TwoLevelCache = struct {
     pub fn put(self: *TwoLevelCache, rel: Relation, src: TypeId, tgt: TypeId, r: Result) !void {
         const key = packKey(rel, src, tgt);
         try self.l1.insert(key, r);
+        if (!self.enable_l2) return;
         self.promotion_counter +%= 1;
         // Promote every Nth insert to L2. `pending` markers are
         // transient and would just be overwritten — skip them so L2
@@ -432,7 +471,7 @@ pub const Engine = struct {
         return .{
             .gpa = gpa,
             .interner = ti,
-            .cache = try RelationCache.init(gpa),
+            .cache = try RelationCache.initLocal(gpa),
         };
     }
 
@@ -828,8 +867,8 @@ pub const Engine = struct {
             self.relation_stack_depth_overflowed = true;
             return true;
         }
-        const left = try self.resolveRelationSurface(source);
-        const right = try self.resolveRelationSurface(target);
+        const left = if (source < Primitive.first_dynamic) source else try self.resolveRelationSurface(source);
+        const right = if (target < Primitive.first_dynamic) target else try self.resolveRelationSurface(target);
         if (left != source or right != target) {
             self.relate_depth += 1;
             defer self.relate_depth -= 1;
@@ -1181,8 +1220,11 @@ pub const Engine = struct {
         // Union on the source: every member must assign to target.
         if (sf.is_union) {
             const members = self.interner.unionMembers(source);
-            const snapshot = try self.interner.gpa.dupe(TypeId, members);
-            defer self.interner.gpa.free(snapshot);
+            var local: [32]TypeId = undefined;
+            const allocated = if (members.len > local.len) try self.interner.gpa.alloc(TypeId, members.len) else null;
+            defer if (allocated) |owned| self.interner.gpa.free(owned);
+            const snapshot = allocated orelse local[0..members.len];
+            @memcpy(snapshot, members);
             for (snapshot) |m| {
                 if (!try self.isAssignableTo(m, target)) return false;
             }
@@ -1220,8 +1262,14 @@ pub const Engine = struct {
             if (source == Primitive.boolean_t and self.unionContainsBooleanLiterals(target)) return true;
             if (source == Primitive.unknown and try self.unionCoversUnknown(target)) return true;
             const members = self.interner.unionMembers(target);
-            const snapshot = try self.interner.gpa.dupe(TypeId, members);
-            defer self.interner.gpa.free(snapshot);
+            // `internUnion` sorts constituent `TypeId`s ascending, so an exact
+            // member match succeeds in O(log N) with zero allocations.
+            if (std.sort.binarySearch(TypeId, members, source, orderTypeId) != null) return true;
+            var local: [32]TypeId = undefined;
+            const allocated = if (members.len > local.len) try self.interner.gpa.alloc(TypeId, members.len) else null;
+            defer if (allocated) |owned| self.interner.gpa.free(owned);
+            const snapshot = allocated orelse local[0..members.len];
+            @memcpy(snapshot, members);
             for (snapshot) |m| {
                 if (sf.is_type_parameter and
                     m < self.pool().typeCount() and
@@ -3123,10 +3171,19 @@ pub const Engine = struct {
         // Recursive relation checks may intern optional unions and grow the
         // type pool. Own both member lists before that can invalidate the
         // interner-backed slices used throughout this function.
-        const target_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target));
-        defer self.gpa.free(target_members);
-        const source_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(source));
-        defer self.gpa.free(source_members);
+        const raw_target_members = self.interner.objectMembers(target);
+        var target_local: [16]types.ObjectMember = undefined;
+        const target_alloc = if (raw_target_members.len > target_local.len) try self.gpa.alloc(types.ObjectMember, raw_target_members.len) else null;
+        defer if (target_alloc) |owned| self.gpa.free(owned);
+        const target_members = target_alloc orelse target_local[0..raw_target_members.len];
+        @memcpy(target_members, raw_target_members);
+
+        const raw_source_members = self.interner.objectMembers(source);
+        var source_local: [16]types.ObjectMember = undefined;
+        const source_alloc = if (raw_source_members.len > source_local.len) try self.gpa.alloc(types.ObjectMember, raw_source_members.len) else null;
+        defer if (source_alloc) |owned| self.gpa.free(owned);
+        const source_members = source_alloc orelse source_local[0..raw_source_members.len];
+        @memcpy(source_members, raw_source_members);
         const target_str_idx = self.interner.objectStringIndex(target);
         const target_num_idx = self.interner.objectNumberIndex(target);
         const target_sym_idx = self.interner.objectSymbolIndex(target);
@@ -3140,18 +3197,24 @@ pub const Engine = struct {
         {
             return false;
         }
-        if (target_members.len > 0) {
+        if (target_members.len > 0 and source_members.len > 0) {
             var target_has_required = false;
-            var source_has_named_member = false;
             var has_common_member = false;
             for (target_members) |tm| {
-                if (!tm.is_optional) target_has_required = true;
-                for (source_members) |sm| {
-                    source_has_named_member = true;
-                    if (sm.name == tm.name) has_common_member = true;
+                if (!tm.is_optional) {
+                    target_has_required = true;
+                    break;
+                }
+                if (!has_common_member) {
+                    for (source_members) |sm| {
+                        if (sm.name == tm.name) {
+                            has_common_member = true;
+                            break;
+                        }
+                    }
                 }
             }
-            if (!target_has_required and source_has_named_member and !has_common_member) return false;
+            if (!target_has_required and !has_common_member) return false;
         }
         // Explicit index signatures remain covariant when null checking is
         // disabled. Nullability only changes the effective member types; it
