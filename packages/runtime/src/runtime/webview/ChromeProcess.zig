@@ -298,6 +298,13 @@ fn spawn(vm: *jsc.VirtualMachine, userDataDir: ?[*:0]const u8, explicitPath: ?[*
     // may still load. --disable-background-networking shuts up GCM/update.
     try argv.append(alloc, "--disable-extensions");
     try argv.append(alloc, "--disable-background-networking");
+    // #694: Prevent macOS Keychain prompts, sync, and component-update stalls
+    // during headless Chrome startup and first navigation.
+    try argv.append(alloc, "--use-mock-keychain");
+    try argv.append(alloc, "--password-store=basic");
+    try argv.append(alloc, "--disable-sync");
+    try argv.append(alloc, "--disable-component-update");
+    try argv.append(alloc, "--no-service-autorun");
     // Throttling suite (playwright's chromiumSwitches.ts subset). These
     // gate rAF/setTimeout firing when the tab thinks it's backgrounded.
     // A headless target is "occluded" by definition; without these Chrome

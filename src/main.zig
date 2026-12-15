@@ -6271,14 +6271,41 @@ pub fn main(init: std.process.Init) !void {
             var wants_compile = false;
             var wants_bytecode = false;
             var has_home = false;
+            var has_js_ts = false;
             var wants_aot = false;
             for (args[2..]) |a| {
                 if (std.mem.eql(u8, a, "--compile")) wants_compile = true;
                 if (std.mem.eql(u8, a, "--bytecode")) wants_bytecode = true;
                 if (std.mem.eql(u8, a, "--aot") or std.mem.eql(u8, a, "--pure-native")) wants_aot = true;
                 if (isHomeSourceFile(a)) has_home = true;
+                if (std.mem.endsWith(u8, a, ".js") or std.mem.endsWith(u8, a, ".jsx") or
+                    std.mem.endsWith(u8, a, ".ts") or std.mem.endsWith(u8, a, ".tsx") or
+                    std.mem.endsWith(u8, a, ".mjs") or std.mem.endsWith(u8, a, ".cjs"))
+                {
+                    has_js_ts = true;
+                }
             }
-            if ((wants_compile or wants_bytecode) and !has_home and !wants_aot) {
+            if ((wants_compile or wants_bytecode or has_js_ts) and !has_home and !wants_aot) {
+                try tool_runner.runUnifiedCli(init);
+                return;
+            }
+        }
+        if (std.mem.eql(u8, command, "audit")) {
+            var has_js_audit_flag = false;
+            for (args[2..]) |a| {
+                if (std.mem.eql(u8, a, "--prod") or std.mem.eql(u8, a, "--production") or
+                    std.mem.eql(u8, a, "--json") or std.mem.startsWith(u8, a, "--audit-level") or
+                    std.mem.startsWith(u8, a, "--ignore") or std.mem.startsWith(u8, a, "--registry"))
+                {
+                    has_js_audit_flag = true;
+                    break;
+                }
+            }
+            const has_pkg_json = blk: {
+                Io.Dir.cwd().access(g_io, "package.json", .{}) catch break :blk false;
+                break :blk true;
+            };
+            if (has_js_audit_flag or has_pkg_json) {
                 try tool_runner.runUnifiedCli(init);
                 return;
             }

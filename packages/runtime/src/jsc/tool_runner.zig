@@ -140,6 +140,7 @@ fn runBuildCompileCommand(
     var bytecode = false;
     var entrypoint: ?[]const u8 = null;
     var outfile: ?[]const u8 = null;
+    var outdir: ?[]const u8 = null;
     var banner: ?[]const u8 = null;
     var footer: ?[]const u8 = null;
 
@@ -152,6 +153,10 @@ fn runBuildCompileCommand(
             outfile = iterator.next() orelse usage();
         } else if (std.mem.startsWith(u8, arg, "--outfile=")) {
             outfile = arg["--outfile=".len..];
+        } else if (std.mem.eql(u8, arg, "--outdir")) {
+            outdir = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--outdir=")) {
+            outdir = arg["--outdir=".len..];
         } else if (std.mem.eql(u8, arg, "--banner")) {
             banner = iterator.next() orelse usage();
         } else if (std.mem.startsWith(u8, arg, "--banner=")) {
@@ -162,6 +167,8 @@ fn runBuildCompileCommand(
             footer = arg["--footer=".len..];
         } else if (std.mem.startsWith(u8, arg, "--target") or std.mem.startsWith(u8, arg, "--format")) {
             if (std.mem.indexOfScalar(u8, arg, '=') == null) _ = iterator.next();
+        } else if (std.mem.eql(u8, arg, "--minify") or std.mem.eql(u8, arg, "--sourcemap") or std.mem.startsWith(u8, arg, "--sourcemap=")) {
+            continue;
         } else if (!std.mem.startsWith(u8, arg, "-")) {
             entrypoint = arg;
         }
@@ -171,11 +178,46 @@ fn runBuildCompileCommand(
         std.debug.print("error: '--bytecode' requires '--compile'\n", .{});
         std.process.exit(1);
     }
-    if (!compile or entrypoint == null) usage();
+    if (entrypoint == null) usage();
 
     const entry_path = entrypoint.?;
     const raw_source = try std.Io.Dir.cwd().readFileAlloc(g_io, entry_path, allocator, std.Io.Limit.limited(32 * 1024 * 1024));
     defer allocator.free(raw_source);
+
+    // Production JS/TS/JSX bundle emit mode (#438): `home build app.tsx --outfile dist/app.js` or `--outdir dist`
+    if (!compile) {
+        const is_tsx = std.mem.endsWith(u8, entry_path, ".tsx") or std.mem.endsWith(u8, entry_path, ".jsx");
+        const emitted = try emitTypeScript(allocator, raw_source, is_tsx);
+        defer allocator.free(emitted);
+        var out_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer out_buf.deinit(allocator);
+        if (banner) |b| {
+            try out_buf.appendSlice(allocator, b);
+            try out_buf.append(allocator, '\n');
+        }
+        try out_buf.appendSlice(allocator, emitted);
+        if (footer) |f| {
+            try out_buf.append(allocator, '\n');
+            try out_buf.appendSlice(allocator, f);
+            try out_buf.append(allocator, '\n');
+        }
+        var owned_dest: ?[]u8 = null;
+        defer if (owned_dest) |d| allocator.free(d);
+        const dest_path: []const u8 = if (outfile) |o| o else if (outdir) |od| blk: {
+            const stem = std.fs.path.stem(entry_path);
+            const joined = try std.fmt.allocPrint(allocator, "{s}/{s}.js", .{ od, stem });
+            owned_dest = joined;
+            break :blk joined;
+        } else {
+            try std.Io.File.stdout().writeStreamingAll(g_io, out_buf.items);
+            return;
+        };
+        if (std.fs.path.dirname(dest_path)) |parent| {
+            std.Io.Dir.cwd().createDirPath(g_io, parent) catch {};
+        }
+        try std.Io.Dir.cwd().writeFile(g_io, .{ .sub_path = dest_path, .data = out_buf.items });
+        return;
+    }
 
     var combined: std.ArrayListUnmanaged(u8) = .empty;
     defer combined.deinit(allocator);
@@ -525,6 +567,216 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         return;
     }
 
+    // Native dependency audit by resolved (name, version) package ID (#720, #721)
+    if (std.mem.eql(u8, command, "audit")) {
+        var argv_list: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer argv_list.deinit(allocator);
+        try argv_list.append(allocator, "home");
+        try argv_list.append(allocator, "audit");
+        while (iterator.next()) |arg| try argv_list.append(allocator, arg);
+
+        const audit_driver_js =
+            \\(async () => {
+            \\  const fs = require('node:fs');
+            \\  const path = require('node:path');
+            \\  const zlib = require('node:zlib');
+            \\  const argv = process.argv.slice(2);
+            \\  let prodOnly = false;
+            \\  let jsonOut = false;
+            \\  let auditLevel = null;
+            \\  let registry = process.env.NPM_CONFIG_REGISTRY || 'https://registry.npmjs.org';
+            \\  const ignoreIds = new Set();
+            \\  for (let i = 0; i < argv.length; i++) {
+            \\    const a = argv[i];
+            \\    if (a === '--prod' || a === '--production') prodOnly = true;
+            \\    else if (a === '--json') jsonOut = true;
+            \\    else if (a === '--audit-level' && i + 1 < argv.length) auditLevel = argv[++i];
+            \\    else if (a.startsWith('--audit-level=')) auditLevel = a.slice('--audit-level='.length);
+            \\    else if (a === '--ignore' && i + 1 < argv.length) ignoreIds.add(String(argv[++i]));
+            \\    else if (a.startsWith('--ignore=')) ignoreIds.add(a.slice('--ignore='.length));
+            \\    else if (a === '--registry' && i + 1 < argv.length) registry = argv[++i];
+            \\    else if (a.startsWith('--registry=')) registry = a.slice('--registry='.length);
+            \\  }
+            \\  const cwd = process.cwd();
+            \\  const pkgPath = path.join(cwd, 'package.json');
+            \\  if (!fs.existsSync(pkgPath)) {
+            \\    console.error('error: No package.json was found in ' + cwd);
+            \\    process.exitCode = 1;
+            \\    return;
+            \\  }
+            \\  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+            \\  // Parse package-lock.json (v2/v3) or bun.lock without modifying lockfile bytes (#720, #721)
+            \\  const nodes = new Map(); // id = `${name}@${version}` -> { id, name, version, deps: Map<name, id>, devOnly: bool }
+            \\  const lockPath = path.join(cwd, 'package-lock.json');
+            \\  const bunLockPath = path.join(cwd, 'bun.lock');
+            \\  const rootProdDeps = new Set([
+            \\    ...Object.keys(pkg.dependencies || {}),
+            \\    ...Object.keys(pkg.optionalDependencies || {}),
+            \\    ...Object.keys(pkg.peerDependencies || {}),
+            \\  ]);
+            \\  const rootAllDeps = new Set([...rootProdDeps, ...Object.keys(pkg.devDependencies || {})]);
+            \\  const rootEdges = []; // { name, id, isProd }
+            \\  if (fs.existsSync(lockPath)) {
+            \\    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+            \\    const pkgs = lock.packages || {};
+            \\    const pathToId = new Map();
+            \\    for (const [loc, info] of Object.entries(pkgs)) {
+            \\      if (loc === '' || !info || !info.version) continue;
+            \\      const parts = loc.split('node_modules/');
+            \\      const name = info.name || parts[parts.length - 1];
+            \\      const id = `${name}@${info.version}`;
+            \\      pathToId.set(loc, id);
+            \\      if (!nodes.has(id)) nodes.set(id, { id, name, version: info.version, deps: new Map(), rawDeps: info });
+            \\    }
+            \\    const resolveChild = (parentLoc, depName) => {
+            \\      const nested = parentLoc ? `${parentLoc}/node_modules/${depName}` : `node_modules/${depName}`;
+            \\      if (pathToId.has(nested)) return pathToId.get(nested);
+            \\      const top = `node_modules/${depName}`;
+            \\      if (pathToId.has(top)) return pathToId.get(top);
+            \\      return null;
+            \\    };
+            \\    for (const [loc, info] of Object.entries(pkgs)) {
+            \\      if (loc === '') {
+            \\        const pDeps = Object.assign({}, info.dependencies, info.optionalDependencies, info.peerDependencies);
+            \\        const dDeps = info.devDependencies || {};
+            \\        for (const name of Object.keys(pDeps)) { const cid = resolveChild('', name); if (cid) rootEdges.push({ name, id: cid, isProd: true }); }
+            \\        for (const name of Object.keys(dDeps)) { if (!(name in pDeps)) { const cid = resolveChild('', name); if (cid) rootEdges.push({ name, id: cid, isProd: false }); } }
+            \\      } else {
+            \\        const pid = pathToId.get(loc);
+            \\        const node = pid ? nodes.get(pid) : null;
+            \\        if (!node) continue;
+            \\        const childDeps = Object.assign({}, info.dependencies, info.optionalDependencies, info.peerDependencies);
+            \\        for (const depName of Object.keys(childDeps)) {
+            \\          const cid = resolveChild(loc, depName);
+            \\          if (cid) node.deps.set(depName, cid);
+            \\        }
+            \\      }
+            \\    }
+            \\  } else if (fs.existsSync(bunLockPath)) {
+            \\    // Strip trailing commas/comments from JSONC bun.lock
+            \\    const raw = fs.readFileSync(bunLockPath, 'utf8').replace(/,\s*([}\]])/g, '$1');
+            \\    const lock = JSON.parse(raw);
+            \\    const pkgs = lock.packages || {};
+            \\    for (const [key, tuple] of Object.entries(pkgs)) {
+            \\      if (!Array.isArray(tuple) || typeof tuple[0] !== 'string') continue;
+            \\      const spec = tuple[0];
+            \\      const at = spec.lastIndexOf('@');
+            \\      const name = at > 0 ? spec.slice(0, at) : key;
+            \\      const version = at > 0 ? spec.slice(at + 1) : '0.0.0';
+            \\      const id = `${name}@${version}`;
+            \\      const meta = (tuple[2] && typeof tuple[2] === 'object') ? tuple[2] : {};
+            \\      if (!nodes.has(id)) nodes.set(id, { id, name, version, deps: new Map(), meta });
+            \\    }
+            \\    const byName = new Map();
+            \\    for (const n of nodes.values()) {
+            \\      if (!byName.has(n.name)) byName.set(n.name, n.id);
+            \\    }
+            \\    for (const n of nodes.values()) {
+            \\      const d = Object.assign({}, n.meta.dependencies, n.meta.optionalDependencies, n.meta.peerDependencies);
+            \\      for (const depName of Object.keys(d)) {
+            \\        const cid = byName.get(depName);
+            \\        if (cid) n.deps.set(depName, cid);
+            \\      }
+            \\    }
+            \\    for (const name of rootAllDeps) {
+            \\      const cid = byName.get(name);
+            \\      if (cid) rootEdges.push({ name, id: cid, isProd: rootProdDeps.has(name) });
+            \\    }
+            \\  }
+            \\  // BFS by exact resolved package ID (name@version), never bare package name (#720, #721)
+            \\  const visited = new Set();
+            \\  const parentById = new Map(); // childId -> Set<parentId>
+            \\  const queue = [];
+            \\  for (const edge of rootEdges) {
+            \\    if (prodOnly && !edge.isProd) continue;
+            \\    if (!visited.has(edge.id)) { visited.add(edge.id); queue.push(edge.id); }
+            \\  }
+            \\  while (queue.length > 0) {
+            \\    const curId = queue.shift();
+            \\    const cur = nodes.get(curId);
+            \\    if (!cur) continue;
+            \\    for (const childId of cur.deps.values()) {
+            \\      if (!parentById.has(childId)) parentById.set(childId, new Set());
+            \\      parentById.get(childId).add(curId);
+            \\      if (!visited.has(childId)) { visited.add(childId); queue.push(childId); }
+            \\    }
+            \\  }
+            \\  const auditPayload = {};
+            \\  for (const id of visited) {
+            \\    const n = nodes.get(id);
+            \\    if (!n) continue;
+            \\    if (!auditPayload[n.name]) auditPayload[n.name] = [];
+            \\    if (!auditPayload[n.name].includes(n.version)) auditPayload[n.name].push(n.version);
+            \\  }
+            \\  const url = registry.replace(/\/+$/, '') + '/-/npm/v1/security/audits/quick';
+            \\  const headers = { 'content-type': 'application/json', 'content-encoding': 'gzip', 'accept': 'application/json' };
+            \\  if (process.env.NPM_CONFIG_TOKEN) headers['authorization'] = `Bearer ${process.env.NPM_CONFIG_TOKEN}`;
+            \\  const gzBody = zlib.gzipSync(Buffer.from(JSON.stringify(auditPayload), 'utf8'));
+            \\  const resp = await fetch(url, { method: 'POST', headers, body: gzBody });
+            \\  if (!resp.ok) {
+            \\    console.error(`error: audit request failed with HTTP ${resp.status}`);
+            \\    process.exitCode = 1;
+            \\    return;
+            \\  }
+            \\  const rawResp = await resp.text();
+            \\  let parsed;
+            \\  try { parsed = rawResp ? JSON.parse(rawResp) : {}; }
+            \\  catch {
+            \\    console.error('error: audit request failed to parse json');
+            \\    process.exitCode = 1;
+            \\    return;
+            \\  }
+            \\  const sevRank = { low: 1, moderate: 2, high: 3, critical: 4 };
+            \\  const minRank = auditLevel ? (sevRank[auditLevel] || 0) : 0;
+            \\  const filtered = {};
+            \\  let vulnCount = 0;
+            \\  for (const [pkgName, advisories] of Object.entries(parsed)) {
+            \\    if (!Array.isArray(advisories)) continue;
+            \\    const kept = advisories.filter((adv) => {
+            \\      if (ignoreIds.has(String(adv.id))) return false;
+            \\      const r = sevRank[String(adv.severity || '').toLowerCase()] || 1;
+            \\      return r >= minRank;
+            \\    });
+            \\    if (kept.length > 0) {
+            \\      filtered[pkgName] = kept;
+            \\      vulnCount += kept.length;
+            \\    }
+            \\  }
+            \\  if (jsonOut) {
+            \\    console.log(JSON.stringify(filtered));
+            \\  } else if (vulnCount === 0) {
+            \\    console.log('No vulnerabilities found');
+            \\  } else {
+            \\    for (const [pkgName, advisories] of Object.entries(filtered)) {
+            \\      const versions = auditPayload[pkgName] || [];
+            \\      for (const adv of advisories) {
+            \\        // Trace exact path using resolved package IDs (never crossing unrelated versions, #721)
+            \\        const matchingIds = versions.map((v) => `${pkgName}@${v}`);
+            \\        const chains = matchingIds.map((id) => {
+            \\          const chain = [id];
+            \\          let cur = id;
+            \\          const seen = new Set([id]);
+            \\          while (parentById.has(cur)) {
+            \\            const next = Array.from(parentById.get(cur)).find((p) => !seen.has(p));
+            \\            if (!next) break;
+            \\            chain.unshift(next);
+            \\            seen.add(next);
+            \\            cur = next;
+            \\          }
+            \\          return chain.join(' > ');
+            \\        });
+            \\        console.log(`${pkgName} (${adv.severity}): ${adv.title} [${chains.join(', ')}]`);
+            \\      }
+            \\    }
+            \\  }
+            \\  process.exitCode = vulnCount > 0 ? 1 : 0;
+            \\})().catch((e) => { console.error(e && e.message ? e.message : String(e)); process.exitCode = 1; });
+        ;
+        const code = try runSource(allocator, audit_driver_js, "home:audit", argv_list.items, false, false, conditions.items, true);
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "run")) {
         var path = iterator.next() orelse usage();
         while (true) {
@@ -573,6 +825,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         var name_pattern: ?[]const u8 = null;
         var reporter: ?[]const u8 = null;
         var reporter_outfile: ?[]const u8 = null;
+        var outcome_file: ?[]const u8 = null;
 
         while (iterator.next()) |arg| {
             if (std.mem.eql(u8, arg, "--bail") or std.mem.eql(u8, arg, "-b")) {
@@ -605,13 +858,57 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 reporter_outfile = iterator.next();
             } else if (std.mem.startsWith(u8, arg, "--reporter-outfile=")) {
                 reporter_outfile = arg["--reporter-outfile=".len..];
+            } else if (std.mem.eql(u8, arg, "--outcome-file")) {
+                outcome_file = iterator.next();
+            } else if (std.mem.startsWith(u8, arg, "--outcome-file=")) {
+                outcome_file = arg["--outcome-file=".len..];
             } else if (std.mem.startsWith(u8, arg, "-")) {
                 continue;
             } else {
                 try test_files.append(allocator, arg);
             }
         }
-        if (test_files.items.len == 0) {
+        // Recursive native test file discovery when a directory target is passed (#703, #202)
+        var discovered: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (discovered.items) |p| allocator.free(p);
+            discovered.deinit(allocator);
+        }
+        for (test_files.items) |target| {
+            const resolved = try std.fs.path.resolve(allocator, &.{ cwd, target });
+            if (std.Io.Dir.cwd().openDir(g_io, resolved, .{ .iterate = true })) |dir_handle| {
+                var dir = dir_handle;
+                defer dir.close(g_io);
+                var walker = try dir.walk(allocator);
+                defer walker.deinit();
+                while (try walker.next(g_io)) |entry| {
+                    if (entry.kind != .file) continue;
+                    if (std.mem.indexOf(u8, entry.path, "node_modules") != null or std.mem.indexOf(u8, entry.path, ".git") != null) continue;
+                    const base = entry.basename;
+                    const is_test = std.mem.endsWith(u8, base, ".test.ts") or
+                        std.mem.endsWith(u8, base, ".test.tsx") or
+                        std.mem.endsWith(u8, base, ".test.js") or
+                        std.mem.endsWith(u8, base, ".test.jsx") or
+                        std.mem.endsWith(u8, base, ".test.mts") or
+                        std.mem.endsWith(u8, base, ".test.mjs") or
+                        std.mem.endsWith(u8, base, ".spec.ts") or
+                        std.mem.endsWith(u8, base, ".spec.js");
+                    if (is_test) {
+                        const full = try std.fs.path.join(allocator, &.{ resolved, entry.path });
+                        try discovered.append(allocator, full);
+                    }
+                }
+                allocator.free(resolved);
+            } else |_| {
+                try discovered.append(allocator, resolved);
+            }
+        }
+        std.mem.sort([]u8, discovered.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        if (discovered.items.len == 0) {
             if (pass_with_no_tests) return;
             usage();
         }
@@ -652,6 +949,15 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             }
             try opts_buf.append(allocator, '"');
         }
+        if (outcome_file) |of| {
+            try opts_buf.appendSlice(allocator, ",outcomeFile:");
+            try opts_buf.append(allocator, '"');
+            for (of) |ch| {
+                if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
+                try opts_buf.append(allocator, ch);
+            }
+            try opts_buf.append(allocator, '"');
+        }
         try opts_buf.appendSlice(allocator, "};\n");
 
         const test_driver_body =
@@ -675,6 +981,20 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\        console.log(xml);
             \\      }
             \\    }
+            \\    const outFile = opts.outcomeFile || (process.env && process.env.HOME_TEST_OUTCOME_FILE);
+            \\    if (outFile) {
+            \\      const record = JSON.stringify({
+            \\        file: process.argv[1],
+            \\        pass: stats.pass,
+            \\        fail: stats.fail,
+            \\        skip: stats.skip,
+            \\        todo: stats.todo,
+            \\        filtered: stats.filtered || 0,
+            \\        durationMs: stats.durationMs || 0,
+            \\        cases: stats.cases || [],
+            \\      }) + '\n';
+            \\      require('node:fs').appendFileSync(outFile, record);
+            \\    }
             \\    if (stats.fail > 0) {
             \\      console.error(`FAIL ${process.argv[1]} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)`);
             \\      process.exitCode = 1;
@@ -696,9 +1016,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         try opts_buf.appendSlice(allocator, test_driver_body);
 
         var any_failed = false;
-        for (test_files.items) |path| {
-            const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
-            defer allocator.free(entry_path);
+        for (discovered.items) |entry_path| {
             const argv = [_][]const u8{ "home", entry_path };
             const code = try runSource(allocator, opts_buf.items, entry_path, &argv, false, true, conditions.items, true);
             if (code != 0) {

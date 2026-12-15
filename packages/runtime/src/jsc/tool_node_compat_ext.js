@@ -1941,7 +1941,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (opcode === 0x8) {
               const code = payload.byteLength >= 2 ? ((payload[0] << 8) | payload[1]) : 1005;
               const reason = payload.byteLength > 2 ? payload.subarray(2).toString('utf8') : '';
-              this._finishClose(code, reason, true);
+              runInWsScope(() => this._finishClose(code, reason, true));
+              if (ah && wsAsyncId > 0) ah.emitDestroy(wsAsyncId);
               return;
             } else if (opcode === 0x9) {
               this._sendFrame(0xA, payload); // pong
@@ -1952,15 +1953,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                     ? payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
                     : new Blob([payload]));
               const ev = new MessageEvent('message', { data });
-              if (typeof this.onmessage === 'function') this.onmessage(ev);
-              this.dispatchEvent(ev);
+              runInWsScope(() => {
+                if (typeof this.onmessage === 'function') this.onmessage(ev);
+                this.dispatchEvent(ev);
+              });
             }
           }
         });
 
-        sock.on('error', (err) => this._fail(err));
+        sock.on('error', (err) => runInWsScope(() => this._fail(err)));
         sock.on('close', () => {
-          if (this.readyState !== 3) this._finishClose(1006, '', false);
+          if (this.readyState !== 3) {
+            runInWsScope(() => this._finishClose(1006, '', false));
+          }
+          if (ah && wsAsyncId > 0) ah.emitDestroy(wsAsyncId);
         });
       }
 
@@ -11099,6 +11105,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             session.once('close', () => this._sessions.delete(session));
             session.on('stream', (stream, headers, flags) => {
               this.emit('stream', stream, headers, flags);
+              if (this.listenerCount('request') > 0) {
+                const req = new Http2ServerRequest(stream, headers);
+                const res = new Http2ServerResponse(stream);
+                this.emit('request', req, res);
+              }
             });
             this.emit('session', session);
             if (initialChunk && initialChunk.length > 0) session._onSocketData(initialChunk);
@@ -11177,6 +11188,85 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return session;
     }
 
+    class Http2ServerRequest extends EventEmitter {
+      constructor(stream, headers) {
+        super();
+        this.stream = stream;
+        this.socket = stream.session.socket;
+        this.httpVersion = '2.0';
+        this.httpVersionMajor = 2;
+        this.httpVersionMinor = 0;
+        this.headers = headers || {};
+        this.method = headers[':method'] || 'GET';
+        this.url = headers[':path'] || '/';
+        this.authority = headers[':authority'] || headers.host || '';
+        this.scheme = headers[':scheme'] || 'http';
+        this.complete = false;
+        this.aborted = false;
+        stream.on('data', (c) => this.emit('data', c));
+        stream.on('end', () => { this.complete = true; this.emit('end'); });
+        stream.on('close', () => this.emit('close'));
+        stream.on('error', (e) => this.emit('error', e));
+      }
+      setEncoding(enc) { this.stream.setEncoding(enc); return this; }
+    }
+
+    class Http2ServerResponse extends EventEmitter {
+      constructor(stream) {
+        super();
+        this.stream = stream;
+        this.socket = stream.session.socket;
+        this.statusCode = 200;
+        this.statusMessage = '';
+        this.headersSent = false;
+        this.writableEnded = false;
+        this._headers = {};
+        stream.on('close', () => this.emit('close'));
+      }
+      setHeader(name, value) {
+        if (this.headersSent) throw nodeErr('ERR_HTTP_HEADERS_SENT', 'Cannot set headers after they are sent to the client');
+        this._headers[String(name).toLowerCase()] = value;
+        return this;
+      }
+      getHeader(name) { return this._headers[String(name).toLowerCase()]; }
+      hasHeader(name) { return Object.prototype.hasOwnProperty.call(this._headers, String(name).toLowerCase()); }
+      removeHeader(name) { delete this._headers[String(name).toLowerCase()]; }
+      writeHead(statusCode, statusMessage, headers) {
+        if (typeof statusMessage === 'object' && statusMessage !== null) { headers = statusMessage; statusMessage = ''; }
+        this.statusCode = Number(statusCode) || 200;
+        if (headers && typeof headers === 'object') {
+          for (const [k, v] of Object.entries(headers)) this._headers[String(k).toLowerCase()] = v;
+        }
+        return this;
+      }
+      _ensureHeaders(endStream) {
+        if (this.headersSent) return;
+        this.headersSent = true;
+        const out = Object.assign({ ':status': this.statusCode }, this._headers);
+        this.stream.respond(out, { endStream: Boolean(endStream) });
+      }
+      write(chunk, encoding, cb) {
+        this._ensureHeaders(false);
+        return this.stream.write(chunk, encoding, cb);
+      }
+      end(chunk, encoding, cb) {
+        if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+        else if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
+        this.writableEnded = true;
+        if (chunk === undefined || chunk === null) {
+          this._ensureHeaders(true);
+          if (typeof cb === 'function') queueMicrotask(cb);
+          queueMicrotask(() => this.emit('finish'));
+          return this;
+        }
+        this._ensureHeaders(false);
+        return this.stream.end(chunk, encoding, () => {
+          this.emit('finish');
+          if (typeof cb === 'function') cb();
+        });
+      }
+    }
+
     const http2Mod = {
       constants: HTTP2_CONSTANTS,
       sensitiveHeaders,
@@ -11189,6 +11279,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Http2Stream,
       ClientHttp2Stream: Http2Stream,
       ServerHttp2Stream: Http2Stream,
+      Http2ServerRequest,
+      Http2ServerResponse,
       createServer(opts, onRequest) {
         if (typeof opts === 'function') { onRequest = opts; opts = {}; }
         return new Http2Server(opts || {}, onRequest, false);
