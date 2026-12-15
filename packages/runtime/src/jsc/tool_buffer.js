@@ -119,7 +119,21 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     if (code >= 97 && code <= 102) return code - 87;
     return -1;
   }
+  const nativeBufFromStr = globalThis.__home_tool_buf_from_str;
+  const nativeBufToStr = globalThis.__home_tool_buf_to_str;
+  const nativeBufUtf8Len = globalThis.__home_tool_buf_utf8_len;
+  const nativeBufIndexOf = globalThis.__home_tool_buf_index_of;
+  const nativeBufCompare = globalThis.__home_tool_buf_compare;
+  const ENC_CODE = { utf8: 0, hex: 1, base64: 2, base64url: 3, ascii: 4, latin1: 5, utf16le: 6 };
+
   function encode(text, name) {
+    if (typeof nativeBufFromStr === 'function') {
+      const code = ENC_CODE[name];
+      if (code !== undefined) {
+        const res = nativeBufFromStr(text, code);
+        if (res instanceof Bytes) return wrap(res);
+      }
+    }
     const bytes = [];
     if (name === 'base64' || name === 'base64url') {
       let pending = 0, bits = 0;
@@ -305,6 +319,10 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       if (size && value.charCodeAt(size - 1) === 61) --size;
       return Math.floor(size * 3 / 4);
     }
+    if (selected === 'utf8' && typeof nativeBufUtf8Len === 'function') {
+      const n = nativeBufUtf8Len(value);
+      if (typeof n === 'number') return n;
+    }
     return encode(value, selected).length;
   };
   Buffer.concat = function(list, length) {
@@ -433,6 +451,13 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     end = end === undefined ? this.length : Math.max(0, Math.min(this.length, Math.trunc(Number(end)) || 0));
     const selected = encoding(name, false);
     if (end <= start) return '';
+    if (typeof nativeBufToStr === 'function') {
+      const code = ENC_CODE[selected];
+      if (code !== undefined) {
+        const res = nativeBufToStr(this, start, end, code);
+        if (typeof res === 'string') return res;
+      }
+    }
     if (selected === 'base64' || selected === 'base64url') return base64String(this, start, end, selected === 'base64url');
     if (selected === 'ascii') {
       let out = '';
@@ -594,6 +619,10 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     if (needle.length === 0) return Math.max(0, Math.min(buffer.length, position));
     if (reverse) position = Math.min(position, buffer.length - needle.length);
     else position = Math.max(0, position);
+    if (typeof nativeBufIndexOf === 'function' && position >= 0) {
+      const found = nativeBufIndexOf(buffer, needle, position, reverse);
+      if (typeof found === 'number') return found;
+    }
     for (; reverse ? position >= 0 : position <= buffer.length - needle.length; position += reverse ? -1 : 1) {
       let matches = true;
       for (let index = 0; index < needle.length; index++) {
@@ -923,6 +952,10 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       else checkCompareRange(thisEnd, 'sourceEnd', this.length);
       if (thisStart >= thisEnd) return start >= end ? 0 : -1;
       if (start >= end) return 1;
+      if (typeof nativeBufCompare === 'function') {
+        const ord = nativeBufCompare(this, thisStart, thisEnd, target, start, end);
+        if (typeof ord === 'number') return ord;
+      }
       const aLen = thisEnd - thisStart;
       const bLen = end - start;
       const minLen = Math.min(aLen, bLen);

@@ -2370,11 +2370,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     }
   }
   if (typeof Buffer.compare !== 'function') {
+    const nativeBufCompare = globalThis.__home_tool_buf_compare;
     Buffer.compare = function compare(buf1, buf2) {
       if (!(buf1 instanceof Uint8Array) || !(buf2 instanceof Uint8Array)) {
         argError('ERR_INVALID_ARG_TYPE', 'The "buf1" and "buf2" arguments must be an instance of Buffer or Uint8Array');
       }
       if (buf1 === buf2) return 0;
+      if (typeof nativeBufCompare === 'function') {
+        const ord = nativeBufCompare(buf1, 0, buf1.length, buf2, 0, buf2.length);
+        if (typeof ord === 'number') return ord;
+      }
       const len = Math.min(buf1.length, buf2.length);
       for (let i = 0; i < len; i++) {
         if (buf1[i] !== buf2[i]) return buf1[i] < buf2[i] ? -1 : 1;

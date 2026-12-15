@@ -226,6 +226,11 @@
         if (code === 6) return value.length * 2;
         if (code === 1) return Math.floor(value.length / 2);
         if (code === 0) {
+          const nativeUtf8Len = globalThis.__home_tool_buf_utf8_len;
+          if (typeof nativeUtf8Len === 'function') {
+            const n = nativeUtf8Len(value);
+            if (typeof n === 'number') return n;
+          }
           // Zero-allocation UTF-8 byte length calculation (avoids allocating a full Uint8Array).
           let len = 0;
           const n = value.length;
