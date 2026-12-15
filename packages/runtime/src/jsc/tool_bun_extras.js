@@ -956,4 +956,182 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return $;
   }
   bunApi.$ = createShell({});
+
+  // Real POSIX PTY-backed Bun.Terminal (#503) + Bun.spawn({ terminal })
+  const ptyOpen = globalThis.__home_tool_pty_open;
+  const ptyResize = globalThis.__home_tool_pty_resize;
+  const ptySetRawMode = globalThis.__home_tool_pty_set_raw_mode;
+  const ptyRead = globalThis.__home_tool_pty_read;
+  const ptyWrite = globalThis.__home_tool_pty_write;
+  const ptyClose = globalThis.__home_tool_pty_close;
+  const ptySpawn = globalThis.__home_tool_pty_spawn;
+  const ptyWait = globalThis.__home_tool_pty_wait;
+  const ptyKill = globalThis.__home_tool_pty_kill;
+
+  class Terminal {
+    constructor(options = {}) {
+      if (options !== undefined && (typeof options !== 'object' || options === null)) {
+        throw new TypeError('Bun.Terminal options must be an object');
+      }
+      if (typeof ptyOpen !== 'function') throw new Error('POSIX PTY host is unavailable on this platform');
+      const cols = options.cols !== undefined ? Number(options.cols) : 80;
+      const rows = options.rows !== undefined ? Number(options.rows) : 24;
+      if (!Number.isInteger(cols) || cols < 1 || cols > 65535) throw new RangeError('Terminal cols must be an integer in [1, 65535]');
+      if (!Number.isInteger(rows) || rows < 1 || rows > 65535) throw new RangeError('Terminal rows must be an integer in [1, 65535]');
+      const opened = ptyOpen(cols, rows);
+      if (!opened) throw new Error('openpty() failed');
+      this._masterFd = opened.masterFd;
+      this._slaveFd = opened.slaveFd;
+      this._slaveName = opened.slaveName || '';
+      this._cols = opened.cols;
+      this._rows = opened.rows;
+      this._closed = false;
+      this._raw = false;
+      this._onData = typeof options.data === 'function' ? options.data : null;
+      this._onExit = typeof options.exit === 'function' ? options.exit : null;
+      this._onDrain = typeof options.drain === 'function' ? options.drain : null;
+      this._timer = null;
+      this._persistent = true;
+      this._startPolling();
+    }
+    _startPolling() {
+      if (this._timer !== null || this._closed) return;
+      this._timer = setInterval(() => {
+        if (this._closed || this._masterFd < 0) { this._stopPolling(); return; }
+        let reads = 0;
+        while (reads++ < 16) {
+          const hex = ptyRead(this._masterFd);
+          if (hex === null) break;
+          if (hex === false) {
+            this.close();
+            break;
+          }
+          if (typeof hex === 'string' && hex.length > 0 && this._onData) {
+            const bytes = Buffer.from(hex, 'hex');
+            this._onData(this, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+          }
+        }
+      }, 10);
+      if (!this._persistent && this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+    }
+    _stopPolling() {
+      if (this._timer !== null) {
+        clearInterval(this._timer);
+        this._timer = null;
+      }
+    }
+    get closed() { return this._closed; }
+    get cols() { return this._cols; }
+    get rows() { return this._rows; }
+    get name() { return this._slaveName; }
+    write(chunk) {
+      if (this._closed || this._masterFd < 0) return 0;
+      const n = ptyWrite(this._masterFd, chunk);
+      if (n > 0 && this._onDrain) this._onDrain(this);
+      return n < 0 ? 0 : n;
+    }
+    resize(cols, rows) {
+      if (this._closed || this._masterFd < 0) return;
+      cols = Number(cols); rows = Number(rows);
+      if (!Number.isInteger(cols) || cols < 1 || cols > 65535 || !Number.isInteger(rows) || rows < 1 || rows > 65535) {
+        throw new RangeError('Terminal resize dimensions must be integers in [1, 65535]');
+      }
+      if (ptyResize(this._masterFd, cols, rows)) {
+        this._cols = cols;
+        this._rows = rows;
+      }
+    }
+    setRawMode(flag) {
+      if (this._closed || this._masterFd < 0) return;
+      const targetFd = this._slaveFd >= 0 ? this._slaveFd : this._masterFd;
+      if (ptySetRawMode(targetFd, Boolean(flag))) this._raw = Boolean(flag);
+    }
+    ref() {
+      this._persistent = true;
+      if (this._timer && typeof this._timer.ref === 'function') this._timer.ref();
+      return this;
+    }
+    unref() {
+      this._persistent = false;
+      if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+      return this;
+    }
+    close() {
+      if (this._closed) return;
+      this._closed = true;
+      this._stopPolling();
+      if (this._slaveFd >= 0) { ptyClose(this._slaveFd); this._slaveFd = -1; }
+      if (this._masterFd >= 0) { ptyClose(this._masterFd); this._masterFd = -1; }
+      if (this._onExit) this._onExit(this, 0, null);
+    }
+    [Symbol.dispose]() { this.close(); }
+    async [Symbol.asyncDispose]() { this.close(); }
+  }
+  bunApi.Terminal = Terminal;
+
+  function spawnWithTerminal(argv, options) {
+    if (typeof ptySpawn !== 'function') throw new Error('POSIX PTY spawn is unavailable on this platform');
+    const ownsTerminal = !(options.terminal instanceof Terminal);
+    const term = ownsTerminal ? new Terminal(typeof options.terminal === 'object' ? options.terminal : {}) : options.terminal;
+    const pid = ptySpawn(JSON.stringify(argv.map(String)), options.cwd ? String(options.cwd) : '', term._slaveFd, term._masterFd);
+    if (pid < 0) {
+      if (ownsTerminal) term.close();
+      throw new Error('Failed to spawn process in PTY');
+    }
+    // Close parent's copy of slaveFd so master gets EOF when child exits.
+    if (term._slaveFd >= 0) { ptyClose(term._slaveFd); term._slaveFd = -1; }
+    let exitCode = null;
+    let killed = false;
+    let resolveExited;
+    const exited = new Promise((r) => { resolveExited = r; });
+    const waitTimer = setInterval(() => {
+      const res = ptyWait(pid);
+      if (res !== null) {
+        clearInterval(waitTimer);
+        exitCode = res.exitCode;
+        // Drain remaining bytes from PTY master before resolving exited.
+        let drainReads = 0;
+        while (drainReads++ < 32 && !term._closed && term._masterFd >= 0) {
+          const hex = ptyRead(term._masterFd);
+          if (!hex) break;
+          if (term._onData) {
+            const bytes = Buffer.from(hex, 'hex');
+            term._onData(term, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+          }
+        }
+        if (ownsTerminal) term.close();
+        if (typeof options.onExit === 'function') options.onExit(proc, exitCode, null, null);
+        resolveExited(exitCode);
+      }
+    }, 10);
+    const proc = {
+      pid,
+      terminal: term,
+      exited,
+      get exitCode() { return exitCode; },
+      get killed() { return killed; },
+      kill(sig) {
+        killed = true;
+        const sigNum = typeof sig === 'number' ? sig : (sig === 'SIGKILL' ? 9 : 15);
+        ptyKill(pid, sigNum);
+      },
+      ref() { term.ref(); },
+      unref() { term.unref(); },
+    };
+    return proc;
+  }
+  globalThis.__home_tool_spawn_with_terminal = spawnWithTerminal;
+
+  const prevSpawn = bunApi.spawn;
+  bunApi.spawn = function spawn(cmd, opts) {
+    let argv, options;
+    if (Array.isArray(cmd)) { argv = cmd; options = opts || {}; }
+    else if (cmd && typeof cmd === 'object' && Array.isArray(cmd.cmd)) { argv = cmd.cmd; options = cmd; }
+    else if (typeof prevSpawn === 'function') return prevSpawn(cmd, opts);
+    else throw new TypeError('Bun.spawn expects a command array or options object with cmd');
+
+    if (options.terminal) return spawnWithTerminal(argv, options);
+    if (typeof prevSpawn === 'function') return prevSpawn(cmd, opts);
+    return bunApi.spawnSync(argv, options);
+  };
 };

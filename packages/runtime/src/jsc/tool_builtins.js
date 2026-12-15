@@ -491,6 +491,7 @@
       if (result.errno !== undefined) error.errno = result.errno;
       throw error;
     }
+    return result;
   }
   function fileFlag(flag, fallback) {
     if (flag === undefined) return fallback;
@@ -596,10 +597,49 @@
   }
   fs.appendFileSync = appendFile;
   fs.writeFileSync = writeFile;
-  function statResult(result) {
+  const STAT_NANOS_SYM = Symbol.for('home.fs.statNanos');
+  function defineInstantAccessor(target, name, ns) {
+    Object.defineProperty(target, name, {
+      configurable: true,
+      enumerable: false,
+      get() {
+        if (typeof globalThis.Temporal === 'object' && globalThis.Temporal && typeof globalThis.Temporal.Instant === 'function') {
+          return globalThis.Temporal.Instant.fromEpochNanoseconds(ns);
+        }
+        return undefined;
+      },
+    });
+  }
+  function statResult(result, asBigInt) {
     const kind = result.kind;
     delete result.kind;
     delete result.identity;
+    const atimeNs = typeof result._atimeNs === 'string' ? BigInt(result._atimeNs) : BigInt(Math.trunc((result.atimeMs || 0) * 1e6));
+    const mtimeNs = typeof result._mtimeNs === 'string' ? BigInt(result._mtimeNs) : BigInt(Math.trunc((result.mtimeMs || 0) * 1e6));
+    const ctimeNs = typeof result._ctimeNs === 'string' ? BigInt(result._ctimeNs) : BigInt(Math.trunc((result.ctimeMs || 0) * 1e6));
+    const birthtimeNs = typeof result._birthtimeNs === 'string' ? BigInt(result._birthtimeNs) : BigInt(Math.trunc((result.birthtimeMs || 0) * 1e6));
+    delete result._atimeNs;
+    delete result._mtimeNs;
+    delete result._ctimeNs;
+    delete result._birthtimeNs;
+    if (asBigInt) {
+      for (const k of ['dev', 'mode', 'size', 'ino', 'nlink', 'uid', 'gid', 'blksize', 'blocks']) {
+        if (typeof result[k] === 'number' && Number.isFinite(result[k])) result[k] = BigInt(Math.trunc(result[k]));
+      }
+      result.atimeNs = atimeNs;
+      result.mtimeNs = mtimeNs;
+      result.ctimeNs = ctimeNs;
+      result.birthtimeNs = birthtimeNs;
+      result.atimeMs = atimeNs / 1000000n;
+      result.mtimeMs = mtimeNs / 1000000n;
+      result.ctimeMs = ctimeNs / 1000000n;
+      result.birthtimeMs = birthtimeNs / 1000000n;
+    }
+    Object.defineProperty(result, STAT_NANOS_SYM, {
+      value: { atimeNs, mtimeNs, ctimeNs, birthtimeNs },
+      enumerable: false,
+      configurable: true,
+    });
     result.isFile = function() { return kind === 'file'; };
     result.isDirectory = function() { return kind === 'directory'; };
     result.isSymbolicLink = function() { return kind === 'sym_link'; };
@@ -607,17 +647,76 @@
     result.isCharacterDevice = function() { return kind === 'character_device'; };
     result.isFIFO = function() { return kind === 'named_pipe'; };
     result.isSocket = function() { return kind === 'unix_domain_socket'; };
-    result.mtime = new Date(result.mtimeMs);
-    result.ctime = new Date(result.ctimeMs);
-    if (result.atimeMs !== undefined) result.atime = new Date(result.atimeMs);
-    if (result.birthtimeMs !== undefined) result.birthtime = new Date(result.birthtimeMs);
+    const nsToDate = (ns) => new Date(Number(ns / 1000000n));
+    result.mtime = nsToDate(mtimeNs);
+    result.ctime = nsToDate(ctimeNs);
+    result.atime = nsToDate(atimeNs);
+    result.birthtime = nsToDate(birthtimeNs);
+    defineInstantAccessor(result, 'atimeInstant', atimeNs);
+    defineInstantAccessor(result, 'mtimeInstant', mtimeNs);
+    defineInstantAccessor(result, 'ctimeInstant', ctimeNs);
+    defineInstantAccessor(result, 'birthtimeInstant', birthtimeNs);
     return result;
   }
+  function parseUnixTime(value) {
+    let secFloat;
+    if (value instanceof Date) secFloat = value.getTime() / 1000;
+    else if (typeof value === 'number') secFloat = value;
+    else if (typeof value === 'string') secFloat = Number(value);
+    else if (typeof value === 'bigint') {
+      return { sec: Number(value), nsec: 0 };
+    } else if (value && typeof value === 'object' && typeof value.epochNanoseconds === 'bigint') {
+      const ns = value.epochNanoseconds;
+      let sec = ns / 1000000000n;
+      let nsec = ns % 1000000000n;
+      if (nsec < 0n) { sec -= 1n; nsec += 1000000000n; }
+      return { sec: Number(sec), nsec: Number(nsec) };
+    } else nodeArgumentError('ERR_INVALID_ARG_TYPE', 'time must be a number, string, or Date');
+    if (!Number.isFinite(secFloat)) nodeArgumentError('ERR_INVALID_ARG_VALUE', 'time must be finite');
+    let sec = Math.floor(secFloat);
+    let nsec = Math.round((secFloat - sec) * 1e9);
+    if (nsec >= 1e9) { sec += 1; nsec -= 1e9; }
+    if (nsec < 0) { sec -= 1; nsec += 1e9; }
+    return { sec, nsec };
+  }
+  fs.utimesSync = function(path, atime, mtime) {
+    const a = parseUnixTime(atime);
+    const m = parseUnixTime(mtime);
+    const res = nativeFs('utimes', filePath(path), a.sec, a.nsec, m.sec, m.nsec);
+    if (res === null) throw new Error('Native utimes failed');
+    if (res.error) {
+      const err = new Error(`${res.error}: utimes '${path}'`);
+      err.code = res.error;
+      err.syscall = res.syscall || 'utimes';
+      if (res.errno !== undefined) err.errno = res.errno;
+      throw err;
+    }
+  };
+  fs.utimesSync.__homeNativeNs = true;
+  fs.lutimesSync = function(path, atime, mtime) {
+    const a = parseUnixTime(atime);
+    const m = parseUnixTime(mtime);
+    const res = nativeFs('lutimes', filePath(path), a.sec, a.nsec, m.sec, m.nsec);
+    if (res === null) throw new Error('Native lutimes failed');
+    if (res.error) {
+      const err = new Error(`${res.error}: lutimes '${path}'`);
+      err.code = res.error;
+      err.syscall = res.syscall || 'lutimes';
+      if (res.errno !== undefined) err.errno = res.errno;
+      throw err;
+    }
+  };
+  fs.fstatSync = function(fd, options) {
+    options = fsOptions(options, ['bigint']);
+    const asBigInt = booleanFsOption(options, 'bigint');
+    return statResult(fdOperation('fstat', fd), asBigInt);
+  };
+  fs.fstatSync.__homeNativeNs = true;
   function syncStat(operation, path, options) {
     options = fsOptions(options, ['bigint', 'throwIfNoEntry']);
-    if (booleanFsOption(options, 'bigint')) unsupported('Home filesystem BigInt metadata is unsupported');
+    const asBigInt = booleanFsOption(options, 'bigint');
     booleanFsOption(options, 'throwIfNoEntry');
-    try { return statResult(fsOperation(operation, path, false, false)); }
+    try { return statResult(fsOperation(operation, path, false, false), asBigInt); }
     catch (error) {
       // Node statSync suppresses ENOTDIR as well as ENOENT when requested;
       // lstatSync preserves ENOTDIR. Never hide permissions, loops or refusals.
@@ -632,7 +731,7 @@
     if (typeof callback !== 'function') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'stat callback must be a function');
     path = filePath(path);
     options = fsOptions(options === null ? undefined : options, ['bigint', 'throwIfNoEntry']);
-    if (booleanFsOption(options, 'bigint')) unsupported('Home filesystem BigInt metadata is unsupported');
+    const asBigInt = booleanFsOption(options, 'bigint');
     booleanFsOption(options, 'throwIfNoEntry');
     const throwIfNoEntry = operation === 'lstat' || options.throwIfNoEntry !== false;
     // Defer the actual POSIX operation on the protected host task queue. This
@@ -640,7 +739,7 @@
     // host uncaught-exception policy rather than become Promise rejections.
     scheduleFilesystemTask(function() {
       let result, error;
-      try { result = syncStat(operation, path, { throwIfNoEntry }); }
+      try { result = syncStat(operation, path, { bigint: asBigInt, throwIfNoEntry }); }
       catch (caught) { error = caught; }
       if (error) callback(error);
       else callback(null, result);

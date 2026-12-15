@@ -1382,18 +1382,43 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return { data, opts: cleaned };
     };
+    const STAT_NANOS_SYM = Symbol.for('home.fs.statNanos');
     const toBigIntStats = (st) => {
       if (!st || typeof st !== 'object') return st;
+      if (typeof st.atimeNs === 'bigint') return st;
       const bi = Object.create(Object.getPrototypeOf(st));
       for (const k of Object.keys(st)) {
         const v = st[k];
         if (typeof v === 'number' && Number.isFinite(v)) bi[k] = BigInt(Math.trunc(v));
         else bi[k] = v;
       }
-      if (typeof st.atimeMs === 'number') bi.atimeNs = BigInt(Math.trunc(st.atimeMs * 1e6));
-      if (typeof st.mtimeMs === 'number') bi.mtimeNs = BigInt(Math.trunc(st.mtimeMs * 1e6));
-      if (typeof st.ctimeMs === 'number') bi.ctimeNs = BigInt(Math.trunc(st.ctimeMs * 1e6));
-      if (typeof st.birthtimeMs === 'number') bi.birthtimeNs = BigInt(Math.trunc(st.birthtimeMs * 1e6));
+      const exact = st[STAT_NANOS_SYM];
+      if (exact) {
+        bi.atimeNs = exact.atimeNs;
+        bi.mtimeNs = exact.mtimeNs;
+        bi.ctimeNs = exact.ctimeNs;
+        bi.birthtimeNs = exact.birthtimeNs;
+        bi.atimeMs = exact.atimeNs / 1000000n;
+        bi.mtimeMs = exact.mtimeNs / 1000000n;
+        bi.ctimeMs = exact.ctimeNs / 1000000n;
+        bi.birthtimeMs = exact.birthtimeNs / 1000000n;
+        for (const [prop, ns] of [['atimeInstant', exact.atimeNs], ['mtimeInstant', exact.mtimeNs], ['ctimeInstant', exact.ctimeNs], ['birthtimeInstant', exact.birthtimeNs]]) {
+          Object.defineProperty(bi, prop, {
+            configurable: true,
+            enumerable: false,
+            get() {
+              return globalThis.Temporal && globalThis.Temporal.Instant
+                ? globalThis.Temporal.Instant.fromEpochNanoseconds(ns)
+                : undefined;
+            },
+          });
+        }
+      } else {
+        if (typeof st.atimeMs === 'number') bi.atimeNs = BigInt(Math.trunc(st.atimeMs * 1e6));
+        if (typeof st.mtimeMs === 'number') bi.mtimeNs = BigInt(Math.trunc(st.mtimeMs * 1e6));
+        if (typeof st.ctimeMs === 'number') bi.ctimeNs = BigInt(Math.trunc(st.ctimeMs * 1e6));
+        if (typeof st.birthtimeMs === 'number') bi.birthtimeNs = BigInt(Math.trunc(st.birthtimeMs * 1e6));
+      }
       return bi;
     };
     const preserveProps = (wrapped, orig) => {
@@ -5831,10 +5856,57 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     if (!fsMod.Dirent) fsMod.Dirent = DirentCtor;
 
+    const nativeDirOpen = globalThis.__home_tool_dir_open;
+    const nativeDirRead = globalThis.__home_tool_dir_read;
+    const nativeDirClose = globalThis.__home_tool_dir_close;
+    const decodeDirName = (hex, encoding) => {
+      const buf = Buffer.from(hex, 'hex');
+      if (encoding === 'buffer') return buf;
+      return buf.toString(encoding || 'utf8');
+    };
+    const readNativeDirEntry = (st) => {
+      if (typeof nativeDirRead === 'function' && st.handle > 0) {
+        const raw = nativeDirRead(st.handle);
+        if (!raw || raw.eof) return null;
+        if (raw.error) {
+          if (raw.error === 'ERR_DIR_CLOSED') throw nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed');
+          const err = new Error(`${raw.error}: ${raw.syscall || 'readdir'} '${st.path}'`);
+          err.code = raw.error;
+          err.syscall = raw.syscall || 'readdir';
+          err.path = st.path;
+          if (raw.errno !== undefined) err.errno = raw.errno;
+          throw err;
+        }
+        const name = decodeDirName(raw.nameHex, st.encoding);
+        let kind = raw.kind;
+        if (kind === 'unknown') {
+          try {
+            const full = st.path.endsWith('/') ? st.path + Buffer.from(raw.nameHex, 'hex').toString('utf8') : st.path + '/' + Buffer.from(raw.nameHex, 'hex').toString('utf8');
+            const lst = fsMod.lstatSync(full);
+            kind = lst.isDirectory() ? 'dir' : lst.isSymbolicLink() ? 'symlink' : lst.isFIFO() ? 'fifo' : lst.isSocket() ? 'socket' : lst.isBlockDevice() ? 'block' : lst.isCharacterDevice() ? 'char' : 'file';
+          } catch { kind = 'file'; }
+        }
+        return new DirentCtor(name, st.path, kind);
+      }
+      if (!st.entries || st.index >= st.entries.length) return null;
+      return st.entries[st.index++];
+    };
+    const closeNativeDir = (st) => {
+      if (st.handle > 0 && typeof nativeDirClose === 'function') {
+        const h = st.handle;
+        st.handle = 0;
+        nativeDirClose(h);
+      }
+    };
+
     const dirStateMap = new WeakMap();
     class Dir {
-      constructor(dirPath, entries) {
-        dirStateMap.set(this, { path: dirPath, entries, index: 0, closed: false, busy: false });
+      constructor(dirPath, handleOrEntries, encoding) {
+        if (typeof handleOrEntries === 'number') {
+          dirStateMap.set(this, { path: dirPath, handle: handleOrEntries, encoding: encoding || 'utf8', entries: null, index: 0, closed: false, busy: false });
+        } else {
+          dirStateMap.set(this, { path: dirPath, handle: 0, encoding: encoding || 'utf8', entries: handleOrEntries, index: 0, closed: false, busy: false });
+        }
       }
       get path() {
         const st = dirStateMap.get(this);
@@ -5846,8 +5918,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!st) throw nodeErr('ERR_INVALID_THIS', 'Value of "this" must be of type Dir', TypeError);
         if (st.closed) throw nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed');
         if (st.busy) throw nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot do synchronous work on directory with async operation in flight');
-        if (st.index >= st.entries.length) return null;
-        return st.entries[st.index++];
+        return readNativeDirEntry(st);
       }
       read(cb) {
         const st = dirStateMap.get(this);
@@ -5859,8 +5930,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           setImmediate(() => {
             st.busy = false;
             if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
-            const entry = st.index >= st.entries.length ? null : st.entries[st.index++];
-            resolve(entry);
+            try { resolve(readNativeDirEntry(st)); } catch (err) { reject(err); }
           });
         };
         if (cb !== undefined) {
@@ -5876,6 +5946,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (st.closed) throw nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed');
         if (st.busy) throw nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot close directory with async operation in flight');
         st.closed = true;
+        closeNativeDir(st);
       }
       close(cb) {
         const st = dirStateMap.get(this);
@@ -5884,6 +5955,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (st.closed) { reject(nodeErr('ERR_DIR_CLOSED', 'Directory handle was closed')); return; }
           if (st.busy) { reject(nodeErr('ERR_DIR_CONCURRENT_OPERATION', 'Cannot close directory with async operation in flight')); return; }
           st.closed = true;
+          closeNativeDir(st);
           setImmediate(() => resolve());
         };
         if (cb !== undefined) {
@@ -5915,6 +5987,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type string or an instance of Object.', TypeError);
       }
+      if (opts.bufferSize !== undefined) {
+        if (typeof opts.bufferSize !== 'number' || !Number.isInteger(opts.bufferSize) || opts.bufferSize < 1 || opts.bufferSize > 0x7fffffff) {
+          throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.bufferSize" is out of range.', RangeError);
+        }
+      }
+      if (typeof nativeDirOpen === 'function') {
+        const opened = nativeDirOpen(p);
+        if (!opened || opened.error) {
+          const code = (opened && opened.error) || 'ENOENT';
+          const err = new Error(`${code}: ${(opened && opened.syscall) || 'opendir'} '${p}'`);
+          err.code = code;
+          err.syscall = (opened && opened.syscall) || 'opendir';
+          err.path = p;
+          if (opened && opened.errno !== undefined) err.errno = opened.errno;
+          throw err;
+        }
+        return new Dir(p, opened.handle, opts.encoding || 'utf8');
+      }
       let stat;
       try { stat = fsMod.statSync(p); } catch (e) { throw e; }
       if (!stat.isDirectory()) {
@@ -5937,7 +6027,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           : 'file';
         return new DirentCtor(name, p, type);
       });
-      return new Dir(p, entries);
+      return new Dir(p, entries, opts.encoding || 'utf8');
     }
 
     fsMod.Dir = Dir;
@@ -5953,6 +6043,117 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (fsMod.promises) {
       fsMod.promises.opendir = async function opendirPromise(dirPath, options) {
         return openDirSyncImpl(dirPath, options);
+      };
+    }
+
+    // 21b2. Native Darwin kqueue-backed fs.watch / FSWatcher (#433)
+    const nativeWatchOpen = globalThis.__home_tool_watch_open;
+    const nativeWatchPoll = globalThis.__home_tool_watch_poll;
+    const nativeWatchClose = globalThis.__home_tool_watch_close;
+    const EventEmitterBase = (builtins.events && builtins.events.EventEmitter) || class {
+      constructor() { this._l = new Map(); }
+      on(e, fn) { if (!this._l.has(e)) this._l.set(e, []); this._l.get(e).push(fn); return this; }
+      off(e, fn) { const a = this._l.get(e); if (a) this._l.set(e, a.filter(f => f !== fn)); return this; }
+      emit(e, ...args) { const a = this._l.get(e); if (!a || !a.length) return false; for (const f of a.slice()) f.apply(this, args); return true; }
+      removeAllListeners(e) { if (e) this._l.delete(e); else this._l.clear(); return this; }
+    };
+    class FSWatcher extends EventEmitterBase {
+      constructor(targetPath, opts) {
+        super();
+        this._path = targetPath;
+        this._encoding = (opts && opts.encoding) || 'utf8';
+        this._persistent = !(opts && opts.persistent === false);
+        this._closed = false;
+        this._handle = 0;
+        this._timer = null;
+        const baseName = targetPath.split('/').pop() || targetPath;
+        this._baseName = baseName;
+        if (typeof nativeWatchOpen === 'function') {
+          const res = nativeWatchOpen(targetPath);
+          if (!res || res.error) {
+            const code = (res && res.error) || 'ENOENT';
+            const err = new Error(`${code}: watch '${targetPath}'`);
+            err.code = code;
+            err.syscall = 'watch';
+            err.path = targetPath;
+            throw err;
+          }
+          this._handle = res.handle;
+          this._timer = setInterval(() => {
+            if (this._closed || !this._handle) return;
+            const mask = nativeWatchPoll(this._handle);
+            if (mask < 0) { this.close(); return; }
+            if (mask === 0) return;
+            const filename = this._encoding === 'buffer' ? Buffer.from(this._baseName) : this._baseName;
+            if ((mask & 1) !== 0) this.emit('change', 'rename', filename);
+            if ((mask & 2) !== 0) this.emit('change', 'change', filename);
+          }, 15);
+          if (!this._persistent && this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+        }
+        if (opts && opts.signal) {
+          if (opts.signal.aborted) {
+            this.close();
+          } else if (typeof opts.signal.addEventListener === 'function') {
+            opts.signal.addEventListener('abort', () => this.close(), { once: true });
+          }
+        }
+      }
+      ref() {
+        this._persistent = true;
+        if (this._timer && typeof this._timer.ref === 'function') this._timer.ref();
+        return this;
+      }
+      unref() {
+        this._persistent = false;
+        if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
+        return this;
+      }
+      close() {
+        if (this._closed) return;
+        this._closed = true;
+        if (this._timer !== null) {
+          clearInterval(this._timer);
+          this._timer = null;
+        }
+        if (this._handle > 0 && typeof nativeWatchClose === 'function') {
+          const h = this._handle;
+          this._handle = 0;
+          nativeWatchClose(h);
+        }
+        this.emit('close');
+      }
+    }
+    fsMod.FSWatcher = FSWatcher;
+    fsMod.watch = function watch(filename, options, listener) {
+      if (typeof options === 'function') { listener = options; options = {}; }
+      else if (typeof options === 'string') { options = { encoding: options }; }
+      const p = normalizeFsPath(filename);
+      const watcher = new FSWatcher(p, options || {});
+      if (typeof listener === 'function') watcher.on('change', listener);
+      return watcher;
+    };
+    if (fsMod.promises) {
+      fsMod.promises.watch = async function* watchAsync(filename, options) {
+        const opts = typeof options === 'string' ? { encoding: options } : (options || {});
+        const queue = [];
+        let notify = null;
+        let done = false;
+        const watcher = fsMod.watch(filename, opts, (eventType, fname) => {
+          queue.push({ eventType, filename: fname });
+          if (notify) { const n = notify; notify = null; n(); }
+        });
+        watcher.on('close', () => {
+          done = true;
+          if (notify) { const n = notify; notify = null; n(); }
+        });
+        try {
+          while (!done || queue.length > 0) {
+            if (queue.length > 0) { yield queue.shift(); continue; }
+            await new Promise((r) => { notify = r; });
+          }
+        } finally {
+          watcher.close();
+        }
       };
     }
 

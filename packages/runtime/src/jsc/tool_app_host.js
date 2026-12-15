@@ -1729,7 +1729,7 @@
       fsPromises.link = async function link(existingPath, newPath) { fs.linkSync(existingPath, newPath); };
     }
 
-    if (typeof fs.utimesSync !== 'function' || fullAppMode) {
+    if (typeof fs.utimesSync !== 'function' || (fullAppMode && !fs.utimesSync.__homeNativeNs)) {
       fs.utimesSync = function utimesSync(targetPath, atime, mtime) {
         const toSec = (v) => v instanceof Date ? v.getTime() / 1000 : Number(v);
         const errCode = fsUtimes(String(targetPath), toSec(atime), toSec(mtime));
@@ -1939,11 +1939,13 @@
       return n;
     };
 
-    fs.fstatSync = function fstatSync(fd) {
-      const s = fsFdFstat(fd);
-      if (!s) throw makeErrnoError('EBADF', 'fstat');
-      return makeStatsFromFstat(s);
-    };
+    if (typeof fs.fstatSync !== 'function' || !fs.fstatSync.__homeNativeNs) {
+      fs.fstatSync = function fstatSync(fd) {
+        const s = fsFdFstat(fd);
+        if (!s) throw makeErrnoError('EBADF', 'fstat');
+        return makeStatsFromFstat(s);
+      };
+    }
     fs.fsyncSync = function fsyncSync(fd) {
       if (fsFdFsync(fd) !== 0) throw makeErrnoError('EBADF', 'fsync');
     };
@@ -1972,7 +1974,7 @@
             const bytesWritten = fs.writeSync(fd, data, offset, length, position);
             return { bytesWritten, buffer: data };
           },
-          async stat() { return fs.fstatSync(fd); },
+          async stat(opts) { return fs.fstatSync(fd, opts); },
           async sync() { fs.fsyncSync(fd); },
           async datasync() { fs.fsyncSync(fd); },
           async truncate(len) { fs.ftruncateSync(fd, len); },
@@ -2674,6 +2676,9 @@
       let argv, opts;
       if (Array.isArray(cmdOrOpts)) { argv = cmdOrOpts; opts = maybeOpts || {}; }
       else { argv = cmdOrOpts.cmd; opts = cmdOrOpts; }
+      if (opts && opts.terminal && typeof globalThis.__home_tool_spawn_with_terminal === 'function') {
+        return globalThis.__home_tool_spawn_with_terminal(argv, opts);
+      }
       const rawStdin = opts.stdin !== undefined ? opts.stdin : (Array.isArray(opts.stdio) ? opts.stdio[0] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));
       const rawStdout = opts.stdout !== undefined ? opts.stdout : (Array.isArray(opts.stdio) ? opts.stdio[1] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));
       const rawStderr = opts.stderr !== undefined ? opts.stderr : (Array.isArray(opts.stdio) ? opts.stdio[2] : (typeof opts.stdio === 'string' ? opts.stdio : undefined));

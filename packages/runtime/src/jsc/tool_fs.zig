@@ -242,6 +242,84 @@ const OwnedDescriptors = struct {
     }
 };
 
+const OwnedDirs = struct {
+    allocator: std.mem.Allocator,
+    entries: std.AutoHashMapUnmanaged(u32, *std.c.DIR) = .empty,
+    next_id: u32 = 1,
+
+    fn adopt(self: *OwnedDirs, dir: *std.c.DIR) !u32 {
+        const id = self.next_id;
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        errdefer _ = std.c.closedir(dir);
+        try self.entries.put(self.allocator, id, dir);
+        return id;
+    }
+
+    fn get(self: *OwnedDirs, id: u32) ?*std.c.DIR {
+        return self.entries.get(id);
+    }
+
+    fn close(self: *OwnedDirs, id: u32) bool {
+        if (self.entries.fetchRemove(id)) |kv| {
+            _ = std.c.closedir(kv.value);
+            return true;
+        }
+        return false;
+    }
+
+    fn deinit(self: *OwnedDirs) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |dir| _ = std.c.closedir(dir.*);
+        self.entries.deinit(self.allocator);
+    }
+};
+
+const WatchHandle = struct {
+    kq: c_int,
+    fd: c_int,
+};
+
+const OwnedWatches = struct {
+    allocator: std.mem.Allocator,
+    entries: std.AutoHashMapUnmanaged(u32, WatchHandle) = .empty,
+    next_id: u32 = 1,
+
+    fn adopt(self: *OwnedWatches, h: WatchHandle) !u32 {
+        const id = self.next_id;
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        errdefer {
+            if (h.fd >= 0) _ = std.c.close(h.fd);
+            if (h.kq >= 0) _ = std.c.close(h.kq);
+        }
+        try self.entries.put(self.allocator, id, h);
+        return id;
+    }
+
+    fn get(self: *OwnedWatches, id: u32) ?WatchHandle {
+        return self.entries.get(id);
+    }
+
+    fn close(self: *OwnedWatches, id: u32) bool {
+        if (self.entries.fetchRemove(id)) |kv| {
+            if (kv.value.fd >= 0) _ = std.c.close(kv.value.fd);
+            if (kv.value.kq >= 0) _ = std.c.close(kv.value.kq);
+            return true;
+        }
+        return false;
+    }
+
+    fn deinit(self: *OwnedWatches) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |h| {
+            if (h.fd >= 0) _ = std.c.close(h.fd);
+            if (h.kq >= 0) _ = std.c.close(h.kq);
+        }
+        self.entries.deinit(self.allocator);
+    }
+};
+
 // Per owner thread and scoped to runSource, like the timer queue. Callbacks
 // verify their context before accessing descriptor ownership; no shared state.
 threadlocal var active: ?*Host = null;
@@ -249,10 +327,17 @@ threadlocal var active: ?*Host = null;
 pub const Host = struct {
     ctx: *types.JSContextRef,
     owned: OwnedDescriptors,
+    owned_dirs: OwnedDirs,
+    owned_watches: OwnedWatches,
     previous: ?*Host = null,
 
     pub fn init(allocator: std.mem.Allocator, ctx: *types.JSContextRef) Host {
-        return .{ .ctx = ctx, .owned = .{ .allocator = allocator } };
+        return .{
+            .ctx = ctx,
+            .owned = .{ .allocator = allocator },
+            .owned_dirs = .{ .allocator = allocator },
+            .owned_watches = .{ .allocator = allocator },
+        };
     }
 
     pub fn install(self: *Host, global: *types.JSGlobalObject) void {
@@ -261,10 +346,19 @@ pub const Host = struct {
         installConstants(self.ctx, global);
         callback.registerCallback(self.ctx, global, "__home_tool_fs_operation", operation);
         callback.registerCallback(self.ctx, global, "__home_tool_fd_operation", descriptorOperation);
+        callback.registerCallback(self.ctx, global, "__home_tool_dir_open", dirOpen);
+        callback.registerCallback(self.ctx, global, "__home_tool_dir_read", dirRead);
+        callback.registerCallback(self.ctx, global, "__home_tool_dir_close", dirClose);
+        callback.registerCallback(self.ctx, global, "__home_tool_watch_open", watchOpen);
+        callback.registerCallback(self.ctx, global, "__home_tool_watch_poll", watchPoll);
+        callback.registerCallback(self.ctx, global, "__home_tool_watch_close", watchClose);
+        callback.registerCallback(self.ctx, global, "__home_tool_watch_count", watchCount);
     }
 
     pub fn deinit(self: *Host) void {
         if (active == self) active = self.previous;
+        self.owned_watches.deinit();
+        self.owned_dirs.deinit();
         self.owned.deinit();
     }
 };
@@ -449,6 +543,13 @@ fn descriptorOperation(
             if (result == 0) break;
             const err = std.posix.errno(result);
             if (err != .INTR) return nativeFailure(c, object, err, "fsync");
+        }
+    } else if (std.mem.eql(u8, op, "fstat")) {
+        var stat: DescriptorStat = undefined;
+        switch (descriptorStat(fd, &stat)) {
+            .ok => populateStatObject(c, object, stat),
+            .err => |err| return nativeFailure(c, object, err, "fstat"),
+            .unsupported => return failure(c, object, error.Unsupported),
         }
     } else if (std.mem.eql(u8, op, "close")) {
         if (host.owned.close(fd)) |err| return nativeFailure(c, object, err, "close");
@@ -694,6 +795,31 @@ fn operation(
                 return failure(c, object, err);
             };
         }
+    } else if (std.mem.eql(u8, op, "utimes") or std.mem.eql(u8, op, "lutimes")) {
+        if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return failure(c, object, error.Unsupported);
+        if (count < 6) return failure(c, object, error.Unsupported);
+        const atime_sec_f = api.JSValueToNumber(c, args[2], exception);
+        const atime_nsec_f = api.JSValueToNumber(c, args[3], exception);
+        const mtime_sec_f = api.JSValueToNumber(c, args[4], exception);
+        const mtime_nsec_f = api.JSValueToNumber(c, args[5], exception);
+        if (!std.math.isFinite(atime_sec_f) or !std.math.isFinite(atime_nsec_f) or
+            !std.math.isFinite(mtime_sec_f) or !std.math.isFinite(mtime_nsec_f))
+        {
+            return failure(c, object, error.Unsupported);
+        }
+        const path_z = allocator.dupeSentinel(u8, path, 0) catch |err| return failure(c, object, err);
+        defer allocator.free(path_z);
+        const times = [2]std.c.timespec{
+            .{ .sec = @intFromFloat(@trunc(atime_sec_f)), .nsec = @intFromFloat(@trunc(atime_nsec_f)) },
+            .{ .sec = @intFromFloat(@trunc(mtime_sec_f)), .nsec = @intFromFloat(@trunc(mtime_nsec_f)) },
+        };
+        const flags: u32 = if (std.mem.eql(u8, op, "lutimes")) std.c.AT.SYMLINK_NOFOLLOW else 0;
+        while (true) {
+            const res = std.c.utimensat(std.c.AT.FDCWD, path_z.ptr, &times, flags);
+            const err = std.posix.errno(res);
+            if (err == .SUCCESS) break;
+            if (err != .INTR) return nativeFailure(c, object, err, op);
+        }
     } else if (std.mem.eql(u8, op, "stat") or std.mem.eql(u8, op, "lstat")) {
         const path_z = allocator.dupeSentinel(u8, path, 0) catch |err| return failure(c, object, err);
         defer allocator.free(path_z);
@@ -721,58 +847,277 @@ fn operation(
             const required: u32 = @bitCast(std.os.linux.STATX.BASIC_STATS);
             if (available & required != required) return failure(c, object, error.Unsupported);
         }
-        const kind: std.Io.File.Kind = switch (stat.mode & std.c.S.IFMT) {
-            std.c.S.IFREG => .file,
-            std.c.S.IFDIR => .directory,
-            std.c.S.IFLNK => .sym_link,
-            std.c.S.IFBLK => .block_device,
-            std.c.S.IFCHR => .character_device,
-            std.c.S.IFIFO => .named_pipe,
-            std.c.S.IFSOCK => .unix_domain_socket,
-            else => .unknown,
-        };
-        // Keep the full device/inode pair for internal copy identity checks.
-        // The public Stats facade removes this private string field.
-        var identity_buffer: [96]u8 = undefined;
-        const identity = if (native_linux)
-            std.fmt.bufPrint(&identity_buffer, "{d}:{d}:{d}", .{ stat.dev_major, stat.dev_minor, stat.ino }) catch unreachable
-        else
-            std.fmt.bufPrint(&identity_buffer, "{d}:{d}", .{ stat.dev, stat.ino }) catch unreachable;
-        const dev_num: f64 = if (native_linux)
-            @floatFromInt((@as(u64, stat.dev_major) << 20) | @as(u64, stat.dev_minor))
-        else
-            @floatFromInt(stat.dev);
-        const ctime_ms = statTimeMillis(if (native_linux) stat.ctime else stat.ctime());
-        const birthtime_ms: f64 = if (native_linux)
-            if (stat.mask.BTIME)
-                statTimeMillis(stat.btime)
-            else
-                ctime_ms
-        else if (builtin.os.tag == .macos)
-            statTimeMillis(stat.birthtime())
-        else
-            ctime_ms;
-        set(c, object, "identity", text(c, identity));
-        set(c, object, "kind", text(c, @tagName(kind)));
-        set(c, object, "dev", api.JSValueMakeNumber(c, dev_num));
-        set(c, object, "mode", api.JSValueMakeNumber(c, @floatFromInt(stat.mode)));
-        set(c, object, "size", api.JSValueMakeNumber(c, @floatFromInt(stat.size)));
-        set(c, object, "ino", api.JSValueMakeNumber(c, @floatFromInt(stat.ino)));
-        set(c, object, "nlink", api.JSValueMakeNumber(c, @floatFromInt(stat.nlink)));
-        set(c, object, "uid", api.JSValueMakeNumber(c, @floatFromInt(stat.uid)));
-        set(c, object, "gid", api.JSValueMakeNumber(c, @floatFromInt(stat.gid)));
-        set(c, object, "blksize", api.JSValueMakeNumber(c, @floatFromInt(stat.blksize)));
-        set(c, object, "blocks", api.JSValueMakeNumber(c, @floatFromInt(stat.blocks)));
-        set(c, object, "mtimeMs", api.JSValueMakeNumber(c, statTimeMillis(if (native_linux) stat.mtime else stat.mtime())));
-        set(c, object, "ctimeMs", api.JSValueMakeNumber(c, ctime_ms));
-        set(c, object, "atimeMs", api.JSValueMakeNumber(c, statTimeMillis(if (native_linux) stat.atime else stat.atime())));
-        set(c, object, "birthtimeMs", api.JSValueMakeNumber(c, birthtime_ms));
+        populateStatObject(c, object, stat);
     } else return failure(c, object, error.Unsupported);
     return @ptrCast(object);
 }
 
+fn populateStatObject(c: *types.JSContextRef, object: *types.JSObject, stat: DescriptorStat) void {
+    const native_linux = builtin.os.tag == .linux;
+    const kind: std.Io.File.Kind = switch (stat.mode & std.c.S.IFMT) {
+        std.c.S.IFREG => .file,
+        std.c.S.IFDIR => .directory,
+        std.c.S.IFLNK => .sym_link,
+        std.c.S.IFBLK => .block_device,
+        std.c.S.IFCHR => .character_device,
+        std.c.S.IFIFO => .named_pipe,
+        std.c.S.IFSOCK => .unix_domain_socket,
+        else => .unknown,
+    };
+    var identity_buffer: [96]u8 = undefined;
+    const identity = if (native_linux)
+        std.fmt.bufPrint(&identity_buffer, "{d}:{d}:{d}", .{ stat.dev_major, stat.dev_minor, stat.ino }) catch unreachable
+    else
+        std.fmt.bufPrint(&identity_buffer, "{d}:{d}", .{ stat.dev, stat.ino }) catch unreachable;
+    const dev_num: f64 = if (native_linux)
+        @floatFromInt((@as(u64, stat.dev_major) << 20) | @as(u64, stat.dev_minor))
+    else
+        @floatFromInt(stat.dev);
+    const mtime_ts = if (native_linux) stat.mtime else stat.mtime();
+    const ctime_ts = if (native_linux) stat.ctime else stat.ctime();
+    const atime_ts = if (native_linux) stat.atime else stat.atime();
+    const btime_ts = if (native_linux)
+        (if (stat.mask.BTIME) stat.btime else ctime_ts)
+    else if (builtin.os.tag == .macos)
+        stat.birthtime()
+    else
+        ctime_ts;
+    var ns_buf: [48]u8 = undefined;
+    set(c, object, "identity", text(c, identity));
+    set(c, object, "kind", text(c, @tagName(kind)));
+    set(c, object, "dev", api.JSValueMakeNumber(c, dev_num));
+    set(c, object, "mode", api.JSValueMakeNumber(c, @floatFromInt(stat.mode)));
+    set(c, object, "size", api.JSValueMakeNumber(c, @floatFromInt(stat.size)));
+    set(c, object, "ino", api.JSValueMakeNumber(c, @floatFromInt(stat.ino)));
+    set(c, object, "nlink", api.JSValueMakeNumber(c, @floatFromInt(stat.nlink)));
+    set(c, object, "uid", api.JSValueMakeNumber(c, @floatFromInt(stat.uid)));
+    set(c, object, "gid", api.JSValueMakeNumber(c, @floatFromInt(stat.gid)));
+    set(c, object, "blksize", api.JSValueMakeNumber(c, @floatFromInt(stat.blksize)));
+    set(c, object, "blocks", api.JSValueMakeNumber(c, @floatFromInt(stat.blocks)));
+    set(c, object, "mtimeMs", api.JSValueMakeNumber(c, statTimeMillis(mtime_ts)));
+    set(c, object, "ctimeMs", api.JSValueMakeNumber(c, statTimeMillis(ctime_ts)));
+    set(c, object, "atimeMs", api.JSValueMakeNumber(c, statTimeMillis(atime_ts)));
+    set(c, object, "birthtimeMs", api.JSValueMakeNumber(c, statTimeMillis(btime_ts)));
+    set(c, object, "_mtimeNs", text(c, statTimeNanosString(&ns_buf, mtime_ts)));
+    set(c, object, "_ctimeNs", text(c, statTimeNanosString(&ns_buf, ctime_ts)));
+    set(c, object, "_atimeNs", text(c, statTimeNanosString(&ns_buf, atime_ts)));
+    set(c, object, "_birthtimeNs", text(c, statTimeNanosString(&ns_buf, btime_ts)));
+}
+
+fn statTimeNanosString(buf: *[48]u8, time: anytype) []const u8 {
+    const ns: i128 = @as(i128, @intCast(time.sec)) * 1_000_000_000 + @as(i128, @intCast(time.nsec));
+    return std.fmt.bufPrint(buf, "{d}", .{ns}) catch "0";
+}
+
 fn statTimeMillis(time: anytype) f64 {
     return @as(f64, @floatFromInt(time.sec)) * 1000 + @as(f64, @floatFromInt(time.nsec)) / 1_000_000;
+}
+
+fn dirOpen(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const object = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
+    api.JSValueProtect(c, @ptrCast(object));
+    defer api.JSValueUnprotect(c, @ptrCast(object));
+    const host = active orelse return failure(c, object, error.Unsupported);
+    if (host.ctx != c or count < 1 or args[0] == null) return failure(c, object, error.Unsupported);
+    const allocator = std.heap.smp_allocator;
+    const path = string(c, args[0], allocator) orelse return failure(c, object, error.OutOfMemory);
+    defer allocator.free(path);
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return failure(c, object, error.Unsupported);
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return failure(c, object, error.OutOfMemory);
+    defer allocator.free(path_z);
+    const dir = std.c.opendir(path_z.ptr) orelse {
+        return nativeFailure(c, object, @enumFromInt(std.c._errno().*), "opendir");
+    };
+    const handle = host.owned_dirs.adopt(dir) catch return failure(c, object, error.OutOfMemory);
+    set(c, object, "handle", api.JSValueMakeNumber(c, @floatFromInt(handle)));
+    return @ptrCast(object);
+}
+
+fn dirRead(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const object = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
+    api.JSValueProtect(c, @ptrCast(object));
+    defer api.JSValueUnprotect(c, @ptrCast(object));
+    const host = active orelse return failure(c, object, error.Unsupported);
+    if (host.ctx != c or count < 1 or !api.JSValueIsNumber(c, args[0])) return failure(c, object, error.Unsupported);
+    const num = api.JSValueToNumber(c, args[0], exception);
+    if (!std.math.isFinite(num) or num < 1 or num > std.math.maxInt(u32)) return failure(c, object, error.Unsupported);
+    const handle: u32 = @intFromFloat(num);
+    const dir = host.owned_dirs.get(handle) orelse {
+        set(c, object, "error", text(c, "ERR_DIR_CLOSED"));
+        return @ptrCast(object);
+    };
+    while (true) {
+        std.c._errno().* = 0;
+        const ent = std.c.readdir(dir) orelse {
+            const errno_val = std.c._errno().*;
+            if (errno_val != 0) return nativeFailure(c, object, @enumFromInt(errno_val), "readdir");
+            set(c, object, "eof", api.JSValueMakeBoolean(c, true));
+            return @ptrCast(object);
+        };
+        const name_slice = std.mem.sliceTo(&ent.name, 0);
+        if (std.mem.eql(u8, name_slice, ".") or std.mem.eql(u8, name_slice, "..")) continue;
+        const kind_str: []const u8 = switch (ent.type) {
+            std.c.DT.REG => "file",
+            std.c.DT.DIR => "dir",
+            std.c.DT.LNK => "symlink",
+            std.c.DT.BLK => "block",
+            std.c.DT.CHR => "char",
+            std.c.DT.FIFO => "fifo",
+            std.c.DT.SOCK => "socket",
+            else => "unknown",
+        };
+        const allocator = std.heap.smp_allocator;
+        const encoded = allocator.alloc(u8, name_slice.len * 2) catch return failure(c, object, error.OutOfMemory);
+        defer allocator.free(encoded);
+        const digits = "0123456789abcdef";
+        for (name_slice, 0..) |b, i| {
+            encoded[i * 2] = digits[b >> 4];
+            encoded[i * 2 + 1] = digits[b & 0xf];
+        }
+        set(c, object, "nameHex", text(c, encoded));
+        set(c, object, "kind", text(c, kind_str));
+        return @ptrCast(object);
+    }
+}
+
+fn dirClose(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const host = active orelse return api.JSValueMakeBoolean(c, false);
+    if (host.ctx != c or count < 1 or !api.JSValueIsNumber(c, args[0])) return api.JSValueMakeBoolean(c, false);
+    const num = api.JSValueToNumber(c, args[0], exception);
+    if (!std.math.isFinite(num) or num < 1 or num > std.math.maxInt(u32)) return api.JSValueMakeBoolean(c, false);
+    return api.JSValueMakeBoolean(c, host.owned_dirs.close(@intFromFloat(num)));
+}
+
+fn watchOpen(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const object = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
+    api.JSValueProtect(c, @ptrCast(object));
+    defer api.JSValueUnprotect(c, @ptrCast(object));
+    if (comptime builtin.os.tag != .macos) return failure(c, object, error.Unsupported);
+    const host = active orelse return failure(c, object, error.Unsupported);
+    if (host.ctx != c or count < 1 or args[0] == null) return failure(c, object, error.Unsupported);
+    const allocator = std.heap.smp_allocator;
+    const path = string(c, args[0], allocator) orelse return failure(c, object, error.OutOfMemory);
+    defer allocator.free(path);
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return failure(c, object, error.Unsupported);
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return failure(c, object, error.OutOfMemory);
+    defer allocator.free(path_z);
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .EVTONLY = true }, @as(c_uint, 0));
+    if (fd < 0) return nativeFailure(c, object, std.posix.errno(fd), "watch");
+    const kq = std.c.kqueue();
+    if (kq < 0) {
+        _ = std.c.close(fd);
+        return nativeFailure(c, object, std.posix.errno(kq), "kqueue");
+    }
+    _ = std.c.fcntl(kq, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    const vnode_flags: u32 = std.c.NOTE.DELETE | std.c.NOTE.WRITE | std.c.NOTE.EXTEND | std.c.NOTE.ATTRIB | std.c.NOTE.LINK | std.c.NOTE.RENAME | std.c.NOTE.REVOKE;
+    const change = [_]std.c.Kevent{.{
+        .ident = @intCast(fd),
+        .filter = std.c.EVFILT.VNODE,
+        .flags = std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.CLEAR,
+        .fflags = vnode_flags,
+        .data = 0,
+        .udata = 0,
+    }};
+    var zero_ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    const reg = std.c.kevent(kq, &change, change.len, &.{}, 0, &zero_ts);
+    if (reg < 0) {
+        _ = std.c.close(fd);
+        _ = std.c.close(kq);
+        return nativeFailure(c, object, std.posix.errno(reg), "kevent");
+    }
+    const handle = host.owned_watches.adopt(.{ .kq = kq, .fd = fd }) catch return failure(c, object, error.OutOfMemory);
+    set(c, object, "handle", api.JSValueMakeNumber(c, @floatFromInt(handle)));
+    return @ptrCast(object);
+}
+
+fn watchPoll(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (comptime builtin.os.tag != .macos) return api.JSValueMakeNumber(c, 0);
+    const host = active orelse return api.JSValueMakeNumber(c, 0);
+    if (host.ctx != c or count < 1 or !api.JSValueIsNumber(c, args[0])) return api.JSValueMakeNumber(c, 0);
+    const num = api.JSValueToNumber(c, args[0], exception);
+    if (!std.math.isFinite(num) or num < 1 or num > std.math.maxInt(u32)) return api.JSValueMakeNumber(c, 0);
+    const wh = host.owned_watches.get(@intFromFloat(num)) orelse return api.JSValueMakeNumber(c, -1);
+    var evs: [4]std.c.Kevent = undefined;
+    var zero_ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    const n = std.c.kevent(wh.kq, &.{}, 0, &evs, evs.len, &zero_ts);
+    if (n <= 0) return api.JSValueMakeNumber(c, 0);
+    var mask: u32 = 0;
+    for (evs[0..@intCast(n)]) |ev| mask |= ev.fflags;
+    // Bit 1 = rename/delete/revoke, Bit 2 = change (write/extend/attrib/link)
+    var out: u32 = 0;
+    if ((mask & (std.c.NOTE.DELETE | std.c.NOTE.RENAME | std.c.NOTE.REVOKE)) != 0) out |= 1;
+    if ((mask & (std.c.NOTE.WRITE | std.c.NOTE.EXTEND | std.c.NOTE.ATTRIB | std.c.NOTE.LINK)) != 0) out |= 2;
+    return api.JSValueMakeNumber(c, @floatFromInt(out));
+}
+
+fn watchClose(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const host = active orelse return api.JSValueMakeBoolean(c, false);
+    if (host.ctx != c or count < 1 or !api.JSValueIsNumber(c, args[0])) return api.JSValueMakeBoolean(c, false);
+    const num = api.JSValueToNumber(c, args[0], exception);
+    if (!std.math.isFinite(num) or num < 1 or num > std.math.maxInt(u32)) return api.JSValueMakeBoolean(c, false);
+    return api.JSValueMakeBoolean(c, host.owned_watches.close(@intFromFloat(num)));
+}
+
+fn watchCount(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    _: usize,
+    _: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const host = active orelse return api.JSValueMakeNumber(c, 0);
+    if (host.ctx != c) return api.JSValueMakeNumber(c, 0);
+    return api.JSValueMakeNumber(c, @floatFromInt(host.owned_watches.entries.count()));
 }
 
 test "native directory names and kinds release partial allocations" {
