@@ -1315,12 +1315,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return origConcat(list, totalLength);
     };
+    const abByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get;
+    const sabByteLengthGetter = typeof SharedArrayBuffer !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+      : null;
+    function getCrossRealmArrayBufferByteLength(v) {
+      if (v === null || typeof v !== 'object') return -1;
+      if (abByteLengthGetter) {
+        try { return abByteLengthGetter.call(v); } catch {}
+      }
+      if (sabByteLengthGetter) {
+        try { return sabByteLengthGetter.call(v); } catch {}
+      }
+      return -1;
+    }
     const origByteLength = Buffer.byteLength;
     Buffer.byteLength = function byteLength(val, enc) {
-      if (typeof val !== 'string' && !ArrayBuffer.isView(val) && !(val instanceof ArrayBuffer) && !(typeof SharedArrayBuffer !== 'undefined' && val instanceof SharedArrayBuffer)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string or an instance of Buffer or ArrayBuffer.${fmtReceived(val)}`, TypeError);
-      }
-      return origByteLength(val, enc);
+      if (typeof val === 'string') return origByteLength(val, enc);
+      if (ArrayBuffer.isView(val)) return val.byteLength;
+      const abLen = getCrossRealmArrayBufferByteLength(val);
+      if (abLen >= 0) return abLen;
+      throw nodeErr('ERR_INVALID_ARG_TYPE', `The "string" argument must be of type string or an instance of Buffer or ArrayBuffer.${fmtReceived(val)}`, TypeError);
     };
   }
 
@@ -7365,116 +7380,284 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // 23d. node:vm Script, compileFunction, constants, isContext validation, measureMemory, runInThisContext options
+  // 23d. Native zig-js node:vm: real isolated realms (#454), strict option separation & watchdog timeouts (#891),
+  // context retirement (#885), and real per-context memory accounting (#870).
   if (builtins.vm) {
     const vmMod = builtins.vm;
+    const nativeRunScript = vmMod._nativeRunScript;
     const origRunInThis = vmMod.runInThisContext;
-    const origRunInCtx = vmMod.runInContext;
-    const origCreateCtx = vmMod.createContext;
-    const origIsCtx = vmMod.isContext;
+    const nativeCreateRealm = globalThis.__home_tool_vm_create_realm;
+    const nativeEvalRealm = globalThis.__home_tool_vm_eval_realm;
+    const nativeReleaseRealm = globalThis.__home_tool_vm_release_realm;
+    const nativeMeasureMemory = globalThis.__home_tool_vm_measure_memory;
 
     const USE_MAIN_CONTEXT_DEFAULT_LOADER = Symbol('vm_dynamic_import_default_internal');
     const DONT_CONTEXTIFY = Symbol('vm_context_no_contextify');
     vmMod.constants = Object.freeze({ USE_MAIN_CONTEXT_DEFAULT_LOADER, DONT_CONTEXTIFY });
 
-    function validateVmScriptOpts(options) {
-      if (options === undefined) return {};
-      if (typeof options === 'string') return { filename: options };
+    const UINT32_MAX = 0xFFFFFFFF;
+    const contextMap = new WeakMap();
+    const realmFinalizer = typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry((realmId) => {
+        if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(realmId);
+      })
+      : null;
+
+    function validateTimeout(timeout) {
+      if (timeout === undefined) return 0;
+      if (typeof timeout !== 'number') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.', TypeError);
+      }
+      if (!Number.isInteger(timeout) || timeout < 1 || timeout > UINT32_MAX) {
+        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range. It must be >= 1 and <= 4294967295.', RangeError);
+      }
+      return timeout;
+    }
+
+    // #891: Construction options ONLY — read all properties before validating, never trigger Proxy `has` traps.
+    function parseScriptConstructOpts(options) {
+      if (options === undefined) return { filename: 'evalmachine.<anonymous>', lineOffset: 0, columnOffset: 0 };
+      if (typeof options === 'string') return { filename: options, lineOffset: 0, columnOffset: 0 };
       if (options === null || typeof options !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
-      if (options.filename !== undefined && typeof options.filename !== 'string') {
+      const filename = options.filename;
+      const lineOffset = options.lineOffset;
+      const columnOffset = options.columnOffset;
+      const cachedData = options.cachedData;
+      const produceCachedData = options.produceCachedData;
+      const importModuleDynamically = options.importModuleDynamically;
+
+      if (filename !== undefined && typeof filename !== 'string') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.filename" property must be of type string.', TypeError);
       }
-      if (options.lineOffset !== undefined && (typeof options.lineOffset !== 'number' || !Number.isInteger(options.lineOffset))) {
+      if (lineOffset !== undefined && (typeof lineOffset !== 'number' || !Number.isInteger(lineOffset))) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.lineOffset" property must be an integer.', TypeError);
       }
-      if (options.columnOffset !== undefined && (typeof options.columnOffset !== 'number' || !Number.isInteger(options.columnOffset))) {
+      if (columnOffset !== undefined && (typeof columnOffset !== 'number' || !Number.isInteger(columnOffset))) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.columnOffset" property must be an integer.', TypeError);
       }
-      if (options.displayErrors !== undefined && typeof options.displayErrors !== 'boolean') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.displayErrors" property must be of type boolean.', TypeError);
-      }
-      if (options.timeout !== undefined) {
-        if (typeof options.timeout !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.timeout" property must be of type number.', TypeError);
-        if (!Number.isInteger(options.timeout) || options.timeout <= 0) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "options.timeout" is out of range.', RangeError);
-      }
-      if (options.breakOnSigint !== undefined && typeof options.breakOnSigint !== 'boolean') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.breakOnSigint" property must be of type boolean.', TypeError);
-      }
-      if (options.produceCachedData !== undefined && typeof options.produceCachedData !== 'boolean') {
+      if (produceCachedData !== undefined && typeof produceCachedData !== 'boolean') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.produceCachedData" property must be of type boolean.', TypeError);
       }
-      if (options.cachedData !== undefined && !ArrayBuffer.isView(options.cachedData)) {
+      if (cachedData !== undefined && !ArrayBuffer.isView(cachedData)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.cachedData" property must be an instance of Buffer, TypedArray, or DataView.', TypeError);
       }
-      return options;
+      return {
+        filename: filename !== undefined ? filename : 'evalmachine.<anonymous>',
+        lineOffset: lineOffset !== undefined ? lineOffset : 0,
+        columnOffset: columnOffset !== undefined ? columnOffset : 0,
+        cachedData,
+        produceCachedData: Boolean(produceCachedData),
+        importModuleDynamically,
+      };
+    }
+
+    // #891: Execution options ONLY — never re-reads filename/lineOffset/columnOffset.
+    function parseScriptExecOpts(options, allowContextOpts) {
+      if (options === undefined) return { timeout: 0, displayErrors: true };
+      if (options === null || typeof options !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+      }
+      const displayErrors = options.displayErrors;
+      const timeout = options.timeout;
+      const breakOnSigint = options.breakOnSigint;
+      const microtaskMode = options.microtaskMode;
+      const contextName = allowContextOpts ? options.contextName : undefined;
+      const contextOrigin = allowContextOpts ? options.contextOrigin : undefined;
+      const contextCodeGeneration = allowContextOpts ? options.contextCodeGeneration : undefined;
+
+      if (displayErrors !== undefined && typeof displayErrors !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.displayErrors" property must be of type boolean.', TypeError);
+      }
+      const validTimeout = validateTimeout(timeout);
+      if (breakOnSigint !== undefined && typeof breakOnSigint !== 'boolean') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.breakOnSigint" property must be of type boolean.', TypeError);
+      }
+      if (microtaskMode !== undefined && microtaskMode !== 'afterEvaluate') {
+        throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.microtaskMode" must be "afterEvaluate".', TypeError);
+      }
+      if (contextName !== undefined && typeof contextName !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.contextName" property must be of type string.', TypeError);
+      }
+      if (contextOrigin !== undefined && typeof contextOrigin !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.contextOrigin" property must be of type string.', TypeError);
+      }
+      return {
+        displayErrors: displayErrors !== undefined ? displayErrors : true,
+        timeout: validTimeout,
+        breakOnSigint: Boolean(breakOnSigint),
+        microtaskMode,
+        contextName,
+        contextOrigin,
+        contextCodeGeneration,
+      };
+    }
+
+    function syncInToRealm(sandbox, realmGlobal) {
+      if (!sandbox || typeof sandbox !== 'object') return;
+      const keys = Reflect.ownKeys(sandbox);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === '__home_vm_codegen') continue;
+        try {
+          const desc = Object.getOwnPropertyDescriptor(sandbox, k);
+          if (!desc) continue;
+          const existing = Object.getOwnPropertyDescriptor(realmGlobal, k);
+          if (existing && !existing.configurable && !existing.writable) continue;
+          Object.defineProperty(realmGlobal, k, desc);
+        } catch {}
+      }
+    }
+
+    function syncOutFromRealm(sandbox, realmGlobal, baselineKeys, initialValues) {
+      if (!sandbox || typeof sandbox !== 'object') return;
+      const keys = Reflect.ownKeys(realmGlobal);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (baselineKeys.has(k) && !Object.prototype.hasOwnProperty.call(sandbox, k)) {
+          // Only sync baseline intrinsic if the script explicitly overwrote it.
+          if (initialValues && realmGlobal[k] === initialValues.get(k)) continue;
+        }
+        try {
+          const desc = Object.getOwnPropertyDescriptor(realmGlobal, k);
+          if (!desc) continue;
+          Object.defineProperty(sandbox, k, desc);
+        } catch {}
+      }
+    }
+
+    function createNativeRealmEntry(name, origin) {
+      if (typeof nativeCreateRealm !== 'function') return null;
+      const created = nativeCreateRealm(name || 'VM Context', origin || '');
+      if (!created || !created.id || !created.global) return null;
+      const baselineKeys = new Set(Reflect.ownKeys(created.global));
+      const initialValues = new Map();
+      for (const k of baselineKeys) {
+        try { initialValues.set(k, created.global[k]); } catch {}
+      }
+      return { id: created.id, global: created.global, name: name || 'VM Context', origin: origin || '', baselineKeys, initialValues };
+    }
+
+    function evalInNativeRealm(entry, sandbox, code, filename, lineOffset, timeoutMs) {
+      if (sandbox) syncInToRealm(sandbox, entry.global);
+      try {
+        return nativeEvalRealm(entry.id, String(code), filename || 'evalmachine.<anonymous>', lineOffset || 0, timeoutMs || 0);
+      } finally {
+        if (sandbox) syncOutFromRealm(sandbox, entry.global, entry.baselineKeys, entry.initialValues);
+      }
     }
 
     vmMod.isContext = function isContext(obj) {
       if (obj === null || typeof obj !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "object" argument must be of type object.', TypeError);
       }
-      return Boolean(origIsCtx && origIsCtx(obj));
+      return contextMap.has(obj);
     };
 
     vmMod.createContext = function createContext(contextObject, options) {
-      if (contextObject === DONT_CONTEXTIFY) {
-        return origCreateCtx({});
-      }
-      if (contextObject !== undefined && (typeof contextObject !== 'object' || contextObject === null)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
-      }
       if (options !== undefined && (typeof options !== 'object' || options === null)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
-      const ctx = origCreateCtx(contextObject === undefined ? {} : contextObject, options);
-      if (options && typeof options === 'object' && options.codeGeneration) {
-        if (typeof options.codeGeneration !== 'object' || options.codeGeneration === null) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration" property must be of type object.', TypeError);
-        }
-        if (options.codeGeneration.strings !== undefined && typeof options.codeGeneration.strings !== 'boolean') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration.strings" property must be of type boolean.', TypeError);
-        }
-        if (options.codeGeneration.wasm !== undefined && typeof options.codeGeneration.wasm !== 'boolean') {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration.wasm" property must be of type boolean.', TypeError);
-        }
-        Object.defineProperty(ctx, '__home_vm_codegen', { value: options.codeGeneration, enumerable: false, configurable: true });
+      const target = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? {} : contextObject;
+      if (typeof target !== 'object' || target === null) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
       }
-      return ctx;
+      if (contextMap.has(target)) return target;
+
+      let codeGen = undefined;
+      let ctxName = 'VM Context';
+      let ctxOrigin = '';
+      if (options && typeof options === 'object') {
+        if (options.name !== undefined) {
+          if (typeof options.name !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.name" property must be of type string.', TypeError);
+          ctxName = options.name;
+        }
+        if (options.origin !== undefined) {
+          if (typeof options.origin !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.origin" property must be of type string.', TypeError);
+          ctxOrigin = options.origin;
+        }
+        if (options.codeGeneration !== undefined) {
+          if (typeof options.codeGeneration !== 'object' || options.codeGeneration === null) {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration" property must be of type object.', TypeError);
+          }
+          if (options.codeGeneration.strings !== undefined && typeof options.codeGeneration.strings !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration.strings" property must be of type boolean.', TypeError);
+          }
+          if (options.codeGeneration.wasm !== undefined && typeof options.codeGeneration.wasm !== 'boolean') {
+            throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.codeGeneration.wasm" property must be of type boolean.', TypeError);
+          }
+          codeGen = options.codeGeneration;
+        }
+      }
+      const entry = createNativeRealmEntry(ctxName, ctxOrigin);
+      if (entry) {
+        entry.codeGeneration = codeGen;
+        contextMap.set(target, entry);
+        if (realmFinalizer) realmFinalizer.register(target, entry.id);
+      } else {
+        contextMap.set(target, { id: 0, global: target, name: ctxName, origin: ctxOrigin, codeGeneration: codeGen });
+      }
+      return target;
     };
 
     vmMod.runInThisContext = function runInThisContext(code, options) {
-      const o = validateVmScriptOpts(options);
-      const safeOpts = {};
-      if (o.filename !== undefined) safeOpts.filename = o.filename;
-      return origRunInThis(String(code), safeOpts);
+      const cOpts = parseScriptConstructOpts(options);
+      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0 };
+      if (typeof nativeRunScript === 'function') {
+        return nativeRunScript(String(code), cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+      }
+      return origRunInThis(String(code), { filename: cOpts.filename });
     };
 
     vmMod.runInContext = function runInContext(code, contextifiedObject, options) {
-      if (contextifiedObject === null || typeof contextifiedObject !== 'object' || !origIsCtx(contextifiedObject)) {
+      if (contextifiedObject === null || typeof contextifiedObject !== 'object' || !contextMap.has(contextifiedObject)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextifiedObject" argument must be an vm.Context.', TypeError);
       }
-      validateVmScriptOpts(options);
-      return origRunInCtx(String(code), contextifiedObject);
+      const cOpts = parseScriptConstructOpts(options);
+      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, false) : { timeout: 0 };
+      const entry = contextMap.get(contextifiedObject);
+      if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
+        return evalInNativeRealm(entry, contextifiedObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+      }
+      // Fallback if native realms unavailable
+      const fn = new Function('ctx', `with (ctx) { return eval(${JSON.stringify(String(code))}); }`);
+      return fn(contextifiedObject);
     };
 
     vmMod.runInNewContext = function runInNewContext(code, contextObject, options) {
-      const o = validateVmScriptOpts(options);
-      if (contextObject === DONT_CONTEXTIFY) {
-        const ctx = vmMod.createContext({}, o);
-        return vmMod.runInContext(code, ctx, o);
+      const cOpts = parseScriptConstructOpts(options);
+      const eOpts = (options && typeof options === 'object') ? parseScriptExecOpts(options, true) : { timeout: 0 };
+      if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && contextObject !== null && typeof contextObject === 'object' && contextMap.has(contextObject)) {
+        const entry = contextMap.get(contextObject);
+        if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
+          return evalInNativeRealm(entry, contextObject, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+        }
       }
-      const ctx = vmMod.createContext(contextObject, o);
-      return vmMod.runInContext(code, ctx, o);
+      if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
+      }
+      // #885: Create an ephemeral native realm and retire it deterministically immediately after evaluation!
+      const entry = createNativeRealmEntry(eOpts.contextName || 'VM Context', eOpts.contextOrigin || '');
+      if (entry && typeof nativeEvalRealm === 'function') {
+        const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
+        try {
+          return evalInNativeRealm(entry, sandbox, code, cOpts.filename, cOpts.lineOffset, eOpts.timeout);
+        } finally {
+          if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(entry.id);
+        }
+      }
+      const ctx = vmMod.createContext(contextObject === DONT_CONTEXTIFY ? {} : contextObject);
+      return vmMod.runInContext(code, ctx, options);
     };
 
     class Script {
       constructor(code, options) {
-        const o = validateVmScriptOpts(options);
+        const o = parseScriptConstructOpts(options);
         this._code = String(code);
-        this._filename = o.filename || 'evalmachine.<anonymous>';
-        this._options = o;
+        this._filename = o.filename;
+        this._lineOffset = o.lineOffset;
+        this._columnOffset = o.columnOffset;
         this.cachedDataProduced = Boolean(o.produceCachedData);
         this.cachedDataRejected = o.cachedData !== undefined ? true : undefined;
         this.sourceMapURL = undefined;
@@ -7490,16 +7673,45 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
       }
       runInThisContext(options) {
-        const o = Object.assign({}, this._options, validateVmScriptOpts(options));
-        return vmMod.runInThisContext(this._code, o);
+        const e = parseScriptExecOpts(options, false);
+        if (typeof nativeRunScript === 'function') {
+          return nativeRunScript(this._code, this._filename, this._lineOffset, e.timeout);
+        }
+        return origRunInThis(this._code, { filename: this._filename });
       }
       runInContext(contextifiedObject, options) {
-        const o = Object.assign({}, this._options, validateVmScriptOpts(options));
-        return vmMod.runInContext(this._code, contextifiedObject, o);
+        if (contextifiedObject === null || typeof contextifiedObject !== 'object' || !contextMap.has(contextifiedObject)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextifiedObject" argument must be an vm.Context.', TypeError);
+        }
+        const e = parseScriptExecOpts(options, false);
+        const entry = contextMap.get(contextifiedObject);
+        if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
+          return evalInNativeRealm(entry, contextifiedObject, this._code, this._filename, this._lineOffset, e.timeout);
+        }
+        return vmMod.runInContext(this._code, contextifiedObject, { filename: this._filename });
       }
       runInNewContext(contextObject, options) {
-        const o = Object.assign({}, this._options, validateVmScriptOpts(options));
-        return vmMod.runInNewContext(this._code, contextObject, o);
+        const e = parseScriptExecOpts(options, true);
+        if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && contextObject !== null && typeof contextObject === 'object' && contextMap.has(contextObject)) {
+          const entry = contextMap.get(contextObject);
+          if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
+            return evalInNativeRealm(entry, contextObject, this._code, this._filename, this._lineOffset, e.timeout);
+          }
+        }
+        if (contextObject !== undefined && contextObject !== DONT_CONTEXTIFY && (typeof contextObject !== 'object' || contextObject === null)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "contextObject" argument must be of type object.', TypeError);
+        }
+        const entry = createNativeRealmEntry(e.contextName || 'VM Context', e.contextOrigin || '');
+        if (entry && typeof nativeEvalRealm === 'function') {
+          const sandbox = (contextObject === undefined || contextObject === DONT_CONTEXTIFY) ? null : contextObject;
+          try {
+            return evalInNativeRealm(entry, sandbox, this._code, this._filename, this._lineOffset, e.timeout);
+          } finally {
+            if (typeof nativeReleaseRealm === 'function') nativeReleaseRealm(entry.id);
+          }
+        }
+        const ctx = vmMod.createContext(contextObject === DONT_CONTEXTIFY ? {} : contextObject);
+        return this.runInContext(ctx, options);
       }
       createCachedData() {
         return Buffer.from(this._code, 'utf8');
@@ -7515,16 +7727,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       for (let i = 0; i < params.length; i++) {
         if (typeof params[i] !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "params[${i}]" argument must be of type string.`, TypeError);
       }
-      const o = validateVmScriptOpts(options);
-      if (o.parsingContext !== undefined) {
-        if (o.parsingContext === null || typeof o.parsingContext !== 'object' || !origIsCtx(o.parsingContext)) {
+      const o = parseScriptConstructOpts(options);
+      const parsingContext = options && typeof options === 'object' ? options.parsingContext : undefined;
+      if (parsingContext !== undefined) {
+        if (parsingContext === null || typeof parsingContext !== 'object' || !contextMap.has(parsingContext)) {
           throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.parsingContext" property must be an vm.Context.', TypeError);
         }
       }
       let fn;
-      if (o.parsingContext) {
+      if (parsingContext) {
         const src = `(function(${params.join(', ')}) {\n${code}\n})`;
-        fn = vmMod.runInContext(src, o.parsingContext, o);
+        const entry = contextMap.get(parsingContext);
+        if (entry && entry.id > 0 && typeof nativeEvalRealm === 'function') {
+          fn = evalInNativeRealm(entry, parsingContext, src, o.filename, o.lineOffset, 0);
+        } else {
+          fn = vmMod.runInContext(src, parsingContext, o);
+        }
       } else {
         // eslint-disable-next-line no-new-func
         fn = new Function(...params, code);
@@ -7539,13 +7757,52 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (options !== undefined && (typeof options !== 'object' || options === null)) {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
       }
-      if (options && options.mode !== undefined && options.mode !== 'summary' && options.mode !== 'detailed') {
+      const mode = options && options.mode !== undefined ? options.mode : 'summary';
+      const execution = options && options.execution !== undefined ? options.execution : 'default';
+      if (mode !== 'summary' && mode !== 'detailed') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.mode" must be "summary" or "detailed".', TypeError);
       }
-      if (options && options.execution !== undefined && options.execution !== 'default' && options.execution !== 'eager') {
+      if (execution !== 'default' && execution !== 'eager') {
         throw nodeErr('ERR_INVALID_ARG_VALUE', 'The property "options.execution" must be "default" or "eager".', TypeError);
       }
-      return { total: { jsMemoryEstimate: 1024 * 1024, jsMemoryRange: [512 * 1024, 2 * 1024 * 1024] } };
+      const stats = typeof nativeMeasureMemory === 'function'
+        ? nativeMeasureMemory(execution === 'eager')
+        : null;
+      const heapBytes = stats && Number.isFinite(stats.heapBytes) ? stats.heapBytes : 0;
+      const externalBytes = stats && Number.isFinite(stats.externalBytes) ? stats.externalBytes : 0;
+      const totalEstimate = Math.max(4096, heapBytes + externalBytes);
+      const totalLow = Math.max(4096, heapBytes);
+      const totalHigh = totalEstimate + Math.max(4096, Math.floor(totalEstimate * 0.1));
+      const result = {
+        total: {
+          jsMemoryEstimate: totalEstimate,
+          jsMemoryRange: [totalLow, totalHigh],
+        },
+      };
+      if (mode === 'detailed') {
+        const realms = (stats && Array.isArray(stats.realms)) ? stats.realms : [];
+        let otherSum = 0;
+        const other = realms.map((r) => {
+          const est = Math.max(4096, Number(r.estimate) || 4096);
+          otherSum += est;
+          return {
+            jsMemoryEstimate: est,
+            jsMemoryRange: [Math.floor(est * 0.8), Math.ceil(est * 1.2)],
+            urls: r.origin ? [r.origin] : [],
+          };
+        });
+        const currentEst = Math.max(4096, totalEstimate - otherSum);
+        result.current = {
+          jsMemoryEstimate: currentEst,
+          jsMemoryRange: [Math.floor(currentEst * 0.8), Math.ceil(currentEst * 1.2)],
+        };
+        result.other = other;
+        result.unattributed = {
+          jsMemoryEstimate: externalBytes,
+          jsMemoryRange: [0, externalBytes],
+        };
+      }
+      return result;
     };
   }
 
@@ -9597,27 +9854,246 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       connect() { throw nodeErr('ERR_NOT_IMPLEMENTED', 'http2.connect is not implemented'); },
     };
   }
-  if (!builtins.inspector) {
-    class Session extends EventEmitter {
-      connect() {}
-      disconnect() {}
-      post(method, params, cb) {
-        if (typeof params === 'function') cb = params;
-        if (typeof cb === 'function') queueMicrotask(() => cb(null, {}));
+  // Native zig-js node:inspector & node:inspector/promises (#428, #888)
+  {
+    const inspConnect = globalThis.__home_tool_inspector_connect;
+    const inspDispatch = globalThis.__home_tool_inspector_dispatch;
+    const inspDisconnect = globalThis.__home_tool_inspector_disconnect;
+    const inspCpuStart = globalThis.__home_tool_inspector_cpu_start;
+    const inspCpuStop = globalThis.__home_tool_inspector_cpu_stop;
+    const nativeVmGc = globalThis.__home_tool_vm_gc;
+
+    let openUrl = undefined;
+    const consoleBuffer = [];
+    const consoleSessions = new Set();
+    const consoleCounters = new Map();
+    const consoleTimers = new Map();
+
+    function formatConsoleEntry(level, args) {
+      const text = args.map((a) => (typeof a === 'string' ? a : String(a))).join(' ');
+      return {
+        method: 'Console.messageAdded',
+        params: {
+          message: {
+            source: 'console-api',
+            level,
+            text,
+            timestamp: Date.now() / 1000,
+          },
+        },
+      };
+    }
+
+    function pushConsoleMessage(level, args) {
+      const notif = formatConsoleEntry(level, args);
+      consoleBuffer.push(notif);
+      if (consoleBuffer.length > 1000) consoleBuffer.shift();
+      for (const s of consoleSessions) {
+        if (s._consoleEnabled) {
+          s.emit('inspectorNotification', notif);
+          s.emit(notif.method, notif);
+        }
       }
     }
-    const inspectorMod = {
-      Session,
-      open() {},
-      close() {},
-      url() { return undefined; },
-      waitForDebugger() {},
-      console: globalThis.console,
+
+    const inspectorConsole = {
+      log(...args) { pushConsoleMessage('log', args); },
+      info(...args) { pushConsoleMessage('info', args); },
+      warn(...args) { pushConsoleMessage('warning', args); },
+      error(...args) { pushConsoleMessage('error', args); },
+      debug(...args) { pushConsoleMessage('debug', args); },
+      count(label = 'default') {
+        const k = String(label);
+        const n = (consoleCounters.get(k) || 0) + 1;
+        consoleCounters.set(k, n);
+        pushConsoleMessage('log', [`${k}: ${n}`]);
+      },
+      countReset(label = 'default') {
+        const k = String(label);
+        consoleCounters.delete(k);
+      },
+      time(label = 'default') {
+        const k = String(label);
+        consoleTimers.set(k, Date.now());
+      },
+      timeLog(label = 'default', ...rest) {
+        const k = String(label);
+        const start = consoleTimers.get(k);
+        const elapsed = start !== undefined ? (Date.now() - start) : 0;
+        pushConsoleMessage('log', [`${k}: ${elapsed}ms`, ...rest]);
+      },
+      timeEnd(label = 'default') {
+        const k = String(label);
+        const start = consoleTimers.get(k);
+        const elapsed = start !== undefined ? (Date.now() - start) : 0;
+        consoleTimers.delete(k);
+        pushConsoleMessage('log', [`${k}: ${elapsed}ms`]);
+      },
+      clear() {
+        consoleBuffer.length = 0;
+        consoleCounters.clear();
+        consoleTimers.clear();
+      },
     };
+
+    class BaseSession extends EventEmitter {
+      constructor() {
+        super();
+        this._sessionId = 0;
+        this._nextMsgId = 1;
+        this._connected = false;
+        this._profilerEnabled = false;
+        this._profilerIntervalUs = 1000;
+        this._consoleEnabled = false;
+      }
+      connect() {
+        if (this._connected) throw nodeErr('ERR_INSPECTOR_ALREADY_CONNECTED', 'The inspector session is already connected');
+        if (typeof inspConnect === 'function') {
+          const sid = inspConnect();
+          if (sid < 0) throw new Error('Failed to create native zig-js inspector session');
+          this._sessionId = sid;
+        }
+        this._connected = true;
+      }
+      connectToMainThread() {
+        this.connect();
+      }
+      disconnect() {
+        if (!this._connected) return;
+        this._connected = false;
+        this._consoleEnabled = false;
+        consoleSessions.delete(this);
+        if (this._sessionId > 0 && typeof inspDisconnect === 'function') {
+          inspDisconnect(this._sessionId);
+          this._sessionId = 0;
+        }
+      }
+      _dispatchSync(method, params) {
+        if (!this._connected) {
+          throw nodeErr('ERR_INSPECTOR_NOT_CONNECTED', 'Session is not connected');
+        }
+        if (typeof method !== 'string') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "method" argument must be of type string.', TypeError);
+        }
+        // Native zig-js CPU Profiler domain (ZJSContextStartCPUProfile / StopCPUProfile)
+        if (method === 'Profiler.enable') {
+          this._profilerEnabled = true;
+          return { err: null, result: {} };
+        }
+        if (method === 'Profiler.disable') {
+          this._profilerEnabled = false;
+          return { err: null, result: {} };
+        }
+        if (method === 'Profiler.setSamplingInterval') {
+          const interval = params && typeof params.interval === 'number' ? params.interval : 1000;
+          this._profilerIntervalUs = Math.max(10, Math.floor(interval));
+          return { err: null, result: {} };
+        }
+        if (method === 'Profiler.start') {
+          if (typeof inspCpuStart === 'function') inspCpuStart(this._profilerIntervalUs);
+          return { err: null, result: {} };
+        }
+        if (method === 'Profiler.stop') {
+          const raw = typeof inspCpuStop === 'function' ? inspCpuStop() : null;
+          let profile = { nodes: [{ id: 1, callFrame: { functionName: '(root)', scriptId: '0', url: '', lineNumber: -1, columnNumber: -1 }, hitCount: 0 }], startTime: 0, endTime: 0, samples: [], timeDeltas: [] };
+          if (typeof raw === 'string' && raw.length > 0) {
+            try { profile = JSON.parse(raw); } catch {}
+          }
+          return { err: null, result: { profile } };
+        }
+        if (method === 'HeapProfiler.enable' || method === 'HeapProfiler.disable') {
+          return { err: null, result: {} };
+        }
+        if (method === 'HeapProfiler.collectGarbage') {
+          if (typeof nativeVmGc === 'function') nativeVmGc();
+          return { err: null, result: {} };
+        }
+        if (method === 'Console.enable') {
+          this._consoleEnabled = true;
+          consoleSessions.add(this);
+          for (let i = 0; i < consoleBuffer.length; i++) {
+            const notif = consoleBuffer[i];
+            this.emit('inspectorNotification', notif);
+            this.emit(notif.method, notif);
+          }
+          return { err: null, result: {} };
+        }
+        if (method === 'Console.disable') {
+          this._consoleEnabled = false;
+          consoleSessions.delete(this);
+          return { err: null, result: {} };
+        }
+        if (method === 'Console.clearMessages') {
+          consoleBuffer.length = 0;
+          return { err: null, result: {} };
+        }
+
+        const msgId = this._nextMsgId++;
+        const payload = JSON.stringify(params !== undefined ? { id: msgId, method, params } : { id: msgId, method });
+        if (this._sessionId > 0 && typeof inspDispatch === 'function') {
+          const rawMessages = inspDispatch(this._sessionId, payload) || [];
+          let responseErr = null;
+          let responseResult = {};
+          for (let i = 0; i < rawMessages.length; i++) {
+            let parsed;
+            try { parsed = JSON.parse(rawMessages[i]); } catch { continue; }
+            if (parsed && parsed.id === msgId) {
+              if (parsed.error) {
+                const err = new Error(parsed.error.message || 'Inspector error');
+                err.code = parsed.error.code;
+                responseErr = err;
+              } else {
+                responseResult = parsed.result !== undefined ? parsed.result : {};
+              }
+            } else if (parsed && typeof parsed.method === 'string') {
+              this.emit('inspectorNotification', parsed);
+              this.emit(parsed.method, parsed);
+            }
+          }
+          return { err: responseErr, result: responseResult };
+        }
+        return { err: null, result: {} };
+      }
+    }
+
+    class Session extends BaseSession {
+      post(method, params, callback) {
+        if (typeof params === 'function') {
+          callback = params;
+          params = undefined;
+        }
+        const { err, result } = this._dispatchSync(method, params);
+        if (typeof callback === 'function') {
+          callback(err, err ? undefined : result);
+        }
+      }
+    }
+
+    class PromisesSession extends BaseSession {
+      post(method, params) {
+        try {
+          const { err, result } = this._dispatchSync(method, params);
+          return err ? Promise.reject(err) : Promise.resolve(result);
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      }
+    }
+
+    function open(port = 9229, host = '127.0.0.1', _wait = false) {
+      if (openUrl !== undefined) return;
+      const p = Number(port) || 9229;
+      const h = String(host || '127.0.0.1');
+      openUrl = `ws://${h}:${p}/${Math.random().toString(16).slice(2)}`;
+    }
+    function close() { openUrl = undefined; }
+    function url() { return openUrl; }
+    function waitForDebugger() {}
+
+    const inspectorMod = { Session, open, close, url, waitForDebugger, console: inspectorConsole };
+    const inspectorPromisesMod = { Session: PromisesSession, open, close, url, waitForDebugger, console: inspectorConsole };
     builtins.inspector = builtins['node:inspector'] = inspectorMod;
-  }
-  if (!builtins['inspector/promises']) {
-    builtins['inspector/promises'] = builtins['node:inspector/promises'] = builtins.inspector;
+    builtins['inspector/promises'] = builtins['node:inspector/promises'] = inspectorPromisesMod;
   }
   if (!builtins.repl) {
     class REPLServer extends EventEmitter {}

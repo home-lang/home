@@ -40,7 +40,7 @@ globalThis.__home_tool_vm_factory = function(nativeScript) {
     // source-excerpt formatting is unavailable; jiti requests false explicitly.
     if (displayErrors === true) unsupported('displayErrors=true source excerpts');
     if (typeof nativeScript !== 'function') unsupported('missing native Script evaluator');
-    return nativeScript(source, filename);
+    return nativeScript(source, filename, options.lineOffset || 0, options.timeout || 0);
   }
-  return {runInThisContext};
+  return {runInThisContext, _nativeRunScript: nativeScript};
 };

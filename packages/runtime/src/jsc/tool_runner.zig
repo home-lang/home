@@ -359,7 +359,12 @@ fn runSource(
     tool_runtime.performance.install(ctx, global);
     tool_runtime.os.install(ctx, global);
     tool_runtime.dns.install(ctx, global);
-    tool_runtime.vm.install(ctx, global);
+    var vm_host = tool_runtime.vm.Host.init(allocator, ctx);
+    defer vm_host.deinit();
+    vm_host.install(global);
+    var inspector_host = tool_runtime.inspector.Host.init(allocator, ctx);
+    defer inspector_host.deinit();
+    inspector_host.install(global);
     var filesystem = tool_runtime.fs.Host.init(allocator, ctx);
     defer filesystem.deinit();
     filesystem.install(global);

@@ -17,6 +17,7 @@ pub const os = @import("tool_os.zig");
 pub const dns = @import("tool_dns.zig");
 pub const sockets = @import("tool_sockets.zig");
 pub const vm = @import("tool_vm.zig");
+pub const inspector = @import("tool_inspector.zig");
 pub const glob = @import("tool_glob.zig");
 pub const markdown = @import("tool_markdown.zig");
 pub const fs = @import("tool_fs.zig");
