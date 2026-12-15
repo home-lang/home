@@ -937,6 +937,10 @@ pub const ProgramCommonJsExport = struct {
     /// Require bindings for these modules inherit `any`, rather than a
     /// synthesized module namespace object.
     whole_export_is_any: bool = false,
+    /// Diagnostic display name for a whole-module `export =` targeting a
+    /// namespace declaration (e.g. `typeof N`). Empty for plain object/value
+    /// whole exports, which render structurally.
+    whole_export_display_name: []const u8 = "",
     /// Original collection order before the canonical path sort. Metadata
     /// lookups use this to preserve first-match behavior when external and
     /// relative fallback paths both resolve to different recorded modules.
@@ -67130,6 +67134,10 @@ pub const Checker = struct {
                 error.UnsupportedProgramType => continue,
                 error.OutOfMemory => return error.OutOfMemory,
             };
+            if (exported.whole_export_display_name.len > 0) {
+                const display_id = self.string_interner.intern(exported.whole_export_display_name) catch return error.OutOfMemory;
+                try self.program_type_display_names.put(self.gpa, whole_t, display_id);
+            }
             if (exported.whole_export_is_declared) return whole_t;
             var additions: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
             defer additions.deinit(self.gpa);
@@ -127164,7 +127172,9 @@ pub const Checker = struct {
                     } else if (try self.requireBindingCommonJsModuleNamespaceDisplay(m.object)) |module_name| {
                         try self.reportPropertyDoesNotExistOnTypeText(node, m.name, module_name);
                     } else if (try self.commonJsWholeExportTypeForRequireVariable(m.object)) |whole_t| {
-                        if (try self.allocObjectTypeShape(whole_t)) |target_text| {
+                        if (self.program_type_display_names.get(whole_t)) |display_id| {
+                            try self.reportPropertyDoesNotExistOnTypeText(node, m.name, self.string_interner.get(display_id));
+                        } else if (try self.allocObjectTypeShape(whole_t)) |target_text| {
                             try self.reportPropertyDoesNotExistOnTypeText(node, m.name, target_text);
                         } else {
                             try self.reportPropertyDoesNotExistOnType(node, m.name, whole_t);

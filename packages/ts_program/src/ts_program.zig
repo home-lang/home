@@ -3549,6 +3549,8 @@ pub const Program = struct {
                 if (moduleExportAssignmentInfoFromCompilation(self.gpa, compilation)) |info| {
                     const private_name = info.private_type_name orelse "";
                     errdefer if (private_name.len > 0) self.gpa.free(private_name);
+                    const whole_display_name = info.whole_export_display_name orelse "";
+                    errdefer if (whole_display_name.len > 0) self.gpa.free(whole_display_name);
                     const module_path = try self.gpa.dupe(u8, f.path);
                     errdefer self.gpa.free(module_path);
                     const module_name = if (private_name.len > 0)
@@ -3564,6 +3566,7 @@ pub const Program = struct {
                         .private_type_name = private_name,
                         .private_module_name = module_name,
                         .whole_export_is_any = info.target_is_any,
+                        .whole_export_display_name = whole_display_name,
                     });
                 }
             }
@@ -4926,6 +4929,7 @@ pub const Program = struct {
             gpa.free(item.name);
             if (item.private_type_name.len > 0) gpa.free(item.private_type_name);
             if (item.private_module_name.len > 0) gpa.free(item.private_module_name);
+            if (item.whole_export_display_name.len > 0) gpa.free(item.whole_export_display_name);
         }
         gpa.free(items);
     }
@@ -11444,6 +11448,7 @@ fn moduleQueryBoundValue(compilation: *const ts_driver.Compilation, node: hir_mo
 const ModuleExportAssignmentInfo = struct {
     private_type_name: ?[]u8 = null,
     target_is_any: bool = false,
+    whole_export_display_name: ?[]u8 = null,
 };
 
 fn moduleExportAssignmentInfoFromCompilation(
@@ -11466,6 +11471,8 @@ fn moduleExportAssignmentInfoFromCompilation(
     if (export_target == 0) return null;
 
     var annotation: hir_mod_ns.NodeId = hir_mod_ns.none_node_id;
+    var has_namespace_decl = false;
+    var has_value_var_decl = false;
     for (stmts) |raw| {
         const stmt = if (compilation.hir.kindOf(raw) == .export_decl)
             hir_mod_ns.exportOf(&compilation.hir, raw).decl
@@ -11473,12 +11480,23 @@ fn moduleExportAssignmentInfoFromCompilation(
             raw;
         if (stmt == hir_mod_ns.none_node_id or declarationName(&compilation.hir, stmt) != export_target) continue;
         switch (compilation.hir.kindOf(stmt)) {
-            .var_decl, .let_decl, .const_decl => annotation = hir_mod_ns.varDeclOf(&compilation.hir, stmt).type_annotation,
+            .var_decl, .let_decl, .const_decl => {
+                has_value_var_decl = true;
+                if (annotation == hir_mod_ns.none_node_id) {
+                    annotation = hir_mod_ns.varDeclOf(&compilation.hir, stmt).type_annotation;
+                }
+            },
+            .namespace_decl, .module_decl => has_namespace_decl = true,
             else => {},
         }
-        break;
     }
     var info: ModuleExportAssignmentInfo = .{};
+    if (has_namespace_decl and !has_value_var_decl) {
+        const target_text = compilation.interner.get(export_target);
+        if (target_text.len > 0) {
+            info.whole_export_display_name = std.fmt.allocPrint(gpa, "typeof {s}", .{target_text}) catch return null;
+        }
+    }
     if (annotation == hir_mod_ns.none_node_id) return info;
 
     const annotation_span = compilation.hir.spanOf(annotation);
