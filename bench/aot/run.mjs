@@ -126,6 +126,16 @@ function p95(vals) {
 }
 
 async function benchmarkCommand(label, cmd, args, runs, binaryPath = null) {
+  // Perform 1 unmeasured warmup run so freshly codesigned macOS binaries do not
+  // include one-time AMFI/Gatekeeper verification overhead in p95 latency.
+  const warmup = await measureTimedRun(cmd, args);
+  if (!warmup.ok) {
+    return {
+      label,
+      status: "failed",
+      error: warmup.stderr.slice(0, 300),
+    };
+  }
   const samples = [];
   for (let i = 0; i < runs; i++) {
     const sample = await measureTimedRun(cmd, args);

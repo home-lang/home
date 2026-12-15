@@ -102,7 +102,7 @@ fn totalChanges(s: OptStats) usize {
 
 fn optimizeFunctionRound(allocator: std.mem.Allocator, f: *ir.FunctionIr, level: OptLevel, stats: *OptStats) !void {
     try promoteAndForwardLocals(allocator, f, stats);
-    try eliminateBoxUnbox(f, stats);
+    try eliminateBoxUnbox(allocator, f, stats);
     try foldAndSimplify(f, stats);
     try simplifyCfg(allocator, f, stats);
     if (level == .O2 or level == .O3 or level == .Os or level == .Oz) {
@@ -126,6 +126,29 @@ fn replaceAllUses(f: *ir.FunctionIr, old_v: ir.ValueId, new_v: ir.ValueId) void 
     }
     for (f.call_args.items) |*arg| {
         if (arg.* == old_v) arg.* = new_v;
+    }
+}
+
+fn resolveRemap(remap: []ir.ValueId, v: ir.ValueId) ir.ValueId {
+    if (v == ir.NONE_VAL or v >= remap.len) return v;
+    var cur = v;
+    var steps: usize = 0;
+    while (cur != ir.NONE_VAL and cur < remap.len and remap[cur] != ir.NONE_VAL and steps < 64) : (steps += 1) {
+        cur = remap[cur];
+    }
+    if (cur != v) remap[v] = cur;
+    return cur;
+}
+
+fn applyValueRemap(f: *ir.FunctionIr, remap: []ir.ValueId) void {
+    for (f.insts.items) |*inst| {
+        if (inst.dead) continue;
+        if (inst.a != ir.NONE_VAL) inst.a = resolveRemap(remap, inst.a);
+        if (inst.b != ir.NONE_VAL) inst.b = resolveRemap(remap, inst.b);
+        if (inst.c != ir.NONE_VAL) inst.c = resolveRemap(remap, inst.c);
+    }
+    for (f.call_args.items) |*arg| {
+        if (arg.* != ir.NONE_VAL) arg.* = resolveRemap(remap, arg.*);
     }
 }
 
@@ -399,19 +422,32 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
 // Pass 3: Box/Unbox Elimination
 // ============================================================================
 
-fn eliminateBoxUnbox(f: *ir.FunctionIr, stats: *OptStats) !void {
+fn eliminateBoxUnbox(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
+    const n = f.insts.items.len;
+    if (n == 0) return;
+    var remap: ?[]ir.ValueId = null;
+    defer if (remap) |r| allocator.free(r);
+
     for (f.insts.items) |*inst| {
         if (inst.dead or inst.a == ir.NONE_VAL) continue;
-        const src = f.insts.items[inst.a];
+        const src_id = if (remap) |r| resolveRemap(r, inst.a) else inst.a;
+        const src = f.insts.items[src_id];
         const match = (inst.op == .unbox_i64 and src.op == .box_i64) or
             (inst.op == .unbox_f64 and src.op == .box_f64) or
             (inst.op == .unbox_bool and src.op == .box_bool);
         if (match and src.a != ir.NONE_VAL) {
-            replaceAllUses(f, inst.id, src.a);
+            if (remap == null) {
+                const buf = try allocator.alloc(ir.ValueId, n);
+                @memset(buf, ir.NONE_VAL);
+                remap = buf;
+            }
+            const target = resolveRemap(remap.?, src.a);
+            remap.?[inst.id] = target;
             inst.dead = true;
             stats.boxes_eliminated += 1;
         }
     }
+    if (remap) |r| applyValueRemap(f, r);
 }
 
 // ============================================================================
@@ -1024,6 +1060,8 @@ fn isCsePure(op: ir.Opcode) bool {
 }
 
 fn eliminateCommonSubexprs(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
+    const n = f.insts.items.len;
+    if (n == 0) return;
     const ExprKey = struct {
         op: ir.Opcode,
         a: ir.ValueId,
@@ -1032,24 +1070,37 @@ fn eliminateCommonSubexprs(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
     };
     var seen = std.AutoHashMap(ExprKey, ir.ValueId).init(allocator);
     defer seen.deinit();
+    var remap: ?[]ir.ValueId = null;
+    defer if (remap) |r| allocator.free(r);
+    var to_remove: std.ArrayListUnmanaged(ExprKey) = .empty;
+    defer to_remove.deinit(allocator);
 
     for (f.blocks.items) |blk| {
         if (blk.is_dead) continue;
         seen.clearRetainingCapacity();
+        var has_array_len = false;
         for (blk.insts.items) |iid| {
             const inst = &f.insts.items[iid];
             if (inst.dead) continue;
+            // Resolve any earlier remapped operands before keying or mutating.
+            if (remap) |r| {
+                if (inst.a != ir.NONE_VAL) inst.a = resolveRemap(r, inst.a);
+                if (inst.b != ir.NONE_VAL) inst.b = resolveRemap(r, inst.b);
+                if (inst.c != ir.NONE_VAL) inst.c = resolveRemap(r, inst.c);
+            }
             // Invalidate `array_len` CSE entries when an array may be resized/mutated.
             if (inst.op == .packed_array_push or inst.op == .array_push or inst.op == .set_packed_elem or
                 inst.op == .call_static or inst.op == .call_closure or inst.op == .call_rt)
             {
-                var it = seen.iterator();
-                var to_remove: std.ArrayListUnmanaged(ExprKey) = .empty;
-                defer to_remove.deinit(allocator);
-                while (it.next()) |e| {
-                    if (e.key_ptr.op == .array_len) try to_remove.append(allocator, e.key_ptr.*);
+                if (has_array_len) {
+                    to_remove.clearRetainingCapacity();
+                    var it = seen.iterator();
+                    while (it.next()) |e| {
+                        if (e.key_ptr.op == .array_len) try to_remove.append(allocator, e.key_ptr.*);
+                    }
+                    for (to_remove.items) |rk| _ = seen.remove(rk);
+                    has_array_len = false;
                 }
-                for (to_remove.items) |rk| _ = seen.remove(rk);
                 continue;
             }
             if (!isCsePure(inst.op) and inst.op != .array_len and inst.op != .str_len) continue;
@@ -1065,14 +1116,21 @@ fn eliminateCommonSubexprs(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
             }
             const key = ExprKey{ .op = inst.op, .a = a, .b = b, .c = inst.c };
             if (seen.get(key)) |existing| {
-                replaceAllUses(f, iid, existing);
+                if (remap == null) {
+                    const buf = try allocator.alloc(ir.ValueId, n);
+                    @memset(buf, ir.NONE_VAL);
+                    remap = buf;
+                }
+                remap.?[iid] = existing;
                 inst.dead = true;
                 stats.cse_eliminated += 1;
             } else {
                 try seen.put(key, iid);
+                if (inst.op == .array_len) has_array_len = true;
             }
         }
     }
+    if (remap) |r| applyValueRemap(f, r);
 }
 
 // ============================================================================
@@ -1729,24 +1787,52 @@ fn deadCodeElimination(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *
     if (n == 0) return;
     const uses = try allocator.alloc(u32, n);
     defer allocator.free(uses);
+    @memset(uses, 0);
 
-    var changed = true;
-    while (changed) {
-        changed = false;
-        @memset(uses, 0);
-        for (f.insts.items) |inst| {
-            if (inst.dead) continue;
-            if (inst.a != ir.NONE_VAL) uses[inst.a] += 1;
-            if (inst.b != ir.NONE_VAL) uses[inst.b] += 1;
-            if (inst.c != ir.NONE_VAL) uses[inst.c] += 1;
-            for (f.argSlice(inst)) |arg| uses[arg] += 1;
+    for (f.insts.items) |inst| {
+        if (inst.dead) continue;
+        if (inst.a != ir.NONE_VAL) uses[inst.a] += 1;
+        if (inst.b != ir.NONE_VAL) uses[inst.b] += 1;
+        if (inst.c != ir.NONE_VAL) uses[inst.c] += 1;
+        for (f.argSlice(inst)) |arg| uses[arg] += 1;
+    }
+
+    // O(I) worklist DCE: pop zero-use pure instructions and decrement operand uses.
+    var worklist: std.ArrayListUnmanaged(ir.ValueId) = .empty;
+    defer worklist.deinit(allocator);
+    for (f.insts.items) |inst| {
+        if (inst.dead or inst.op == .param or inst.op.hasSideEffects()) continue;
+        if (uses[inst.id] == 0) try worklist.append(allocator, inst.id);
+    }
+
+    while (worklist.pop()) |id| {
+        const inst = &f.insts.items[id];
+        if (inst.dead or inst.op == .param or inst.op.hasSideEffects()) continue;
+        if (uses[id] != 0) continue;
+        inst.dead = true;
+        stats.dead_insts_removed += 1;
+
+        const ops = [_]ir.ValueId{ inst.a, inst.b, inst.c };
+        for (ops) |op_id| {
+            if (op_id != ir.NONE_VAL and uses[op_id] > 0) {
+                uses[op_id] -= 1;
+                if (uses[op_id] == 0) {
+                    const dep = f.insts.items[op_id];
+                    if (!dep.dead and dep.op != .param and !dep.op.hasSideEffects()) {
+                        try worklist.append(allocator, op_id);
+                    }
+                }
+            }
         }
-        for (f.insts.items) |*inst| {
-            if (inst.dead or inst.op == .param or inst.op.hasSideEffects()) continue;
-            if (uses[inst.id] == 0) {
-                inst.dead = true;
-                stats.dead_insts_removed += 1;
-                changed = true;
+        for (f.argSlice(inst.*)) |arg_id| {
+            if (arg_id != ir.NONE_VAL and uses[arg_id] > 0) {
+                uses[arg_id] -= 1;
+                if (uses[arg_id] == 0) {
+                    const dep = f.insts.items[arg_id];
+                    if (!dep.dead and dep.op != .param and !dep.op.hasSideEffects()) {
+                        try worklist.append(allocator, arg_id);
+                    }
+                }
             }
         }
     }

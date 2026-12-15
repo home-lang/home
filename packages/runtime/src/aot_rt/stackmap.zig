@@ -106,6 +106,9 @@ pub const AotHeap = struct {
     aux_allocs: std.ArrayListUnmanaged([]u8) = .empty,
     /// Auxiliary 8-byte-aligned `[]Value` backing stores (arrays, closure envs).
     aux_value_allocs: std.ArrayListUnmanaged([]Value) = .empty,
+    /// True once any object in this heap may have allocated a dynamic OverflowMap.
+    /// Allows `collect()` and `deinit()` to skip scanning all objects when false.
+    has_overflow_maps: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, nursery_bytes: usize) !AotHeap {
         const cap = std.mem.alignForward(usize, @max(nursery_bytes, 64 * 1024), 4096);
@@ -131,6 +134,7 @@ pub const AotHeap = struct {
     }
 
     fn destroyOverflowMapsInFromSpace(self: *AotHeap) void {
+        if (!self.has_overflow_maps) return;
         var off: usize = 0;
         while (off + @sizeOf(GcHeader) <= self.bump) {
             const hdr: *const GcHeader = @ptrCast(@alignCast(self.from_space.ptr + off));
@@ -160,7 +164,7 @@ pub const AotHeap = struct {
         self.top_frame = frame.parent;
     }
 
-    pub fn allocRaw(self: *AotHeap, size_bytes: usize) ![]align(8) u8 {
+    pub fn allocRawUninit(self: *AotHeap, size_bytes: usize) ![]align(8) u8 {
         const aligned = std.mem.alignForward(usize, @max(size_bytes, @sizeOf(GcHeader)), 8);
         if (self.bump + aligned > self.from_space.len) {
             self.collect();
@@ -169,27 +173,52 @@ pub const AotHeap = struct {
             }
         }
         const slice = self.from_space[self.bump .. self.bump + aligned];
-        @memset(slice, 0);
         self.bump += aligned;
         return @alignCast(slice);
     }
 
+    pub fn allocRaw(self: *AotHeap, size_bytes: usize) ![]align(8) u8 {
+        const slice = try self.allocRawUninit(size_bytes);
+        @memset(slice, 0);
+        return slice;
+    }
+
     pub fn allocAotObject(self: *AotHeap, shape: *const CompiledShape) !*AotObjectHeader {
         const sz = shape.instanceByteSize();
-        const mem = try self.allocRaw(sz);
+        const mem = try self.allocRawUninit(sz);
         const obj: *AotObjectHeader = @ptrCast(mem.ptr);
         obj.* = .{
             .gc = GcHeader.init(.aot_object, sz, false),
             .shape = shape,
             .prop_count = shape.slot_count,
         };
+        if (sz > AotObjectHeader.SLOTS_OFFSET) {
+            @memset(mem[AotObjectHeader.SLOTS_OFFSET..sz], 0);
+        }
         return obj;
     }
 
     pub fn allocString(self: *AotHeap, bytes: []const u8) !*StrCell {
         const copy = try self.allocator.dupe(u8, bytes);
         try self.aux_allocs.append(self.allocator, copy);
-        const mem = try self.allocRaw(@sizeOf(StrCell));
+        const mem = try self.allocRawUninit(@sizeOf(StrCell));
+        const cell: *StrCell = @ptrCast(mem.ptr);
+        cell.* = .{
+            .gc = GcHeader.init(.string, @sizeOf(StrCell), false),
+            .ptr = copy.ptr,
+            .len = @intCast(copy.len),
+            .hash = nb.fnv1a32(copy),
+        };
+        return cell;
+    }
+
+    pub fn allocStringConcat(self: *AotHeap, a: []const u8, b: []const u8) !*StrCell {
+        const total = a.len + b.len;
+        const copy = try self.allocator.alloc(u8, total);
+        @memcpy(copy[0..a.len], a);
+        @memcpy(copy[a.len..total], b);
+        try self.aux_allocs.append(self.allocator, copy);
+        const mem = try self.allocRawUninit(@sizeOf(StrCell));
         const cell: *StrCell = @ptrCast(mem.ptr);
         cell.* = .{
             .gc = GcHeader.init(.string, @sizeOf(StrCell), false),
@@ -201,7 +230,7 @@ pub const AotHeap = struct {
     }
 
     pub fn allocBoxCell(self: *AotHeap, initial: Value) !*BoxCell {
-        const mem = try self.allocRaw(@sizeOf(BoxCell));
+        const mem = try self.allocRawUninit(@sizeOf(BoxCell));
         const cell: *BoxCell = @ptrCast(mem.ptr);
         cell.* = .{
             .gc = GcHeader.init(.cell, @sizeOf(BoxCell), false),

@@ -295,7 +295,50 @@ pub const ModuleGraph = struct {
     }
 
     /// Mark exported symbols referenced by other reachable modules; count dead exports pruned.
+    /// Runs in O(sum of module source lengths) via a single-pass identifier occurrence index
+    /// rather than O(M^2 * E * L) substring scans.
     fn treeShakeExports(self: *ModuleGraph) void {
+        if (self.modules.items.len <= 1) {
+            for (self.modules.items) |*m| {
+                for (m.exports.items) |*e| e.is_reachable = m.is_entry;
+            }
+            self.dead_exports_pruned = 0;
+            return;
+        }
+        const MULTI_MODULE: u32 = std.math.maxInt(u32);
+        var ident_owner = std.StringHashMapUnmanaged(u32){};
+        defer ident_owner.deinit(self.allocator);
+
+        var indexed = true;
+        for (self.modules.items) |m| {
+            const src = m.source;
+            var i: usize = 0;
+            while (i < src.len) {
+                const c = src[i];
+                if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$') {
+                    const start = i;
+                    i += 1;
+                    while (i < src.len) : (i += 1) {
+                        const ch = src[i];
+                        if (!((ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_' or ch == '$')) break;
+                    }
+                    const tok = src[start..i];
+                    const gop = ident_owner.getOrPut(self.allocator, tok) catch {
+                        indexed = false;
+                        break;
+                    };
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = m.id;
+                    } else if (gop.value_ptr.* != m.id) {
+                        gop.value_ptr.* = MULTI_MODULE;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if (!indexed) break;
+        }
+
         var pruned: usize = 0;
         for (self.modules.items) |*m| {
             if (m.is_entry) {
@@ -303,13 +346,18 @@ pub const ModuleGraph = struct {
                 continue;
             }
             for (m.exports.items) |*e| {
-                // Check if any other module references `e.name`.
                 var used = false;
-                for (self.modules.items) |other| {
-                    if (other.id == m.id) continue;
-                    if (std.mem.indexOf(u8, other.source, e.name) != null) {
-                        used = true;
-                        break;
+                if (indexed) {
+                    if (ident_owner.get(e.name)) |owner| {
+                        used = (owner == MULTI_MODULE or owner != m.id);
+                    }
+                } else {
+                    for (self.modules.items) |other| {
+                        if (other.id == m.id) continue;
+                        if (std.mem.indexOf(u8, other.source, e.name) != null) {
+                            used = true;
+                            break;
+                        }
                     }
                 }
                 e.is_reachable = used;

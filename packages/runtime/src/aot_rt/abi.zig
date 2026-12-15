@@ -174,24 +174,58 @@ pub export fn __home_rt_set_prop_ic(
     const v = Value.fromBits(obj_bits);
     if (v.tag() != .object) return val_bits;
     const obj = v.asPtr(AotObjectHeader);
-    const key = key_ptr[0..key_len];
-    _ = obj.setProperty(rt.allocator, key, Value.fromBits(val_bits)) catch false;
+    if ((obj.flags & cs.ObjectFlags.frozen) != 0 or obj.shape.isFrozen()) return val_bits;
+
+    // Monomorphic IC fast path: O(1) inline slot write without key hash/search.
     if (ic) |slot| {
-        if (obj.shape.findField(key)) |f| {
+        if (slot.cached_shape == obj.shape and obj.overflow == null) {
+            const val = Value.fromBits(val_bits);
+            const raw: u64 = switch (slot.kind) {
+                .nanbox, .aot_obj => val_bits,
+                .i32_val => @as(u32, @bitCast(@as(i32, @intFromFloat(val.toNumber())))),
+                .i64_val => @bitCast(@as(i64, @intFromFloat(val.toNumber()))),
+                .f64_val => @bitCast(val.toNumber()),
+                .bool_val => @intFromBool(val.toBoolean()),
+            };
+            obj.writeRawSlot(slot.slot_index, raw);
+            return val_bits;
+        }
+    }
+
+    const key = key_ptr[0..key_len];
+    const val = Value.fromBits(val_bits);
+    if (obj.shape.findField(key)) |f| {
+        if (ic) |slot| {
             slot.cached_shape = obj.shape;
             slot.slot_index = f.slot_index;
             slot.kind = f.kind;
         }
+        if (obj.overflow) |ov| {
+            if (f.slot_index < 64) {
+                ov.deleted_inline_mask &= ~(@as(u64, 1) << @intCast(f.slot_index));
+            }
+        }
+        const raw: u64 = switch (f.kind) {
+            .nanbox, .aot_obj => val_bits,
+            .i32_val => @as(u32, @bitCast(@as(i32, @intFromFloat(val.toNumber())))),
+            .i64_val => @bitCast(@as(i64, @intFromFloat(val.toNumber()))),
+            .f64_val => @bitCast(val.toNumber()),
+            .bool_val => @intFromBool(val.toBoolean()),
+        };
+        obj.writeRawSlot(f.slot_index, raw);
+        return val_bits;
     }
+
+    _ = obj.setProperty(rt.allocator, key, val) catch false;
+    if (obj.overflow != null) rt.heap.has_overflow_maps = true;
     return val_bits;
 }
 
 pub export fn __home_rt_alloc_array(rt: *AotRuntime, initial_cap: u32) callconv(.c) u64 {
     const cap = @max(initial_cap, 4);
-    const mem = rt.heap.allocRaw(@sizeOf(sm.ArrayCell)) catch return Value.undefinedVal().bits();
+    const mem = rt.heap.allocRawUninit(@sizeOf(sm.ArrayCell)) catch return Value.undefinedVal().bits();
     const arr: *sm.ArrayCell = @ptrCast(mem.ptr);
     const backing = rt.allocator.alloc(Value, cap) catch return Value.undefinedVal().bits();
-    @memset(backing, Value.undefinedVal());
     rt.heap.aux_value_allocs.append(rt.allocator, backing) catch {};
     arr.* = .{
         .gc = nb.GcHeader.init(.array, @sizeOf(sm.ArrayCell), false),
@@ -277,13 +311,22 @@ pub export fn __home_rt_str_new(rt: *AotRuntime, ptr: [*]const u8, len: u32) cal
 }
 
 pub export fn __home_rt_str_concat(rt: *AotRuntime, a_bits: u64, b_bits: u64) callconv(.c) u64 {
-    const a_txt = formatValueAlloc(rt.allocator, Value.fromBits(a_bits)) catch return Value.undefinedVal().bits();
+    const av = Value.fromBits(a_bits);
+    const bv = Value.fromBits(b_bits);
+    // Fast path: both operands are already strings -> single allocation, zero formatValueAlloc.
+    if (av.tag() == .string and bv.tag() == .string) {
+        const sa = av.asPtr(StrCell);
+        const sb = bv.asPtr(StrCell);
+        if (sa.len == 0) return b_bits;
+        if (sb.len == 0) return a_bits;
+        const s = rt.heap.allocStringConcat(sa.ptr[0..sa.len], sb.ptr[0..sb.len]) catch return Value.undefinedVal().bits();
+        return Value.fromStringPtr(s).bits();
+    }
+    const a_txt = formatValueAlloc(rt.allocator, av) catch return Value.undefinedVal().bits();
     defer rt.allocator.free(a_txt);
-    const b_txt = formatValueAlloc(rt.allocator, Value.fromBits(b_bits)) catch return Value.undefinedVal().bits();
+    const b_txt = formatValueAlloc(rt.allocator, bv) catch return Value.undefinedVal().bits();
     defer rt.allocator.free(b_txt);
-    const joined = std.mem.concat(rt.allocator, u8, &.{ a_txt, b_txt }) catch return Value.undefinedVal().bits();
-    defer rt.allocator.free(joined);
-    const s = rt.heap.allocString(joined) catch return Value.undefinedVal().bits();
+    const s = rt.heap.allocStringConcat(a_txt, b_txt) catch return Value.undefinedVal().bits();
     return Value.fromStringPtr(s).bits();
 }
 
@@ -300,11 +343,17 @@ pub export fn __home_rt_add(rt: *AotRuntime, a_bits: u64, b_bits: u64) callconv(
 }
 
 pub export fn __home_rt_sub(a_bits: u64, b_bits: u64) callconv(.c) u64 {
-    return Value.fromNumber(Value.fromBits(a_bits).toNumber() - Value.fromBits(b_bits).toNumber()).bits();
+    const a = Value.fromBits(a_bits);
+    const b = Value.fromBits(b_bits);
+    if (a.isNumber() and b.isNumber()) return Value.fromNumber(a.asNumber() - b.asNumber()).bits();
+    return Value.fromNumber(a.toNumber() - b.toNumber()).bits();
 }
 
 pub export fn __home_rt_mul(a_bits: u64, b_bits: u64) callconv(.c) u64 {
-    return Value.fromNumber(Value.fromBits(a_bits).toNumber() * Value.fromBits(b_bits).toNumber()).bits();
+    const a = Value.fromBits(a_bits);
+    const b = Value.fromBits(b_bits);
+    if (a.isNumber() and b.isNumber()) return Value.fromNumber(a.asNumber() * b.asNumber()).bits();
+    return Value.fromNumber(a.toNumber() * b.toNumber()).bits();
 }
 
 pub export fn __home_rt_div(a_bits: u64, b_bits: u64) callconv(.c) u64 {
