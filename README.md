@@ -114,12 +114,12 @@ Across all 20 workloads, Home is faster than native `tsc` 7.1.1-rc on **16 of 20
 
 | Variant | Cold start (p50) | Memory footprint | Binary size |
 |---|---:|---:|---:|
-| **`home compile --aot --trim`** | **5.8 ms** | **3.7 MiB** | **34 KB** |
-| `bun run` | 14.8 ms | 11.1 MiB | — |
-| `node` | 64.6 ms | 41.6 MiB | — |
-| `home build --compile --bytecode` (legacy) | 261.5 ms | 106.1 MiB | 46.9 MiB |
+| **`home compile --aot --trim`** | **5.7 ms** | **3.7 MiB** | **34 KB** |
+| `bun run` | 15.7 ms | 10.9 MiB | — |
+| `node` | 65.5 ms | 41.7 MiB | — |
+| `home build --compile --bytecode` (legacy) | 121.6 ms | 99.4 MiB | 32.9 MiB |
 
-Compared to legacy bytecode bundles, AOT cuts cold start by 45×, memory footprint by 96.5%, and binary size by 99.9%. Compute kernel and HTTP server suites are tracked separately in [`bench/compute`](bench/compute/README.md) and [`bench/server`](bench/server/README.md).
+Compared to legacy bytecode bundles, AOT cuts cold start by 21× (p95 **6.4 ms** vs 123.7 ms), memory footprint by 96.3%, and binary size by 99.9%. Compiled HTTP server (`36.6 ms` cold start, `3,666 req/s`) and compute kernel suites are tracked separately in [`bench/server`](bench/server/README.md) and [`bench/compute`](bench/compute/README.md).
 
 ## Features
 

@@ -38,23 +38,23 @@ bun run bench:compute -- --runtimes home,bun,node,c,rust --kernels nbody,mandelb
 
 ## Sample Baseline (`--quick --rounds 3 --warmup 1`)
 
-Measured on **Apple M3 Pro (11 cores)**, `darwin 27.2.0 (arm64)`, 2026-12-14:
+Measured on **Apple M3 Pro (11 cores)**, `darwin 27.2.0 (arm64)`, 2026-12-15:
 
-- `home`: `home-tool 1.2.0` (`zig-js` interpreter build)
+- `home`: `1.4.0` (`zig-js` runtime build)
 - `bun`: `1.4.4`
 - `node`: `v26.13.1`
 - `c`: `clang 21.1.8 (-O3 -ffp-contract=off)`
 - `rust`: `rustc 1.98.1 (-C opt-level=3)`
 
-| Kernel | Scale | Home (`home-tool`) | Bun | Node.js | C (`-O3`) | Rust (`-O`) | Home vs C |
+| Kernel | Scale | Home (`home`) | Bun | Node.js | C (`-O3`) | Rust (`-O`) | Home vs C |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `nbody` | `5000` | 216.74 ± 51.88 ms (53.4 MB) | 29.71 ± 27.99 ms (14.5 MB) | 83.86 ± 20.36 ms (57.3 MB) | 11.65 ± 4.27 ms (1.7 MB) | 9.80 ± 0.73 ms (1.9 MB) | 18.60x |
-| `fannkuch-redux` | `7` | 111.75 ± 2.58 ms (53.7 MB) | 17.16 ± 2.33 ms (15.0 MB) | 54.78 ± 12.29 ms (54.2 MB) | 5.19 ± 0.64 ms (1.7 MB) | 6.06 ± 0.17 ms (1.9 MB) | 21.53x |
-| `binary-trees` | `10` | 178.07 ± 5.85 ms (65.3 MB) | 16.09 ± 1.48 ms (22.2 MB) | 47.10 ± 5.95 ms (58.0 MB) | 6.44 ± 0.24 ms (1.8 MB) | 6.99 ± 0.22 ms (2.0 MB) | 27.65x |
-| `spectral-norm` | `100` | 240.43 ± 42.82 ms (53.0 MB) | 17.68 ± 2.16 ms (17.3 MB) | 45.52 ± 2.46 ms (59.1 MB) | 4.80 ± 0.26 ms (1.7 MB) | 4.77 ± 2.14 ms (1.9 MB) | 50.09x |
-| `mandelbrot` | `200` | 234.35 ± 91.57 ms (53.3 MB) | 22.78 ± 10.05 ms (18.6 MB) | 70.63 ± 15.47 ms (58.2 MB) | 7.20 ± 0.43 ms (1.7 MB) | 6.95 ± 1.38 ms (1.9 MB) | 32.55x |
-| `json-roundtrip` | `20` | 111.19 ± 6.49 ms (58.2 MB) | 20.25 ± 3.05 ms (13.5 MB) | 61.79 ± 2.74 ms (54.2 MB) | — | — | — |
-| `regex-redux` | `20000` | 123.17 ± 15.14 ms (56.4 MB) | 23.22 ± 1.52 ms (15.9 MB) | 55.39 ± 3.11 ms (54.7 MB) | — | — | — |
-| `http-throughput` | `200` | `FAIL (node:http unresolved)` | 93.40 ± 22.11 ms (38.2 MB) | 129.76 ± 27.97 ms (70.2 MB) | — | — | — |
+| `nbody` | `5000` | 64.56 ± 9.21 ms (52.1 MB) | 13.68 ± 0.91 ms (14.4 MB) | 40.54 ± 2.03 ms (58.6 MB) | 3.97 ± 0.18 ms (1.7 MB) | 3.48 ± 0.28 ms (1.9 MB) | 16.26x |
+| `fannkuch-redux` | `7` | 44.65 ± 12.78 ms (52.2 MB) | 13.01 ± 1.05 ms (15.0 MB) | 38.75 ± 1.81 ms (57.1 MB) | 4.35 ± 0.25 ms (1.7 MB) | 3.69 ± 0.40 ms (1.8 MB) | 10.26x |
+| `binary-trees` | `10` | 63.92 ± 6.59 ms (64.3 MB) | 13.77 ± 1.14 ms (21.8 MB) | 40.62 ± 1.00 ms (58.0 MB) | 5.63 ± 0.35 ms (1.8 MB) | 5.51 ± 0.09 ms (2.0 MB) | 11.35x |
+| `spectral-norm` | `100` | 97.15 ± 7.38 ms (52.2 MB) | 14.33 ± 1.97 ms (17.4 MB) | 41.54 ± 1.25 ms (59.0 MB) | 4.14 ± 0.20 ms (1.7 MB) | 3.85 ± 0.21 ms (1.9 MB) | 23.47x |
+| `mandelbrot` | `200` | 150.51 ± 5.21 ms (52.2 MB) | 16.47 ± 0.51 ms (18.5 MB) | 41.19 ± 0.44 ms (58.3 MB) | 5.57 ± 0.31 ms (1.7 MB) | 5.59 ± 0.22 ms (1.8 MB) | 27.02x |
+| `json-roundtrip` | `20` | **34.23 ± 0.10 ms** (57.4 MB) | 13.92 ± 0.50 ms (13.5 MB) | 40.79 ± 0.39 ms (54.3 MB) | — | — | — |
+| `regex-redux` | `20000` | **35.36 ± 0.36 ms** (55.0 MB) | 13.28 ± 0.08 ms (15.8 MB) | 39.57 ± 0.54 ms (54.7 MB) | — | — | — |
+| `http-throughput` | `200` | `FAIL (node:http unresolved in home run profile)` | 40.13 ± 1.35 ms (37.8 MB) | 71.91 ± 0.54 ms (70.1 MB) | — | — | — |
 
 As JSC JIT, sound-mode emit (`#819`), and AOT TypeScript (`#800`, `#815`) lanes land, re-running `bun run bench:compute` directly measures the progression toward C/Rust throughput on the same hardware.
