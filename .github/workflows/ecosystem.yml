@@ -1,0 +1,32 @@
+name: Ecosystem
+
+# Run full downstream ecosystem compatibility CI on every version release tag
+# (matching release.yml) and on manual dispatch. Never cancel older runs.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      reference:
+        description: Also run declared scripts on reference Bun
+        default: true
+        type: boolean
+      repositories:
+        description: Optional comma-separated public repos for a focused run
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ecosystem:
+    if: ${{ github.event_name != 'push' || (!github.event.deleted && !endsWith(github.ref_name, '.x')) }}
+    uses: home-lang/home-ecosystem/.github/workflows/ecosystem.yml@66b07b62dcd02e6ebfe9926e3eb55bd02821a768
+    with:
+      home_sha: ${{ github.sha }}
+      suite_ref: 66b07b62dcd02e6ebfe9926e3eb55bd02821a768
+      release_tag: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+      reference: ${{ github.event_name != 'workflow_dispatch' || inputs.reference }}
+      repositories: ${{ github.event_name == 'workflow_dispatch' && inputs.repositories || '' }}
