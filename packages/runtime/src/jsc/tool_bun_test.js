@@ -551,14 +551,72 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
   }
 
-  async function runAllTests() {
-    const stats = { pass: 0, fail: 0, skip: 0, todo: 0, failures: [] };
+  function escapeXml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+
+  function formatJunitXml(filePath, stats) {
+    const total = stats.pass + stats.fail + stats.skip + stats.todo;
+    const totalTimeSec = ((stats.durationMs || 0) / 1000).toFixed(4);
+    let xml = '<?xml version="1.0" encoding="UTF-8"?>\n';
+    xml += `<testsuites name="home test" tests="${total}" failures="${stats.fail}" skipped="${stats.skip + stats.todo}" time="${totalTimeSec}">\n`;
+    xml += `  <testsuite name="${escapeXml(filePath)}" file="${escapeXml(filePath)}" tests="${total}" failures="${stats.fail}" skipped="${stats.skip + stats.todo}" time="${totalTimeSec}">\n`;
+    for (const c of stats.cases) {
+      const tSec = ((c.durationMs || 0) / 1000).toFixed(4);
+      xml += `    <testcase classname="${escapeXml(c.classname)}" name="${escapeXml(c.name)}" time="${tSec}"`;
+      if (c.status === 'pass') {
+        xml += ' />\n';
+      } else if (c.status === 'skip' || c.status === 'todo') {
+        xml += `>\n      <skipped message="${escapeXml(c.status)}" />\n    </testcase>\n`;
+      } else {
+        xml += `>\n      <failure message="${escapeXml(c.error || 'Assertion failed')}">${escapeXml(c.error || '')}</failure>\n    </testcase>\n`;
+      }
+    }
+    xml += '  </testsuite>\n</testsuites>\n';
+    return xml;
+  }
+
+  async function runAllTests(runOpts) {
+    const opts = Object.assign({}, globalThis.__home_tool_test_options || {}, runOpts || {});
+    const nameRegex = opts.testNamePattern ? new RegExp(opts.testNamePattern) : null;
+    const bailLimit = opts.bail === true ? 1 : (typeof opts.bail === 'number' && opts.bail > 0 ? opts.bail : 0);
+    const timeoutMs = typeof opts.timeout === 'number' && opts.timeout > 0 ? opts.timeout : 0;
+    const rerunEach = typeof opts.rerunEach === 'number' && opts.rerunEach > 1 ? Math.floor(opts.rerunEach) : 1;
+    const runTodo = Boolean(opts.todo);
+
+    const runStart = Date.now();
+    const stats = { pass: 0, fail: 0, skip: 0, todo: 0, filtered: 0, bailed: false, durationMs: 0, failures: [], cases: [] };
 
     function suiteHasOnly(s) {
       return s.only || s.tests.some(t => t.only) || s.suites.some(suiteHasOnly);
     }
 
+    async function invokeWithTimeout(fn) {
+      if (timeoutMs <= 0) return invokeHookOrTest(fn);
+      let timer;
+      try {
+        return await Promise.race([
+          invokeHookOrTest(fn),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const err = new Error(`Test timed out after ${timeoutMs}ms`);
+              err.code = 'ERR_TEST_TIMEOUT';
+              reject(err);
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+
     async function runSuite(suite, prefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip) {
+      if (stats.bailed) return;
       const fullPrefix = suite.name ? (prefix ? `${prefix} > ${suite.name}` : suite.name) : prefix;
       const effectiveSkip = parentSkip || suite.skip;
       const effectiveOnly = parentOnly || suite.only;
@@ -573,45 +631,67 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
       try {
         for (const t of suite.tests) {
+          if (stats.bailed) break;
           const label = fullPrefix ? `${fullPrefix} > ${t.name}` : t.name;
-          if (t.todo) { stats.todo++; continue; }
-          if (effectiveSkip || t.skip || (hasOnly && !effectiveOnly && !t.only)) { stats.skip++; continue; }
-          try {
-            for (const h of myBeforeEach) await invokeHookOrTest(h);
-            assertionCount = 0;
-            expectedAssertionCount = null;
-            requireAtLeastOneAssertion = false;
-            pendingExpectations = [];
+          if (nameRegex && !nameRegex.test(label)) {
+            stats.filtered++;
+            continue;
+          }
+          if (t.todo && !runTodo) {
+            stats.todo++;
+            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'todo', durationMs: 0 });
+            continue;
+          }
+          if (effectiveSkip || t.skip || (hasOnly && !effectiveOnly && !t.only)) {
+            stats.skip++;
+            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'skip', durationMs: 0 });
+            continue;
+          }
+          for (let runIdx = 0; runIdx < rerunEach; runIdx++) {
+            if (stats.bailed) break;
+            const caseStart = Date.now();
             try {
-              await invokeHookOrTest(t.fn);
-              if (pendingExpectations.length > 0) {
-                const pending = pendingExpectations.splice(0);
-                await Promise.all(pending);
+              for (const h of myBeforeEach) await invokeHookOrTest(h);
+              assertionCount = 0;
+              expectedAssertionCount = null;
+              requireAtLeastOneAssertion = false;
+              pendingExpectations = [];
+              try {
+                if (typeof t.fn === 'function') await invokeWithTimeout(t.fn);
+                if (pendingExpectations.length > 0) {
+                  const pending = pendingExpectations.splice(0);
+                  await Promise.all(pending);
+                }
+                if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
+                  throw new Error(`Expected ${expectedAssertionCount} assertions, got ${assertionCount}`);
+                }
+                if (requireAtLeastOneAssertion && assertionCount === 0) {
+                  throw new Error('Expected at least one assertion to be called');
+                }
+                if (t.failing) throw new Error('Expected failing test to fail, but it passed');
+              } finally {
+                for (const h of myAfterEach) await invokeHookOrTest(h);
               }
-              if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
-                throw new Error(`Expected ${expectedAssertionCount} assertions, got ${assertionCount}`);
-              }
-              if (requireAtLeastOneAssertion && assertionCount === 0) {
-                throw new Error('Expected at least one assertion to be called');
-              }
-              if (t.failing) throw new Error('Expected failing test to fail, but it passed');
-            } finally {
-              for (const h of myAfterEach) await invokeHookOrTest(h);
-            }
-            stats.pass++;
-          } catch (err) {
-            if (t.failing) {
               stats.pass++;
-            } else {
-              stats.fail++;
-              const msg = err && err.stack ? err.stack : String(err);
-              stats.failures.push({ label, error: msg });
+              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
+            } catch (err) {
+              if (t.failing) {
+                stats.pass++;
+                stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
+              } else {
+                stats.fail++;
+                const msg = err && err.stack ? err.stack : String(err);
+                stats.failures.push({ label, error: msg });
+                stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: Date.now() - caseStart, error: msg });
+                if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
               console.error(`FAIL ${label}\n  ${msg}`);
+              }
             }
           }
         }
 
         for (const child of suite.suites) {
+          if (stats.bailed) break;
           await runSuite(child, fullPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip);
         }
       } finally {
@@ -622,6 +702,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
 
     await runSuite(rootSuite, '', [], [], false, false);
+    stats.durationMs = Date.now() - runStart;
+    stats.formatJunitXml = (filePath) => formatJunitXml(filePath, stats);
     return stats;
   }
 

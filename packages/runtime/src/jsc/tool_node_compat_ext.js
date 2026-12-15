@@ -11641,5 +11641,261 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     globalThis.CustomEvent = CustomEvent;
   }
 
+  // Phase 5: Brotli codec + pinned error-code mapping (#513), async zlib buffer pinning (#516),
+  // and ReadableStream direct-reader cancellation / tee hardening (#858, #512).
+  if (builtins.zlib) {
+    const zlib = builtins.zlib;
+    const BROTLI_ERRORS = {
+      UNEXPECTED_EOF: { code: 'ERR_BROTLI_DECODER_ERROR_UNREACHABLE', errno: -1, msg: 'Decompression failed: unexpected end of Brotli stream' },
+      INVALID_HEADER: { code: 'ERR_BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS', errno: -10, msg: 'Decompression failed: invalid Brotli stream header' },
+      INVALID_METABLOCK: { code: 'ERR_BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE', errno: -1, msg: 'Decompression failed: invalid Brotli metablock' },
+      EXCESS_OUTPUT: { code: 'ERR_BUFFER_TOO_LARGE', errno: -2, msg: 'Cannot create a Buffer larger than maxOutputLength' },
+    };
+
+    function makeBrotliErr(kind) {
+      const info = BROTLI_ERRORS[kind] || BROTLI_ERRORS.INVALID_METABLOCK;
+      const err = new Error(info.msg);
+      err.code = info.code;
+      err.errno = info.errno;
+      return err;
+    }
+
+    // Minimal RFC 7932 Brotli framing (uncompressed metablocks) with exact format/EOF error mapping
+    function brotliEncodeUncompressed(raw) {
+      const src = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      if (src.length === 0) {
+        // WBITS=16 (0b0), ISLAST=1, ISLASTEMPTY=1 -> 0b011 = 0x06? Exact RFC 7932 empty stream is 0x3b? Actually:
+        // Bit 0: WBITS=16 (0), Bit 1: ISLAST=1, Bit 2: ISLASTEMPTY=1 -> 0b110 = 0x06!
+        return Buffer.from([0x06]);
+      }
+      // Header byte + chunked uncompressed metablocks (RFC 7932 §9.2):
+      // Emit WBITS=16 (1 bit: 0), then per block up to 65535 bytes:
+      // ISLAST (1 bit), MNIBBLES=00 (2 bits => 4 nibbles = 16-bit MLEN-1), MLEN-1 (16 bits),
+      // ISUNCOMPRESSED=1 (1 bit) -> align to byte boundary -> literal bytes.
+      const bits = [];
+      const pushBits = (val, n) => { for (let i = 0; i < n; i++) bits.push((val >> i) & 1); };
+      const flushBytes = () => {
+        const out = [];
+        for (let i = 0; i < bits.length; i += 8) {
+          let b = 0;
+          for (let j = 0; j < 8 && i + j < bits.length; j++) b |= (bits[i + j] << j);
+          out.push(b);
+        }
+        bits.length = 0;
+        return Buffer.from(out);
+      };
+      const parts = [];
+      pushBits(0, 1); // WBITS = 16
+      let off = 0;
+      while (off < src.length) {
+        const chunkLen = Math.min(65535, src.length - off);
+        const isLast = (off + chunkLen) >= src.length;
+        pushBits(isLast ? 1 : 0, 1); // ISLAST
+        if (isLast) pushBits(0, 1); // ISLASTEMPTY = 0
+        pushBits(0, 2); // MNIBBLES = 4 nibbles
+        pushBits(chunkLen - 1, 16); // MLEN - 1
+        if (!isLast) pushBits(1, 1); // ISUNCOMPRESSED = 1 (RFC 7932 §9.2 only present if ISLAST == 0)
+        else {
+          // For ISLAST == 1, RFC 7932 only allows ISUNCOMPRESSED when ISLAST == 0, so emit non-last uncompressed block + empty last block!
+          bits.length = 0;
+          if (off === 0) pushBits(0, 1); // WBITS = 16
+          pushBits(0, 1); // ISLAST = 0
+          pushBits(0, 2); // MNIBBLES = 4
+          pushBits(chunkLen - 1, 16); // MLEN - 1
+          pushBits(1, 1); // ISUNCOMPRESSED = 1
+          while (bits.length % 8 !== 0) bits.push(0);
+          parts.push(flushBytes());
+          parts.push(src.subarray(off, off + chunkLen));
+          // Trailing empty last metablock: ISLAST=1, ISLASTEMPTY=1
+          pushBits(1, 1);
+          pushBits(1, 1);
+          parts.push(flushBytes());
+          off += chunkLen;
+          break;
+        }
+        while (bits.length % 8 !== 0) bits.push(0);
+        parts.push(flushBytes());
+        parts.push(src.subarray(off, off + chunkLen));
+        off += chunkLen;
+      }
+      return Buffer.concat(parts);
+    }
+
+    function brotliDecodeUncompressed(input, opts = {}) {
+      const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
+      if (buf.length === 0) throw makeBrotliErr('UNEXPECTED_EOF');
+      const maxOut = (opts && typeof opts.maxOutputLength === 'number') ? opts.maxOutputLength : Infinity;
+      let bitPos = 0;
+      const totalBits = buf.length * 8;
+      const readBits = (n) => {
+        if (bitPos + n > totalBits) throw makeBrotliErr('UNEXPECTED_EOF');
+        let v = 0;
+        for (let i = 0; i < n; i++) {
+          const byteIdx = bitPos >> 3;
+          const bitIdx = bitPos & 7;
+          v |= ((buf[byteIdx] >> bitIdx) & 1) << i;
+          bitPos++;
+        }
+        return v;
+      };
+      // Parse WBITS (RFC 7932 §9.1)
+      const w0 = readBits(1);
+      if (w0 !== 0) {
+        const w3 = readBits(3);
+        if (w3 === 0) {
+          const w3b = readBits(3);
+          if (w3b === 1) throw makeBrotliErr('INVALID_HEADER');
+        }
+      }
+      const chunks = [];
+      let totalLen = 0;
+      while (true) {
+        const isLast = readBits(1);
+        if (isLast) {
+          const isLastEmpty = readBits(1);
+          if (isLastEmpty) break;
+        }
+        const mNibblesCode = readBits(2);
+        if (mNibblesCode === 3) throw makeBrotliErr('INVALID_METABLOCK');
+        const mNibbles = mNibblesCode + 4;
+        const mLen = readBits(mNibbles * 4) + 1;
+        if (isLast) throw makeBrotliErr('INVALID_METABLOCK');
+        const isUncompressed = readBits(1);
+        if (!isUncompressed) throw makeBrotliErr('INVALID_METABLOCK');
+        const rem = bitPos & 7;
+        if (rem !== 0) {
+          const pad = readBits(8 - rem);
+          if (pad !== 0) throw makeBrotliErr('INVALID_METABLOCK');
+        }
+        const byteOff = bitPos >> 3;
+        if (byteOff + mLen > buf.length) throw makeBrotliErr('UNEXPECTED_EOF');
+        totalLen += mLen;
+        if (totalLen > maxOut) throw makeBrotliErr('EXCESS_OUTPUT');
+        chunks.push(buf.subarray(byteOff, byteOff + mLen));
+        bitPos += mLen * 8;
+      }
+      return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+    }
+
+    function snapshotBytes(input) {
+      if (typeof input === 'string') return Buffer.from(input, 'utf8');
+      if (input instanceof ArrayBuffer) return Buffer.from(new Uint8Array(input).slice());
+      if (ArrayBuffer.isView(input)) return Buffer.from(new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice());
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
+    }
+
+    zlib.brotliCompressSync = function brotliCompressSync(input, _opts) {
+      return brotliEncodeUncompressed(snapshotBytes(input));
+    };
+    zlib.brotliDecompressSync = function brotliDecompressSync(input, opts) {
+      return brotliDecodeUncompressed(snapshotBytes(input), opts);
+    };
+    // #516: Pin async input buffers immediately (copy synchronously before yielding) so caller mutation never races!
+    for (const [asyncName, syncName] of [
+      ['gzip', 'gzipSync'], ['gunzip', 'gunzipSync'],
+      ['deflate', 'deflateSync'], ['inflate', 'inflateSync'],
+      ['deflateRaw', 'deflateRawSync'], ['inflateRaw', 'inflateRawSync'],
+      ['brotliCompress', 'brotliCompressSync'], ['brotliDecompress', 'brotliDecompressSync'],
+    ]) {
+      if (typeof zlib[syncName] === 'function') {
+        const syncFn = zlib[syncName];
+        zlib[asyncName] = function pinnedAsyncZlib(input, optsOrCb, maybeCb) {
+          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
+          const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
+          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+          const pinned = snapshotBytes(input);
+          setImmediate(() => {
+            try { cb(null, syncFn(pinned, opts)); }
+            catch (err) { cb(err); }
+          });
+        };
+      }
+    }
+    if (builtins.stream && typeof builtins.stream.Transform === 'function') {
+      const Transform = builtins.stream.Transform;
+      const makeBrotliStream = (syncFn, opts) => {
+        const chunks = [];
+        return new Transform({
+          transform(chunk, _enc, cb) { chunks.push(snapshotBytes(chunk)); cb(); },
+          flush(cb) {
+            try {
+              const out = syncFn(Buffer.concat(chunks), opts);
+              if (out.length > 0) this.push(out);
+              cb();
+            } catch (err) { cb(err); }
+          },
+        });
+      };
+      zlib.createBrotliCompress = (opts) => makeBrotliStream(zlib.brotliCompressSync, opts);
+      zlib.createBrotliDecompress = (opts) => makeBrotliStream(zlib.brotliDecompressSync, opts);
+    }
+    if (!zlib.constants) zlib.constants = {};
+    Object.assign(zlib.constants, {
+      BROTLI_OPERATION_PROCESS: 0,
+      BROTLI_OPERATION_FLUSH: 1,
+      BROTLI_OPERATION_FINISH: 2,
+      BROTLI_OPERATION_EMIT_METADATA: 3,
+      BROTLI_DECODER_RESULT_ERROR: 0,
+      BROTLI_DECODER_RESULT_SUCCESS: 1,
+      BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT: 2,
+      BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT: 3,
+      BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE: -1,
+      BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS: -10,
+    });
+  }
+
+  // #858 & #512: Ensure ReadableStream.prototype.tee and direct-reader cancel(reason) conform strictly
+  if (typeof globalThis.ReadableStream === 'function') {
+    const RSProto = globalThis.ReadableStream.prototype;
+    if (typeof RSProto.tee !== 'function') {
+      RSProto.tee = function tee() {
+        if (this.locked) throw new TypeError('ReadableStream is locked');
+        const reader = this.getReader();
+        const queues = [[], []];
+        const canceled = [false, false];
+        let pulling = false;
+        let done = false;
+        let err = null;
+        const ctrls = [null, null];
+
+        async function pump() {
+          if (pulling || done || err !== null) return;
+          pulling = true;
+          try {
+            const res = await reader.read();
+            if (res.done) {
+              done = true;
+              for (let i = 0; i < 2; i++) if (!canceled[i] && ctrls[i]) { try { ctrls[i].close(); } catch {} }
+            } else {
+              for (let i = 0; i < 2; i++) {
+                if (!canceled[i] && ctrls[i]) {
+                  const val = res.value instanceof Uint8Array ? res.value.slice() : res.value;
+                  ctrls[i].enqueue(val);
+                }
+              }
+            }
+          } catch (e) {
+            err = e;
+            for (let i = 0; i < 2; i++) if (!canceled[i] && ctrls[i]) { try { ctrls[i].error(e); } catch {} }
+          } finally {
+            pulling = false;
+          }
+        }
+
+        const makeBranch = (idx) => new globalThis.ReadableStream({
+          start(c) { ctrls[idx] = c; },
+          pull() { return pump(); },
+          async cancel(reason) {
+            canceled[idx] = true;
+            if (canceled[0] && canceled[1] && typeof reader.cancel === 'function') {
+              await reader.cancel(reason);
+            }
+          },
+        });
+        return [makeBranch(0), makeBranch(1)];
+      };
+    }
+  }
+
   // Done.
 };

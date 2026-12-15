@@ -1134,4 +1134,386 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     if (typeof prevSpawn === 'function') return prevSpawn(cmd, opts);
     return bunApi.spawnSync(argv, options);
   };
+
+  // Self-contained HTMLRewriter with zero external C library dependency (#199)
+  function escapeHtmlText(str) {
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function escapeHtmlAttr(str) {
+    return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  }
+  const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+
+  function matchSingleSelector(sel, tag, attrs) {
+    const s = sel.trim();
+    if (!s || s === '*') return true;
+    let rest = s;
+    const tagMatch = rest.match(/^[a-zA-Z][a-zA-Z0-9:-]*/);
+    if (tagMatch) {
+      if (tagMatch[0].toLowerCase() !== tag) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
+    while (rest.length > 0) {
+      if (rest[0] === '#') {
+        const m = rest.match(/^#([a-zA-Z0-9_-]+)/);
+        if (!m || attrs.get('id') !== m[1]) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '.') {
+        const m = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+        if (!m) return false;
+        const classes = (attrs.get('class') || '').split(/\s+/);
+        if (!classes.includes(m[1])) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '[') {
+        const end = rest.indexOf(']');
+        if (end === -1) return false;
+        const inner = rest.slice(1, end).trim();
+        rest = rest.slice(end + 1);
+        const eq = inner.indexOf('=');
+        if (eq === -1) {
+          if (!attrs.has(inner.toLowerCase())) return false;
+        } else {
+          let op = '=';
+          let keyEnd = eq;
+          if ('^$*~|'.includes(inner[eq - 1])) { op = inner[eq - 1] + '='; keyEnd = eq - 1; }
+          const key = inner.slice(0, keyEnd).trim().toLowerCase();
+          let val = inner.slice(eq + 1).trim();
+          if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1);
+          if (!attrs.has(key)) return false;
+          const actual = attrs.get(key);
+          if (op === '=' && actual !== val) return false;
+          if (op === '^=' && !actual.startsWith(val)) return false;
+          if (op === '$=' && !actual.endsWith(val)) return false;
+          if (op === '*=' && !actual.includes(val)) return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function matchSelectorList(selector, stack, tag, attrs) {
+    const groups = selector.split(',');
+    for (let g = 0; g < groups.length; g++) {
+      const expr = groups[g].trim();
+      if (!expr) continue;
+      if (expr.includes('>')) {
+        const parts = expr.split('>').map((p) => p.trim());
+        if (!matchSingleSelector(parts[parts.length - 1], tag, attrs)) continue;
+        let ok = true;
+        let idx = stack.length - 1;
+        for (let p = parts.length - 2; p >= 0; p--) {
+          if (idx < 0 || !matchSingleSelector(parts[p], stack[idx].tag, stack[idx].attrs)) { ok = false; break; }
+          idx--;
+        }
+        if (ok) return true;
+      } else if (/\s+/.test(expr)) {
+        const parts = expr.split(/\s+/);
+        if (!matchSingleSelector(parts[parts.length - 1], tag, attrs)) continue;
+        let idx = stack.length - 1;
+        let p = parts.length - 2;
+        while (p >= 0 && idx >= 0) {
+          if (matchSingleSelector(parts[p], stack[idx].tag, stack[idx].attrs)) p--;
+          idx--;
+        }
+        if (p < 0) return true;
+      } else if (matchSingleSelector(expr, tag, attrs)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function parseHtmlAttrs(raw) {
+    const attrs = new Map();
+    const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      const k = m[1].toLowerCase();
+      const v = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : ''));
+      attrs.set(k, v);
+    }
+    return attrs;
+  }
+
+  function rewriteHtmlString(html, elementHandlers, docHandlers) {
+    let out = '';
+    const stack = [];
+    let pos = 0;
+    const len = html.length;
+    const fmt = (content, opts) => (opts && opts.html ? String(content) : escapeHtmlText(content));
+
+    while (pos < len) {
+      const lt = html.indexOf('<', pos);
+      if (lt === -1) {
+        const text = html.slice(pos);
+        pos = len;
+        if (!stack.some((f) => f.dropInner)) {
+          let emitted = text;
+          const chunk = {
+            text,
+            lastInTextNode: true,
+            removed: false,
+            _before: '',
+            _after: '',
+            _replaced: null,
+            before(c, o) { this._before += fmt(c, o); return this; },
+            after(c, o) { this._after += fmt(c, o); return this; },
+            replace(c, o) { this._replaced = fmt(c, o); this.removed = true; return this; },
+            remove() { this._replaced = ''; this.removed = true; return this; },
+          };
+          for (const f of stack) {
+            for (const h of f.handlers) if (typeof h.text === 'function') h.text(chunk);
+          }
+          for (const dh of docHandlers) if (typeof dh.text === 'function') dh.text(chunk);
+          out += chunk._before + (chunk._replaced !== null ? chunk._replaced : emitted) + chunk._after;
+        }
+        break;
+      }
+      if (lt > pos) {
+        const text = html.slice(pos, lt);
+        pos = lt;
+        if (!stack.some((f) => f.dropInner)) {
+          const chunk = {
+            text,
+            lastInTextNode: true,
+            removed: false,
+            _before: '',
+            _after: '',
+            _replaced: null,
+            before(c, o) { this._before += fmt(c, o); return this; },
+            after(c, o) { this._after += fmt(c, o); return this; },
+            replace(c, o) { this._replaced = fmt(c, o); this.removed = true; return this; },
+            remove() { this._replaced = ''; this.removed = true; return this; },
+          };
+          for (const f of stack) {
+            for (const h of f.handlers) if (typeof h.text === 'function') h.text(chunk);
+          }
+          for (const dh of docHandlers) if (typeof dh.text === 'function') dh.text(chunk);
+          out += chunk._before + (chunk._replaced !== null ? chunk._replaced : text) + chunk._after;
+        }
+      }
+      // Comment
+      if (html.startsWith('<!--', pos)) {
+        const end = html.indexOf('-->', pos + 4);
+        const closePos = end === -1 ? len : end + 3;
+        const body = end === -1 ? html.slice(pos + 4) : html.slice(pos + 4, end);
+        pos = closePos;
+        if (!stack.some((f) => f.dropInner)) {
+          const comment = {
+            text: body,
+            removed: false,
+            _before: '',
+            _after: '',
+            _replaced: null,
+            before(c, o) { this._before += fmt(c, o); return this; },
+            after(c, o) { this._after += fmt(c, o); return this; },
+            replace(c, o) { this._replaced = fmt(c, o); this.removed = true; return this; },
+            remove() { this._replaced = ''; this.removed = true; return this; },
+          };
+          for (const f of stack) {
+            for (const h of f.handlers) if (typeof h.comments === 'function') h.comments(comment);
+          }
+          for (const dh of docHandlers) if (typeof dh.comments === 'function') dh.comments(comment);
+          out += comment._before + (comment._replaced !== null ? comment._replaced : `<!--${comment.text}-->`) + comment._after;
+        }
+        continue;
+      }
+      // Doctype
+      if (/^<!doctype\b/i.test(html.slice(pos, pos + 12))) {
+        const gt = html.indexOf('>', pos);
+        const raw = gt === -1 ? html.slice(pos) : html.slice(pos, gt + 1);
+        pos = gt === -1 ? len : gt + 1;
+        const dt = { name: 'html', publicId: null, systemId: null };
+        for (const dh of docHandlers) if (typeof dh.doctype === 'function') dh.doctype(dt);
+        out += raw;
+        continue;
+      }
+      const gt = html.indexOf('>', pos);
+      if (gt === -1) {
+        out += html.slice(pos);
+        break;
+      }
+      const rawTag = html.slice(pos + 1, gt);
+      pos = gt + 1;
+
+      // Closing tag
+      if (rawTag.startsWith('/')) {
+        const closeName = rawTag.slice(1).trim().toLowerCase();
+        let matchIdx = -1;
+        for (let i = stack.length - 1; i >= 0; i--) {
+          if (stack[i].origTag === closeName) { matchIdx = i; break; }
+        }
+        if (matchIdx !== -1) {
+          while (stack.length - 1 >= matchIdx) {
+            const frame = stack.pop();
+            const suppressed = stack.some((f) => f.dropInner);
+            if (!suppressed) {
+              if (frame.endTagHandlers.length > 0 && !frame.removeAll && !frame.keepContentOnly) {
+                const endTag = {
+                  name: frame.tag,
+                  _before: '',
+                  _after: '',
+                  _removed: false,
+                  before(c, o) { this._before += fmt(c, o); return this; },
+                  after(c, o) { this._after += fmt(c, o); return this; },
+                  remove() { this._removed = true; return this; },
+                };
+                for (const fn of frame.endTagHandlers) fn(endTag);
+                out += frame.append + endTag._before + (endTag._removed ? '' : `</${endTag.name}>`) + endTag._after + frame.after;
+              } else if (frame.removeAll) {
+                out += frame.after;
+              } else if (frame.keepContentOnly) {
+                out += frame.append + frame.after;
+              } else {
+                out += frame.append + `</${frame.tag}>` + frame.after;
+              }
+            }
+          }
+        } else if (!stack.some((f) => f.dropInner)) {
+          out += `</${closeName}>`;
+        }
+        continue;
+      }
+
+      // Opening tag
+      const selfClosing = rawTag.endsWith('/');
+      const cleanRaw = selfClosing ? rawTag.slice(0, -1).trim() : rawTag.trim();
+      const spaceIdx = cleanRaw.search(/\s/);
+      const origTag = (spaceIdx === -1 ? cleanRaw : cleanRaw.slice(0, spaceIdx)).toLowerCase();
+      const attrRaw = spaceIdx === -1 ? '' : cleanRaw.slice(spaceIdx + 1);
+      const attrs = parseHtmlAttrs(attrRaw);
+      const isVoid = selfClosing || VOID_TAGS.has(origTag);
+
+      const matched = [];
+      for (let i = 0; i < elementHandlers.length; i++) {
+        if (matchSelectorList(elementHandlers[i].selector, stack, origTag, attrs)) {
+          matched.push(elementHandlers[i].handlers);
+        }
+      }
+
+      const frame = {
+        origTag,
+        tag: origTag,
+        attrs,
+        handlers: matched,
+        before: '',
+        after: '',
+        prepend: '',
+        append: '',
+        innerReplacement: null,
+        removeAll: false,
+        keepContentOnly: false,
+        dropInner: false,
+        endTagHandlers: [],
+      };
+
+      const suppressed = stack.some((f) => f.dropInner);
+      if (!suppressed && matched.length > 0) {
+        const el = {
+          get tagName() { return frame.tag; },
+          set tagName(v) { frame.tag = String(v); },
+          get removed() { return frame.removeAll || frame.keepContentOnly; },
+          selfClosing: isVoid,
+          namespaceURI: 'http://www.w3.org/1999/xhtml',
+          get attributes() { return frame.attrs.entries(); },
+          getAttribute(name) { const k = String(name).toLowerCase(); return frame.attrs.has(k) ? frame.attrs.get(k) : null; },
+          hasAttribute(name) { return frame.attrs.has(String(name).toLowerCase()); },
+          setAttribute(name, val) { frame.attrs.set(String(name).toLowerCase(), String(val)); return this; },
+          removeAttribute(name) { frame.attrs.delete(String(name).toLowerCase()); return this; },
+          before(c, o) { frame.before += fmt(c, o); return this; },
+          after(c, o) { frame.after += fmt(c, o); return this; },
+          prepend(c, o) { frame.prepend += fmt(c, o); return this; },
+          append(c, o) { frame.append += fmt(c, o); return this; },
+          setInnerContent(c, o) { frame.innerReplacement = fmt(c, o); frame.dropInner = true; return this; },
+          replace(c, o) { frame.before += fmt(c, o); frame.removeAll = true; frame.dropInner = true; return this; },
+          remove() { frame.removeAll = true; frame.dropInner = true; return this; },
+          removeAndKeepContent() { frame.keepContentOnly = true; return this; },
+          onEndTag(cb) { if (typeof cb === 'function') frame.endTagHandlers.push(cb); },
+        };
+        for (const h of matched) if (typeof h.element === 'function') h.element(el);
+      }
+
+      if (!suppressed) {
+        let openHtml = '';
+        if (!frame.removeAll && !frame.keepContentOnly) {
+          openHtml = `<${frame.tag}`;
+          for (const [k, v] of frame.attrs.entries()) {
+            openHtml += ` ${k}="${escapeHtmlAttr(v)}"`;
+          }
+          openHtml += selfClosing ? '/>' : '>';
+        }
+        out += frame.before + openHtml + frame.prepend;
+        if (frame.innerReplacement !== null && !frame.removeAll) {
+          out += frame.innerReplacement;
+        }
+        if (isVoid) {
+          out += frame.append + frame.after;
+        }
+      }
+      if (!isVoid) stack.push(frame);
+    }
+
+    const docEnd = {
+      _append: '',
+      append(c, o) { this._append += fmt(c, o); return this; },
+    };
+    for (const dh of docHandlers) if (typeof dh.end === 'function') dh.end(docEnd);
+    out += docEnd._append;
+    return out;
+  }
+
+  class HTMLRewriter {
+    constructor() {
+      this._elementHandlers = [];
+      this._docHandlers = [];
+    }
+    on(selector, handlers) {
+      if (typeof selector !== 'string') throw new TypeError('HTMLRewriter selector must be a string');
+      if (!handlers || typeof handlers !== 'object') throw new TypeError('HTMLRewriter handlers must be an object');
+      this._elementHandlers.push({ selector, handlers });
+      return this;
+    }
+    onDocument(handlers) {
+      if (!handlers || typeof handlers !== 'object') throw new TypeError('HTMLRewriter document handlers must be an object');
+      this._docHandlers.push(handlers);
+      return this;
+    }
+    transform(input) {
+      const elemHandlers = this._elementHandlers.slice();
+      const docHandlers = this._docHandlers.slice();
+      if (typeof input === 'string') {
+        return rewriteHtmlString(input, elemHandlers, docHandlers);
+      }
+      if (input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
+        const bytes = input instanceof ArrayBuffer ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        const rewritten = rewriteHtmlString(Buffer.from(bytes).toString('utf8'), elemHandlers, docHandlers);
+        return Buffer.from(rewritten, 'utf8');
+      }
+      if (input && typeof input === 'object' && typeof input.text === 'function') {
+        const RespCtor = globalThis.Response;
+        const status = typeof input.status === 'number' ? input.status : 200;
+        const statusText = typeof input.statusText === 'string' ? input.statusText : '';
+        const headers = new globalThis.Headers(input.headers);
+        headers.delete('content-length');
+        const stream = new globalThis.ReadableStream({
+          async start(controller) {
+            try {
+              const rawText = await input.text();
+              const transformed = rewriteHtmlString(rawText, elemHandlers, docHandlers);
+              controller.enqueue(new TextEncoder().encode(transformed));
+              controller.close();
+            } catch (err) {
+              controller.error(err);
+            }
+          },
+        });
+        return new RespCtor(stream, { status, statusText, headers });
+      }
+      throw new TypeError('HTMLRewriter.transform expects a Response, string, ArrayBuffer, or TypedArray');
+    }
+  }
+  bunApi.HTMLRewriter = HTMLRewriter;
+  globalThis.HTMLRewriter = HTMLRewriter;
 };

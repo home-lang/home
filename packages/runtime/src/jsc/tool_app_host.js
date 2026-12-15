@@ -452,28 +452,159 @@
     return transform.readable;
   }
 
+  function teeStream(sourceStream) {
+    if (sourceStream && typeof sourceStream.tee === 'function') {
+      return sourceStream.tee();
+    }
+    const reader = sourceStream.getReader();
+    const queues = [[], []];
+    const closed = [false, false];
+    let reading = false;
+    let sourceDone = false;
+    let sourceErr = null;
+    const waiters = [[], []];
+
+    function flushWaiters(idx) {
+      while (waiters[idx].length > 0) {
+        if (queues[idx].length > 0) {
+          const w = waiters[idx].shift();
+          w.resolve({ value: queues[idx].shift(), done: false });
+        } else if (sourceErr !== null) {
+          const w = waiters[idx].shift();
+          w.reject(sourceErr);
+        } else if (sourceDone || closed[idx]) {
+          const w = waiters[idx].shift();
+          w.resolve({ value: undefined, done: true });
+        } else {
+          break;
+        }
+      }
+    }
+
+    async function pull() {
+      if (reading || sourceDone || sourceErr !== null) return;
+      reading = true;
+      try {
+        const res = await reader.read();
+        if (res.done) {
+          sourceDone = true;
+        } else {
+          const chunk = res.value;
+          if (!closed[0]) queues[0].push(chunk instanceof Uint8Array ? chunk.slice() : chunk);
+          if (!closed[1]) queues[1].push(chunk instanceof Uint8Array ? chunk.slice() : chunk);
+        }
+      } catch (err) {
+        sourceErr = err;
+      } finally {
+        reading = false;
+        flushWaiters(0);
+        flushWaiters(1);
+      }
+    }
+
+    function makeBranch(idx) {
+      let locked = false;
+      const branch = {
+        get locked() { return locked; },
+        getReader() {
+          if (locked) throw new TypeError('ReadableStream is locked');
+          locked = true;
+          let resolveClosed;
+          const closedPromise = new Promise((r) => { resolveClosed = r; });
+          return {
+            closed: closedPromise,
+            read() {
+              if (queues[idx].length > 0) {
+                return Promise.resolve({ value: queues[idx].shift(), done: false });
+              }
+              if (sourceErr !== null) return Promise.reject(sourceErr);
+              if (sourceDone || closed[idx]) {
+                resolveClosed();
+                return Promise.resolve({ value: undefined, done: true });
+              }
+              return new Promise((resolve, reject) => {
+                waiters[idx].push({ resolve, reject });
+                pull();
+              });
+            },
+            async cancel(reason) {
+              closed[idx] = true;
+              queues[idx].length = 0;
+              flushWaiters(idx);
+              resolveClosed();
+              if (closed[0] && closed[1] && typeof reader.cancel === 'function') {
+                await reader.cancel(reason);
+              }
+            },
+            releaseLock() { locked = false; },
+          };
+        },
+        tee() { return teeStream(branch); },
+        async cancel(reason) {
+          closed[idx] = true;
+          queues[idx].length = 0;
+          flushWaiters(idx);
+          if (closed[0] && closed[1] && typeof reader.cancel === 'function') {
+            await reader.cancel(reason);
+          }
+        },
+        pipeThrough(transform) { return pipeThroughStream(branch, transform); },
+        [Symbol.asyncIterator]() {
+          const r = branch.getReader();
+          return {
+            next: () => r.read(),
+            return: () => r.cancel().then(() => ({ value: undefined, done: true })),
+          };
+        },
+      };
+      return branch;
+    }
+
+    return [makeBranch(0), makeBranch(1)];
+  }
+
   function makeByteStream(bytes) {
     let consumed = false;
     const data = bytes && bytes.byteLength > 0 ? bytes : null;
     const stream = {
       locked: false,
       getReader() {
+        if (stream.locked) throw new TypeError('ReadableStream is locked');
         stream.locked = true;
+        let resolveClosed;
+        const closedPromise = new Promise((r) => { resolveClosed = r; });
         return {
+          closed: closedPromise,
           async read() {
-            if (consumed || !data) { consumed = true; return { done: true, value: undefined }; }
+            if (consumed || !data) {
+              consumed = true;
+              resolveClosed();
+              return { done: true, value: undefined };
+            }
             consumed = true;
             return { done: false, value: data };
           },
-          async cancel() { consumed = true; },
+          async cancel() {
+            consumed = true;
+            stream.locked = false;
+            resolveClosed();
+          },
           releaseLock() { stream.locked = false; },
         };
+      },
+      tee() {
+        if (stream.locked) throw new TypeError('ReadableStream is locked');
+        consumed = true;
+        return [makeByteStream(data ? data.slice() : null), makeByteStream(data ? data.slice() : null)];
       },
       async cancel() { consumed = true; },
       pipeThrough(transform) { return pipeThroughStream(stream, transform); },
       [Symbol.asyncIterator]() {
         const reader = stream.getReader();
-        return { next: () => reader.read() };
+        return {
+          next: () => reader.read(),
+          return: () => reader.cancel().then(() => ({ value: undefined, done: true })),
+        };
       },
     };
     return stream;
@@ -779,23 +910,33 @@
           if (isFormDataObj(init.body)) {
             const ser = serializeFormData(init.body);
             this._bodyBytes = ser.bytes;
+            this._bodyStream = null;
             if (!this.headers.has('content-type')) this.headers.set('content-type', ser.contentType);
+          } else if (init.body && typeof init.body === 'object' && (typeof init.body.getReader === 'function' || typeof init.body[Symbol.asyncIterator] === 'function')) {
+            this._bodyStream = init.body;
+            this._bodyBytes = null;
           } else {
+            this._bodyStream = null;
             this._bodyBytes = init.body === null ? null : toUint8(init.body);
           }
         } else {
           this._bodyBytes = input._bodyBytes;
+          this._bodyStream = input._bodyStream || null;
         }
         this.signal = (init && init.signal) || input.signal || null;
       } else {
         this.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
         this.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
         this.headers = new HeadersCtor(init && init.headers);
+        this._bodyStream = null;
         if (init && init.body !== undefined && init.body !== null) {
           if (isFormDataObj(init.body)) {
             const ser = serializeFormData(init.body);
             this._bodyBytes = ser.bytes;
             if (!this.headers.has('content-type')) this.headers.set('content-type', ser.contentType);
+          } else if (typeof init.body === 'object' && (typeof init.body.getReader === 'function' || typeof init.body[Symbol.asyncIterator] === 'function')) {
+            this._bodyStream = init.body;
+            this._bodyBytes = null;
           } else {
             this._bodyBytes = toUint8(init.body);
           }
@@ -806,18 +947,41 @@
       }
       this.bodyUsed = false;
     }
-    get body() { return this._bodyBytes ? makeByteStream(this._bodyBytes) : null; }
-    async arrayBuffer() {
+    get body() {
+      if (this._bodyStream) return this._bodyStream;
+      if (this._bodyBytes) {
+        this._bodyStream = makeByteStream(this._bodyBytes);
+        return this._bodyStream;
+      }
+      return null;
+    }
+    async _consumeBytes() {
+      if (this.bodyUsed) throw new TypeError('Body already used');
       this.bodyUsed = true;
-      const b = this._bodyBytes || new Uint8Array(0);
+      if (this._bodyStream) return drainStreamToBytes(this._bodyStream);
+      return (this._bodyBytes || new Uint8Array(0)).slice();
+    }
+    async arrayBuffer() {
+      const b = await this._consumeBytes();
       return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
     }
-    async bytes() { this.bodyUsed = true; return (this._bodyBytes || new Uint8Array(0)).slice(); }
-    async text() { this.bodyUsed = true; return decodeUtf8(this._bodyBytes); }
+    async bytes() { return this._consumeBytes(); }
+    async text() { return decodeUtf8(await this._consumeBytes()); }
     async json() { return JSON.parse(await this.text()); }
     async blob() { return new globalThis.Blob([await this.bytes()], { type: this.headers.get('content-type') || '' }); }
     async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
     clone() {
+      if (this.bodyUsed) throw new TypeError('Request body has already been used');
+      if (this._bodyStream) {
+        const [b1, b2] = teeStream(this._bodyStream);
+        this._bodyStream = b1;
+        return new HomeRequest(this.url, {
+          method: this.method,
+          headers: this.headers,
+          body: b2,
+          signal: this.signal,
+        });
+      }
       return new HomeRequest(this.url, {
         method: this.method,
         headers: this.headers,
@@ -910,7 +1074,14 @@
       return new globalThis.Blob([b], { type: this.headers.get('content-type') || '' });
     }
     clone() {
-      const r = new HomeResponse(this._bodyBytes ? this._bodyBytes.slice() : null, {
+      if (this.bodyUsed) throw new TypeError('Response body has already been used');
+      let clonedBody = this._bodyBytes ? this._bodyBytes.slice() : null;
+      if (this._bodyStream) {
+        const [b1, b2] = teeStream(this._bodyStream);
+        this._bodyStream = b1;
+        clonedBody = b2;
+      }
+      const r = new HomeResponse(clonedBody, {
         status: this.status,
         statusText: this.statusText,
         headers: this.headers,

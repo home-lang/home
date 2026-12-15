@@ -564,29 +564,123 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         defer allocator.free(cwd);
         var test_files: std.ArrayListUnmanaged([]const u8) = .empty;
         defer test_files.deinit(allocator);
-        while (iterator.next()) |arg| {
-            if (std.mem.startsWith(u8, arg, "-")) continue;
-            try test_files.append(allocator, arg);
-        }
-        if (test_files.items.len == 0) usage();
+        var bail = false;
+        var only_failures = false;
+        var run_todo = false;
+        var pass_with_no_tests = false;
+        var timeout_ms: u64 = 0;
+        var rerun_each: u32 = 1;
+        var name_pattern: ?[]const u8 = null;
+        var reporter: ?[]const u8 = null;
+        var reporter_outfile: ?[]const u8 = null;
 
-        const test_driver_js =
+        while (iterator.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--bail") or std.mem.eql(u8, arg, "-b")) {
+                bail = true;
+            } else if (std.mem.eql(u8, arg, "--only-failures")) {
+                only_failures = true;
+            } else if (std.mem.eql(u8, arg, "--todo")) {
+                run_todo = true;
+            } else if (std.mem.eql(u8, arg, "--pass-with-no-tests")) {
+                pass_with_no_tests = true;
+            } else if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--test-name-pattern") or std.mem.eql(u8, arg, "--grep")) {
+                name_pattern = iterator.next();
+            } else if (std.mem.startsWith(u8, arg, "--test-name-pattern=")) {
+                name_pattern = arg["--test-name-pattern=".len..];
+            } else if (std.mem.startsWith(u8, arg, "--grep=")) {
+                name_pattern = arg["--grep=".len..];
+            } else if (std.mem.eql(u8, arg, "--timeout")) {
+                if (iterator.next()) |v| timeout_ms = std.fmt.parseInt(u64, v, 10) catch 0;
+            } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
+                timeout_ms = std.fmt.parseInt(u64, arg["--timeout=".len..], 10) catch 0;
+            } else if (std.mem.eql(u8, arg, "--rerun-each")) {
+                if (iterator.next()) |v| rerun_each = std.fmt.parseInt(u32, v, 10) catch 1;
+            } else if (std.mem.startsWith(u8, arg, "--rerun-each=")) {
+                rerun_each = std.fmt.parseInt(u32, arg["--rerun-each=".len..], 10) catch 1;
+            } else if (std.mem.eql(u8, arg, "--reporter")) {
+                reporter = iterator.next();
+            } else if (std.mem.startsWith(u8, arg, "--reporter=")) {
+                reporter = arg["--reporter=".len..];
+            } else if (std.mem.eql(u8, arg, "--reporter-outfile")) {
+                reporter_outfile = iterator.next();
+            } else if (std.mem.startsWith(u8, arg, "--reporter-outfile=")) {
+                reporter_outfile = arg["--reporter-outfile=".len..];
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                continue;
+            } else {
+                try test_files.append(allocator, arg);
+            }
+        }
+        if (test_files.items.len == 0) {
+            if (pass_with_no_tests) return;
+            usage();
+        }
+
+        // Build per-run JSON options passed to __home_tool_test_options (#876, #901, #722)
+        var opts_buf: std.ArrayList(u8) = .empty;
+        defer opts_buf.deinit(allocator);
+        try opts_buf.appendSlice(allocator, "globalThis.__home_tool_test_options = {");
+        try opts_buf.print(allocator, "bail:{s},onlyFailures:{s},todo:{s},passWithNoTests:{s},timeout:{d},rerunEach:{d}", .{
+            if (bail) "true" else "false",
+            if (only_failures) "true" else "false",
+            if (run_todo) "true" else "false",
+            if (pass_with_no_tests) "true" else "false",
+            timeout_ms,
+            rerun_each,
+        });
+        if (name_pattern) |pat| {
+            try opts_buf.appendSlice(allocator, ",testNamePattern:");
+            try opts_buf.append(allocator, '"');
+            for (pat) |ch| {
+                if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
+                try opts_buf.append(allocator, ch);
+            }
+            try opts_buf.append(allocator, '"');
+        }
+        if (reporter) |rep| {
+            try opts_buf.appendSlice(allocator, ",reporter:");
+            try opts_buf.append(allocator, '"');
+            try opts_buf.appendSlice(allocator, rep);
+            try opts_buf.append(allocator, '"');
+        }
+        if (reporter_outfile) |outf| {
+            try opts_buf.appendSlice(allocator, ",reporterOutfile:");
+            try opts_buf.append(allocator, '"');
+            for (outf) |ch| {
+                if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
+                try opts_buf.append(allocator, ch);
+            }
+            try opts_buf.append(allocator, '"');
+        }
+        try opts_buf.appendSlice(allocator, "};\n");
+
+        const test_driver_body =
             \\(() => {
             \\  let settled = false;
             \\  let failure = undefined;
             \\  let hasFailure = false;
+            \\  const opts = globalThis.__home_tool_test_options || {};
             \\  const check = Home.startModule(process.argv[1]);
             \\  const runTests = globalThis.__home_tool_run_bun_tests;
             \\  delete globalThis.__home_tool_run_bun_tests;
             \\  Promise.resolve().then(() => {
             \\    if (typeof check === 'function') check();
-            \\  }).then(() => runTests()).then(stats => {
+            \\  }).then(() => runTests(opts)).then(stats => {
             \\    settled = true;
+            \\    if (opts.reporter === 'junit' && typeof stats.formatJunitXml === 'function') {
+            \\      const xml = stats.formatJunitXml(process.argv[1]);
+            \\      if (opts.reporterOutfile) {
+            \\        require('node:fs').writeFileSync(opts.reporterOutfile, xml);
+            \\      } else {
+            \\        console.log(xml);
+            \\      }
+            \\    }
             \\    if (stats.fail > 0) {
             \\      console.error(`FAIL ${process.argv[1]} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)`);
             \\      process.exitCode = 1;
-            \\    } else {
-            \\      console.log(`PASS ${process.argv[1]} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo)`);
+            \\    } else if (!opts.onlyFailures) {
+            \\      const filt = stats.filtered ? `, ${stats.filtered} filtered` : '';
+            \\      console.log(`PASS ${process.argv[1]} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo${filt})`);
             \\    }
             \\  }, err => {
             \\    settled = true;
@@ -599,14 +693,18 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\  };
             \\})();
         ;
+        try opts_buf.appendSlice(allocator, test_driver_body);
 
         var any_failed = false;
         for (test_files.items) |path| {
             const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
             defer allocator.free(entry_path);
             const argv = [_][]const u8{ "home", entry_path };
-            const code = try runSource(allocator, test_driver_js, entry_path, &argv, false, true, conditions.items, true);
-            if (code != 0) any_failed = true;
+            const code = try runSource(allocator, opts_buf.items, entry_path, &argv, false, true, conditions.items, true);
+            if (code != 0) {
+                any_failed = true;
+                if (bail) break;
+            }
         }
         if (any_failed) std.process.exit(1);
         return;

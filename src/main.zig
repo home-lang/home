@@ -6013,18 +6013,43 @@ pub fn main(init: std.process.Init) !void {
             host_main(fd);
         }
     }
-    if (comptime build_options.enable_jsc) {
-        // Match native runtime startup before spawning threads: failed pipe
-        // and file-size-limited writes must report errno to JavaScript.
-        if (comptime home_rt.Environment.isPosix) {
-            var action: home_rt.sys.Sigaction = .{
-                .handler = .{ .handler = std.posix.SIG.IGN },
-                .mask = home_rt.sys.sigemptyset(),
-                .flags = 0,
+    // Native POSIX signal safety & crash-handler reporting (#429), active even in native zig-js builds.
+    if (comptime builtin.os.tag != .windows) {
+        var ign_action: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.PIPE, &ign_action, null);
+        std.posix.sigaction(std.posix.SIG.XFSZ, &ign_action, null);
+
+        if (std.c.getenv("HOME_DISABLE_CRASH_HANDLER") == null) {
+            const crashHandler = struct {
+                fn handle(sig: std.posix.SIG) callconv(.c) void {
+                    const sig_num: i32 = @intCast(@backingInt(sig));
+                    const msg: []const u8 = switch (sig) {
+                        .SEGV => "\n============================================================\nHome crashed with signal SIGSEGV (segmentation fault)\n============================================================\n",
+                        .BUS => "\n============================================================\nHome crashed with signal SIGBUS (bus error)\n============================================================\n",
+                        .ILL => "\n============================================================\nHome crashed with signal SIGILL (illegal instruction)\n============================================================\n",
+                        .ABRT => "\n============================================================\nHome crashed with signal SIGABRT (aborted)\n============================================================\n",
+                        else => "\n============================================================\nHome crashed with fatal signal\n============================================================\n",
+                    };
+                    _ = std.c.write(2, msg.ptr, msg.len);
+                    std.c._exit(128 + sig_num);
+                }
+            }.handle;
+            var crash_action: std.posix.Sigaction = .{
+                .handler = .{ .handler = crashHandler },
+                .mask = std.posix.sigemptyset(),
+                .flags = std.posix.SA.RESETHAND,
             };
-            home_rt.sys.sigaction(@intCast(@backingInt(std.posix.SIG.PIPE)), &action, null);
-            home_rt.sys.sigaction(@intCast(@backingInt(std.posix.SIG.XFSZ)), &action, null);
+            std.posix.sigaction(std.posix.SIG.SEGV, &crash_action, null);
+            std.posix.sigaction(std.posix.SIG.BUS, &crash_action, null);
+            std.posix.sigaction(std.posix.SIG.ILL, &crash_action, null);
+            std.posix.sigaction(std.posix.SIG.ABRT, &crash_action, null);
         }
+    }
+    if (comptime build_options.enable_jsc) {
         // The Home CLI does not enter through bun.js.Run, whose shutdown path
         // normally retains the public N-API/libuv/V8 symbols for dlopen().
         // Reference the same complete export list from our real entrypoint so
