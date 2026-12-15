@@ -214,42 +214,76 @@ pub const Lexer = struct {
         // Check for triple-quoted multi-line string (""")
         // At this point, we've already consumed the first quote, so check for two more
         if (self.peek() == '"' and self.peekNext() == '"') {
-            // Consume the two additional quotes
             _ = self.advance();
             _ = self.advance();
             return self.tripleQuotedString();
         }
 
-        var has_interpolation = false;
-
-        // First pass: scan to detect if string has interpolation
-        // Look for ${...} syntax
-        var temp_pos = self.current;
-        while (temp_pos < self.source.len) {
-            const c = self.source[temp_pos];
-            if (c == '"') break;
+        // Single-pass string scanner: emits `.String` directly when no `${`
+        // interpolation appears, or transitions to `.StringInterpolationStart`
+        // on the first `${` without scanning the string bytes twice.
+        while (!self.isAtEnd()) {
+            const c = self.source[self.current];
+            if (c == '"') {
+                _ = self.advance();
+                return self.makeToken(.String);
+            }
+            if (c == '$' and self.current + 1 < self.source.len and self.source[self.current + 1] == '{') {
+                _ = self.advance(); // consume $
+                _ = self.advance(); // consume {
+                self.in_interpolation = true;
+                self.interpolation_brace_depth = 1;
+                return self.makeToken(.StringInterpolationStart);
+            }
             if (c == '\\') {
-                temp_pos += 1;
-                if (temp_pos < self.source.len) {
-                    temp_pos += 1;
+                _ = self.advance(); // consume backslash
+                if (self.isAtEnd()) {
+                    return self.makeToken(.Invalid);
                 }
-                continue;
+                const escape_char = self.source[self.current];
+                switch (escape_char) {
+                    'n', 't', 'r', 'b', '"', '\\', '\'', '0', '{', '$' => {
+                        _ = self.advance();
+                    },
+                    'x' => {
+                        _ = self.advance();
+                        if (!std.ascii.isHex(self.peek())) return self.makeToken(.Invalid);
+                        _ = self.advance();
+                        if (!std.ascii.isHex(self.peek())) return self.makeToken(.Invalid);
+                        _ = self.advance();
+                    },
+                    'u' => {
+                        _ = self.advance();
+                        if (self.peek() == '{') {
+                            _ = self.advance();
+                            var hex_count: usize = 0;
+                            while (std.ascii.isHex(self.peek()) and hex_count < 6) : (hex_count += 1) {
+                                _ = self.advance();
+                            }
+                            if (hex_count == 0 or self.peek() != '}') return self.makeToken(.Invalid);
+                            _ = self.advance();
+                        } else if (std.ascii.isHex(self.peek())) {
+                            var hex_count: usize = 0;
+                            while (std.ascii.isHex(self.peek()) and hex_count < 4) : (hex_count += 1) {
+                                _ = self.advance();
+                            }
+                            if (hex_count != 4) return self.makeToken(.Invalid);
+                        } else {
+                            return self.makeToken(.Invalid);
+                        }
+                    },
+                    else => return self.makeToken(.Invalid),
+                }
+            } else {
+                if (c == '\n') {
+                    self.line += 1;
+                    self.column = 0;
+                }
+                _ = self.advance();
             }
-            // Check for ${ interpolation sequence
-            if (c == '$' and temp_pos + 1 < self.source.len and self.source[temp_pos + 1] == '{') {
-                has_interpolation = true;
-                break;
-            }
-            temp_pos += 1;
         }
 
-        // If no interpolation, use simple string parsing
-        if (!has_interpolation) {
-            return self.simpleString();
-        }
-
-        // Handle interpolated string
-        return self.interpolatedString();
+        return self.makeToken(.UnterminatedString);
     }
 
     /// Lex a triple-quoted multi-line string (""" ... """)
@@ -1214,6 +1248,7 @@ pub const Lexer = struct {
     /// Errors: OutOfMemory if allocation fails
     pub fn tokenize(self: *Lexer) !std.ArrayList(Token) {
         var tokens = std.ArrayList(Token).empty;
+        try tokens.ensureTotalCapacity(self.allocator, self.source.len / 4 + 8);
 
         while (true) {
             const token = self.scanToken();

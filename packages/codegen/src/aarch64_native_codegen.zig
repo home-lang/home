@@ -754,22 +754,58 @@ pub const Aarch64NativeCodegen = struct {
         }
     }
 
+    fn emitBranchIfFalse(self: *Aarch64NativeCodegen, cond_expr: *ast.Expr) CodegenError!struct { pos: usize, cond: arm64.Assembler.Cond } {
+        if (cond_expr.* == .BinaryExpr) {
+            const bin = cond_expr.BinaryExpr;
+            const inv_cond: ?arm64.Assembler.Cond = switch (bin.op) {
+                .Equal => .ne,
+                .NotEqual => .eq,
+                .Less => .ge,
+                .LessEq => .gt,
+                .Greater => .le,
+                .GreaterEq => .lt,
+                else => null,
+            };
+            if (inv_cond) |ic| {
+                // Fused compare-and-branch: skip cset + cmp #0 and avoid stack spills for leaf RHS.
+                if (tryExtractSmallImm12(bin.right)) |imm| {
+                    try self.generateExpr(bin.left);
+                    try self.assembler.cmpRegImm(.x0, imm);
+                } else if (isLeafExpr(bin.right)) {
+                    try self.generateExpr(bin.left);
+                    try self.loadLeafIntoReg(bin.right, .x1);
+                    try self.assembler.cmpRegReg(.x0, .x1);
+                } else {
+                    try self.generateExpr(bin.left);
+                    try self.assembler.pushReg(.x0);
+                    self.stack_delta += 16;
+                    try self.generateExpr(bin.right);
+                    try self.assembler.popReg(.x1);
+                    self.stack_delta -= 16;
+                    try self.assembler.cmpRegReg(.x1, .x0);
+                }
+                const branch_pos = self.assembler.getPosition();
+                try self.assembler.bcond(ic, 0);
+                return .{ .pos = branch_pos, .cond = ic };
+            }
+        }
+        try self.generateExpr(cond_expr);
+        try self.assembler.cmpRegImm(.x0, 0);
+        const branch_pos = self.assembler.getPosition();
+        try self.assembler.bcond(.eq, 0);
+        return .{ .pos = branch_pos, .cond = .eq };
+    }
+
     fn generateWhileStmt(self: *Aarch64NativeCodegen, while_stmt: *ast.WhileStmt) CodegenError!void {
         // Loop layout:
-        //   loop_top:    eval cond → x0
-        //                cmp x0, #0
-        //                b.eq exit              ; placeholder, patched
+        //   loop_top:    fused cmp + b.<inv> exit  (or eval cond -> cmp #0 -> b.eq exit)
         //                <body>
         //                <continue-expr>        ; only if present
         //                b loop_top             ; backward, computed inline
         //   exit:
         const loop_top = self.assembler.getPosition();
 
-        try self.generateExpr(while_stmt.condition);
-        try self.assembler.cmpRegImm(.x0, 0);
-
-        const exit_branch_pos = self.assembler.getPosition();
-        try self.assembler.bcond(.eq, 0); // placeholder
+        const exit_br = try self.emitBranchIfFalse(while_stmt.condition);
 
         const heap_mark = self.owned_heap_locals.items.len;
         for (while_stmt.body.statements) |stmt| {
@@ -791,17 +827,11 @@ pub const Aarch64NativeCodegen = struct {
         try self.assembler.b(back_offset);
 
         // Patch the conditional exit to land just past the back-edge.
-        try self.assembler.patchBcond(exit_branch_pos, .eq, self.assembler.getPosition());
+        try self.assembler.patchBcond(exit_br.pos, exit_br.cond, self.assembler.getPosition());
     }
 
     fn generateIfStmt(self: *Aarch64NativeCodegen, if_stmt: *ast.IfStmt) CodegenError!void {
-        // Evaluate condition into x0 (1 = true, 0 = false).
-        try self.generateExpr(if_stmt.condition);
-        // Compare against 0; B.EQ jumps to else / end if condition is false.
-        try self.assembler.cmpRegImm(.x0, 0);
-
-        const skip_then_pos = self.assembler.getPosition();
-        try self.assembler.bcond(.eq, 0); // placeholder, patched below
+        const skip_then = try self.emitBranchIfFalse(if_stmt.condition);
 
         // Then block.
         const then_heap_mark = self.owned_heap_locals.items.len;
@@ -816,8 +846,8 @@ pub const Aarch64NativeCodegen = struct {
             const skip_else_pos = self.assembler.getPosition();
             try self.assembler.b(0); // placeholder
 
-            // Patch the b.eq to land here (start of else).
-            try self.assembler.patchBcond(skip_then_pos, .eq, self.assembler.getPosition());
+            // Patch the conditional skip to land here (start of else).
+            try self.assembler.patchBcond(skip_then.pos, skip_then.cond, self.assembler.getPosition());
 
             const else_heap_mark = self.owned_heap_locals.items.len;
             for (else_block.statements) |stmt| {
@@ -829,8 +859,8 @@ pub const Aarch64NativeCodegen = struct {
             // Patch the unconditional jump to land after the else block.
             try self.assembler.patchB(skip_else_pos, self.assembler.getPosition());
         } else {
-            // No else: b.eq lands here (just past the then block).
-            try self.assembler.patchBcond(skip_then_pos, .eq, self.assembler.getPosition());
+            // No else: conditional skip lands here (just past the then block).
+            try self.assembler.patchBcond(skip_then.pos, skip_then.cond, self.assembler.getPosition());
         }
     }
 
@@ -1750,29 +1780,47 @@ pub const Aarch64NativeCodegen = struct {
                 try self.generateExpr(call.args[0]);
             }
         } else if (call.args.len > 1) {
-            // General path: spill each arg's halves to the stack, then
-            // pop into xN..x0 so register N holds the last arg's last
-            // slot. Push a 2-slot enum arg as (tag, payload) — popping
-            // in reverse register order gives the right placement.
-            for (call.args, 0..) |arg, i| {
-                const sc: u32 = if (i < callee_params.len) self.paramSlotCount(callee_params[i]) else 1;
-                if (sc == 2) {
-                    _ = try self.generateExprEnumAware(arg);
-                    try self.assembler.pushReg(.x0);
-                    self.stack_delta += 16;
-                    try self.assembler.pushReg(.x1);
-                    self.stack_delta += 16;
-                } else {
-                    try self.generateExpr(arg);
-                    try self.assembler.pushReg(.x0);
-                    self.stack_delta += 16;
+            // Zero-spill fast path: when every arg is a 1-slot scalar and all args
+            // after arg[0] are leaf expressions (literals or scalar locals), evaluate
+            // arg[0] into x0 and load arg[1..] directly into x1..xN with zero stack traffic.
+            const all_single_slot = (total_reg_slots == call.args.len);
+            const tail_are_leaves = blk: {
+                if (!all_single_slot) break :blk false;
+                for (call.args[1..]) |arg| {
+                    if (!isLeafExpr(arg)) break :blk false;
                 }
-            }
-            var ri: u32 = total_reg_slots;
-            while (ri > 0) {
-                ri -= 1;
-                try self.assembler.popReg(argRegister(ri));
-                self.stack_delta -= 16;
+                break :blk true;
+            };
+            if (tail_are_leaves) {
+                try self.generateExpr(call.args[0]);
+                for (call.args[1..], 1..) |arg, idx| {
+                    try self.loadLeafIntoReg(arg, argRegister(@intCast(idx)));
+                }
+            } else {
+                // General path: spill each arg's halves to the stack, then
+                // pop into xN..x0 so register N holds the last arg's last
+                // slot. Push a 2-slot enum arg as (tag, payload) — popping
+                // in reverse register order gives the right placement.
+                for (call.args, 0..) |arg, i| {
+                    const sc: u32 = if (i < callee_params.len) self.paramSlotCount(callee_params[i]) else 1;
+                    if (sc == 2) {
+                        _ = try self.generateExprEnumAware(arg);
+                        try self.assembler.pushReg(.x0);
+                        self.stack_delta += 16;
+                        try self.assembler.pushReg(.x1);
+                        self.stack_delta += 16;
+                    } else {
+                        try self.generateExpr(arg);
+                        try self.assembler.pushReg(.x0);
+                        self.stack_delta += 16;
+                    }
+                }
+                var ri: u32 = total_reg_slots;
+                while (ri > 0) {
+                    ri -= 1;
+                    try self.assembler.popReg(argRegister(ri));
+                    self.stack_delta -= 16;
+                }
             }
         }
 
@@ -1846,8 +1894,161 @@ pub const Aarch64NativeCodegen = struct {
         }
     }
 
+    fn isLeafExpr(expr: *const ast.Expr) bool {
+        return switch (expr.*) {
+            .IntegerLiteral, .BooleanLiteral, .Identifier => true,
+            else => false,
+        };
+    }
+
+    fn tryExtractSmallImm12(expr: *const ast.Expr) ?u12 {
+        if (expr.* != .IntegerLiteral) return null;
+        const v = expr.IntegerLiteral.value;
+        if (v >= 0 and v <= std.math.maxInt(u12)) return @intCast(v);
+        return null;
+    }
+
+    fn tryExtractPow2Shift(expr: *const ast.Expr) ?u6 {
+        if (expr.* != .IntegerLiteral) return null;
+        const v = expr.IntegerLiteral.value;
+        if (v <= 0 or v > std.math.maxInt(i64)) return null;
+        const u: u64 = @intCast(v);
+        if (u != 0 and (u & (u - 1)) == 0) {
+            return @intCast(@ctz(u));
+        }
+        return null;
+    }
+
+    fn loadLeafIntoReg(self: *Aarch64NativeCodegen, expr: *const ast.Expr, dest: arm64.Assembler.Register) CodegenError!void {
+        switch (expr.*) {
+            .IntegerLiteral => |lit| {
+                if (lit.value > std.math.maxInt(i64) or lit.value < std.math.minInt(i64)) {
+                    return error.IntegerLiteralOutOfRange;
+                }
+                try self.assembler.movRegImm64(dest, @intCast(lit.value));
+            },
+            .BooleanLiteral => |lit| {
+                try self.assembler.movRegImm64(dest, if (lit.value) 1 else 0);
+            },
+            .Identifier => |ident| {
+                const base = self.locals.get(ident.name) orelse return error.UndefinedIdentifier;
+                const offset: u32 = base + self.stack_delta;
+                try self.assembler.ldrRegMem(dest, .sp, @intCast(offset));
+            },
+            else => unreachable,
+        }
+    }
+
+    fn emitBinaryRegs(self: *Aarch64NativeCodegen, op: ast.BinaryOp, lhs: arm64.Assembler.Register, rhs: arm64.Assembler.Register) CodegenError!void {
+        switch (op) {
+            .Add => try self.assembler.addRegReg(.x0, lhs, rhs),
+            .Sub => try self.assembler.subRegReg(.x0, lhs, rhs),
+            .Mul => try self.assembler.mulRegReg(.x0, lhs, rhs),
+            .Div, .IntDiv => try self.assembler.divRegReg(.x0, lhs, rhs),
+            .Equal => {
+                try self.assembler.cmpRegReg(lhs, rhs);
+                try self.assembler.cset(.x0, .eq);
+            },
+            .NotEqual => {
+                try self.assembler.cmpRegReg(lhs, rhs);
+                try self.assembler.cset(.x0, .ne);
+            },
+            .Less => {
+                try self.assembler.cmpRegReg(lhs, rhs);
+                try self.assembler.cset(.x0, .lt);
+            },
+            .LessEq => {
+                try self.assembler.cmpRegReg(lhs, rhs);
+                try self.assembler.cset(.x0, .le);
+            },
+            .Greater => {
+                try self.assembler.cmpRegReg(lhs, rhs);
+                try self.assembler.cset(.x0, .gt);
+            },
+            .GreaterEq => {
+                try self.assembler.cmpRegReg(lhs, rhs);
+                try self.assembler.cset(.x0, .ge);
+            },
+            else => return error.NotImplemented,
+        }
+    }
+
     fn generateBinaryExpr(self: *Aarch64NativeCodegen, bin: *ast.BinaryExpr) CodegenError!void {
-        // Evaluate lhs, spill to stack, evaluate rhs, pop lhs into x1, op.
+        // 1. Constant folding for integer literal pairs.
+        if (bin.left.* == .IntegerLiteral and bin.right.* == .IntegerLiteral) {
+            const lv = bin.left.IntegerLiteral.value;
+            const rv = bin.right.IntegerLiteral.value;
+            if (lv >= std.math.minInt(i64) and lv <= std.math.maxInt(i64) and
+                rv >= std.math.minInt(i64) and rv <= std.math.maxInt(i64))
+            {
+                const a: i64 = @intCast(lv);
+                const b: i64 = @intCast(rv);
+                const folded: ?i64 = switch (bin.op) {
+                    .Add => a +% b,
+                    .Sub => a -% b,
+                    .Mul => a *% b,
+                    .Div, .IntDiv => if (b != 0 and !(a == std.math.minInt(i64) and b == -1)) @divTrunc(a, b) else null,
+                    .Equal => @intFromBool(a == b),
+                    .NotEqual => @intFromBool(a != b),
+                    .Less => @intFromBool(a < b),
+                    .LessEq => @intFromBool(a <= b),
+                    .Greater => @intFromBool(a > b),
+                    .GreaterEq => @intFromBool(a >= b),
+                    else => null,
+                };
+                if (folded) |res| {
+                    try self.assembler.movRegImm64(.x0, res);
+                    return;
+                }
+            }
+        }
+
+        // 2. Immediate & power-of-2 strength reduction fast paths (zero stack traffic).
+        if (bin.op == .Add or bin.op == .Sub) {
+            if (tryExtractSmallImm12(bin.right)) |imm| {
+                try self.generateExpr(bin.left);
+                if (imm != 0) {
+                    if (bin.op == .Add)
+                        try self.assembler.addRegImm(.x0, .x0, imm)
+                    else
+                        try self.assembler.subRegImm(.x0, .x0, imm);
+                }
+                return;
+            }
+        }
+        if (bin.op == .Mul) {
+            if (tryExtractPow2Shift(bin.right)) |shift| {
+                try self.generateExpr(bin.left);
+                if (shift != 0) try self.assembler.lslRegImm(.x0, .x0, shift);
+                return;
+            }
+        }
+        if (bin.op == .Equal or bin.op == .NotEqual or bin.op == .Less or bin.op == .LessEq or bin.op == .Greater or bin.op == .GreaterEq) {
+            if (tryExtractSmallImm12(bin.right)) |imm| {
+                try self.generateExpr(bin.left);
+                try self.assembler.cmpRegImm(.x0, imm);
+                const cond: arm64.Assembler.Cond = switch (bin.op) {
+                    .Equal => .eq,
+                    .NotEqual => .ne,
+                    .Less => .lt,
+                    .LessEq => .le,
+                    .Greater => .gt,
+                    .GreaterEq => .ge,
+                    else => unreachable,
+                };
+                try self.assembler.cset(.x0, cond);
+                return;
+            }
+        }
+
+        // 3. Leaf RHS register fast path: evaluate LHS -> x0, load leaf RHS -> x1 (no stack spill!).
+        if (isLeafExpr(bin.right)) {
+            try self.generateExpr(bin.left);
+            try self.loadLeafIntoReg(bin.right, .x1);
+            return self.emitBinaryRegs(bin.op, .x0, .x1);
+        }
+
+        // 4. General expression fallback: evaluate lhs, spill to stack, evaluate rhs, pop lhs into x1.
         try self.generateExpr(bin.left);
         try self.assembler.pushReg(.x0);
         self.stack_delta += 16;
@@ -1857,23 +2058,7 @@ pub const Aarch64NativeCodegen = struct {
         try self.assembler.popReg(.x1);
         self.stack_delta -= 16;
 
-        // `op` is `dst, lhs, rhs` on arm64; lhs is in x1, rhs is in x0.
-        switch (bin.op) {
-            .Add => try self.assembler.addRegReg(.x0, .x1, .x0),
-            .Sub => try self.assembler.subRegReg(.x0, .x1, .x0),
-            .Mul => try self.assembler.mulRegReg(.x0, .x1, .x0),
-            .Div, .IntDiv => try self.assembler.divRegReg(.x0, .x1, .x0),
-
-            // Comparisons: cmp x1, x0  →  cset x0, <cond>.
-            .Equal => try self.emitCompare(.eq),
-            .NotEqual => try self.emitCompare(.ne),
-            .Less => try self.emitCompare(.lt),
-            .LessEq => try self.emitCompare(.le),
-            .Greater => try self.emitCompare(.gt),
-            .GreaterEq => try self.emitCompare(.ge),
-
-            else => return error.NotImplemented,
-        }
+        return self.emitBinaryRegs(bin.op, .x1, .x0);
     }
 
     fn emitCompare(self: *Aarch64NativeCodegen, cond: arm64.Assembler.Cond) !void {
