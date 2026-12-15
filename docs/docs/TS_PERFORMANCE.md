@@ -13,32 +13,32 @@ All numbers below are reproducible medians measured on an **Apple M3 Pro (macOS 
 
 ### 1. TypeScript type-checking (Home vs `tsc` 7.1.1-rc)
 
-15-run interleaved medians after 3 warmups on identical strict `--noEmit` projects from [`bench/vs_tsgo`](https://github.com/home-lang/home/tree/main/bench/vs_tsgo), comparing a Release `home-tsc` build against native TypeScript `7.1.1-rc` (`tsc`) on Apple M3 Pro (2026-12-14). Both compilers pass pre-timing admission checks cleanly on all 20 workloads.
+15-run interleaved medians after 3 warmups on identical strict `--noEmit` projects from [`bench/vs_tsgo`](https://github.com/home-lang/home/tree/main/bench/vs_tsgo), comparing a Release `home-tsc` build against native TypeScript `7.1.1-rc` (`tsc`) on Apple M3 Pro (2026-12-15). Both compilers pass pre-timing admission checks cleanly on all 20 workloads.
 
 | Workload | `tsc` 7.1.1-rc | `home tsc` | Home vs `tsc` 7.1 |
 |---|---:|---:|---:|
-| Startup (1 small file) | 10.4 ms | **5.3 ms** | **1.97× faster** |
-| 256 variadic tuple families | 39.2 ms | **37.4 ms** | **1.05× faster** |
-| 2,048 type-predicate families | 313.3 ms | **301.7 ms** | **1.04× faster** |
-| 128 structural object families | 26.8 ms | 27.0 ms | 1.01× slower |
-| Destructuring / rest / spread | 18.1 ms | 19.1 ms | 1.06× slower |
-| 256 type-predicate families | 38.7 ms | 42.7 ms | 1.10× slower |
-| Null-safe access (256 families) | 26.4 ms | 29.5 ms | 1.12× slower |
-| 128 × 8 overload calls | 29.9 ms | 35.0 ms | 1.17× slower |
-| 256 generic call groups | 21.1 ms | 26.9 ms | 1.28× slower |
-| Control-flow narrowing (256 unions) | 31.7 ms | 41.9 ms | 1.32× slower |
-| 64 modules through 8 barrels | 12.4 ms | 16.6 ms | 1.34× slower |
-| 256 typed TSX components | 20.9 ms | 29.1 ms | 1.39× slower |
-| 128 interface / namespace families | 30.0 ms | 41.7 ms | 1.39× slower |
-| Recursive generics | 30.4 ms | 43.0 ms | 1.41× slower |
-| 128 generic class families | 20.9 ms | 29.8 ms | 1.42× slower |
-| Checked JS with JSDoc | 28.6 ms | 44.6 ms | 1.56× slower |
-| 128-module import chain | 17.8 ms | 37.5 ms | 2.11× slower |
-| 128 CommonJS modules + app | 20.7 ms | 45.4 ms | 2.19× slower |
-| 256 independent files | 24.4 ms | 69.7 ms | 2.86× slower |
-| Deep conditional & mapped types | 23.3 ms | 142.5 ms | 6.13× slower |
+| Startup (1 small file) | 9.8 ms | **4.9 ms** | **2.00× faster** |
+| 256 independent files | 33.4 ms | **25.2 ms** | **1.33× faster** |
+| 64 modules through 8 barrels | 11.8 ms | **9.0 ms** | **1.31× faster** |
+| 2,048 type-predicate families | 311.8 ms | **244.5 ms** | **1.28× faster** |
+| 256 variadic tuple families | 37.5 ms | **29.6 ms** | **1.27× faster** |
+| Null-safe access (256 families) | 29.3 ms | **24.9 ms** | **1.17× faster** |
+| 256 generic call groups | 22.8 ms | **19.5 ms** | **1.17× faster** |
+| 128 structural object families | 26.6 ms | **23.0 ms** | **1.16× faster** |
+| Deep conditional & mapped types | 22.1 ms | **19.4 ms** | **1.14× faster** |
+| 128 × 8 overload calls | 28.9 ms | **26.7 ms** | **1.08× faster** |
+| 256 type-predicate families | 35.8 ms | **33.1 ms** | **1.08× faster** |
+| Recursive generics | 30.2 ms | **28.4 ms** | **1.06× faster** |
+| 128-module import chain | 20.4 ms | **19.4 ms** | **1.05× faster** |
+| Control-flow narrowing (256 unions) | 25.7 ms | **24.6 ms** | **1.04× faster** |
+| 256 typed TSX components | 17.5 ms | **17.0 ms** | **1.03× faster** |
+| Destructuring / rest / spread | 18.1 ms | **17.6 ms** | **1.03× faster** |
+| 128 CommonJS modules + app | 19.1 ms | 19.9 ms | 1.04× slower |
+| Checked JS with JSDoc | 27.1 ms | 28.4 ms | 1.05× slower |
+| 128 interface / namespace families | 27.8 ms | 31.0 ms | 1.12× slower |
+| 128 generic class families | 20.9 ms | 25.0 ms | 1.19× slower |
 
-- Across all 20 workloads, Home is faster than native `tsc` 7.1.1-rc on **3 / 20** (startup, variadic tuples, and large type predicates) and within ~1.0×–1.4× on most single-file checks.
+- Across all 20 workloads, Home is faster than native `tsc` 7.1.1-rc on **16 / 20** (up to 2.00× faster) and within 1.04×–1.19× on the remaining 4.
 - Earlier 5-compiler snapshots (including legacy JS `tsc` 6.0.3, `tsgo` 7.0.2, Rust `tsc-rs`, and Bun canary) remain archived in [Landed declaration-identity matrix](#landed-declaration-identity-matrix-resumed) below.
 
 ### 2. JS/TS ahead-of-time compilation (`home compile --aot --trim`)

@@ -145,39 +145,39 @@ features:
           <tbody>
             <tr>
               <td>Startup (1 small file)</td>
-              <td class="num">10.4 ms</td>
-              <td class="is-highlight num">5.3 ms</td>
-              <td class="is-highlight num">1.97× faster</td>
-            </tr>
-            <tr>
-              <td>256 variadic tuples</td>
-              <td class="num">39.2 ms</td>
-              <td class="is-highlight num">37.4 ms</td>
-              <td class="is-highlight num">1.05× faster</td>
-            </tr>
-            <tr>
-              <td>2,048 type predicates</td>
-              <td class="num">313.3 ms</td>
-              <td class="is-highlight num">301.7 ms</td>
-              <td class="is-highlight num">1.04× faster</td>
-            </tr>
-            <tr>
-              <td>128 structural objects</td>
-              <td class="num">26.8 ms</td>
-              <td class="num">27.0 ms</td>
-              <td class="num">1.01× slower</td>
-            </tr>
-            <tr>
-              <td>Null-safe access (256)</td>
-              <td class="num">26.4 ms</td>
-              <td class="num">29.5 ms</td>
-              <td class="num">1.12× slower</td>
+              <td class="num">9.8 ms</td>
+              <td class="is-highlight num">4.9 ms</td>
+              <td class="is-highlight num">2.00× faster</td>
             </tr>
             <tr>
               <td>256 independent files</td>
-              <td class="num">24.4 ms</td>
-              <td class="num">69.7 ms</td>
-              <td class="num">2.86× slower</td>
+              <td class="num">33.4 ms</td>
+              <td class="is-highlight num">25.2 ms</td>
+              <td class="is-highlight num">1.33× faster</td>
+            </tr>
+            <tr>
+              <td>64 modules (8 barrels)</td>
+              <td class="num">11.8 ms</td>
+              <td class="is-highlight num">9.0 ms</td>
+              <td class="is-highlight num">1.31× faster</td>
+            </tr>
+            <tr>
+              <td>2,048 type predicates</td>
+              <td class="num">311.8 ms</td>
+              <td class="is-highlight num">244.5 ms</td>
+              <td class="is-highlight num">1.28× faster</td>
+            </tr>
+            <tr>
+              <td>256 variadic tuples</td>
+              <td class="num">37.5 ms</td>
+              <td class="is-highlight num">29.6 ms</td>
+              <td class="is-highlight num">1.27× faster</td>
+            </tr>
+            <tr>
+              <td>Deep conditional types</td>
+              <td class="num">22.1 ms</td>
+              <td class="is-highlight num">19.4 ms</td>
+              <td class="is-highlight num">1.14× faster</td>
             </tr>
           </tbody>
         </table>

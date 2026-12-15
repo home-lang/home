@@ -93,20 +93,20 @@ Simple, reproducible medians measured on an Apple M3 Pro (macOS arm64). Lower is
 
 ### TypeScript type-checking (Home vs `tsc` 7.1)
 
-15-run interleaved medians after 3 warmups on identical strict `--noEmit` projects from [`bench/vs_tsgo`](bench/vs_tsgo), comparing a Release `home-tsc` build against native TypeScript `7.1.1-rc` (`tsc`) on Apple M3 Pro (2026-12-14). Both compilers pass pre-timing admission checks cleanly.
+15-run interleaved medians after 3 warmups on identical strict `--noEmit` projects from [`bench/vs_tsgo`](bench/vs_tsgo), comparing a Release `home-tsc` build against native TypeScript `7.1.1-rc` (`tsc`) on Apple M3 Pro (2026-12-15). Both compilers pass pre-timing admission checks cleanly.
 
 | Workload | `tsc` 7.1.1-rc | `home tsc` | Home vs `tsc` 7.1 |
 |---|---:|---:|---:|
-| Startup (1 small file) | 10.4 ms | **5.3 ms** | **1.97× faster** |
-| 256 variadic tuple families | 39.2 ms | **37.4 ms** | **1.05× faster** |
-| 2,048 type-predicate families | 313.3 ms | **301.7 ms** | **1.04× faster** |
-| 128 structural object families | 26.8 ms | 27.0 ms | 1.01× slower |
-| Destructuring / rest / spread | 18.1 ms | 19.1 ms | 1.06× slower |
-| Null-safe access (256 families) | 26.4 ms | 29.5 ms | 1.12× slower |
-| Control-flow narrowing (256 unions) | 31.7 ms | 41.9 ms | 1.32× slower |
-| 256 independent files | 24.4 ms | 69.7 ms | 2.86× slower |
+| Startup (1 small file) | 9.8 ms | **4.9 ms** | **2.00× faster** |
+| 256 independent files | 33.4 ms | **25.2 ms** | **1.33× faster** |
+| 64 modules through 8 barrels | 11.8 ms | **9.0 ms** | **1.31× faster** |
+| 2,048 type-predicate families | 311.8 ms | **244.5 ms** | **1.28× faster** |
+| 256 variadic tuple families | 37.5 ms | **29.6 ms** | **1.27× faster** |
+| Null-safe access (256 families) | 29.3 ms | **24.9 ms** | **1.17× faster** |
+| 256 generic call groups | 22.8 ms | **19.5 ms** | **1.17× faster** |
+| Deep conditional & mapped types | 22.1 ms | **19.4 ms** | **1.14× faster** |
 
-Across all 20 workloads, Home is faster than native `tsc` 7.1.1-rc on **3 of 20** and within ~1.0×–1.4× on most single-file checks, while multi-file and deep conditional/mapped types (`142.5 ms` vs `23.3 ms`) are active optimization targets. All 20 workloads, historical `tsc` 6.0.3 / 5-compiler matrices, and reproduction steps live in [TypeScript performance](docs/docs/TS_PERFORMANCE.md).
+Across all 20 workloads, Home is faster than native `tsc` 7.1.1-rc on **16 of 20** (up to 2.00× faster) and within 1.04×–1.19× on the remaining 4 (`commonjs_graph`, `checkjs_jsdoc`, `interface_composition`, `class_hierarchy`). All 20 workloads, historical `tsc` 6.0.3 / 5-compiler matrices, and reproduction steps live in [TypeScript performance](docs/docs/TS_PERFORMANCE.md).
 
 ### JS/TS ahead-of-time compilation (`home compile --aot --trim`)
 
