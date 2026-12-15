@@ -1224,30 +1224,32 @@ pub const Scanner = struct {
 
         const c = self.source[self.pos];
 
-        if (self.startsWithUtf8ReplacementCharacter()) {
-            self.reportBinaryFile(gpa);
-            self.pos = @intCast(self.source.len);
-            return .{
-                .span = .{ .start = self.pos, .end = self.pos },
-                .kind = .eof,
-                .flags = flags,
-                .line = line,
-            };
-        }
+        if (c >= 0x80) {
+            if (self.startsWithUtf8ReplacementCharacter()) {
+                self.reportBinaryFile(gpa);
+                self.pos = @intCast(self.source.len);
+                return .{
+                    .span = .{ .start = self.pos, .end = self.pos },
+                    .kind = .eof,
+                    .flags = flags,
+                    .line = line,
+                };
+            }
 
-        // U+00AC NOT SIGN is punctuation, not an ECMAScript
-        // IdentifierStart. The scanner still permissively accepts most
-        // non-ASCII bytes as identifiers until full Unicode tables land,
-        // but this conformance fixture relies on `tsc`'s TS1127 here.
-        if (self.startsWithUtf8NotSign()) {
-            self.pos += 2;
-            self.reportAt(gpa, start, line, "Invalid character.");
-            return .{
-                .span = .{ .start = start, .end = self.pos },
-                .kind = .invalid,
-                .flags = flags,
-                .line = line,
-            };
+            // U+00AC NOT SIGN is punctuation, not an ECMAScript
+            // IdentifierStart. The scanner still permissively accepts most
+            // non-ASCII bytes as identifiers until full Unicode tables land,
+            // but this conformance fixture relies on `tsc`'s TS1127 here.
+            if (self.startsWithUtf8NotSign()) {
+                self.pos += 2;
+                self.reportAt(gpa, start, line, "Invalid character.");
+                return .{
+                    .span = .{ .start = start, .end = self.pos },
+                    .kind = .invalid,
+                    .flags = flags,
+                    .line = line,
+                };
+            }
         }
 
         // Identifier with a leading `\uXXXX` / `\u{XXXXXX}` Unicode

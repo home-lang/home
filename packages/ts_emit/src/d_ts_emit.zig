@@ -120,7 +120,19 @@ pub const Emitter = struct {
         try self.out.appendSlice(self.gpa, s);
     }
 
+    const SPACES64 = "                                                                ";
+
     fn indent(self: *Emitter) !void {
+        if (self.depth == 0) return;
+        if (std.mem.eql(u8, self.options.indent, "  ")) {
+            var rem: usize = @as(usize, self.depth) * 2;
+            while (rem > 0) {
+                const n = @min(rem, SPACES64.len);
+                try self.out.appendSlice(self.gpa, SPACES64[0..n]);
+                rem -= n;
+            }
+            return;
+        }
         var i: u32 = 0;
         while (i < self.depth) : (i += 1) try self.write(self.options.indent);
     }

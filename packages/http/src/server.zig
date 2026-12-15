@@ -845,11 +845,7 @@ pub const Server = struct {
                 body_slice = conn.read_buf.items[parsed.header_end..total_consumed];
             }
 
-            const resp_bytes = self.dispatchRequest(ra, &parsed, body_slice) catch {
-                should_close.* = true;
-                return;
-            };
-            conn.write_buf.appendSlice(worker_alloc, resp_bytes) catch {
+            self.dispatchRequestInto(ra, worker_alloc, &parsed, body_slice, &conn.write_buf) catch {
                 should_close.* = true;
                 return;
             };
@@ -869,12 +865,14 @@ pub const Server = struct {
         }
     }
 
-    fn dispatchRequest(
+    fn dispatchRequestInto(
         self: *Server,
         req_alloc: std.mem.Allocator,
+        out_alloc: std.mem.Allocator,
         parsed: *const ParsedRequestHeader,
         body: []const u8,
-    ) ![]u8 {
+        out_buf: *std.ArrayListUnmanaged(u8),
+    ) !void {
         var req = try Request.init(req_alloc, parsed.method, parsed.uri);
         defer req.deinit();
 
@@ -916,7 +914,7 @@ pub const Server = struct {
             }
         }
 
-        return try res.build();
+        try res.writeInto(out_alloc, out_buf);
     }
 
     /// Stop the server cleanly

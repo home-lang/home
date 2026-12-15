@@ -111,45 +111,44 @@ pub const Response = struct {
         _ = try self.setHeader("Set-Cookie", cookie_value.items);
     }
 
-    /// Build the complete HTTP response as bytes
-    pub fn build(self: *Response) ![]u8 {
-        var result = std.ArrayList(u8).empty;
-        errdefer result.deinit(self.allocator);
+    /// Append the serialized HTTP/1.x response directly into `out` (zero intermediate copies).
+    pub fn writeInto(self: *const Response, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) !void {
+        try out.ensureUnusedCapacity(allocator, 128 + self.body.items.len);
 
-        // Status line
-        try result.print(self.allocator, "{s} {d} {s}\r\n", .{
+        // Status line into stack buffer
+        var line_buf: [128]u8 = undefined;
+        const status_line = std.fmt.bufPrint(&line_buf, "{s} {d} {s}\r\n", .{
             self.version.toString(),
             @intFromEnum(self.status),
             self.status.reasonPhrase(),
-        });
+        }) catch unreachable;
+        try out.appendSlice(allocator, status_line);
 
-        // Set Content-Length if not already set
-        if (!self.headers.has("Content-Length")) {
-            const cl_str = try std.fmt.allocPrint(
-                self.allocator,
-                "{d}",
-                .{self.body.items.len},
-            );
-            defer self.allocator.free(cl_str);
-            try self.headers.set("Content-Length", cl_str);
+        // Emit Content-Length directly if not already present (no HashMap insert or heap format)
+        if (!self.headers.has("content-length")) {
+            var cl_buf: [48]u8 = undefined;
+            const cl_line = std.fmt.bufPrint(&cl_buf, "content-length: {d}\r\n", .{self.body.items.len}) catch unreachable;
+            try out.appendSlice(allocator, cl_line);
         }
 
-        // Headers
-        const names_list = try self.headers.names(self.allocator);
-        defer self.allocator.free(names_list);
-
-        for (names_list) |name| {
-            if (self.headers.get(name)) |value| {
-                try result.print(self.allocator, "{s}: {s}\r\n", .{ name, value });
-            }
+        // Iterate headers directly without allocating names() or repeating toLower()
+        var it = self.headers.map.iterator();
+        while (it.next()) |entry| {
+            try out.appendSlice(allocator, entry.key_ptr.*);
+            try out.appendSlice(allocator, ": ");
+            try out.appendSlice(allocator, entry.value_ptr.*);
+            try out.appendSlice(allocator, "\r\n");
         }
 
-        // Empty line between headers and body
-        try result.appendSlice(self.allocator, "\r\n");
+        try out.appendSlice(allocator, "\r\n");
+        try out.appendSlice(allocator, self.body.items);
+    }
 
-        // Body
-        try result.appendSlice(self.allocator, self.body.items);
-
+    /// Build the complete HTTP response as bytes
+    pub fn build(self: *Response) ![]u8 {
+        var result: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer result.deinit(self.allocator);
+        try self.writeInto(self.allocator, &result);
         return result.toOwnedSlice(self.allocator);
     }
 };

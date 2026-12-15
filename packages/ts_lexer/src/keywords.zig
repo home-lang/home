@@ -146,20 +146,48 @@ const buckets: [max_len + 1]Bucket = blk: {
     break :blk result;
 };
 
+// Two-level comptime lookup buckets: indexed by [length][first_char - 'a'].
+// Every leaf holds at most 2-3 entries, rejecting uppercase/underscore/non-alpha
+// identifiers in 1 branch and eliminating 16-way linear scans on 6-letter words.
+const buckets_by_len_char: [max_len + 1][26]Bucket = blk: {
+    @setEvalBranchQuota(200_000);
+    var result: [max_len + 1][26]Bucket = undefined;
+    for (0..max_len + 1) |L| {
+        for (0..26) |ci| {
+            const first: u8 = @intCast('a' + ci);
+            var n: usize = 0;
+            for (all_keywords) |e| {
+                if (e.word.len == L and e.word[0] == first) n += 1;
+            }
+            if (n == 0) {
+                result[L][ci] = &.{};
+                continue;
+            }
+            var arr: [n]Entry = undefined;
+            var i: usize = 0;
+            for (all_keywords) |e| {
+                if (e.word.len == L and e.word[0] == first) {
+                    arr[i] = e;
+                    i += 1;
+                }
+            }
+            const fixed = arr;
+            result[L][ci] = &fixed;
+        }
+    }
+    break :blk result;
+};
+
 /// Look up an identifier-form bytes string and return its keyword kind,
-/// or `null` if it is not a keyword. Total work: one length check
-/// (range 2..11), then up to 16 short string compares against compile-time
-/// constants. The compiler unrolls into register-resident compares.
+/// or `null` if it is not a keyword. O(1) dispatch via (len, first_char)
+/// with immediate rejection of non-lowercase-ASCII starters.
 pub fn lookup(bytes: []const u8) ?TokenKind {
     if (bytes.len < min_len or bytes.len > max_len) return null;
-    inline for (0..max_len + 1) |L| {
-        if (L >= min_len and bytes.len == L) {
-            const bucket = buckets[L];
-            inline for (bucket) |e| {
-                if (std.mem.eql(u8, bytes, e.word)) return e.kind;
-            }
-            return null;
-        }
+    const c0 = bytes[0];
+    if (c0 < 'a' or c0 > 'z') return null;
+    const bucket = buckets_by_len_char[bytes.len][c0 - 'a'];
+    for (bucket) |e| {
+        if (std.mem.eql(u8, bytes[1..], e.word[1..])) return e.kind;
     }
     return null;
 }

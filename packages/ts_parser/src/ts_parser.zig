@@ -1115,7 +1115,7 @@ pub const Parser = struct {
         // resolve to the same symbol. Without this the binder treats
         // them as distinct identifiers and references like `if (А)`
         // fire spurious TS2304. Baseline: scannerS7.6_A4.2_T1.
-        if (tok.kind == .identifier and std.mem.indexOfScalar(u8, slice, '\\') != null) {
+        if (tok.kind == .identifier and tok.flags.has_escape) {
             const decoded = decodeIdentifierEscapes(self.diag_arena.allocator(), slice) catch {
                 return self.interner.intern(slice) catch error.OutOfMemory;
             };
@@ -1297,8 +1297,10 @@ pub const Parser = struct {
 
     /// Parse TypeScript source elements into a source-file block.
     pub fn parseSourceFile(self: *Parser) ParseError!NodeId {
-        if (self.report_jsdoc_diagnostics) try self.reportJSDocTypeArgumentSyntaxDiagnostics();
-        if (self.sourceHasStrictTrueDirective()) {
+        if (self.report_jsdoc_diagnostics and std.mem.indexOf(u8, self.source, "/**") != null) {
+            try self.reportJSDocTypeArgumentSyntaxDiagnostics();
+        }
+        if (std.mem.indexOfScalar(u8, self.source, '@') != null and self.sourceHasStrictTrueDirective()) {
             self.strict_grammar_mode = true;
         }
         self.top_level_external_module_indicator = self.sourceHasTopLevelExternalModuleIndicator();

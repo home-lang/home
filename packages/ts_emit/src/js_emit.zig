@@ -498,6 +498,11 @@ pub const Printer = struct {
     /// class-level decorator NodeIds in source order. Cleared by the
     /// IIFE emitter after `printStatement` returns.
     stage3_iife_class_decorators: ?[]const NodeId,
+    /// Precomputed byte offsets of each source line start when `source_map != null`
+    /// so `mapAt()` is O(1) amortized / O(log L) instead of O(N) per token.
+    src_line_starts: std.ArrayListUnmanaged(u32) = .empty,
+    src_line_starts_built: bool = false,
+    last_src_line: u32 = 0,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -532,11 +537,15 @@ pub const Printer = struct {
     /// only needed when `options.source_map` is set.
     pub fn setSource(self: *Printer, source: []const u8) void {
         self.source = source;
+        self.src_line_starts.clearRetainingCapacity();
+        self.src_line_starts_built = false;
+        self.last_src_line = 0;
     }
 
     pub fn deinit(self: *Printer) void {
         self.out.deinit(self.gpa);
         self.temp_scopes.deinit(self.gpa);
+        self.src_line_starts.deinit(self.gpa);
     }
 
     // ── Expression-context temp-hoist (§4.A.31) ───────────────────────────
@@ -700,15 +709,46 @@ pub const Printer = struct {
         try self.write(op);
     }
 
+    const SPACES64 = "                                                                ";
+
     fn write(self: *Printer, s: []const u8) !void {
         try self.out.appendSlice(self.gpa, s);
-        for (s) |c| {
-            if (c == '\n') {
-                self.gen_line += 1;
-                self.gen_col = 0;
+        if (self.options.source_map != null) {
+            if (std.mem.indexOfScalar(u8, s, '\n')) |first_nl| {
+                var lines: u32 = 1;
+                var last_nl = first_nl;
+                var pos = first_nl + 1;
+                while (std.mem.indexOfScalarPos(u8, s, pos, '\n')) |nl| {
+                    lines += 1;
+                    last_nl = nl;
+                    pos = nl + 1;
+                }
+                self.gen_line += lines;
+                self.gen_col = @intCast(s.len - last_nl - 1);
             } else {
-                self.gen_col += 1;
+                self.gen_col += @intCast(s.len);
             }
+        }
+    }
+
+    fn ensureSrcLineStarts(self: *Printer, src: []const u8) !void {
+        if (self.src_line_starts_built) return;
+        self.src_line_starts_built = true;
+        try self.src_line_starts.append(self.gpa, 0);
+        const Vec = @Vector(16, u8);
+        const nl_vec: Vec = @splat('\n');
+        var i: usize = 0;
+        while (i + 16 <= src.len) : (i += 16) {
+            const chunk: Vec = src[i..][0..16].*;
+            var bits: u16 = @bitCast(chunk == nl_vec);
+            while (bits != 0) {
+                const off = @ctz(bits);
+                try self.src_line_starts.append(self.gpa, @intCast(i + off + 1));
+                bits &= bits - 1;
+            }
+        }
+        while (i < src.len) : (i += 1) {
+            if (src[i] == '\n') try self.src_line_starts.append(self.gpa, @intCast(i + 1));
         }
     }
 
@@ -719,17 +759,35 @@ pub const Printer = struct {
     fn mapAt(self: *Printer, src_byte_pos: u32) !void {
         const sm = self.options.source_map orelse return;
         const src = self.source orelse return;
-        var line: u32 = 0;
-        var col: u32 = 0;
-        var i: u32 = 0;
-        while (i < src_byte_pos and i < src.len) : (i += 1) {
-            if (src[i] == '\n') {
-                line += 1;
-                col = 0;
-            } else {
-                col += 1;
+        const clamped: u32 = @min(src_byte_pos, @as(u32, @intCast(src.len)));
+        try self.ensureSrcLineStarts(src);
+        const starts = self.src_line_starts.items;
+        var line: u32 = self.last_src_line;
+        // Fast monotonic check (most AST nodes are emitted in ascending source order).
+        if (line < starts.len and starts[line] <= clamped and
+            (line + 1 >= starts.len or clamped < starts[line + 1]))
+        {
+            // exact hit
+        } else if (line + 1 < starts.len and starts[line + 1] <= clamped and
+            (line + 2 >= starts.len or clamped < starts[line + 2]))
+        {
+            line += 1;
+        } else {
+            // Binary search for greatest starts[mid] <= clamped.
+            var lo: usize = 0;
+            var hi: usize = starts.len;
+            while (lo + 1 < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (starts[mid] <= clamped) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
+            line = @intCast(lo);
         }
+        self.last_src_line = line;
+        const col: u32 = clamped - starts[line];
         try sm.addMapping(.{
             .gen_line = self.gen_line,
             .gen_col = self.gen_col,
@@ -742,6 +800,16 @@ pub const Printer = struct {
 
     fn writeNewlineIndent(self: *Printer) !void {
         try self.write(self.options.newline);
+        if (self.depth == 0) return;
+        if (std.mem.eql(u8, self.options.indent, "  ")) {
+            var rem: usize = @as(usize, self.depth) * 2;
+            while (rem > 0) {
+                const n = @min(rem, SPACES64.len);
+                try self.write(SPACES64[0..n]);
+                rem -= n;
+            }
+            return;
+        }
         var i: u32 = 0;
         while (i < self.depth) : (i += 1) {
             try self.write(self.options.indent);
@@ -754,6 +822,9 @@ pub const Printer = struct {
 
     /// Public entry: emit a complete source-file as JavaScript.
     pub fn printSourceFile(self: *Printer, root: NodeId) !void {
+        if (self.source) |src| {
+            try self.out.ensureTotalCapacity(self.gpa, src.len);
+        }
         const stmts = hir_mod.blockStmts(self.hir, root);
         // `importHelpers: true` — emit a tslib import for the runtime
         // helpers we may reference (`__awaiter`, `__decorate`, etc.).

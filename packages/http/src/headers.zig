@@ -43,8 +43,13 @@ pub const Headers = struct {
         try self.map.put(lower_name, owned_value);
     }
 
-    /// Get a header value (case-insensitive name)
+    /// Get a header value (case-insensitive name) with stack-buffered lowercasing (0 heap allocs).
     pub fn get(self: *const Headers, name: []const u8) ?[]const u8 {
+        var stack_buf: [128]u8 = undefined;
+        if (name.len <= stack_buf.len) {
+            for (name, 0..) |c, i| stack_buf[i] = std.ascii.toLower(c);
+            return self.map.get(stack_buf[0..name.len]);
+        }
         const lower_name = self.toLower(name) catch return null;
         defer self.allocator.free(lower_name);
         return self.map.get(lower_name);
@@ -81,6 +86,15 @@ pub const Headers = struct {
 
     /// Remove a header (case-insensitive name)
     pub fn remove(self: *Headers, name: []const u8) void {
+        var stack_buf: [128]u8 = undefined;
+        if (name.len <= stack_buf.len) {
+            for (name, 0..) |c, i| stack_buf[i] = std.ascii.toLower(c);
+            if (self.map.fetchRemove(stack_buf[0..name.len])) |old| {
+                self.allocator.free(old.key);
+                self.allocator.free(old.value);
+            }
+            return;
+        }
         const lower_name = self.toLower(name) catch return;
         defer self.allocator.free(lower_name);
 
