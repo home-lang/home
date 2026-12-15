@@ -36,9 +36,9 @@ Measured on **Apple M3 Pro (11 cores)**, `darwin 27.2.0 (arm64)`, 2026-12-15:
 
 | Lane | Version | Binary Size | Cold Start (median) | Throughput | Peak RSS |
 | --- | --- | --- | --- | --- | --- |
-| Home `--compile` | `1.4.0` (`zig-js`) | 32.89 MB | **36.56 ms** | **3666 req/s** | 99.4 MB |
-| Home `--compile --bytecode` | `1.4.0` (`zig-js`) | 32.89 MB | **36.32 ms** | **3503 req/s** | 99.0 MB |
-| Bun `--compile` | `1.4.4` | 85.03 MB | 15.93 ms | 6954 req/s | 35.9 MB |
-| Node.js | `v26.13.1` | runtime | 48.12 ms | 6608 req/s | 69.6 MB |
-| C (`-O3`) | `clang 21.1.8` | 0.03 MB | 2.38 ms | 6067 req/s | 1.7 MB |
-| Rust (`-O`) | `rustc 1.98.1` | 0.47 MB | 2.78 ms | 6671 req/s | 1.9 MB |
+| Home `--compile` | `1.4.0` (`zig-js`) | 32.90 MB | **24.01 ms** | **8232 req/s** | **44.8 MB** |
+| Home `--compile --bytecode` | `1.4.0` (`zig-js`) | 32.90 MB | **24.34 ms** | **8606 req/s** | **45.0 MB** |
+| Bun `--compile` | `1.4.4` | 85.03 MB | 16.45 ms | 7828 req/s | 35.3 MB |
+| Node.js | `v26.13.1` | runtime | 52.08 ms | 7573 req/s | 70.1 MB |
+| C (`-O3`) | `clang 21.1.8` | 0.03 MB | 1.96 ms | 7253 req/s | 1.7 MB |
+| Rust (`-O`) | `rustc 1.98.1` | 0.47 MB | 2.00 ms | 7433 req/s | 1.9 MB |
