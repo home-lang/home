@@ -123,9 +123,13 @@ pub const OverflowEntry = struct {
 
 /// Dynamic overflow map attached lazily ONLY when a non-sealed `AotObject` gets an
 /// unexpected expando property or dynamic `delete`.
+/// Uses linear scan for <= 8 entries (cache-line optimal) and upgrades to an O(1)
+/// hash index automatically above 8 entries.
 pub const OverflowMap = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayListUnmanaged(OverflowEntry) = .empty,
+    /// Optional O(1) key -> entry index table populated once `entries.items.len > 8`.
+    index: ?std.StringHashMapUnmanaged(u32) = null,
     /// Bitmask of inline shape slots that were dynamically `delete`d.
     deleted_inline_mask: u64 = 0,
 
@@ -136,12 +140,18 @@ pub const OverflowMap = struct {
     }
 
     pub fn destroy(self: *OverflowMap) void {
+        if (self.index) |*idx| idx.deinit(self.allocator);
         for (self.entries.items) |e| self.allocator.free(e.key);
         self.entries.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
     pub fn get(self: *const OverflowMap, key: []const u8) ?Value {
+        if (self.index) |*idx| {
+            const slot = idx.get(key) orelse return null;
+            const e = self.entries.items[slot];
+            return if (!e.deleted) e.value else null;
+        }
         for (self.entries.items) |e| {
             if (!e.deleted and std.mem.eql(u8, e.key, key)) return e.value;
         }
@@ -149,6 +159,19 @@ pub const OverflowMap = struct {
     }
 
     pub fn put(self: *OverflowMap, key: []const u8, val: Value) !void {
+        if (self.index) |*idx| {
+            if (idx.get(key)) |slot| {
+                self.entries.items[slot].value = val;
+                self.entries.items[slot].deleted = false;
+                return;
+            }
+            const dup = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(dup);
+            const new_slot: u32 = @intCast(self.entries.items.len);
+            try self.entries.append(self.allocator, .{ .key = dup, .value = val });
+            try idx.put(self.allocator, dup, new_slot);
+            return;
+        }
         for (self.entries.items) |*e| {
             if (std.mem.eql(u8, e.key, key)) {
                 e.value = val;
@@ -159,9 +182,25 @@ pub const OverflowMap = struct {
         const dup = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(dup);
         try self.entries.append(self.allocator, .{ .key = dup, .value = val });
+        if (self.entries.items.len > 8) {
+            var idx: std.StringHashMapUnmanaged(u32) = .empty;
+            try idx.ensureTotalCapacity(self.allocator, @intCast(self.entries.items.len * 2));
+            for (self.entries.items, 0..) |e, i| {
+                idx.putAssumeCapacity(e.key, @intCast(i));
+            }
+            self.index = idx;
+        }
     }
 
     pub fn deleteKey(self: *OverflowMap, key: []const u8) bool {
+        if (self.index) |*idx| {
+            const slot = idx.get(key) orelse return false;
+            if (!self.entries.items[slot].deleted) {
+                self.entries.items[slot].deleted = true;
+                return true;
+            }
+            return false;
+        }
         for (self.entries.items) |*e| {
             if (!e.deleted and std.mem.eql(u8, e.key, key)) {
                 e.deleted = true;
@@ -301,24 +340,51 @@ pub const AotObjectHeader = extern struct {
         return keys.toOwnedSlice(allocator);
     }
 
+    /// Append this object's JSON directly into `out` in O(F) with zero key-list allocation,
+    /// zero per-field re-hashing, and zero intermediate nested-object buffers.
+    pub fn stringifyJsonInto(self: *const AotObjectHeader, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) std.mem.Allocator.Error!void {
+        try out.append(allocator, '{');
+        var first = true;
+        const ov_opt = self.overflow;
+        const del_mask: u64 = if (ov_opt) |ov| ov.deleted_inline_mask else 0;
+        for (self.shape.fieldSlice()) |f| {
+            if (f.slot_index < 64 and (del_mask & (@as(u64, 1) << @intCast(f.slot_index))) != 0) {
+                continue;
+            }
+            const raw = self.readRawSlot(f.slot_index);
+            const v: Value = switch (f.kind) {
+                .nanbox, .aot_obj => Value.fromBits(raw),
+                .i32_val => Value.fromI32(@bitCast(@as(u32, @truncate(raw)))),
+                .i64_val => Value.fromI64(@bitCast(raw)),
+                .f64_val => Value.fromNumber(@bitCast(raw)),
+                .bool_val => Value.fromBool(raw != 0),
+            };
+            if (v.tag() == .undefined or v.tag() == .closure) continue;
+            if (!first) try out.append(allocator, ',');
+            first = false;
+            try appendJsonString(allocator, out, f.name.slice());
+            try out.append(allocator, ':');
+            try appendJsonValue(allocator, out, v);
+        }
+        if (ov_opt) |ov| {
+            for (ov.entries.items) |e| {
+                if (e.deleted) continue;
+                if (e.value.tag() == .undefined or e.value.tag() == .closure) continue;
+                if (!first) try out.append(allocator, ',');
+                first = false;
+                try appendJsonString(allocator, out, e.key);
+                try out.append(allocator, ':');
+                try appendJsonValue(allocator, out, e.value);
+            }
+        }
+        try out.append(allocator, '}');
+    }
+
     /// Serialize to compact JSON matching `JSON.stringify` for AOT objects.
     pub fn stringifyJson(self: *const AotObjectHeader, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.append(allocator, '{');
-        const keys = try self.ownKeys(allocator);
-        defer allocator.free(keys);
-        var first = true;
-        for (keys) |k| {
-            const v = self.getProperty(k);
-            if (v.tag() == .undefined or v.tag() == .closure) continue;
-            if (!first) try out.append(allocator, ',');
-            first = false;
-            try appendJsonString(allocator, &out, k);
-            try out.append(allocator, ':');
-            try appendJsonValue(allocator, &out, v);
-        }
-        try out.append(allocator, '}');
+        try self.stringifyJsonInto(allocator, &out);
         return out.toOwnedSlice(allocator);
     }
 
@@ -374,11 +440,7 @@ fn appendJsonValue(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8
         .null, .undefined => try out.appendSlice(allocator, "null"),
         .boolean => try out.appendSlice(allocator, if (v.asBool()) "true" else "false"),
         .string => try appendJsonString(allocator, out, v.asPtr(StrCell).slice()),
-        .object => {
-            const nested = try v.asPtr(AotObjectHeader).stringifyJson(allocator);
-            defer allocator.free(nested);
-            try out.appendSlice(allocator, nested);
-        },
+        .object => try v.asPtr(AotObjectHeader).stringifyJsonInto(allocator, out),
         .closure, .array => try out.appendSlice(allocator, "null"),
     }
 }

@@ -103,7 +103,7 @@ fn totalChanges(s: OptStats) usize {
 fn optimizeFunctionRound(allocator: std.mem.Allocator, f: *ir.FunctionIr, level: OptLevel, stats: *OptStats) !void {
     try promoteAndForwardLocals(allocator, f, stats);
     try eliminateBoxUnbox(allocator, f, stats);
-    try foldAndSimplify(f, stats);
+    try foldAndSimplify(allocator, f, stats);
     try simplifyCfg(allocator, f, stats);
     if (level == .O2 or level == .O3 or level == .Os or level == .Oz) {
         try eliminateRedundantShapeGuards(f, stats);
@@ -339,6 +339,10 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
         }
     }
 
+    // Batched O(I) value-remapping table (eliminates O(I^2) per-replacement full-function scans).
+    var remap: ?[]ir.ValueId = null;
+    defer if (remap) |r| allocator.free(r);
+
     // 1. Single-store promotion: if `alloc_local` is stored exactly once in entry block `bb0`
     // (or in the same block as all its loads), promote straight to SSA value!
     for (f.insts.items) |*inst| {
@@ -359,9 +363,15 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
                     }
                 }
                 if (!load_before_store) {
+                    const target_val = if (remap) |r| resolveRemap(r, store_inst.b) else store_inst.b;
                     for (f.insts.items) |*other| {
                         if (!other.dead and other.op == .load_local and other.a == slot) {
-                            replaceAllUses(f, other.id, store_inst.b);
+                            if (remap == null) {
+                                const buf = try allocator.alloc(ir.ValueId, n);
+                                @memset(buf, ir.NONE_VAL);
+                                remap = buf;
+                            }
+                            remap.?[other.id] = target_val;
                             other.dead = true;
                             stats.local_loads_forwarded += 1;
                         }
@@ -373,6 +383,10 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
             }
         }
     }
+    if (remap) |r| {
+        applyValueRemap(f, r);
+        @memset(r, ir.NONE_VAL);
+    }
 
     // 2. Intra-block store-to-load forwarding, dead-store elimination, and zero-init skip!
     var known_val = std.AutoHashMap(ir.ValueId, ir.ValueId).init(allocator);
@@ -381,6 +395,7 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
     defer unread_store.deinit();
     var seen_load = std.AutoHashMap(ir.ValueId, bool).init(allocator);
     defer seen_load.deinit();
+    var has_block_remaps = false;
 
     for (f.blocks.items) |blk| {
         if (blk.is_dead) continue;
@@ -401,13 +416,20 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
                     f.insts.items[prev_sid].dead = true;
                     stats.dead_insts_removed += 1;
                 }
-                try known_val.put(inst.a, inst.b);
+                const stored_v = if (remap) |r| resolveRemap(r, inst.b) else inst.b;
+                try known_val.put(inst.a, stored_v);
                 try unread_store.put(inst.a, iid);
             } else if (inst.op == .load_local and inst.a != ir.NONE_VAL) {
                 try seen_load.put(inst.a, true);
                 _ = unread_store.remove(inst.a);
                 if (known_val.get(inst.a)) |val| {
-                    replaceAllUses(f, iid, val);
+                    if (remap == null) {
+                        const buf = try allocator.alloc(ir.ValueId, n);
+                        @memset(buf, ir.NONE_VAL);
+                        remap = buf;
+                    }
+                    remap.?[iid] = resolveRemap(remap.?, val);
+                    has_block_remaps = true;
                     inst.dead = true;
                     stats.local_loads_forwarded += 1;
                 } else {
@@ -415,6 +437,9 @@ fn promoteAndForwardLocals(allocator: std.mem.Allocator, f: *ir.FunctionIr, stat
                 }
             }
         }
+    }
+    if (has_block_remaps) {
+        if (remap) |r| applyValueRemap(f, r);
     }
 }
 
@@ -454,9 +479,42 @@ fn eliminateBoxUnbox(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *Op
 // Pass 4: Complete Constant Folding, Algebraic Identities & Branch Folding
 // ============================================================================
 
-fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
-    for (f.insts.items) |*inst| {
+fn isExactF64Pow2(v: f64) bool {
+    if (!std.math.isFinite(v) or v == 0.0) return false;
+    const bits: u64 = @bitCast(v);
+    const exp: u64 = (bits >> 52) & 0x7FF;
+    const mant: u64 = bits & 0x000F_FFFF_FFFF_FFFF;
+    // Normal power of 2 whose reciprocal (2046 - exp) is also normal (exp in 2..2044).
+    return mant == 0 and exp >= 2 and exp <= 2044;
+}
+
+fn foldAndSimplify(allocator: std.mem.Allocator, f: *ir.FunctionIr, stats: *OptStats) !void {
+    const n = f.insts.items.len;
+    if (n == 0) return;
+    var remap: ?[]ir.ValueId = null;
+    defer if (remap) |r| allocator.free(r);
+
+    const recordRemap = struct {
+        fn set(alloc: std.mem.Allocator, rm: *?[]ir.ValueId, count: usize, old_v: ir.ValueId, new_v: ir.ValueId) !void {
+            if (rm.* == null) {
+                const buf = try alloc.alloc(ir.ValueId, count);
+                @memset(buf, ir.NONE_VAL);
+                rm.* = buf;
+            }
+            rm.*.?[old_v] = resolveRemap(rm.*.?, new_v);
+        }
+    }.set;
+
+    var idx: usize = 0;
+    while (idx < n) : (idx += 1) {
+        const inst = &f.insts.items[idx];
         if (inst.dead) continue;
+        // Resolve already-remapped operands on the fly so cascading folds work in 1 O(I) pass!
+        if (remap) |r| {
+            if (inst.a != ir.NONE_VAL) inst.a = resolveRemap(r, inst.a);
+            if (inst.b != ir.NONE_VAL) inst.b = resolveRemap(r, inst.b);
+            if (inst.c != ir.NONE_VAL) inst.c = resolveRemap(r, inst.c);
+        }
 
         // Constant branch folding: `br_if(const_bool)` -> `br`.
         if (inst.op == .br_if and inst.a != ir.NONE_VAL) {
@@ -475,14 +533,14 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
         // Branchless `select` simplification.
         if (inst.op == .select and inst.a != ir.NONE_VAL and inst.b != ir.NONE_VAL and inst.c != ir.NONE_VAL) {
             if (inst.b == inst.c) {
-                replaceAllUses(f, inst.id, inst.b);
+                try recordRemap(allocator, &remap, n, inst.id, inst.b);
                 inst.dead = true;
                 stats.algebraic_simplified += 1;
                 continue;
             }
             const cond = f.insts.items[inst.a];
             if (cond.op == .const_bool or cond.op == .const_i64) {
-                replaceAllUses(f, inst.id, if (cond.imm_i64 != 0) inst.b else inst.c);
+                try recordRemap(allocator, &remap, n, inst.id, if (cond.imm_i64 != 0) inst.b else inst.c);
                 inst.dead = true;
                 stats.constants_folded += 1;
                 continue;
@@ -501,7 +559,7 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
                         inst.imm_i64 = -%src.imm_i64;
                         stats.constants_folded += 1;
                     } else if (src.op == .neg_i64 and src.a != ir.NONE_VAL) {
-                        replaceAllUses(f, inst.id, src.a);
+                        try recordRemap(allocator, &remap, n, inst.id, src.a);
                         inst.dead = true;
                         stats.algebraic_simplified += 1;
                     }
@@ -514,7 +572,7 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
                         inst.imm_i64 = ~src.imm_i64;
                         stats.constants_folded += 1;
                     } else if (src.op == .bit_not and src.a != ir.NONE_VAL) {
-                        replaceAllUses(f, inst.id, src.a);
+                        try recordRemap(allocator, &remap, n, inst.id, src.a);
                         inst.dead = true;
                         stats.algebraic_simplified += 1;
                     }
@@ -711,7 +769,7 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
                     continue;
                 },
                 .bit_and, .bit_or => {
-                    replaceAllUses(f, inst.id, inst.a);
+                    try recordRemap(allocator, &remap, n, inst.id, inst.a);
                     inst.dead = true;
                     stats.algebraic_simplified += 1;
                     continue;
@@ -742,7 +800,7 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
             switch (inst.op) {
                 .add_i64, .sub_i64, .bit_or, .bit_xor, .shl, .shr, .ushr => {
                     if (k == 0) {
-                        replaceAllUses(f, inst.id, inst.a);
+                        try recordRemap(allocator, &remap, n, inst.id, inst.a);
                         inst.dead = true;
                         stats.algebraic_simplified += 1;
                         continue;
@@ -750,7 +808,7 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
                 },
                 .mul_i64, .div_i64 => {
                     if (k == 1) {
-                        replaceAllUses(f, inst.id, inst.a);
+                        try recordRemap(allocator, &remap, n, inst.id, inst.a);
                         inst.dead = true;
                         stats.algebraic_simplified += 1;
                         continue;
@@ -767,7 +825,7 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
                 },
                 .bit_and => {
                     if (k == -1) {
-                        replaceAllUses(f, inst.id, inst.a);
+                        try recordRemap(allocator, &remap, n, inst.id, inst.a);
                         inst.dead = true;
                         stats.algebraic_simplified += 1;
                         continue;
@@ -790,7 +848,7 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
             switch (inst.op) {
                 .add_i64, .bit_or, .bit_xor => {
                     if (k == 0) {
-                        replaceAllUses(f, inst.id, inst.b);
+                        try recordRemap(allocator, &remap, n, inst.id, inst.b);
                         inst.dead = true;
                         stats.algebraic_simplified += 1;
                         continue;
@@ -798,7 +856,7 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
                 },
                 .mul_i64 => {
                     if (k == 1) {
-                        replaceAllUses(f, inst.id, inst.b);
+                        try recordRemap(allocator, &remap, n, inst.id, inst.b);
                         inst.dead = true;
                         stats.algebraic_simplified += 1;
                         continue;
@@ -822,7 +880,47 @@ fn foldAndSimplify(f: *ir.FunctionIr, stats: *OptStats) !void {
                 inst.b = tmp;
             }
         }
+        // 3. Exact IEEE-754 floating-point algebraic identities & power-of-2 reciprocal strength reduction.
+        if (rhs.op == .const_f64) {
+            const k = rhs.imm_f64;
+            if ((inst.op == .mul_f64 or inst.op == .div_f64) and k == 1.0) {
+                try recordRemap(allocator, &remap, n, inst.id, inst.a);
+                inst.dead = true;
+                stats.algebraic_simplified += 1;
+                continue;
+            }
+            if (inst.op == .mul_f64 and k == 2.0) {
+                inst.op = .add_f64;
+                inst.b = inst.a;
+                stats.algebraic_simplified += 1;
+                continue;
+            }
+            if (inst.op == .div_f64 and isExactF64Pow2(k) and k != 1.0 and f.blocks.items.len > 0) {
+                // Bit-for-bit identical in IEEE-754 for normal powers of 2: x / 2^p == x * 2^-p!
+                const recip = 1.0 / k;
+                const inv_id: ir.ValueId = @intCast(f.insts.items.len);
+                try f.insts.append(f.allocator, .{ .id = inv_id, .op = .const_f64, .ty = .f64_t, .imm_f64 = recip });
+                // Insert before bb0's terminator so bb0 stays well-formed and dominates all blocks.
+                const bb0 = &f.blocks.items[0].insts;
+                const insert_at: usize = if (bb0.items.len > 0 and f.insts.items[bb0.items[bb0.items.len - 1]].op.isTerminator())
+                    bb0.items.len - 1
+                else
+                    bb0.items.len;
+                try bb0.insert(f.allocator, insert_at, inv_id);
+                // Re-fetch inst after f.insts append may have reallocated.
+                f.insts.items[idx].op = .mul_f64;
+                f.insts.items[idx].b = inv_id;
+                stats.algebraic_simplified += 1;
+                continue;
+            }
+        } else if (lhs.op == .const_f64 and inst.op == .mul_f64 and lhs.imm_f64 == 1.0) {
+            try recordRemap(allocator, &remap, n, inst.id, inst.b);
+            inst.dead = true;
+            stats.algebraic_simplified += 1;
+            continue;
+        }
     }
+    if (remap) |r| applyValueRemap(f, r);
 }
 
 // ============================================================================
@@ -985,10 +1083,12 @@ fn promoteNonEscapingObjectsAndSroa(allocator: std.mem.Allocator, f: *ir.Functio
         }
     }
 
-    // Intra-block SROA store-to-load forwarding for stack-promoted objects.
+    // Intra-block SROA store-to-load forwarding for stack-promoted objects (batched O(I) remap).
     const SlotKey = struct { obj: ir.ValueId, slot: u16 };
     var known = std.AutoHashMap(SlotKey, ir.ValueId).init(allocator);
     defer known.deinit();
+    var sroa_remap: ?[]ir.ValueId = null;
+    defer if (sroa_remap) |r| allocator.free(r);
 
     for (f.blocks.items) |blk| {
         if (blk.is_dead) continue;
@@ -997,16 +1097,23 @@ fn promoteNonEscapingObjectsAndSroa(allocator: std.mem.Allocator, f: *ir.Functio
             const inst = &f.insts.items[iid];
             if (inst.dead) continue;
             if (inst.op == .store_field and inst.a != ir.NONE_VAL and f.insts.items[inst.a].op == .alloc_stack_obj) {
-                try known.put(.{ .obj = inst.a, .slot = inst.slot_index }, inst.b);
+                const val = if (sroa_remap) |r| resolveRemap(r, inst.b) else inst.b;
+                try known.put(.{ .obj = inst.a, .slot = inst.slot_index }, val);
             } else if (inst.op == .load_field and inst.a != ir.NONE_VAL and f.insts.items[inst.a].op == .alloc_stack_obj) {
                 if (known.get(.{ .obj = inst.a, .slot = inst.slot_index })) |val| {
-                    replaceAllUses(f, inst.id, val);
+                    if (sroa_remap == null) {
+                        const buf = try allocator.alloc(ir.ValueId, n);
+                        @memset(buf, ir.NONE_VAL);
+                        sroa_remap = buf;
+                    }
+                    sroa_remap.?[inst.id] = resolveRemap(sroa_remap.?, val);
                     inst.dead = true;
                     stats.loads_forwarded += 1;
                 }
             }
         }
     }
+    if (sroa_remap) |r| applyValueRemap(f, r);
 
     // Full scalar replacement: if a stack-promoted object has NO remaining non-store uses,
     // eliminate all its `store_field`s and the `alloc_stack_obj` completely (0 stack bytes, 0 insns)!

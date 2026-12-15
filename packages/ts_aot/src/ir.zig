@@ -414,6 +414,8 @@ pub const ModuleIr = struct {
     functions: std.ArrayListUnmanaged(FunctionIr) = .empty,
     /// Static UTF-8 string pool indexed by `.const_str` `imm_i64` (emitted into `.rodata`).
     strings: std.ArrayListUnmanaged([]u8) = .empty,
+    /// O(1) string-pool deduplication index (keys borrow slices owned by `strings`).
+    string_index: std.StringHashMapUnmanaged(u32) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) ModuleIr {
         return .{ .allocator = allocator };
@@ -422,16 +424,18 @@ pub const ModuleIr = struct {
     pub fn deinit(self: *ModuleIr) void {
         for (self.functions.items) |*f| f.deinit();
         self.functions.deinit(self.allocator);
+        self.string_index.deinit(self.allocator);
         for (self.strings.items) |s| self.allocator.free(s);
         self.strings.deinit(self.allocator);
     }
 
     pub fn addString(self: *ModuleIr, text: []const u8) !u32 {
-        for (self.strings.items, 0..) |existing, i| {
-            if (std.mem.eql(u8, existing, text)) return @intCast(i);
-        }
+        if (self.string_index.get(text)) |existing_id| return existing_id;
         const id: u32 = @intCast(self.strings.items.len);
-        try self.strings.append(self.allocator, try self.allocator.dupe(u8, text));
+        const duped = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(duped);
+        try self.strings.append(self.allocator, duped);
+        try self.string_index.put(self.allocator, duped, id);
         return id;
     }
 

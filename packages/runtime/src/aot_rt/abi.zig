@@ -746,9 +746,9 @@ pub export fn __home_rt_packed_arr_new(initial_cap: u64) callconv(.c) ?*PackedAr
     const cap = @max(initial_cap, 8);
     const hdr_mem = g_nursery.alloc(@sizeOf(PackedArray)) orelse return null;
     const arr: *PackedArray = @ptrCast(hdr_mem);
-    const buf = std.heap.c_allocator.alloc(u64, @intCast(cap)) catch return null;
-    @memset(buf, 0);
-    arr.* = .{ .data = buf.ptr, .len = 0, .cap = cap };
+    // Use calloc so large allocations receive OS demand-paged zero pages without eager memset faults.
+    const raw = std.c.calloc(@intCast(cap), @sizeOf(u64)) orelse return null;
+    arr.* = .{ .data = @ptrCast(@alignCast(raw)), .len = 0, .cap = cap };
     return arr;
 }
 
@@ -778,14 +778,15 @@ pub export fn __home_rt_packed_arr_set(arr_opt: ?*PackedArray, idx: i64, bits: u
     if (idx < 0) return bits;
     const uidx: u64 = @intCast(idx);
     if (uidx >= arr.cap) {
-        const new_cap = @max(uidx + 1, arr.cap * 2);
-        const new_buf = std.heap.c_allocator.alloc(u64, @intCast(new_cap)) catch return bits;
-        @memset(new_buf, 0);
-        if (arr.data) |old| {
-            @memcpy(new_buf[0..@intCast(arr.len)], old[0..@intCast(arr.len)]);
-            std.heap.c_allocator.free(old[0..@intCast(arr.cap)]);
+        const old_cap = arr.cap;
+        const new_cap = @max(uidx + 1, if (old_cap >= 65536) old_cap + (old_cap >> 1) else @max(old_cap * 2, 16));
+        const new_bytes = @as(usize, @intCast(new_cap)) * @sizeOf(u64);
+        const raw = std.c.realloc(if (arr.data) |p| @ptrCast(p) else null, new_bytes) orelse return bits;
+        const new_ptr: [*]u64 = @ptrCast(@alignCast(raw));
+        if (new_cap > old_cap) {
+            @memset(new_ptr[@intCast(old_cap)..@intCast(new_cap)], 0);
         }
-        arr.data = new_buf.ptr;
+        arr.data = new_ptr;
         arr.cap = new_cap;
     }
     arr.data.?[@intCast(uidx)] = bits;

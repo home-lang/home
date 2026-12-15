@@ -459,7 +459,7 @@ pub const Arm64SsaBackend = struct {
                                 } else if (is_pm1 and inst.op == .add_i64) {
                                     fused_mul[cand_id] = true;
                                 }
-                            } else if (cand.op == .mul_f64 and inst.op == .add_f64) {
+                            } else if (cand.op == .mul_f64 and (inst.op == .add_f64 or (inst.op == .sub_f64 and cand_id == inst.b))) {
                                 fused_mul[cand_id] = true;
                             }
                         }
@@ -599,9 +599,32 @@ pub const Arm64SsaBackend = struct {
             }
         }
 
+        // Precompute next `store_local` position per local slot inside each block in O(B)
+        // (eliminates O(B^2) inner scans during load_local and store_local coalescing!).
+        const next_store_after = try self.allocator.alloc(u32, n);
+        defer self.allocator.free(next_store_after);
+        @memset(next_store_after, std.math.maxInt(u32));
+
+        const slot_next_store = try self.allocator.alloc(u32, n);
+        defer self.allocator.free(slot_next_store);
+
         // Coalesce `load_local` when its slot lives in a register and isn't clobbered before last use.
         for (emit_order) |bid| {
             const blk = &f.blocks.items[bid];
+            @memset(slot_next_store, std.math.maxInt(u32));
+            var bi: usize = blk.insts.items.len;
+            while (bi > 0) {
+                bi -= 1;
+                const iid = blk.insts.items[bi];
+                const inst = f.insts.items[iid];
+                if (inst.dead) continue;
+                if (inst.op == .load_local and inst.a != ir.NONE_VAL and inst.a < n) {
+                    next_store_after[iid] = slot_next_store[inst.a];
+                } else if (inst.op == .store_local and inst.a != ir.NONE_VAL and inst.a < n) {
+                    next_store_after[iid] = slot_next_store[inst.a];
+                    slot_next_store[inst.a] = def_pos[iid];
+                }
+            }
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
                 if (inst.dead or inst.op != .load_local or crosses_block[iid]) continue;
@@ -609,18 +632,9 @@ pub const Arm64SsaBackend = struct {
                 if (slot == ir.NONE_VAL or slot >= n) continue;
                 const slot_loc = locs[slot];
                 if (slot_loc != .reg and slot_loc != .fp_reg) continue;
-                var clobbered = false;
-                for (blk.insts.items) |other_id| {
-                    const other = f.insts.items[other_id];
-                    if (other.dead) continue;
-                    if (other.op == .store_local and other.a == slot and
-                        def_pos[other_id] > def_pos[iid] and def_pos[other_id] <= last_use_pos[iid])
-                    {
-                        clobbered = true;
-                        break;
-                    }
+                if (next_store_after[iid] > last_use_pos[iid]) {
+                    locs[iid] = slot_loc;
                 }
-                if (!clobbered) locs[iid] = slot_loc;
             }
         }
 
@@ -659,18 +673,7 @@ pub const Arm64SsaBackend = struct {
                     (locs[next.a] == .reg or locs[next.a] == .fp_reg))
                 {
                     if ((inst.ty == .f64_t) == (locs[next.a] == .fp_reg)) {
-                        var slot_clobbered = false;
-                        for (blk.insts.items) |other_id| {
-                            const other = f.insts.items[other_id];
-                            if (other.dead or other_id == nid) continue;
-                            if (other.op == .store_local and other.a == next.a and
-                                def_pos[other_id] > def_pos[nid] and def_pos[other_id] <= last_use_pos[iid])
-                            {
-                                slot_clobbered = true;
-                                break;
-                            }
-                        }
-                        if (!slot_clobbered) {
+                        if (next_store_after[nid] > last_use_pos[iid]) {
                             locs[iid] = locs[next.a];
                             continue;
                         }
@@ -827,6 +830,17 @@ pub const Arm64SsaBackend = struct {
         };
     }
 
+    fn encodeArm64FmovImm8(bits_u: u64) ?u8 {
+        if ((bits_u & 0x0000_FFFF_FFFF_FFFF) != 0) return null;
+        const exp11: u64 = (bits_u >> 52) & 0x7FF;
+        if (exp11 < 0x3FC or exp11 > 0x403) return null;
+        const sign: u8 = @intCast((bits_u >> 63) & 1);
+        const b: u8 = if (exp11 < 0x400) 1 else 0;
+        const cd: u8 = @intCast(exp11 & 0x3);
+        const efgh: u8 = @intCast((bits_u >> 48) & 0xF);
+        return (sign << 7) | (b << 6) | (cd << 4) | efgh;
+    }
+
     fn paramAbiReg(imm: i64) arm64.Assembler.Register {
         return switch (imm) {
             0 => .x0,
@@ -917,8 +931,17 @@ pub const Arm64SsaBackend = struct {
             const d2 = if (fi * 2 + 1 < CALLEE_FP_REGS.len) CALLEE_FP_REGS[fi * 2 + 1] else d1;
             try self.emitFpStpPre(d1, d2);
         }
-        if (plan.spill_bytes > 0 and plan.spill_bytes <= 4095) {
-            try self.asm_buf.subRegImm(.sp, .sp, @intCast(plan.spill_bytes));
+        if (plan.spill_bytes > 0) {
+            if (plan.spill_bytes <= 4095) {
+                try self.asm_buf.subRegImm(.sp, .sp, @intCast(plan.spill_bytes));
+            } else {
+                var rem = plan.spill_bytes;
+                while (rem > 0) {
+                    const chunk: u12 = @intCast(@min(rem, 4080));
+                    try self.asm_buf.subRegImm(.sp, .sp, chunk);
+                    rem -= chunk;
+                }
+            }
         }
     }
 
@@ -939,8 +962,17 @@ pub const Arm64SsaBackend = struct {
             try self.asm_buf.ret();
             return;
         }
-        if (plan.spill_bytes > 0 and plan.spill_bytes <= 4095) {
-            try self.asm_buf.addRegImm(.sp, .sp, @intCast(plan.spill_bytes));
+        if (plan.spill_bytes > 0) {
+            if (plan.spill_bytes <= 4095) {
+                try self.asm_buf.addRegImm(.sp, .sp, @intCast(plan.spill_bytes));
+            } else {
+                var rem = plan.spill_bytes;
+                while (rem > 0) {
+                    const chunk: u12 = @intCast(@min(rem, 4080));
+                    try self.asm_buf.addRegImm(.sp, .sp, chunk);
+                    rem -= chunk;
+                }
+            }
         }
         var fi: usize = fp_pairs;
         while (fi > 0) {
@@ -1314,14 +1346,9 @@ pub const Arm64SsaBackend = struct {
                 const bits_u: u64 = @bitCast(inst.imm_f64);
                 if (bits_u == 0) {
                     try self.emitRaw32(0x9E6703E0 | @as(u32, d)); // fmov d, xzr
-                } else if (bits_u == 0x3FF0000000000000) {
-                    try self.emitRaw32(0x1E6E1000 | @as(u32, d)); // fmov d, #1.0
-                } else if (bits_u == 0x4000000000000000) {
-                    try self.emitRaw32(0x1E601000 | @as(u32, d)); // fmov d, #2.0
-                } else if (bits_u == 0x3FE0000000000000) {
-                    try self.emitRaw32(0x1E6C1000 | @as(u32, d)); // fmov d, #0.5
-                } else if (bits_u == 0xBFF0000000000000) {
-                    try self.emitRaw32(0x1E7E1000 | @as(u32, d)); // fmov d, #-1.0
+                } else if (encodeArm64FmovImm8(bits_u)) |imm8| {
+                    // Full 256-value ARM64 FMOV (immediate, double) in 1 instruction!
+                    try self.emitRaw32(0x1E601000 | (@as(u32, imm8) << 13) | @as(u32, d));
                 } else {
                     try self.asm_buf.movRegImm64(.x16, @bitCast(bits_u));
                     try self.emitFmovGprToFp(d, .x16);
@@ -1361,8 +1388,7 @@ pub const Arm64SsaBackend = struct {
                 if (inst.imm_i64 == 1) return;
                 if (inst.ty == .f64_t) {
                     const d = destFpReg(plan, inst.id, FP_TMP_A);
-                    try self.asm_buf.movRegImm64(.x16, 0);
-                    try self.emitFmovGprToFp(d, .x16);
+                    try self.emitRaw32(0x9E6703E0 | @as(u32, d)); // fmov d, xzr (1 insn)
                     try self.storeFpRegToVal(plan, inst.id, d);
                 } else {
                     const dst = destReg(plan, inst.id, .x16);
@@ -1580,15 +1606,19 @@ pub const Arm64SsaBackend = struct {
             .add_f64, .sub_f64, .mul_f64, .div_f64 => {
                 if (plan.locs[inst.id] == .none) return;
                 const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
-                // Fused Multiply-Add (`fmadd dst, a, b, c` -> 1 instruction!)
-                if (inst.op == .add_f64 and ((inst.a != ir.NONE_VAL and plan.fused_mul[inst.a]) or (inst.b != ir.NONE_VAL and plan.fused_mul[inst.b]))) {
+                // Fused Multiply-Add (`fmadd dst, dn, dm, da` = da + dn * dm) and
+                // Fused Multiply-Sub (`fmsub dst, dn, dm, da` = da - dn * dm) -> 1 instruction!
+                if ((inst.op == .add_f64 and ((inst.a != ir.NONE_VAL and plan.fused_mul[inst.a]) or (inst.b != ir.NONE_VAL and plan.fused_mul[inst.b]))) or
+                    (inst.op == .sub_f64 and inst.b != ir.NONE_VAL and plan.fused_mul[inst.b]))
+                {
                     const b_is_m = (inst.b != ir.NONE_VAL and plan.fused_mul[inst.b]);
                     const mi = f.insts.items[if (b_is_m) inst.b else inst.a];
                     const acc_id = if (b_is_m) inst.a else inst.b;
                     const dn = try self.loadValToFpReg(plan, mi.a, FP_TMP_A);
                     const dm = try self.loadValToFpReg(plan, mi.b, FP_TMP_B);
                     const da = try self.loadValToFpReg(plan, acc_id, 29);
-                    try self.emitRaw32(0x1F400000 | (@as(u32, dm) << 16) | (@as(u32, da) << 10) | (@as(u32, dn) << 5) | @as(u32, dst_d));
+                    const opc: u32 = if (inst.op == .sub_f64) 0x1F408000 else 0x1F400000;
+                    try self.emitRaw32(opc | (@as(u32, dm) << 16) | (@as(u32, da) << 10) | (@as(u32, dn) << 5) | @as(u32, dst_d));
                     try self.storeFpRegToVal(plan, inst.id, dst_d);
                     return;
                 }
