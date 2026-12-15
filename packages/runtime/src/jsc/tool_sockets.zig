@@ -392,15 +392,24 @@ fn tcpConnect(
     if (fd < 0) return errnoJson(cx, getErrno());
     configureNonBlocking(fd);
 
-    if (local_host != null or local_port > 0) {
-        if (parseEndpoint(local_host, @intCast(@max(0, local_port)), if (ep.family == c.AF.INET6) 6 else 4)) |lep| {
+    const has_local_host = local_host != null and local_host.?.len > 0;
+    if (has_local_host or local_port > 0) {
+        const lep = parseEndpoint(
+            if (has_local_host) local_host else null,
+            @intCast(@max(0, local_port)),
+            if (ep.family == c.AF.INET6) 6 else 4,
+        ) orelse {
+            _ = c.close(fd);
+            return errnoJson(cx, @intFromEnum(c.E.INVAL));
+        };
+        if (local_port == 0) {
             var one: c_int = 1;
             _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
-            if (c.bind(fd, &lep.addr.sa, lep.len) != 0) {
-                const err = getErrno();
-                _ = c.close(fd);
-                return errnoJson(cx, err);
-            }
+        }
+        if (c.bind(fd, &lep.addr.sa, lep.len) != 0) {
+            const err = getErrno();
+            _ = c.close(fd);
+            return errnoJson(cx, err);
         }
     }
 

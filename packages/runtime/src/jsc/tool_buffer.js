@@ -332,6 +332,7 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
     const output = Buffer.alloc(size);
     let offset = 0;
     for (const item of list) {
+      if (item.length === 0) continue;
       const count = Math.min(item.length, size - offset);
       if (count <= 0) break;
       setBytes.call(output, subarray.call(item, 0, count), offset);

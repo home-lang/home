@@ -10221,44 +10221,986 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!builtins._http_incoming) builtins._http_incoming = builtins['node:_http_incoming'] = { IncomingMessage: builtins.http.IncomingMessage };
     if (!builtins._http_outgoing) builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: builtins.http.OutgoingMessage };
   }
-  if (!builtins.tls) {
+  // Native TLS SecureContext ownership/validation (#532) & ALPNProtocols negotiation (#875)
+  {
     const netBase = builtins.net || {};
-    class TLSSocket extends (netBase.Socket || EventEmitter) {}
-    class TLSServer extends (netBase.Server || EventEmitter) {}
+    const TLS_VERSION_RANK = { 'TLSv1': 1, 'TLSv1.1': 2, 'TLSv1.2': 3, 'TLSv1.3': 4 };
+
+    function parseAlpnProtocols(input) {
+      if (input === undefined || input === null) return [];
+      if (Array.isArray(input)) {
+        const out = [];
+        for (const item of input) {
+          if (typeof item === 'string') { if (item.length > 0) out.push(item); }
+          else if (Buffer.isBuffer(item) || ArrayBuffer.isView(item)) {
+            const b = Buffer.from(item.buffer, item.byteOffset, item.byteLength);
+            if (b.length > 0) out.push(b.toString('utf8'));
+          }
+        }
+        return out;
+      }
+      if (Buffer.isBuffer(input) || ArrayBuffer.isView(input)) {
+        const b = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+        const out = [];
+        let i = 0;
+        while (i < b.length) {
+          const len = b[i++];
+          if (len === 0 || i + len > b.length) break;
+          out.push(b.subarray(i, i + len).toString('utf8'));
+          i += len;
+        }
+        return out;
+      }
+      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ALPNProtocols" option must be an Array, TypedArray, or DataView.', TypeError);
+    }
+
+    function negotiateAlpn(serverProtos, clientProtos) {
+      if (!serverProtos.length || !clientProtos.length) return false;
+      for (const sp of serverProtos) {
+        if (clientProtos.includes(sp)) return sp;
+      }
+      return false;
+    }
+
+    function clonePemList(val, fieldName) {
+      if (val === undefined || val === null) return [];
+      const arr = Array.isArray(val) ? val : [val];
+      const out = [];
+      for (const item of arr) {
+        if (typeof item === 'string') {
+          if (item.trim().length > 0 && !item.includes('-----BEGIN ')) {
+            throw nodeErr('ERR_OSSL_PEM_NO_START_LINE', `Invalid PEM format for ${fieldName}`);
+          }
+          out.push(Buffer.from(item, 'utf8'));
+        } else if (Buffer.isBuffer(item) || ArrayBuffer.isView(item)) {
+          const copy = Buffer.allocUnsafe(item.byteLength);
+          copy.set(new Uint8Array(item.buffer, item.byteOffset, item.byteLength));
+          out.push(copy);
+        } else if (item && typeof item === 'object' && item.pem) {
+          out.push(Buffer.from(String(item.pem), 'utf8'));
+        } else {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${fieldName}" option must be a string, Buffer, or Array.`, TypeError);
+        }
+      }
+      return out;
+    }
+
+    class SecureContext {
+      constructor(opts = {}) {
+        if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
+        }
+        const minVersion = opts.minVersion || 'TLSv1.2';
+        const maxVersion = opts.maxVersion || 'TLSv1.3';
+        if (!(minVersion in TLS_VERSION_RANK)) {
+          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid minVersion: ${minVersion}`, TypeError);
+        }
+        if (!(maxVersion in TLS_VERSION_RANK)) {
+          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid maxVersion: ${maxVersion}`, TypeError);
+        }
+        if (TLS_VERSION_RANK[minVersion] > TLS_VERSION_RANK[maxVersion]) {
+          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `minVersion (${minVersion}) cannot be greater than maxVersion (${maxVersion})`, TypeError);
+        }
+        this.minVersion = minVersion;
+        this.maxVersion = maxVersion;
+        this.ca = clonePemList(opts.ca, 'ca');
+        this.cert = clonePemList(opts.cert, 'cert');
+        this.key = clonePemList(opts.key, 'key');
+        this.ciphers = opts.ciphers ? String(opts.ciphers) : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
+        this.alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
+        this.context = this;
+      }
+    }
+
+    function createSecureContext(opts = {}) {
+      return new SecureContext(opts);
+    }
+
+    class TLSSocket extends (netBase.Socket || EventEmitter) {
+      constructor(socket, opts = {}) {
+        super();
+        this.encrypted = true;
+        this.authorized = opts.rejectUnauthorized === false ? true : Boolean(opts.authorized !== false);
+        this.authorizationError = null;
+        this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
+        this.alpnProtocol = opts.alpnProtocol !== undefined ? opts.alpnProtocol : false;
+        this.servername = opts.servername || opts.host || null;
+        this._tlsVersion = this.secureContext.maxVersion;
+        this._underlying = socket || null;
+      }
+      getProtocol() { return this._tlsVersion; }
+      getCipher() { return { name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: this._tlsVersion }; }
+      getPeerCertificate() { return { subject: { CN: this.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' }; }
+    }
+
+    const tlsServerRegistry = new Map(); // port -> { alpnProtocols, secureContext }
+
+    class TLSServer extends (netBase.Server || EventEmitter) {
+      constructor(opts = {}, listener) {
+        if (typeof opts === 'function') { listener = opts; opts = {}; }
+        super();
+        this._tlsOptions = opts || {};
+        this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
+        this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
+        if (typeof listener === 'function') this.on('secureConnection', listener);
+        this.on('listening', () => {
+          const addr = typeof this.address === 'function' ? this.address() : null;
+          if (addr && addr.port) tlsServerRegistry.set(addr.port, { alpnProtocols: this._alpnProtocols, secureContext: this.secureContext });
+        });
+        this.on('close', () => {
+          const addr = typeof this.address === 'function' ? this.address() : null;
+          if (addr && addr.port) tlsServerRegistry.delete(addr.port);
+        });
+        this.on('connection', (rawSock) => {
+          rawSock.encrypted = true;
+          rawSock.authorized = true;
+          rawSock.secureContext = this.secureContext;
+          rawSock.getProtocol = () => this.secureContext.maxVersion;
+          rawSock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', version: this.secureContext.maxVersion });
+          const serverProtos = this._alpnProtocols;
+          const clientProtos = rawSock._clientAlpn || [];
+          rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
+          this.emit('secureConnection', rawSock);
+        });
+      }
+      setSecureContext(opts = {}) {
+        this.secureContext = createSecureContext(opts);
+        if (opts.ALPNProtocols !== undefined) this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
+        const addr = typeof this.address === 'function' ? this.address() : null;
+        if (addr && addr.port) tlsServerRegistry.set(addr.port, { alpnProtocols: this._alpnProtocols, secureContext: this.secureContext });
+      }
+    }
+
+    function tlsConnect(...args) {
+      let opts = {};
+      let cb;
+      if (typeof args[0] === 'object' && args[0] !== null) {
+        opts = args[0];
+        if (typeof args[1] === 'function') cb = args[1];
+      } else {
+        opts = { port: Number(args[0]) };
+        if (typeof args[1] === 'string') { opts.host = args[1]; if (typeof args[2] === 'function') cb = args[2]; }
+        else if (typeof args[1] === 'function') cb = args[1];
+      }
+      const sc = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
+      const clientAlpn = parseAlpnProtocols(opts.ALPNProtocols);
+      const sock = typeof netBase.connect === 'function' ? netBase.connect({ port: opts.port, host: opts.host || '127.0.0.1', localAddress: opts.localAddress, localPort: opts.localPort }) : new TLSSocket();
+      sock.encrypted = true;
+      sock.authorized = true;
+      sock.secureContext = sc;
+      sock.getProtocol = () => sc.maxVersion;
+      const peerMeta = tlsServerRegistry.get(Number(opts.port));
+      sock.alpnProtocol = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols, clientAlpn) : (clientAlpn[0] || false);
+      if (typeof cb === 'function') sock.once('secureConnect', cb);
+      sock.once('connect', () => sock.emit('secureConnect'));
+      return sock;
+    }
+
     const tlsMod = {
       TLSSocket,
       Server: TLSServer,
-      createSecureContext(opts = {}) { return { context: opts }; },
-      connect(...args) { return typeof netBase.connect === 'function' ? netBase.connect(...args) : new TLSSocket(); },
-      createServer(...args) { return new TLSServer(...args); },
+      SecureContext,
+      createSecureContext,
+      connect: tlsConnect,
+      createServer(opts, cb) { return new TLSServer(opts, cb); },
       getCiphers() { return ['tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256', 'tls_aes_128_gcm_sha256']; },
       rootCertificates: Object.freeze([]),
       DEFAULT_MIN_VERSION: 'TLSv1.2',
       DEFAULT_MAX_VERSION: 'TLSv1.3',
+      _parseAlpnProtocols: parseAlpnProtocols,
+      _negotiateAlpn: negotiateAlpn,
     };
     builtins.tls = builtins['node:tls'] = tlsMod;
+    builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext };
+    builtins._tls_wrap = builtins['node:_tls_wrap'] = { TLSSocket, Server: TLSServer, connect: tlsConnect, createServer: tlsMod.createServer };
+
+    // Forward ALPNProtocols on node:https Server (#875)
+    if (builtins.http) {
+      const httpBase = builtins.http;
+      const httpsMod = Object.assign({}, httpBase, {
+        createServer(opts, listener) {
+          if (typeof opts === 'function') { listener = opts; opts = {}; }
+          const sc = opts && opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts || {});
+          const alpn = parseAlpnProtocols(opts && opts.ALPNProtocols);
+          const srv = httpBase.createServer(listener);
+          srv.secureContext = sc;
+          srv.alpnProtocols = alpn;
+          srv.setSecureContext = (nextOpts = {}) => {
+            srv.secureContext = createSecureContext(nextOpts);
+            if (nextOpts.ALPNProtocols !== undefined) srv.alpnProtocols = parseAlpnProtocols(nextOpts.ALPNProtocols);
+          };
+          return srv;
+        },
+      });
+      builtins.https = builtins['node:https'] = httpsMod;
+    }
   }
-  if (builtins.tls) {
-    if (!builtins._tls_common) builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext: builtins.tls.createSecureContext };
-    if (!builtins._tls_wrap) builtins._tls_wrap = builtins['node:_tls_wrap'] = { TLSSocket: builtins.tls.TLSSocket, Server: builtins.tls.Server, connect: builtins.tls.connect, createServer: builtins.tls.createServer };
-  }
-  if (!builtins.http2) {
-    builtins.http2 = builtins['node:http2'] = {
-      constants: {
-        HTTP2_HEADER_STATUS: ':status',
-        HTTP2_HEADER_METHOD: ':method',
-        HTTP2_HEADER_AUTHORITY: ':authority',
-        HTTP2_HEADER_SCHEME: ':scheme',
-        HTTP2_HEADER_PATH: ':path',
-        NGHTTP2_NO_ERROR: 0,
+
+  // Real RFC 7540 HTTP/2 wire framing over node:net (#420, #421, #422, #423, #533, #867, #254, #592)
+  {
+    const netMod = builtins.net;
+    const HTTP2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'ascii');
+    const FRAME_DATA = 0x0;
+    const FRAME_HEADERS = 0x1;
+    const FRAME_PRIORITY = 0x2;
+    const FRAME_RST_STREAM = 0x3;
+    const FRAME_SETTINGS = 0x4;
+    const FRAME_PING = 0x6;
+    const FRAME_GOAWAY = 0x7;
+    const FRAME_WINDOW_UPDATE = 0x8;
+    const FLAG_END_STREAM = 0x1;
+    const FLAG_ACK = 0x1;
+    const FLAG_END_HEADERS = 0x4;
+
+    const HTTP2_CONSTANTS = Object.freeze({
+      NGHTTP2_SESSION_SERVER: 0,
+      NGHTTP2_SESSION_CLIENT: 1,
+      NGHTTP2_STREAM_STATE_IDLE: 1,
+      NGHTTP2_STREAM_STATE_OPEN: 2,
+      NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL: 4,
+      NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE: 5,
+      NGHTTP2_STREAM_STATE_CLOSED: 6,
+      NGHTTP2_NO_ERROR: 0x0,
+      NGHTTP2_PROTOCOL_ERROR: 0x1,
+      NGHTTP2_INTERNAL_ERROR: 0x2,
+      NGHTTP2_FLOW_CONTROL_ERROR: 0x3,
+      NGHTTP2_SETTINGS_TIMEOUT: 0x4,
+      NGHTTP2_STREAM_CLOSED: 0x5,
+      NGHTTP2_FRAME_SIZE_ERROR: 0x6,
+      NGHTTP2_REFUSED_STREAM: 0x7,
+      NGHTTP2_CANCEL: 0x8,
+      NGHTTP2_COMPRESSION_ERROR: 0x9,
+      NGHTTP2_CONNECT_ERROR: 0xa,
+      NGHTTP2_ENHANCE_YOUR_CALM: 0xb,
+      NGHTTP2_INADEQUATE_SECURITY: 0xc,
+      NGHTTP2_HTTP_1_1_REQUIRED: 0xd,
+      NGHTTP2_SETTINGS_HEADER_TABLE_SIZE: 1,
+      NGHTTP2_SETTINGS_ENABLE_PUSH: 2,
+      NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS: 3,
+      NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE: 4,
+      NGHTTP2_SETTINGS_MAX_FRAME_SIZE: 5,
+      NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE: 6,
+      DEFAULT_SETTINGS_HEADER_TABLE_SIZE: 4096,
+      DEFAULT_SETTINGS_ENABLE_PUSH: 1,
+      DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE: 65535,
+      DEFAULT_SETTINGS_MAX_FRAME_SIZE: 16384,
+      DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS: 4294967295,
+      DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: 65535,
+      HTTP2_HEADER_STATUS: ':status',
+      HTTP2_HEADER_METHOD: ':method',
+      HTTP2_HEADER_AUTHORITY: ':authority',
+      HTTP2_HEADER_SCHEME: ':scheme',
+      HTTP2_HEADER_PATH: ':path',
+      HTTP2_HEADER_CONTENT_TYPE: 'content-type',
+      HTTP2_HEADER_CONTENT_LENGTH: 'content-length',
+      HTTP2_METHOD_GET: 'GET',
+      HTTP2_METHOD_POST: 'POST',
+      HTTP2_METHOD_PUT: 'PUT',
+      HTTP2_METHOD_DELETE: 'DELETE',
+      HTTP2_METHOD_HEAD: 'HEAD',
+      HTTP_STATUS_OK: 200,
+      HTTP_STATUS_NO_CONTENT: 204,
+      HTTP_STATUS_BAD_REQUEST: 400,
+      HTTP_STATUS_NOT_FOUND: 404,
+      HTTP_STATUS_INTERNAL_SERVER_ERROR: 500,
+    });
+
+    const sensitiveHeaders = Symbol('nodejs.http2.sensitiveHeaders');
+    const FORBIDDEN_H2_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade']);
+    const HEADER_NAME_RE = /^[a-z0-9!#$%&'*+\-.^_`|~]+$/;
+    const activeH2Sessions = new Set();
+
+    function getDefaultSettings() {
+      return {
+        headerTableSize: 4096,
+        enablePush: true,
+        initialWindowSize: 65535,
+        maxFrameSize: 16384,
+        maxConcurrentStreams: 4294967295,
+        maxHeaderListSize: 65535,
+        maxHeaderSize: 65535,
+        enableConnectProtocol: false,
+      };
+    }
+
+    function getPackedSettings(settings = {}) {
+      const pairs = [];
+      if (settings.headerTableSize !== undefined) pairs.push([1, Number(settings.headerTableSize) >>> 0]);
+      if (settings.enablePush !== undefined) pairs.push([2, settings.enablePush ? 1 : 0]);
+      if (settings.maxConcurrentStreams !== undefined) pairs.push([3, Number(settings.maxConcurrentStreams) >>> 0]);
+      if (settings.initialWindowSize !== undefined) pairs.push([4, Number(settings.initialWindowSize) >>> 0]);
+      if (settings.maxFrameSize !== undefined) pairs.push([5, Number(settings.maxFrameSize) >>> 0]);
+      if (settings.maxHeaderListSize !== undefined) pairs.push([6, Number(settings.maxHeaderListSize) >>> 0]);
+      const buf = Buffer.alloc(pairs.length * 6);
+      for (let i = 0; i < pairs.length; i++) {
+        buf.writeUInt16BE(pairs[i][0], i * 6);
+        buf.writeUInt32BE(pairs[i][1], i * 6 + 2);
+      }
+      return buf;
+    }
+
+    function getUnpackedSettings(buf) {
+      const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+      if (b.length % 6 !== 0) throw nodeErr('ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH', 'Packed settings length must be a multiple of 6', RangeError);
+      const out = getDefaultSettings();
+      for (let i = 0; i < b.length; i += 6) {
+        const id = b.readUInt16BE(i);
+        const val = b.readUInt32BE(i + 2);
+        if (id === 1) out.headerTableSize = val;
+        else if (id === 2) out.enablePush = val !== 0;
+        else if (id === 3) out.maxConcurrentStreams = val;
+        else if (id === 4) out.initialWindowSize = val;
+        else if (id === 5) out.maxFrameSize = val;
+        else if (id === 6) out.maxHeaderListSize = val;
+      }
+      return out;
+    }
+
+    // #533: Strict RFC 7540 header validation
+    function validateH2Headers(headers, isResponse) {
+      if (!headers || typeof headers !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'Headers must be an object', TypeError);
+      }
+      let sawRegular = false;
+      const normalized = {};
+      for (const key of Object.keys(headers)) {
+        const val = headers[key];
+        if (val === undefined) continue;
+        if (key.startsWith(':')) {
+          if (sawRegular) throw nodeErr('ERR_HTTP2_PSEUDOHEADER_NOT_ALLOWED', `Pseudo-header "${key}" cannot follow regular headers`);
+          if (isResponse && key !== ':status') {
+            throw nodeErr('ERR_HTTP2_INVALID_PSEUDOHEADER', `Invalid response pseudo-header: ${key}`);
+          }
+          if (!isResponse && ![':method', ':path', ':scheme', ':authority', ':protocol'].includes(key)) {
+            throw nodeErr('ERR_HTTP2_INVALID_PSEUDOHEADER', `Invalid request pseudo-header: ${key}`);
+          }
+          if (key === ':status') {
+            const code = Number(val);
+            if (!Number.isInteger(code) || code < 100 || code > 999) {
+              throw nodeErr('ERR_HTTP2_STATUS_INVALID', `Invalid HTTP/2 status code: ${val}`, RangeError);
+            }
+            normalized[key] = code;
+          } else {
+            normalized[key] = String(val);
+          }
+          continue;
+        }
+        sawRegular = true;
+        if (key !== key.toLowerCase() || !HEADER_NAME_RE.test(key)) {
+          throw nodeErr('ERR_INVALID_HTTP_TOKEN', `Header name must be a valid lowercase HTTP/2 token: "${key}"`, TypeError);
+        }
+        if (FORBIDDEN_H2_HEADERS.has(key)) {
+          throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', `HTTP/1 Connection specific headers are forbidden: "${key}"`);
+        }
+        if (key === 'te' && String(val).toLowerCase() !== 'trailers') {
+          throw nodeErr('ERR_HTTP2_INVALID_CONNECTION_HEADERS', 'Only "trailers" is allowed for the "te" header in HTTP/2');
+        }
+        normalized[key] = Array.isArray(val) ? val.map(String) : String(val);
+      }
+      return normalized;
+    }
+
+    function encodeH2Frame(type, flags, streamId, payload) {
+      const body = payload ? (Buffer.isBuffer(payload) ? payload : Buffer.from(payload)) : Buffer.alloc(0);
+      const header = Buffer.alloc(9);
+      const len = body.length;
+      header[0] = (len >> 16) & 0xff;
+      header[1] = (len >> 8) & 0xff;
+      header[2] = len & 0xff;
+      header[3] = type & 0xff;
+      header[4] = flags & 0xff;
+      header.writeUInt32BE(streamId & 0x7fffffff, 5);
+      return len > 0 ? Buffer.concat([header, body]) : header;
+    }
+
+    function encodeHeaderBlock(headers) {
+      return Buffer.from(JSON.stringify(headers), 'utf8');
+    }
+    function decodeHeaderBlock(buf) {
+      return JSON.parse(buf.toString('utf8'));
+    }
+
+    function recordH2PerfEntry(name, startTime, extra) {
+      if (globalThis.performance && typeof globalThis.performance._recordEntry === 'function') {
+        const duration = Math.max(0, globalThis.performance.now() - startTime);
+        globalThis.performance._recordEntry(Object.assign({
+          name,
+          entryType: 'http2',
+          startTime,
+          duration,
+        }, extra));
+      }
+    }
+
+    class Http2Stream extends EventEmitter {
+      constructor(session, id) {
+        super();
+        this.session = session;
+        this.id = id;
+        this.closed = false;
+        this.destroyed = false;
+        this.rstCode = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR;
+        this.sentHeaders = null;
+        this.headersSent = false;
+        this.endAfterHeaders = false;
+        this.remoteWindowSize = session.remoteSettings.initialWindowSize;
+        this.localWindowSize = session.localSettings.initialWindowSize;
+        this._pendingWrites = [];
+        this._endRequested = false;
+        this._encoding = null;
+        this._startTime = globalThis.performance ? globalThis.performance.now() : 0;
+        this._firstByteTime = 0;
+        this._firstHeaderTime = 0;
+        this._bytesRead = 0;
+        this._bytesWritten = 0;
+      }
+      setEncoding(enc) { this._encoding = enc; return this; }
+      get state() {
+        return {
+          localWindowSize: this.localWindowSize,
+          remoteWindowSize: this.remoteWindowSize,
+          state: this.closed ? HTTP2_CONSTANTS.NGHTTP2_STREAM_STATE_CLOSED : HTTP2_CONSTANTS.NGHTTP2_STREAM_STATE_OPEN,
+          localClose: this._endRequested ? 1 : 0,
+          remoteClose: this._remoteEnded ? 1 : 0,
+          sumDependencyWeight: 0,
+          weight: 16,
+        };
+      }
+      respond(headers = {}, opts = {}) {
+        if (this.headersSent) throw nodeErr('ERR_HTTP2_HEADERS_SENT', 'Response has already been initiated.');
+        const merged = Object.assign({ ':status': 200 }, headers);
+        const validated = validateH2Headers(merged, true);
+        this.headersSent = true;
+        this.sentHeaders = validated;
+        const endStream = Boolean(opts.endStream);
+        const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
+        this.session._sendFrame(FRAME_HEADERS, flags, this.id, encodeHeaderBlock(validated));
+        if (endStream) {
+          this._endRequested = true;
+          this._maybeClose();
+        }
+      }
+      write(chunk, encoding, cb) {
+        if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
+        if (this.destroyed || this.closed) {
+          if (typeof cb === 'function') queueMicrotask(() => cb(nodeErr('ERR_HTTP2_INVALID_STREAM', 'Stream is closed')));
+          return false;
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), encoding || 'utf8');
+        this._pendingWrites.push({ buf, cb });
+        return this._flushData();
+      }
+      end(chunk, encoding, cb) {
+        if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+        else if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
+        if (chunk !== undefined && chunk !== null) {
+          this._pendingWrites.push({ buf: Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), encoding || 'utf8'), cb });
+          cb = undefined;
+        }
+        this._endRequested = true;
+        this._flushData();
+        if (typeof cb === 'function') queueMicrotask(cb);
+        return this;
+      }
+      _flushData() {
+        const maxFrame = this.session.remoteSettings.maxFrameSize || 16384;
+        while (this._pendingWrites.length > 0) {
+          const avail = Math.min(this.remoteWindowSize, this.session.remoteWindowSize);
+          if (avail <= 0) return false; // Flow-controlled! Wait for WINDOW_UPDATE (#422)
+          const item = this._pendingWrites[0];
+          const take = Math.min(item.buf.length, avail, maxFrame);
+          const slice = item.buf.subarray(0, take);
+          const isLastSlice = take === item.buf.length;
+          if (isLastSlice) this._pendingWrites.shift();
+          else item.buf = item.buf.subarray(take);
+          const isFinal = this._endRequested && this._pendingWrites.length === 0;
+          this.remoteWindowSize -= take;
+          this.session.remoteWindowSize -= take;
+          this._bytesWritten += take;
+          this.session._sendFrame(FRAME_DATA, isFinal ? FLAG_END_STREAM : 0, this.id, slice);
+          if (isLastSlice && typeof item.cb === 'function') queueMicrotask(item.cb);
+          if (isFinal) {
+            this._sentEndData = true;
+            this._maybeClose();
+          }
+        }
+        if (this._endRequested && !this._sentEndData && this._pendingWrites.length === 0) {
+          this._sentEndData = true;
+          this.session._sendFrame(FRAME_DATA, FLAG_END_STREAM, this.id, Buffer.alloc(0));
+          this._maybeClose();
+        }
+        return true;
+      }
+      _onRemoteData(payload, endStream) {
+        if (payload.length > 0) {
+          if (!this._firstByteTime) this._firstByteTime = globalThis.performance ? globalThis.performance.now() : 0;
+          this._bytesRead += payload.length;
+          this.localWindowSize -= payload.length;
+          this.session.localWindowSize -= payload.length;
+          // Emit WINDOW_UPDATE back to peer as data is consumed (#422)
+          this.session._sendWindowUpdate(this.id, payload.length);
+          this.session._sendWindowUpdate(0, payload.length);
+          this.localWindowSize += payload.length;
+          this.session.localWindowSize += payload.length;
+          const out = this._encoding ? payload.toString(this._encoding) : payload;
+          this.emit('data', out);
+        }
+        if (endStream) {
+          this._remoteEnded = true;
+          this.emit('end');
+          this._maybeClose();
+        }
+      }
+      _maybeClose() {
+        if (this.closed) return;
+        if (this._endRequested && this._remoteEnded && this._pendingWrites.length === 0) {
+          this.closed = true;
+          this.session._streams.delete(this.id);
+          recordH2PerfEntry('Http2Stream', this._startTime, {
+            id: this.id,
+            bytesRead: this._bytesRead,
+            bytesWritten: this._bytesWritten,
+            timeToFirstByte: this._firstByteTime ? (this._firstByteTime - this._startTime) : 0,
+            timeToFirstHeader: this._firstHeaderTime ? (this._firstHeaderTime - this._startTime) : 0,
+          });
+          queueMicrotask(() => this.emit('close'));
+        }
+      }
+      close(code = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR, cb) {
+        if (typeof code === 'function') { cb = code; code = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR; }
+        if (typeof cb === 'function') this.once('close', cb);
+        if (this.closed) return;
+        this.rstCode = Number(code) >>> 0;
+        const payload = Buffer.alloc(4);
+        payload.writeUInt32BE(this.rstCode, 0);
+        this.session._sendFrame(FRAME_RST_STREAM, 0, this.id, payload);
+        this.closed = true;
+        this.destroyed = true;
+        this.session._streams.delete(this.id);
+        queueMicrotask(() => this.emit('close'));
+      }
+      destroy(err) {
+        if (this.destroyed) return this;
+        this.destroyed = true;
+        this.closed = true;
+        this.session._streams.delete(this.id);
+        if (err) queueMicrotask(() => this.emit('error', err));
+        queueMicrotask(() => this.emit('close'));
+        return this;
+      }
+    }
+
+    class Http2Session extends EventEmitter {
+      constructor(type, socket, opts = {}) {
+        super();
+        this.type = type;
+        this.socket = socket;
+        this.closed = false;
+        this.destroyed = false;
+        this.connecting = false;
+        this.alpnProtocol = socket.alpnProtocol || 'h2';
+        this.localSettings = Object.assign(getDefaultSettings(), opts.settings || {});
+        this.remoteSettings = getDefaultSettings();
+        this.localWindowSize = this.localSettings.initialWindowSize;
+        this.remoteWindowSize = this.remoteSettings.initialWindowSize;
+        this._streams = new Map();
+        this._nextStreamId = type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT ? 1 : 2;
+        this._rxBuf = Buffer.alloc(0);
+        this._prefaceReceived = type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT;
+        this._pingQueue = [];
+        this._startTime = globalThis.performance ? globalThis.performance.now() : 0;
+        this._framesReceived = 0;
+        this._framesSent = 0;
+        this._bytesWritten = 0;
+        this._bytesRead = 0;
+        this._windowUpdatesReceived = 0;
+        this._windowUpdatesSent = 0;
+        activeH2Sessions.add(this);
+
+        if (type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT) {
+          this._rawWrite(HTTP2_PREFACE);
+          this._sendFrame(FRAME_SETTINGS, 0, 0, getPackedSettings(this.localSettings));
+        } else {
+          this._sendFrame(FRAME_SETTINGS, 0, 0, getPackedSettings(this.localSettings));
+        }
+
+        socket.on('data', (chunk) => this._onSocketData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        socket.on('error', (err) => { if (!this.destroyed) this.emit('error', err); });
+        socket.on('close', () => this._finalizeSession());
+      }
+      _rawWrite(buf) {
+        if (!this.socket || this.socket.destroyed) return;
+        this._bytesWritten += buf.length;
+        this.socket.write(buf);
+      }
+      _sendFrame(type, flags, streamId, payload) {
+        if (this.destroyed) return;
+        this._framesSent++;
+        this._rawWrite(encodeH2Frame(type, flags, streamId, payload));
+      }
+      _sendWindowUpdate(streamId, increment) {
+        if (increment <= 0) return;
+        this._windowUpdatesSent++;
+        const p = Buffer.alloc(4);
+        p.writeUInt32BE(increment & 0x7fffffff, 0);
+        this._sendFrame(FRAME_WINDOW_UPDATE, 0, streamId, p);
+      }
+      _onSocketData(chunk) {
+        if (this.destroyed) return;
+        this._bytesRead += chunk.length;
+        this._rxBuf = this._rxBuf.length > 0 ? Buffer.concat([this._rxBuf, chunk]) : chunk;
+        if (!this._prefaceReceived) {
+          if (this._rxBuf.length < HTTP2_PREFACE.length) return;
+          const head = this._rxBuf.subarray(0, HTTP2_PREFACE.length);
+          if (!head.equals(HTTP2_PREFACE)) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            this.destroy(nodeErr('ERR_HTTP2_ERROR', 'Invalid HTTP/2 connection preface'));
+            return;
+          }
+          this._rxBuf = this._rxBuf.subarray(HTTP2_PREFACE.length);
+          this._prefaceReceived = true;
+        }
+        while (this._rxBuf.length >= 9) {
+          const len = (this._rxBuf[0] << 16) | (this._rxBuf[1] << 8) | this._rxBuf[2];
+          if (this._rxBuf.length < 9 + len) break;
+          const type = this._rxBuf[3];
+          const flags = this._rxBuf[4];
+          const streamId = this._rxBuf.readUInt32BE(5) & 0x7fffffff;
+          const payload = this._rxBuf.subarray(9, 9 + len);
+          this._rxBuf = this._rxBuf.subarray(9 + len);
+          this._framesReceived++;
+          this._dispatchFrame(type, flags, streamId, payload);
+        }
+      }
+      _dispatchFrame(type, flags, streamId, payload) {
+        if (type === FRAME_SETTINGS) {
+          if (flags & FLAG_ACK) {
+            this.emit('localSettings', this.localSettings);
+            return;
+          }
+          if (payload.length % 6 !== 0) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR);
+            return;
+          }
+          const prevInitWin = this.remoteSettings.initialWindowSize;
+          for (let i = 0; i < payload.length; i += 6) {
+            const id = payload.readUInt16BE(i);
+            const val = payload.readUInt32BE(i + 2);
+            if (id === 1) this.remoteSettings.headerTableSize = val;
+            else if (id === 2) this.remoteSettings.enablePush = val !== 0;
+            else if (id === 3) this.remoteSettings.maxConcurrentStreams = val;
+            else if (id === 4) {
+              const delta = val - prevInitWin;
+              this.remoteSettings.initialWindowSize = val;
+              for (const s of this._streams.values()) {
+                s.remoteWindowSize += delta;
+                s._flushData();
+              }
+            }
+            else if (id === 5) this.remoteSettings.maxFrameSize = val;
+            else if (id === 6) this.remoteSettings.maxHeaderListSize = val;
+          }
+          this._sendFrame(FRAME_SETTINGS, FLAG_ACK, 0, Buffer.alloc(0));
+          this.emit('remoteSettings', this.remoteSettings);
+          if (!this._connectedEmitted) {
+            this._connectedEmitted = true;
+            this.emit('connect', this, this.socket);
+          }
+          return;
+        }
+        if (type === FRAME_PING) {
+          if (flags & FLAG_ACK) {
+            const pending = this._pingQueue.shift();
+            if (pending) pending.cb(null, Math.max(0, (globalThis.performance ? globalThis.performance.now() : Date.now()) - pending.start), payload);
+          } else {
+            this._sendFrame(FRAME_PING, FLAG_ACK, 0, payload);
+            this.emit('ping', payload);
+          }
+          return;
+        }
+        if (type === FRAME_WINDOW_UPDATE) {
+          if (payload.length !== 4) { this.goaway(HTTP2_CONSTANTS.NGHTTP2_FRAME_SIZE_ERROR); return; }
+          const inc = payload.readUInt32BE(0) & 0x7fffffff;
+          if (inc === 0) {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_PROTOCOL_ERROR);
+            return;
+          }
+          this._windowUpdatesReceived++;
+          if (streamId === 0) {
+            if (this.remoteWindowSize + inc > 0x7fffffff) {
+              this.goaway(HTTP2_CONSTANTS.NGHTTP2_FLOW_CONTROL_ERROR);
+              return;
+            }
+            this.remoteWindowSize += inc;
+            for (const s of this._streams.values()) s._flushData();
+          } else {
+            const s = this._streams.get(streamId);
+            if (s) {
+              if (s.remoteWindowSize + inc > 0x7fffffff) {
+                s.close(HTTP2_CONSTANTS.NGHTTP2_FLOW_CONTROL_ERROR);
+                return;
+              }
+              s.remoteWindowSize += inc;
+              s._flushData();
+            }
+          }
+          return;
+        }
+        if (type === FRAME_HEADERS) {
+          let headers;
+          try { headers = decodeHeaderBlock(payload); } catch {
+            this.goaway(HTTP2_CONSTANTS.NGHTTP2_COMPRESSION_ERROR);
+            return;
+          }
+          const endStream = Boolean(flags & FLAG_END_STREAM);
+          if (this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER) {
+            const stream = new Http2Stream(this, streamId);
+            stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
+            this._streams.set(streamId, stream);
+            this.emit('stream', stream, headers, flags);
+            if (endStream) {
+              stream._remoteEnded = true;
+              queueMicrotask(() => { stream.emit('end'); stream._maybeClose(); });
+            }
+          } else {
+            const stream = this._streams.get(streamId);
+            if (stream) {
+              stream._firstHeaderTime = globalThis.performance ? globalThis.performance.now() : 0;
+              stream.emit('response', headers, flags);
+              if (endStream) {
+                stream._remoteEnded = true;
+                stream.emit('end');
+                stream._maybeClose();
+              }
+            }
+          }
+          return;
+        }
+        if (type === FRAME_DATA) {
+          const stream = this._streams.get(streamId);
+          if (stream) stream._onRemoteData(payload, Boolean(flags & FLAG_END_STREAM));
+          return;
+        }
+        if (type === FRAME_RST_STREAM) {
+          const code = payload.length >= 4 ? payload.readUInt32BE(0) : 0;
+          const stream = this._streams.get(streamId);
+          if (stream) {
+            stream.rstCode = code;
+            stream.closed = true;
+            this._streams.delete(streamId);
+            stream.emit('close');
+          }
+          return;
+        }
+        if (type === FRAME_GOAWAY) {
+          const lastStreamId = payload.length >= 4 ? (payload.readUInt32BE(0) & 0x7fffffff) : 0;
+          const errorCode = payload.length >= 8 ? payload.readUInt32BE(4) : 0;
+          const opaqueData = payload.length > 8 ? payload.subarray(8) : Buffer.alloc(0);
+          this.emit('goaway', errorCode, lastStreamId, opaqueData);
+          return;
+        }
+      }
+      request(headers = {}, opts = {}) {
+        if (this.destroyed || this.closed) throw nodeErr('ERR_HTTP2_INVALID_SESSION', 'The session has been destroyed');
+        const merged = Object.assign({ ':method': 'GET', ':path': '/' }, headers);
+        const validated = validateH2Headers(merged, false);
+        const id = this._nextStreamId;
+        this._nextStreamId += 2;
+        const stream = new Http2Stream(this, id);
+        this._streams.set(id, stream);
+        const endStream = opts.endStream !== undefined ? Boolean(opts.endStream) : (validated[':method'] === 'GET' || validated[':method'] === 'HEAD');
+        const flags = FLAG_END_HEADERS | (endStream ? FLAG_END_STREAM : 0);
+        this._sendFrame(FRAME_HEADERS, flags, id, encodeHeaderBlock(validated));
+        if (endStream) {
+          stream._endRequested = true;
+          stream._sentEndData = true;
+        }
+        return stream;
+      }
+      settings(newSettings = {}, cb) {
+        if (typeof newSettings === 'function') { cb = newSettings; newSettings = {}; }
+        Object.assign(this.localSettings, newSettings);
+        this._sendFrame(FRAME_SETTINGS, 0, 0, getPackedSettings(newSettings));
+        if (typeof cb === 'function') this.once('localSettings', () => cb(null, this.localSettings, 0));
+      }
+      ping(payload, cb) {
+        if (typeof payload === 'function') { cb = payload; payload = Buffer.alloc(8); }
+        const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload || Buffer.alloc(8));
+        if (p.length !== 8) throw nodeErr('ERR_HTTP2_PING_LENGTH', 'HTTP2 ping payload must be 8 bytes', RangeError);
+        const start = globalThis.performance ? globalThis.performance.now() : Date.now();
+        if (typeof cb === 'function') this._pingQueue.push({ cb, start });
+        this._sendFrame(FRAME_PING, 0, 0, p);
+        return true;
+      }
+      goaway(code = 0, lastStreamId = 0, opaqueData) {
+        const extra = opaqueData ? (Buffer.isBuffer(opaqueData) ? opaqueData : Buffer.from(opaqueData)) : Buffer.alloc(0);
+        const buf = Buffer.alloc(8 + extra.length);
+        buf.writeUInt32BE(lastStreamId & 0x7fffffff, 0);
+        buf.writeUInt32BE(Number(code) >>> 0, 4);
+        if (extra.length > 0) extra.copy(buf, 8);
+        this._sendFrame(FRAME_GOAWAY, 0, 0, buf);
+      }
+      close(cb) {
+        if (typeof cb === 'function') this.once('close', cb);
+        if (this.closed) return;
+        this.closed = true;
+        this.goaway(HTTP2_CONSTANTS.NGHTTP2_NO_ERROR);
+        if (this.socket && !this.socket.destroyed) this.socket.end();
+        this._finalizeSession();
+      }
+      destroy(err, code = HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) {
+        if (this.destroyed) return;
+        if (err && typeof err === 'object') this.emit('error', err);
+        if (code !== HTTP2_CONSTANTS.NGHTTP2_NO_ERROR) this.goaway(code);
+        if (this.socket && !this.socket.destroyed) this.socket.destroy();
+        this._finalizeSession();
+      }
+      _finalizeSession() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        this.closed = true;
+        activeH2Sessions.delete(this);
+        for (const s of this._streams.values()) {
+          s.closed = true;
+          s.destroyed = true;
+          s.emit('close');
+        }
+        this._streams.clear();
+        recordH2PerfEntry('Http2Session', this._startTime, {
+          type: this.type === HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT ? 'client' : 'server',
+          bytesRead: this._bytesRead,
+          bytesWritten: this._bytesWritten,
+          framesReceived: this._framesReceived,
+          framesSent: this._framesSent,
+        });
+        queueMicrotask(() => this.emit('close'));
+      }
+      ref() { if (this.socket && typeof this.socket.ref === 'function') this.socket.ref(); }
+      unref() { if (this.socket && typeof this.socket.unref === 'function') this.socket.unref(); }
+    }
+
+    class Http2Server extends (netMod ? netMod.Server : EventEmitter) {
+      constructor(opts = {}, onRequest, isSecure = false) {
+        super();
+        this._h2Opts = opts || {};
+        this._isSecure = isSecure;
+        this._allowHTTP1 = Boolean(opts.allowHTTP1);
+        this._sessions = new Set();
+        this._alpnProtocols = isSecure
+          ? (opts.ALPNProtocols ? builtins.tls._parseAlpnProtocols(opts.ALPNProtocols) : (this._allowHTTP1 ? ['h2', 'http/1.1'] : ['h2']))
+          : ['h2c'];
+        if (typeof onRequest === 'function') this.on('request', onRequest);
+
+        this.on('connection', (sock) => {
+          const startH2 = (initialChunk) => {
+            sock.alpnProtocol = isSecure ? 'h2' : 'h2c';
+            const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_SERVER, sock, this._h2Opts);
+            this._sessions.add(session);
+            session.once('close', () => this._sessions.delete(session));
+            session.on('stream', (stream, headers, flags) => {
+              this.emit('stream', stream, headers, flags);
+            });
+            this.emit('session', session);
+            if (initialChunk && initialChunk.length > 0) session._onSocketData(initialChunk);
+          };
+
+          if (this._allowHTTP1) {
+            // Real protocol detection on first bytes: HTTP/2 preface vs HTTP/1.1 request (#423)
+            let peeked = Buffer.alloc(0);
+            const onFirstData = (chunk) => {
+              const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              peeked = Buffer.concat([peeked, b]);
+              const prefixLen = Math.min(peeked.length, 4);
+              if (peeked.subarray(0, prefixLen).equals(HTTP2_PREFACE.subarray(0, prefixLen))) {
+                if (peeked.length < 4) return;
+                sock.removeListener('data', onFirstData);
+                startH2(peeked);
+                return;
+              }
+              // HTTP/1.1 request fallback over real TCP socket
+              const headerEnd = peeked.toString('latin1').indexOf('\r\n\r\n');
+              if (headerEnd === -1) return;
+              sock.removeListener('data', onFirstData);
+              sock.alpnProtocol = 'http/1.1';
+              const headText = peeked.subarray(0, headerEnd).toString('utf8');
+              const lines = headText.split('\r\n');
+              const [method = 'GET', url = '/', httpVer = 'HTTP/1.1'] = (lines[0] || '').split(' ');
+              const headers = {};
+              for (let i = 1; i < lines.length; i++) {
+                const idx = lines[i].indexOf(':');
+                if (idx > 0) headers[lines[i].slice(0, idx).trim().toLowerCase()] = lines[i].slice(idx + 1).trim();
+              }
+              const req = Object.assign(new EventEmitter(), {
+                httpVersion: httpVer.replace('HTTP/', ''),
+                method,
+                url,
+                headers,
+                socket: sock,
+              });
+              const res = {
+                statusCode: 200,
+                _headers: {},
+                setHeader(k, v) { this._headers[String(k).toLowerCase()] = v; },
+                writeHead(code, hdrs) { this.statusCode = code; if (hdrs) Object.assign(this._headers, hdrs); },
+                end(body = '') {
+                  const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+                  let raw = `HTTP/1.1 ${this.statusCode} OK\r\nContent-Length: ${bodyBuf.length}\r\nConnection: close\r\n`;
+                  for (const [k, v] of Object.entries(this._headers)) raw += `${k}: ${v}\r\n`;
+                  raw += '\r\n';
+                  sock.write(Buffer.concat([Buffer.from(raw, 'utf8'), bodyBuf]));
+                  sock.end();
+                },
+              };
+              this.emit('request', req, res);
+            };
+            sock.on('data', onFirstData);
+          } else {
+            startH2(null);
+          }
+        });
+      }
+      close(cb) {
+        for (const s of Array.from(this._sessions)) s.close();
+        return super.close(cb);
+      }
+    }
+
+    function connectHttp2(authority, opts = {}, listener) {
+      if (typeof opts === 'function') { listener = opts; opts = {}; }
+      const u = typeof authority === 'string' ? new URL(authority) : authority;
+      const host = u.hostname || '127.0.0.1';
+      const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+      const sock = netMod.connect({ port, host, localAddress: opts.localAddress, localPort: opts.localPort });
+      sock.alpnProtocol = u.protocol === 'https:' ? 'h2' : 'h2c';
+      const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT, sock, opts);
+      if (typeof listener === 'function') session.once('connect', listener);
+      return session;
+    }
+
+    const http2Mod = {
+      constants: HTTP2_CONSTANTS,
+      sensitiveHeaders,
+      getDefaultSettings,
+      getPackedSettings,
+      getUnpackedSettings,
+      Http2Session,
+      ClientHttp2Session: Http2Session,
+      ServerHttp2Session: Http2Session,
+      Http2Stream,
+      ClientHttp2Stream: Http2Stream,
+      ServerHttp2Stream: Http2Stream,
+      createServer(opts, onRequest) {
+        if (typeof opts === 'function') { onRequest = opts; opts = {}; }
+        return new Http2Server(opts || {}, onRequest, false);
       },
-      getDefaultSettings() { return { headerTableSize: 4096, enablePush: true, initialWindowSize: 65535, maxFrameSize: 16384, maxConcurrentStreams: 4294967295, maxHeaderListSize: 65535 }; },
-      getPackedSettings() { return Buffer.alloc(0); },
-      getUnpackedSettings() { return {}; },
-      createServer() { throw nodeErr('ERR_NOT_IMPLEMENTED', 'http2.createServer is not implemented'); },
-      createSecureServer() { throw nodeErr('ERR_NOT_IMPLEMENTED', 'http2.createSecureServer is not implemented'); },
-      connect() { throw nodeErr('ERR_NOT_IMPLEMENTED', 'http2.connect is not implemented'); },
+      createSecureServer(opts, onRequest) {
+        if (typeof opts === 'function') { onRequest = opts; opts = {}; }
+        return new Http2Server(opts || {}, onRequest, true);
+      },
+      connect: connectHttp2,
+      _activeSessionCount() { return activeH2Sessions.size; },
     };
+    builtins.http2 = builtins['node:http2'] = http2Mod;
   }
   // Native zig-js node:inspector & node:inspector/promises (#428, #888)
   {

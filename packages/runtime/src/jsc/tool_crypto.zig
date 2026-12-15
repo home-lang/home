@@ -404,6 +404,321 @@ fn cryptoEd25519(
     return api.JSValueMakeBoolean(c, false);
 }
 
+// ---- Native RSA (std.math.big.int.Managed + OS CSPRNG + Miller-Rabin, #587) ----
+const BigInt = std.math.big.int.Managed;
+
+fn rsaReadHex(ctx: *types.JSContextRef, val: ?*types.JSValue, allocator: std.mem.Allocator) ?[]u8 {
+    if (val == null or !api.JSValueIsString(ctx, val)) return null;
+    const js_str = api.JSValueToStringCopy(ctx, val, null) orelse return null;
+    defer api.JSStringRelease(js_str);
+    const max_len = api.JSStringGetMaximumUTF8CStringSize(js_str);
+    const buf = allocator.alloc(u8, max_len) catch return null;
+    const written = api.JSStringGetUTF8CString(js_str, buf.ptr, max_len);
+    const len = if (written > 0) written - 1 else 0;
+    return allocator.realloc(buf, len) catch buf[0..len];
+}
+
+fn rsaMakeJsString(ctx: *types.JSContextRef, text: []const u8) ?*types.JSValue {
+    const z = std.heap.smp_allocator.allocSentinel(u8, text.len, 0) catch return api.JSValueMakeNull(ctx);
+    defer std.heap.smp_allocator.free(z);
+    @memcpy(z[0..text.len], text);
+    const s = api.JSStringCreateWithUTF8CString(z.ptr) orelse return api.JSValueMakeNull(ctx);
+    defer api.JSStringRelease(s);
+    return api.JSValueMakeString(ctx, s);
+}
+
+fn rsaSetProp(ctx: *types.JSContextRef, obj: *types.JSObject, name: [:0]const u8, val: ?*types.JSValue) void {
+    const k = api.JSStringCreateWithUTF8CString(name.ptr) orelse return;
+    defer api.JSStringRelease(k);
+    api.JSObjectSetProperty(ctx, obj, k, val, 0, null);
+}
+
+fn bigMod(allocator: std.mem.Allocator, a: *const BigInt, m: *const BigInt) !BigInt {
+    var q = try BigInt.init(allocator);
+    defer q.deinit();
+    var r = try BigInt.init(allocator);
+    errdefer r.deinit();
+    try q.divTrunc(&r, a, m);
+    if (!r.isPositive() and !r.eqlZero()) {
+        try r.add(&r, m);
+    }
+    return r;
+}
+
+fn bigModPow(allocator: std.mem.Allocator, base_in: *const BigInt, exp_in: *const BigInt, mod: *const BigInt) !BigInt {
+    var result = try BigInt.initSet(allocator, 1);
+    errdefer result.deinit();
+    var base = try bigMod(allocator, base_in, mod);
+    defer base.deinit();
+    var exp = try exp_in.clone();
+    defer exp.deinit();
+    var tmp = try BigInt.init(allocator);
+    defer tmp.deinit();
+    var q = try BigInt.init(allocator);
+    defer q.deinit();
+
+    while (!exp.eqlZero()) {
+        if (exp.isOdd()) {
+            try tmp.mul(&result, &base);
+            try q.divTrunc(&result, &tmp, mod);
+        }
+        try exp.shiftRight(&exp, 1);
+        if (!exp.eqlZero()) {
+            try tmp.mul(&base, &base);
+            try q.divTrunc(&base, &tmp, mod);
+        }
+    }
+    return result;
+}
+
+fn bigModInv(allocator: std.mem.Allocator, a_in: *const BigInt, m_in: *const BigInt) !?BigInt {
+    var t = try BigInt.initSet(allocator, 0);
+    defer t.deinit();
+    var new_t = try BigInt.initSet(allocator, 1);
+    defer new_t.deinit();
+    var r = try m_in.clone();
+    defer r.deinit();
+    var new_r = try bigMod(allocator, a_in, m_in);
+    defer new_r.deinit();
+    var q = try BigInt.init(allocator);
+    defer q.deinit();
+    var rem = try BigInt.init(allocator);
+    defer rem.deinit();
+    var prod = try BigInt.init(allocator);
+    defer prod.deinit();
+    var next_t = try BigInt.init(allocator);
+    defer next_t.deinit();
+
+    while (!new_r.eqlZero()) {
+        try q.divTrunc(&rem, &r, &new_r);
+        try prod.mul(&q, &new_t);
+        try next_t.sub(&t, &prod);
+        t.swap(&new_t);
+        new_t.swap(&next_t);
+        r.swap(&new_r);
+        new_r.swap(&rem);
+    }
+    var one = try BigInt.initSet(allocator, 1);
+    defer one.deinit();
+    if (r.order(one) != .eq) return null;
+    if (!t.isPositive()) {
+        try t.add(&t, m_in);
+    }
+    return try t.clone();
+}
+
+const small_primes = [_]u32{
+    3,   5,   7,   11,  13,  17,  19,  23,  29,  31,  37,  41,  43,  47,  53,  59,
+    61,  67,  71,  73,  79,  83,  89,  97,  101, 103, 107, 109, 113, 127, 131, 137,
+    139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227,
+    229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313,
+};
+
+fn isProbablePrime(allocator: std.mem.Allocator, n: *const BigInt) !bool {
+    var two = try BigInt.initSet(allocator, 2);
+    defer two.deinit();
+    if (n.order(two) == .lt) return false;
+    if (!n.isOdd()) return n.order(two) == .eq;
+
+    var q = try BigInt.init(allocator);
+    defer q.deinit();
+    var r = try BigInt.init(allocator);
+    defer r.deinit();
+    var p_big = try BigInt.init(allocator);
+    defer p_big.deinit();
+    for (small_primes) |sp| {
+        try p_big.set(sp);
+        if (n.order(p_big) == .eq) return true;
+        try q.divTrunc(&r, n, &p_big);
+        if (r.eqlZero()) return false;
+    }
+
+    var n_minus_1 = try BigInt.init(allocator);
+    defer n_minus_1.deinit();
+    var one = try BigInt.initSet(allocator, 1);
+    defer one.deinit();
+    try n_minus_1.sub(n, &one);
+
+    var d = try n_minus_1.clone();
+    defer d.deinit();
+    var s: usize = 0;
+    while (!d.isOdd()) {
+        try d.shiftRight(&d, 1);
+        s += 1;
+    }
+
+    const witnesses = [_]u32{ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37 };
+    var a = try BigInt.init(allocator);
+    defer a.deinit();
+    var tmp = try BigInt.init(allocator);
+    defer tmp.deinit();
+
+    for (witnesses) |w| {
+        try a.set(w);
+        if (a.order(n_minus_1) != .lt) continue;
+        var x = try bigModPow(allocator, &a, &d, n);
+        defer x.deinit();
+        if (x.order(one) == .eq or x.order(n_minus_1) == .eq) continue;
+        var composite = true;
+        var j: usize = 1;
+        while (j < s) : (j += 1) {
+            try tmp.mul(&x, &x);
+            try q.divTrunc(&x, &tmp, n);
+            if (x.order(n_minus_1) == .eq) {
+                composite = false;
+                break;
+            }
+            if (x.order(one) == .eq) return false;
+        }
+        if (composite) return false;
+    }
+    return true;
+}
+
+fn generatePrime(allocator: std.mem.Allocator, bits: usize) !BigInt {
+    const byte_len = (bits + 7) / 8;
+    const raw = try allocator.alloc(u8, byte_len);
+    defer allocator.free(raw);
+    const hex_buf = try allocator.alloc(u8, byte_len * 2);
+    defer allocator.free(hex_buf);
+    const hex_chars = "0123456789abcdef";
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var candidate = try BigInt.init(allocator);
+    errdefer candidate.deinit();
+    var two = try BigInt.initSet(allocator, 2);
+    defer two.deinit();
+
+    while (true) {
+        try io.randomSecure(raw);
+        // Set top two bits so p*q has exact modulus bit length, and bottom bit so odd.
+        raw[0] |= 0xC0;
+        raw[byte_len - 1] |= 0x01;
+        for (raw, 0..) |b, i| {
+            hex_buf[i * 2] = hex_chars[b >> 4];
+            hex_buf[i * 2 + 1] = hex_chars[b & 0x0F];
+        }
+        try candidate.setString(16, hex_buf);
+        var steps: usize = 0;
+        while (steps < 2048) : (steps += 1) {
+            if (try isProbablePrime(allocator, &candidate)) {
+                return candidate;
+            }
+            try candidate.add(&candidate, &two);
+        }
+    }
+}
+
+fn cryptoRsa(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 1 or args[0] == null) return api.JSValueMakeNull(c);
+    const op: i32 = @intFromFloat(api.JSValueToNumber(c, args[0], exception));
+    const allocator = std.heap.smp_allocator;
+
+    // op 0: generate(modulusBits, publicExponent) -> { n, e, d, p, q, dp, dq, qi }
+    if (op == 0) {
+        const mod_bits_f = if (count >= 2) api.JSValueToNumber(c, args[1], null) else 2048.0;
+        const pub_exp_f = if (count >= 3) api.JSValueToNumber(c, args[2], null) else 65537.0;
+        if (!std.math.isFinite(mod_bits_f) or mod_bits_f < 512 or mod_bits_f > 4096) return api.JSValueMakeNull(c);
+        const mod_bits: usize = @intFromFloat(mod_bits_f);
+        const pub_exp: u64 = if (std.math.isFinite(pub_exp_f) and pub_exp_f >= 3) @intFromFloat(pub_exp_f) else 65537;
+
+        const half_bits = mod_bits / 2;
+        var e = BigInt.initSet(allocator, pub_exp) catch return api.JSValueMakeNull(c);
+        defer e.deinit();
+        var one = BigInt.initSet(allocator, 1) catch return api.JSValueMakeNull(c);
+        defer one.deinit();
+
+        var attempts: usize = 0;
+        while (attempts < 16) : (attempts += 1) {
+            var p = generatePrime(allocator, half_bits) catch return api.JSValueMakeNull(c);
+            defer p.deinit();
+            var q = generatePrime(allocator, mod_bits - half_bits) catch return api.JSValueMakeNull(c);
+            defer q.deinit();
+            if (p.order(q) == .eq) continue;
+            if (p.order(q) == .lt) p.swap(&q);
+
+            var n = BigInt.init(allocator) catch return api.JSValueMakeNull(c);
+            defer n.deinit();
+            n.mul(&p, &q) catch return api.JSValueMakeNull(c);
+
+            var p1 = BigInt.init(allocator) catch return api.JSValueMakeNull(c);
+            defer p1.deinit();
+            var q1 = BigInt.init(allocator) catch return api.JSValueMakeNull(c);
+            defer q1.deinit();
+            p1.sub(&p, &one) catch return api.JSValueMakeNull(c);
+            q1.sub(&q, &one) catch return api.JSValueMakeNull(c);
+
+            var phi = BigInt.init(allocator) catch return api.JSValueMakeNull(c);
+            defer phi.deinit();
+            phi.mul(&p1, &q1) catch return api.JSValueMakeNull(c);
+
+            var d = (bigModInv(allocator, &e, &phi) catch return api.JSValueMakeNull(c)) orelse continue;
+            defer d.deinit();
+            var dp = bigMod(allocator, &d, &p1) catch return api.JSValueMakeNull(c);
+            defer dp.deinit();
+            var dq = bigMod(allocator, &d, &q1) catch return api.JSValueMakeNull(c);
+            defer dq.deinit();
+            var qi = (bigModInv(allocator, &q, &p) catch return api.JSValueMakeNull(c)) orelse continue;
+            defer qi.deinit();
+
+            const obj = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
+            const fields = .{
+                .{ "n", &n },
+                .{ "e", &e },
+                .{ "d", &d },
+                .{ "p", &p },
+                .{ "q", &q },
+                .{ "dp", &dp },
+                .{ "dq", &dq },
+                .{ "qi", &qi },
+            };
+            inline for (fields) |f| {
+                const hex = f[1].toString(allocator, 16, .lower) catch return api.JSValueMakeNull(c);
+                defer allocator.free(hex);
+                rsaSetProp(c, obj, f[0], rsaMakeJsString(c, hex));
+            }
+            return @ptrCast(obj);
+        }
+        return api.JSValueMakeNull(c);
+    }
+
+    // op 1: modPow(baseHex, expHex, modHex) -> hex
+    if (op == 1 and count >= 4) {
+        const b_hex = rsaReadHex(c, args[1], allocator) orelse return api.JSValueMakeNull(c);
+        defer allocator.free(b_hex);
+        const e_hex = rsaReadHex(c, args[2], allocator) orelse return api.JSValueMakeNull(c);
+        defer allocator.free(e_hex);
+        const m_hex = rsaReadHex(c, args[3], allocator) orelse return api.JSValueMakeNull(c);
+        defer allocator.free(m_hex);
+
+        var base = BigInt.init(allocator) catch return api.JSValueMakeNull(c);
+        defer base.deinit();
+        var exp = BigInt.init(allocator) catch return api.JSValueMakeNull(c);
+        defer exp.deinit();
+        var mod = BigInt.init(allocator) catch return api.JSValueMakeNull(c);
+        defer mod.deinit();
+        base.setString(16, if (b_hex.len > 0) b_hex else "0") catch return api.JSValueMakeNull(c);
+        exp.setString(16, if (e_hex.len > 0) e_hex else "0") catch return api.JSValueMakeNull(c);
+        mod.setString(16, if (m_hex.len > 0) m_hex else "1") catch return api.JSValueMakeNull(c);
+
+        var res = bigModPow(allocator, &base, &exp, &mod) catch return api.JSValueMakeNull(c);
+        defer res.deinit();
+        const hex = res.toString(allocator, 16, .lower) catch return api.JSValueMakeNull(c);
+        defer allocator.free(hex);
+        return rsaMakeJsString(c, hex);
+    }
+
+    return api.JSValueMakeNull(c);
+}
+
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_random_bytes", randomBytes);
     callback.registerCallback(ctx, global, "__home_tool_sha256", sha256);
@@ -414,6 +729,7 @@ pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_crypto_timing_safe_equal", cryptoTimingSafeEqual);
     callback.registerCallback(ctx, global, "__home_tool_crypto_aes_gcm", cryptoAesGcm);
     callback.registerCallback(ctx, global, "__home_tool_crypto_ed25519", cryptoEd25519);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_rsa", cryptoRsa);
 }
 
 test "managed SHA256 state round trips all block boundaries and copies" {

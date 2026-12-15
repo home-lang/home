@@ -1331,6 +1331,374 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       });
     };
   }
+  // ---- Native RSA (ASN.1 DER SPKI/PKCS8/PKCS1, PEM, JWK, PKCS1-v1_5, PSS, OAEP, #587) ----
+  const nativeRsa = globalThis.__home_tool_crypto_rsa;
+  const RSA_OID = new Uint8Array([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]);
+  const RSA_ALGID_DER = new Uint8Array([0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]);
+  const DIGEST_INFO_PREFIX = {
+    sha1: new Uint8Array([0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14]),
+    sha256: new Uint8Array([0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]),
+    sha384: new Uint8Array([0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]),
+    sha512: new Uint8Array([0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]),
+  };
+
+  function normHashName(h) {
+    const raw = typeof h === 'string' ? h : (h && h.name ? h.name : 'sha256');
+    return String(raw).toLowerCase().replace(/-/g, '');
+  }
+  function hexToBytes(hex, fixedLen) {
+    let clean = String(hex || '0').replace(/^0x/i, '');
+    if (clean.length % 2 === 1) clean = '0' + clean;
+    const raw = Buffer.from(clean, 'hex');
+    if (fixedLen === undefined) {
+      let start = 0;
+      while (start < raw.length - 1 && raw[start] === 0) start++;
+      return raw.subarray(start);
+    }
+    if (raw.length === fixedLen) return raw;
+    if (raw.length > fixedLen) return raw.subarray(raw.length - fixedLen);
+    const out = Buffer.alloc(fixedLen);
+    raw.copy(out, fixedLen - raw.length);
+    return out;
+  }
+  function bytesToHex(u8) {
+    const b = Buffer.from(u8);
+    let i = 0;
+    while (i < b.length - 1 && b[i] === 0) i++;
+    return b.subarray(i).toString('hex') || '0';
+  }
+  function hexToB64Url(hex) {
+    return hexToBytes(hex).toString('base64url');
+  }
+  function b64UrlToHex(s) {
+    if (typeof s !== 'string' || s.length === 0) throw new TypeError('Invalid JWK base64url component');
+    return bytesToHex(Buffer.from(s, 'base64url'));
+  }
+  function derLen(len) {
+    if (len < 0x80) return new Uint8Array([len]);
+    const bytes = [];
+    let v = len;
+    while (v > 0) { bytes.unshift(v & 0xff); v >>= 8; }
+    return new Uint8Array([0x80 | bytes.length, ...bytes]);
+  }
+  function derTag(tag, body) {
+    const len = derLen(body.byteLength);
+    const out = Buffer.allocUnsafe(1 + len.length + body.byteLength);
+    out[0] = tag;
+    out.set(len, 1);
+    out.set(body, 1 + len.length);
+    return out;
+  }
+  function derInt(hex) {
+    const raw = hexToBytes(hex);
+    if (raw[0] & 0x80) {
+      const padded = Buffer.allocUnsafe(raw.length + 1);
+      padded[0] = 0x00;
+      raw.copy(padded, 1);
+      return derTag(0x02, padded);
+    }
+    return derTag(0x02, raw);
+  }
+  function derSeq(parts) {
+    return derTag(0x30, Buffer.concat(parts));
+  }
+  function derBitString(body) {
+    const out = Buffer.allocUnsafe(1 + body.byteLength);
+    out[0] = 0x00;
+    out.set(body, 1);
+    return derTag(0x03, out);
+  }
+  function derReadTlv(buf, offset) {
+    if (offset >= buf.length) throw new Error('Invalid ASN.1 DER: unexpected EOF');
+    const tag = buf[offset++];
+    if (offset >= buf.length) throw new Error('Invalid ASN.1 DER: missing length');
+    let len = buf[offset++];
+    if (len & 0x80) {
+      const count = len & 0x7f;
+      if (count === 0 || count > 4 || offset + count > buf.length) throw new Error('Invalid ASN.1 DER length');
+      len = 0;
+      for (let i = 0; i < count; i++) len = (len << 8) | buf[offset++];
+    }
+    if (offset + len > buf.length) throw new Error('Invalid ASN.1 DER: truncated element');
+    return { tag, value: buf.subarray(offset, offset + len), next: offset + len };
+  }
+  function derReadChildren(buf) {
+    const out = [];
+    let off = 0;
+    while (off < buf.length) {
+      const item = derReadTlv(buf, off);
+      out.push(item);
+      off = item.next;
+    }
+    return out;
+  }
+  function derIntToHex(tlv) {
+    if (tlv.tag !== 0x02) throw new Error('Invalid ASN.1 DER: expected INTEGER');
+    return bytesToHex(tlv.value);
+  }
+  function encodeRsaPkcs1Public(k) {
+    return derSeq([derInt(k.n), derInt(k.e)]);
+  }
+  function encodeRsaSpki(k) {
+    return derSeq([RSA_ALGID_DER, derBitString(encodeRsaPkcs1Public(k))]);
+  }
+  function encodeRsaPkcs1Private(k) {
+    return derSeq([
+      derInt('0'), derInt(k.n), derInt(k.e), derInt(k.d),
+      derInt(k.p || '0'), derInt(k.q || '0'), derInt(k.dp || '0'), derInt(k.dq || '0'), derInt(k.qi || '0'),
+    ]);
+  }
+  function encodeRsaPkcs8(k) {
+    return derSeq([derInt('0'), RSA_ALGID_DER, derTag(0x04, encodeRsaPkcs1Private(k))]);
+  }
+  function parseRsaDer(bytes) {
+    const root = derReadTlv(bytes, 0);
+    if (root.tag !== 0x30) throw new Error('Invalid RSA DER: root must be SEQUENCE');
+    const children = derReadChildren(root.value);
+    // SPKI: SEQUENCE { algId SEQUENCE { RSA_OID, NULL }, BIT STRING(PKCS1 pub) }
+    if (children.length === 2 && children[0].tag === 0x30 && children[1].tag === 0x03) {
+      const algParts = derReadChildren(children[0].value);
+      if (algParts.length >= 1 && bytesPrefixMatch(algParts[0].value, RSA_OID.subarray(2))) {
+        const innerBytes = children[1].value.subarray(1);
+        const pubSeq = derReadTlv(innerBytes, 0);
+        const pubParts = derReadChildren(pubSeq.value);
+        return { type: 'public', rsa: { n: derIntToHex(pubParts[0]), e: derIntToHex(pubParts[1]) } };
+      }
+    }
+    // PKCS8: SEQUENCE { version INTEGER(0), algId SEQUENCE { RSA_OID, NULL }, OCTET STRING(PKCS1 priv) }
+    if (children.length >= 3 && children[0].tag === 0x02 && children[1].tag === 0x30 && children[2].tag === 0x04) {
+      const algParts = derReadChildren(children[1].value);
+      if (algParts.length >= 1 && bytesPrefixMatch(algParts[0].value, RSA_OID.subarray(2))) {
+        const privSeq = derReadTlv(children[2].value, 0);
+        const p = derReadChildren(privSeq.value);
+        if (p.length >= 9) {
+          return {
+            type: 'private',
+            rsa: {
+              n: derIntToHex(p[1]), e: derIntToHex(p[2]), d: derIntToHex(p[3]),
+              p: derIntToHex(p[4]), q: derIntToHex(p[5]), dp: derIntToHex(p[6]), dq: derIntToHex(p[7]), qi: derIntToHex(p[8]),
+            },
+          };
+        }
+      }
+    }
+    // PKCS1 public: SEQUENCE { n, e }
+    if (children.length === 2 && children[0].tag === 0x02 && children[1].tag === 0x02) {
+      return { type: 'public', rsa: { n: derIntToHex(children[0]), e: derIntToHex(children[1]) } };
+    }
+    // PKCS1 private: SEQUENCE { version, n, e, d, p, q, dp, dq, qi }
+    if (children.length >= 9 && children[0].tag === 0x02 && children[1].tag === 0x02) {
+      return {
+        type: 'private',
+        rsa: {
+          n: derIntToHex(children[1]), e: derIntToHex(children[2]), d: derIntToHex(children[3]),
+          p: derIntToHex(children[4]), q: derIntToHex(children[5]), dp: derIntToHex(children[6]), dq: derIntToHex(children[7]), qi: derIntToHex(children[8]),
+        },
+      };
+    }
+    return null;
+  }
+  function rsaModByteLen(rsa) {
+    return hexToBytes(rsa.n).length;
+  }
+  function rsaModBitLen(rsa) {
+    const b = hexToBytes(rsa.n);
+    let bits = b.length * 8;
+    let top = b[0];
+    for (let mask = 0x80; mask > 0 && !(top & mask); mask >>= 1) bits--;
+    return bits;
+  }
+  function mgf1(seed, maskLen, hashName) {
+    const hLen = cryptoApi.createHash(hashName).update(Buffer.alloc(0)).digest().length;
+    const chunks = [];
+    let generated = 0;
+    for (let counter = 0; generated < maskLen; counter++) {
+      const cBuf = Buffer.alloc(4);
+      cBuf.writeUInt32BE(counter, 0);
+      const d = cryptoApi.createHash(hashName).update(seed).update(cBuf).digest();
+      chunks.push(d);
+      generated += hLen;
+    }
+    return Buffer.concat(chunks).subarray(0, maskLen);
+  }
+  function rsaPkcs1Sign(rsa, data, hashName) {
+    const h = normHashName(hashName);
+    const prefix = DIGEST_INFO_PREFIX[h];
+    if (!prefix) throw new Error(`Unsupported RSA hash algorithm: ${hashName}`);
+    const digest = cryptoApi.createHash(h).update(data).digest();
+    const t = Buffer.concat([Buffer.from(prefix), digest]);
+    const k = rsaModByteLen(rsa);
+    if (k < t.length + 11) throw new Error('RSA modulus too short for PKCS1-v1_5 signature');
+    const em = Buffer.alloc(k);
+    em[0] = 0x00;
+    em[1] = 0x01;
+    em.fill(0xff, 2, k - t.length - 1);
+    em[k - t.length - 1] = 0x00;
+    t.copy(em, k - t.length);
+    const sigHex = nativeRsa(1, bytesToHex(em), rsa.d, rsa.n);
+    return hexToBytes(sigHex, k);
+  }
+  function rsaPkcs1Verify(rsa, data, sig, hashName) {
+    const h = normHashName(hashName);
+    const prefix = DIGEST_INFO_PREFIX[h];
+    if (!prefix) return false;
+    const k = rsaModByteLen(rsa);
+    if (sig.length !== k) return false;
+    const emHex = nativeRsa(1, bytesToHex(sig), rsa.e, rsa.n);
+    const em = hexToBytes(emHex, k);
+    const digest = cryptoApi.createHash(h).update(data).digest();
+    const t = Buffer.concat([Buffer.from(prefix), digest]);
+    if (k < t.length + 11) return false;
+    const expected = Buffer.alloc(k);
+    expected[0] = 0x00;
+    expected[1] = 0x01;
+    expected.fill(0xff, 2, k - t.length - 1);
+    expected[k - t.length - 1] = 0x00;
+    t.copy(expected, k - t.length);
+    return cryptoApi.timingSafeEqual(em, expected);
+  }
+  function rsaPssSign(rsa, data, hashName, saltLen) {
+    const h = normHashName(hashName);
+    const mHash = cryptoApi.createHash(h).update(data).digest();
+    const hLen = mHash.length;
+    const sLen = saltLen !== undefined ? Number(saltLen) : hLen;
+    const modBits = rsaModBitLen(rsa);
+    const emBits = modBits - 1;
+    const emLen = Math.ceil(emBits / 8);
+    if (emLen < hLen + sLen + 2) throw new Error('RSA-PSS encoding error');
+    const salt = sLen > 0 ? cryptoApi.randomBytes(sLen) : Buffer.alloc(0);
+    const mPrime = Buffer.concat([Buffer.alloc(8), mHash, salt]);
+    const H = cryptoApi.createHash(h).update(mPrime).digest();
+    const ps = Buffer.alloc(emLen - sLen - hLen - 2);
+    const db = Buffer.concat([ps, Buffer.from([0x01]), salt]);
+    const dbMask = mgf1(H, emLen - hLen - 1, h);
+    const maskedDb = Buffer.alloc(db.length);
+    for (let i = 0; i < db.length; i++) maskedDb[i] = db[i] ^ dbMask[i];
+    const unusedBits = 8 * emLen - emBits;
+    if (unusedBits > 0) maskedDb[0] &= (0xff >> unusedBits);
+    const em = Buffer.concat([maskedDb, H, Buffer.from([0xbc])]);
+    const sigHex = nativeRsa(1, bytesToHex(em), rsa.d, rsa.n);
+    return hexToBytes(sigHex, rsaModByteLen(rsa));
+  }
+  function rsaPssVerify(rsa, data, sig, hashName, saltLen) {
+    const h = normHashName(hashName);
+    const k = rsaModByteLen(rsa);
+    if (sig.length !== k) return false;
+    const modBits = rsaModBitLen(rsa);
+    const emBits = modBits - 1;
+    const emLen = Math.ceil(emBits / 8);
+    const emHex = nativeRsa(1, bytesToHex(sig), rsa.e, rsa.n);
+    const em = hexToBytes(emHex, emLen);
+    const mHash = cryptoApi.createHash(h).update(data).digest();
+    const hLen = mHash.length;
+    const sLen = saltLen !== undefined ? Number(saltLen) : hLen;
+    if (emLen < hLen + sLen + 2 || em[emLen - 1] !== 0xbc) return false;
+    const maskedDb = em.subarray(0, emLen - hLen - 1);
+    const H = em.subarray(emLen - hLen - 1, emLen - 1);
+    const unusedBits = 8 * emLen - emBits;
+    if (unusedBits > 0 && (maskedDb[0] & (0xff << (8 - unusedBits))) !== 0) return false;
+    const dbMask = mgf1(H, maskedDb.length, h);
+    const db = Buffer.alloc(maskedDb.length);
+    for (let i = 0; i < db.length; i++) db[i] = maskedDb[i] ^ dbMask[i];
+    if (unusedBits > 0) db[0] &= (0xff >> unusedBits);
+    const psEnd = emLen - hLen - sLen - 2;
+    for (let i = 0; i < psEnd; i++) if (db[i] !== 0) return false;
+    if (db[psEnd] !== 0x01) return false;
+    const salt = db.subarray(db.length - sLen);
+    const mPrime = Buffer.concat([Buffer.alloc(8), mHash, salt]);
+    const hPrime = cryptoApi.createHash(h).update(mPrime).digest();
+    return cryptoApi.timingSafeEqual(H, hPrime);
+  }
+  function rsaOaepEncrypt(rsa, data, hashName, label) {
+    const h = normHashName(hashName);
+    const k = rsaModByteLen(rsa);
+    const lHash = cryptoApi.createHash(h).update(label || Buffer.alloc(0)).digest();
+    const hLen = lHash.length;
+    if (data.length > k - 2 * hLen - 2) throw new Error('RSA-OAEP message too long');
+    const ps = Buffer.alloc(k - data.length - 2 * hLen - 2);
+    const db = Buffer.concat([lHash, ps, Buffer.from([0x01]), data]);
+    const seed = cryptoApi.randomBytes(hLen);
+    const dbMask = mgf1(seed, k - hLen - 1, h);
+    const maskedDb = Buffer.alloc(db.length);
+    for (let i = 0; i < db.length; i++) maskedDb[i] = db[i] ^ dbMask[i];
+    const seedMask = mgf1(maskedDb, hLen, h);
+    const maskedSeed = Buffer.alloc(hLen);
+    for (let i = 0; i < hLen; i++) maskedSeed[i] = seed[i] ^ seedMask[i];
+    const em = Buffer.concat([Buffer.from([0x00]), maskedSeed, maskedDb]);
+    const cHex = nativeRsa(1, bytesToHex(em), rsa.e, rsa.n);
+    return hexToBytes(cHex, k);
+  }
+  function rsaOaepDecrypt(rsa, cipher, hashName, label) {
+    const h = normHashName(hashName);
+    const k = rsaModByteLen(rsa);
+    if (cipher.length !== k) throw new Error('RSA-OAEP decryption error');
+    const lHash = cryptoApi.createHash(h).update(label || Buffer.alloc(0)).digest();
+    const hLen = lHash.length;
+    if (k < 2 * hLen + 2) throw new Error('RSA-OAEP decryption error');
+    const emHex = nativeRsa(1, bytesToHex(cipher), rsa.d, rsa.n);
+    const em = hexToBytes(emHex, k);
+    if (em[0] !== 0x00) throw new Error('RSA-OAEP decryption error');
+    const maskedSeed = em.subarray(1, 1 + hLen);
+    const maskedDb = em.subarray(1 + hLen);
+    const seedMask = mgf1(maskedDb, hLen, h);
+    const seed = Buffer.alloc(hLen);
+    for (let i = 0; i < hLen; i++) seed[i] = maskedSeed[i] ^ seedMask[i];
+    const dbMask = mgf1(seed, maskedDb.length, h);
+    const db = Buffer.alloc(maskedDb.length);
+    for (let i = 0; i < db.length; i++) db[i] = maskedDb[i] ^ dbMask[i];
+    if (!cryptoApi.timingSafeEqual(db.subarray(0, hLen), lHash)) throw new Error('RSA-OAEP decryption error');
+    let idx = hLen;
+    while (idx < db.length && db[idx] === 0x00) idx++;
+    if (idx >= db.length || db[idx] !== 0x01) throw new Error('RSA-OAEP decryption error');
+    return Buffer.from(db.subarray(idx + 1));
+  }
+  function makeRsaKeyObject(type, rsa) {
+    const modulusLength = rsaModBitLen(rsa);
+    const publicExponent = BigInt('0x' + rsa.e);
+    return {
+      type,
+      asymmetricKeyType: 'rsa',
+      asymmetricKeyDetails: { modulusLength, publicExponent },
+      _rsa: rsa,
+      export(opts = {}) {
+        const format = opts.format || 'pem';
+        if (format === 'jwk') {
+          const jwk = { kty: 'RSA', n: hexToB64Url(rsa.n), e: hexToB64Url(rsa.e) };
+          if (type === 'private') {
+            jwk.d = hexToB64Url(rsa.d);
+            if (rsa.p) jwk.p = hexToB64Url(rsa.p);
+            if (rsa.q) jwk.q = hexToB64Url(rsa.q);
+            if (rsa.dp) jwk.dp = hexToB64Url(rsa.dp);
+            if (rsa.dq) jwk.dq = hexToB64Url(rsa.dq);
+            if (rsa.qi) jwk.qi = hexToB64Url(rsa.qi);
+          }
+          return jwk;
+        }
+        const keyType = opts.type || (type === 'public' ? 'spki' : 'pkcs8');
+        let der;
+        let label;
+        if (type === 'public') {
+          if (keyType === 'pkcs1') { der = encodeRsaPkcs1Public(rsa); label = 'RSA PUBLIC KEY'; }
+          else { der = encodeRsaSpki(rsa); label = 'PUBLIC KEY'; }
+        } else {
+          if (keyType === 'pkcs1') { der = encodeRsaPkcs1Private(rsa); label = 'RSA PRIVATE KEY'; }
+          else { der = encodeRsaPkcs8(rsa); label = 'PRIVATE KEY'; }
+        }
+        if (format === 'der') return der;
+        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+      },
+    };
+  }
+  function jwkAlgForRsa(algName, hashName) {
+    const h = normHashName(hashName);
+    const bits = h === 'sha1' ? '1' : h.replace('sha', '');
+    if (algName === 'RSASSA-PKCS1-V1_5') return `RS${bits}`;
+    if (algName === 'RSA-PSS') return `PS${bits}`;
+    if (algName === 'RSA-OAEP') return h === 'sha1' ? 'RSA-OAEP' : `RSA-OAEP-${bits}`;
+    return undefined;
+  }
+
   const subtleCrypto = {
     async digest(algorithm, data) {
       const name = typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name;
@@ -1338,28 +1706,128 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const out = cryptoApi.createHash(String(name || '')).update(bytes).digest();
       return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
     },
+    async generateKey(algorithm, extractable, keyUsages) {
+      const algObj = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
+      const algName = String(algObj.name || '').toUpperCase();
+      if (algName === 'RSASSA-PKCS1-V1_5' || algName === 'RSA-PSS' || algName === 'RSA-OAEP') {
+        if (typeof nativeRsa !== 'function') throw new Error('Native RSA unavailable');
+        const modulusLength = Number(algObj.modulusLength || 2048);
+        let pubExp = 65537;
+        if (algObj.publicExponent instanceof Uint8Array) {
+          pubExp = 0;
+          for (let i = 0; i < algObj.publicExponent.length; i++) pubExp = pubExp * 256 + algObj.publicExponent[i];
+        }
+        const rsa = nativeRsa(0, modulusLength, pubExp);
+        if (!rsa || !rsa.n) throw new Error('RSA key generation failed');
+        const hashObj = typeof algObj.hash === 'string' ? { name: algObj.hash } : { name: (algObj.hash && algObj.hash.name) || 'SHA-256' };
+        const fullAlg = { name: algObj.name, modulusLength, publicExponent: new Uint8Array([1, 0, 1]), hash: hashObj };
+        const usages = Array.from(keyUsages || []);
+        const pubUsages = usages.filter(u => u === 'verify' || u === 'encrypt' || u === 'wrapKey');
+        const privUsages = usages.filter(u => u === 'sign' || u === 'decrypt' || u === 'unwrapKey');
+        return {
+          publicKey: { type: 'public', extractable: true, algorithm: fullAlg, usages: pubUsages, _rsa: { n: rsa.n, e: rsa.e } },
+          privateKey: { type: 'private', extractable: Boolean(extractable), algorithm: fullAlg, usages: privUsages, _rsa: rsa },
+        };
+      }
+      throw new Error(`Unsupported SubtleCrypto generateKey algorithm: ${algName}`);
+    },
     async importKey(format, keyData, algorithm, extractable, keyUsages) {
-      if (format !== 'raw') throw new Error(`Unsupported SubtleCrypto key format: ${format}`);
-      const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toBytes(keyData));
       const alg = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
-      return { type: 'secret', extractable: Boolean(extractable), algorithm: alg, usages: Array.from(keyUsages || []), _raw: raw };
+      const algName = String(alg.name || '').toUpperCase();
+      if (format === 'raw') {
+        const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toBytes(keyData));
+        return { type: 'secret', extractable: Boolean(extractable), algorithm: alg, usages: Array.from(keyUsages || []), _raw: raw };
+      }
+      if (algName === 'RSASSA-PKCS1-V1_5' || algName === 'RSA-PSS' || algName === 'RSA-OAEP') {
+        const hashObj = typeof alg.hash === 'string' ? { name: alg.hash } : { name: (alg.hash && alg.hash.name) || 'SHA-256' };
+        if (format === 'spki' || format === 'pkcs8') {
+          const bytes = keyData instanceof ArrayBuffer ? Buffer.from(keyData) : Buffer.from(toBytes(keyData));
+          const parsed = parseRsaDer(bytes);
+          if (!parsed) throw new Error(`Invalid RSA ${format} key`);
+          if (format === 'spki' && parsed.type !== 'public') throw new Error('Expected SPKI public key');
+          if (format === 'pkcs8' && parsed.type !== 'private') throw new Error('Expected PKCS8 private key');
+          const fullAlg = { name: alg.name, modulusLength: rsaModBitLen(parsed.rsa), publicExponent: hexToBytes(parsed.rsa.e), hash: hashObj };
+          return { type: parsed.type, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _rsa: parsed.rsa };
+        }
+        if (format === 'jwk') {
+          if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'RSA') throw new Error('Invalid RSA JWK');
+          const rsa = { n: b64UrlToHex(keyData.n), e: b64UrlToHex(keyData.e) };
+          let keyType = 'public';
+          if (keyData.d) {
+            keyType = 'private';
+            rsa.d = b64UrlToHex(keyData.d);
+            if (keyData.p) rsa.p = b64UrlToHex(keyData.p);
+            if (keyData.q) rsa.q = b64UrlToHex(keyData.q);
+            if (keyData.dp) rsa.dp = b64UrlToHex(keyData.dp);
+            if (keyData.dq) rsa.dq = b64UrlToHex(keyData.dq);
+            if (keyData.qi) rsa.qi = b64UrlToHex(keyData.qi);
+          }
+          const fullAlg = { name: alg.name, modulusLength: rsaModBitLen(rsa), publicExponent: hexToBytes(rsa.e), hash: hashObj };
+          return { type: keyType, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _rsa: rsa };
+        }
+      }
+      throw new Error(`Unsupported SubtleCrypto key format: ${format}`);
     },
     async exportKey(format, key) {
-      if (format !== 'raw' || !key || !key._raw) throw new Error('Unsupported key export');
+      if (!key) throw new Error('Invalid key');
       if (!key.extractable) throw new Error('Key is not extractable');
-      return key._raw.buffer.slice(key._raw.byteOffset, key._raw.byteOffset + key._raw.byteLength);
+      if (format === 'raw' && key._raw) {
+        return key._raw.buffer.slice(key._raw.byteOffset, key._raw.byteOffset + key._raw.byteLength);
+      }
+      if (key._rsa) {
+        const algName = String(key.algorithm && key.algorithm.name || '').toUpperCase();
+        if (format === 'spki') {
+          if (key.type !== 'public') throw new Error('Cannot export private key as spki');
+          const der = encodeRsaSpki(key._rsa);
+          return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
+        }
+        if (format === 'pkcs8') {
+          if (key.type !== 'private') throw new Error('Cannot export public key as pkcs8');
+          const der = encodeRsaPkcs8(key._rsa);
+          return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
+        }
+        if (format === 'jwk') {
+          const jwk = makeRsaKeyObject(key.type, key._rsa).export({ format: 'jwk' });
+          const jwkAlg = jwkAlgForRsa(algName, key.algorithm && key.algorithm.hash);
+          if (jwkAlg) jwk.alg = jwkAlg;
+          jwk.ext = true;
+          jwk.key_ops = Array.from(key.usages || []);
+          return jwk;
+        }
+      }
+      throw new Error(`Unsupported key export format: ${format}`);
     },
     async sign(algorithm, key, data) {
       const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
-      if (algName !== 'HMAC') throw new Error(`Unsupported SubtleCrypto sign algorithm: ${algName}`);
-      const hashName = typeof key.algorithm.hash === 'string' ? key.algorithm.hash : key.algorithm.hash && key.algorithm.hash.name;
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
-      const sig = cryptoApi.createHmac(hashName || 'sha256', key._raw).update(bytes).digest();
-      return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
+      const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      if (algName === 'HMAC') {
+        const hashName = typeof key.algorithm.hash === 'string' ? key.algorithm.hash : key.algorithm.hash && key.algorithm.hash.name;
+        const sig = cryptoApi.createHmac(hashName || 'sha256', key._raw).update(bytes).digest();
+        return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
+      }
+      if (algName === 'RSASSA-PKCS1-V1_5' && key && key._rsa) {
+        const sig = rsaPkcs1Sign(key._rsa, bytes, key.algorithm.hash);
+        return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
+      }
+      if (algName === 'RSA-PSS' && key && key._rsa) {
+        const saltLen = typeof algorithm === 'object' ? algorithm.saltLength : undefined;
+        const sig = rsaPssSign(key._rsa, bytes, key.algorithm.hash, saltLen);
+        return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
+      }
+      throw new Error(`Unsupported SubtleCrypto sign algorithm: ${algName}`);
     },
     async verify(algorithm, key, signature, data) {
+      const algName = (typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      const actual = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
+      const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      if (algName === 'RSASSA-PKCS1-V1_5' && key && key._rsa) {
+        return rsaPkcs1Verify(key._rsa, bytes, actual, key.algorithm.hash);
+      }
+      if (algName === 'RSA-PSS' && key && key._rsa) {
+        const saltLen = typeof algorithm === 'object' ? algorithm.saltLength : undefined;
+        return rsaPssVerify(key._rsa, bytes, actual, key.algorithm.hash, saltLen);
+      }
       const expected = new Uint8Array(await subtleCrypto.sign(algorithm, key, data));
-      const actual = signature instanceof ArrayBuffer ? new Uint8Array(signature) : toBytes(signature);
       if (expected.byteLength !== actual.byteLength) return false;
       return cryptoApi.timingSafeEqual(expected, actual);
     },
@@ -1387,33 +1855,43 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     },
     async encrypt(algorithm, key, data) {
       const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      const plain = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      if (name === 'RSA-OAEP' && key && key._rsa) {
+        const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
+        const out = rsaOaepEncrypt(key._rsa, plain, key.algorithm.hash, label);
+        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+      }
       if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto encrypt algorithm: ${name}`);
       if (typeof nativeAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
       const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
       const aad = algorithm.additionalData
         ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
         : new Uint8Array(0);
-      const plain = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
       const res = nativeAesGcm(true, key._raw, iv, aad, plain);
       if (!(res instanceof Uint8Array)) throw new Error('AES-GCM encryption failed');
       return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
     },
     async decrypt(algorithm, key, data) {
       const name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name || '').toUpperCase();
+      const cipher = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      if (name === 'RSA-OAEP' && key && key._rsa) {
+        const label = algorithm && algorithm.label ? Buffer.from(algorithm.label instanceof ArrayBuffer ? algorithm.label : toBytes(algorithm.label)) : undefined;
+        const out = rsaOaepDecrypt(key._rsa, cipher, key.algorithm.hash, label);
+        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+      }
       if (name !== 'AES-GCM') throw new Error(`Unsupported SubtleCrypto decrypt algorithm: ${name}`);
       if (typeof nativeAesGcm !== 'function') throw new Error('Native AES-GCM unavailable');
       const iv = algorithm.iv instanceof ArrayBuffer ? new Uint8Array(algorithm.iv) : toBytes(algorithm.iv);
       const aad = algorithm.additionalData
         ? (algorithm.additionalData instanceof ArrayBuffer ? new Uint8Array(algorithm.additionalData) : toBytes(algorithm.additionalData))
         : new Uint8Array(0);
-      const cipher = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
       const res = nativeAesGcm(false, key._raw, iv, aad, cipher);
       if (!(res instanceof Uint8Array)) throw new Error('AES-GCM decryption failed');
       return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
     },
   };
 
-  // ---- Ed25519 KeyObject / createPublicKey / createPrivateKey / sign / verify ----
+  // ---- Ed25519 + RSA KeyObject / createPublicKey / createPrivateKey / generateKeyPair / sign / verify ----
   const ED25519_SPKI_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
   const ED25519_PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
 
@@ -1422,8 +1900,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const stripped = input.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, '');
       return Buffer.from(stripped, 'base64');
     }
-    if (input instanceof ArrayBuffer) return new Uint8Array(input);
-    return toBytes(input);
+    if (input instanceof ArrayBuffer) return Buffer.from(input);
+    return Buffer.from(toBytes(input));
   }
 
   function bytesPrefixMatch(buf, prefix) {
@@ -1460,6 +1938,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
         return makeEd25519KeyObject('public', pub);
       }
+      if (input && typeof input === 'object' && input._rsa) {
+        return makeRsaKeyObject('public', { n: input._rsa.n, e: input._rsa.e });
+      }
+      if (input && typeof input === 'object' && input.format === 'jwk' && input.key && input.key.kty === 'RSA') {
+        return makeRsaKeyObject('public', { n: b64UrlToHex(input.key.n), e: b64UrlToHex(input.key.e) });
+      }
       const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
       const bytes = decodePemOrDer(keyData);
       if (bytes.byteLength === ED25519_SPKI_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_SPKI_PREFIX)) {
@@ -1470,53 +1954,126 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
         return makeEd25519KeyObject('public', pub);
       }
-      throw new Error('Unsupported public key format (only Ed25519 SPKI/PKCS8 supported)');
+      const parsedRsa = parseRsaDer(bytes);
+      if (parsedRsa) {
+        return makeRsaKeyObject('public', { n: parsedRsa.rsa.n, e: parsedRsa.rsa.e });
+      }
+      throw new Error('Unsupported public key format');
     };
 
     cryptoApi.createPrivateKey = function createPrivateKey(input) {
       if (input && typeof input === 'object' && input._ed25519Raw && input.type === 'private') return input;
+      if (input && typeof input === 'object' && input._rsa && input.type === 'private') return input;
+      if (input && typeof input === 'object' && input.format === 'jwk' && input.key && input.key.kty === 'RSA' && input.key.d) {
+        const j = input.key;
+        return makeRsaKeyObject('private', {
+          n: b64UrlToHex(j.n), e: b64UrlToHex(j.e), d: b64UrlToHex(j.d),
+          p: j.p ? b64UrlToHex(j.p) : undefined, q: j.q ? b64UrlToHex(j.q) : undefined,
+          dp: j.dp ? b64UrlToHex(j.dp) : undefined, dq: j.dq ? b64UrlToHex(j.dq) : undefined,
+          qi: j.qi ? b64UrlToHex(j.qi) : undefined,
+        });
+      }
       const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
       const bytes = decodePemOrDer(keyData);
       if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_PKCS8_PREFIX)) {
         return makeEd25519KeyObject('private', bytes.subarray(ED25519_PKCS8_PREFIX.length));
       }
-      throw new Error('Unsupported private key format (only Ed25519 PKCS8 supported)');
+      const parsedRsa = parseRsaDer(bytes);
+      if (parsedRsa && parsedRsa.type === 'private') {
+        return makeRsaKeyObject('private', parsedRsa.rsa);
+      }
+      throw new Error('Unsupported private key format');
     };
 
-    cryptoApi.generateKeyPairSync = function generateKeyPairSync(type, options) {
-      if (String(type).toLowerCase() !== 'ed25519') {
-        throw new Error(`Unsupported key pair type: ${type}`);
+    cryptoApi.generateKeyPairSync = function generateKeyPairSync(type, options = {}) {
+      const kind = String(type).toLowerCase();
+      if (kind === 'ed25519') {
+        const pair = nativeEd25519(0);
+        if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
+        const priv = makeEd25519KeyObject('private', pair.subarray(0, 32));
+        const pub = makeEd25519KeyObject('public', pair.subarray(32, 64));
+        return {
+          publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+          privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+        };
       }
-      const pair = nativeEd25519(0);
-      if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
-      const priv = makeEd25519KeyObject('private', pair.subarray(0, 32));
-      const pub = makeEd25519KeyObject('public', pair.subarray(32, 64));
-      return {
-        publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
-        privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
-      };
+      if (kind === 'rsa' || kind === 'rsa-pss') {
+        if (typeof nativeRsa !== 'function') throw new Error('Native RSA unavailable');
+        const modLen = Number((options && options.modulusLength) || 2048);
+        const pubExp = Number((options && options.publicExponent) || 65537);
+        const rsa = nativeRsa(0, modLen, pubExp);
+        if (!rsa || !rsa.n) throw new Error('RSA key generation failed');
+        const priv = makeRsaKeyObject('private', rsa);
+        const pub = makeRsaKeyObject('public', { n: rsa.n, e: rsa.e });
+        return {
+          publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+          privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+        };
+      }
+      throw new Error(`Unsupported key pair type: ${type}`);
+    };
+
+    cryptoApi.generateKeyPair = function generateKeyPair(type, options, callback) {
+      if (typeof options === 'function') { callback = options; options = {}; }
+      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
+      queueMicrotask(() => {
+        try {
+          const { publicKey, privateKey } = cryptoApi.generateKeyPairSync(type, options);
+          callback(null, publicKey, privateKey);
+        } catch (err) {
+          callback(err);
+        }
+      });
     };
 
     cryptoApi.sign = function sign(algorithm, data, key) {
-      const kObj = (key && key._ed25519Raw) ? key : cryptoApi.createPrivateKey(key);
-      if (kObj.asymmetricKeyType !== 'ed25519' || kObj.type !== 'private') {
-        throw new Error('Only Ed25519 private keys are supported by crypto.sign');
+      const kObj = (key && (key._ed25519Raw || key._rsa)) ? key : cryptoApi.createPrivateKey(key);
+      const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      if (kObj.asymmetricKeyType === 'ed25519' && kObj.type === 'private') {
+        const sig = nativeEd25519(2, kObj._ed25519Raw, msg);
+        if (!(sig instanceof Uint8Array)) throw new Error('Ed25519 signing failed');
+        return Buffer.from(sig);
       }
-      const msg = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
-      const sig = nativeEd25519(2, kObj._ed25519Raw, msg);
-      if (!(sig instanceof Uint8Array)) throw new Error('Ed25519 signing failed');
-      return Buffer.from(sig);
+      if (kObj.asymmetricKeyType === 'rsa' && kObj.type === 'private') {
+        const pad = key && typeof key === 'object' ? key.padding : undefined;
+        if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
+          return rsaPssSign(kObj._rsa, msg, algorithm || 'sha256', key.saltLength);
+        }
+        return rsaPkcs1Sign(kObj._rsa, msg, algorithm || 'sha256');
+      }
+      throw new Error('Unsupported private key for crypto.sign');
     };
 
     cryptoApi.verify = function verify(algorithm, data, key, signature) {
-      const kObj = (key && key._ed25519Raw) ? key : cryptoApi.createPublicKey(key);
-      if (kObj.asymmetricKeyType !== 'ed25519') {
-        throw new Error('Only Ed25519 public keys are supported by crypto.verify');
+      const kObj = (key && (key._ed25519Raw || key._rsa)) ? key : cryptoApi.createPublicKey(key);
+      const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
+      const sig = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
+      if (kObj.asymmetricKeyType === 'ed25519') {
+        const pubRaw = kObj.type === 'public' ? kObj._ed25519Raw : nativeEd25519(1, kObj._ed25519Raw);
+        return Boolean(nativeEd25519(3, pubRaw, msg, sig));
       }
-      const pubRaw = kObj.type === 'public' ? kObj._ed25519Raw : nativeEd25519(1, kObj._ed25519Raw);
-      const msg = data instanceof ArrayBuffer ? new Uint8Array(data) : toBytes(data);
-      const sig = signature instanceof ArrayBuffer ? new Uint8Array(signature) : toBytes(signature);
-      return Boolean(nativeEd25519(3, pubRaw, msg, sig));
+      if (kObj.asymmetricKeyType === 'rsa') {
+        const pad = key && typeof key === 'object' ? key.padding : undefined;
+        if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
+          return rsaPssVerify(kObj._rsa, msg, sig, algorithm || 'sha256', key.saltLength);
+        }
+        return rsaPkcs1Verify(kObj._rsa, msg, sig, algorithm || 'sha256');
+      }
+      throw new Error('Unsupported public key for crypto.verify');
+    };
+
+    cryptoApi.publicEncrypt = function publicEncrypt(keyOrOpts, buffer) {
+      const kObj = (keyOrOpts && keyOrOpts._rsa) ? keyOrOpts : cryptoApi.createPublicKey(keyOrOpts);
+      const oaepHash = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepHash) ? keyOrOpts.oaepHash : 'sha1';
+      const oaepLabel = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepLabel) ? Buffer.from(toBytes(keyOrOpts.oaepLabel)) : undefined;
+      return rsaOaepEncrypt(kObj._rsa, Buffer.from(toBytes(buffer)), oaepHash, oaepLabel);
+    };
+
+    cryptoApi.privateDecrypt = function privateDecrypt(keyOrOpts, buffer) {
+      const kObj = (keyOrOpts && keyOrOpts._rsa && keyOrOpts.type === 'private') ? keyOrOpts : cryptoApi.createPrivateKey(keyOrOpts);
+      const oaepHash = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepHash) ? keyOrOpts.oaepHash : 'sha1';
+      const oaepLabel = (keyOrOpts && typeof keyOrOpts === 'object' && keyOrOpts.oaepLabel) ? Buffer.from(toBytes(keyOrOpts.oaepLabel)) : undefined;
+      return rsaOaepDecrypt(kObj._rsa, Buffer.from(toBytes(buffer)), oaepHash, oaepLabel);
     };
   }
 
