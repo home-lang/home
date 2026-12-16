@@ -39,6 +39,7 @@ const Request = struct {
     signal: []const u8 = "TERM",
     max_buffer: usize = 1024 * 1024,
     mirror_stderr: bool = false,
+    timeout_ms: u64 = 0,
     stdio: [3]@import("tool_exec_capture.zig").Stdio = .{ .pipe, .pipe, .pipe },
 };
 
@@ -89,7 +90,7 @@ fn perform(host: *Host, request: Request, result: *types.JSObject, input_value: 
             }
             const input = try inputBytes(c, input_value, host.allocator, exception);
             defer host.allocator.free(input);
-            var captured = try capture.runOptions(host.allocator, host.pool.threaded.io(), request.argv, request.cwd, &env, input, request.max_buffer, .{ .stdio = if (request.op == .spawn_sync) request.stdio else .{ .pipe, .pipe, .pipe }, .search_path = request.op == .spawn_sync });
+            var captured = try capture.runOptions(host.allocator, host.pool.threaded.io(), request.argv, request.cwd, &env, input, request.max_buffer, .{ .stdio = if (request.op == .spawn_sync) request.stdio else .{ .pipe, .pipe, .pipe }, .search_path = request.op == .spawn_sync, .timeout_ms = request.timeout_ms });
             defer captured.deinit(host.allocator);
             // execFileSync's default captures stderr and forwards the actual
             // bytes afterwards. Explicit 'pipe' leaves forwarding to the caller.
@@ -109,7 +110,7 @@ fn perform(host: *Host, request: Request, result: *types.JSObject, input_value: 
                 fs.set(c, result, "signal", fs.text(c, signal));
             }
             if (captured.io_error) |err| {
-                const number: std.posix.E = if (err == error.CaptureLimit) .NOBUFS else if (err == error.BrokenPipe) .PIPE else if (err == error.OutOfMemory or err == error.SystemResources) .NOMEM else .IO;
+                const number: std.posix.E = if (err == error.Timeout) .TIMEDOUT else if (err == error.CaptureLimit) .NOBUFS else if (err == error.BrokenPipe) .PIPE else if (err == error.OutOfMemory or err == error.SystemResources) .NOMEM else .IO;
                 const code = try std.fmt.allocPrint(host.allocator, "E{s}", .{@tagName(number)});
                 defer host.allocator.free(code);
                 fs.set(c, result, "error", fs.text(c, code));

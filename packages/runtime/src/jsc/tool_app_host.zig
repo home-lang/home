@@ -600,7 +600,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     try hdr_json.append(allocator, ']');
     slot.resp_headers_json = try allocator.dupe(u8, hdr_json.items);
 
-    if (method == .HEAD or slot.status == 204 or slot.status == 304) {
+    if (method == .HEAD or slot.status == 204 or slot.status == 304 or (content_length != null and content_length.? == 0)) {
         slot.resp_body = try allocator.dupe(u8, "");
         return;
     }

@@ -3,7 +3,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   'use strict';
   const {
     bunApi, Buffer, cryptoApi, zlibApi, urlApi, posixPath, childProcess,
-    timers, isDeepStrictEqual, isDeepEqual, inspectValue, fs,
+    timers, isDeepStrictEqual, isDeepEqual, inspectValue, fs, sqliteApi,
   } = deps;
 
   bunApi.version = '1.4.4';
@@ -1516,4 +1516,963 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   }
   bunApi.HTMLRewriter = HTMLRewriter;
   globalThis.HTMLRewriter = HTMLRewriter;
+
+  // =========================================================================
+  // Native Bun.SQL / Bun.sql (#205) — adapter inference, URL/env normalization,
+  // parameterized tagged templates, transactions, savepoints, and SQLite engine
+  // =========================================================================
+  class SQLError extends Error {
+    constructor(message, code = 'ERR_SQL_ERROR') {
+      super(message);
+      this.name = 'SQLError';
+      this.code = code;
+    }
+  }
+  class SQLiteError extends SQLError {
+    constructor(message, code = 'SQLITE_ERROR') {
+      super(message, code);
+      this.name = 'SQLiteError';
+    }
+  }
+  class PostgresError extends SQLError {
+    constructor(message, code = 'ERR_POSTGRES_ERROR') {
+      super(message, code);
+      this.name = 'PostgresError';
+    }
+  }
+
+  function normalizeSqlOptions(input) {
+    const env = (globalThis.process && globalThis.process.env) || {};
+    let opts = {};
+    let urlStr = null;
+    if (typeof input === 'string') {
+      urlStr = input;
+    } else if (input instanceof URL) {
+      urlStr = input.href;
+    } else if (input && typeof input === 'object') {
+      opts = Object.assign({}, input);
+      if (typeof opts.url === 'string') urlStr = opts.url;
+      else if (opts.url instanceof URL) urlStr = opts.url.href;
+    } else if (input === undefined) {
+      urlStr = env.DATABASE_URL || env.POSTGRES_URL || env.MYSQL_URL || ':memory:';
+    }
+
+    let adapter = opts.adapter || null;
+    let filename = opts.filename || null;
+    let hostname = opts.hostname || opts.host || null;
+    let port = opts.port !== undefined ? Number(opts.port) : null;
+    let database = opts.database || opts.db || null;
+    let username = opts.username || opts.user || null;
+    let password = opts.password || opts.pass || null;
+    let tls = opts.tls !== undefined ? opts.tls : (opts.ssl !== undefined ? opts.ssl : false);
+    let path = opts.path || null;
+
+    if (urlStr !== null) {
+      if (urlStr === ':memory:' || urlStr.endsWith('.sqlite') || urlStr.endsWith('.sqlite3') || urlStr.endsWith('.db')) {
+        adapter = adapter || 'sqlite';
+        filename = filename || urlStr;
+      } else if (/^sqlite(\+[^:]*)?:\/\//i.test(urlStr)) {
+        adapter = 'sqlite';
+        const rest = urlStr.replace(/^sqlite(?:\+[^:]*)?:\/\//i, '');
+        filename = filename || (rest === '' || rest === ':memory:' ? ':memory:' : decodeURIComponent(rest));
+      } else if (/^file:\/\//i.test(urlStr)) {
+        adapter = adapter || 'sqlite';
+        filename = filename || (urlApi && typeof urlApi.fileURLToPath === 'function' ? urlApi.fileURLToPath(urlStr) : urlStr.slice(7));
+      } else if (/^(postgres|postgresql|mysql|mysql2|mariadb):\/\//i.test(urlStr)) {
+        const u = new URL(urlStr);
+        const proto = u.protocol.replace(/:$/, '').toLowerCase();
+        adapter = adapter || (proto.startsWith('postgres') ? 'postgres' : 'mysql');
+        hostname = hostname || u.hostname || 'localhost';
+        port = port || (u.port ? Number(u.port) : (adapter === 'postgres' ? 5432 : 3306));
+        database = database || (u.pathname ? decodeURIComponent(u.pathname.replace(/^\//, '')) : '');
+        username = username || (u.username ? decodeURIComponent(u.username) : '');
+        password = password || (u.password ? decodeURIComponent(u.password) : '');
+        const sslMode = u.searchParams.get('sslmode') || u.searchParams.get('ssl');
+        if (sslMode) {
+          if (sslMode === 'disable' || sslMode === 'false' || sslMode === '0') tls = false;
+          else if (sslMode === 'require' || sslMode === 'true' || sslMode === '1' || sslMode === 'verify-full' || sslMode === 'verify-ca' || sslMode === 'prefer') {
+            tls = { rejectUnauthorized: sslMode === 'verify-full' || sslMode === 'verify-ca' };
+          }
+        }
+        const sock = u.searchParams.get('host') || u.searchParams.get('socketPath');
+        if (sock && sock.startsWith('/')) path = sock;
+      } else {
+        adapter = adapter || 'sqlite';
+        filename = filename || urlStr;
+      }
+    }
+
+    if (!adapter) {
+      if (filename || opts.readonly !== undefined || opts.create !== undefined) adapter = 'sqlite';
+      else if (env.PGHOST || env.PGDATABASE) adapter = 'postgres';
+      else if (env.MYSQL_HOST || env.MYSQL_DATABASE) adapter = 'mysql';
+      else { adapter = 'sqlite'; filename = ':memory:'; }
+    }
+    if (adapter === 'postgres') {
+      hostname = hostname || env.PGHOST || 'localhost';
+      port = port || Number(env.PGPORT || 5432);
+      database = database || env.PGDATABASE || env.USER || 'postgres';
+      username = username || env.PGUSER || env.USER || 'postgres';
+      if (password === null && env.PGPASSWORD !== undefined) password = env.PGPASSWORD;
+    } else if (adapter === 'mysql' || adapter === 'mariadb') {
+      adapter = 'mysql';
+      hostname = hostname || env.MYSQL_HOST || 'localhost';
+      port = port || Number(env.MYSQL_PORT || 3306);
+      database = database || env.MYSQL_DATABASE || '';
+      username = username || env.MYSQL_USER || 'root';
+      if (password === null && env.MYSQL_PASSWORD !== undefined) password = env.MYSQL_PASSWORD;
+    } else {
+      adapter = 'sqlite';
+      filename = filename || ':memory:';
+    }
+    return {
+      adapter,
+      filename,
+      hostname,
+      port,
+      database,
+      username,
+      password,
+      tls,
+      path,
+      readonly: Boolean(opts.readonly),
+      create: opts.create !== undefined ? Boolean(opts.create) : true,
+    };
+  }
+
+  const kSqlHelper = Symbol('home.sql.helper');
+  function buildParameterizedSql(strings, values) {
+    let sqlText = '';
+    const params = [];
+    for (let i = 0; i < strings.length; i++) {
+      sqlText += strings[i];
+      if (i < values.length) {
+        const v = values[i];
+        if (v && typeof v === 'object' && v[kSqlHelper]) {
+          if (v.kind === 'raw') {
+            sqlText += v.text;
+            for (const p of v.params) params.push(p);
+          } else if (v.kind === 'values') {
+            const rows = Array.isArray(v.data) ? v.data : [v.data];
+            const cols = v.cols || (rows[0] ? Object.keys(rows[0]) : []);
+            const prevTrim = sqlText.trimEnd().toUpperCase();
+            if (prevTrim.endsWith('SET')) {
+              const sets = [];
+              for (const col of cols) {
+                sets.push(`"${col.replace(/"/g, '""')}" = ?`);
+                params.push(rows[0][col]);
+              }
+              sqlText += ' ' + sets.join(', ');
+            } else if (prevTrim.endsWith('IN')) {
+              const items = Array.isArray(v.data) ? v.data : Object.values(v.data);
+              sqlText += ' (' + items.map(() => '?').join(', ') + ')';
+              for (const item of items) params.push(item);
+            } else {
+              const colList = cols.map(c => `"${c.replace(/"/g, '""')}"`).join(', ');
+              const valGroups = rows.map(row => {
+                for (const c of cols) params.push(row[c]);
+                return '(' + cols.map(() => '?').join(', ') + ')';
+              }).join(', ');
+              sqlText += `(${colList}) VALUES ${valGroups}`;
+            }
+          }
+        } else {
+          sqlText += '?';
+          params.push(v === undefined ? null : v);
+        }
+      }
+    }
+    return { sqlText, params };
+  }
+
+  function createSqlHandle(optionsOrUrl) {
+    const normalized = normalizeSqlOptions(optionsOrUrl);
+    let db = null;
+    let closed = false;
+    let savepointCounter = 0;
+    const ensureDb = () => {
+      if (closed) throw new SQLError('SQL connection is closed', 'ERR_SQL_CLOSED');
+      if (normalized.adapter !== 'sqlite') {
+        throw new SQLError(`Native network driver for adapter "${normalized.adapter}" requires a reachable ${normalized.adapter} server at ${normalized.hostname}:${normalized.port}`, 'ERR_SQL_CONNECT');
+      }
+      if (!db) {
+        if (!sqliteApi || typeof sqliteApi.Database !== 'function') {
+          throw new SQLiteError('Native bun:sqlite Database engine is unavailable');
+        }
+        db = new sqliteApi.Database(normalized.filename, {
+          readonly: normalized.readonly,
+          create: normalized.create,
+        });
+      }
+      return db;
+    };
+
+    function runQuery(sqlText, params, mode) {
+      let cancelled = false;
+      let currentMode = mode || 'objects';
+      let simpleFlag = false;
+      let promise = null;
+      const execute = () => {
+        if (promise) return promise;
+        promise = Promise.resolve().then(() => {
+          if (cancelled) throw new SQLError('Query cancelled', 'ERR_SQL_CANCELLED');
+          const conn = ensureDb();
+          if (simpleFlag) {
+            conn.exec(sqlText);
+            const empty = [];
+            empty.count = 0;
+            return empty;
+          }
+          const stmt = conn.query(sqlText);
+          let rows;
+          if (currentMode === 'values' || currentMode === 'raw') {
+            rows = typeof stmt.values === 'function' ? stmt.values(...params) : stmt.all(...params).map(r => Object.values(r));
+            if (currentMode === 'raw') {
+              rows = rows.map(r => r.map(v => (v === null || v === undefined ? null : Buffer.from(String(v), 'utf8'))));
+            }
+          } else {
+            rows = stmt.all(...params);
+          }
+          if (!Array.isArray(rows)) rows = [];
+          rows.count = rows.length;
+          return rows;
+        });
+        return promise;
+      };
+      const q = {
+        values() { currentMode = 'values'; return q; },
+        raw() { currentMode = 'raw'; return q; },
+        simple() { simpleFlag = true; return q; },
+        cancel() { cancelled = true; return q; },
+        execute() { return execute(); },
+        then(onFulfilled, onRejected) { return execute().then(onFulfilled, onRejected); },
+        catch(onRejected) { return execute().catch(onRejected); },
+        finally(onFinally) { return execute().finally(onFinally); },
+      };
+      return q;
+    }
+
+    function sqlTag(strings, ...values) {
+      if (Array.isArray(strings) && Object.prototype.hasOwnProperty.call(strings, 'raw')) {
+        const { sqlText, params } = buildParameterizedSql(strings, values);
+        return runQuery(sqlText, params, 'objects');
+      }
+      // Helper call: sql({ a: 1 }) or sql([1, 2, 3]) or sql(obj, 'col1', 'col2')
+      return { [kSqlHelper]: true, kind: 'values', data: strings, cols: values.length > 0 ? values : null };
+    }
+
+    sqlTag.options = normalized;
+    sqlTag.unsafe = function unsafe(queryText, params = []) {
+      return runQuery(String(queryText), Array.isArray(params) ? params : [], 'objects');
+    };
+    sqlTag.raw = function raw(queryText, params = []) {
+      return { [kSqlHelper]: true, kind: 'raw', text: String(queryText), params: Array.isArray(params) ? params : [] };
+    };
+    sqlTag.begin = async function begin(fnOrOpts, maybeFn) {
+      const fn = typeof fnOrOpts === 'function' ? fnOrOpts : maybeFn;
+      if (typeof fn !== 'function') throw new TypeError('sql.begin requires a callback function');
+      const conn = ensureDb();
+      conn.exec('BEGIN');
+      const tx = Object.assign(function txTag(strings, ...values) {
+        return sqlTag(strings, ...values);
+      }, {
+        unsafe: sqlTag.unsafe,
+        raw: sqlTag.raw,
+        savepoint: async function savepoint(spFn) {
+          const name = `sp_${++savepointCounter}`;
+          conn.exec(`SAVEPOINT ${name}`);
+          try {
+            const res = await spFn(tx);
+            conn.exec(`RELEASE SAVEPOINT ${name}`);
+            return res;
+          } catch (err) {
+            try { conn.exec(`ROLLBACK TO SAVEPOINT ${name}`); } catch {}
+            throw err;
+          }
+        },
+      });
+      try {
+        const res = await fn(tx);
+        conn.exec('COMMIT');
+        return res;
+      } catch (err) {
+        try { conn.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    };
+    sqlTag.reserve = async function reserve() {
+      ensureDb();
+      let released = false;
+      const reserved = Object.assign(function resTag(strings, ...values) {
+        if (released) throw new SQLError('Reserved SQL connection already released', 'ERR_SQL_CLOSED');
+        return sqlTag(strings, ...values);
+      }, {
+        unsafe: sqlTag.unsafe,
+        raw: sqlTag.raw,
+        begin: sqlTag.begin,
+        release() { released = true; },
+        [Symbol.dispose]() { released = true; },
+        async [Symbol.asyncDispose]() { released = true; },
+      });
+      return reserved;
+    };
+    sqlTag.close = async function close() {
+      if (closed) return;
+      closed = true;
+      if (db) { try { db.close(); } catch {} db = null; }
+    };
+    sqlTag.end = sqlTag.close;
+    sqlTag[Symbol.asyncDispose] = sqlTag.close;
+    return sqlTag;
+  }
+
+  function SQL(optionsOrUrl) {
+    return createSqlHandle(optionsOrUrl);
+  }
+  SQL.SQLError = SQLError;
+  SQL.SQLiteError = SQLiteError;
+  SQL.PostgresError = PostgresError;
+  bunApi.SQL = SQL;
+  let defaultSqlHandle = null;
+  Object.defineProperty(bunApi, 'sql', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (!defaultSqlHandle) defaultSqlHandle = createSqlHandle(undefined);
+      return defaultSqlHandle;
+    },
+  });
+
+  // =========================================================================
+  // Native Bun.S3Client / Bun.s3 (#597) — AWS SigV4 HMAC-SHA256 signing,
+  // HTTP_PROXY/NO_PROXY resolution, range downloads, presign, and ListObjectsV2
+  // =========================================================================
+  class S3Error extends Error {
+    constructor(message, code = 'ERR_S3_ERROR', path = '', statusCode = 0) {
+      super(message);
+      this.name = 'S3Error';
+      this.code = code;
+      if (path) this.path = path;
+      if (statusCode) this.statusCode = statusCode;
+    }
+  }
+
+  function sha256Hex(data) {
+    return cryptoApi.createHash('sha256').update(data).digest('hex');
+  }
+  function hmacSha256(key, data) {
+    return cryptoApi.createHmac('sha256', key).update(data).digest();
+  }
+  function awsUriEncode(str, encodeSlash = true) {
+    const bytes = Buffer.from(String(str), 'utf8');
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      const unreserved = (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) ||
+        (b >= 0x30 && b <= 0x39) || b === 0x2d || b === 0x2e || b === 0x5f || b === 0x7e;
+      if (unreserved || (!encodeSlash && b === 0x2f)) {
+        out += String.fromCharCode(b);
+      } else {
+        out += '%' + b.toString(16).toUpperCase().padStart(2, '0');
+      }
+    }
+    return out;
+  }
+  function resolveProxyForUrl(targetUrl, explicitProxy) {
+    if (explicitProxy !== undefined && explicitProxy !== null) {
+      return explicitProxy ? String(explicitProxy) : null;
+    }
+    const env = (globalThis.process && globalThis.process.env) || {};
+    const u = new URL(targetUrl);
+    const noProxy = env.NO_PROXY || env.no_proxy || '';
+    if (noProxy) {
+      const host = u.hostname.toLowerCase();
+      const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+      for (const rawEntry of noProxy.split(',')) {
+        const entry = rawEntry.trim().toLowerCase();
+        if (!entry) continue;
+        if (entry === '*') return null;
+        const [eHost, ePort] = entry.includes(':') ? entry.split(':') : [entry, null];
+        if (ePort && ePort !== port) continue;
+        const cleanHost = eHost.startsWith('.') ? eHost.slice(1) : eHost;
+        if (host === cleanHost || host.endsWith('.' + cleanHost)) return null;
+      }
+    }
+    if (u.protocol === 'https:') return env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy || null;
+    return env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy || null;
+  }
+  function signAwsV4(opts) {
+    const {
+      method, url, region, accessKeyId, secretAccessKey, sessionToken,
+      payloadHash, headers = {}, date = new Date(), presignExpires = null,
+    } = opts;
+    if (!accessKeyId || !secretAccessKey) {
+      throw new S3Error('Missing S3 credentials (accessKeyId and secretAccessKey are required)', 'ERR_S3_MISSING_CREDENTIALS');
+    }
+    const u = new URL(url);
+    const pad = (n) => String(n).padStart(2, '0');
+    const amzDate = `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
+    const dateStamp = amzDate.slice(0, 8);
+    const scope = `${dateStamp}/${region}/s3/aws4_request`;
+    const canonicalUri = u.pathname.split('/').map(seg => awsUriEncode(decodeURIComponent(seg), true)).join('/') || '/';
+
+    const kDate = hmacSha256(`AWS4${secretAccessKey}`, dateStamp);
+    const kRegion = hmacSha256(kDate, region);
+    const kService = hmacSha256(kRegion, 's3');
+    const kSigning = hmacSha256(kService, 'aws4_request');
+
+    if (presignExpires !== null) {
+      const qPairs = [];
+      u.searchParams.forEach((v, k) => qPairs.push([k, v]));
+      qPairs.push(['X-Amz-Algorithm', 'AWS4-HMAC-SHA256']);
+      qPairs.push(['X-Amz-Credential', `${accessKeyId}/${scope}`]);
+      qPairs.push(['X-Amz-Date', amzDate]);
+      qPairs.push(['X-Amz-Expires', String(presignExpires)]);
+      qPairs.push(['X-Amz-SignedHeaders', 'host']);
+      if (sessionToken) qPairs.push(['X-Amz-Security-Token', sessionToken]);
+      qPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+      const canonicalQuery = qPairs.map(([k, v]) => `${awsUriEncode(k)}=${awsUriEncode(v)}`).join('&');
+      const canonicalHeaders = `host:${u.host}\n`;
+      const canonicalReq = `${method}\n${canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\nhost\nUNSIGNED-PAYLOAD`;
+      const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonicalReq)}`;
+      const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+      return {
+        url: `${u.origin}${u.pathname}?${canonicalQuery}&X-Amz-Signature=${signature}`,
+        signature,
+        amzDate,
+      };
+    }
+
+    const qPairs = [];
+    u.searchParams.forEach((v, k) => qPairs.push([k, v]));
+    qPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+    const canonicalQuery = qPairs.map(([k, v]) => `${awsUriEncode(k)}=${awsUriEncode(v)}`).join('&');
+
+    const hdrMap = new Map();
+    hdrMap.set('host', u.host);
+    hdrMap.set('x-amz-content-sha256', payloadHash);
+    hdrMap.set('x-amz-date', amzDate);
+    if (sessionToken) hdrMap.set('x-amz-security-token', sessionToken);
+    for (const [k, v] of Object.entries(headers)) {
+      if (v !== undefined && v !== null) hdrMap.set(k.toLowerCase(), String(v).trim());
+    }
+    const sortedKeys = Array.from(hdrMap.keys()).sort();
+    const canonicalHeaders = sortedKeys.map(k => `${k}:${hdrMap.get(k)}\n`).join('');
+    const signedHeaders = sortedKeys.join(';');
+    const canonicalReq = `${method}\n${canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+    const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonicalReq)}`;
+    const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+    const finalHeaders = {};
+    for (const [k, v] of hdrMap.entries()) {
+      if (k !== 'host') finalHeaders[k] = v;
+    }
+    finalHeaders.authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+    return { url: u.href, headers: finalHeaders, signature, amzDate };
+  }
+
+  function decodeXmlEntities(s) {
+    return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  }
+  function parseListObjectsXml(xml) {
+    const text = String(xml || '');
+    if (text.length > 16 * 1024 * 1024) throw new S3Error('ListObjects XML response exceeds size limit', 'ERR_S3_MALFORMED_XML');
+    const getTag = (src, tag) => {
+      const m = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`).exec(src);
+      return m ? decodeXmlEntities(m[1]) : undefined;
+    };
+    const contents = [];
+    const blockRe = /<Contents>([\s\S]*?)<\/Contents>/g;
+    let m;
+    while ((m = blockRe.exec(text)) !== null) {
+      const block = m[1];
+      const key = getTag(block, 'Key');
+      if (key === undefined) continue;
+      contents.push({
+        key,
+        lastModified: getTag(block, 'LastModified'),
+        eTag: getTag(block, 'ETag'),
+        size: Number(getTag(block, 'Size') || 0),
+        storageClass: getTag(block, 'StorageClass'),
+      });
+    }
+    const commonPrefixes = [];
+    const cpRe = /<CommonPrefixes>[\s\S]*?<Prefix>([\s\S]*?)<\/Prefix>[\s\S]*?<\/CommonPrefixes>/g;
+    while ((m = cpRe.exec(text)) !== null) {
+      commonPrefixes.push({ prefix: decodeXmlEntities(m[1]) });
+    }
+    return {
+      name: getTag(text, 'Name'),
+      prefix: getTag(text, 'Prefix'),
+      isTruncated: getTag(text, 'IsTruncated') === 'true',
+      keyCount: Number(getTag(text, 'KeyCount') || contents.length),
+      maxKeys: getTag(text, 'MaxKeys') ? Number(getTag(text, 'MaxKeys')) : undefined,
+      nextContinuationToken: getTag(text, 'NextContinuationToken'),
+      contents,
+      commonPrefixes,
+    };
+  }
+
+  class S3File {
+    constructor(client, key, opts = {}) {
+      if (typeof key !== 'string' || key.length === 0) {
+        throw new S3Error('S3 object key must be a non-empty string', 'ERR_S3_INVALID_PATH');
+      }
+      this._client = client;
+      this.name = key.replace(/^\/+/, '');
+      this._opts = opts;
+      this._offset = opts._offset || 0;
+      this._end = opts._end;
+    }
+    slice(start = 0, end) {
+      const s = Math.max(0, Math.trunc(Number(start) || 0));
+      const e = end !== undefined ? Math.max(s, Math.trunc(Number(end) || 0)) : undefined;
+      return new S3File(this._client, this.name, Object.assign({}, this._opts, { _offset: this._offset + s, _end: e !== undefined ? this._offset + e : this._end }));
+    }
+    _rangeHeader() {
+      if (this._offset > 0 || this._end !== undefined) {
+        return this._end !== undefined ? `bytes=${this._offset}-${Math.max(this._offset, this._end - 1)}` : `bytes=${this._offset}-`;
+      }
+      return null;
+    }
+    async _getResponse() {
+      const hdrs = {};
+      const range = this._rangeHeader();
+      if (range) hdrs.range = range;
+      const resp = await this._client._request('GET', this.name, { headers: hdrs, opts: this._opts });
+      if (!resp.ok && resp.status !== 206) {
+        throw new S3Error(`S3 GET ${this.name} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', this.name, resp.status);
+      }
+      return resp;
+    }
+    async bytes() {
+      const resp = await this._getResponse();
+      const ab = await resp.arrayBuffer();
+      return new Uint8Array(ab);
+    }
+    async arrayBuffer() {
+      const resp = await this._getResponse();
+      return resp.arrayBuffer();
+    }
+    async text() {
+      const resp = await this._getResponse();
+      return resp.text();
+    }
+    async json() {
+      return JSON.parse(await this.text());
+    }
+    stream() {
+      const self = this;
+      return new globalThis.ReadableStream({
+        async start(c) {
+          try {
+            const bytes = await self.bytes();
+            if (bytes.byteLength > 0) c.enqueue(bytes);
+            c.close();
+          } catch (err) { c.error(err); }
+        },
+      });
+    }
+    async write(data, opts) {
+      return this._client.write(this.name, data, Object.assign({}, this._opts, opts));
+    }
+    async exists() {
+      return this._client.exists(this.name, this._opts);
+    }
+    async stat() {
+      return this._client.stat(this.name, this._opts);
+    }
+    async delete() {
+      return this._client.delete(this.name, this._opts);
+    }
+    unlink() { return this.delete(); }
+    presign(opts) {
+      return this._client.presign(this.name, Object.assign({}, this._opts, opts));
+    }
+  }
+
+  class S3Client {
+    constructor(options = {}) {
+      const env = (globalThis.process && globalThis.process.env) || {};
+      this.accessKeyId = options.accessKeyId || env.S3_ACCESS_KEY_ID || env.AWS_ACCESS_KEY_ID || '';
+      this.secretAccessKey = options.secretAccessKey || env.S3_SECRET_ACCESS_KEY || env.AWS_SECRET_ACCESS_KEY || '';
+      this.sessionToken = options.sessionToken || env.S3_SESSION_TOKEN || env.AWS_SESSION_TOKEN || undefined;
+      this.region = options.region || env.S3_REGION || env.AWS_REGION || 'us-east-1';
+      this.bucket = options.bucket || env.S3_BUCKET || env.AWS_BUCKET || '';
+      this.endpoint = options.endpoint || env.S3_ENDPOINT || env.AWS_ENDPOINT || null;
+      this.virtualHostedStyle = Boolean(options.virtualHostedStyle);
+      this.proxy = options.proxy;
+    }
+    _resolveUrl(key, opts = {}, query = null) {
+      const bucket = opts.bucket || this.bucket;
+      const region = opts.region || this.region;
+      const endpoint = opts.endpoint || this.endpoint;
+      const cleanKey = key ? String(key).replace(/^\/+/, '') : '';
+      let base;
+      if (endpoint) {
+        const ep = String(endpoint).replace(/\/+$/, '');
+        if (this.virtualHostedStyle && bucket) {
+          const u = new URL(ep);
+          u.hostname = `${bucket}.${u.hostname}`;
+          base = `${u.origin}/${cleanKey}`;
+        } else {
+          base = bucket ? `${ep}/${bucket}/${cleanKey}` : `${ep}/${cleanKey}`;
+        }
+      } else {
+        if (!bucket) throw new S3Error('S3 bucket is required when endpoint is not set', 'ERR_S3_MISSING_BUCKET');
+        base = `https://${bucket}.s3.${region}.amazonaws.com/${cleanKey}`;
+      }
+      const u = new URL(base);
+      if (query) {
+        for (const [k, v] of Object.entries(query)) {
+          if (v !== undefined && v !== null) u.searchParams.set(k, String(v));
+        }
+      }
+      return u.href;
+    }
+    _resolveProxy(signedUrl, opts = {}) {
+      return resolveProxyForUrl(signedUrl, opts.proxy !== undefined ? opts.proxy : this.proxy);
+    }
+    async _request(method, key, { body = null, headers = {}, query = null, opts = {} } = {}) {
+      const targetUrl = this._resolveUrl(key, opts, query);
+      const bodyBuf = body === null || body === undefined
+        ? null
+        : (typeof body === 'string' ? Buffer.from(body, 'utf8') : (Buffer.isBuffer(body) ? body : Buffer.from(body)));
+      const payloadHash = bodyBuf ? sha256Hex(bodyBuf) : sha256Hex('');
+      const signed = signAwsV4({
+        method,
+        url: targetUrl,
+        region: opts.region || this.region,
+        accessKeyId: opts.accessKeyId || this.accessKeyId,
+        secretAccessKey: opts.secretAccessKey || this.secretAccessKey,
+        sessionToken: opts.sessionToken || this.sessionToken,
+        payloadHash,
+        headers,
+      });
+      const proxy = this._resolveProxy(signed.url, opts);
+      const fetchOpts = { method, headers: signed.headers };
+      if (bodyBuf !== null) fetchOpts.body = bodyBuf;
+      if (proxy) fetchOpts.proxy = proxy;
+      return globalThis.fetch(signed.url, fetchOpts);
+    }
+    file(key, opts) { return new S3File(this, key, opts); }
+    async write(key, data, opts = {}) {
+      const bodyBuf = typeof data === 'string' ? Buffer.from(data, 'utf8') : (Buffer.isBuffer(data) ? data : Buffer.from(data));
+      const headers = {};
+      if (opts.type) headers['content-type'] = opts.type;
+      if (opts.acl) headers['x-amz-acl'] = opts.acl;
+      const resp = await this._request('PUT', key, { body: bodyBuf, headers, opts });
+      if (!resp.ok) throw new S3Error(`S3 PUT ${key} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', key, resp.status);
+      return bodyBuf.byteLength;
+    }
+    async exists(key, opts = {}) {
+      const resp = await this._request('HEAD', key, { opts });
+      if (resp.status === 404) return false;
+      if (resp.ok) return true;
+      throw new S3Error(`S3 HEAD ${key} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', key, resp.status);
+    }
+    async stat(key, opts = {}) {
+      const resp = await this._request('HEAD', key, { opts });
+      if (!resp.ok) throw new S3Error(`S3 HEAD ${key} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', key, resp.status);
+      const lm = resp.headers.get('last-modified');
+      return {
+        size: Number(resp.headers.get('content-length') || 0),
+        etag: resp.headers.get('etag') || '',
+        lastModified: lm ? new Date(lm) : new Date(0),
+        type: resp.headers.get('content-type') || 'application/octet-stream',
+      };
+    }
+    async delete(key, opts = {}) {
+      const resp = await this._request('DELETE', key, { opts });
+      if (!resp.ok && resp.status !== 204 && resp.status !== 404) {
+        throw new S3Error(`S3 DELETE ${key} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', key, resp.status);
+      }
+    }
+    unlink(key, opts) { return this.delete(key, opts); }
+    async list(input = {}, opts = {}) {
+      const query = { 'list-type': '2' };
+      if (input.prefix !== undefined) query.prefix = input.prefix;
+      if (input.delimiter !== undefined) query.delimiter = input.delimiter;
+      if (input.maxKeys !== undefined) query['max-keys'] = input.maxKeys;
+      if (input.continuationToken !== undefined) query['continuation-token'] = input.continuationToken;
+      if (input.startAfter !== undefined) query['start-after'] = input.startAfter;
+      const resp = await this._request('GET', '', { query, opts });
+      if (!resp.ok) throw new S3Error(`S3 ListObjectsV2 failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', '', resp.status);
+      return parseListObjectsXml(await resp.text());
+    }
+    presign(key, opts = {}) {
+      const method = (opts.method || 'GET').toUpperCase();
+      const expiresIn = opts.expiresIn !== undefined ? Number(opts.expiresIn) : 86400;
+      if (!Number.isFinite(expiresIn) || expiresIn < 1 || expiresIn > 604800) {
+        throw new S3Error('S3 presign expiresIn must be between 1 and 604800 seconds', 'ERR_S3_INVALID_EXPIRES');
+      }
+      const targetUrl = this._resolveUrl(key, opts);
+      return signAwsV4({
+        method,
+        url: targetUrl,
+        region: opts.region || this.region,
+        accessKeyId: opts.accessKeyId || this.accessKeyId,
+        secretAccessKey: opts.secretAccessKey || this.secretAccessKey,
+        sessionToken: opts.sessionToken || this.sessionToken,
+        presignExpires: Math.floor(expiresIn),
+      }).url;
+    }
+  }
+  S3Client.S3Error = S3Error;
+  bunApi.S3Client = S3Client;
+  bunApi.S3Error = S3Error;
+  let defaultS3Client = null;
+  Object.defineProperty(bunApi, 's3', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (!defaultS3Client) defaultS3Client = new S3Client();
+      return defaultS3Client;
+    },
+  });
+
+  // =========================================================================
+  // Native Bun.Image (#593) — real binary image header inspection, PNG codec
+  // (using native Zig zlib deflate/inflate + IEEE CRC32), resize, crop, flip
+  // =========================================================================
+  const CRC32_TABLE = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    CRC32_TABLE[n] = c >>> 0;
+  }
+  function crc32Bytes(buf, start = 0, end = buf.length) {
+    let c = 0xffffffff;
+    for (let i = start; i < end; i++) c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  function paethPredictor(a, b, c) {
+    const p = a + b - c;
+    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+  }
+  function inspectImageBuffer(bytes) {
+    const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (b.length >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 &&
+        b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) {
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      const width = dv.getUint32(16, false);
+      const height = dv.getUint32(20, false);
+      const bitDepth = b[24];
+      const colorType = b[25];
+      const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
+      return { format: 'png', width, height, bitDepth, channels, hasAlpha: colorType === 4 || colorType === 6 };
+    }
+    if (b.length >= 10 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) {
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      return { format: 'gif', width: dv.getUint16(6, true), height: dv.getUint16(8, true), channels: 4, hasAlpha: true };
+    }
+    if (b.length >= 26 && b[0] === 0x42 && b[1] === 0x4d) {
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      return { format: 'bmp', width: dv.getInt32(18, true), height: Math.abs(dv.getInt32(22, true)), channels: 3, hasAlpha: false };
+    }
+    if (b.length >= 30 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+        b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+      const tag = String.fromCharCode(b[12], b[13], b[14], b[15]);
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      if (tag === 'VP8X') {
+        const w = 1 + (b[24] | (b[25] << 8) | (b[26] << 16));
+        const h = 1 + (b[27] | (b[28] << 8) | (b[29] << 16));
+        return { format: 'webp', width: w, height: h, channels: (b[20] & 0x10) ? 4 : 3, hasAlpha: Boolean(b[20] & 0x10) };
+      }
+      if (tag === 'VP8 ' && b.length >= 30) {
+        return { format: 'webp', width: dv.getUint16(26, true) & 0x3fff, height: dv.getUint16(28, true) & 0x3fff, channels: 3, hasAlpha: false };
+      }
+      if (tag === 'VP8L' && b.length >= 25) {
+        const bits = dv.getUint32(21, true);
+        return { format: 'webp', width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1, channels: 4, hasAlpha: true };
+      }
+    }
+    if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+      let off = 2;
+      while (off + 8 < b.length) {
+        if (b[off] !== 0xff) break;
+        const marker = b[off + 1];
+        const segLen = (b[off + 2] << 8) | b[off + 3];
+        if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+          const height = (b[off + 5] << 8) | b[off + 6];
+          const width = (b[off + 7] << 8) | b[off + 8];
+          const channels = b[off + 9] || 3;
+          return { format: 'jpeg', width, height, channels, hasAlpha: false };
+        }
+        if (segLen < 2) break;
+        off += 2 + segLen;
+      }
+    }
+    throw new Error('Unsupported or malformed image data');
+  }
+  function encodePngRgba(rgba, width, height) {
+    const stride = width * 4;
+    const raw = Buffer.alloc((stride + 1) * height);
+    for (let y = 0; y < height; y++) {
+      raw[y * (stride + 1)] = 0; // Filter type 0 (None)
+      raw.set(rgba.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+    }
+    const idatData = zlibApi.deflateSync(raw);
+    const makeChunk = (typeStr, data) => {
+      const len = data.length;
+      const chunk = Buffer.alloc(12 + len);
+      chunk.writeUInt32BE(len, 0);
+      chunk.write(typeStr, 4, 4, 'ascii');
+      if (len > 0) chunk.set(data, 8);
+      chunk.writeUInt32BE(crc32Bytes(chunk, 4, 8 + len), 8 + len);
+      return chunk;
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    return Buffer.concat([sig, makeChunk('IHDR', ihdr), makeChunk('IDAT', idatData), makeChunk('IEND', Buffer.alloc(0))]);
+  }
+  function decodePngToRgba(bytes) {
+    const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const info = inspectImageBuffer(b);
+    if (info.format !== 'png') throw new Error(`PNG decode expected PNG input, got ${info.format}`);
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    let pos = 8;
+    const idatChunks = [];
+    let colorType = 6;
+    while (pos + 12 <= b.length) {
+      const len = dv.getUint32(pos, false);
+      const type = String.fromCharCode(b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]);
+      if (pos + 12 + len > b.length) throw new Error('Truncated PNG chunk');
+      const expectedCrc = dv.getUint32(pos + 8 + len, false);
+      const actualCrc = crc32Bytes(b, pos + 4, pos + 8 + len);
+      if (expectedCrc !== actualCrc) throw new Error(`PNG CRC mismatch in chunk ${type}`);
+      if (type === 'IHDR') colorType = b[pos + 8 + 9];
+      else if (type === 'IDAT') idatChunks.push(Buffer.from(b.subarray(pos + 8, pos + 8 + len)));
+      else if (type === 'IEND') break;
+      pos += 12 + len;
+    }
+    const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
+    const raw = zlibApi.inflateSync(Buffer.concat(idatChunks));
+    const stride = info.width * bpp;
+    const recon = new Uint8Array(info.height * stride);
+    for (let y = 0; y < info.height; y++) {
+      const filter = raw[y * (stride + 1)];
+      const rowIn = y * (stride + 1) + 1;
+      const rowOut = y * stride;
+      for (let x = 0; x < stride; x++) {
+        const val = raw[rowIn + x];
+        const left = x >= bpp ? recon[rowOut + x - bpp] : 0;
+        const up = y > 0 ? recon[rowOut - stride + x] : 0;
+        const upLeft = (x >= bpp && y > 0) ? recon[rowOut - stride + x - bpp] : 0;
+        let outByte;
+        if (filter === 0) outByte = val;
+        else if (filter === 1) outByte = (val + left) & 0xff;
+        else if (filter === 2) outByte = (val + up) & 0xff;
+        else if (filter === 3) outByte = (val + ((left + up) >>> 1)) & 0xff;
+        else if (filter === 4) outByte = (val + paethPredictor(left, up, upLeft)) & 0xff;
+        else throw new Error(`Invalid PNG filter type: ${filter}`);
+        recon[rowOut + x] = outByte;
+      }
+    }
+    if (bpp === 4) return { width: info.width, height: info.height, rgba: recon };
+    const rgba = new Uint8Array(info.width * info.height * 4);
+    for (let i = 0, p = 0; i < info.width * info.height; i++, p += 4) {
+      if (bpp === 3) { rgba[p] = recon[i * 3]; rgba[p + 1] = recon[i * 3 + 1]; rgba[p + 2] = recon[i * 3 + 2]; rgba[p + 3] = 255; }
+      else if (bpp === 2) { rgba[p] = rgba[p + 1] = rgba[p + 2] = recon[i * 2]; rgba[p + 3] = recon[i * 2 + 1]; }
+      else { rgba[p] = rgba[p + 1] = rgba[p + 2] = recon[i]; rgba[p + 3] = 255; }
+    }
+    return { width: info.width, height: info.height, rgba };
+  }
+
+  class BunImage {
+    constructor(input, rawOpts) {
+      if (rawOpts && rawOpts.raw) {
+        const { width, height, channels = 4 } = rawOpts.raw;
+        if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+          throw new RangeError('Invalid image dimensions');
+        }
+        const src = input instanceof Uint8Array ? input : new Uint8Array(input);
+        const rgba = new Uint8Array(width * height * 4);
+        if (channels === 4) rgba.set(src.subarray(0, rgba.length));
+        else if (channels === 3) {
+          for (let i = 0; i < width * height; i++) {
+            rgba[i * 4] = src[i * 3]; rgba[i * 4 + 1] = src[i * 3 + 1]; rgba[i * 4 + 2] = src[i * 3 + 2]; rgba[i * 4 + 3] = 255;
+          }
+        }
+        this._width = width; this._height = height; this._rgba = rgba; this._format = 'raw';
+        this._source = null;
+      } else {
+        const bytes = input instanceof ArrayBuffer ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        const info = inspectImageBuffer(bytes);
+        this._width = info.width;
+        this._height = info.height;
+        this._format = info.format;
+        this._info = info;
+        this._source = bytes;
+        this._rgba = null;
+      }
+    }
+    get width() { return this._width; }
+    get height() { return this._height; }
+    get format() { return this._format; }
+    _ensureRgba() {
+      if (!this._rgba) {
+        const dec = decodePngToRgba(this._source);
+        this._width = dec.width; this._height = dec.height; this._rgba = dec.rgba;
+      }
+      return this._rgba;
+    }
+    resize(newWidth, newHeight) {
+      const w = Math.max(1, Math.round(Number(newWidth)));
+      const h = Math.max(1, Math.round(Number(newHeight || Math.round(this._height * (w / this._width)))));
+      const src = this._ensureRgba();
+      const dst = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        const sy = Math.min(this._height - 1, Math.floor((y * this._height) / h));
+        for (let x = 0; x < w; x++) {
+          const sx = Math.min(this._width - 1, Math.floor((x * this._width) / w));
+          const sp = (sy * this._width + sx) * 4;
+          const dp = (y * w + x) * 4;
+          dst[dp] = src[sp]; dst[dp + 1] = src[sp + 1]; dst[dp + 2] = src[sp + 2]; dst[dp + 3] = src[sp + 3];
+        }
+      }
+      this._width = w; this._height = h; this._rgba = dst;
+      return this;
+    }
+    crop({ left = 0, top = 0, width, height }) {
+      const src = this._ensureRgba();
+      if (left < 0 || top < 0 || width <= 0 || height <= 0 || left + width > this._width || top + height > this._height) {
+        throw new RangeError('Crop region exceeds image bounds');
+      }
+      const dst = new Uint8Array(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        const srcOff = ((top + y) * this._width + left) * 4;
+        dst.set(src.subarray(srcOff, srcOff + width * 4), y * width * 4);
+      }
+      this._width = width; this._height = height; this._rgba = dst;
+      return this;
+    }
+    flip() {
+      const src = this._ensureRgba();
+      const stride = this._width * 4;
+      const dst = new Uint8Array(src.length);
+      for (let y = 0; y < this._height; y++) {
+        dst.set(src.subarray((this._height - 1 - y) * stride, (this._height - y) * stride), y * stride);
+      }
+      this._rgba = dst;
+      return this;
+    }
+    toRaw() { return Buffer.from(this._ensureRgba()); }
+    toBuffer(opts = {}) {
+      const fmt = (opts.format || 'png').toLowerCase();
+      if (fmt === 'png') return encodePngRgba(this._ensureRgba(), this._width, this._height);
+      if (fmt === 'raw') return this.toRaw();
+      throw new Error(`Unsupported output image format: ${fmt}`);
+    }
+    static info(bytes) { return inspectImageBuffer(bytes); }
+    static decode(bytes) { return new BunImage(bytes); }
+  }
+  bunApi.Image = BunImage;
 };

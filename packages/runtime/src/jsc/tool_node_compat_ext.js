@@ -1596,31 +1596,128 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }, origOpenSync);
     }
 
-    // Wrap readdirSync / readdir / promises.readdir for encoding: 'buffer' & non-utf8 encodings
-    const convertDirEntries = (entries, enc) => {
-      if (!enc || isUtf8Enc(enc) || !Array.isArray(entries)) return entries;
-      const cvt = (s) => (enc === 'buffer' ? Buffer.from(s, 'utf8') : Buffer.from(s, 'utf8').toString(enc));
-      return entries.map((e) => {
-        if (typeof e === 'string') return cvt(e);
-        if (e && typeof e === 'object' && typeof e.name === 'string') return Object.assign(Object.create(Object.getPrototypeOf(e)), e, { name: cvt(e.name) });
-        return e;
-      });
+    // Wrap readdirSync / readdir / promises.readdir using native POSIX raw-byte
+    // walker (__home_tool_fs_readdir_raw) for recursive, encoding: 'buffer',
+    // non-utf8 encodings, and withFileTypes with zero leaked descriptors.
+    const nativeReaddirRaw = globalThis.__home_tool_fs_readdir_raw;
+    const KIND_MAP = {
+      f: 'file', d: 'directory', l: 'sym_link', b: 'block_device',
+      c: 'character_device', p: 'named_pipe', s: 'unix_domain_socket', u: 'unknown',
     };
-    const cleanDirOpts = (opts) => {
-      if (typeof opts === 'string') return { enc: validateEnc(opts), rest: undefined };
-      if (opts && typeof opts === 'object') {
-        const enc = validateEnc(opts.encoding);
-        const copy = Object.assign({}, opts);
-        if (enc && !isUtf8Enc(enc)) delete copy.encoding;
-        return { enc, rest: copy };
+    class NativeDirent {
+      constructor(name, kind, parentPath) {
+        this.name = name;
+        this.parentPath = parentPath;
+        this.path = parentPath;
+        this._kind = kind;
       }
-      return { enc: null, rest: opts };
+      isFile() { return this._kind === 'file'; }
+      isDirectory() { return this._kind === 'directory'; }
+      isSymbolicLink() { return this._kind === 'sym_link'; }
+      isBlockDevice() { return this._kind === 'block_device'; }
+      isCharacterDevice() { return this._kind === 'character_device'; }
+      isFIFO() { return this._kind === 'named_pipe'; }
+      isSocket() { return this._kind === 'unix_domain_socket'; }
+    }
+    const formatBytesForEnc = (buf, enc) => {
+      if (enc === 'buffer') return buf;
+      if (!enc || isUtf8Enc(enc)) return buf.toString('utf8');
+      return buf.toString(enc);
+    };
+    const runNativeReaddirRaw = (origPath, opts) => {
+      const pathStr = toPath(origPath);
+      if (typeof pathStr !== 'string') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "path" argument must be of type string or an instance of Buffer or URL.', TypeError);
+      }
+      let enc = null;
+      let withFileTypes = false;
+      let recursive = false;
+      if (typeof opts === 'string') {
+        enc = validateEnc(opts);
+      } else if (opts && typeof opts === 'object') {
+        enc = validateEnc(opts.encoding);
+        if (opts.withFileTypes !== undefined && typeof opts.withFileTypes !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.withFileTypes" property must be of type boolean.', TypeError);
+        }
+        if (opts.recursive !== undefined && typeof opts.recursive !== 'boolean') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options.recursive" property must be of type boolean.', TypeError);
+        }
+        withFileTypes = opts.withFileTypes === true;
+        recursive = opts.recursive === true;
+      }
+      const res = nativeReaddirRaw(pathStr, withFileTypes, recursive);
+      if (!res || res.error) {
+        const code = (res && res.error) || 'EIO';
+        const syscall = (res && res.syscall) || 'scandir';
+        const err = new Error(`${code}: ${syscall} '${pathStr}'`);
+        err.code = code;
+        err.syscall = syscall;
+        err.path = pathStr;
+        throw err;
+      }
+      const packed = res.packed || '';
+      if (!packed) return [];
+      const basePathBuf = Buffer.isBuffer(origPath) ? Buffer.from(origPath) : Buffer.from(pathStr, 'utf8');
+      const sepBuf = Buffer.from('/');
+      const hasTrailingSep = basePathBuf.length > 0 && basePathBuf[basePathBuf.length - 1] === 0x2f;
+      const out = [];
+      let pos = 0;
+      const len = packed.length;
+      while (pos < len) {
+        const nl = packed.indexOf('\n', pos);
+        const lineEnd = nl === -1 ? len : nl;
+        if (lineEnd > pos) {
+          const kindCh = packed[pos];
+          const tab = packed.indexOf('\t', pos + 1);
+          if (tab !== -1 && tab < lineEnd) {
+            const relHex = packed.slice(pos + 1, tab);
+            const nameHex = packed.slice(tab + 1, lineEnd);
+            const nameBuf = Buffer.from(nameHex, 'hex');
+            if (withFileTypes) {
+              let parentBuf;
+              if (relHex.length === 0) {
+                parentBuf = basePathBuf;
+              } else {
+                const relBuf = Buffer.from(relHex, 'hex');
+                parentBuf = hasTrailingSep
+                  ? Buffer.concat([basePathBuf, relBuf])
+                  : Buffer.concat([basePathBuf, sepBuf, relBuf]);
+              }
+              const formattedName = formatBytesForEnc(nameBuf, enc);
+              const formattedParent = enc === 'buffer'
+                ? parentBuf
+                : (relHex.length === 0 ? pathStr : parentBuf.toString('utf8'));
+              out.push(new NativeDirent(formattedName, KIND_MAP[kindCh] || 'unknown', formattedParent));
+            } else {
+              let entryBuf;
+              if (relHex.length === 0) {
+                entryBuf = nameBuf;
+              } else {
+                const relBuf = Buffer.from(relHex, 'hex');
+                entryBuf = Buffer.concat([relBuf, sepBuf, nameBuf]);
+              }
+              out.push(formatBytesForEnc(entryBuf, enc));
+            }
+          }
+        }
+        if (nl === -1) break;
+        pos = nl + 1;
+      }
+      return out;
+    };
+    const shouldUseRawReaddir = (opts) => {
+      if (typeof nativeReaddirRaw !== 'function') return false;
+      if (typeof opts === 'string') return !isUtf8Enc(opts);
+      if (opts && typeof opts === 'object') {
+        return opts.recursive === true || opts.withFileTypes === true || (opts.encoding != null && !isUtf8Enc(opts.encoding));
+      }
+      return false;
     };
     if (typeof fs.readdirSync === 'function') {
       const origReaddirSync = fs.readdirSync;
       fs.readdirSync = preserveProps(function readdirSync(p, opts) {
-        const { enc, rest } = cleanDirOpts(opts);
-        return convertDirEntries(origReaddirSync.call(this, toPath(p), rest), enc);
+        if (shouldUseRawReaddir(opts)) return runNativeReaddirRaw(p, opts);
+        return origReaddirSync.call(this, toPath(p), opts);
       }, origReaddirSync);
     }
     if (typeof fs.readdir === 'function') {
@@ -1628,18 +1725,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       fs.readdir = preserveProps(function readdir(p, opts, cb) {
         if (typeof opts === 'function') { cb = opts; opts = undefined; }
         if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        const { enc, rest } = cleanDirOpts(opts);
-        return origReaddir.call(this, toPath(p), rest, (err, entries) => {
-          if (err) return cb(err);
-          cb(null, convertDirEntries(entries, enc));
-        });
+        if (shouldUseRawReaddir(opts)) {
+          queueMicrotask(() => {
+            try { cb(null, runNativeReaddirRaw(p, opts)); }
+            catch (err) { cb(err); }
+          });
+          return;
+        }
+        return origReaddir.call(this, toPath(p), opts, cb);
       }, origReaddir);
     }
     if (fs.promises && typeof fs.promises.readdir === 'function') {
       const origPReaddir = fs.promises.readdir;
       fs.promises.readdir = async function readdir(p, opts) {
-        const { enc, rest } = cleanDirOpts(opts);
-        return convertDirEntries(await origPReaddir.call(this, toPath(p), rest), enc);
+        if (shouldUseRawReaddir(opts)) return runNativeReaddirRaw(p, opts);
+        return origPReaddir.call(this, toPath(p), opts);
       };
     }
 
@@ -2530,19 +2630,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // ---- 14. fs.promises.open (FileHandle), fs.cpSync/cp, fs.globSync/glob ----
+  // ---- 14. fs.promises.open (FileHandle + native ownership/transfer), fs.cpSync/cp, fs.globSync/glob ----
+  const kFileHandleBrand = Symbol('home.native.FileHandle');
+  let FileHandleCtor = null;
+  if (builtins.path && typeof builtins.path.format !== 'function') {
+    const formatExtNode = (ext) => (ext ? `${ext[0] === '.' ? '' : '.'}${ext}` : '');
+    builtins.path.format = function format(obj) {
+      if (obj === null || typeof obj !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pathObject" argument must be of type object', TypeError);
+      }
+      const dir = obj.dir || obj.root;
+      const base = obj.base || `${obj.name || ''}${formatExtNode(obj.ext)}`;
+      if (!dir) return base;
+      return dir === obj.root ? `${dir}${base}` : `${dir}/${base}`;
+    };
+  }
   if (builtins.fs) {
     const fs = builtins.fs;
     if (fs.promises && typeof fs.promises.open !== 'function' && typeof fs.openSync === 'function') {
       class FileHandle extends EventEmitter {
         constructor(fd, path) {
           super();
+          this[kFileHandleBrand] = true;
+          this._nativeFd = fd;
           this.fd = fd;
           this._path = path;
           this._closed = false;
+          this._activeOps = 0;
         }
         _checkOpen(syscall) {
-          if (this._closed || this.fd < 0) {
+          if (this._closed || this._nativeFd < 0) {
             const err = new Error(`EBADF: bad file descriptor, ${syscall}`);
             err.code = 'EBADF';
             err.syscall = syscall;
@@ -2550,36 +2667,91 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             throw err;
           }
         }
-        async stat(opts) { this._checkOpen('fstat'); return fs.fstatSync ? fs.fstatSync(this.fd, opts) : fs.statSync(this._path, opts); }
+        _ioFd() {
+          return typeof this.fd === 'number' ? this.fd : this._nativeFd;
+        }
+        _detachForTransfer() {
+          const fd = this._nativeFd;
+          const path = this._path;
+          this._closed = true;
+          this._nativeFd = -1;
+          this.fd = -1;
+          return { fd, path };
+        }
+        async stat(opts) {
+          this._checkOpen('fstat');
+          this._activeOps++;
+          try { return fs.fstatSync ? fs.fstatSync(this._ioFd(), opts) : fs.statSync(this._path, opts); }
+          finally { this._activeOps--; }
+        }
         async read(buffer, offset = 0, length, position = null) {
           this._checkOpen('read');
-          if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
-            const o = buffer;
-            buffer = o.buffer || Buffer.alloc(16384);
-            offset = o.offset ?? 0;
-            length = o.length ?? (buffer.byteLength - offset);
-            position = o.position ?? null;
+          this._activeOps++;
+          try {
+            if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
+              const o = buffer;
+              buffer = o.buffer || Buffer.alloc(16384);
+              offset = o.offset ?? 0;
+              length = o.length ?? (buffer.byteLength - offset);
+              position = o.position ?? null;
+            }
+            if (!buffer) buffer = Buffer.alloc(16384);
+            if (length === undefined || length === null) length = buffer.byteLength - offset;
+            const bytesRead = fs.readSync(this._ioFd(), buffer, offset, length, position);
+            return { bytesRead, buffer };
+          } finally {
+            this._activeOps--;
           }
-          if (!buffer) buffer = Buffer.alloc(16384);
-          if (length === undefined || length === null) length = buffer.byteLength - offset;
-          const bytesRead = fs.readSync(this.fd, buffer, offset, length, position);
-          return { bytesRead, buffer };
         }
         async write(buffer, offset, length, position) {
           this._checkOpen('write');
-          if (typeof buffer === 'string') {
-            const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
-            const bytesWritten = fs.writeSync(this.fd, buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
+          this._activeOps++;
+          try {
+            if (typeof buffer === 'string') {
+              const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
+              const bytesWritten = fs.writeSync(this._ioFd(), buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
+              return { bytesWritten, buffer };
+            }
+            const bytesWritten = fs.writeSync(this._ioFd(), buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
             return { bytesWritten, buffer };
+          } finally {
+            this._activeOps--;
           }
-          const bytesWritten = fs.writeSync(this.fd, buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
-          return { bytesWritten, buffer };
         }
-        async readFile(opts) { this._checkOpen('read'); return fs.readFileSync(this._path, opts); }
-        async writeFile(data, opts) { this._checkOpen('write'); return fs.writeFileSync(this._path, data, opts); }
-        async truncate(len = 0) { this._checkOpen('ftruncate'); if (typeof fs.ftruncateSync === 'function') fs.ftruncateSync(this.fd, len); else fs.truncateSync(this._path, len); }
-        async sync() { this._checkOpen('fsync'); if (typeof fs.fsyncSync === 'function') fs.fsyncSync(this.fd); }
-        async datasync() { this._checkOpen('fdatasync'); if (typeof fs.fdatasyncSync === 'function') fs.fdatasyncSync(this.fd); }
+        async readFile(opts) {
+          this._checkOpen('read');
+          this._activeOps++;
+          try {
+            const chunks = [];
+            let pos = 0;
+            const buf = Buffer.alloc(16384);
+            while (true) {
+              const n = fs.readSync(this._ioFd(), buf, 0, buf.length, pos);
+              if (n <= 0) break;
+              chunks.push(Buffer.from(buf.subarray(0, n)));
+              pos += n;
+            }
+            const all = Buffer.concat(chunks);
+            const enc = typeof opts === 'string' ? opts : (opts && opts.encoding);
+            return enc ? all.toString(enc) : all;
+          } finally {
+            this._activeOps--;
+          }
+        }
+        async writeFile(data, opts) {
+          this._checkOpen('write');
+          this._activeOps++;
+          try {
+            const enc = typeof opts === 'string' ? opts : (opts && opts.encoding) || 'utf8';
+            const buf = typeof data === 'string' ? Buffer.from(data, enc) : Buffer.from(data);
+            fs.writeSync(this._ioFd(), buf, 0, buf.length, 0);
+          } finally {
+            this._activeOps--;
+          }
+        }
+        async truncate(len = 0) { this._checkOpen('ftruncate'); if (typeof fs.ftruncateSync === 'function') fs.ftruncateSync(this._ioFd(), len); else fs.truncateSync(this._path, len); }
+        async sync() { this._checkOpen('fsync'); if (typeof fs.fsyncSync === 'function') fs.fsyncSync(this._ioFd()); }
+        async datasync() { this._checkOpen('fdatasync'); if (typeof fs.fdatasyncSync === 'function') fs.fdatasyncSync(this._ioFd()); }
         async chmod(mode) { this._checkOpen('fchmod'); if (typeof fs.chmodSync === 'function') fs.chmodSync(this._path, mode); }
         async utimes(a, m) { this._checkOpen('futime'); if (typeof fs.utimesSync === 'function') fs.utimesSync(this._path, a, m); }
         createReadStream(opts) { return fs.createReadStream(this._path, opts); }
@@ -2588,7 +2760,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           const self = this;
           return new globalThis.ReadableStream({
             async start(c) {
-              const data = fs.readFileSync(self._path);
+              const data = await self.readFile();
               if (data.byteLength > 0) c.enqueue(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
               c.close();
             },
@@ -2596,14 +2768,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         async close() {
           if (this._closed) return;
-          const fd = this.fd;
+          const fd = this._nativeFd;
           this._closed = true;
+          this._nativeFd = -1;
           this.fd = -1;
           if (fd >= 0) fs.closeSync(fd);
           this.emit('close');
         }
         async [Symbol.asyncDispose]() { await this.close(); }
       }
+      FileHandleCtor = FileHandle;
       fs.promises.open = async function open(path, flags = 'r', mode = 0o666) {
         const p = (path && typeof path === 'object' && path.protocol === 'file:') ? builtins.url.fileURLToPath(path.href) : String(path);
         const fd = fs.openSync(p, flags, mode);
@@ -2750,6 +2924,230 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return q;
     }
 
+    // Native structured-clone codec with FileHandle transfer & ownership semantics (#895)
+    function makeDataCloneErr(msg) {
+      const err = new Error(msg);
+      err.name = 'DataCloneError';
+      err.code = 25;
+      return err;
+    }
+    function isBrandedFileHandle(v) {
+      return Boolean(v && typeof v === 'object' && v[kFileHandleBrand] === true);
+    }
+    function createAdoptedFileHandle(fd, filePath) {
+      if (FileHandleCtor) return new FileHandleCtor(fd, filePath);
+      const fs = builtins.fs;
+      const h = new EventEmitter();
+      h[kFileHandleBrand] = true;
+      h._nativeFd = fd;
+      h.fd = fd;
+      h._path = filePath;
+      h._closed = fd < 0;
+      h._activeOps = 0;
+      const checkOpen = (sc) => {
+        if (h._closed || h._nativeFd < 0) {
+          const e = new Error(`EBADF: bad file descriptor, ${sc}`);
+          e.code = 'EBADF'; e.syscall = sc; e.errno = -9;
+          throw e;
+        }
+      };
+      h._detachForTransfer = () => {
+        const curFd = h._nativeFd;
+        const p = h._path;
+        h._closed = true;
+        h._nativeFd = -1;
+        h.fd = -1;
+        return { fd: curFd, path: p };
+      };
+      h.stat = async (opts) => { checkOpen('fstat'); return fs.fstatSync ? fs.fstatSync(h._nativeFd, opts) : fs.statSync(h._path, opts); };
+      h.read = async (buffer, offset = 0, length, position = null) => {
+        checkOpen('read');
+        if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
+          const o = buffer;
+          buffer = o.buffer || Buffer.alloc(16384);
+          offset = o.offset ?? 0;
+          length = o.length ?? (buffer.byteLength - offset);
+          position = o.position ?? null;
+        }
+        if (!buffer) buffer = Buffer.alloc(16384);
+        if (length === undefined || length === null) length = buffer.byteLength - offset;
+        const bytesRead = fs.readSync(h._nativeFd, buffer, offset, length, position);
+        return { bytesRead, buffer };
+      };
+      h.write = async (buffer, offset, length, position) => {
+        checkOpen('write');
+        if (typeof buffer === 'string') {
+          const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
+          const bytesWritten = fs.writeSync(h._nativeFd, buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
+          return { bytesWritten, buffer };
+        }
+        const bytesWritten = fs.writeSync(h._nativeFd, buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
+        return { bytesWritten, buffer };
+      };
+      h.readFile = async (opts) => {
+        checkOpen('read');
+        const chunks = [];
+        let pos = 0;
+        const buf = Buffer.alloc(16384);
+        while (true) {
+          const n = fs.readSync(h._nativeFd, buf, 0, buf.length, pos);
+          if (n <= 0) break;
+          chunks.push(Buffer.from(buf.subarray(0, n)));
+          pos += n;
+        }
+        const all = Buffer.concat(chunks);
+        const enc = typeof opts === 'string' ? opts : (opts && opts.encoding);
+        return enc ? all.toString(enc) : all;
+      };
+      h.close = async () => {
+        if (h._closed) return;
+        const curFd = h._nativeFd;
+        h._closed = true;
+        h._nativeFd = -1;
+        h.fd = -1;
+        if (curFd >= 0) fs.closeSync(curFd);
+        h.emit('close');
+      };
+      h[Symbol.asyncDispose] = async () => { await h.close(); };
+      return h;
+    }
+    function cloneWithTransfers(value, transferList) {
+      const seenTransfer = new Set();
+      const fhTransferSet = new Set();
+      const abTransferSet = new Set();
+      if (transferList !== undefined && transferList !== null) {
+        if (typeof transferList[Symbol.iterator] !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "transferList" argument must be an iterable.', TypeError);
+        }
+        for (const item of transferList) {
+          if (seenTransfer.has(item)) {
+            throw makeDataCloneErr('Duplicate entry in transfer list');
+          }
+          seenTransfer.add(item);
+          if (isBrandedFileHandle(item)) {
+            if (item._closed || item._nativeFd < 0) {
+              throw makeDataCloneErr('Cannot transfer a closed FileHandle');
+            }
+            if (item._activeOps > 0) {
+              throw makeDataCloneErr('Cannot transfer a FileHandle with pending I/O');
+            }
+            fhTransferSet.add(item);
+          } else if (item instanceof ArrayBuffer) {
+            abTransferSet.add(item);
+          } else if (item instanceof WorkerMessagePort) {
+            // MessagePort transfer accepted
+          } else {
+            throw makeDataCloneErr('Transfer list item is not transferable');
+          }
+        }
+      }
+      // Fast path when no FileHandles in transfer list or graph
+      let graphHasFileHandle = false;
+      const visited = new Map();
+      const referencedFhs = new Map(); // source FileHandle -> placeholder receiver FileHandle
+      const cloneNode = (v) => {
+        if (v === null || typeof v !== 'object') {
+          if (typeof v === 'function' || typeof v === 'symbol') {
+            throw makeDataCloneErr(`Value of type ${typeof v} could not be cloned`);
+          }
+          return v;
+        }
+        if (visited.has(v)) return visited.get(v);
+        if (isBrandedFileHandle(v)) {
+          graphHasFileHandle = true;
+          if (!fhTransferSet.has(v)) {
+            throw makeDataCloneErr('FileHandle must be listed in transferList to be cloned');
+          }
+          let placeholder = referencedFhs.get(v);
+          if (!placeholder) {
+            placeholder = createAdoptedFileHandle(-1, v._path);
+            referencedFhs.set(v, placeholder);
+          }
+          visited.set(v, placeholder);
+          return placeholder;
+        }
+        if (v instanceof Date) return new Date(v.getTime());
+        if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+        if (v instanceof ArrayBuffer) {
+          const copy = v.slice(0);
+          visited.set(v, copy);
+          return copy;
+        }
+        if (ArrayBuffer.isView(v)) {
+          const bufCopy = cloneNode(v.buffer);
+          const view = v instanceof Buffer
+            ? Buffer.from(bufCopy, v.byteOffset, v.byteLength)
+            : new v.constructor(bufCopy, v.byteOffset, v.byteLength / (v.BYTES_PER_ELEMENT || 1));
+          visited.set(v, view);
+          return view;
+        }
+        if (Array.isArray(v)) {
+          const out = new Array(v.length);
+          visited.set(v, out);
+          for (let i = 0; i < v.length; i++) out[i] = cloneNode(v[i]);
+          return out;
+        }
+        if (v instanceof Map) {
+          const out = new Map();
+          visited.set(v, out);
+          for (const [mk, mv] of v.entries()) out.set(cloneNode(mk), cloneNode(mv));
+          return out;
+        }
+        if (v instanceof Set) {
+          const out = new Set();
+          visited.set(v, out);
+          for (const sv of v.values()) out.add(cloneNode(sv));
+          return out;
+        }
+        if (v instanceof Error) {
+          const out = new v.constructor(v.message);
+          if (v.code !== undefined) out.code = v.code;
+          visited.set(v, out);
+          return out;
+        }
+        const out = {};
+        visited.set(v, out);
+        for (const k of Object.keys(v)) {
+          out[k] = cloneNode(v[k]);
+        }
+        return out;
+      };
+      // Phase 2: serialize completely BEFORE committing ownership (atomic rollback on throw!)
+      const cloned = cloneNode(value);
+      // Phase 3: commit descriptor ownership
+      const ownedByMessage = [];
+      for (const fh of fhTransferSet) {
+        const { fd, path } = fh._detachForTransfer();
+        const receiver = referencedFhs.get(fh);
+        if (receiver) {
+          receiver._nativeFd = fd;
+          receiver.fd = fd;
+          receiver._path = path;
+          receiver._closed = false;
+          ownedByMessage.push(receiver);
+        } else if (fd >= 0 && builtins.fs && typeof builtins.fs.closeSync === 'function') {
+          // Unused transferList FileHandle: close descriptor cleanly so zero FDs leak
+          try { builtins.fs.closeSync(fd); } catch {}
+        }
+      }
+      for (const ab of abTransferSet) {
+        try { Object.defineProperty(ab, '_homeDetached', { value: true, configurable: true }); } catch {}
+        if (typeof ab.transfer === 'function') { try { ab.transfer(); } catch {} }
+      }
+      return { cloned, ownedByMessage, graphHasFileHandle };
+    }
+
+    if (typeof globalThis.structuredClone === 'function') {
+      const origStructuredClone = globalThis.structuredClone;
+      globalThis.structuredClone = function structuredClone(value, options) {
+        const transfer = options && typeof options === 'object' ? options.transfer : undefined;
+        if (transfer !== undefined || isBrandedFileHandle(value)) {
+          return cloneWithTransfers(value, transfer).cloned;
+        }
+        return origStructuredClone(value, options);
+      };
+    }
+
     class WorkerMessagePort extends EventEmitter {
       constructor() {
         super();
@@ -2763,11 +3161,27 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const ah = globalThis.__home_async_hooks_internal;
         this._creationFrame = ah ? ah.captureFrame() : undefined;
       }
-      postMessage(value, _transferList) {
-        if (this._closed || !this._peer || this._peer._closed) return;
+      postMessage(value, transferList) {
+        const hasTransfers = transferList !== undefined && transferList !== null;
+        if (this._closed || !this._peer || this._peer._closed) {
+          // Still validate/commit & discard transferred FileHandles if peer is closed
+          if (hasTransfers) {
+            const { ownedByMessage } = cloneWithTransfers(value, transferList);
+            for (const fh of ownedByMessage) { try { fh.close(); } catch {} }
+          }
+          return;
+        }
         const peer = this._peer;
-        const cloned = typeof globalThis.structuredClone === 'function' ? (() => { try { return globalThis.structuredClone(value); } catch { return value; } })() : value;
-        peer._queue.push(cloned);
+        let cloned;
+        let ownedByMessage = [];
+        if (hasTransfers || isBrandedFileHandle(value)) {
+          const res = cloneWithTransfers(value, transferList);
+          cloned = res.cloned;
+          ownedByMessage = res.ownedByMessage;
+        } else {
+          cloned = typeof globalThis.structuredClone === 'function' ? (() => { try { return globalThis.structuredClone(value); } catch { return value; } })() : value;
+        }
+        peer._queue.push({ msg: cloned, owned: ownedByMessage });
         if (peer._started || peer.listenerCount('message') > 0 || typeof peer.onmessage === 'function') {
           queueMicrotask(() => peer._drain());
         }
@@ -2778,7 +3192,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const prev = ah ? ah.swapFrame(this._creationFrame) : undefined;
         try {
           while (this._queue.length > 0 && (this._started || this.listenerCount('message') > 0 || typeof this.onmessage === 'function')) {
-            const msg = this._queue.shift();
+            const item = this._queue.shift();
+            const msg = item && Object.prototype.hasOwnProperty.call(item, 'msg') ? item.msg : item;
             if (typeof this.onmessage === 'function') this.onmessage({ data: msg });
             this.emit('message', msg);
           }
@@ -2793,6 +3208,13 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       close() {
         if (this._closed) return;
         this._closed = true;
+        // Close any unconsumed FileHandles sitting in the queue so zero FDs leak
+        while (this._queue.length > 0) {
+          const item = this._queue.shift();
+          if (item && Array.isArray(item.owned)) {
+            for (const fh of item.owned) { try { fh.close(); } catch {} }
+          }
+        }
         queueMicrotask(() => this.emit('close'));
       }
       ref() { this._refd = true; return this; }
@@ -2819,7 +3241,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       if (Array.isArray(port._queue)) {
         if (port._queue.length === 0) return undefined;
-        return { message: port._queue.shift() };
+        const item = port._queue.shift();
+        return { message: item && Object.prototype.hasOwnProperty.call(item, 'msg') ? item.msg : item };
       }
       return undefined;
     }
@@ -2921,6 +3344,228 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
     builtins.worker_threads = workerThreadsMod;
     builtins['node:worker_threads'] = workerThreadsMod;
+  }
+
+  // Always install native FileHandle structured-clone transfer codec on globalThis.structuredClone
+  // and on the active worker_threads.MessagePort (whether created by tool_node_extras or above) (#895).
+  {
+    const makeDataCloneErr = (msg) => {
+      const err = new Error(msg);
+      err.name = 'DataCloneError';
+      err.code = 25;
+      return err;
+    };
+    const isBrandedFh = (v) => Boolean(v && typeof v === 'object' && v[kFileHandleBrand] === true);
+    const makeReceiverFh = (fd, filePath) => {
+      const fs = builtins.fs;
+      const h = new EventEmitter();
+      h[kFileHandleBrand] = true;
+      h._nativeFd = fd;
+      h.fd = fd;
+      h._path = filePath;
+      h._closed = fd < 0;
+      h._activeOps = 0;
+      const checkOpen = (sc) => {
+        if (h._closed || h._nativeFd < 0) {
+          const e = new Error(`EBADF: bad file descriptor, ${sc}`);
+          e.code = 'EBADF'; e.syscall = sc; e.errno = -9;
+          throw e;
+        }
+      };
+      h._detachForTransfer = () => {
+        const curFd = h._nativeFd;
+        const p = h._path;
+        h._closed = true;
+        h._nativeFd = -1;
+        h.fd = -1;
+        return { fd: curFd, path: p };
+      };
+      h.stat = async (opts) => { checkOpen('fstat'); return fs.fstatSync ? fs.fstatSync(h._nativeFd, opts) : fs.statSync(h._path, opts); };
+      h.read = async (buffer, offset = 0, length, position = null) => {
+        checkOpen('read');
+        if (buffer && typeof buffer === 'object' && !(buffer instanceof Uint8Array) && !ArrayBuffer.isView(buffer)) {
+          const o = buffer;
+          buffer = o.buffer || Buffer.alloc(16384);
+          offset = o.offset ?? 0;
+          length = o.length ?? (buffer.byteLength - offset);
+          position = o.position ?? null;
+        }
+        if (!buffer) buffer = Buffer.alloc(16384);
+        if (length === undefined || length === null) length = buffer.byteLength - offset;
+        const bytesRead = fs.readSync(h._nativeFd, buffer, offset, length, position);
+        return { bytesRead, buffer };
+      };
+      h.write = async (buffer, offset, length, position) => {
+        checkOpen('write');
+        if (typeof buffer === 'string') {
+          const buf = Buffer.from(buffer, typeof length === 'string' ? length : 'utf8');
+          const bytesWritten = fs.writeSync(h._nativeFd, buf, 0, buf.byteLength, typeof offset === 'number' ? offset : null);
+          return { bytesWritten, buffer };
+        }
+        const bytesWritten = fs.writeSync(h._nativeFd, buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
+        return { bytesWritten, buffer };
+      };
+      h.readFile = async (opts) => {
+        checkOpen('read');
+        const chunks = [];
+        let pos = 0;
+        const buf = Buffer.alloc(16384);
+        while (true) {
+          const n = fs.readSync(h._nativeFd, buf, 0, buf.length, pos);
+          if (n <= 0) break;
+          chunks.push(Buffer.from(buf.subarray(0, n)));
+          pos += n;
+        }
+        const all = Buffer.concat(chunks);
+        const enc = typeof opts === 'string' ? opts : (opts && opts.encoding);
+        return enc ? all.toString(enc) : all;
+      };
+      h.close = async () => {
+        if (h._closed) return;
+        const curFd = h._nativeFd;
+        h._closed = true;
+        h._nativeFd = -1;
+        h.fd = -1;
+        if (curFd >= 0) fs.closeSync(curFd);
+        h.emit('close');
+      };
+      h[Symbol.asyncDispose] = async () => { await h.close(); };
+      return h;
+    };
+    const transferClone = (value, transferList) => {
+      const seenTransfer = new Set();
+      const fhSet = new Set();
+      const abSet = new Set();
+      if (transferList !== undefined && transferList !== null) {
+        if (typeof transferList[Symbol.iterator] !== 'function') {
+          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "transferList" argument must be an iterable.', TypeError);
+        }
+        for (const item of transferList) {
+          if (seenTransfer.has(item)) throw makeDataCloneErr('Duplicate entry in transfer list');
+          seenTransfer.add(item);
+          if (isBrandedFh(item)) {
+            if (item._closed || item._nativeFd < 0) throw makeDataCloneErr('Cannot transfer a closed FileHandle');
+            if (item._activeOps > 0) throw makeDataCloneErr('Cannot transfer a FileHandle with pending I/O');
+            fhSet.add(item);
+          } else if (item instanceof ArrayBuffer) {
+            abSet.add(item);
+          } else if (item && typeof item === 'object' && typeof item.postMessage === 'function') {
+            // MessagePort transfer accepted
+          } else {
+            throw makeDataCloneErr('Transfer list item is not transferable');
+          }
+        }
+      }
+      const visited = new Map();
+      const refFhs = new Map();
+      const cloneVal = (v) => {
+        if (v === null || typeof v !== 'object') {
+          if (typeof v === 'function' || typeof v === 'symbol') {
+            throw makeDataCloneErr(`Value of type ${typeof v} could not be cloned`);
+          }
+          return v;
+        }
+        if (visited.has(v)) return visited.get(v);
+        if (isBrandedFh(v)) {
+          if (!fhSet.has(v)) throw makeDataCloneErr('FileHandle must be listed in transferList to be cloned');
+          let ph = refFhs.get(v);
+          if (!ph) { ph = makeReceiverFh(-1, v._path); refFhs.set(v, ph); }
+          visited.set(v, ph);
+          return ph;
+        }
+        if (v instanceof Date) return new Date(v.getTime());
+        if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+        if (v instanceof ArrayBuffer) { const c = v.slice(0); visited.set(v, c); return c; }
+        if (ArrayBuffer.isView(v)) {
+          const bc = cloneVal(v.buffer);
+          const vw = v instanceof Buffer ? Buffer.from(bc, v.byteOffset, v.byteLength) : new v.constructor(bc, v.byteOffset, v.byteLength / (v.BYTES_PER_ELEMENT || 1));
+          visited.set(v, vw);
+          return vw;
+        }
+        if (Array.isArray(v)) { const o = new Array(v.length); visited.set(v, o); for (let i = 0; i < v.length; i++) o[i] = cloneVal(v[i]); return o; }
+        if (v instanceof Map) { const o = new Map(); visited.set(v, o); for (const [mk, mv] of v.entries()) o.set(cloneVal(mk), cloneVal(mv)); return o; }
+        if (v instanceof Set) { const o = new Set(); visited.set(v, o); for (const sv of v.values()) o.add(cloneVal(sv)); return o; }
+        if (v instanceof Error) { const o = new v.constructor(v.message); if (v.code !== undefined) o.code = v.code; visited.set(v, o); return o; }
+        const o = {};
+        visited.set(v, o);
+        for (const k of Object.keys(v)) o[k] = cloneVal(v[k]);
+        return o;
+      };
+      const cloned = cloneVal(value);
+      const owned = [];
+      for (const fh of fhSet) {
+        const { fd, path } = fh._detachForTransfer();
+        const recv = refFhs.get(fh);
+        if (recv) {
+          recv._nativeFd = fd;
+          recv.fd = fd;
+          recv._path = path;
+          recv._closed = false;
+          owned.push(recv);
+        } else if (fd >= 0 && builtins.fs && typeof builtins.fs.closeSync === 'function') {
+          try { builtins.fs.closeSync(fd); } catch {}
+        }
+      }
+      for (const ab of abSet) {
+        try { Object.defineProperty(ab, '_homeDetached', { value: true, configurable: true }); } catch {}
+        if (typeof ab.transfer === 'function') { try { ab.transfer(); } catch {} }
+      }
+      return { cloned, owned };
+    };
+
+    if (typeof globalThis.structuredClone === 'function') {
+      const origSC = globalThis.structuredClone;
+      globalThis.structuredClone = function structuredClone(value, options) {
+        const transfer = options && typeof options === 'object' ? options.transfer : undefined;
+        if (transfer !== undefined || isBrandedFh(value)) {
+          return transferClone(value, transfer).cloned;
+        }
+        return origSC(value, options);
+      };
+    }
+
+    const wt = builtins.worker_threads || builtins['node:worker_threads'];
+    if (wt && wt.MessagePort && wt.MessagePort.prototype && !wt.MessagePort.prototype.__home_fh_transfer_wrapped) {
+      wt.MessagePort.prototype.__home_fh_transfer_wrapped = true;
+      const origPost = wt.MessagePort.prototype.postMessage;
+      const origClose = wt.MessagePort.prototype.close;
+      wt.MessagePort.prototype.postMessage = function postMessage(value, transferList) {
+        if (transferList !== undefined && transferList !== null) {
+          const { cloned, owned } = transferClone(value, transferList);
+          if (this._closed || !this._peer || this._peer._closed) {
+            for (const fh of owned) { try { fh.close(); } catch {} }
+            return;
+          }
+          const peer = this._peer;
+          if (!Array.isArray(peer._queue)) peer._queue = [];
+          peer._queue.push(cloned);
+          if (owned.length > 0) {
+            if (!Array.isArray(peer._homeOwnedFhs)) peer._homeOwnedFhs = [];
+            peer._homeOwnedFhs.push({ msg: cloned, owned });
+          }
+          if (peer._started || (typeof peer.listenerCount === 'function' && peer.listenerCount('message') > 0) || typeof peer.onmessage === 'function') {
+            if (typeof peer._drain === 'function') queueMicrotask(() => peer._drain());
+            else if (typeof peer._deliver === 'function') queueMicrotask(() => peer._deliver());
+          }
+          return;
+        }
+        return origPost.call(this, value, transferList);
+      };
+      if (typeof origClose === 'function') {
+        wt.MessagePort.prototype.close = function close() {
+          if (Array.isArray(this._homeOwnedFhs)) {
+            const remaining = new Set(Array.isArray(this._queue) ? this._queue : []);
+            for (const entry of this._homeOwnedFhs) {
+              if (remaining.has(entry.msg)) {
+                for (const fh of entry.owned) { try { fh.close(); } catch {} }
+              }
+            }
+            this._homeOwnedFhs.length = 0;
+          }
+          return origClose.call(this);
+        };
+      }
+    }
   }
 
   // ---- 16. Stream.prototype.pipe, Readable operators, url.Url/domainToASCII, process/vm/assert helpers ----
@@ -5741,8 +6386,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const resolvedOpenPath = (filePath && typeof filePath === 'object' && filePath.protocol === 'file:')
               ? (builtins.url && typeof builtins.url.fileURLToPath === 'function' ? builtins.url.fileURLToPath(filePath) : filePath.pathname)
               : (Buffer.isBuffer(filePath) ? filePath.toString('utf8') : String(filePath));
+            handle[kFileHandleBrand] = true;
+            handle._nativeFd = handle.fd;
+            handle._path = resolvedOpenPath;
+            handle._closed = false;
+            handle._activeOps = 0;
+            handle._detachForTransfer = function _detachForTransfer() {
+              const curFd = handle._nativeFd;
+              const p = handle._path;
+              handle._closed = true;
+              handle._homeClosed = true;
+              handle._nativeFd = -1;
+              try { handle.fd = -1; } catch {
+                try { Object.defineProperty(handle, 'fd', { value: -1, writable: true, configurable: true }); } catch {}
+              }
+              return { fd: curFd, path: p };
+            };
             const assertOpenHandle = (sc) => {
-              if (handle._homeClosed || handle.fd < 0) {
+              if (handle._homeClosed || handle._closed || handle._nativeFd < 0 || handle.fd < 0) {
                 const e = new Error(`EBADF: bad file descriptor, ${sc}`);
                 e.code = 'EBADF';
                 e.syscall = sc;
@@ -5750,9 +6411,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
                 throw e;
               }
             };
+            for (const ioMethod of ['read', 'write', 'readFile', 'writeFile', 'stat', 'truncate', 'sync', 'datasync']) {
+              if (typeof handle[ioMethod] === 'function') {
+                const origIo = handle[ioMethod].bind(handle);
+                handle[ioMethod] = async function(...args) {
+                  assertOpenHandle(ioMethod);
+                  return origIo(...args);
+                };
+              }
+            }
             handle.close = async function close() {
-              if (handle._homeClosed) return;
+              if (handle._homeClosed || handle._closed) return;
               handle._homeClosed = true;
+              handle._closed = true;
+              handle._nativeFd = -1;
               const r = await origClose();
               try { handle.fd = -1; } catch {
                 try { Object.defineProperty(handle, 'fd', { value: -1, writable: true, configurable: true }); } catch {}
@@ -6384,12 +7056,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return res;
     }
 
+    function formatExtNode(ext) {
+      return ext ? `${ext[0] === '.' ? '' : '.'}${ext}` : '';
+    }
     function formatPathObj(sep, pathObject) {
       if (pathObject === null || typeof pathObject !== 'object') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "pathObject" argument must be of type object.', TypeError);
       }
       const dir = pathObject.dir || pathObject.root;
-      const base = pathObject.base || `${pathObject.name || ''}${pathObject.ext && !String(pathObject.ext).startsWith('.') ? '.' + pathObject.ext : (pathObject.ext || '')}`;
+      const base = pathObject.base || `${pathObject.name || ''}${formatExtNode(pathObject.ext)}`;
       if (!dir) return base;
       return dir === pathObject.root ? `${dir}${base}` : `${dir}${sep}${base}`;
     }
@@ -8308,8 +8983,207 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           previewEntries() { return [[], false]; },
         };
       }
+      if (name === 'icu') {
+        // RFC 3492 Punycode encode/decode for IDNA ToASCII / ToUnicode (#862)
+        const BASE = 36, TMIN = 1, TMAX = 26, SKEW = 38, DAMP = 700, INITIAL_BIAS = 72, INITIAL_N = 128;
+        const adapt = (delta, numPoints, firstTime) => {
+          delta = firstTime ? Math.floor(delta / DAMP) : (delta >> 1);
+          delta += Math.floor(delta / numPoints);
+          let k = 0;
+          while (delta > (((BASE - TMIN) * TMAX) >> 1)) {
+            delta = Math.floor(delta / (BASE - TMIN));
+            k += BASE;
+          }
+          return Math.floor(k + (((BASE - TMIN + 1) * delta) / (delta + SKEW)));
+        };
+        const encodeDigit = (d) => d + 22 + 75 * (d < 26 ? 1 : 0);
+        const decodeDigit = (cp) => {
+          if (cp >= 48 && cp <= 57) return cp - 22;
+          if (cp >= 65 && cp <= 90) return cp - 65;
+          if (cp >= 97 && cp <= 122) return cp - 97;
+          return BASE;
+        };
+        const punycodeEncode = (input) => {
+          const cps = Array.from(input, ch => ch.codePointAt(0));
+          const out = [];
+          for (const cp of cps) if (cp < 0x80) out.push(String.fromCharCode(cp));
+          const basicLen = out.length;
+          let handled = basicLen;
+          if (basicLen > 0) out.push('-');
+          let n = INITIAL_N, delta = 0, bias = INITIAL_BIAS;
+          while (handled < cps.length) {
+            let m = 0x110000;
+            for (const cp of cps) if (cp >= n && cp < m) m = cp;
+            delta += (m - n) * (handled + 1);
+            n = m;
+            for (const cp of cps) {
+              if (cp < n) delta++;
+              else if (cp === n) {
+                let q = delta;
+                for (let k = BASE; ; k += BASE) {
+                  const t = k <= bias ? TMIN : (k >= bias + TMAX ? TMAX : k - bias);
+                  if (q < t) break;
+                  out.push(String.fromCharCode(encodeDigit(t + ((q - t) % (BASE - t)))));
+                  q = Math.floor((q - t) / (BASE - t));
+                }
+                out.push(String.fromCharCode(encodeDigit(q)));
+                bias = adapt(delta, handled + 1, handled === basicLen);
+                delta = 0;
+                handled++;
+              }
+            }
+            delta++;
+            n++;
+          }
+          return out.join('');
+        };
+        const punycodeDecode = (input) => {
+          const out = [];
+          const delim = input.lastIndexOf('-');
+          let i = 0;
+          if (delim > 0) {
+            for (let j = 0; j < delim; j++) {
+              const c = input.charCodeAt(j);
+              if (c >= 0x80) throw new RangeError('Invalid Punycode input');
+              out.push(c);
+            }
+            i = delim + 1;
+          }
+          let n = INITIAL_N, bias = INITIAL_BIAS, idx = 0;
+          while (i < input.length) {
+            const oldIdx = idx;
+            let w = 1;
+            for (let k = BASE; ; k += BASE) {
+              if (i >= input.length) throw new RangeError('Truncated Punycode input');
+              const digit = decodeDigit(input.charCodeAt(i++));
+              if (digit >= BASE) throw new RangeError('Invalid Punycode digit');
+              idx += digit * w;
+              const t = k <= bias ? TMIN : (k >= bias + TMAX ? TMAX : k - bias);
+              if (digit < t) break;
+              w *= (BASE - t);
+            }
+            const nextLen = out.length + 1;
+            bias = adapt(idx - oldIdx, nextLen, oldIdx === 0);
+            n += Math.floor(idx / nextLen);
+            idx %= nextLen;
+            out.splice(idx++, 0, n);
+          }
+          return String.fromCodePoint(...out);
+        };
+        const toASCII = (domain, _lenient) => {
+          if (typeof domain !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "domain" argument must be of type string.', TypeError);
+          if (domain.length === 0) return '';
+          return domain.split(/[\.\u3002\uff0e\uff61]/).map((label) => {
+            if (/^[\x00-\x7f]*$/.test(label)) return label.toLowerCase();
+            return 'xn--' + punycodeEncode(label.toLowerCase());
+          }).join('.');
+        };
+        const toUnicode = (domain, _lenient) => {
+          if (typeof domain !== 'string') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "domain" argument must be of type string.', TypeError);
+          if (domain.length === 0) return '';
+          return domain.split('.').map((label) => {
+            if (label.toLowerCase().startsWith('xn--')) {
+              try { return punycodeDecode(label.slice(4)); } catch { return label; }
+            }
+            return label;
+          }).join('.');
+        };
+        const getUnicodeWidth = (str) => {
+          let w = 0;
+          for (const ch of String(str)) {
+            const cp = ch.codePointAt(0);
+            if (cp === 0 || (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0x200d) continue;
+            if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0x9fff) ||
+                (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+                (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) ||
+                (cp >= 0x1f300 && cp <= 0x1fbff) || (cp >= 0x20000 && cp <= 0x3fffd)) {
+              w += 2;
+            } else {
+              w += 1;
+            }
+          }
+          return w;
+        };
+        const ICU_ERRORS = {
+          0: 'U_ZERO_ERROR',
+          10: 'U_INVALID_CHAR_FOUND',
+          11: 'U_TRUNCATED_CHAR_FOUND',
+          12: 'U_ILLEGAL_CHAR_FOUND',
+          15: 'U_BUFFER_OVERFLOW_ERROR',
+        };
+        class ICUConverter {
+          constructor(encoding = 'utf-8', opts = {}) {
+            this.encoding = String(encoding).toLowerCase();
+            this._fatal = Boolean(opts.fatal);
+            this._ignoreBOM = Boolean(opts.ignoreBOM);
+            this._pending = Buffer.alloc(0);
+            this._bomChecked = this._ignoreBOM;
+          }
+          decode(input, opts = {}) {
+            const stream = Boolean(opts && opts.stream);
+            const chunk = (input === undefined || input === null)
+              ? Buffer.alloc(0)
+              : (input instanceof ArrayBuffer ? Buffer.from(input) : Buffer.from(input.buffer, input.byteOffset, input.byteLength));
+            const combined = this._pending.length > 0 ? Buffer.concat([this._pending, chunk]) : chunk;
+            this._pending = Buffer.alloc(0);
+            if (this.encoding === 'utf-8' || this.encoding === 'utf8') {
+              let end = combined.length;
+              if (stream && end > 0) {
+                // Hold trailing incomplete UTF-8 sequence for the next streaming chunk
+                let back = Math.min(3, end);
+                for (let k = 1; k <= back; k++) {
+                  const b = combined[end - k];
+                  if (b < 0x80) break;
+                  if ((b & 0xc0) === 0x80) continue;
+                  const expected = (b >= 0xc2 && b <= 0xdf) ? 2 : (b >= 0xe0 && b <= 0xef) ? 3 : (b >= 0xf0 && b <= 0xf4) ? 4 : 1;
+                  if (k < expected) {
+                    this._pending = Buffer.from(combined.subarray(end - k));
+                    end -= k;
+                  }
+                  break;
+                }
+              }
+              const slice = combined.subarray(0, end);
+              if (this._fatal && slice.length > 0 && builtins.buffer && typeof builtins.buffer.isUtf8 === 'function' && !builtins.buffer.isUtf8(slice)) {
+                throw new TypeError('The encoded data was not valid.');
+              }
+              let text = slice.toString('utf8');
+              if (!this._bomChecked && text.length > 0) {
+                this._bomChecked = true;
+                if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+              }
+              return text;
+            }
+            const dec = new globalThis.TextDecoder(this.encoding, { fatal: this._fatal, ignoreBOM: this._ignoreBOM });
+            return dec.decode(combined, { stream });
+          }
+          reset() {
+            this._pending = Buffer.alloc(0);
+            this._bomChecked = this._ignoreBOM;
+          }
+        }
+        return {
+          getVersion() { return '76.1'; },
+          getStringLength(str) { return String(str).length; },
+          getUnicodeWidth,
+          toASCII,
+          toUnicode,
+          normalize(str, form = 'NFC') { return String(str).normalize(form); },
+          caseCompare(a, b) {
+            const la = String(a).toLowerCase();
+            const lb = String(b).toLowerCase();
+            return la < lb ? -1 : la > lb ? 1 : 0;
+          },
+          getErrorName(code) { return ICU_ERRORS[code] || `U_ERROR_${code}`; },
+          createConverter(encoding, opts) { return new ICUConverter(encoding, opts); },
+          Converter: ICUConverter,
+        };
+      }
       return origBinding(name);
     };
+    if (globalThis.process.versions && !globalThis.process.versions.icu) {
+      globalThis.process.versions.icu = '76.1';
+    }
   }
 
   // 24b. node:module (builtinModules, isBuiltin, _nodeModulePaths, _initPaths, globalPaths) + sys alias

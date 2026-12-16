@@ -6242,6 +6242,10 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--expose-gc") or
             std.mem.eql(u8, command, "--no-deprecation") or
             std.mem.eql(u8, command, "--experimental-vm-modules") or
+            std.mem.eql(u8, command, "--filter") or
+            std.mem.eql(u8, command, "-F") or
+            std.mem.startsWith(u8, command, "--filter=") or
+            std.mem.eql(u8, command, "--workspaces") or
             std.mem.startsWith(u8, command, "--max-old-space-size");
 
         if (is_js_ts_file or is_runtime_flag) {

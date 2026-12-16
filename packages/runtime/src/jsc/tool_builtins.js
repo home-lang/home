@@ -1944,6 +1944,7 @@
     isDeepEqual: nodeExtras.isDeepEqual,
     inspectValue: nodeExtras.inspectValue,
     fs,
+    sqliteApi: builtins['bun:sqlite'],
   });
   const bunTestFactory = globalThis.__home_tool_bun_test_factory;
   delete globalThis.__home_tool_bun_test_factory;
@@ -2175,12 +2176,65 @@
         const root = m ? m[1] : '';
         return { root, dir: p ? dir : '', base, ext, name };
       };
-      win32Path.format = function format(obj) {
-        if (obj === null || typeof obj !== 'object') throw Object.assign(new TypeError('The "pathObject" argument must be of type object'), { code: 'ERR_INVALID_ARG_TYPE' });
-        const dir = obj.dir || obj.root || '';
-        const base = obj.base || `${obj.name || ''}${obj.ext ? (obj.ext.startsWith('.') ? obj.ext : '.' + obj.ext) : ''}`;
+      function formatExtNode(ext) {
+        return ext ? `${ext[0] === '.' ? '' : '.'}${ext}` : '';
+      }
+      function formatPathNode(sep, obj) {
+        if (obj === null || typeof obj !== 'object') {
+          throw Object.assign(new TypeError('The "pathObject" argument must be of type object'), { code: 'ERR_INVALID_ARG_TYPE' });
+        }
+        const dir = obj.dir || obj.root;
+        const base = obj.base || `${obj.name || ''}${formatExtNode(obj.ext)}`;
         if (!dir) return base;
-        return dir === obj.root ? dir + base : `${dir}\\${base}`;
+        return dir === obj.root ? `${dir}${base}` : `${dir}${sep}${base}`;
+      }
+      posixPath.format = function format(obj) {
+        return formatPathNode('/', obj);
+      };
+      win32Path.format = function format(obj) {
+        return formatPathNode('\\', obj);
+      };
+      win32Path.relative = function relative(from, to) {
+        checkStrPath(from);
+        checkStrPath(to);
+        if (from === to) return '';
+        const fromOrig = win32Path.resolve(from);
+        const toOrig = win32Path.resolve(to);
+        if (fromOrig === toOrig) return '';
+        const splitWinRoot = (p) => {
+          if (p.length >= 2 && p[0] === '\\' && p[1] === '\\') {
+            let s1 = p.indexOf('\\', 2);
+            if (s1 === -1) return { root: p, tail: '' };
+            let s2 = p.indexOf('\\', s1 + 1);
+            if (s2 === -1) return { root: p, tail: '' };
+            return { root: p.slice(0, s2 + 1), tail: p.slice(s2 + 1) };
+          }
+          if (p.length >= 2 && /[A-Za-z]/.test(p[0]) && p[1] === ':') {
+            const hasSlash = p.length >= 3 && p[2] === '\\';
+            const rootEnd = hasSlash ? 3 : 2;
+            return { root: p.slice(0, rootEnd), tail: p.slice(rootEnd) };
+          }
+          if (p.length >= 1 && p[0] === '\\') return { root: '\\', tail: p.slice(1) };
+          return { root: '', tail: p };
+        };
+        const fParts = splitWinRoot(fromOrig);
+        const tParts = splitWinRoot(toOrig);
+        // Full Unicode case-insensitive root comparison (drive letter or UNC \\server\share)
+        if (fParts.root.toLowerCase() !== tParts.root.toLowerCase()) return toOrig;
+        const fSegs = fParts.tail ? fParts.tail.split('\\').filter(Boolean) : [];
+        const tSegs = tParts.tail ? tParts.tail.split('\\').filter(Boolean) : [];
+        // Compare segment-by-segment with full Unicode .toLowerCase() so lowercase length
+        // expansions (e.g. Turkish U+0130 -> i+U+0307) never misalign boundaries, and
+        // original destination spelling in tSegs is preserved verbatim.
+        let common = 0;
+        const limit = Math.min(fSegs.length, tSegs.length);
+        while (common < limit && fSegs[common].toLowerCase() === tSegs[common].toLowerCase()) {
+          common++;
+        }
+        const out = [];
+        for (let i = common; i < fSegs.length; i++) out.push('..');
+        for (let i = common; i < tSegs.length; i++) out.push(tSegs[i]);
+        return out.join('\\');
       };
       win32Path.toNamespacedPath = function toNamespacedPath(p) {
         if (typeof p !== 'string' || p.length === 0) return p;

@@ -349,6 +349,9 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_tool_dir_open", dirOpen);
         callback.registerCallback(self.ctx, global, "__home_tool_dir_read", dirRead);
         callback.registerCallback(self.ctx, global, "__home_tool_dir_close", dirClose);
+        callback.registerCallback(self.ctx, global, "__home_tool_fs_readdir_raw", readdirRaw);
+        callback.registerCallback(self.ctx, global, "__home_tool_fs_fd_count", fsFdCount);
+        callback.registerCallback(self.ctx, global, "__home_tool_fs_fd_valid", fsFdValid);
         callback.registerCallback(self.ctx, global, "__home_tool_watch_open", watchOpen);
         callback.registerCallback(self.ctx, global, "__home_tool_watch_poll", watchPoll);
         callback.registerCallback(self.ctx, global, "__home_tool_watch_close", watchClose);
@@ -1010,6 +1013,217 @@ fn dirClose(
     const num = api.JSValueToNumber(c, args[0], exception);
     if (!std.math.isFinite(num) or num < 1 or num > std.math.maxInt(u32)) return api.JSValueMakeBoolean(c, false);
     return api.JSValueMakeBoolean(c, host.owned_dirs.close(@intFromFloat(num)));
+}
+
+fn appendHex(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, bytes: []const u8) !void {
+    const digits = "0123456789abcdef";
+    try buf.ensureUnusedCapacity(allocator, bytes.len * 2);
+    for (bytes) |b| {
+        buf.appendAssumeCapacity(digits[b >> 4]);
+        buf.appendAssumeCapacity(digits[b & 0x0f]);
+    }
+}
+
+fn kindCodeFromDirent(dtype: u8, full_path_z: ?[:0]const u8) u8 {
+    return switch (dtype) {
+        std.c.DT.REG => 'f',
+        std.c.DT.DIR => 'd',
+        std.c.DT.LNK => 'l',
+        std.c.DT.BLK => 'b',
+        std.c.DT.CHR => 'c',
+        std.c.DT.FIFO => 'p',
+        std.c.DT.SOCK => 's',
+        else => blk: {
+            if (full_path_z) |pz| {
+                var st: std.c.Stat = undefined;
+                if (std.c.fstatat(std.c.AT.FDCWD, pz.ptr, &st, std.c.AT.SYMLINK_NOFOLLOW) == 0) {
+                    const fmt = st.mode & std.c.S.IFMT;
+                    if (fmt == std.c.S.IFREG) break :blk 'f';
+                    if (fmt == std.c.S.IFDIR) break :blk 'd';
+                    if (fmt == std.c.S.IFLNK) break :blk 'l';
+                    if (fmt == std.c.S.IFBLK) break :blk 'b';
+                    if (fmt == std.c.S.IFCHR) break :blk 'c';
+                    if (fmt == std.c.S.IFIFO) break :blk 'p';
+                    if (fmt == std.c.S.IFSOCK) break :blk 's';
+                }
+            }
+            break :blk 'u';
+        },
+    };
+}
+
+/// Native POSIX raw-byte readdir (supports recursive traversal with at most 1
+/// open DIR* descriptor at a time — closes parent DIR* before descending — and
+/// preserves raw POSIX filename bytes for encoding: 'buffer' / latin1 / hex).
+fn readdirRaw(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const object = api.JSObjectMake(c, null, null) orelse return api.JSValueMakeNull(c);
+    api.JSValueProtect(c, @ptrCast(object));
+    defer api.JSValueUnprotect(c, @ptrCast(object));
+    const host = active orelse return failure(c, object, error.Unsupported);
+    if (host.ctx != c or count < 3 or args[0] == null) return failure(c, object, error.Unsupported);
+
+    const allocator = std.heap.smp_allocator;
+    const root_path = string(c, args[0], allocator) orelse return failure(c, object, error.OutOfMemory);
+    defer allocator.free(root_path);
+    if (std.mem.indexOfScalar(u8, root_path, 0) != null) return failure(c, object, error.Unsupported);
+    const with_types = api.JSValueToBoolean(c, args[1]);
+    const recursive = api.JSValueToBoolean(c, args[2]);
+
+    // Output format: one record per line: "<kind_char><parent_rel_hex>\t<name_hex>\n"
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    var queue: std.ArrayList([]u8) = .empty;
+    defer {
+        for (queue.items) |item| allocator.free(item);
+        queue.deinit(allocator);
+    }
+    const initial = allocator.dupe(u8, "") catch return failure(c, object, error.OutOfMemory);
+    queue.append(allocator, initial) catch {
+        allocator.free(initial);
+        return failure(c, object, error.OutOfMemory);
+    };
+
+    var total_entries: usize = 0;
+    var q_idx: usize = 0;
+    while (q_idx < queue.items.len) : (q_idx += 1) {
+        const rel = queue.items[q_idx];
+        const dir_path_z = if (rel.len == 0)
+            allocator.dupeSentinel(u8, root_path, 0) catch return failure(c, object, error.OutOfMemory)
+        else blk: {
+            const need_sep = root_path.len > 0 and root_path[root_path.len - 1] != '/';
+            const joined = allocator.allocSentinel(u8, root_path.len + (if (need_sep) @as(usize, 1) else 0) + rel.len, 0) catch
+                return failure(c, object, error.OutOfMemory);
+            @memcpy(joined[0..root_path.len], root_path);
+            var pos = root_path.len;
+            if (need_sep) {
+                joined[pos] = '/';
+                pos += 1;
+            }
+            @memcpy(joined[pos .. pos + rel.len], rel);
+            break :blk joined;
+        };
+        defer allocator.free(dir_path_z);
+
+        const dir = std.c.opendir(dir_path_z.ptr) orelse {
+            const err_e: std.posix.E = @enumFromInt(std.c._errno().*);
+            if (q_idx == 0) return nativeFailure(c, object, err_e, "scandir");
+            // In recursive mode, skip unreadable or vanished subdirectories rather than leaking FDs
+            if (err_e == .NOENT or err_e == .NOTDIR) continue;
+            return nativeFailure(c, object, err_e, "scandir");
+        };
+
+        var subdirs: std.ArrayList([]u8) = .empty;
+        defer {
+            for (subdirs.items) |sd| allocator.free(sd);
+            subdirs.deinit(allocator);
+        }
+
+        {
+            defer _ = std.c.closedir(dir);
+            while (true) {
+                std.c._errno().* = 0;
+                const ent = std.c.readdir(dir) orelse {
+                    const errno_val = std.c._errno().*;
+                    if (errno_val != 0) return nativeFailure(c, object, @enumFromInt(errno_val), "readdir");
+                    break;
+                };
+                const name_slice = std.mem.sliceTo(&ent.name, 0);
+                if (std.mem.eql(u8, name_slice, ".") or std.mem.eql(u8, name_slice, "..")) continue;
+                total_entries += 1;
+                if (total_entries > 250_000) return failure(c, object, error.StreamTooLong);
+
+                var kind_ch: u8 = 'u';
+                if (with_types or recursive) {
+                    if (ent.type == std.c.DT.UNKNOWN) {
+                        const need_sep = dir_path_z.len > 0 and dir_path_z[dir_path_z.len - 1] != '/';
+                        const full_z = allocator.allocSentinel(u8, dir_path_z.len + (if (need_sep) @as(usize, 1) else 0) + name_slice.len, 0) catch
+                            return failure(c, object, error.OutOfMemory);
+                        defer allocator.free(full_z);
+                        @memcpy(full_z[0..dir_path_z.len], dir_path_z);
+                        var pos = dir_path_z.len;
+                        if (need_sep) {
+                            full_z[pos] = '/';
+                            pos += 1;
+                        }
+                        @memcpy(full_z[pos .. pos + name_slice.len], name_slice);
+                        kind_ch = kindCodeFromDirent(ent.type, full_z);
+                    } else {
+                        kind_ch = kindCodeFromDirent(ent.type, null);
+                    }
+                }
+
+                out.append(allocator, kind_ch) catch return failure(c, object, error.OutOfMemory);
+                appendHex(&out, allocator, rel) catch return failure(c, object, error.OutOfMemory);
+                out.append(allocator, '\t') catch return failure(c, object, error.OutOfMemory);
+                appendHex(&out, allocator, name_slice) catch return failure(c, object, error.OutOfMemory);
+                out.append(allocator, '\n') catch return failure(c, object, error.OutOfMemory);
+
+                if (recursive and kind_ch == 'd') {
+                    const next_rel = if (rel.len == 0)
+                        allocator.dupe(u8, name_slice) catch return failure(c, object, error.OutOfMemory)
+                    else blk: {
+                        const buf = allocator.alloc(u8, rel.len + 1 + name_slice.len) catch return failure(c, object, error.OutOfMemory);
+                        @memcpy(buf[0..rel.len], rel);
+                        buf[rel.len] = '/';
+                        @memcpy(buf[rel.len + 1 ..], name_slice);
+                        break :blk buf;
+                    };
+                    subdirs.append(allocator, next_rel) catch {
+                        allocator.free(next_rel);
+                        return failure(c, object, error.OutOfMemory);
+                    };
+                }
+            }
+        }
+        // DIR* is now closed! Append discovered subdirs to worklist.
+        for (subdirs.items) |sd| {
+            queue.append(allocator, sd) catch return failure(c, object, error.OutOfMemory);
+        }
+        subdirs.items.len = 0;
+    }
+
+    const packed_str = text(c, out.items) orelse return failure(c, object, error.OutOfMemory);
+    set(c, object, "packed", packed_str);
+    return @ptrCast(object);
+}
+
+fn fsFdCount(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    _: usize,
+    _: [*c]const ?*types.JSValue,
+    _: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    const host = active orelse return api.JSValueMakeNumber(c, 0);
+    if (host.ctx != c) return api.JSValueMakeNumber(c, 0);
+    return api.JSValueMakeNumber(c, @floatFromInt(host.owned.entries.count() + host.owned_dirs.entries.count()));
+}
+
+fn fsFdValid(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 1 or !api.JSValueIsNumber(c, args[0])) return api.JSValueMakeBoolean(c, false);
+    const num = api.JSValueToNumber(c, args[0], exception);
+    if (!std.math.isFinite(num) or num < 0 or num > std.math.maxInt(c_int)) return api.JSValueMakeBoolean(c, false);
+    const fd: c_int = @intFromFloat(num);
+    return api.JSValueMakeBoolean(c, std.c.fcntl(fd, std.c.F.GETFD) >= 0);
 }
 
 fn watchOpen(

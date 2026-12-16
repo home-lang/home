@@ -7,6 +7,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   const native = globalThis.__home_tool_sockets;
   if (!native) return;
   delete globalThis.__home_tool_sockets;
+  globalThis.__home_tool_ipc_sockets = native;
 
   const { EventEmitter } = builtins.events;
   const { Duplex } = builtins.stream;

@@ -22,6 +22,19 @@ extern "c" fn inet_ntop(af: c_int, src: *const anyopaque, dst: [*]u8, size: c.so
 extern "c" fn getpeername(fd: c_int, addr: *anyopaque, len: *c.socklen_t) c_int;
 extern "c" fn getsockopt(fd: c_int, level: c_int, optname: c_int, optval: *anyopaque, optlen: *c.socklen_t) c_int;
 extern "c" fn shutdown(fd: c_int, how: c_int) c_int;
+extern "c" fn socketpair(domain: c_int, sock_type: c_int, protocol: c_int, sv: *[2]c_int) c_int;
+extern "c" fn dup(oldfd: c_int) c_int;
+
+const SCM_RIGHTS: c_int = 1;
+const CmsgHdr = extern struct {
+    len: if (builtin.os.tag == .macos) c.socklen_t else usize,
+    level: c_int,
+    type: c_int,
+};
+inline fn cmsgAlign(n: usize) usize {
+    const a: usize = if (builtin.os.tag == .macos) @sizeOf(u32) else @sizeOf(usize);
+    return (n + a - 1) & ~(a - 1);
+}
 
 const PollFd = extern struct { fd: c_int, events: c_short, revents: c_short };
 extern "c" fn poll(fds: [*]PollFd, nfds: c_uint, timeout: c_int) c_int;
@@ -1149,6 +1162,170 @@ fn udpRecvFrom(
     return @ptrCast(api.JSObjectMakeArray(cx, items.len, &items, null) orelse return api.JSValueMakeNull(cx));
 }
 
+fn setPropNum(ctx: *JSContextRef, obj: *JSObject, name: [:0]const u8, val: f64) void {
+    const k = api.JSStringCreateWithUTF8CString(name.ptr) orelse return;
+    defer api.JSStringRelease(k);
+    api.JSObjectSetProperty(ctx, obj, k, api.JSValueMakeNumber(ctx, val), 0, null);
+}
+
+fn makeErrObj(ctx: *JSContextRef, err_num: c_int) ?*JSValue {
+    const obj = api.JSObjectMake(ctx, null, null) orelse return api.JSValueMakeNull(ctx);
+    const e: c.E = @enumFromInt(err_num);
+    var code_buf: [32]u8 = undefined;
+    const code = std.fmt.bufPrint(&code_buf, "E{s}", .{@tagName(e)}) catch "EIO";
+    const ek = api.JSStringCreateWithUTF8CString("error") orelse return @ptrCast(obj);
+    defer api.JSStringRelease(ek);
+    api.JSObjectSetProperty(ctx, obj, ek, makeJsString(ctx, code), 0, null);
+    setPropNum(ctx, obj, "errno", -@as(f64, @floatFromInt(err_num)));
+    return @ptrCast(obj);
+}
+
+fn unixSocketPair(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    var sv: [2]c_int = .{ -1, -1 };
+    if (socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &sv) != 0) {
+        return makeErrObj(cx, getErrno());
+    }
+    for (sv) |fd| {
+        _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        const fl = c.fcntl(fd, c.F.GETFL);
+        if (fl >= 0) _ = c.fcntl(fd, c.F.SETFL, fl | O_NONBLOCK_BIT);
+        if (comptime builtin.os.tag == .macos) {
+            var one: c_int = 1;
+            _ = c.setsockopt(fd, c.SOL.SOCKET, SO_NOSIGPIPE_OPT, &one, @sizeOf(c_int));
+        }
+    }
+    const obj = api.JSObjectMake(cx, null, null) orelse return null;
+    setPropNum(cx, obj, "fd0", @floatFromInt(sv[0]));
+    setPropNum(cx, obj, "fd1", @floatFromInt(sv[1]));
+    return @ptrCast(obj);
+}
+
+fn dupFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeNumber(cx, -1);
+    const old_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    if (old_fd < 0) return api.JSValueMakeNumber(cx, -1);
+    const new_fd = dup(old_fd);
+    if (new_fd < 0) return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(getErrno())));
+    _ = c.fcntl(new_fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    return api.JSValueMakeNumber(cx, @floatFromInt(new_fd));
+}
+
+fn sendFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, exception: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 3) return makeErrObj(cx, @intFromEnum(c.E.INVAL));
+    const ipc_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    const handle_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[2], null));
+    if (ipc_fd < 0 or handle_fd < 0) return makeErrObj(cx, @intFromEnum(c.E.BADF));
+    // Verify handle_fd is a valid open descriptor before sending
+    if (c.fcntl(handle_fd, c.F.GETFD) < 0) return makeErrObj(cx, @intFromEnum(c.E.BADF));
+
+    var fallback_byte = [1]u8{0x01};
+    var payload: []const u8 = &fallback_byte;
+    if (argv[1] != null and api.JSValueGetTypedArrayType(cx, argv[1], exception) == .kJSTypedArrayTypeUint8Array) {
+        const obj = api.JSValueToObject(cx, argv[1], exception) orelse return makeErrObj(cx, @intFromEnum(c.E.INVAL));
+        const len = api.JSObjectGetTypedArrayByteLength(cx, obj, exception);
+        if (len > 0) {
+            const off = api.JSObjectGetTypedArrayByteOffset(cx, obj, exception);
+            const ptr = api.JSObjectGetTypedArrayBytesPtr(cx, obj, exception) orelse return makeErrObj(cx, @intFromEnum(c.E.INVAL));
+            payload = @as([*]const u8, @ptrCast(ptr))[off .. off + len];
+        }
+    }
+
+    var iov = [1]std.posix.iovec_const{.{
+        .base = payload.ptr,
+        .len = payload.len,
+    }};
+    const hdr_len = cmsgAlign(@sizeOf(CmsgHdr));
+    const cmsg_len = hdr_len + @sizeOf(c_int);
+    const cmsg_space = hdr_len + cmsgAlign(@sizeOf(c_int));
+    var ctrl_buf: [64]u8 align(8) = @splat(0);
+    const chdr: *CmsgHdr = @ptrCast(@alignCast(&ctrl_buf[0]));
+    chdr.len = @intCast(cmsg_len);
+    chdr.level = c.SOL.SOCKET;
+    chdr.type = SCM_RIGHTS;
+    @memcpy(ctrl_buf[hdr_len .. hdr_len + @sizeOf(c_int)], std.mem.asBytes(&handle_fd));
+
+    var msg: c.msghdr_const = std.mem.zeroes(c.msghdr_const);
+    msg.iov = &iov;
+    msg.iovlen = 1;
+    msg.control = &ctrl_buf;
+    msg.controllen = @intCast(cmsg_space);
+
+    const n = c.sendmsg(ipc_fd, &msg, MSG_NOSIGNAL_FLAG);
+    if (n < 0) {
+        const err = getErrno();
+        if (isWouldBlock(err)) return api.JSValueMakeNumber(cx, 0);
+        return makeErrObj(cx, err);
+    }
+    return api.JSValueMakeNumber(cx, @floatFromInt(n));
+}
+
+fn recvFd(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, exception: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return makeErrObj(cx, @intFromEnum(c.E.INVAL));
+    const ipc_fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    if (ipc_fd < 0) return makeErrObj(cx, @intFromEnum(c.E.BADF));
+    const max_len: usize = if (argc >= 2 and api.JSValueIsNumber(cx, argv[1]))
+        @min(@as(usize, 262144), @max(@as(usize, 1), @as(usize, @intFromFloat(api.JSValueToNumber(cx, argv[1], null)))))
+    else
+        4096;
+
+    const allocator = std.heap.smp_allocator;
+    const data_buf = allocator.alloc(u8, max_len) catch return makeErrObj(cx, @intFromEnum(c.E.NOMEM));
+    defer allocator.free(data_buf);
+
+    var iov = [1]std.posix.iovec{.{
+        .base = data_buf.ptr,
+        .len = data_buf.len,
+    }};
+    var ctrl_buf: [128]u8 align(8) = @splat(0);
+    var msg: c.msghdr = std.mem.zeroes(c.msghdr);
+    msg.iov = &iov;
+    msg.iovlen = 1;
+    msg.control = &ctrl_buf;
+    msg.controllen = @intCast(ctrl_buf.len);
+
+    const n = c.recvmsg(ipc_fd, &msg, 0);
+    if (n < 0) {
+        const err = getErrno();
+        if (isWouldBlock(err)) return api.JSValueMakeNull(cx);
+        return makeErrObj(cx, err);
+    }
+
+    var received_fd: c_int = -1;
+    const ctrl_len: usize = @intCast(msg.controllen);
+    const hdr_len = cmsgAlign(@sizeOf(CmsgHdr));
+    if (ctrl_len >= hdr_len + @sizeOf(c_int)) {
+        const chdr: *const CmsgHdr = @ptrCast(@alignCast(&ctrl_buf[0]));
+        if (chdr.level == c.SOL.SOCKET and chdr.type == SCM_RIGHTS) {
+            var fd_val: c_int = -1;
+            @memcpy(std.mem.asBytes(&fd_val), ctrl_buf[hdr_len .. hdr_len + @sizeOf(c_int)]);
+            if (fd_val >= 0) {
+                _ = c.fcntl(fd_val, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+                const fl = c.fcntl(fd_val, c.F.GETFL);
+                if (fl >= 0) _ = c.fcntl(fd_val, c.F.SETFL, fl | O_NONBLOCK_BIT);
+                received_fd = fd_val;
+            }
+        }
+    }
+
+    const obj = api.JSObjectMake(cx, null, null) orelse return null;
+    const out_len: usize = @intCast(n);
+    const arr = api.JSObjectMakeTypedArray(cx, .kJSTypedArrayTypeUint8Array, out_len, exception) orelse return null;
+    if (out_len > 0) {
+        const ptr = api.JSObjectGetTypedArrayBytesPtr(cx, arr, exception) orelse return null;
+        @memcpy(@as([*]u8, @ptrCast(ptr))[0..out_len], data_buf[0..out_len]);
+    }
+    const dk = api.JSStringCreateWithUTF8CString("data") orelse return null;
+    defer api.JSStringRelease(dk);
+    api.JSObjectSetProperty(cx, obj, dk, @ptrCast(arr), 0, null);
+    setPropNum(cx, obj, "fd", @floatFromInt(received_fd));
+    setPropNum(cx, obj, "bytes", @floatFromInt(out_len));
+    return @ptrCast(obj);
+}
+
 fn setFn(ctx: *JSContextRef, obj: *JSObject, name: [:0]const u8, cb: api.JSObjectCallAsFunctionCallback) void {
     const js_name = api.JSStringCreateWithUTF8CString(name.ptr) orelse return;
     defer api.JSStringRelease(js_name);
@@ -1178,6 +1355,10 @@ pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     setFn(ctx, host_obj, "udpConnect", udpConnect);
     setFn(ctx, host_obj, "udpSendTo", udpSendTo);
     setFn(ctx, host_obj, "udpRecvFrom", udpRecvFrom);
+    setFn(ctx, host_obj, "unixSocketPair", unixSocketPair);
+    setFn(ctx, host_obj, "dupFd", dupFd);
+    setFn(ctx, host_obj, "sendFd", sendFd);
+    setFn(ctx, host_obj, "recvFd", recvFd);
 
     const key = api.JSStringCreateWithUTF8CString("__home_tool_sockets") orelse return;
     defer api.JSStringRelease(key);

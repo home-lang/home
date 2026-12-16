@@ -1421,6 +1421,8 @@
       let signal = null;
       let redirect = 'follow';
       let decompress = true;
+      let proxyUrl = null;
+      let maxDecompressedBytes = 0;
 
       if (input && typeof input === 'object' && typeof input.url === 'string') {
         url = input.url;
@@ -1449,11 +1451,106 @@
         if (init.signal) signal = init.signal;
         if (init.redirect) redirect = String(init.redirect).toLowerCase();
         if (init.decompress === false) decompress = false;
+        if (init.proxy) proxyUrl = typeof init.proxy === 'string' ? init.proxy : (init.proxy.url || null);
+        if (typeof init.maxDecompressedBytes === 'number' && init.maxDecompressedBytes > 0) {
+          maxDecompressedBytes = Math.trunc(init.maxDecompressedBytes);
+        }
       }
+
+      const startProxyFetch = () => {
+        const netMod = builtins['node:net'] || builtins.net;
+        if (!netMod || typeof netMod.connect !== 'function') {
+          reject(new TypeError('fetch proxy requires node:net'));
+          return;
+        }
+        const pu = new URL(proxyUrl);
+        const tu = new URL(url);
+        const pPort = Number(pu.port || (pu.protocol === 'https:' ? 443 : 80));
+        const pHost = pu.hostname;
+        const tPort = Number(tu.port || (tu.protocol === 'https:' ? 443 : 80));
+        const isConnect = tu.protocol === 'https:' || (init && init.proxyConnect === true);
+        const sock = netMod.connect({ host: pHost, port: pPort });
+        let settled = false;
+        const doneErr = (e) => {
+          if (settled) return;
+          settled = true;
+          try { sock.destroy(); } catch {}
+          reject(e);
+        };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', () => doneErr(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })), { once: true });
+        }
+        let phase = isConnect ? 'connect' : 'http';
+        let rawBuf = BufferCtor.alloc(0);
+        const writeHttpReq = (targetLine) => {
+          const pairs = headersToPairs(reqHeaders);
+          const hasHost = pairs.some(([k]) => k.toLowerCase() === 'host');
+          const hasConn = pairs.some(([k]) => k.toLowerCase() === 'connection');
+          const bodyBuf = reqBody ? BufferCtor.from(reqBody) : BufferCtor.alloc(0);
+          let head = `${method} ${targetLine} HTTP/1.1\r\n`;
+          if (!hasHost) head += `Host: ${tu.host}\r\n`;
+          if (!hasConn) head += `Connection: close\r\n`;
+          if (bodyBuf.length > 0 && !pairs.some(([k]) => k.toLowerCase() === 'content-length')) {
+            head += `Content-Length: ${bodyBuf.length}\r\n`;
+          }
+          for (const [k, v] of pairs) head += `${k}: ${v}\r\n`;
+          head += '\r\n';
+          sock.write(BufferCtor.from(head, 'utf8'));
+          if (bodyBuf.length > 0) sock.write(bodyBuf);
+        };
+        sock.on('connect', () => {
+          if (isConnect) {
+            const auth = pu.username ? `Proxy-Authorization: Basic ${BufferCtor.from(`${decodeURIComponent(pu.username)}:${decodeURIComponent(pu.password)}`).toString('base64')}\r\n` : '';
+            sock.write(`CONNECT ${tu.hostname}:${tPort} HTTP/1.1\r\nHost: ${tu.hostname}:${tPort}\r\n${auth}\r\n`);
+          } else {
+            writeHttpReq(tu.href);
+          }
+        });
+        sock.on('data', (chunk) => {
+          if (settled) return;
+          rawBuf = BufferCtor.concat([rawBuf, BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk)]);
+          if (phase === 'connect') {
+            const idx = rawBuf.indexOf('\r\n\r\n');
+            if (idx < 0) return;
+            const headStr = rawBuf.subarray(0, idx).toString('latin1');
+            const firstLine = headStr.split('\r\n')[0] || '';
+            const status = Number((firstLine.split(' ')[1]) || 0);
+            if (status < 200 || status >= 300) {
+              doneErr(new TypeError(`Proxy CONNECT failed with HTTP ${status}`));
+              return;
+            }
+            // Tunnel established — preserve any trailing bytes after CONNECT response!
+            rawBuf = rawBuf.subarray(idx + 4);
+            phase = 'http';
+            writeHttpReq((tu.pathname || '/') + (tu.search || ''));
+          }
+        });
+        sock.on('end', () => {
+          if (settled) return;
+          settled = true;
+          const idx = rawBuf.indexOf('\r\n\r\n');
+          if (idx < 0) { reject(new TypeError('Malformed proxied HTTP response')); return; }
+          const headStr = rawBuf.subarray(0, idx).toString('latin1');
+          const lines = headStr.split('\r\n');
+          const status = Number(((lines[0] || '').split(' ')[1]) || 200);
+          const hdrs = [];
+          for (let i = 1; i < lines.length; i++) {
+            const c = lines[i].indexOf(':');
+            if (c > 0) hdrs.push([lines[i].slice(0, c).trim(), lines[i].slice(c + 1).trim()]);
+          }
+          const body = rawBuf.subarray(idx + 4);
+          resolve(new HomeResponse(new Uint8Array(body), { status, headers: hdrs, url }));
+        });
+        sock.on('error', (err) => doneErr(new TypeError(`fetch proxy failed: ${err && err.message ? err.message : String(err)}`)));
+      };
 
       const startNativeFetch = () => {
         if (signal && signal.aborted) {
           reject(signal.reason || Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+          return;
+        }
+        if (proxyUrl) {
+          startProxyFetch();
           return;
         }
         const headersJson = JSON.stringify(headersToPairs(reqHeaders));
@@ -1475,7 +1572,10 @@
               }
             }
           : resolve;
-        const entry = { id, url, perfStartTime, fetchFrame, resolve: resolveWrapped, reject, signal, done: false };
+        const entry = {
+          id, url, method, reqHeaders, reqBody, decompress, maxDecompressedBytes,
+          perfStartTime, fetchFrame, resolve: resolveWrapped, reject, signal, done: false,
+        };
         if (signal && typeof signal.addEventListener === 'function') {
           signal.addEventListener('abort', () => {
             if (entry.done) return;
@@ -1541,11 +1641,25 @@
     const requestedPort = options.port !== undefined ? Number(options.port) : 3000;
     let fetchHandler = options.fetch;
     let errorHandler = typeof options.error === 'function' ? options.error : null;
+    const pendingReqs = new Map();
+    const finishPending = (reqId) => {
+      const rec = pendingReqs.get(reqId);
+      if (!rec) return false;
+      pendingReqs.delete(reqId);
+      rec.settled = true;
+      return true;
+    };
 
     const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes) {
       let parsedHeaders = [];
       try { parsedHeaders = JSON.parse(headersJson || '[]'); } catch {}
       const reqAbort = new globalThis.AbortController();
+      const pendingRec = { reqAbort, settled: false };
+      pendingReqs.set(reqId, pendingRec);
+      reqAbort.signal.addEventListener('abort', () => {
+        // Release abandoned promise ownership immediately on abort (#595)
+        finishPending(reqId);
+      }, { once: true });
       const req = new HomeRequest(url, {
         method,
         headers: parsedHeaders,
@@ -1554,6 +1668,7 @@
       });
 
       function sendResponse(resp) {
+        if (!finishPending(reqId)) return;
         if (!resp || typeof resp !== 'object') {
           httpFinish(reqId, 500, '[["content-type","text/plain"]]', encodeUtf8('Invalid Response'), null);
           return;
@@ -1637,6 +1752,7 @@
       }
 
       function handleFailure(err) {
+        if (!finishPending(reqId)) return;
         if (errorHandler) {
           try {
             Promise.resolve(errorHandler(err)).then(sendResponse, () => {
@@ -1673,7 +1789,18 @@
       hostname,
       url: typeof URL === 'function' ? new URL(`http://${displayHost}:${actualPort}/`) : `http://${displayHost}:${actualPort}/`,
       development: Boolean(options.development),
-      stop() { httpStop(); },
+      get pendingRequests() { return pendingReqs.size; },
+      abortPendingRequests() {
+        for (const [id, rec] of Array.from(pendingReqs.entries())) {
+          pendingReqs.delete(id);
+          rec.settled = true;
+          try { rec.reqAbort.abort(); } catch {}
+        }
+      },
+      stop() {
+        server.abortPendingRequests();
+        httpStop();
+      },
       reload(nextOpts) {
         if (nextOpts && typeof nextOpts.fetch === 'function') fetchHandler = nextOpts.fetch;
         if (nextOpts && typeof nextOpts.error === 'function') errorHandler = nextOpts.error;
@@ -1735,11 +1862,121 @@
       const prevFrame = ah && f.fetchFrame !== undefined ? ah.swapFrame(f.fetchFrame) : undefined;
       try {
         if (res.error) {
+          // Zig 0.17 std.http.Client rejects Content-Encoding: br as HttpHeadersInvalid;
+          // transparently fall back to raw HTTP/1.1 socket client with full br/gzip/deflate decoding (#529).
+          if (String(res.error).includes('HttpHeadersInvalid') && typeof f.url === 'string' && f.url.startsWith('http://')) {
+            const netMod = builtins['node:net'] || builtins.net;
+            if (netMod && typeof netMod.connect === 'function') {
+              const tu = new URL(f.url);
+              const sock = netMod.connect({ host: tu.hostname, port: Number(tu.port || 80) });
+              let rawBuf = BufferCtor.alloc(0);
+              let done = false;
+              const failRaw = (e) => { if (!done) { done = true; try { sock.destroy(); } catch {} f.reject(e); } };
+              sock.on('connect', () => {
+                const pairs = f.reqHeaders ? headersToPairs(f.reqHeaders) : [];
+                const bodyBuf = f.reqBody ? BufferCtor.from(f.reqBody) : BufferCtor.alloc(0);
+                let head = `${f.method || 'GET'} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\nHost: ${tu.host}\r\nConnection: close\r\n`;
+                if (bodyBuf.length > 0) head += `Content-Length: ${bodyBuf.length}\r\n`;
+                for (const [k, v] of pairs) head += `${k}: ${v}\r\n`;
+                head += '\r\n';
+                sock.write(BufferCtor.from(head, 'utf8'));
+                if (bodyBuf.length > 0) sock.write(bodyBuf);
+              });
+              sock.on('data', (chunk) => {
+                rawBuf = BufferCtor.concat([rawBuf, BufferCtor.isBuffer(chunk) ? chunk : BufferCtor.from(chunk)]);
+              });
+              sock.on('end', () => {
+                if (done) return;
+                done = true;
+                const idx = rawBuf.indexOf('\r\n\r\n');
+                if (idx < 0) { f.reject(new TypeError(res.error)); return; }
+                const lines = rawBuf.subarray(0, idx).toString('latin1').split('\r\n');
+                const status = Number(((lines[0] || '').split(' ')[1]) || 200);
+                let hdrs = [];
+                for (let hi = 1; hi < lines.length; hi++) {
+                  const col = lines[hi].indexOf(':');
+                  if (col > 0) hdrs.push([lines[hi].slice(0, col).trim(), lines[hi].slice(col + 1).trim()]);
+                }
+                let finalBody = rawBuf.subarray(idx + 4);
+                const te = hdrs.find(([k]) => k.toLowerCase() === 'transfer-encoding');
+                if (te && String(te[1]).toLowerCase().includes('chunked')) {
+                  const chunks = [];
+                  let p = 0;
+                  while (p < finalBody.length) {
+                    const nl = finalBody.indexOf('\r\n', p);
+                    if (nl < 0) break;
+                    const sz = parseInt(finalBody.subarray(p, nl).toString('ascii').trim(), 16);
+                    if (!Number.isFinite(sz) || sz <= 0) break;
+                    chunks.push(finalBody.subarray(nl + 2, nl + 2 + sz));
+                    p = nl + 2 + sz + 2;
+                  }
+                  finalBody = BufferCtor.concat(chunks);
+                }
+                if (f.decompress !== false && finalBody.length > 0) {
+                  const ce = hdrs.find(([k]) => k.toLowerCase() === 'content-encoding');
+                  const ceVal = ce ? String(ce[1]).trim().toLowerCase() : '';
+                  const zlibMod = builtins.zlib || builtins['node:zlib'];
+                  const decOpts = f.maxDecompressedBytes > 0 ? { maxOutputLength: f.maxDecompressedBytes } : undefined;
+                  try {
+                    if (ceVal === 'br' && zlibMod && typeof zlibMod.brotliDecompressSync === 'function') {
+                      finalBody = zlibMod.brotliDecompressSync(finalBody, decOpts);
+                    } else if (ceVal === 'gzip' && zlibMod && typeof zlibMod.gunzipSync === 'function') {
+                      finalBody = zlibMod.gunzipSync(finalBody, decOpts);
+                    } else if (ceVal === 'deflate' && zlibMod && typeof zlibMod.inflateSync === 'function') {
+                      finalBody = zlibMod.inflateSync(finalBody, decOpts);
+                    }
+                    if (ceVal === 'br' || ceVal === 'gzip' || ceVal === 'deflate') {
+                      hdrs = hdrs.filter(([k]) => k.toLowerCase() !== 'content-encoding' && k.toLowerCase() !== 'content-length');
+                    }
+                  } catch (decErr) {
+                    f.reject(decErr);
+                    return;
+                  }
+                }
+                if (f.maxDecompressedBytes > 0 && finalBody.length > f.maxDecompressedBytes) {
+                  const limErr = new RangeError(`Decompressed fetch response (${finalBody.length} bytes) exceeds maxDecompressedBytes (${f.maxDecompressedBytes})`);
+                  limErr.code = 'ERR_BUFFER_TOO_LARGE';
+                  f.reject(limErr);
+                  return;
+                }
+                f.resolve(new HomeResponse(new Uint8Array(finalBody), { status, headers: hdrs, url: f.url }));
+              });
+              sock.on('error', (err) => failRaw(new TypeError(`fetch failed: ${err && err.message ? err.message : String(err)}`)));
+              continue;
+            }
+          }
           f.reject(new TypeError(res.error));
         } else {
           let hdrs = [];
           try { hdrs = JSON.parse(res.headersJson || '[]'); } catch {}
-          const resp = new HomeResponse(res.body || null, {
+          let finalBody = res.body || null;
+          if (f.decompress !== false && finalBody && finalBody.byteLength > 0) {
+            const ceIdx = hdrs.findIndex(([k]) => String(k).toLowerCase() === 'content-encoding');
+            if (ceIdx >= 0) {
+              const ceVal = String(hdrs[ceIdx][1] || '').trim().toLowerCase();
+              const zlibMod = builtins.zlib || builtins['node:zlib'];
+              if (ceVal === 'br' && zlibMod && typeof zlibMod.brotliDecompressSync === 'function') {
+                const decOpts = f.maxDecompressedBytes > 0 ? { maxOutputLength: f.maxDecompressedBytes } : undefined;
+                try {
+                  finalBody = new Uint8Array(zlibMod.brotliDecompressSync(BufferCtor.from(finalBody), decOpts));
+                } catch (decErr) {
+                  f.reject(decErr);
+                  continue;
+                }
+                hdrs = hdrs.filter(([k]) => {
+                  const lk = String(k).toLowerCase();
+                  return lk !== 'content-encoding' && lk !== 'content-length';
+                });
+              }
+            }
+          }
+          if (f.maxDecompressedBytes > 0 && finalBody && finalBody.byteLength > f.maxDecompressedBytes) {
+            const limErr = new RangeError(`Decompressed fetch response (${finalBody.byteLength} bytes) exceeds maxDecompressedBytes (${f.maxDecompressedBytes})`);
+            limErr.code = 'ERR_BUFFER_TOO_LARGE';
+            f.reject(limErr);
+            continue;
+          }
+          const resp = new HomeResponse(finalBody, {
             status: res.status || 200,
             headers: hdrs,
             url: res.url || f.url || '',

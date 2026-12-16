@@ -34,7 +34,14 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
     if (options.stdio === 'inherit') return inherited(file, args, options);
     if (options.stdio !== undefined && options.stdio !== null && options.stdio !== 'pipe') unsupported('Home captured execFileSync requires pipe stdio');
     for (const key of Object.keys(options)) {
-      if (!['stdio', 'cwd', 'env', 'input', 'maxBuffer', 'encoding', 'windowsHide'].includes(key)) unsupported(`Unsupported Home captured execFileSync option: ${key}`);
+      if (!['stdio', 'cwd', 'env', 'input', 'maxBuffer', 'encoding', 'windowsHide', 'timeout'].includes(key)) unsupported(`Unsupported Home captured execFileSync option: ${key}`);
+    }
+    let timeoutMs = 0;
+    if (options.timeout !== undefined) {
+      if (typeof options.timeout !== 'number' || !Number.isFinite(options.timeout) || options.timeout < 0) {
+        invalid('The "options.timeout" property must be a non-negative number', 'ERR_OUT_OF_RANGE');
+      }
+      timeoutMs = Math.trunc(options.timeout);
     }
     if (options.windowsHide !== undefined && typeof options.windowsHide !== 'boolean') invalid('windowsHide must be a boolean');
     const cwd = options.cwd === undefined ? null : string(options.cwd, 'cwd');
@@ -62,7 +69,7 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
       if (!key || key.includes('=')) invalid('Invalid environment key', 'ERR_INVALID_ARG_VALUE');
       if (env[key] !== undefined) { keys.push(key); values.push(string(String(env[key]), 'Environment value')); }
     }
-    const result = native(encode({ op: 'exec_file', argv: [file, ...args], cwd, keys, values, max_buffer: maximum, mirror_stderr: options.stdio == null }), input);
+    const result = native(encode({ op: 'exec_file', argv: [file, ...args], cwd, keys, values, max_buffer: maximum, mirror_stderr: options.stdio == null, timeout_ms: timeoutMs }), input);
     if (!result) throw new Error('Native captured subprocess operation failed');
     const stdout = result.stdoutBytes && ArrayBuffer.isView(result.stdoutBytes) ? bytes(result.stdoutBytes) : null;
     const stderr = result.stderrBytes && ArrayBuffer.isView(result.stderrBytes) ? bytes(result.stderrBytes) : null;
@@ -128,7 +135,13 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
       if (!['stdio', 'cwd', 'env', 'input', 'maxBuffer', 'encoding', 'windowsHide', 'timeout', 'shell'].includes(key)) unsupported(`Unsupported Home spawnSync option: ${key}`);
     }
     if (options.shell !== undefined && options.shell !== false) unsupported('Home spawnSync currently requires literal argv without a shell');
-    if (options.timeout !== undefined && options.timeout !== 0) unsupported('Home spawnSync child timeouts are not implemented');
+    let timeoutMs = 0;
+    if (options.timeout !== undefined) {
+      if (typeof options.timeout !== 'number' || !Number.isFinite(options.timeout) || options.timeout < 0) {
+        invalid('The "options.timeout" property must be a non-negative number', 'ERR_OUT_OF_RANGE');
+      }
+      timeoutMs = Math.trunc(options.timeout);
+    }
     if (options.windowsHide !== undefined && typeof options.windowsHide !== 'boolean') invalid('windowsHide must be a boolean');
     let stdio = options.stdio;
     if (stdio == null) stdio = ['pipe', 'pipe', 'pipe'];
@@ -162,7 +175,7 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
       if (env[key] !== undefined) { keys.push(key); values.push(string(String(env[key]), 'Environment value')); }
     }
     const cwd = options.cwd == null ? null : string(options.cwd, 'cwd');
-    const captured = native(encode({op: 'spawn_sync', argv: [file, ...args], cwd, keys, values, stdio, max_buffer: maximum}), input);
+    const captured = native(encode({op: 'spawn_sync', argv: [file, ...args], cwd, keys, values, stdio, max_buffer: maximum, timeout_ms: timeoutMs}), input);
     if (!captured) throw new Error('Native synchronous subprocess operation failed');
     const decode = value => {
       if (!value || !ArrayBuffer.isView(value)) return null;

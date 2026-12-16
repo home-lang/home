@@ -843,19 +843,188 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, command, "run")) {
-        var path = iterator.next() orelse usage();
+    const is_implicit_filter = std.mem.eql(u8, command, "--filter") or
+        std.mem.eql(u8, command, "-F") or
+        std.mem.startsWith(u8, command, "--filter=") or
+        std.mem.eql(u8, command, "--workspaces");
+
+    if (is_implicit_filter or std.mem.eql(u8, command, "run")) {
+        var raw_run_args: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer raw_run_args.deinit(allocator);
+        if (is_implicit_filter) try raw_run_args.append(allocator, command);
+        while (iterator.next()) |a| try raw_run_args.append(allocator, a);
+
+        var has_workspace_filter = is_implicit_filter;
+        if (!has_workspace_filter) {
+            for (raw_run_args.items) |a| {
+                if (std.mem.eql(u8, a, "--")) break;
+                if (std.mem.eql(u8, a, "--filter") or std.mem.eql(u8, a, "-F") or
+                    std.mem.startsWith(u8, a, "--filter=") or std.mem.eql(u8, a, "--workspaces"))
+                {
+                    has_workspace_filter = true;
+                    break;
+                }
+                if (!std.mem.startsWith(u8, a, "-")) break;
+            }
+        }
+
+        if (has_workspace_filter) {
+            var wf_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer wf_argv.deinit(allocator);
+            try wf_argv.append(allocator, "home");
+            try wf_argv.append(allocator, "run");
+            for (raw_run_args.items) |a| try wf_argv.append(allocator, a);
+            const workspace_filter_driver_js =
+                \\(function() {
+                \\  const fs = require('node:fs');
+                \\  const path = require('node:path');
+                \\  const cp = require('node:child_process');
+                \\  const args = process.argv.slice(2);
+                \\  const filters = [];
+                \\  let allWorkspaces = false;
+                \\  let ifPresent = false;
+                \\  let rootCwd = process.cwd();
+                \\  let scriptName = null;
+                \\  const extraArgs = [];
+                \\  for (let i = 0; i < args.length; i++) {
+                \\    const a = args[i];
+                \\    if (scriptName !== null) { extraArgs.push(a); continue; }
+                \\    if (a === '--') {
+                \\      if (i + 1 < args.length) { scriptName = args[++i]; for (let j = i + 1; j < args.length; j++) extraArgs.push(args[j]); }
+                \\      break;
+                \\    }
+                \\    if (a === '--filter' || a === '-F') { if (i + 1 < args.length) filters.push(args[++i]); continue; }
+                \\    if (a.startsWith('--filter=')) { filters.push(a.slice(9)); continue; }
+                \\    if (a === '--workspaces') { allWorkspaces = true; continue; }
+                \\    if (a === '--if-present') { ifPresent = true; continue; }
+                \\    if (a === '--cwd' && i + 1 < args.length) { rootCwd = path.resolve(rootCwd, args[++i]); continue; }
+                \\    if (a.startsWith('--cwd=')) { rootCwd = path.resolve(rootCwd, a.slice(6)); continue; }
+                \\    if (a.startsWith('-')) continue;
+                \\    scriptName = a;
+                \\  }
+                \\  if (!scriptName) { console.error('error: missing script name for workspace --filter'); process.exitCode = 1; return; }
+                \\  const rootPkgPath = path.join(rootCwd, 'package.json');
+                \\  if (!fs.existsSync(rootPkgPath)) { console.error(`error: package.json not found at ${rootPkgPath}`); process.exitCode = 1; return; }
+                \\  let rootPkg;
+                \\  try { rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8')); }
+                \\  catch (e) { console.error(`error: failed to parse ${rootPkgPath}: ${e.message}`); process.exitCode = 1; return; }
+                \\  const wsRaw = Array.isArray(rootPkg.workspaces) ? rootPkg.workspaces : (rootPkg.workspaces && Array.isArray(rootPkg.workspaces.packages) ? rootPkg.workspaces.packages : []);
+                \\  const pkgDirs = new Set();
+                \\  const walkDirs = (baseDir, relBase) => {
+                \\    let entries;
+                \\    try { entries = fs.readdirSync(baseDir, { withFileTypes: true }); } catch { return; }
+                \\    for (const ent of entries) {
+                \\      if (!ent.isDirectory() || ent.name === 'node_modules' || ent.name === '.git') continue;
+                \\      const full = path.join(baseDir, ent.name);
+                \\      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+                \\      for (const pat of wsRaw) {
+                \\        const cleanPat = String(pat).replace(/^\.\//, '').replace(/\/+$/, '');
+                \\        if (cleanPat.startsWith('!')) continue;
+                \\        if (path.matchesGlob(rel, cleanPat)) pkgDirs.add(full);
+                \\      }
+                \\      if (rel.split('/').length < 4) walkDirs(full, rel);
+                \\    }
+                \\  };
+                \\  walkDirs(rootCwd, '');
+                \\  const packages = [];
+                \\  for (const dir of Array.from(pkgDirs).sort()) {
+                \\    const pj = path.join(dir, 'package.json');
+                \\    if (!fs.existsSync(pj)) continue;
+                \\    let data;
+                \\    try { data = JSON.parse(fs.readFileSync(pj, 'utf8')); }
+                \\    catch (e) { console.error(`warn: malformed workspace package.json at ${pj}: ${e.message}`); continue; }
+                \\    const relDir = path.relative(rootCwd, dir).replace(/\\/g, '/');
+                \\    const deps = Object.assign({}, data.dependencies || {}, data.devDependencies || {}, data.peerDependencies || {});
+                \\    packages.push({ name: data.name || relDir, dir, relDir, scripts: data.scripts || {}, deps: Object.keys(deps) });
+                \\  }
+                \\  const includes = filters.filter(f => !f.startsWith('!'));
+                \\  const excludes = filters.filter(f => f.startsWith('!')).map(f => f.slice(1));
+                \\  const matchesOne = (pkg, pat) => {
+                \\    if (pat === '*' || pat === '**') return true;
+                \\    if (pat.startsWith('./') || pat.includes('/')) {
+                \\      const norm = pat.replace(/^\.\//, '').replace(/\/+$/, '');
+                \\      if (pkg.relDir === norm || path.matchesGlob(pkg.relDir, norm)) return true;
+                \\    }
+                \\    return pkg.name === pat || path.matchesGlob(pkg.name, pat);
+                \\  };
+                \\  const selected = packages.filter((pkg) => {
+                \\    const incOk = allWorkspaces || includes.length === 0 || includes.some(p => matchesOne(pkg, p));
+                \\    const excHit = excludes.some(p => matchesOne(pkg, p));
+                \\    return incOk && !excHit;
+                \\  });
+                \\  // Topological ordering: workspace dependencies run before dependents (cycle-safe)
+                \\  const byName = new Map(selected.map(p => [p.name, p]));
+                \\  const ordered = [];
+                \\  const state = new Map();
+                \\  const visit = (pkg) => {
+                \\    const st = state.get(pkg.name) || 0;
+                \\    if (st === 2 || st === 1) return;
+                \\    state.set(pkg.name, 1);
+                \\    for (const d of pkg.deps.slice().sort()) {
+                \\      const target = byName.get(d);
+                \\      if (target) visit(target);
+                \\    }
+                \\    state.set(pkg.name, 2);
+                \\    ordered.push(pkg);
+                \\  };
+                \\  for (const pkg of selected) visit(pkg);
+                \\  const shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+                \\  const argSuffix = extraArgs.length > 0 ? ' ' + extraArgs.map(shQuote).join(' ') : '';
+                \\  const rootBin = path.join(rootCwd, 'node_modules', '.bin');
+                \\  for (const pkg of ordered) {
+                \\    if (!Object.prototype.hasOwnProperty.call(pkg.scripts, scriptName)) {
+                \\      if (ifPresent) continue;
+                \\      console.error(`error: script "${scriptName}" not found in workspace "${pkg.name}" (${pkg.relDir})`);
+                \\      process.exitCode = 1;
+                \\      return;
+                \\    }
+                \\    const env = Object.assign({}, process.env);
+                \\    env.PATH = `${path.join(pkg.dir, 'node_modules', '.bin')}:${rootBin}:${env.PATH || ''}`;
+                \\    const phases = [`pre${scriptName}`, scriptName, `post${scriptName}`];
+                \\    for (const ph of phases) {
+                \\      if (!Object.prototype.hasOwnProperty.call(pkg.scripts, ph)) continue;
+                \\      const cmd = pkg.scripts[ph] + (ph === scriptName ? argSuffix : '');
+                \\      const r = cp.spawnSync('/bin/sh', ['-c', cmd], { cwd: pkg.dir, env, stdio: 'inherit' });
+                \\      if (r.status !== 0) {
+                \\        process.exitCode = r.status === null ? 1 : r.status;
+                \\        return;
+                \\      }
+                \\    }
+                \\  }
+                \\})();
+            ;
+            const code = try runSource(allocator, workspace_filter_driver_js, "home:workspace-filter", wf_argv.items, false, false, conditions.items, true);
+            if (code != 0) std.process.exit(code);
+            return;
+        }
+
+        var arg_idx: usize = 0;
+        var path = if (arg_idx < raw_run_args.items.len) blk: {
+            const p = raw_run_args.items[arg_idx];
+            arg_idx += 1;
+            break :blk p;
+        } else usage();
         while (true) {
             if (parseCheckFlag(path, &check_cli)) {
-                path = iterator.next() orelse usage();
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
             } else if (std.mem.eql(u8, path, "--conditions")) {
-                try conditions.append(allocator, iterator.next() orelse usage());
-                path = iterator.next() orelse usage();
+                if (arg_idx >= raw_run_args.items.len) usage();
+                try conditions.append(allocator, raw_run_args.items[arg_idx]);
+                arg_idx += 1;
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
             } else if (std.mem.startsWith(u8, path, "--conditions=")) {
                 try conditions.append(allocator, path["--conditions=".len..]);
-                path = iterator.next() orelse usage();
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
             } else if (std.mem.eql(u8, path, "--")) {
-                path = iterator.next() orelse usage();
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
                 break;
             } else break;
         }
@@ -870,7 +1039,9 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         defer argv.deinit(allocator);
         try argv.append(allocator, "home");
         try argv.append(allocator, entry_path);
-        while (iterator.next()) |arg| try argv.append(allocator, arg);
+        while (arg_idx < raw_run_args.items.len) : (arg_idx += 1) {
+            try argv.append(allocator, raw_run_args.items[arg_idx]);
+        }
 
         const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, false);
         if (code != 0) std.process.exit(code);

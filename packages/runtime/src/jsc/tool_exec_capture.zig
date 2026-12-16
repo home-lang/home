@@ -71,7 +71,44 @@ pub const Stdio = enum { pipe, ignore, inherit };
 pub const Options = struct {
     stdio: [3]Stdio = .{ .pipe, .pipe, .pipe },
     search_path: bool = false,
+    timeout_ms: u64 = 0,
 };
+
+fn nowMonotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(@max(@as(i64, 0), ts.sec))) * 1_000_000_000 + @as(u64, @intCast(@max(@as(i64, 0), ts.nsec)));
+}
+
+const Watchdog = struct {
+    pid: std.posix.pid_t,
+    deadline_ns: u64,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    timed_out: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+fn runWatchdog(wd: *Watchdog) void {
+    while (!wd.done.load(.acquire)) {
+        if (nowMonotonicNs() >= wd.deadline_ns) {
+            wd.timed_out.store(true, .release);
+            stop(wd.pid);
+            return;
+        }
+        var req = std.c.timespec{ .sec = 0, .nsec = 5 * 1_000_000 };
+        _ = std.c.nanosleep(&req, null);
+    }
+}
+
+fn termFromWaitStatus(status: u32) std.process.Child.Term {
+    if (std.c.W.IFEXITED(status)) {
+        return .{ .exited = std.c.W.EXITSTATUS(status) };
+    } else if (std.c.W.IFSIGNALED(status)) {
+        return .{ .signal = std.c.W.TERMSIG(status) };
+    } else if (std.c.W.IFSTOPPED(status)) {
+        return .{ .stopped = std.c.W.STOPSIG(status) };
+    }
+    return .{ .unknown = status };
+}
 
 fn mode(value: Stdio) std.process.SpawnOptions.StdIo {
     return switch (value) {
@@ -139,7 +176,17 @@ pub fn runOptions(allocator: std.mem.Allocator, io: std.Io, argv: []const []cons
     var stderr: Stream = .{ .allocator = allocator, .file = child.stderr orelse undefined, .pid = pid, .limit = limit };
     defer stderr.bytes.deinit(allocator);
     var stdin: Input = .{ .file = child.stdin orelse undefined, .pid = pid, .bytes = input };
+    var wd: Watchdog = .{
+        .pid = pid,
+        .deadline_ns = if (options.timeout_ms > 0) nowMonotonicNs() +| (options.timeout_ms *| 1_000_000) else 0,
+    };
+    var wd_thread: ?std.Thread = null;
+    if (options.timeout_ms > 0) {
+        wd_thread = std.Thread.spawn(.{}, runWatchdog, .{&wd}) catch null;
+    }
     defer {
+        wd.done.store(true, .release);
+        if (wd_thread) |t| t.join();
         if (child.id != null) stop(pid);
         group.cancel(io);
         child.kill(io);
@@ -160,11 +207,54 @@ pub fn runOptions(allocator: std.mem.Allocator, io: std.Io, argv: []const []cons
         child.stdin = null;
     }
     try group.await(io);
-    const term = try child.wait(io);
+
+    // Enforce the same absolute deadline AFTER output pipes reach EOF (#723):
+    // a child that closes stdout/stderr early and keeps running must still be
+    // killed and reaped when its deadline expires.
+    var term: std.process.Child.Term = undefined;
+    if (options.timeout_ms > 0) {
+        while (true) {
+            var status: c_int = 0;
+            const wr = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+            if (wr == pid) {
+                term = termFromWaitStatus(@bitCast(status));
+                child.id = null;
+                break;
+            }
+            if (wr < 0) {
+                const e = std.posix.errno(wr);
+                if (e == .INTR) continue;
+                term = try child.wait(io);
+                break;
+            }
+            if (nowMonotonicNs() >= wd.deadline_ns) {
+                wd.timed_out.store(true, .release);
+                stop(pid);
+                term = try child.wait(io);
+                break;
+            }
+            var req = std.c.timespec{ .sec = 0, .nsec = 5 * 1_000_000 };
+            _ = std.c.nanosleep(&req, null);
+        }
+    } else {
+        term = try child.wait(io);
+    }
+    wd.done.store(true, .release);
+    if (wd_thread) |t| {
+        t.join();
+        wd_thread = null;
+    }
     const out = try stdout.bytes.toOwnedSlice(allocator);
     errdefer allocator.free(out);
     const err = try stderr.bytes.toOwnedSlice(allocator);
-    const failure: ?anyerror = if (stdout.err) |e| e else if (stderr.err) |e| e else stdin.err;
+    const failure: ?anyerror = if (wd.timed_out.load(.acquire))
+        error.Timeout
+    else if (stdout.err) |e|
+        e
+    else if (stderr.err) |e|
+        e
+    else
+        stdin.err;
     return .{ .pid = pid, .term = term, .stdout = out, .stderr = err, .io_error = failure };
 }
 
