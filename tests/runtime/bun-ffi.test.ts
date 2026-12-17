@@ -1,4 +1,8 @@
 import { describe, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { CFunction, CString, dlopen, FFIType, linkSymbols, ptr, read, suffix, toArrayBuffer } from 'bun:ffi'
 
 const LIBC_PATH = process.platform === 'darwin'
@@ -107,6 +111,49 @@ describe('bun:ffi native POSIX adapter', () => {
       }
       expect(missingErr).toBeInstanceOf(TypeError)
       expect(missingErr.code).toBe('ERR_INVALID_ARG_TYPE')
+    })
+
+    test('dlopen marshals >8 mixed-width stack arguments (i32, i16, bool, f64) accurately across C ABI', () => {
+      const ccCheck = spawnSync('/usr/bin/cc', ['--version'], { stdio: 'ignore' })
+      if (ccCheck.status !== 0) return
+
+      const dir = mkdtempSync(join(tmpdir(), 'home-ffi-abi-'))
+      try {
+        const cFile = join(dir, 'abi_mix.c')
+        const libFile = join(dir, `libabi_mix.${suffix}`)
+        writeFileSync(
+          cFile,
+          `double home_test_mixed_13(
+            int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7,
+            int s_i32, short s_i16, _Bool s_bool, int s_last, double f0
+          ) {
+            return (double)(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + s_i32 + s_i16 + (s_bool ? 100 : 0) + s_last) + f0;
+          }
+          `,
+        )
+        const build = spawnSync('/usr/bin/cc', ['-shared', '-fPIC', '-O2', cFile, '-o', libFile])
+        expect(build.status).toBe(0)
+
+        const lib = dlopen(libFile, {
+          home_test_mixed_13: {
+            args: [
+              FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32,
+              FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32,
+              FFIType.i32, FFIType.i16, FFIType.bool, FFIType.i32, FFIType.f64,
+            ],
+            returns: FFIType.f64,
+          },
+        })
+        try {
+          const sum = lib.symbols.home_test_mixed_13(1, 2, 3, 4, 5, 6, 7, 8, 1000, -25, true, 500, 0.5)
+          // 1+2+3+4+5+6+7+8 = 36; + 1000 - 25 + 100 + 500 + 0.5 = 1611.5
+          expect(sum).toBe(1611.5)
+        } finally {
+          lib.close()
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
     })
   }
 })

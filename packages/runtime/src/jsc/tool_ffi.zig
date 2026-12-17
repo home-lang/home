@@ -15,7 +15,8 @@ const types = @import("opaques.zig");
 const fs = @import("tool_fs.zig");
 
 const is_windows = builtin.os.tag == .windows;
-const is_apple_arm64 = builtin.os.tag.isDarwin() and builtin.cpu.arch == .aarch64;
+const is_aarch64 = builtin.cpu.arch == .aarch64;
+const is_darwin = builtin.os.tag.isDarwin();
 
 const PosixDl = struct {
     extern "c" fn dlopen(path: ?[*:0]const u8, mode: c_int) ?*anyopaque;
@@ -485,6 +486,139 @@ fn invokeGprToF32(fn_addr: usize, n: usize, a: [12]usize) f32 {
     };
 }
 
+fn ffiTypeByteWidth(code: u8) usize {
+    return switch (code) {
+        FFI_CHAR, FFI_I8, FFI_U8, FFI_BOOL => 1,
+        FFI_I16, FFI_U16 => 2,
+        FFI_I32, FFI_U32, FFI_F32 => 4,
+        else => 8,
+    };
+}
+
+const Aarch64CallPack = extern struct {
+    gpr: [8]u64 align(16) = @splat(0),
+    fpr: [8]u64 align(16) = @splat(0),
+    stack: [128]u8 align(16) = @splat(0),
+    fn_addr: u64 = 0,
+    ret_x0: u64 = 0,
+    ret_d0: u64 = 0,
+};
+
+comptime {
+    std.debug.assert(@offsetOf(Aarch64CallPack, "gpr") == 0);
+    std.debug.assert(@offsetOf(Aarch64CallPack, "fpr") == 64);
+    std.debug.assert(@offsetOf(Aarch64CallPack, "stack") == 128);
+    std.debug.assert(@offsetOf(Aarch64CallPack, "fn_addr") == 256);
+    std.debug.assert(@offsetOf(Aarch64CallPack, "ret_x0") == 264);
+    std.debug.assert(@offsetOf(Aarch64CallPack, "ret_d0") == 272);
+}
+
+fn invokeAarch64CAbi(pack: *Aarch64CallPack) void {
+    if (comptime !is_aarch64) unreachable;
+    asm volatile (
+        \\ sub sp, sp, #128
+        \\ ldp x9, x10, [%[p], #128]
+        \\ stp x9, x10, [sp, #0]
+        \\ ldp x9, x10, [%[p], #144]
+        \\ stp x9, x10, [sp, #16]
+        \\ ldp x9, x10, [%[p], #160]
+        \\ stp x9, x10, [sp, #32]
+        \\ ldp x9, x10, [%[p], #176]
+        \\ stp x9, x10, [sp, #48]
+        \\ ldp x9, x10, [%[p], #192]
+        \\ stp x9, x10, [sp, #64]
+        \\ ldp x9, x10, [%[p], #208]
+        \\ stp x9, x10, [sp, #80]
+        \\ ldp x9, x10, [%[p], #224]
+        \\ stp x9, x10, [sp, #96]
+        \\ ldp x9, x10, [%[p], #240]
+        \\ stp x9, x10, [sp, #112]
+        \\ ldp d0, d1, [%[p], #64]
+        \\ ldp d2, d3, [%[p], #80]
+        \\ ldp d4, d5, [%[p], #96]
+        \\ ldp d6, d7, [%[p], #112]
+        \\ ldr x16, [%[p], #256]
+        \\ mov x19, %[p]
+        \\ ldp x0, x1, [x19, #0]
+        \\ ldp x2, x3, [x19, #16]
+        \\ ldp x4, x5, [x19, #32]
+        \\ ldp x6, x7, [x19, #48]
+        \\ blr x16
+        \\ str x0, [x19, #264]
+        \\ str d0, [x19, #272]
+        \\ add sp, sp, #128
+        :
+        : [p] "r" (pack),
+        : .{
+            .x0 = true,
+            .x1 = true,
+            .x2 = true,
+            .x3 = true,
+            .x4 = true,
+            .x5 = true,
+            .x6 = true,
+            .x7 = true,
+            .x8 = true,
+            .x9 = true,
+            .x10 = true,
+            .x11 = true,
+            .x12 = true,
+            .x13 = true,
+            .x14 = true,
+            .x15 = true,
+            .x16 = true,
+            .x17 = true,
+            .x19 = true,
+            .x30 = true,
+            .v0 = true,
+            .v1 = true,
+            .v2 = true,
+            .v3 = true,
+            .v4 = true,
+            .v5 = true,
+            .v6 = true,
+            .v7 = true,
+            .v16 = true,
+            .v17 = true,
+            .v18 = true,
+            .v19 = true,
+            .v20 = true,
+            .v21 = true,
+            .v22 = true,
+            .v23 = true,
+            .v24 = true,
+            .v25 = true,
+            .v26 = true,
+            .v27 = true,
+            .v28 = true,
+            .v29 = true,
+            .v30 = true,
+            .v31 = true,
+            .nzcv = true,
+            .memory = true,
+        }
+    );
+}
+
+fn writeStackArg(stack: *[128]u8, stack_off: *usize, bits: u64, width: usize) !void {
+    const align_to: usize = if (comptime is_darwin) width else 8;
+    const slot_size: usize = if (comptime is_darwin) width else 8;
+    const aligned = std.mem.alignForward(usize, stack_off.*, align_to);
+    if (aligned + slot_size > stack.len) return error.StackOverflow;
+    if (comptime is_darwin) {
+        switch (width) {
+            1 => stack[aligned] = @truncate(bits),
+            2 => std.mem.writeInt(u16, stack[aligned..][0..2], @truncate(bits), .little),
+            4 => std.mem.writeInt(u32, stack[aligned..][0..4], @truncate(bits), .little),
+            8 => std.mem.writeInt(u64, stack[aligned..][0..8], bits, .little),
+            else => unreachable,
+        }
+    } else {
+        std.mem.writeInt(u64, stack[aligned..][0..8], bits, .little);
+    }
+    stack_off.* = aligned + slot_size;
+}
+
 fn marshalGprReturn(ctx: *types.JSContextRef, ret_type: u8, raw: usize) ?*types.JSValue {
     const obj = makeResultObj(ctx) orelse return null;
     var dec_buf: [32]u8 = undefined;
@@ -596,9 +730,10 @@ fn callNative(
     const argc_f = api.JSValueToNumber(c, len_val, exception);
     if (!std.math.isFinite(argc_f) or argc_f < 0) return errResult(c, "Invalid arg count");
     const argc: usize = @intFromFloat(argc_f);
-    if (argc > 12) return unsupportedResult(c, "Home bun:ffi currently supports up to 12 parameters");
+    const max_params: usize = if (comptime is_aarch64) 16 else 12;
+    if (argc > max_params) return unsupportedResult(c, "Home bun:ffi parameter count exceeds trampoline limit");
 
-    var arg_codes: [12]u8 = undefined;
+    var arg_codes: [16]u8 = undefined;
     var has_float_arg = false;
     var i: usize = 0;
     while (i < argc) : (i += 1) {
@@ -609,14 +744,77 @@ fn callNative(
             has_float_arg = true;
         } else if (!isSupportedGprType(code)) {
             return unsupportedResult(c, "Unsupported bun:ffi parameter type");
-        } else if (is_apple_arm64 and i >= 8 and !is64BitSlotType(code)) {
-            return unsupportedResult(c, "Home bun:ffi on Apple ARM64 requires 64-bit types for stack arguments beyond 8 registers");
         }
     }
 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+
+    if (comptime is_aarch64) {
+        if (ret_type != FFI_VOID and ret_type != FFI_F64 and ret_type != FFI_F32 and !isSupportedGprType(ret_type)) {
+            return unsupportedResult(c, "Unsupported bun:ffi return type");
+        }
+        var pack = Aarch64CallPack{ .fn_addr = fn_addr };
+        var ngrn: usize = 0;
+        var nsrn: usize = 0;
+        var nsaa: usize = 0;
+        i = 0;
+        while (i < argc) : (i += 1) {
+            const code = arg_codes[i];
+            const av = api.JSObjectGetPropertyAtIndex(c, vals_obj, @intCast(i), exception);
+            if (code == FFI_F64) {
+                const fv = api.JSValueToNumber(c, av, exception);
+                const bits: u64 = @bitCast(fv);
+                if (nsrn < 8) {
+                    pack.fpr[nsrn] = bits;
+                    nsrn += 1;
+                } else {
+                    writeStackArg(&pack.stack, &nsaa, bits, 8) catch return unsupportedResult(c, "FFI stack frame exceeded 128 bytes");
+                }
+            } else if (code == FFI_F32) {
+                const fv: f32 = @floatCast(api.JSValueToNumber(c, av, exception));
+                const bits: u64 = @as(u32, @bitCast(fv));
+                if (nsrn < 8) {
+                    pack.fpr[nsrn] = bits;
+                    nsrn += 1;
+                } else {
+                    writeStackArg(&pack.stack, &nsaa, bits, 4) catch return unsupportedResult(c, "FFI stack frame exceeded 128 bytes");
+                }
+            } else {
+                const raw_val = marshalGprArg(c, av, code, arena, exception) catch |err| {
+                    return errResult(c, @errorName(err));
+                };
+                const bits: u64 = raw_val;
+                if (ngrn < 8) {
+                    pack.gpr[ngrn] = bits;
+                    ngrn += 1;
+                } else {
+                    writeStackArg(&pack.stack, &nsaa, bits, ffiTypeByteWidth(code)) catch return unsupportedResult(c, "FFI stack frame exceeded 128 bytes");
+                }
+            }
+        }
+        invokeAarch64CAbi(&pack);
+        if (ret_type == FFI_VOID) {
+            const obj = makeResultObj(c) orelse return null;
+            fs.set(c, obj, "value", api.JSValueMakeUndefined(c));
+            return @ptrCast(obj);
+        }
+        if (ret_type == FFI_F64) {
+            const r: f64 = @bitCast(pack.ret_d0);
+            const obj = makeResultObj(c) orelse return null;
+            fs.set(c, obj, "value", api.JSValueMakeNumber(c, r));
+            return @ptrCast(obj);
+        }
+        if (ret_type == FFI_F32) {
+            const low32: u32 = @truncate(pack.ret_d0);
+            const r: f32 = @bitCast(low32);
+            const obj = makeResultObj(c) orelse return null;
+            fs.set(c, obj, "value", api.JSValueMakeNumber(c, @floatCast(r)));
+            return @ptrCast(obj);
+        }
+        return marshalGprReturn(c, ret_type, @intCast(pack.ret_x0));
+    }
 
     // Exact typed trampolines for common floating-point signatures
     if (has_float_arg) {
