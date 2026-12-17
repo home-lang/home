@@ -1303,7 +1303,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\      const filt = stats.filtered ? `, ${stats.filtered} filtered` : '';
             \\      console.log(`PASS ${process.argv[1]} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo${filt})`);
             \\    }
-            \\    if (typeof quiesceTestLoop === 'function') quiesceTestLoop();
+            \\    const totalCases = (stats.pass || 0) + (stats.fail || 0) + (stats.skip || 0) + (stats.todo || 0);
+            \\    if (totalCases > 0 && typeof quiesceTestLoop === 'function') quiesceTestLoop();
             \\  }, err => {
             \\    settled = true;
             \\    hasFailure = true;
