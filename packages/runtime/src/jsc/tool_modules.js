@@ -138,57 +138,8 @@
     return error;
   }
   const mockedRecords = Object.create(null);
-  const ORIG_FN_SYM = Symbol('home.mock.origFn');
-  const liveExportWrappers = new WeakMap();
   function isCompatMode() {
     return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
-  }
-  function wrapLiveExports(exportsObj) {
-    if (!isCompatMode() || exportsObj === null || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')) {
-      return exportsObj;
-    }
-    const existing = liveExportWrappers.get(exportsObj);
-    if (existing) return existing;
-    const fnProxies = new Map();
-    function getLiveFn(prop, currentFn) {
-      let entry = fnProxies.get(prop);
-      if (entry && entry.seed === currentFn) return entry.proxy;
-      if (currentFn && currentFn[ORIG_FN_SYM]) return currentFn;
-      const proxy = new Proxy(currentFn, {
-        apply(target, thisArg, argArray) {
-          const live = exportsObj[prop];
-          return Reflect.apply(typeof live === 'function' ? live : target, thisArg, argArray);
-        },
-        construct(target, argArray, newTarget) {
-          const live = exportsObj[prop];
-          const active = typeof live === 'function' ? live : target;
-          return Reflect.construct(active, argArray, newTarget === proxy ? active : newTarget);
-        },
-        get(target, k) {
-          if (k === ORIG_FN_SYM) return target;
-          const live = exportsObj[prop];
-          const active = typeof live === 'function' ? live : target;
-          return Reflect.get(active, k, active);
-        },
-      });
-      fnProxies.set(prop, { seed: currentFn, proxy });
-      return proxy;
-    }
-    const wrapper = new Proxy(exportsObj, {
-      get(target, prop) {
-        const desc = Object.getOwnPropertyDescriptor(target, prop);
-        if (desc && !desc.configurable && !desc.writable && desc.value !== undefined) {
-          return desc.value;
-        }
-        const val = Reflect.get(target, prop, target);
-        if (typeof val === 'function' && typeof prop === 'string' && prop !== 'then') {
-          return getLiveFn(prop, val);
-        }
-        return val;
-      },
-    });
-    liveExportWrappers.set(exportsObj, wrapper);
-    return wrapper;
   }
   function link(specifier, parentPath, importMode) {
     if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
@@ -275,12 +226,12 @@
       });
       if (!edge) throw moduleError('ERR_HOME_MODULE_LINK', `Unlinked static import ${request}`);
       const dependency = edge.record;
-      if (dependency.builtin) return wrapLiveExports(dependency.exports);
+      if (dependency.builtin) return dependency.exports;
       if (dependency.state === 'failed') throw dependency.error;
       if (dependency.asynchronous && dependency.state !== 'evaluated') throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
       const mod = dependency.module || Module._cache[dependency.payload.path];
       if (!mod) throw moduleError('ERR_HOME_MODULE_LINK', `Dependency module not initialized: ${request}`);
-      return wrapLiveExports(mod.exports);
+      return mod.exports;
     }
     function dynamicImport(specifier, options) {
       let request;
@@ -533,7 +484,7 @@
     const keys = Object.keys(src);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      const rawVal = (src[k] && typeof src[k] === 'function' && src[k][ORIG_FN_SYM]) ? src[k][ORIG_FN_SYM] : src[k];
+      const rawVal = src[k];
       try {
         Object.defineProperty(target, k, {
           value: rawVal,
