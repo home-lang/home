@@ -100,6 +100,8 @@
         return 'json';
       case '.txt':
         return 'text';
+      case '.css':
+        return 'css';
       default:
         return 'js';
     }
@@ -1026,6 +1028,10 @@
         mod.esModule = false;
         mod.code = `module.exports = ${JSON.stringify(rawSource)};`;
         return mod;
+      }
+      if (loader === 'css') {
+        logs.push(makeBuildLog('error', `Bun.build CSS bundling is not implemented: ${modPath}`));
+        return null;
       }
 
       const stripped = stripShebang(rawSource);
