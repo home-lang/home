@@ -3077,9 +3077,33 @@
   }
 
   if (fullAppMode) {
+    function normalizeBunFilePath(target) {
+      if (typeof target === 'string') return target;
+      if (target && typeof target === 'object') {
+        if (typeof target.__homeFilePath === 'string') return target.__homeFilePath;
+        if ((typeof URL === 'function' && target instanceof URL) ||
+            (typeof target.href === 'string' && typeof target.protocol === 'string' && typeof target.pathname === 'string')) {
+          if (target.protocol !== 'file:') {
+            throw new TypeError('URL must be a non-empty "file:" path');
+          }
+          if (urlBuilt && typeof urlBuilt.fileURLToPath === 'function') {
+            return urlBuilt.fileURLToPath(target);
+          }
+          return decodeURIComponent(target.pathname);
+        }
+        if (ArrayBuffer.isView(target)) {
+          return decodeUtf8(new Uint8Array(target.buffer, target.byteOffset, target.byteLength));
+        }
+        if (target instanceof ArrayBuffer) {
+          return decodeUtf8(new Uint8Array(target));
+        }
+      }
+      return String(target);
+    }
+
     // Full app-runtime Bun.file(path): zero-copy, unlimited size, tagged for Bun.serve streaming
     bunApi.file = function bunFile(targetPath) {
-      const p = String(targetPath);
+      const p = normalizeBunFilePath(targetPath);
       const mime = mimeForPath(p);
       return {
         __homeFilePath: p,
@@ -3126,7 +3150,7 @@
       if (typeof dest === 'number') {
         return fdWriteFrom(dest, bytes, 0, bytes.byteLength);
       }
-      const p = typeof dest === 'string' ? dest : (dest && dest.__homeFilePath ? dest.__homeFilePath : String(dest));
+      const p = normalizeBunFilePath(dest);
       try {
         return writeFileZeroCopy(p, bytes, false);
       } catch (err) {
