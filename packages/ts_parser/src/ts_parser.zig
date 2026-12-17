@@ -17064,13 +17064,20 @@ pub const Parser = struct {
     /// type-arg lists (assignment, semicolon, EOF, etc.) since they
     /// indicate the `<` was a comparison.
     fn findCallTypeArgsEnd(self: *Parser, start: u32) ?u32 {
-        if (start >= self.tokens.len or self.tokens[start].kind != .less_than) return null;
-        var depth: i32 = 1;
+        if (start >= self.tokens.len) return null;
+        const started_with_less_less = self.tokens[start].kind == .less_less;
+        var depth: i32 = switch (self.tokens[start].kind) {
+            .less_than => 1,
+            .less_less => 2,
+            else => return null,
+        };
+        var saw_arrow_at_depth1 = false;
         var i: u32 = start + 1;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
             switch (tk) {
                 .less_than => depth += 1,
+                .less_less => depth += 2,
                 .greater_than, .greater_greater, .greater_greater_greater => {
                     const count: u8 = switch (tk) {
                         .greater_than => 1,
@@ -17082,6 +17089,7 @@ pub const Parser = struct {
                     while (n < count) : (n += 1) {
                         depth -= 1;
                         if (depth == 0) {
+                            if (started_with_less_less and !saw_arrow_at_depth1) return null;
                             // Next token must be `(` or a template
                             // literal for this to be a generic call /
                             // tagged-template call.
@@ -17102,6 +17110,13 @@ pub const Parser = struct {
                     if (self.skipBalancedFrom(i)) |after| {
                         i = after - 1; // -1 because the loop increments
                     } else return null;
+                },
+                // Function types `(...) => R` and constructor types `new (...) => R`
+                // inside type arguments always have `)` immediately before `=>`.
+                // Bare identifier arrows (`c => ...`) are expressions, not types.
+                .arrow => {
+                    if (i == 0 or self.tokens[i - 1].kind != .close_paren) return null;
+                    if (depth == 1) saw_arrow_at_depth1 = true;
                 },
                 // Logical operators cannot occur in a type-argument list.
                 // Otherwise `x < (a ? b : c) || x > (d)` is mistaken for
@@ -17125,7 +17140,6 @@ pub const Parser = struct {
                 .asterisk_equal,
                 .slash_equal,
                 .semicolon,
-                .arrow,
                 .question_dot,
                 .pipe_pipe,
                 .ampersand_ampersand,
@@ -17155,13 +17169,20 @@ pub const Parser = struct {
     }
 
     fn findInstantiationTypeArgsEnd(self: *Parser, start: u32) ?u32 {
-        if (start >= self.tokens.len or self.tokens[start].kind != .less_than) return null;
-        var depth: i32 = 1;
+        if (start >= self.tokens.len) return null;
+        const started_with_less_less = self.tokens[start].kind == .less_less;
+        var depth: i32 = switch (self.tokens[start].kind) {
+            .less_than => 1,
+            .less_less => 2,
+            else => return null,
+        };
+        var saw_arrow_at_depth1 = false;
         var i: u32 = start + 1;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
             switch (tk) {
                 .less_than => depth += 1,
+                .less_less => depth += 2,
                 .greater_than, .greater_greater, .greater_greater_greater => {
                     const count: u8 = switch (tk) {
                         .greater_than => 1,
@@ -17173,6 +17194,7 @@ pub const Parser = struct {
                     while (n < count) : (n += 1) {
                         depth -= 1;
                         if (depth == 0) {
+                            if (started_with_less_less and !saw_arrow_at_depth1) return null;
                             const next = i + 1;
                             return if (self.canFollowInstantiationTypeArguments(next)) next else null;
                         }
@@ -17182,6 +17204,10 @@ pub const Parser = struct {
                     if (self.skipBalancedFrom(i)) |after| {
                         i = after - 1;
                     } else return null;
+                },
+                .arrow => {
+                    if (i == 0 or self.tokens[i - 1].kind != .close_paren) return null;
+                    if (depth == 1) saw_arrow_at_depth1 = true;
                 },
                 .close_paren,
                 .close_bracket,
@@ -17202,7 +17228,6 @@ pub const Parser = struct {
                 .asterisk_equal,
                 .slash_equal,
                 .semicolon,
-                .arrow,
                 .question_dot,
                 .pipe_pipe,
                 .ampersand_ampersand,
@@ -17252,9 +17277,9 @@ pub const Parser = struct {
     fn parseExplicitCallTypeArgs(self: *Parser, after_gt: u32) ParseError![]NodeId {
         var args: std.ArrayListUnmanaged(NodeId) = .empty;
         errdefer args.deinit(self.gpa);
-        // Skip the opening `<`.
-        std.debug.assert(self.peek().kind == .less_than);
-        _ = self.advance();
+        // Skip the opening `<` (splitting `<<` for `fn<<T>() => T>(...)`).
+        std.debug.assert(self.peek().kind == .less_than or self.peek().kind == .less_less);
+        _ = try self.consumeTypeLess("'<'");
         while (self.peek().kind != .greater_than) {
             const t = try self.parseTypeAnnotation();
             try args.append(self.gpa, t);
@@ -20104,12 +20129,12 @@ pub const Parser = struct {
                     const sp: Span = .{ .start = self.hir.spanOf(node).start, .end = close_pos };
                     node = try self.builder.addCall(sp, node, args);
                 },
-                .less_than => {
+                .less_than, .less_less => {
                     // Speculative: `id<T, U>(...)` — explicit type args
                     // for a generic call. We accept the form only when
                     // a matching `>` is followed immediately by `(` or
                     // a tagged-template literal. Otherwise we bail out
-                    // and leave `<` to the binop path.
+                    // and leave `<` / `<<` to the binop path.
                     if (self.findCallTypeArgsEnd(self.cursor)) |after_gt| {
                         // `super<T>(...)` — TS2754 fires unconditionally at
                         // the `<`, mirroring typescript-go parser.go where
@@ -24882,6 +24907,48 @@ test "parser: arrow return lookahead stops before later statements" {
         const body = hir_mod.blockStmts(&s.hir, hir_mod.fnDeclOf(&s.hir, stmts[0]).body);
         try T.expectEqual(hir_mod.NodeKind.conditional, s.hir.kindOf(hir_mod.varDeclOf(&s.hir, body[0]).init));
     }
+}
+
+test "parser: generic calls and instantiations with function type arguments" {
+    const cases = [_][]const u8{
+        "const x = fn<() => unknown>(a);",
+        "const x = arr.reduceRight<() => unknown>((next, wrap) => () => wrap(next), base)();",
+        "const x = cond ? arr.reduceRight<() => unknown>((next, wrap) => () => wrap(next), base)() : base();",
+        "const x = fn<(a: string, b: number) => Promise<void>>(cb);",
+        "const x = fn<new (x: number) => Foo>(Ctor);",
+        "const x = fn<<T>(x: T) => T>(id);",
+        "const x = fn<() => () => unknown>(factory);",
+        "const g = fn<() => unknown>;",
+    };
+    for (cases) |source| {
+        var s = try newTestSetup(source);
+        defer destroyTestSetup(s);
+        _ = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
+
+    // Bare-identifier arrow functions after a relational `<` must still not
+    // be mistaken for generic calls.
+    var s2 = try newTestSetup("foo(a < b, c => d > (e));");
+    defer destroyTestSetup(s2);
+    const root2 = try s2.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s2.parser.diagnostics.items.len);
+    const stmts2 = hir_mod.blockStmts(&s2.hir, root2);
+    try T.expectEqual(@as(usize, 1), stmts2.len);
+    const call2 = stmts2[0];
+    try T.expectEqual(hir_mod.NodeKind.call_expr, s2.hir.kindOf(call2));
+    try T.expectEqual(@as(usize, 2), hir_mod.callArgs(&s2.hir, call2).len);
+
+    // Bitshift chains `a << b >> (c)` must still parse as binary ops, not generic calls.
+    var s3 = try newTestSetup("const y = a << b >> (c);");
+    defer destroyTestSetup(s3);
+    const root3 = try s3.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s3.parser.diagnostics.items.len);
+    const stmts3 = hir_mod.blockStmts(&s3.hir, root3);
+    try T.expectEqual(@as(usize, 1), stmts3.len);
+    const init3 = hir_mod.varDeclOf(&s3.hir, stmts3[0]).init;
+    try T.expectEqual(hir_mod.NodeKind.binary_op, s3.hir.kindOf(init3));
+    try T.expectEqual(hir_mod.BinOp.shr, hir_mod.binopOf(&s3.hir, init3).op);
 }
 
 test "parser: logical comparison chains are not generic calls" {
