@@ -107397,16 +107397,6 @@ pub const Checker = struct {
             try arg_types.append(self.gpa, arg_t);
             try arg_positions.append(self.gpa, self.sliceStartPos(src, arg_text));
         }
-        const can_memo_jsdoc_1 = !self.source_has_virtual_sections and arg_types.items.len == 1;
-        if (can_memo_jsdoc_1) {
-            if (self.perf_caches.jsdoc_generic_typedef_memo_1.get(.{
-                .name = alias_name,
-                .arg0 = arg_types.items[0],
-            })) |cached_t| {
-                return cached_t;
-            }
-        }
-        const memo_diag_start = self.diagnostics.items.len;
         if (arg_types.items.len == 0) return base_t;
 
         var subs: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
