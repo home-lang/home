@@ -5180,6 +5180,9 @@ pub const Parser = struct {
             const prev_generator_depth = self.generator_depth;
             self.generator_depth = if (is_generator) prev_generator_depth else 0;
             defer self.generator_depth = prev_generator_depth;
+            const prev_param_initializer_depth = self.param_initializer_depth;
+            self.param_initializer_depth = 0;
+            defer self.param_initializer_depth = prev_param_initializer_depth;
             // Iteration/switch nesting is reset across function
             // boundaries — an unlabeled `break`/`continue` inside the
             // nested function body cannot reach an outer loop. The
@@ -6999,7 +7002,10 @@ pub const Parser = struct {
                     self.function_depth += 1;
                     const prev_generator_depth = self.generator_depth;
                     self.generator_depth = 0;
+                    const prev_param_initializer_depth = self.param_initializer_depth;
+                    self.param_initializer_depth = 0;
                     defer {
+                        self.param_initializer_depth = prev_param_initializer_depth;
                         self.generator_depth = prev_generator_depth;
                         self.function_depth -= 1;
                     }
@@ -7242,6 +7248,9 @@ pub const Parser = struct {
                         const prev_generator_depth = self.generator_depth;
                         self.generator_depth = if (is_generator) prev_generator_depth + 1 else 0;
                         defer self.generator_depth = prev_generator_depth;
+                        const prev_param_initializer_depth = self.param_initializer_depth;
+                        self.param_initializer_depth = 0;
+                        defer self.param_initializer_depth = prev_param_initializer_depth;
                         const is_constructor_body = name_tok.kind == .kw_constructor;
                         if (is_constructor_body) self.new_target_depth += 1;
                         self.function_depth += 1;
@@ -8724,9 +8733,12 @@ pub const Parser = struct {
             if (self.peek().kind == .open_brace) {
                 const prev_generator_depth = self.generator_depth;
                 self.generator_depth = if (is_generator) prev_generator_depth + 1 else 0;
+                const prev_param_initializer_depth = self.param_initializer_depth;
+                self.param_initializer_depth = 0;
                 self.function_depth += 1;
                 if (mods.is_async) self.async_function_depth += 1;
                 defer {
+                    self.param_initializer_depth = prev_param_initializer_depth;
                     self.generator_depth = prev_generator_depth;
                     self.function_depth -= 1;
                     if (mods.is_async) self.async_function_depth -= 1;
@@ -16532,7 +16544,10 @@ pub const Parser = struct {
             if (is_async) self.async_function_depth += 1;
             const prev_generator_depth = self.generator_depth;
             self.generator_depth = 0;
+            const prev_param_initializer_depth = self.param_initializer_depth;
+            self.param_initializer_depth = 0;
             defer {
+                self.param_initializer_depth = prev_param_initializer_depth;
                 self.generator_depth = prev_generator_depth;
                 self.function_depth -= 1;
                 if (is_async) self.async_function_depth -= 1;
@@ -16827,7 +16842,10 @@ pub const Parser = struct {
         if (is_async) self.async_function_depth += 1;
         const prev_generator_depth = self.generator_depth;
         self.generator_depth = 0;
+        const prev_param_initializer_depth = self.param_initializer_depth;
+        self.param_initializer_depth = 0;
         defer {
+            self.param_initializer_depth = prev_param_initializer_depth;
             self.generator_depth = prev_generator_depth;
             self.function_depth -= 1;
             if (is_async) self.async_function_depth -= 1;
@@ -17025,7 +17043,10 @@ pub const Parser = struct {
         if (is_async) self.async_function_depth += 1;
         const prev_generator_depth = self.generator_depth;
         self.generator_depth = 0;
+        const prev_param_initializer_depth = self.param_initializer_depth;
+        self.param_initializer_depth = 0;
         defer {
+            self.param_initializer_depth = prev_param_initializer_depth;
             self.generator_depth = prev_generator_depth;
             self.function_depth -= 1;
             if (is_async) self.async_function_depth -= 1;
@@ -17063,6 +17084,62 @@ pub const Parser = struct {
     /// Conservative: we bail on tokens that don't appear in TS
     /// type-arg lists (assignment, semicolon, EOF, etc.) since they
     /// indicate the `<` was a comparison.
+    /// Skip a balanced `()`, `[]`, or `{}` inside a speculative type-argument
+    /// scan, rejecting expression-only tokens (`as` outside mapped-type
+    /// `[...]`, `satisfies`, `=`, `;`, logical `||`/`&&`/`??`) inside `(...)`
+    /// so relational/ternary comparisons like `(a as number) < (b as number) ? -1 : (a as number) > (b as number)`
+    /// are never mistaken for generic type arguments.
+    fn skipTypeArgBalancedFrom(self: *Parser, start: u32) ?u32 {
+        if (start >= self.tokens.len) return null;
+        const opener = self.tokens[start].kind;
+        const closer: ts_lexer.TokenKind = switch (opener) {
+            .open_paren => .close_paren,
+            .open_bracket => .close_bracket,
+            .open_brace => .close_brace,
+            else => return null,
+        };
+        var paren_depth: i32 = if (opener == .open_paren) 1 else 0;
+        var bracket_depth: i32 = if (opener == .open_bracket) 1 else 0;
+        var brace_depth: i32 = if (opener == .open_brace) 1 else 0;
+        var i: u32 = start + 1;
+        while (i < self.tokens.len) : (i += 1) {
+            const tk = self.tokens[i].kind;
+            switch (tk) {
+                .open_paren => paren_depth += 1,
+                .close_paren => {
+                    paren_depth -= 1;
+                    if (paren_depth < 0) return null;
+                    if (opener == .open_paren and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) return i + 1;
+                },
+                .open_bracket => bracket_depth += 1,
+                .close_bracket => {
+                    bracket_depth -= 1;
+                    if (bracket_depth < 0) return null;
+                    if (opener == .open_bracket and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) return i + 1;
+                },
+                .open_brace => brace_depth += 1,
+                .close_brace => {
+                    brace_depth -= 1;
+                    if (brace_depth < 0) return null;
+                    if (opener == .open_brace and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) return i + 1;
+                },
+                .kw_as => if (bracket_depth == 0 and brace_depth == 0) return null,
+                .kw_satisfies,
+                .equal,
+                .pipe_pipe,
+                .ampersand_ampersand,
+                .question_question,
+                .question_dot,
+                .invalid,
+                .eof,
+                => return null,
+                .semicolon => if (brace_depth == 0) return null,
+                else => {},
+            }
+        }
+        return null;
+    }
+
     fn findCallTypeArgsEnd(self: *Parser, start: u32) ?u32 {
         if (start >= self.tokens.len) return null;
         const started_with_less_less = self.tokens[start].kind == .less_less;
@@ -17072,6 +17149,7 @@ pub const Parser = struct {
             else => return null,
         };
         var saw_arrow_at_depth1 = false;
+        var saw_extends = false;
         var i: u32 = start + 1;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
@@ -17107,7 +17185,7 @@ pub const Parser = struct {
                 },
                 // Balanced delimiters that may appear inside type args.
                 .open_paren, .open_bracket, .open_brace => {
-                    if (self.skipBalancedFrom(i)) |after| {
+                    if (self.skipTypeArgBalancedFrom(i)) |after| {
                         i = after - 1; // -1 because the loop increments
                     } else return null;
                 },
@@ -17118,12 +17196,16 @@ pub const Parser = struct {
                     if (i == 0 or self.tokens[i - 1].kind != .close_paren) return null;
                     if (depth == 1) saw_arrow_at_depth1 = true;
                 },
-                // Logical operators cannot occur in a type-argument list.
+                .kw_extends => saw_extends = true,
+                .question => if (!saw_extends) return null,
+                // Logical / expression-only operators cannot occur in a type-argument list.
                 // Otherwise `x < (a ? b : c) || x > (d)` is mistaken for
                 // a generic call spanning both relational expressions.
                 .close_paren,
                 .close_bracket,
                 .close_brace,
+                .kw_as,
+                .kw_satisfies,
                 .equal,
                 .equal_equal,
                 .equal_equal_equal,
@@ -17177,6 +17259,7 @@ pub const Parser = struct {
             else => return null,
         };
         var saw_arrow_at_depth1 = false;
+        var saw_extends = false;
         var i: u32 = start + 1;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
@@ -17201,7 +17284,7 @@ pub const Parser = struct {
                     }
                 },
                 .open_paren, .open_bracket, .open_brace => {
-                    if (self.skipBalancedFrom(i)) |after| {
+                    if (self.skipTypeArgBalancedFrom(i)) |after| {
                         i = after - 1;
                     } else return null;
                 },
@@ -17209,9 +17292,13 @@ pub const Parser = struct {
                     if (i == 0 or self.tokens[i - 1].kind != .close_paren) return null;
                     if (depth == 1) saw_arrow_at_depth1 = true;
                 },
+                .kw_extends => saw_extends = true,
+                .question => if (!saw_extends) return null,
                 .close_paren,
                 .close_bracket,
                 .close_brace,
+                .kw_as,
+                .kw_satisfies,
                 .equal,
                 .equal_equal,
                 .equal_equal_equal,
@@ -21160,6 +21247,7 @@ pub const Parser = struct {
         return switch (self.hir.kindOf(operand)) {
             .identifier => !self.isThisIdentifier(operand),
             .member_access, .element_access => true,
+            .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => self.isValidUpdateOperand(hir_mod.asExpressionOf(self.hir, operand).expr),
             else => false,
         };
     }
@@ -21321,9 +21409,18 @@ pub const Parser = struct {
         // approximation when the operand lacks a token line.
         const diag_line = op_tok.line;
         try self.reportInvalidStrictIdentifierNode(operand);
-        switch (self.hir.kindOf(operand)) {
+        var unwrapped_target = operand;
+        while (true) {
+            switch (self.hir.kindOf(unwrapped_target)) {
+                .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => {
+                    unwrapped_target = hir_mod.asExpressionOf(self.hir, unwrapped_target).expr;
+                },
+                else => break,
+            }
+        }
+        switch (self.hir.kindOf(unwrapped_target)) {
             .identifier => {
-                const id = hir_mod.identifierOf(self.hir, operand);
+                const id = hir_mod.identifierOf(self.hir, unwrapped_target);
                 if (std.mem.eql(u8, self.interner.get(id.name), "this")) {
                     try self.reportCodeAt(diag_pos, diag_line, 2357, "The operand of an increment or decrement operator must be a variable or a property access.");
                 }
@@ -22938,7 +23035,10 @@ pub const Parser = struct {
                     self.function_depth += 1;
                     const prev_generator_depth = self.generator_depth;
                     self.generator_depth = 0;
+                    const prev_param_initializer_depth = self.param_initializer_depth;
+                    self.param_initializer_depth = 0;
                     defer {
+                        self.param_initializer_depth = prev_param_initializer_depth;
                         self.generator_depth = prev_generator_depth;
                         self.function_depth -= 1;
                     }
@@ -23188,6 +23288,9 @@ pub const Parser = struct {
                     const prev_generator_depth = self.generator_depth;
                     self.generator_depth = if (method_is_generator) prev_generator_depth + 1 else 0;
                     defer self.generator_depth = prev_generator_depth;
+                    const prev_param_initializer_depth = self.param_initializer_depth;
+                    self.param_initializer_depth = 0;
+                    defer self.param_initializer_depth = prev_param_initializer_depth;
                     self.function_depth += 1;
                     if (method_is_async) self.async_function_depth += 1;
                     defer {
@@ -38298,3 +38401,46 @@ test "parser: runtime setter initializers retain checked grammar without parse e
         try T.expect(!diagnosticIsSyntacticParseError(diagnostic));
     }
 }
+
+test "parser: chained as-assertion relational ternaries are not mistaken for generic calls" {
+    const source =
+        \\function ascending(a: unknown, b: unknown): number {
+        \\  return (a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : (a as number) >= (b as number) ? 0 : NaN;
+        \\}
+    ;
+    var s = try newTestSetup(source);
+    defer destroyTestSetup(s);
+    _ = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+}
+
+test "parser: non-null and type-asserted lvalues allow increment and decrement" {
+    const source =
+        \\const templates: number[] = [0];
+        \\templates[templates.length - 1]!++;
+        \\templates[templates.length - 1]!--;
+        \\++templates[0]!;
+        \\(templates[0] as number)++;
+    ;
+    var s = try newTestSetup(source);
+    defer destroyTestSetup(s);
+    _ = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+}
+
+test "parser: nested async function and arrow bodies inside parameter initializers allow await" {
+    const source =
+        \\async function plan(
+        \\  specs: string[],
+        \\  deps: (domain: string) => Promise<string[]> = async domain => (await fetchDeps(domain)).map(x => x),
+        \\  fnDefault = async function(d: string) { return await fetchDeps(d); },
+        \\) {
+        \\  return deps(specs[0]!);
+        \\}
+    ;
+    var s = try newTestSetup(source);
+    defer destroyTestSetup(s);
+    _ = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+}
+
