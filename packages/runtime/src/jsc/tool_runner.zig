@@ -135,15 +135,88 @@ pub fn tryRunEmbeddedStandalone(
     return true;
 }
 
+fn isHostCompileTargetSupported(target_str: []const u8) bool {
+    if (std.mem.eql(u8, target_str, "bun") or
+        std.mem.eql(u8, target_str, "node") or
+        std.mem.eql(u8, target_str, "home"))
+    {
+        return true;
+    }
+    const stripped = if (std.mem.startsWith(u8, target_str, "bun-"))
+        target_str["bun-".len..]
+    else if (std.mem.startsWith(u8, target_str, "home-"))
+        target_str["home-".len..]
+    else
+        return false;
+
+    const builtin = @import("builtin");
+    // Reject explicit musl target unless host ABI is musl
+    if (std.mem.indexOf(u8, stripped, "musl") != null and !builtin.abi.isMusl()) {
+        return false;
+    }
+
+    const host_os_ok = switch (builtin.os.tag) {
+        .macos => std.mem.startsWith(u8, stripped, "darwin-") or std.mem.startsWith(u8, stripped, "macos-"),
+        .linux => std.mem.startsWith(u8, stripped, "linux-"),
+        .windows => std.mem.startsWith(u8, stripped, "windows-") or std.mem.startsWith(u8, stripped, "win32-"),
+        else => false,
+    };
+    if (!host_os_ok) return false;
+
+    const host_arch_ok = switch (builtin.cpu.arch) {
+        .aarch64 => std.mem.indexOf(u8, stripped, "arm64") != null or std.mem.indexOf(u8, stripped, "aarch64") != null,
+        .x86_64 => std.mem.indexOf(u8, stripped, "x64") != null or std.mem.indexOf(u8, stripped, "x86_64") != null,
+        else => false,
+    };
+    return host_arch_ok;
+}
+
+fn sourceMayHaveModuleDependencies(src: []const u8) bool {
+    return std.mem.indexOf(u8, src, "import ") != null or
+        std.mem.indexOf(u8, src, "import{") != null or
+        std.mem.indexOf(u8, src, "import\"") != null or
+        std.mem.indexOf(u8, src, "import'") != null or
+        std.mem.indexOf(u8, src, "import(") != null or
+        std.mem.indexOf(u8, src, "export ") != null or
+        std.mem.indexOf(u8, src, "export{") != null or
+        std.mem.indexOf(u8, src, "require(") != null;
+}
+
+fn appendJsonQuoted(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try buf.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => try buf.append(allocator, ch),
+        }
+    }
+    try buf.append(allocator, '"');
+}
+
 fn runBuildCompileCommand(
     allocator: std.mem.Allocator,
     iterator: *std.process.Args.Iterator,
 ) !void {
     var compile = false;
     var bytecode = false;
-    var entrypoint: ?[]const u8 = null;
+    var minify = false;
+    var splitting = false;
+    var entrypoints: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer entrypoints.deinit(allocator);
+    var externals: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer externals.deinit(allocator);
     var outfile: ?[]const u8 = null;
     var outdir: ?[]const u8 = null;
+    var root_dir: ?[]const u8 = null;
+    var target_opt: ?[]const u8 = null;
+    var format_opt: ?[]const u8 = null;
+    var packages_opt: ?[]const u8 = null;
+    var sourcemap_opt: ?[]const u8 = null;
+    var entry_naming: ?[]const u8 = null;
     var banner: ?[]const u8 = null;
     var footer: ?[]const u8 = null;
 
@@ -152,6 +225,10 @@ fn runBuildCompileCommand(
             compile = true;
         } else if (std.mem.eql(u8, arg, "--bytecode")) {
             bytecode = true;
+        } else if (std.mem.eql(u8, arg, "--minify") or std.mem.eql(u8, arg, "--minify-whitespace") or std.mem.eql(u8, arg, "--minify-syntax") or std.mem.eql(u8, arg, "--minify-identifiers")) {
+            minify = true;
+        } else if (std.mem.eql(u8, arg, "--splitting")) {
+            splitting = true;
         } else if (std.mem.eql(u8, arg, "--outfile") or std.mem.eql(u8, arg, "-o")) {
             outfile = iterator.next() orelse usage();
         } else if (std.mem.startsWith(u8, arg, "--outfile=")) {
@@ -160,6 +237,35 @@ fn runBuildCompileCommand(
             outdir = iterator.next() orelse usage();
         } else if (std.mem.startsWith(u8, arg, "--outdir=")) {
             outdir = arg["--outdir=".len..];
+        } else if (std.mem.eql(u8, arg, "--root")) {
+            root_dir = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--root=")) {
+            root_dir = arg["--root=".len..];
+        } else if (std.mem.eql(u8, arg, "--target")) {
+            target_opt = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--target=")) {
+            target_opt = arg["--target=".len..];
+        } else if (std.mem.eql(u8, arg, "--format")) {
+            format_opt = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--format=")) {
+            format_opt = arg["--format=".len..];
+        } else if (std.mem.eql(u8, arg, "--packages")) {
+            packages_opt = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--packages=")) {
+            packages_opt = arg["--packages=".len..];
+        } else if (std.mem.eql(u8, arg, "--external") or std.mem.eql(u8, arg, "-e")) {
+            const ext = iterator.next() orelse usage();
+            try externals.append(allocator, ext);
+        } else if (std.mem.startsWith(u8, arg, "--external=")) {
+            try externals.append(allocator, arg["--external=".len..]);
+        } else if (std.mem.eql(u8, arg, "--entry-naming")) {
+            entry_naming = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, arg, "--entry-naming=")) {
+            entry_naming = arg["--entry-naming=".len..];
+        } else if (std.mem.eql(u8, arg, "--sourcemap")) {
+            sourcemap_opt = "linked";
+        } else if (std.mem.startsWith(u8, arg, "--sourcemap=")) {
+            sourcemap_opt = arg["--sourcemap=".len..];
         } else if (std.mem.eql(u8, arg, "--banner")) {
             banner = iterator.next() orelse usage();
         } else if (std.mem.startsWith(u8, arg, "--banner=")) {
@@ -168,12 +274,11 @@ fn runBuildCompileCommand(
             footer = iterator.next() orelse usage();
         } else if (std.mem.startsWith(u8, arg, "--footer=")) {
             footer = arg["--footer=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--target") or std.mem.startsWith(u8, arg, "--format")) {
-            if (std.mem.indexOfScalar(u8, arg, '=') == null) _ = iterator.next();
-        } else if (std.mem.eql(u8, arg, "--minify") or std.mem.eql(u8, arg, "--sourcemap") or std.mem.startsWith(u8, arg, "--sourcemap=")) {
-            continue;
         } else if (!std.mem.startsWith(u8, arg, "-")) {
-            entrypoint = arg;
+            try entrypoints.append(allocator, arg);
+        } else {
+            std.debug.print("error: unsupported 'home build' flag '{s}'\n", .{arg});
+            std.process.exit(1);
         }
     }
 
@@ -181,14 +286,111 @@ fn runBuildCompileCommand(
         std.debug.print("error: '--bytecode' requires '--compile'\n", .{});
         std.process.exit(1);
     }
-    if (entrypoint == null) usage();
+    if (entrypoints.items.len == 0) usage();
 
-    const entry_path = entrypoint.?;
+    if (compile) {
+        if (entrypoints.items.len > 1) {
+            std.debug.print("error: '--compile' accepts a single entrypoint\n", .{});
+            std.process.exit(1);
+        }
+        if (target_opt) |tgt| {
+            if (!isHostCompileTargetSupported(tgt)) {
+                std.debug.print("error: cross-compilation target '{s}' is not supported by 'home build --compile' on this host\n", .{tgt});
+                std.process.exit(1);
+            }
+        }
+    }
+
+    const entry_path = entrypoints.items[0];
     const raw_source = try std.Io.Dir.cwd().readFileAlloc(g_io, entry_path, allocator, std.Io.Limit.limited(32 * 1024 * 1024));
     defer allocator.free(raw_source);
 
-    // Production JS/TS/JSX bundle emit mode (#438): `home build app.tsx --outfile dist/app.js` or `--outdir dist`
+    // Production JS/TS/JSX bundle emit mode (#438): delegate multi-file / multi-entry
+    // builds to `Bun.build(...)` when available, with single-file TS emit fallback.
     if (!compile) {
+        const needs_full_bundler = entrypoints.items.len > 1 or
+            splitting or
+            externals.items.len > 0 or
+            packages_opt != null or
+            root_dir != null or
+            entry_naming != null or
+            sourcemap_opt != null or
+            format_opt != null or
+            sourceMayHaveModuleDependencies(raw_source);
+
+        if (needs_full_bundler) {
+            var script: std.ArrayListUnmanaged(u8) = .empty;
+            defer script.deinit(allocator);
+            try script.appendSlice(allocator, "(async () => { if (typeof Bun.build !== 'function') process.exit(91); const res = await Bun.build({ entrypoints: [");
+            for (entrypoints.items, 0..) |ep, i| {
+                if (i > 0) try script.append(allocator, ',');
+                try appendJsonQuoted(&script, allocator, ep);
+            }
+            try script.appendSlice(allocator, "]");
+            if (outdir) |od| {
+                try script.appendSlice(allocator, ", outdir: ");
+                try appendJsonQuoted(&script, allocator, od);
+            }
+            if (root_dir) |rd| {
+                try script.appendSlice(allocator, ", root: ");
+                try appendJsonQuoted(&script, allocator, rd);
+            }
+            try script.appendSlice(allocator, ", target: ");
+            const js_target = if (target_opt) |t|
+                (if (std.mem.eql(u8, t, "node") or std.mem.eql(u8, t, "browser") or std.mem.eql(u8, t, "bun")) t else "bun")
+            else
+                "bun";
+            try appendJsonQuoted(&script, allocator, js_target);
+            if (format_opt) |fmt| {
+                try script.appendSlice(allocator, ", format: ");
+                try appendJsonQuoted(&script, allocator, fmt);
+            }
+            if (packages_opt) |pk| {
+                try script.appendSlice(allocator, ", packages: ");
+                try appendJsonQuoted(&script, allocator, pk);
+            }
+            if (entry_naming) |en| {
+                try script.appendSlice(allocator, ", naming: ");
+                try appendJsonQuoted(&script, allocator, en);
+            }
+            if (sourcemap_opt) |sm| {
+                try script.appendSlice(allocator, ", sourcemap: ");
+                try appendJsonQuoted(&script, allocator, sm);
+            }
+            if (banner) |b| {
+                try script.appendSlice(allocator, ", banner: ");
+                try appendJsonQuoted(&script, allocator, b);
+            }
+            if (footer) |f| {
+                try script.appendSlice(allocator, ", footer: ");
+                try appendJsonQuoted(&script, allocator, f);
+            }
+            if (minify) try script.appendSlice(allocator, ", minify: true");
+            if (splitting) try script.appendSlice(allocator, ", splitting: true");
+            if (externals.items.len > 0) {
+                try script.appendSlice(allocator, ", external: [");
+                for (externals.items, 0..) |ex, i| {
+                    if (i > 0) try script.append(allocator, ',');
+                    try appendJsonQuoted(&script, allocator, ex);
+                }
+                try script.append(allocator, ']');
+            }
+            try script.appendSlice(allocator, " }); ");
+            if (outfile) |of| {
+                try script.appendSlice(allocator, "const fs = require('node:fs'), path = require('node:path'); const out = ");
+                try appendJsonQuoted(&script, allocator, of);
+                try script.appendSlice(allocator, "; fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true }); fs.writeFileSync(out, await res.outputs[0].text(), 'utf8'); ");
+            } else if (outdir == null) {
+                try script.appendSlice(allocator, "process.stdout.write(await res.outputs[0].text()); ");
+            }
+            try script.appendSlice(allocator, "})().catch(e => { console.error(e && e.message ? e.message : e); process.exit(1); });");
+
+            const argv = [_][]const u8{ "home", "home:build-cli" };
+            const rc = try runSource(allocator, script.items, "home:build-cli", &argv, false, false, &.{}, true);
+            if (rc == 0) return;
+            if (rc != 91) std.process.exit(rc);
+        }
+
         const is_tsx = std.mem.endsWith(u8, entry_path, ".tsx") or std.mem.endsWith(u8, entry_path, ".jsx");
         const emitted = try emitTypeScript(allocator, raw_source, is_tsx);
         defer allocator.free(emitted);
@@ -222,13 +424,64 @@ fn runBuildCompileCommand(
         return;
     }
 
+    // For `--compile` on multi-module entrypoints (e.g. `bin/cli.ts` importing `../src/*`),
+    // bundle the dependency graph into one self-contained CJS payload via `Bun.build`
+    // so the standalone executable runs anywhere without needing source files on disk.
+    var bundled_for_compile: ?[]u8 = null;
+    defer if (bundled_for_compile) |b| allocator.free(b);
+    if (sourceMayHaveModuleDependencies(raw_source)) {
+        var rand_bytes: [8]u8 = undefined;
+        g_io.random(&rand_bytes);
+        const tmp_bundle_path = try std.fmt.allocPrint(
+            allocator,
+            "/tmp/home-compile-{x}.cjs",
+            .{std.mem.readInt(u64, &rand_bytes, .little)},
+        );
+        defer {
+            std.Io.Dir.deleteFileAbsolute(g_io, tmp_bundle_path) catch {};
+            allocator.free(tmp_bundle_path);
+        }
+        var cscript: std.ArrayListUnmanaged(u8) = .empty;
+        defer cscript.deinit(allocator);
+        try cscript.appendSlice(allocator, "(async () => { if (typeof Bun.build !== 'function') process.exit(91); const res = await Bun.build({ entrypoints: [");
+        try appendJsonQuoted(&cscript, allocator, entry_path);
+        try cscript.appendSlice(allocator, "], target: 'bun', format: 'cjs'");
+        if (minify) try cscript.appendSlice(allocator, ", minify: true");
+        if (externals.items.len > 0) {
+            try cscript.appendSlice(allocator, ", external: [");
+            for (externals.items, 0..) |ex, i| {
+                if (i > 0) try cscript.append(allocator, ',');
+                try appendJsonQuoted(&cscript, allocator, ex);
+            }
+            try cscript.append(allocator, ']');
+        }
+        try cscript.appendSlice(allocator, " }); let txt = await res.outputs[0].text(); if (txt.startsWith('#!')) { const nl = txt.indexOf('\\n'); txt = nl === -1 ? '' : txt.slice(nl + 1); } const prelude = 'var __filename = process.execPath, __dirname = require(\"node:path\").dirname(process.execPath), module = { exports: {} }, exports = module.exports;\\n'; require('node:fs').writeFileSync(");
+        try appendJsonQuoted(&cscript, allocator, tmp_bundle_path);
+        try cscript.appendSlice(allocator, ", prelude + txt, 'utf8'); })().catch(e => { console.error(e && e.message ? e.message : e); process.exit(1); });");
+
+        const argv = [_][]const u8{ "home", "home:compile-bundle" };
+        const rc = try runSource(allocator, cscript.items, "home:compile-bundle", &argv, false, false, &.{}, true);
+        if (rc == 0) {
+            if (std.Io.Dir.openFileAbsolute(g_io, tmp_bundle_path, .{})) |f_handle| {
+                var f = f_handle;
+                defer f.close(g_io);
+                const flen: usize = @intCast(try f.length(g_io));
+                const buf = try allocator.alloc(u8, flen);
+                _ = try f.readPositionalAll(g_io, buf, 0);
+                bundled_for_compile = buf;
+            } else |_| {}
+        } else if (rc != 91) {
+            std.process.exit(rc);
+        }
+    }
+
     var combined: std.ArrayListUnmanaged(u8) = .empty;
     defer combined.deinit(allocator);
     if (banner) |b| {
         try combined.appendSlice(allocator, b);
         try combined.append(allocator, '\n');
     }
-    try combined.appendSlice(allocator, raw_source);
+    try combined.appendSlice(allocator, bundled_for_compile orelse raw_source);
     if (footer) |f| {
         try combined.append(allocator, '\n');
         try combined.appendSlice(allocator, f);
@@ -238,7 +491,10 @@ fn runBuildCompileCommand(
     var payload: []u8 = undefined;
     var flags: u64 = 0;
     if (bytecode) {
-        const emitted = try emitTypeScript(allocator, combined.items, false);
+        const emitted = if (bundled_for_compile != null)
+            try allocator.dupe(u8, combined.items)
+        else
+            try emitTypeScript(allocator, combined.items, false);
         defer allocator.free(emitted);
         payload = try allocator.alloc(u8, BYTECODE_SECTION_HEADER_SIZE + emitted.len);
         @memcpy(payload[0..8], BYTECODE_SECTION_MAGIC);
@@ -249,6 +505,9 @@ fn runBuildCompileCommand(
         std.mem.writeInt(u64, payload[44..52], @intCast(emitted.len), .little);
         @memcpy(payload[BYTECODE_SECTION_HEADER_SIZE..], emitted);
         flags = STANDALONE_FLAG_BYTECODE;
+    } else if (bundled_for_compile != null) {
+        payload = try allocator.dupe(u8, combined.items);
+        flags = STANDALONE_FLAG_PREEMITTED;
     } else {
         // Pre-emit plain JS/ESM inputs at compile time (skipping transpiler on cold start).
         // Keep .ts/.tsx source un-preemitted unless --bytecode is passed so `--compile --bytecode`
