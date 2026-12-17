@@ -17092,12 +17092,10 @@ pub const Parser = struct {
     fn skipTypeArgBalancedFrom(self: *Parser, start: u32) ?u32 {
         if (start >= self.tokens.len) return null;
         const opener = self.tokens[start].kind;
-        const closer: ts_lexer.TokenKind = switch (opener) {
-            .open_paren => .close_paren,
-            .open_bracket => .close_bracket,
-            .open_brace => .close_brace,
+        switch (opener) {
+            .open_paren, .open_bracket, .open_brace => {},
             else => return null,
-        };
+        }
         var paren_depth: i32 = if (opener == .open_paren) 1 else 0;
         var bracket_depth: i32 = if (opener == .open_bracket) 1 else 0;
         var brace_depth: i32 = if (opener == .open_brace) 1 else 0;
