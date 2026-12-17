@@ -217,99 +217,101 @@
   }
 
   // Apply compile-time `define` substitutions outside strings, comments, and
+  function isIdentStartCode(c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  }
+
+  function isIdentPartCode(c) {
+    return isIdentStartCode(c) || (c >= 48 && c <= 57);
+  }
+
   // template literal text (while still transforming `${...}` expressions).
   function applyDefines(source, defineEntries) {
     if (!defineEntries || defineEntries.length === 0) return source;
-    let out = '';
+    const chunks = [];
     const len = source.length;
     let i = 0;
+    let segStart = 0;
     let prevSig = '';
     const tplStack = [];
     function scanTemplateChunk() {
-      const start = i;
       while (i < len) {
-        if (source[i] === '\\') { i += 2; continue; }
-        if (source[i] === '$' && source[i + 1] === '{') {
+        const c = source.charCodeAt(i);
+        if (c === 92) { i += 2; continue; }
+        if (c === 36 && i + 1 < len && source.charCodeAt(i + 1) === 123) {
           i += 2;
-          out += source.slice(start, i);
           tplStack.push(0);
           prevSig = '{';
           return;
         }
-        if (source[i] === '`') {
+        if (c === 96) {
           i++;
-          out += source.slice(start, i);
           prevSig = '`';
           return;
         }
         i++;
       }
-      out += source.slice(start, i);
       prevSig = '`';
     }
     while (i < len) {
-      const ch = source[i];
-      const next = i + 1 < len ? source[i + 1] : '';
-      if (ch === '/' && next === '/') {
-        const start = i;
+      const code = source.charCodeAt(i);
+      const nextCode = i + 1 < len ? source.charCodeAt(i + 1) : 0;
+      if (code === 47 && nextCode === 47) {
         i += 2;
-        while (i < len && source[i] !== '\n') i++;
-        out += source.slice(start, i);
+        while (i < len && source.charCodeAt(i) !== 10) i++;
         continue;
       }
-      if (ch === '/' && next === '*') {
-        const start = i;
+      if (code === 47 && nextCode === 42) {
         i += 2;
-        while (i + 1 < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
+        while (i + 1 < len && !(source.charCodeAt(i) === 42 && source.charCodeAt(i + 1) === 47)) i++;
         i = Math.min(len, i + 2);
-        out += source.slice(start, i);
         continue;
       }
-      if (ch === '\'' || ch === '"') {
-        const start = i;
-        const q = ch;
+      if (code === 39 || code === 34) {
+        const q = code;
         i++;
         while (i < len) {
-          if (source[i] === '\\') { i += 2; continue; }
-          if (source[i] === q) { i++; break; }
+          const sc = source.charCodeAt(i);
+          if (sc === 92) { i += 2; continue; }
+          if (sc === q) { i++; break; }
           i++;
         }
-        out += source.slice(start, i);
-        prevSig = q;
+        prevSig = q === 39 ? '\'' : '"';
         continue;
       }
-      if (ch === '`') {
-        out += '`';
+      if (code === 96) {
         i++;
         scanTemplateChunk();
         continue;
       }
       if (tplStack.length > 0) {
-        if (ch === '{') {
+        if (code === 123) {
           tplStack[tplStack.length - 1]++;
-          out += ch;
-          prevSig = ch;
+          prevSig = '{';
           i++;
           continue;
         }
-        if (ch === '}') {
+        if (code === 125) {
           if (tplStack[tplStack.length - 1] === 0) {
             tplStack.pop();
-            out += '}';
             i++;
             scanTemplateChunk();
             continue;
           }
           tplStack[tplStack.length - 1]--;
-          out += ch;
-          prevSig = ch;
+          prevSig = '}';
           i++;
           continue;
         }
       }
-      if (prevSig !== '.' && /[A-Za-z_$]/.test(ch)) {
+      if (prevSig !== '.' && isIdentStartCode(code)) {
         const start = i;
-        while (i < len && /[A-Za-z0-9_$.]/.test(source[i])) i++;
+        i++;
+        while (i < len) {
+          const tc = source.charCodeAt(i);
+          if (isIdentPartCode(tc) || tc === 46) i++;
+          else break;
+        }
         const token = source.slice(start, i);
         let replaced = null;
         for (let k = 0; k < defineEntries.length; k++) {
@@ -318,15 +320,20 @@
             break;
           }
         }
-        out += replaced !== null ? replaced : token;
+        if (replaced !== null) {
+          if (start > segStart) chunks.push(source.slice(segStart, start));
+          chunks.push(replaced);
+          segStart = i;
+        }
         prevSig = token[token.length - 1];
         continue;
       }
-      if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') prevSig = ch;
-      out += ch;
+      if (code !== 32 && code !== 9 && code !== 13 && code !== 10) prevSig = source[i];
       i++;
     }
-    return out;
+    if (chunks.length === 0) return source;
+    if (segStart < len) chunks.push(source.slice(segStart, len));
+    return chunks.join('');
   }
 
   const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -336,120 +343,169 @@
 
   function canAllowRegex(lastSig, lastWord) {
     if (!lastSig) return true;
-    if (/[A-Za-z0-9_$]/.test(lastSig)) return REGEX_PRECEDING_KEYWORDS.has(lastWord);
+    const c = lastSig.charCodeAt(0);
+    if (isIdentPartCode(c)) return REGEX_PRECEDING_KEYWORDS.has(lastWord);
     return lastSig !== ')' && lastSig !== ']' && lastSig !== '\'' && lastSig !== '"' && lastSig !== '`';
   }
 
-  // ASI-safe whitespace and comment stripper for `minify: true` / `minify.whitespace`.
+  // O(N) ASI-safe whitespace and comment stripper for `minify: true` / `minify.whitespace`.
   function minifyWhitespace(source) {
-    let out = '';
+    const chunks = [];
     const len = source.length;
     let i = 0;
+    let segStart = 0;
     let atLineStart = true;
     let lastSig = '';
     let lastWord = '';
+    const tplStack = [];
+    function flush(upTo) {
+      if (upTo > segStart) chunks.push(source.slice(segStart, upTo));
+    }
+    function scanTemplateChunk() {
+      while (i < len) {
+        const c = source.charCodeAt(i);
+        if (c === 92) { i += 2; continue; }
+        if (c === 36 && i + 1 < len && source.charCodeAt(i + 1) === 123) {
+          i += 2;
+          tplStack.push(0);
+          atLineStart = false;
+          lastSig = '{';
+          lastWord = '';
+          return;
+        }
+        if (c === 96) {
+          i++;
+          atLineStart = false;
+          lastSig = '`';
+          lastWord = '';
+          return;
+        }
+        i++;
+      }
+      atLineStart = false;
+      lastSig = '`';
+      lastWord = '';
+    }
     while (i < len) {
-      const ch = source[i];
-      const next = i + 1 < len ? source[i + 1] : '';
-      if (atLineStart && (ch === ' ' || ch === '\t' || ch === '\r')) {
+      const code = source.charCodeAt(i);
+      const nextCode = i + 1 < len ? source.charCodeAt(i + 1) : 0;
+      if (atLineStart && (code === 32 || code === 9 || code === 13 || code === 10)) {
+        flush(i);
         i++;
+        segStart = i;
         continue;
       }
-      if (atLineStart && ch === '\n') {
-        i++;
-        continue;
-      }
-      if (ch === '/' && next === '/' && !(atLineStart && source.startsWith('//#', i))) {
+      if (code === 47 && nextCode === 47 && !(atLineStart && source.startsWith('//#', i))) {
+        flush(i);
         i += 2;
-        while (i < len && source[i] !== '\n') i++;
+        while (i < len && source.charCodeAt(i) !== 10) i++;
+        segStart = i;
         continue;
       }
-      if (ch === '/' && next === '*') {
+      if (code === 47 && nextCode === 42) {
+        flush(i);
         i += 2;
-        while (i + 1 < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
+        while (i + 1 < len && !(source.charCodeAt(i) === 42 && source.charCodeAt(i + 1) === 47)) i++;
         i = Math.min(len, i + 2);
-        if (!atLineStart) out += ' ';
+        if (!atLineStart) chunks.push(' ');
+        segStart = i;
         continue;
       }
-      if (ch === '/' && next !== '/' && next !== '*' && canAllowRegex(lastSig, lastWord)) {
-        const start = i;
+      if (code === 47 && nextCode !== 47 && nextCode !== 42 && canAllowRegex(lastSig, lastWord)) {
         i++;
         let inClass = false;
-        while (i < len && source[i] !== '\n') {
-          if (source[i] === '\\') { i += 2; continue; }
-          if (source[i] === '[') { inClass = true; i++; continue; }
-          if (source[i] === ']') { inClass = false; i++; continue; }
-          if (source[i] === '/' && !inClass) { i++; break; }
+        while (i < len && source.charCodeAt(i) !== 10) {
+          const rc = source.charCodeAt(i);
+          if (rc === 92) { i += 2; continue; }
+          if (rc === 91) { inClass = true; i++; continue; }
+          if (rc === 93) { inClass = false; i++; continue; }
+          if (rc === 47 && !inClass) { i++; break; }
           i++;
         }
-        while (i < len && /[a-z]/i.test(source[i])) i++;
-        out += source.slice(start, i);
+        while (i < len) {
+          const fc = source.charCodeAt(i);
+          if ((fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122)) i++;
+          else break;
+        }
         atLineStart = false;
         lastSig = '/';
         lastWord = '';
         continue;
       }
-      if (ch === '\'' || ch === '"') {
-        const start = i;
-        const q = ch;
+      if (code === 39 || code === 34) {
+        const q = code;
         i++;
         while (i < len) {
-          if (source[i] === '\\') { i += 2; continue; }
-          if (source[i] === q) { i++; break; }
+          const sc = source.charCodeAt(i);
+          if (sc === 92) { i += 2; continue; }
+          if (sc === q) { i++; break; }
           i++;
         }
-        out += source.slice(start, i);
         atLineStart = false;
-        lastSig = q;
+        lastSig = q === 39 ? '\'' : '"';
         lastWord = '';
         continue;
       }
-      if (ch === '`') {
-        const start = i;
+      if (code === 96) {
         i++;
-        let depth = 0;
-        while (i < len) {
-          if (source[i] === '\\') { i += 2; continue; }
-          if (source[i] === '$' && source[i + 1] === '{') { depth++; i += 2; continue; }
-          if (source[i] === '}' && depth > 0) { depth--; i++; continue; }
-          if (source[i] === '`' && depth === 0) { i++; break; }
-          i++;
-        }
-        out += source.slice(start, i);
-        atLineStart = false;
-        lastSig = '`';
-        lastWord = '';
+        scanTemplateChunk();
         continue;
       }
-      if (ch === '\n') {
-        out += '\n';
+      if (tplStack.length > 0) {
+        if (code === 123) {
+          tplStack[tplStack.length - 1]++;
+          atLineStart = false;
+          lastSig = '{';
+          lastWord = '';
+          i++;
+          continue;
+        }
+        if (code === 125) {
+          if (tplStack[tplStack.length - 1] === 0) {
+            tplStack.pop();
+            i++;
+            scanTemplateChunk();
+            continue;
+          }
+          tplStack[tplStack.length - 1]--;
+          atLineStart = false;
+          lastSig = '}';
+          lastWord = '';
+          i++;
+          continue;
+        }
+      }
+      if (code === 10) {
         atLineStart = true;
         i++;
         continue;
       }
-      if (ch === '\r') {
+      if (code === 13) {
+        flush(i);
         i++;
+        segStart = i;
         continue;
       }
-      if (/[A-Za-z_$]/.test(ch)) {
+      if (isIdentStartCode(code)) {
         const start = i;
-        while (i < len && /[A-Za-z0-9_$]/.test(source[i])) i++;
+        i++;
+        while (i < len && isIdentPartCode(source.charCodeAt(i))) i++;
         const word = source.slice(start, i);
-        out += word;
         atLineStart = false;
         lastSig = word[word.length - 1];
         lastWord = word;
         continue;
       }
-      out += ch;
       atLineStart = false;
-      if (ch !== ' ' && ch !== '\t') {
-        lastSig = ch;
+      if (code !== 32 && code !== 9) {
+        lastSig = source[i];
         lastWord = '';
       }
       i++;
     }
-    return out;
+    if (chunks.length === 0 && segStart === 0) return source;
+    flush(len);
+    return chunks.length === 1 ? chunks[0] : chunks.join('');
   }
 
   function commonParentDir(absPaths) {

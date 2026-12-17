@@ -258,4 +258,34 @@ describe('Bun.build()', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('minifies large 300KB modules with nested template literals in linear time', async () => {
+    const dir = makeTempDir('home-bun-build-minify-perf-')
+    try {
+      const blocks: string[] = []
+      for (let i = 0; i < 2000; i++) {
+        blocks.push(`  // comment line ${i}\n  const v${i} = \`item-\${\`nested-}-{\${${i}}}\`}-end\`;\n`)
+      }
+      fs.writeFileSync(
+        path.join(dir, 'large.ts'),
+        `export function runLarge(): string {\n${blocks.join('')}  return \`\${v0}|\${v1999}|\${__BUILD_TAG__}\`;\n}\n`,
+      )
+      const outdir = path.join(dir, 'dist')
+      const t0 = Date.now()
+      const res = await Bun.build({
+        entrypoints: [path.join(dir, 'large.ts')],
+        outdir,
+        target: 'bun',
+        minify: true,
+        define: { __BUILD_TAG__: '"fast"' },
+      })
+      const elapsed = Date.now() - t0
+      expect(res.success).toBe(true)
+      expect(elapsed).toBeLessThan(5000)
+      const mod = await import(path.join(outdir, 'large.js'))
+      expect(mod.runLarge()).toBe('item-nested-}-{0}-end|item-nested-}-{1999}-end|fast')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
