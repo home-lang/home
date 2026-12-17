@@ -6677,6 +6677,19 @@ pub const Printer = struct {
                     continue;
                 }
             }
+            // Legacy `useDefineForClassFields: false` erases uninitialized
+            // public fields (`x: number;`) rather than emitting `x;` (which
+            // would [[Define]] `x: undefined` on every instance).
+            if (!self.options.use_define_for_class_fields and self.hir.kindOf(m) == .object_property) {
+                const op = hir_mod.objectPropertyOf(self.hir, m);
+                if (op.value == hir_mod.none_node_id and
+                    !op.is_method and
+                    !op.is_accessor and
+                    self.privateFieldName(op.key) == null)
+                {
+                    continue;
+                }
+            }
             try self.write(self.options.newline);
             try self.indent();
             switch (self.hir.kindOf(m)) {
@@ -6820,6 +6833,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static) continue;
             if (op.value == hir_mod.none_node_id) continue;
             if (self.privateFieldName(op.key) != null) continue;
@@ -6865,6 +6879,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static) continue;
             if (op.value == hir_mod.none_node_id) continue;
             if (self.privateFieldName(op.key) == null) continue;
@@ -6893,6 +6908,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static) continue;
             if (op.value == hir_mod.none_node_id) {
                 if (self.options.sound_jit_preinit_class_fields and
@@ -7873,6 +7889,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static) continue;
             if (op.value == hir_mod.none_node_id) {
                 if (self.options.sound_jit_preinit_class_fields and
@@ -8029,6 +8046,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (!op.is_static or op.value == hir_mod.none_node_id) continue;
             if (self.privateFieldName(op.key)) |spf| {
                 // Static private field init: assign the bare var.
@@ -8192,12 +8210,17 @@ pub const Printer = struct {
         try self.writeSemi();
     }
 
-    /// True when a class method has no runtime body — abstract methods,
-    /// overload signatures, and `declare`-class methods. Emitting their
-    /// bodyless signature `f();` would be invalid JS, so they're omitted.
+    /// True when a class member has no runtime representation — abstract
+    /// methods, overload signatures, `declare`-class methods, and `declare` /
+    /// `abstract` property declarations. Emitting them would either be
+    /// invalid JS (`f();`) or define spurious `undefined` own properties.
     fn memberIsAbstract(self: *const Printer, m: NodeId) bool {
         return switch (self.hir.kindOf(m)) {
             .fn_decl, .fn_expr, .arrow_fn => hir_mod.fnDeclOf(self.hir, m).body == hir_mod.none_node_id,
+            .object_property => blk: {
+                const op = hir_mod.objectPropertyOf(self.hir, m);
+                break :blk op.is_abstract or op.is_declare;
+            },
             else => false,
         };
     }
@@ -8974,6 +8997,7 @@ pub const Printer = struct {
         for (hir_mod.classMembers(self.hir, class_node)) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static or op.is_accessor) continue;
             if (self.privateFieldName(op.key) != null) continue;
             return true;
@@ -9218,7 +9242,14 @@ pub const Printer = struct {
             .logical_op => try self.printLogical(node, level),
             .conditional => try self.printConditional(node, level),
             .assignment => try self.printAssignment(node, level),
-            .call_expr => try self.printCall(node),
+            .call_expr => {
+                const c = hir_mod.callOf(self.hir, node);
+                if (c.is_instantiation) {
+                    try self.printExpr(c.callee, level);
+                } else {
+                    try self.printCall(node);
+                }
+            },
             .new_expr => try self.printNew(node),
             // Spread element in a call-arg / new-arg position (array and
             // object literals handle their own spread). Native `...expr`.
@@ -10334,6 +10365,11 @@ pub const Printer = struct {
         // contexts) don't inherit it.
         const wrap_call = self.forbid_call;
         self.forbid_call = false;
+        // Instantiation expression `fn<T>` — type-only, no runtime call.
+        if (p.is_instantiation) {
+            try self.printExpression(p.callee);
+            return;
+        }
         // Tagged template `tag`…`` — re-render natively.
         if (p.is_tagged_template) {
             try self.printTaggedTemplate(node, p);
@@ -10840,6 +10876,12 @@ pub const Printer = struct {
             } else {
                 try self.printExpr(e, .comma);
             }
+        }
+        // A trailing hole needs an explicit `,` so JS doesn't treat the
+        // preceding separator as a mere trailing comma (e.g. `[,]` has
+        // length 1, `[a,,]` has length 2, `[,,,,,]` has length 5).
+        if (elements.len > 0 and elements[elements.len - 1] == hir_mod.none_node_id) {
+            try self.write(",");
         }
         try self.write("]");
     }
@@ -17809,4 +17851,74 @@ test "emit: sound JIT lowers readonly numeric arrays to Float64Array (#819)" {
     try T.expect(std.mem.indexOf(u8, jit_out, "const vec = new Float64Array([0, 1, 2]);") != null);
     // Plain mutable `number[]` stays an Array so `.push()` etc. preserve semantics.
     try T.expect(std.mem.indexOf(u8, jit_out, "const dynamic = [1, 2, 3];") != null);
+}
+
+test "emit: sparse array literals preserve trailing holes" {
+    const cases = [_]struct { src: []const u8, expected: []const u8 }{
+        .{ .src = "const a = [,];", .expected = "const a = [,];" },
+        .{ .src = "const b = [,,];", .expected = "const b = [, ,];" },
+        .{ .src = "const c = [five,,];", .expected = "const c = [five, ,];" },
+        .{ .src = "const d = [a, b,,,];", .expected = "const d = [a, b, , ,];" },
+        .{ .src = "const e = [,,,,,];", .expected = "const e = [, , , , ,];" },
+        .{ .src = "const f = [1,];", .expected = "const f = [1];" },
+        .{ .src = "const g = [1, , 2];", .expected = "const g = [1, , 2];" },
+    };
+    for (cases) |tc| {
+        const out = try emit(tc.src);
+        defer T.allocator.free(out);
+        try T.expect(std.mem.indexOf(u8, out, tc.expected) != null);
+    }
+}
+
+test "emit: TypeScript instantiation expressions erase type args without emitting calls" {
+    const src =
+        \\function discover<T>(load: () => T = loadConfig<T>) {
+        \\  const f = identity<string>;
+        \\  const m = obj.make<number, boolean>;
+        \\  const call = loadConfig<T>();
+        \\  return [load, f, m, call];
+        \\}
+        \\class Sub<T> extends Mixin(Base)<T> {}
+    ;
+    const out = try emit(src);
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "load = loadConfig)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "load = loadConfig()") == null);
+    try T.expect(std.mem.indexOf(u8, out, "const f = identity;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "const m = obj.make;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "const call = loadConfig();") != null);
+    try T.expect(std.mem.indexOf(u8, out, "class Sub extends Mixin(Base)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Mixin(Base)()") == null);
+}
+
+test "emit: erase declare and abstract class fields and uninitialized fields under useDefineForClassFields=false" {
+    const src =
+        \\abstract class Node<T> {
+        \\  data: T;
+        \\  declare children: Node<T>[] | undefined;
+        \\  declare static tag: string;
+        \\  declare [sym]: number;
+        \\  abstract label: string;
+        \\  constructor(data: T) { this.data = data; }
+        \\}
+    ;
+    const out_def = try emitWithOpts(src, .{ .es_target = .es2022, .use_define_for_class_fields = true });
+    defer T.allocator.free(out_def);
+    try T.expect(std.mem.indexOf(u8, out_def, "data;") != null);
+    try T.expect(std.mem.indexOf(u8, out_def, "children") == null);
+    try T.expect(std.mem.indexOf(u8, out_def, "tag") == null);
+    try T.expect(std.mem.indexOf(u8, out_def, "sym") == null);
+    try T.expect(std.mem.indexOf(u8, out_def, "label") == null);
+
+    const out_legacy = try emitWithOpts(src, .{ .es_target = .es2022, .use_define_for_class_fields = false });
+    defer T.allocator.free(out_legacy);
+    try T.expect(std.mem.indexOf(u8, out_legacy, "\n  data;") == null);
+    try T.expect(std.mem.indexOf(u8, out_legacy, "children") == null);
+    try T.expect(std.mem.indexOf(u8, out_legacy, "label") == null);
+
+    const out_jit = try emitWithOpts(src, .{ .sound_jit_preinit_class_fields = true });
+    defer T.allocator.free(out_jit);
+    try T.expect(std.mem.indexOf(u8, out_jit, "this.data = undefined;") != null);
+    try T.expect(std.mem.indexOf(u8, out_jit, "this.children = undefined;") == null);
+    try T.expect(std.mem.indexOf(u8, out_jit, "this.label = undefined;") == null);
 }
