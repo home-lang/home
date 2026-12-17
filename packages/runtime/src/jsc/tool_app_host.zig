@@ -2407,15 +2407,16 @@ fn fsReadIntoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     const max_len = @min(req_len, slice.len - target_off);
 
     const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
-    if (fd < 0) return api.JSValueMakeNumber(cx, -1);
+    if (fd < 0) return makeJsString(cx, errnoName(std.posix.errno(fd)));
     defer _ = c.close(fd);
 
     var total: usize = 0;
     while (total < max_len) {
         const n = c.pread(fd, slice.ptr + target_off + total, max_len - total, file_off + @as(c.off_t, @intCast(total)));
         if (n < 0) {
-            if (std.posix.errno(n) == .INTR) continue;
-            if (total == 0) return api.JSValueMakeNumber(cx, -1);
+            const err = std.posix.errno(n);
+            if (err == .INTR) continue;
+            if (total == 0) return makeJsString(cx, errnoName(err));
             break;
         }
         if (n == 0) break;
@@ -2440,12 +2441,15 @@ fn fsWriteFromNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
     else
         .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
     const fd = c.open(path_z.ptr, flags, @as(c_uint, 0o666));
-    if (fd < 0) return api.JSValueMakeNumber(cx, -1);
+    if (fd < 0) return makeJsString(cx, errnoName(std.posix.errno(fd)));
     defer _ = c.close(fd);
 
     if (src_off >= slice.len or req_len == 0) return api.JSValueMakeNumber(cx, 0);
     const to_write = @min(req_len, slice.len - src_off);
-    if (!writeAllFd(fd, slice[src_off .. src_off + to_write])) return api.JSValueMakeNumber(cx, -1);
+    if (!writeAllFd(fd, slice[src_off .. src_off + to_write])) {
+        const err = std.posix.errno(-1);
+        return makeJsString(cx, errnoName(err));
+    }
     return api.JSValueMakeNumber(cx, @floatFromInt(to_write));
 }
 
