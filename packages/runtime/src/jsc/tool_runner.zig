@@ -502,6 +502,7 @@ fn runSourceImpl(
         );
         post_hook.deinit(allocator);
     }
+    tool_runtime.ffi.install(allocator, ctx, global);
     tool_runtime.modules.installWithConditions(allocator, ctx, global, conditions);
 
     const evaluation = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, source, source_url, 1);
