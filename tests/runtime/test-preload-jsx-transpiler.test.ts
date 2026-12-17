@@ -72,4 +72,24 @@ console.log(JSON.stringify(el));
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('bare home test with no arguments discovers test and spec files in JS/TS projects', () => {
+    const dir = makeTempDir('home-bare-test-')
+    try {
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'bare-test-pkg', type: 'module' }))
+      fs.mkdirSync(path.join(dir, 'test'), { recursive: true })
+      fs.writeFileSync(
+        path.join(dir, 'test', 'alpha.spec.mts'),
+        `import { expect, test } from 'bun:test';
+test('bare discovery runs spec.mts', () => {
+  expect(2 + 3).toBe(5);
+});
+`,
+      )
+      const res = spawnSync(process.execPath, ['test'], { encoding: 'utf8', cwd: dir })
+      expect(res.status).toBe(0)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

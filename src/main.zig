@@ -6266,8 +6266,13 @@ pub fn main(init: std.process.Init) !void {
                 return;
             }
         }
-        if ((std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) and args.len >= 3) {
-            if (!isHomeSourceFile(args[2]) and !std.mem.startsWith(u8, args[2], "--bun-corpus") and !std.mem.eql(u8, args[2], "--help") and !std.mem.eql(u8, args[2], "-h")) {
+        if (std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) {
+            if (args.len >= 3) {
+                if (!isHomeSourceFile(args[2]) and !argsForceHomeTestRunner(args[2..]) and !std.mem.startsWith(u8, args[2], "--bun-corpus") and !std.mem.eql(u8, args[2], "--help") and !std.mem.eql(u8, args[2], "-h")) {
+                    try tool_runner.runUnifiedCli(init);
+                    return;
+                }
+            } else if (isJsLikeTestProject(args[2..]) and !argsForceHomeTestRunner(args[2..])) {
                 try tool_runner.runUnifiedCli(init);
                 return;
             }

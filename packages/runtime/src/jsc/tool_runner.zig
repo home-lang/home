@@ -1048,7 +1048,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, command, "test")) {
+    if (std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) {
         const cwd = try std.process.currentPathAlloc(g_io, allocator);
         defer allocator.free(cwd);
         var test_files: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -1143,8 +1143,16 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                         std.mem.endsWith(u8, base, ".test.jsx") or
                         std.mem.endsWith(u8, base, ".test.mts") or
                         std.mem.endsWith(u8, base, ".test.mjs") or
+                        std.mem.endsWith(u8, base, ".test.cts") or
+                        std.mem.endsWith(u8, base, ".test.cjs") or
                         std.mem.endsWith(u8, base, ".spec.ts") or
-                        std.mem.endsWith(u8, base, ".spec.js");
+                        std.mem.endsWith(u8, base, ".spec.tsx") or
+                        std.mem.endsWith(u8, base, ".spec.js") or
+                        std.mem.endsWith(u8, base, ".spec.jsx") or
+                        std.mem.endsWith(u8, base, ".spec.mts") or
+                        std.mem.endsWith(u8, base, ".spec.mjs") or
+                        std.mem.endsWith(u8, base, ".spec.cts") or
+                        std.mem.endsWith(u8, base, ".spec.cjs");
                     if (is_test) {
                         const full = try std.fs.path.join(allocator, &.{ resolved, entry.path });
                         try discovered.append(allocator, full);
