@@ -6224,6 +6224,7 @@ pub fn main(init: std.process.Init) !void {
     // completely replacing the retired `home-tool` and `home-app` binaries.
     if (comptime build_options.has_tool_runner) {
         const is_js_ts_file = std.mem.endsWith(u8, command, ".js") or
+            std.mem.endsWith(u8, command, ".jsx") or
             std.mem.endsWith(u8, command, ".mjs") or
             std.mem.endsWith(u8, command, ".cjs") or
             std.mem.endsWith(u8, command, ".ts") or

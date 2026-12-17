@@ -2563,17 +2563,46 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     function makeCompatTranspiler(OrigTranspiler) {
+      const kTransformEx = Symbol.for('home.internal.transpileEsm');
+      const transformEx = OrigTranspiler && typeof OrigTranspiler[kTransformEx] === 'function'
+        ? OrigTranspiler[kTransformEx]
+        : null;
+      if (transformEx) {
+        try { delete OrigTranspiler[kTransformEx]; } catch {}
+      }
+      const VALID_LOADERS = new Set(['js', 'jsx', 'ts', 'tsx']);
       return class Transpiler {
         constructor(options = {}) {
           if (options === null || typeof options !== 'object' || Array.isArray(options)) {
             throw new TypeError('Transpiler requires an options object');
           }
-          this._loader = options.loader || 'ts';
+          const ldr = options.loader || 'ts';
+          if (!VALID_LOADERS.has(ldr)) {
+            throw new TypeError(`Unsupported Transpiler loader: ${String(ldr)}`);
+          }
+          this._loader = ldr;
+          this._target = options.target || 'browser';
+          this._define = options.define && typeof options.define === 'object' ? Object.entries(options.define) : null;
           this._inner = new OrigTranspiler({ loader: 'ts' });
         }
         transformSync(code, loader) {
           if (typeof code !== 'string') throw new TypeError('Transpiler source must be a string');
-          return this._inner.transformSync(code, 'ts');
+          const effectiveLoader = loader !== undefined ? loader : this._loader;
+          if (!VALID_LOADERS.has(effectiveLoader)) {
+            throw new TypeError(`Unsupported Transpiler loader: ${String(effectiveLoader)}`);
+          }
+          let input = code;
+          if (this._define && this._define.length > 0) {
+            for (let i = 0; i < this._define.length; i++) {
+              const key = this._define[i][0];
+              const val = this._define[i][1];
+              const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              input = input.replace(new RegExp(`(?<![A-Za-z0-9_$.])${esc}(?![A-Za-z0-9_$])`, 'g'), val);
+            }
+          }
+          const isTsx = effectiveLoader === 'tsx' || effectiveLoader === 'jsx';
+          if (transformEx) return transformEx(input, isTsx);
+          return this._inner.transformSync(input, 'ts');
         }
         async transform(code, loader) {
           return this.transformSync(code, loader);
