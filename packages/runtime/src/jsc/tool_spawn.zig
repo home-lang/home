@@ -40,6 +40,7 @@ const Request = struct {
     max_buffer: usize = 1024 * 1024,
     mirror_stderr: bool = false,
     timeout_ms: u64 = 0,
+    kill_signal: u8 = 9,
     stdio: [3]@import("tool_exec_capture.zig").Stdio = .{ .pipe, .pipe, .pipe },
 };
 
@@ -90,7 +91,7 @@ fn perform(host: *Host, request: Request, result: *types.JSObject, input_value: 
             }
             const input = try inputBytes(c, input_value, host.allocator, exception);
             defer host.allocator.free(input);
-            var captured = try capture.runOptions(host.allocator, host.pool.threaded.io(), request.argv, request.cwd, &env, input, request.max_buffer, .{ .stdio = if (request.op == .spawn_sync) request.stdio else .{ .pipe, .pipe, .pipe }, .search_path = request.op == .spawn_sync, .timeout_ms = request.timeout_ms });
+            var captured = try capture.runOptions(host.allocator, host.pool.threaded.io(), request.argv, request.cwd, &env, input, request.max_buffer, .{ .stdio = if (request.op == .spawn_sync) request.stdio else .{ .pipe, .pipe, .pipe }, .search_path = request.op == .spawn_sync, .timeout_ms = request.timeout_ms, .kill_signal = request.kill_signal });
             defer captured.deinit(host.allocator);
             // execFileSync's default captures stderr and forwards the actual
             // bytes afterwards. Explicit 'pipe' leaves forwarding to the caller.

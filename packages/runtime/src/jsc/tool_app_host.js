@@ -948,7 +948,7 @@
           this._bodyBytes = input._bodyBytes;
           this._bodyStream = input._bodyStream || null;
         }
-        this.signal = (init && init.signal) || input.signal || null;
+        this.signal = (init && init.signal) || input.signal || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       } else {
         this.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
         this.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
@@ -968,7 +968,7 @@
         } else {
           this._bodyBytes = null;
         }
-        this.signal = (init && init.signal) || null;
+        this.signal = (init && init.signal) || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       }
       this.bodyUsed = false;
     }
@@ -1804,6 +1804,20 @@
       reload(nextOpts) {
         if (nextOpts && typeof nextOpts.fetch === 'function') fetchHandler = nextOpts.fetch;
         if (nextOpts && typeof nextOpts.error === 'function') errorHandler = nextOpts.error;
+      },
+      fetch(reqOrUrl, init) {
+        const req = (reqOrUrl instanceof HomeRequest || (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request))
+          ? reqOrUrl
+          : new HomeRequest(reqOrUrl, init);
+        try {
+          return Promise.resolve(fetchHandler(req, server)).catch((err) => {
+            if (errorHandler) return Promise.resolve(errorHandler(err));
+            throw err;
+          });
+        } catch (err) {
+          if (errorHandler) return Promise.resolve(errorHandler(err));
+          return Promise.reject(err);
+        }
       },
       ref() {},
       unref() {},
