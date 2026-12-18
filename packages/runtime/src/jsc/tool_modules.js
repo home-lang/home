@@ -13,6 +13,8 @@
   }
   const builtins = globalThis.__home_tool_builtins || Object.create(null);
   delete globalThis.__home_tool_builtins;
+  const AsyncLocalStorageCtor = builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
+  const evalAncestry = typeof AsyncLocalStorageCtor === 'function' ? new AsyncLocalStorageCtor() : null;
   function isBuiltin(request) {
     return Object.prototype.hasOwnProperty.call(builtins, request);
   }
@@ -213,13 +215,14 @@
       const dependency = edge.record;
       if (dependency.builtin) return dependency.exports;
       if (dependency.state === 'failed') throw dependency.error;
-      if (dependency.asynchronous && dependency.state !== 'evaluated') throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
+      if (dependency.asynchronous && dependency.state !== 'evaluated' && !dependency.executingBody) throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
       const mod = dependency.module || Module._cache[dependency.payload.path];
       if (!mod) throw moduleError('ERR_HOME_MODULE_LINK', `Dependency module not initialized: ${request}`);
       return mod.exports;
     }
     function dynamicImport(specifier, options) {
       let request;
+      const callerAncestry = evalAncestry ? evalAncestry.getStore() : null;
       try {
         // EvaluateImportCall performs ToString now (string hint, rejecting
         // Symbols), but reports conversion/loading failures through a promise.
@@ -241,7 +244,7 @@
       return Promise.resolve().then(function() {
         const root = graph(request, payload.path, true);
         if (!root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
-        return evaluateAsync(root, false, []);
+        return evaluateAsync(root, false, [], callerAncestry);
       }).then(namespaceFor);
     }
     record.execute = function() {
@@ -308,21 +311,36 @@
       throw error;
     }
   }
-  function evaluateAsync(record, asMain, ancestors) {
+  function evaluateAsync(record, asMain, ancestors, causalAncestry) {
     if (record.builtin || !record.asynchronous) return Promise.resolve(evaluateSync(record, asMain));
     if (record.state === 'failed') return Promise.reject(record.error);
     if (record.state === 'evaluated') return Promise.resolve(record);
     if (ancestors.indexOf(record) !== -1) return Promise.reject(moduleError('ERR_HOME_ASYNC_MODULE_CYCLE', `Async module cycles are not implemented: ${record.payload.path}`));
+    if (record.executingBody && causalAncestry && causalAncestry.has(record)) return Promise.resolve(record);
     if (record.promise) return record.promise;
     record.state = 'evaluating';
     prepare(record, asMain);
     const chain = ancestors.concat([record]);
+    function runBody() {
+      if (record.payload.topLevelAwait) {
+        record.executingBody = true;
+        if (evalAncestry) {
+          const prev = evalAncestry.getStore();
+          const next = new Set(prev ? Array.from(prev) : []);
+          next.add(record);
+          return evalAncestry.run(next, function() {
+            return record.execute();
+          });
+        }
+      }
+      return record.execute();
+    }
     try {
       // ECMA-262 InnerModuleEvaluation starts later independent siblings even
       // while an earlier dependency is suspended. Serial awaiting can deadlock
       // a valid graph where a later sibling resolves the earlier one's await.
       const dependencies = record.dependencies.map(function(edge) {
-        return evaluateAsync(edge.record, false, chain);
+        return evaluateAsync(edge.record, false, chain, causalAncestry);
       });
       const hasAsyncDependency = record.dependencies.some(function(edge) {
         return edge.record.asynchronous;
@@ -331,21 +349,24 @@
       // await. An extra checkpoint here would reorder sibling side effects.
       const execution = hasAsyncDependency
         ? Promise.all(dependencies).then(function() {
-          return record.execute();
+          return runBody();
         })
-        : record.execute();
+        : runBody();
       record.promise = Promise.resolve(execution).then(function() {
+        record.executingBody = false;
         record.module.loaded = true;
         record.state = 'evaluated';
         // Return the record, never raw exports: CJS may export a thenable.
         return record;
       }, function(error) {
+        record.executingBody = false;
         record.error = error;
         record.state = 'failed';
         throw error;
       });
     }
     catch (error) {
+      record.executingBody = false;
       record.error = error;
       record.state = 'failed';
       record.promise = Promise.reject(error);
@@ -398,13 +419,15 @@
   Home.startModule = function(specifier) {
     let state = 'pending';
     let failure;
+    let settledPromise = null;
     const root = graph(String(specifier), '', true);
     if (!root.asynchronous) {
       evaluateSync(root, true);
       state = 'fulfilled';
+      settledPromise = Promise.resolve();
     }
     else {
-      evaluateAsync(root, true, []).then(function() {
+      settledPromise = evaluateAsync(root, true, [], null).then(function() {
         state = 'fulfilled';
       }, function(error) {
         state = 'rejected';
@@ -413,10 +436,12 @@
     }
     // The native runner protects this closure across the engine's microtask
     // checkpoint, then invokes it. A pending or rejected entry cannot exit 0.
-    return function() {
+    const check = function() {
       if (state === 'rejected') throw failure;
       if (state !== 'fulfilled') throw moduleError('ERR_HOME_UNSETTLED_MODULE', `Module evaluation is still pending: ${specifier}`);
     };
+    check.promise = settledPromise;
+    return check;
   };
   Home.resolveModule = function(specifier, parentPath) {
     specifier = String(specifier);
