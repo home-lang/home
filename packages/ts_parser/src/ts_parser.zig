@@ -6557,13 +6557,12 @@ pub const Parser = struct {
                 } else if (self.hir.kindOf(extends) == .member_access) {
                     extends = try self.memberAccessToTypeRef(extends, args);
                 } else if (self.hir.kindOf(extends) == .call_expr) {
-                    extends = try self.builder.addCallWithTypeArgs(
+                    extends = try self.builder.addInstantiationExpression(
                         .{
                             .start = self.hir.spanOf(extends).start,
                             .end = self.tokens[self.cursor - 1].span.end,
                         },
                         extends,
-                        &.{},
                         args,
                     );
                 }
@@ -7487,6 +7486,9 @@ pub const Parser = struct {
                     mods.is_accessor,
                 );
                 self.builder.setClassFieldModifiers(prop, is_optional_member, mods.is_readonly);
+                if (mods.declare_token != null or mods.is_abstract) {
+                    self.builder.setClassFieldAmbientModifiers(prop, mods.declare_token != null, mods.is_abstract);
+                }
                 try members.append(self.gpa, prop);
                 continue;
             }
@@ -8787,6 +8789,9 @@ pub const Parser = struct {
             mods.is_override,
         );
         self.builder.setClassFieldModifiers(property, is_optional_field, mods.is_readonly);
+        if (mods.declare_token != null or mods.is_abstract) {
+            self.builder.setClassFieldAmbientModifiers(property, mods.declare_token != null, mods.is_abstract);
+        }
         return property;
     }
 
@@ -12710,10 +12715,9 @@ pub const Parser = struct {
                 const ref = try self.builder.addIdentifier(.{ .start = ref_start.span.start, .end = ref_name_end }, ref_id);
                 const operand = if (has_type_args) blk: {
                     const end_pos = self.tokens[self.cursor - 1].span.end;
-                    break :blk try self.builder.addCallWithTypeArgs(
+                    break :blk try self.builder.addInstantiationExpression(
                         .{ .start = ref_start.span.start, .end = end_pos },
                         ref,
-                        &.{},
                         type_args,
                     );
                 } else ref;
@@ -20151,7 +20155,7 @@ pub const Parser = struct {
                         }
                         const end_pos = if (self.cursor > 0) self.tokens[self.cursor - 1].span.end else self.hir.spanOf(node).end;
                         const sp: Span = .{ .start = self.hir.spanOf(node).start, .end = end_pos };
-                        node = try self.builder.addCallWithTypeArgs(sp, node, &.{}, type_args);
+                        node = try self.builder.addInstantiationExpression(sp, node, type_args);
                     } else break;
                 },
                 .open_bracket => {
@@ -20908,10 +20912,9 @@ pub const Parser = struct {
                             defer self.gpa.free(type_args);
                             try self.reportTypeArgumentsOnlyInTsIfNeeded(type_args);
                             const end_pos = self.tokens[self.cursor - 1].span.end;
-                            return try self.builder.addCallWithTypeArgs(
+                            return try self.builder.addInstantiationExpression(
                                 .{ .start = t.span.start, .end = end_pos },
                                 callee,
-                                &.{},
                                 type_args,
                             );
                         }
