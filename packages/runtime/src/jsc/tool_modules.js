@@ -137,6 +137,9 @@
     error.code = code;
     return error;
   }
+  function isCompatMode() {
+    return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
+  }
   function link(specifier, parentPath, importMode) {
     if (isBuiltin(specifier)) {
       const key = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
@@ -213,7 +216,11 @@
       const dependency = edge.record;
       if (dependency.builtin) return dependency.exports;
       if (dependency.state === 'failed') throw dependency.error;
-      if (dependency.asynchronous && dependency.state !== 'evaluated') throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
+      if (dependency.asynchronous && dependency.state !== 'evaluated') {
+        if (!isCompatMode() || (dependency.state !== 'evaluating' && dependency.state !== 'evaluating-async')) {
+          throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
+        }
+      }
       const mod = dependency.module || Module._cache[dependency.payload.path];
       if (!mod) throw moduleError('ERR_HOME_MODULE_LINK', `Dependency module not initialized: ${request}`);
       return mod.exports;
@@ -256,7 +263,7 @@
       // The arrow retains the wrapper's receiver/arguments and returns an async
       // module's promise directly, without an extra async adoption boundary.
       const source = payload.esModule
-        ? `return (${record.asynchronous ? 'async ' : ''}() => {\n${payload.source}\n})();`
+        ? `return (${(isCompatMode() ? !!payload.topLevelAwait : record.asynchronous) ? 'async ' : ''}() => {\n${payload.source}\n})();`
         : payload.source;
       // ECMA-262 Strict Mode Code: modules and their enclosed functions are
       // strict. Apply this to the receiver-owning wrapper as well as the arrow.
@@ -308,8 +315,197 @@
       throw error;
     }
   }
+  let asyncEvalOrder = 0;
+  function createCapability() {
+    let resolveFn;
+    let rejectFn;
+    const promise = new Promise(function(resolve, reject) {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    return { promise: promise, resolve: resolveFn, reject: rejectFn, settled: false };
+  }
+  function resolveCapability(cap, value) {
+    if (!cap || cap.settled) return;
+    cap.settled = true;
+    cap.resolve(value);
+  }
+  function rejectCapability(cap, error) {
+    if (!cap || cap.settled) return;
+    cap.settled = true;
+    cap.reject(error);
+  }
+  function gatherAvailableAncestors(module, execList) {
+    const parents = module.asyncParentModules || [];
+    for (let i = 0; i < parents.length; i++) {
+      const m = parents[i];
+      if (execList.indexOf(m) !== -1) continue;
+      if (m.cycleRoot && m.cycleRoot.state === 'failed') continue;
+      if (m.state === 'failed' || m.state === 'evaluated') continue;
+      m.pendingAsyncDependencies -= 1;
+      if (m.pendingAsyncDependencies === 0) {
+        execList.push(m);
+        if (!m.payload.topLevelAwait) {
+          gatherAvailableAncestors(m, execList);
+        }
+      }
+    }
+  }
+  function asyncModuleExecutionRejected(module, error) {
+    if (module.state === 'failed') return;
+    module.state = 'failed';
+    module.error = error;
+    module.asyncEvaluation = 0;
+    if (module.topLevelCapability) rejectCapability(module.topLevelCapability, error);
+    const parents = module.asyncParentModules || [];
+    for (let i = 0; i < parents.length; i++) {
+      asyncModuleExecutionRejected(parents[i], error);
+    }
+    if (module.cycleRoot && module.cycleRoot !== module && module.cycleRoot.state !== 'failed') {
+      asyncModuleExecutionRejected(module.cycleRoot, error);
+    }
+  }
+  function asyncModuleExecutionFulfilled(module) {
+    if (module.state === 'failed' || module.state === 'evaluated') return;
+    module.asyncEvaluation = 0;
+    module.module.loaded = true;
+    module.state = 'evaluated';
+    if (module.topLevelCapability) resolveCapability(module.topLevelCapability, module);
+    const execList = [];
+    gatherAvailableAncestors(module, execList);
+    execList.sort(function(a, b) {
+      return (a.asyncEvaluation || 0) - (b.asyncEvaluation || 0);
+    });
+    for (let i = 0; i < execList.length; i++) {
+      const m = execList[i];
+      if (m.state === 'failed' || m.state === 'evaluated') continue;
+      if (m.payload.topLevelAwait) {
+        executeAsyncModule(m);
+      } else {
+        try {
+          m.execute();
+        } catch (error) {
+          asyncModuleExecutionRejected(m, error);
+          continue;
+        }
+        m.asyncEvaluation = 0;
+        m.module.loaded = true;
+        m.state = 'evaluated';
+        if (m.topLevelCapability) resolveCapability(m.topLevelCapability, m);
+      }
+    }
+  }
+  function executeAsyncModule(module) {
+    try {
+      const result = module.execute();
+      Promise.resolve(result).then(function() {
+        asyncModuleExecutionFulfilled(module);
+      }, function(error) {
+        asyncModuleExecutionRejected(module, error);
+      });
+    } catch (error) {
+      asyncModuleExecutionRejected(module, error);
+    }
+  }
+  function innerModuleEvaluation(module, stack, index, asMain) {
+    if (module.builtin) return index;
+    if (module.state === 'evaluated') return index;
+    if (module.state === 'failed') throw module.error;
+    if (module.state === 'evaluating' || module.state === 'evaluating-async') return index;
+    if (!module.asynchronous) {
+      evaluateSync(module, asMain);
+      return index;
+    }
+    module.state = 'evaluating';
+    module.dfsIndex = index;
+    module.dfsAncestorIndex = index;
+    module.pendingAsyncDependencies = 0;
+    module.asyncParentModules = [];
+    module.asyncEvaluation = 0;
+    prepare(module, asMain);
+    index += 1;
+    stack.push(module);
+    for (let i = 0; i < module.dependencies.length; i++) {
+      const dep = module.dependencies[i].record;
+      if (dep.builtin) continue;
+      index = innerModuleEvaluation(dep, stack, index, false);
+      if (dep.state === 'evaluating') {
+        module.dfsAncestorIndex = Math.min(module.dfsAncestorIndex, dep.dfsAncestorIndex);
+        if (dep.asyncEvaluation > 0 && dep.asyncParentModules.indexOf(module) === -1) {
+          dep.asyncParentModules.push(module);
+          module.pendingAsyncDependencies += 1;
+        }
+      } else {
+        const depRoot = dep.cycleRoot || dep;
+        if (depRoot.state === 'failed') throw depRoot.error;
+        if (depRoot.state === 'evaluating-async' && depRoot.asyncParentModules.indexOf(module) === -1) {
+          depRoot.asyncParentModules.push(module);
+          module.pendingAsyncDependencies += 1;
+        }
+      }
+    }
+    if (module.pendingAsyncDependencies > 0 || module.payload.topLevelAwait) {
+      module.asyncEvaluation = ++asyncEvalOrder;
+      if (module.pendingAsyncDependencies === 0) {
+        executeAsyncModule(module);
+      }
+    } else {
+      module.execute();
+    }
+    if (module.dfsAncestorIndex === module.dfsIndex) {
+      let done = false;
+      while (!done) {
+        const required = stack.pop();
+        required.cycleRoot = module;
+        if (required.state !== 'failed') {
+          if (required.asyncEvaluation > 0) {
+            required.state = 'evaluating-async';
+          } else {
+            required.module.loaded = true;
+            required.state = 'evaluated';
+          }
+        }
+        if (required === module) done = true;
+      }
+    }
+    return index;
+  }
+  function evaluateAsyncGraph(root, asMain) {
+    if (root.builtin || !root.asynchronous) return Promise.resolve(evaluateSync(root, asMain));
+    if (root.state === 'failed') return Promise.reject(root.error);
+    if (root.state === 'evaluated') return Promise.resolve(root);
+    if (root.state === 'evaluating-async') {
+      const target = root.cycleRoot || root;
+      if (target.topLevelCapability) return target.topLevelCapability.promise;
+      target.topLevelCapability = createCapability();
+      return target.topLevelCapability.promise;
+    }
+    const capability = createCapability();
+    root.topLevelCapability = capability;
+    const stack = [];
+    try {
+      innerModuleEvaluation(root, stack, 0, asMain);
+      if (root.state === 'evaluated') {
+        resolveCapability(capability, root);
+      } else if (root.state === 'failed') {
+        rejectCapability(capability, root.error);
+      }
+    } catch (error) {
+      for (let i = 0; i < stack.length; i++) {
+        stack[i].state = 'failed';
+        stack[i].error = error;
+        stack[i].asyncEvaluation = 0;
+      }
+      root.state = 'failed';
+      root.error = error;
+      root.asyncEvaluation = 0;
+      rejectCapability(capability, error);
+    }
+    return capability.promise;
+  }
   function evaluateAsync(record, asMain, ancestors) {
     if (record.builtin || !record.asynchronous) return Promise.resolve(evaluateSync(record, asMain));
+    if (isCompatMode()) return evaluateAsyncGraph(record, asMain);
     if (record.state === 'failed') return Promise.reject(record.error);
     if (record.state === 'evaluated') return Promise.resolve(record);
     if (ancestors.indexOf(record) !== -1) return Promise.reject(moduleError('ERR_HOME_ASYNC_MODULE_CYCLE', `Async module cycles are not implemented: ${record.payload.path}`));
