@@ -2475,4 +2475,178 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     static decode(bytes) { return new BunImage(bytes); }
   }
   bunApi.Image = BunImage;
+
+  // ---- Bun.resolveSync & Bun.resolve ----
+  if (typeof bunApi.resolveSync !== 'function') {
+    bunApi.resolveSync = function resolveSync(specifier, root) {
+      if (globalThis.Home && typeof globalThis.Home.resolveSync === 'function') {
+        return globalThis.Home.resolveSync(specifier, root);
+      }
+      throw new Error(`Cannot resolve "${String(specifier)}"`);
+    };
+  }
+  if (typeof bunApi.resolve !== 'function') {
+    bunApi.resolve = function resolve(specifier, root) {
+      return Promise.resolve().then(() => bunApi.resolveSync(specifier, root));
+    };
+  }
+
+  // ---- Bun.YAML.stringify (YAML 1.2 block & flow serializer matching Bun) ----
+  if (bunApi.YAML && typeof bunApi.YAML.stringify !== 'function') {
+    const YAML_RESERVED = /^(?:true|false|null|~|yes|no|on|off|y|n|\+?\.inf|-\.inf|\.nan)$/i;
+    const YAML_NUMERIC = /^[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|(?:\d[\d_]*)(?:\.[\d_]*)?(?:[eE][+-]?\d+)?|\.\d[\d_]*(?:[eE][+-]?\d+)?)$/;
+    const YAML_START_SPECIAL = /^[-?:,\[\]{}#&*!|>'"%@`]/;
+
+    function yamlNeedsQuotes(str, flow) {
+      if (str.length === 0) return true;
+      if (str.trim() !== str) return true;
+      if (/[\x00-\x1f\x7f\u0085\u2028\u2029\\"]/.test(str)) return true;
+      if (YAML_RESERVED.test(str) || YAML_NUMERIC.test(str)) return true;
+      if (YAML_START_SPECIAL.test(str)) return true;
+      if (str.includes(': ') || str.includes(' #') || str.endsWith(':')) return true;
+      if (flow && /[,[\]{}]/.test(str)) return true;
+      return false;
+    }
+
+    function yamlFormatString(str, flow) {
+      return yamlNeedsQuotes(str, flow) ? JSON.stringify(str) : str;
+    }
+
+    function yamlFormatKey(key, flow) {
+      return yamlNeedsQuotes(key, flow) ? JSON.stringify(key) : key;
+    }
+
+    function yamlIsOmitted(v) {
+      return v === undefined || typeof v === 'function' || typeof v === 'symbol';
+    }
+
+    function yamlApplyReplacer(holder, key, val, replacerFn) {
+      if (val && typeof val === 'object' && typeof val.toJSON === 'function') {
+        val = val.toJSON(key);
+      }
+      if (replacerFn) {
+        val = replacerFn.call(holder, key, val);
+      }
+      return val;
+    }
+
+    bunApi.YAML.stringify = function stringify(value, replacer, space) {
+      let indentUnit = '';
+      if (typeof space === 'number' && Number.isFinite(space) && space > 0) {
+        indentUnit = ' '.repeat(Math.min(10, Math.floor(space)));
+      } else if (typeof space === 'string' && space.length > 0) {
+        indentUnit = space.slice(0, 10);
+      }
+      const replacerFn = typeof replacer === 'function' ? replacer : null;
+      const allowKeys = Array.isArray(replacer) ? replacer.map(k => String(k)) : null;
+      const seen = new Set();
+
+      const rootHolder = { '': value };
+      const rootVal = yamlApplyReplacer(rootHolder, '', value, replacerFn);
+      if (yamlIsOmitted(rootVal)) return undefined;
+
+      function formatScalar(v, flow) {
+        if (v === null) return 'null';
+        const t = typeof v;
+        if (t === 'boolean') return v ? 'true' : 'false';
+        if (t === 'number') {
+          if (Number.isNaN(v)) return '.nan';
+          if (v === Infinity) return '.inf';
+          if (v === -Infinity) return '-.inf';
+          return Object.is(v, -0) ? '0' : String(v);
+        }
+        if (t === 'bigint') return String(v);
+        if (t === 'string') return yamlFormatString(v, flow);
+        return 'null';
+      }
+
+      function serializeFlow(v) {
+        if (v === null || typeof v !== 'object') return formatScalar(v, true);
+        if (seen.has(v)) throw new TypeError('Converting circular structure to YAML');
+        seen.add(v);
+        try {
+          if (Array.isArray(v)) {
+            if (v.length === 0) return '[]';
+            const items = [];
+            for (let i = 0; i < v.length; i++) {
+              const item = yamlApplyReplacer(v, String(i), v[i], replacerFn);
+              items.push(yamlIsOmitted(item) ? 'null' : serializeFlow(item));
+            }
+            return '[' + items.join(',') + ']';
+          }
+          const keys = allowKeys ? allowKeys.filter(k => Object.prototype.hasOwnProperty.call(v, k)) : Object.keys(v);
+          const pairs = [];
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const prop = yamlApplyReplacer(v, k, v[k], replacerFn);
+            if (yamlIsOmitted(prop)) continue;
+            pairs.push(`${yamlFormatKey(k, true)}: ${serializeFlow(prop)}`);
+          }
+          return '{' + pairs.join(',') + '}';
+        } finally {
+          seen.delete(v);
+        }
+      }
+
+      function isInlineBlock(v) {
+        if (v === null || typeof v !== 'object') return true;
+        if (Array.isArray(v)) return v.length === 0;
+        const keys = allowKeys ? allowKeys.filter(k => Object.prototype.hasOwnProperty.call(v, k)) : Object.keys(v);
+        for (let i = 0; i < keys.length; i++) {
+          const prop = yamlApplyReplacer(v, keys[i], v[keys[i]], replacerFn);
+          if (!yamlIsOmitted(prop)) return false;
+        }
+        return true;
+      }
+
+      function serializeBlock(v, prefix) {
+        if (v === null || typeof v !== 'object') return formatScalar(v, false);
+        if (seen.has(v)) throw new TypeError('Converting circular structure to YAML');
+        seen.add(v);
+        try {
+          if (Array.isArray(v)) {
+            if (v.length === 0) return '[]';
+            const lines = [];
+            const dashIndent = ' '.repeat(Math.max(2, indentUnit.length));
+            for (let i = 0; i < v.length; i++) {
+              const item = yamlApplyReplacer(v, String(i), v[i], replacerFn);
+              if (yamlIsOmitted(item)) {
+                lines.push(`${prefix}- null`);
+              } else if (isInlineBlock(item)) {
+                lines.push(`${prefix}- ${serializeBlock(item, prefix + dashIndent)}`);
+              } else {
+                const sub = serializeBlock(item, prefix + dashIndent);
+                const stripped = sub.startsWith(prefix + dashIndent) ? sub.slice((prefix + dashIndent).length) : sub;
+                lines.push(`${prefix}- ${stripped}`);
+              }
+            }
+            return lines.join('\n');
+          }
+          const keys = allowKeys ? allowKeys.filter(k => Object.prototype.hasOwnProperty.call(v, k)) : Object.keys(v);
+          const entries = [];
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const prop = yamlApplyReplacer(v, k, v[k], replacerFn);
+            if (!yamlIsOmitted(prop)) entries.push([k, prop]);
+          }
+          if (entries.length === 0) return '{}';
+          const lines = [];
+          for (let i = 0; i < entries.length; i++) {
+            const [k, prop] = entries[i];
+            const kStr = yamlFormatKey(k, false);
+            if (isInlineBlock(prop)) {
+              lines.push(`${prefix}${kStr}: ${serializeBlock(prop, prefix + indentUnit)}`);
+            } else {
+              lines.push(`${prefix}${kStr}:\n${serializeBlock(prop, prefix + indentUnit)}`);
+            }
+          }
+          return lines.join('\n');
+        } finally {
+          seen.delete(v);
+        }
+      }
+
+      return indentUnit.length > 0 ? serializeBlock(rootVal, '') : serializeFlow(rootVal);
+    };
+  }
 };

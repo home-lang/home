@@ -122,8 +122,28 @@
     return BufferCtor.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
   }
 
+  const APP_ERRNO_DESC = {
+    ENOENT: 'no such file or directory',
+    EACCES: 'permission denied',
+    EEXIST: 'file already exists',
+    EISDIR: 'illegal operation on a directory',
+    ENOTDIR: 'not a directory',
+    ENOTEMPTY: 'directory not empty',
+    EBADF: 'bad file descriptor',
+    EINVAL: 'invalid argument',
+    EMFILE: 'too many open files',
+    ENOSPC: 'no space left on device',
+    EPERM: 'operation not permitted',
+    EROFS: 'read-only file system',
+    EIO: 'i/o error',
+  };
+
   function makeErrnoError(code, syscall, targetPath, msg) {
-    const err = new Error(msg || `${code}: ${syscall}${targetPath ? ` '${targetPath}'` : ''}`);
+    const desc = APP_ERRNO_DESC[code];
+    const defaultMsg = desc
+      ? `${code}: ${desc}, ${syscall}${targetPath ? ` '${targetPath}'` : ''}`
+      : `${code}: ${syscall}${targetPath ? ` '${targetPath}'` : ''}`;
+    const err = new Error(msg || defaultMsg);
     err.code = code;
     err.syscall = syscall;
     if (targetPath !== undefined) err.path = targetPath;
@@ -905,6 +925,23 @@
       }
     }
     globalThis.Blob = HomeBlob;
+  } else if (globalThis.Blob.prototype && typeof globalThis.Blob.prototype.stream !== 'function') {
+    globalThis.Blob.prototype.stream = function stream() {
+      const self = this;
+      if (self._bytes instanceof Uint8Array) return makeByteStream(self._bytes);
+      return new globalThis.ReadableStream({
+        async start(controller) {
+          try {
+            const ab = await self.arrayBuffer();
+            const bytes = new Uint8Array(ab);
+            if (bytes.byteLength > 0) controller.enqueue(bytes);
+            controller.close();
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+      });
+    };
   }
 
   async function drainStreamToBytes(stream) {
@@ -1343,49 +1380,56 @@
       return progressed;
     }
 
-    const pipe = {
-      _drain: drain,
-      _hasPending() { return !closed && (queue.length > 0 || ending); },
-      write(chunk, enc, cb) {
-        if (typeof enc === 'function') { cb = enc; enc = undefined; }
-        if (closed || fd < 0) {
-          const err = makeErrnoError('EPIPE', 'write');
-          if (cb) { cb(err); return false; }
-          throw err;
-        }
-        const bytes = typeof chunk === 'string' ? BufferCtor.from(chunk, enc || 'utf8') : toUint8(chunk);
-        if (bytes.byteLength === 0) {
-          if (cb) cb(null);
-          return true;
-        }
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        queue.push({ bytes: copy, offset: 0, cb: typeof cb === 'function' ? cb : null });
-        drain();
-        return queue.length === 0;
-      },
-      flush() {
-        if (closed || fd < 0) return 0;
-        drain();
-        if (queue.length === 0) return 0;
-        return new Promise((resolve, reject) => flushWaiters.push({ resolve, reject }));
-      },
-      end(chunk, enc, cb) {
-        if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
-        else if (typeof enc === 'function') { cb = enc; enc = undefined; }
-        if (chunk !== undefined) {
-          try { this.write(chunk, enc); } catch {}
-        }
-        ending = true;
-        drain();
-        if (cb) cb();
-      },
-      destroy() {
-        ending = true;
-        finishClose();
-        failAll(makeErrnoError('EPIPE', 'write'));
-      },
-      on() { return this; },
+    const pipe = new EventEmitter();
+    pipe.writable = true;
+    pipe.destroyed = false;
+    pipe._drain = drain;
+    pipe._hasPending = function() { return !closed && (queue.length > 0 || ending); };
+    pipe.write = function(chunk, enc, cb) {
+      if (typeof enc === 'function') { cb = enc; enc = undefined; }
+      if (closed || fd < 0) {
+        const err = makeErrnoError('EPIPE', 'write');
+        if (cb) { cb(err); return false; }
+        if (pipe.listenerCount('error') > 0) { pipe.emit('error', err); return false; }
+        throw err;
+      }
+      const bytes = typeof chunk === 'string' ? BufferCtor.from(chunk, enc || 'utf8') : toUint8(chunk);
+      if (bytes.byteLength === 0) {
+        if (cb) cb(null);
+        return true;
+      }
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      queue.push({ bytes: copy, offset: 0, cb: typeof cb === 'function' ? cb : null });
+      drain();
+      return queue.length === 0;
+    };
+    pipe.flush = function() {
+      if (closed || fd < 0) return 0;
+      drain();
+      if (queue.length === 0) return 0;
+      return new Promise((resolve, reject) => flushWaiters.push({ resolve, reject }));
+    };
+    pipe.end = function(chunk, enc, cb) {
+      if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+      else if (typeof enc === 'function') { cb = enc; enc = undefined; }
+      if (chunk !== undefined) {
+        try { this.write(chunk, enc); } catch {}
+      }
+      ending = true;
+      drain();
+      pipe.writable = false;
+      pipe.emit('finish');
+      if (cb) cb();
+    };
+    pipe.destroy = function(err) {
+      ending = true;
+      pipe.writable = false;
+      pipe.destroyed = true;
+      finishClose();
+      failAll(err || makeErrnoError('EPIPE', 'write'));
+      if (err && pipe.listenerCount('error') > 0) pipe.emit('error', err);
+      pipe.emit('close');
     };
     return pipe;
   }
