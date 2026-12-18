@@ -6246,6 +6246,10 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "-F") or
             std.mem.startsWith(u8, command, "--filter=") or
             std.mem.eql(u8, command, "--workspaces") or
+            std.mem.eql(u8, command, "-c") or
+            std.mem.eql(u8, command, "--config") or
+            std.mem.startsWith(u8, command, "--config=") or
+            std.mem.eql(u8, command, "--no-config") or
             std.mem.startsWith(u8, command, "--max-old-space-size");
 
         if (is_js_ts_file or is_runtime_flag) {

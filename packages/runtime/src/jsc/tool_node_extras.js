@@ -537,6 +537,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     'sha384': 3, 'sha-384': 3,
     'sha512': 4, 'sha-512': 4,
     'md5': 5,
+    'sha3-256': 6, 'sha3_256': 6,
+    'sha3-384': 7, 'sha3_384': 7,
+    'sha3-512': 8, 'sha3_512': 8,
+    'blake2b512': 9, 'blake2b-512': 9,
+    'blake2s256': 10, 'blake2s-256': 10,
   };
 
   function toBytes(data, encoding) {
@@ -644,10 +649,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
   cryptoApi.hkdfSync = function hkdfSync(digest, ikm, salt, info, keylen) {
     const algId = ALG_MAP[String(digest || 'sha256').toLowerCase()];
-    if (algId !== 2 && algId !== 4) argError('ERR_CRYPTO_INVALID_DIGEST', `Invalid HKDF digest: ${digest}`);
+    if (algId !== 1 && algId !== 2 && algId !== 3 && algId !== 4) argError('ERR_CRYPTO_INVALID_DIGEST', `Invalid HKDF digest: ${digest}`);
     const raw = nativeHkdf(algId, toBytes(ikm), toBytes(salt), toBytes(info), keylen);
     if (!(raw instanceof Uint8Array)) throw new Error('Native HKDF failed');
     return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+  };
+
+  cryptoApi.hkdf = function hkdf(digest, ikm, salt, info, keylen, callback) {
+    if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
+    let derived;
+    try {
+      derived = cryptoApi.hkdfSync(digest, ikm, salt, info, keylen);
+    } catch (err) {
+      queueMicrotask(() => callback(err));
+      return;
+    }
+    queueMicrotask(() => callback(null, derived));
   };
 
   cryptoApi.randomFillSync = function randomFillSync(buffer, offset = 0, size) {
@@ -672,7 +689,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   };
 
   cryptoApi.getHashes = function getHashes() {
-    return ['md5', 'sha1', 'sha256', 'sha384', 'sha512'];
+    return ['blake2b512', 'blake2s256', 'md5', 'sha1', 'sha256', 'sha3-256', 'sha3-384', 'sha3-512', 'sha384', 'sha512'];
   };
 
   // ---- node:querystring ----

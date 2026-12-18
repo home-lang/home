@@ -52,6 +52,7 @@
   const bufFromStringNative = globalThis.__home_app_buf_from_string;
   const gcRequestNative = globalThis.__home_app_gc;
   const setEventTick = globalThis.__home_app_set_event_tick;
+  const quiesceTestLoop = globalThis.__home_app_quiesce_test_loop;
   const fullAppMode = Boolean(globalThis.__home_app_full_mode);
 
   const internalNames = [
@@ -69,10 +70,13 @@
     '__home_app_os_loadavg', '__home_app_os_sysinfo', '__home_app_os_network_interfaces',
     '__home_app_process_ppid', '__home_app_process_exec_path', '__home_app_buf_index_of',
     '__home_app_buf_to_string', '__home_app_buf_from_string',
-    '__home_app_gc', '__home_app_set_event_tick', '__home_app_full_mode',
+    '__home_app_gc', '__home_app_set_event_tick', '__home_app_quiesce_test_loop', '__home_app_full_mode',
   ];
   for (let i = 0; i < internalNames.length; i++) {
     try { delete globalThis[internalNames[i]]; } catch {}
+  }
+  if (typeof quiesceTestLoop === 'function' && typeof globalThis.__home_tool_run_bun_tests === 'function') {
+    globalThis.__home_tool_quiesce_test_loop = quiesceTestLoop;
   }
   if (typeof httpServeRaw === 'function' && typeof httpFinishRaw === 'function') {
     globalThis.__home_app_http_raw = { serve: httpServeRaw, finish: httpFinishRaw, stop: httpStop };

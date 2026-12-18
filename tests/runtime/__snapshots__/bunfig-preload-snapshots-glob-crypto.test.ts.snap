@@ -1,0 +1,37 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`PR #1108 runtime & test-runner compatibility snapshots matches Bun v1 .snap format across strings, ANSI, objects, arrays, and hints 1`] = `"hello "world" \\ slash"`;
+
+exports[`PR #1108 runtime & test-runner compatibility snapshots matches Bun v1 .snap format across strings, ANSI, objects, arrays, and hints 2`] = `
+"line 1
+\x1B[32mline 2 "quoted"\x1B[0m"
+`;
+
+exports[`PR #1108 runtime & test-runner compatibility snapshots matches Bun v1 .snap format across strings, ANSI, objects, arrays, and hints: structured payload 1`] = `
+{
+  "alpha": "ok",
+  "emptyArr": [],
+  "emptyObj": {},
+  "nested": {
+    "items": [
+      1,
+      
+"multi
+line"
+,
+      true,
+      null,
+    ],
+    "missing": undefined,
+  },
+  "zeta": 42,
+}
+`;
+
+exports[`PR #1108 runtime & test-runner compatibility snapshots matches Bun v1 .snap format across strings, ANSI, objects, arrays, and hints: property matcher 1`] = `
+{
+  "id": Any<String>,
+  "ok": true,
+}
+`;
+
