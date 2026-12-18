@@ -12795,8 +12795,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       zlib.createBrotliCompress = (opts) => makeBrotliStream(zlib.brotliCompressSync, opts);
       zlib.createBrotliDecompress = (opts) => makeBrotliStream(zlib.brotliDecompressSync, opts);
     }
-    if (!zlib.constants) zlib.constants = {};
-    Object.assign(zlib.constants, {
+    const brotliConsts = {
       BROTLI_OPERATION_PROCESS: 0,
       BROTLI_OPERATION_FLUSH: 1,
       BROTLI_OPERATION_FINISH: 2,
@@ -12807,7 +12806,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT: 3,
       BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE: -1,
       BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS: -10,
-    });
+    };
+    if (!zlib.constants) {
+      zlib.constants = brotliConsts;
+    } else if (!Object.isFrozen(zlib.constants)) {
+      Object.assign(zlib.constants, brotliConsts);
+    } else {
+      try { zlib.constants = Object.freeze(Object.assign({}, zlib.constants, brotliConsts)); } catch {}
+    }
   }
 
   // #858 & #512: Ensure ReadableStream.prototype.tee and direct-reader cancel(reason) conform strictly
@@ -12860,6 +12866,37 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         });
         return [makeBranch(0), makeBranch(1)];
       };
+    }
+  }
+
+  // Expose node:tty ReadStream constructor for CLI prompt libraries (e.g. @stacksjs/clapp)
+  if (builtins.tty && typeof builtins.tty.ReadStream !== 'function' && builtins.stream) {
+    const BaseReadable = builtins.stream.Duplex || builtins.stream.Readable;
+    if (typeof BaseReadable === 'function') {
+      class ReadStream extends BaseReadable {
+        constructor(fd, options) {
+          if (typeof fd !== 'number' || !Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) {
+            const err = new RangeError('fd must be a positive integer');
+            err.code = 'ERR_INVALID_FD';
+            throw err;
+          }
+          if (!builtins.tty.isatty(fd)) {
+            const err = new Error('tty.ReadStream requires an actual terminal descriptor');
+            err.code = 'ERR_TTY_INIT_FAILED';
+            throw err;
+          }
+          super(options);
+          this.fd = fd;
+          this.isTTY = true;
+          this.isRaw = false;
+        }
+        setRawMode(flag) {
+          this.isRaw = !!flag;
+          return this;
+        }
+      }
+      builtins.tty.ReadStream = ReadStream;
+      if (builtins['node:tty']) builtins['node:tty'].ReadStream = ReadStream;
     }
   }
 
