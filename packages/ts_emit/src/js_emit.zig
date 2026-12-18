@@ -1896,6 +1896,13 @@ pub const Printer = struct {
             // in the `else` branch below.
             .fn_decl, .fn_expr => try self.printFnDecl(node),
             .class_decl, .class_expr => try self.printClassDecl(node),
+            .interface_decl, .type_alias_decl, .decorator => return,
+            .labeled_stmt => {
+                const ls = hir_mod.labeledStmtOf(self.hir, node);
+                try self.printExpression(ls.label);
+                try self.write(":");
+                try self.printClauseBody(ls.body);
+            },
             .enum_decl => try self.printEnum(node),
             .namespace_decl => try self.printNamespace(node),
             else => {
@@ -17809,4 +17816,31 @@ test "emit: sound JIT lowers readonly numeric arrays to Float64Array (#819)" {
     try T.expect(std.mem.indexOf(u8, jit_out, "const vec = new Float64Array([0, 1, 2]);") != null);
     // Plain mutable `number[]` stays an Array so `.push()` etc. preserve semantics.
     try T.expect(std.mem.indexOf(u8, jit_out, "const dynamic = [1, 2, 3];") != null);
+}
+
+test "emit: labeled statements in unbraced if/else, loop, and nested label bodies" {
+    const source =
+        \\function check(a: boolean, xs: number[], ys: number[]): number {
+        \\  if (a) Y: for (const x of xs) { if (x > 0) break Y; }
+        \\  else Z: for (const x of xs) {
+        \\    for (const y of ys) {
+        \\      if (x === y) continue Z;
+        \\    }
+        \\    return 0;
+        \\  }
+        \\  Outer: Inner: for (const x of xs) {
+        \\    if (x < 0) break Outer;
+        \\  }
+        \\  return 1;
+        \\}
+    ;
+    const out = try emitWithOpts(source, .{});
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "Y:") != null);
+    try T.expect(std.mem.indexOf(u8, out, "break Y;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Z:") != null);
+    try T.expect(std.mem.indexOf(u8, out, "continue Z;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Outer:") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Inner:") != null);
+    try T.expect(std.mem.indexOf(u8, out, "break Outer;") != null);
 }
