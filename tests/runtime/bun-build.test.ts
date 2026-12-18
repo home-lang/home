@@ -328,4 +328,33 @@ describe('Bun.build()', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('resolves virtual entrypoints via plugin onResolve and omits import.meta when unused', async () => {
+    const res = await Bun.build({
+      entrypoints: ['virtual:app-entry'],
+      format: 'esm',
+      plugins: [
+        {
+          name: 'virtual-entry-plugin',
+          setup(build) {
+            build.onResolve({ filter: /^virtual:app-entry$/ }, () => ({
+              path: 'entry',
+              namespace: 'virtual-entry',
+            }))
+            build.onLoad({ filter: /.*/, namespace: 'virtual-entry' }, () => ({
+              contents: 'export const answer = 21 * 2;',
+              loader: 'js',
+            }))
+          },
+        },
+      ],
+    })
+    expect(res.success).toBe(true)
+    expect(res.outputs.length).toBe(1)
+    const code = await res.outputs[0].text()
+    expect(code).not.toContain('import.meta')
+    expect(code).toContain('answer')
+    const stripped = code.replace(/export\s*\{[\s\S]*?\};?\s*$/, '')
+    expect(() => new Function(stripped)).not.toThrow()
+  })
 })

@@ -658,9 +658,9 @@
     return `${mod.id}:[${depObj},${mod.esModule ? 1 : 0},${isAsyncMod ? 1 : 0},${fnPrefix}(exports,require,${modName},__filename,__dirname,${metaName},${importName},${dynName}){\n${body}\n}]`;
   }
 
-  function emitLoaderFunctions(format, hasAsync) {
+  function emitLoaderFunctions(format, hasAsync, usesMeta) {
     const metaExpr = format === 'esm'
-      ? '(typeof import.meta === "object" && import.meta ? import.meta : {})'
+      ? (usesMeta ? '(typeof import.meta === "object" && import.meta ? import.meta : {})' : '{}')
       : format === 'cjs'
         ? '{ url: "file://" + __filename, path: __filename, filename: __filename, dir: __dirname, dirname: __dirname, env: typeof process !== "undefined" ? process.env : {}, main: typeof require !== "undefined" && require.main === module }'
         : '{ url: typeof location !== "undefined" ? location.href : "" }';
@@ -783,8 +783,7 @@
     const doMinify = minifyOpt === true || (minifyOpt && typeof minifyOpt === 'object' && !!minifyOpt.whitespace);
     const sourcemapOpt = options.sourcemap === true ? 'linked' : (options.sourcemap || 'none');
     const outdir = options.outdir ? path.resolve(cwd, String(options.outdir)) : null;
-    const absEntrypoints = options.entrypoints.map(ep => path.resolve(cwd, String(ep)));
-    const rootDir = options.root ? path.resolve(cwd, String(options.root)) : commonParentDir(absEntrypoints);
+    const rawEntrypoints = options.entrypoints.map(ep => String(ep));
     const externalList = Array.isArray(options.external) ? options.external : [];
     const externalMatchers = compileExternalMatcher(externalList);
     const customLoaders = options.loader && typeof options.loader === 'object' ? options.loader : null;
@@ -961,6 +960,7 @@
         code: '',
         esModule: false,
         topLevelAwait: false,
+        usesMeta: false,
         metaBinding: null,
         moduleBinding: null,
         importBinding: null,
@@ -1059,6 +1059,7 @@
       mod.esModule = !!transpiled.esModule;
       mod.topLevelAwait = !!transpiled.topLevelAwait;
       mod.metaBinding = transpiled.metaBinding || null;
+      mod.usesMeta = Boolean(mod.metaBinding && mod.code.includes(mod.metaBinding));
       mod.moduleBinding = transpiled.moduleBinding || null;
       mod.importBinding = transpiled.importBinding || null;
       mod.dynamicImportBinding = transpiled.dynamicImportBinding || null;
@@ -1103,15 +1104,42 @@
       return mod;
     }
 
-    // 2. Build module graphs for all entrypoints
-    for (let e = 0; e < absEntrypoints.length; e++) {
-      const ep = absEntrypoints[e];
-      const mod = await loadModule(ep, 'file');
+    // 2. Resolve and build module graphs for all entrypoints (supporting virtual onResolve entrypoints)
+    const resolvedEntries = [];
+    for (let e = 0; e < rawEntrypoints.length; e++) {
+      const rawEp = rawEntrypoints[e];
+      let entry = null;
+      for (let i = 0; i < onResolveCbs.length; i++) {
+        const hook = onResolveCbs[i];
+        if (hook.namespace && hook.namespace !== 'file') continue;
+        if (!hook.filter.test(rawEp)) continue;
+        const res = await hook.cb({
+          path: rawEp,
+          importer: '',
+          namespace: 'file',
+          resolveDir: cwd,
+          kind: 'entry-point',
+        });
+        if (res && typeof res === 'object' && typeof res.path === 'string') {
+          const ns = res.namespace || 'file';
+          entry = { path: ns === 'file' ? path.resolve(cwd, res.path) : res.path, namespace: ns, virtual: ns !== 'file' };
+          break;
+        }
+      }
+      if (!entry) {
+        entry = { path: path.resolve(cwd, rawEp), namespace: 'file', virtual: false };
+      }
+      resolvedEntries.push(entry);
+      const mod = await loadModule(entry.path, entry.namespace);
       if (!mod) return failBuild();
       entryModIds.push(mod.id);
       entryShebangs.push(mod.shebang);
       entryLoaders.push(mod.loader);
     }
+    const fileEntryPaths = resolvedEntries.filter(r => !r.virtual).map(r => r.path);
+    const rootDir = options.root
+      ? path.resolve(cwd, String(options.root))
+      : commonParentDir(fileEntryPaths.length > 0 ? fileEntryPaths : [cwd]);
 
     // Propagate topLevelAwait across static dependency edges
     let asyncChanged = true;
@@ -1240,6 +1268,7 @@
     if (sharedSet.size > 0) {
       const sharedIds = Array.from(sharedSet).sort((a, b) => a - b);
       const hasAsyncShared = modulesById.some(m => m.topLevelAwait);
+      const usesMetaShared = modulesById.some(m => m.usesMeta);
       const { externals, extMap } = collectExternals(sharedIds);
       const parts = [];
       for (const ext of externals) {
@@ -1250,7 +1279,7 @@
       parts.push('var __m = {');
       parts.push(sharedIds.map(id => emitModuleFactory(modulesById[id], 'esm', extMap, modulesById[id].topLevelAwait)).join(',\n'));
       parts.push('};');
-      parts.push(emitLoaderFunctions('esm', hasAsyncShared));
+      parts.push(emitLoaderFunctions('esm', hasAsyncShared, usesMetaShared));
       parts.push('function __reg(mods) { var ks = Object.keys(mods); for (var i = 0; i < ks.length; i++) __m[ks[i]] = mods[ks[i]]; }');
       parts.push(hasAsyncShared
         ? 'export { __m, __c, __load, __loadAsync, __reg, __importDefault, __importStar, __ext, __extReq };'
@@ -1270,16 +1299,18 @@
     }
 
     // 4. Emit each entrypoint bundle
-    for (let e = 0; e < absEntrypoints.length; e++) {
-      const ep = absEntrypoints[e];
+    for (let e = 0; e < resolvedEntries.length; e++) {
+      const entry = resolvedEntries[e];
+      const ep = entry.path;
       const entryId = entryModIds[e];
       const entryMod = modulesById[entryId];
       const allIds = reachByEntry[e];
       const localIds = sharedChunkInfo ? allIds.filter(id => !sharedSet.has(id)) : allIds;
       const hasAsync = allIds.some(id => modulesById[id].topLevelAwait);
+      const usesMeta = allIds.some(id => modulesById[id].usesMeta);
       const { externals, extMap } = collectExternals(localIds);
 
-      const relFromRoot = path.relative(rootDir, ep);
+      const relFromRoot = entry.virtual ? ep.replace(/^\/+/, '') : path.relative(rootDir, ep);
       const parsedRel = path.parse(relFromRoot);
       const relDir = parsedRel.dir === '.' ? '' : parsedRel.dir;
 
@@ -1326,7 +1357,7 @@
           parts.push('var __m = {');
           parts.push(localIds.map(id => emitModuleFactory(modulesById[id], 'esm', extMap, modulesById[id].topLevelAwait)).join(',\n'));
           parts.push('};');
-          parts.push(emitLoaderFunctions('esm', hasAsync));
+          parts.push(emitLoaderFunctions('esm', hasAsync, usesMeta));
         }
         parts.push(hasAsync ? `var __entry = await __loadAsync(${entryId});` : `var __entry = __load(${entryId});`);
         const exportNames = collectEntryExports(entryId);
