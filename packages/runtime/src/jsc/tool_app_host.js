@@ -1642,6 +1642,7 @@
     let fetchHandler = options.fetch;
     let errorHandler = typeof options.error === 'function' ? options.error : null;
     const pendingReqs = new Map();
+    const reqIpMap = new WeakMap();
     const finishPending = (reqId) => {
       const rec = pendingReqs.get(reqId);
       if (!rec) return false;
@@ -1650,7 +1651,7 @@
       return true;
     };
 
-    const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes) {
+    const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes, remoteAddress, remotePort) {
       let parsedHeaders = [];
       try { parsedHeaders = JSON.parse(headersJson || '[]'); } catch {}
       const reqAbort = new globalThis.AbortController();
@@ -1666,6 +1667,13 @@
         body: bodyBytes || null,
         signal: reqAbort.signal,
       });
+      if (typeof remoteAddress === 'string' && remoteAddress.length > 0) {
+        reqIpMap.set(req, {
+          address: remoteAddress,
+          family: remoteAddress.includes(':') ? 'IPv6' : 'IPv4',
+          port: Number(remotePort) || 0,
+        });
+      }
 
       function sendResponse(resp) {
         if (!finishPending(reqId)) return;
@@ -1805,6 +1813,9 @@
         if (nextOpts && typeof nextOpts.fetch === 'function') fetchHandler = nextOpts.fetch;
         if (nextOpts && typeof nextOpts.error === 'function') errorHandler = nextOpts.error;
       },
+      requestIP(req) {
+        return req && typeof req === 'object' ? (reqIpMap.get(req) || null) : null;
+      },
       ref() {},
       unref() {},
     };
@@ -1875,7 +1886,8 @@
               sock.on('connect', () => {
                 const pairs = f.reqHeaders ? headersToPairs(f.reqHeaders) : [];
                 const bodyBuf = f.reqBody ? BufferCtor.from(f.reqBody) : BufferCtor.alloc(0);
-                let head = `${f.method || 'GET'} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\nHost: ${tu.host}\r\nConnection: close\r\n`;
+                const hasHost = pairs.some(([k]) => String(k).toLowerCase() === 'host');
+                let head = `${f.method || 'GET'} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\n${hasHost ? '' : `Host: ${tu.host}\r\n`}Connection: close\r\n`;
                 if (bodyBuf.length > 0) head += `Content-Length: ${bodyBuf.length}\r\n`;
                 for (const [k, v] of pairs) head += `${k}: ${v}\r\n`;
                 head += '\r\n';
