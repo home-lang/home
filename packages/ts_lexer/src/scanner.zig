@@ -389,7 +389,7 @@ pub const Scanner = struct {
 
     /// Consume whitespace and comments; sets `saw_newline` if the
     /// trivia run included a line terminator.
-    fn skipTrivia(self: *Scanner, gpa: std.mem.Allocator) ScanError!void {
+    fn skipTrivia(self: *Scanner, gpa: std.mem.Allocator) void {
         self.saw_newline = false;
         const skipped_bom = self.pos == 0 and self.source.len >= 3 and
             std.mem.eql(u8, self.source[0..3], "\xEF\xBB\xBF");
@@ -428,10 +428,12 @@ pub const Scanner = struct {
                 },
                 '/' => {
                     if (self.peekCharAt(1) == '/') {
-                        // Line comment: consume to newline.
+                        // Line comment: consume to newline with SIMD scan.
                         self.pos += 2;
-                        while (!self.isAtEnd() and self.source[self.pos] != '\n' and self.source[self.pos] != '\r') {
-                            self.pos += 1;
+                        if (std.mem.indexOfAnyPos(u8, self.source, self.pos, "\n\r")) |nl| {
+                            self.pos = @intCast(nl);
+                        } else {
+                            self.pos = @intCast(self.source.len);
                         }
                     } else if (self.peekCharAt(1) == '*') {
                         // Block comment.
@@ -565,7 +567,7 @@ pub const Scanner = struct {
     }
 
     fn unicodeWhitespaceLengthAt(self: *const Scanner, pos: u32) u32 {
-        if (pos >= self.source.len) return 0;
+        if (pos >= self.source.len or self.source[pos] < 0x80) return 0;
         const remaining = self.source[pos..];
         if (std.mem.startsWith(u8, remaining, "\xC2\xA0")) return 2;
         if (std.mem.startsWith(u8, remaining, "\xE1\x9A\x80")) return 3;
@@ -585,7 +587,7 @@ pub const Scanner = struct {
     }
 
     fn unicodeLineTerminatorLengthAt(self: *const Scanner, pos: u32) u32 {
-        if (pos >= self.source.len) return 0;
+        if (pos >= self.source.len or self.source[pos] < 0x80) return 0;
         const remaining = self.source[pos..];
         return if (std.mem.startsWith(u8, remaining, "\xE2\x80\xA8") or
             std.mem.startsWith(u8, remaining, "\xE2\x80\xA9")) 3 else 0;
@@ -661,45 +663,59 @@ pub const Scanner = struct {
         return value;
     }
 
+    const ident_cont_lut: [256]bool = blk: {
+        var lut: [256]bool = @splat(false);
+        for ('a'..'z' + 1) |c| lut[c] = true;
+        for ('A'..'Z' + 1) |c| lut[c] = true;
+        for ('0'..'9' + 1) |c| lut[c] = true;
+        lut['_'] = true;
+        lut['$'] = true;
+        break :blk lut;
+    };
+
     fn scanIdentifierOrKeyword(self: *Scanner, start: u32, line: u32, flags: TokenFlags) Token {
         var has_escape = false;
-        while (!self.isAtEnd()) {
-            const ch = self.source[self.pos];
+        const src = self.source;
+        const src_len: u32 = @intCast(src.len);
+        var pos = self.pos;
+        while (pos < src_len) {
+            const ch = src[pos];
+            if (ident_cont_lut[ch]) {
+                pos += 1;
+                continue;
+            }
             if (ch < 0x80) {
-                if (isIdentCont(ch)) {
-                    self.pos += 1;
-                    continue;
-                }
                 if (ch != '\\') break;
             } else {
-                if (self.unicodeWhitespaceLengthAt(self.pos) != 0 or
-                    self.unicodeLineTerminatorLengthAt(self.pos) != 0) break;
-                self.pos += 1;
+                if (self.unicodeWhitespaceLengthAt(pos) != 0 or
+                    self.unicodeLineTerminatorLengthAt(pos) != 0) break;
+                pos += 1;
                 continue;
             }
             // ES2015+ allows IdentifierPart to be written as `\uXXXX`
             // or `\u{XXXXXX}`. Consume the escape and continue scanning
             // the identifier; the parser folds the escape into the
             // interned name later.
-            if (ch == '\\' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == 'u') {
+            if (ch == '\\' and pos + 1 < src_len and src[pos + 1] == 'u') {
                 has_escape = true;
-                self.pos += 2;
-                if (self.pos < self.source.len and self.source[self.pos] == '{') {
-                    var p = self.pos + 1;
-                    while (p < self.source.len and self.source[p] != '}' and isHexDigit(self.source[p])) : (p += 1) {}
-                    if (p < self.source.len and self.source[p] == '}') p += 1;
-                    self.pos = p;
+                pos += 2;
+                if (pos < src_len and src[pos] == '{') {
+                    var p = pos + 1;
+                    while (p < src_len and src[p] != '}' and isHexDigit(src[p])) : (p += 1) {}
+                    if (p < src_len and src[p] == '}') p += 1;
+                    pos = p;
                 } else {
                     var n: u32 = 0;
-                    while (n < 4 and self.pos < self.source.len and isHexDigit(self.source[self.pos])) : (n += 1) {
-                        self.pos += 1;
+                    while (n < 4 and pos < src_len and isHexDigit(src[pos])) : (n += 1) {
+                        pos += 1;
                     }
                 }
                 continue;
             }
             break;
         }
-        const slice = self.source[start..self.pos];
+        self.pos = pos;
+        const slice = src[start..pos];
         var f = flags;
         f.has_escape = flags.has_escape or has_escape;
         const k = if (keywords.lookup(slice) orelse escapedKeywordKind(slice, f.has_escape)) |kw| blk: {
@@ -1019,7 +1035,7 @@ pub const Scanner = struct {
         // Fresh literal — clear any suppression flag left over from a
         // prior scan so it only affects the literal that set it.
         self.suppress_unterminated_literal = false;
-        const allow_jsx_attribute_newlines = self.stringStartsInJsxAttribute(start);
+        var allow_jsx_attribute_newlines: ?bool = null;
         while (!self.isAtEnd()) {
             const c = self.source[self.pos];
             if (c == quote) {
@@ -1032,7 +1048,12 @@ pub const Scanner = struct {
                 };
             }
             if (c == '\n' or c == '\r') {
-                if (allow_jsx_attribute_newlines) {
+                const allow_nl = allow_jsx_attribute_newlines orelse blk_jsx: {
+                    const v = self.stringStartsInJsxAttribute(start);
+                    allow_jsx_attribute_newlines = v;
+                    break :blk_jsx v;
+                };
+                if (allow_nl) {
                     self.pos += 1;
                     if (c == '\r' and !self.isAtEnd() and self.source[self.pos] == '\n') self.pos += 1;
                     self.line += 1;
@@ -1205,7 +1226,7 @@ pub const Scanner = struct {
     }
 
     fn nextRaw(self: *Scanner, gpa: std.mem.Allocator) ScanError!Token {
-        try self.skipTrivia(gpa);
+        self.skipTrivia(gpa);
         const start = self.pos;
         const line = self.line;
         const flags: TokenFlags = .{
@@ -1776,7 +1797,7 @@ pub const Scanner = struct {
     pub fn tokenize(self: *Scanner, gpa: std.mem.Allocator) ScanError!std.ArrayList(Token) {
         var tokens: std.ArrayList(Token) = .empty;
         errdefer tokens.deinit(gpa);
-        try tokens.ensureTotalCapacity(gpa, self.source.len / 4 + 8);
+        try tokens.ensureTotalCapacity(gpa, self.source.len / 3 + 16);
         while (true) {
             const tok_ = self.next(gpa) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

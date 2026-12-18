@@ -416,7 +416,7 @@ pub fn appendReachable(target: *@import("interner.zig").Interner, source: *const
 
 pub fn appendSelection(target: *@import("interner.zig").Interner, source: *const @import("interner.zig").Interner, checked: *const check.CheckedTypes, names: transfer.Names, selection: *const Selection) Error!Imported {
     if (selection.payloads.source != source or selection.checked_source != checked or selection.payloads.failed) return error.InvalidTypeGraph;
-    var pending = try transfer.prepareReachable(target, source, names, selection.payloads.ids.items);
+    var pending = try transfer.prepareSelected(target, source, names, &selection.payloads);
     defer pending.deinit();
     var metadata = std.heap.ArenaAllocator.init(target.gpa);
     errdefer metadata.deinit();
@@ -875,7 +875,8 @@ fn poolLengths(pool: *const Pool) PoolLengths {
 
 fn internKeyCount(value: *const Interner) usize {
     var count: usize = 0;
-    for (&value.shards) |*shard| count += shard.table.count();
+    const shards = if (value.exclusive) value.shards[0..1] else value.shards[0..];
+    for (shards) |*shard| count += shard.table.count();
     return count;
 }
 

@@ -57,7 +57,6 @@ pub const sortProgramCommonJsExports = ts_checker.Checker.sortProgramCommonJsExp
 pub const ProgramUmdGlobal = ts_checker.ProgramUmdGlobal;
 pub const ProgramAmbientInterfaceMember = ts_checker.ProgramAmbientInterfaceMember;
 pub const EsTarget = ts_emit.js_emit.EsTarget;
-pub const perf_prof = ts_checker.perf_prof;
 
 /// One nested elaboration entry under a unified diagnostic, mirroring
 /// tsc's `messageChain`. `message` and any `children` array are
@@ -1584,7 +1583,31 @@ fn virtualReferencePathExists(source: []const u8, path: []const u8) bool {
     return false;
 }
 
+fn sourceMayContainAtDirective(source: []const u8, name: []const u8, case_sensitive: bool) bool {
+    if (name.len == 0) return std.mem.indexOfScalar(u8, source, '@') != null;
+    const first_lower = std.ascii.toLower(name[0]);
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, source, pos, '@')) |at| {
+        const start = at + 1;
+        if (start + name.len <= source.len) {
+            const c0 = source[start];
+            const first_ok = if (case_sensitive) c0 == name[0] else std.ascii.toLower(c0) == first_lower;
+            if (first_ok) {
+                const slice = source[start .. start + name.len];
+                const match = if (case_sensitive)
+                    std.mem.eql(u8, slice, name)
+                else
+                    std.ascii.eqlIgnoreCase(slice, name);
+                if (match) return true;
+            }
+        }
+        pos = start;
+    }
+    return false;
+}
+
 fn directiveValue(source: []const u8, name: []const u8) ?[]const u8 {
+    if (!sourceMayContainAtDirective(source, name, true)) return null;
     var lines: DirectiveLines = .{ .source = source };
     while (lines.next()) |line_raw| {
         const line = std.mem.trim(u8, line_raw, " \t\r/*");
@@ -1599,6 +1622,7 @@ fn directiveValue(source: []const u8, name: []const u8) ?[]const u8 {
 }
 
 fn compilerOptionDirectiveValue(source: []const u8, name: []const u8) ?[]const u8 {
+    if (!sourceMayContainAtDirective(source, name, false)) return null;
     var lines: DirectiveLines = .{ .source = source };
     while (lines.next()) |line_raw| {
         const marker = directiveValueStart(line_raw, name) orelse continue;
@@ -1614,6 +1638,7 @@ fn compilerOptionDirectiveValue(source: []const u8, name: []const u8) ?[]const u
 }
 
 fn sourceHasJsxCompilerOptionDirective(source: []const u8) bool {
+    if (!sourceMayContainAtDirective(source, "jsx", false)) return false;
     var lines: DirectiveLines = .{ .source = source };
     while (lines.next()) |line_raw| {
         const marker = directiveValueStart(line_raw, "jsx") orelse continue;
@@ -2239,7 +2264,6 @@ pub fn prepareSource(
     const c = gpa.create(Compilation) catch return error.OutOfMemory;
     errdefer gpa.destroy(c);
 
-    const t_markers = perf_prof.nowNs();
     c.* = .{
         .gpa = gpa,
         .source = source,
@@ -2256,7 +2280,6 @@ pub fn prepareSource(
         .references = .empty,
         .has_errors = false,
     };
-    perf_prof.addElapsed(&perf_prof.drv_markers_ns, t_markers);
 
     c.interner = if (options.shared_strings) |shared|
         shared.share()
@@ -2291,9 +2314,8 @@ pub fn prepareSource(
     try appendJsonModuleValidationDiagnostics(gpa, c, source, options.importer_path);
 
     // ------ Lex ------
-    const t_lex = perf_prof.nowNs();
     var tsx_lex_source: ?[]u8 = null;
-    if (options.is_tsx) {
+    if (options.is_tsx and std.mem.indexOfScalar(u8, source, '\\') != null) {
         tsx_lex_source = try sanitizeTsxLexSource(gpa, source);
     }
     defer if (tsx_lex_source) |buf| gpa.free(buf);
@@ -2312,7 +2334,6 @@ pub fn prepareSource(
             c.has_errors = true;
             c.tokens = .empty;
             errdefer c.tokens.deinit(gpa);
-    perf_prof.addElapsed(&perf_prof.drv_lex_ns, t_lex);
             for (scanner.diagnostics.items) |d| {
                 if (options.is_tsx and scannerDiagnosticIsSuppressedInJsxText(d.message) and
                     isDiagnosticInsideJsxText(source, d.pos))
@@ -2351,7 +2372,6 @@ pub fn prepareSource(
         },
     };
     errdefer c.tokens.deinit(gpa);
-    perf_prof.addElapsed(&perf_prof.drv_lex_ns, t_lex);
 
     // Tokenization gives parsing a source-proportional upper estimate for
     // hot HIR storage. Reserve once so the parallel node columns and child
@@ -2383,11 +2403,15 @@ pub fn prepareSource(
     }
 
     // ------ Parse ------
-    const t_parse = perf_prof.nowNs();
-    var parser = ts_parser.Parser.init(gpa, &c.hir, &c.interner, source, c.tokens.items);
-    parser.setTsx(options.is_tsx);
     const source_has_virtual_filename = c.source_markers.contains("@filename:") or
         c.source_markers.contains("@Filename:");
+    var parser = ts_parser.Parser.initWithMarkers(gpa, &c.hir, &c.interner, source, c.tokens.items, .{
+        .has_virtual_sections = source_has_virtual_filename,
+        .has_jsdoc = c.source_markers.contains("/**"),
+        .has_at = c.source_markers.contains("@"),
+        .has_import_or_export = c.source_markers.contains("import") or c.source_markers.contains("export"),
+    });
+    parser.setTsx(options.is_tsx);
     const is_declaration_file = options.is_declaration_file or
         (pathIsDeclarationLike(options.importer_path) and
             (!source_has_virtual_filename or
@@ -2521,8 +2545,6 @@ pub fn prepareSource(
     errdefer c.jsx_comma_recovery_spans.deinit(gpa);
 
     // ------ Bind ------
-    perf_prof.addElapsed(&perf_prof.drv_parse_ns, t_parse);
-    const t_bind = perf_prof.nowNs();
     var bind = binder.Binder.init(gpa, &c.hir, &c.interner, options.file_id) catch return error.OutOfMemory;
     defer bind.deinit();
     errdefer {
@@ -2553,7 +2575,6 @@ pub fn prepareSource(
     c.type_engine = ts_checker.Engine.init(gpa, &c.type_interner) catch return error.OutOfMemory;
     errdefer c.type_engine.deinit();
     c.check_state = .bound;
-    perf_prof.addElapsed(&perf_prof.drv_bind_ns, t_bind);
     sortDiagnosticsBySourceOrder(c.diagnostics.items);
     deduplicateSortedDiagnostics(gpa, &c.diagnostics);
     return c;
@@ -2590,13 +2611,8 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         return;
     }
     // ------ Type check ------
-    const t_chk_init = perf_prof.nowNs();
     var checker = ts_checker.Checker.init(gpa, &c.hir, &c.type_interner, &c.interner, &c.type_engine);
-    defer {
-        const t_deinit = perf_prof.nowNs();
-        checker.deinit();
-        perf_prof.addElapsed(&perf_prof.drv_chk_deinit_ns, t_deinit);
-    }
+    defer checker.deinit();
     checker.setModule(c.module);
     checker.setSourceWithMarkers(source, c.source_markers);
     checker.setTsx(options.is_tsx);
@@ -2727,13 +2743,10 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     }
     checker.strict_flags.resolve_json_module = tsconfig_mod.effectiveResolveJsonModule(jsonCompilerOptions(options, source));
     checker.setStrictFlags(effectiveStrictFlags(options));
-    perf_prof.addElapsed(&perf_prof.drv_chk_init_ns, t_chk_init);
     if (c.root != hir_mod.none_node_id) {
-        const t_chk_run = perf_prof.nowNs();
         checker.checkSourceFile(c.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
-        perf_prof.addElapsed(&perf_prof.drv_chk_run_ns, t_chk_run);
     }
     var has_invalid_character_diagnostic = false;
     for (c.diagnostics.items) |existing| {
@@ -4534,6 +4547,7 @@ fn jsonStringEnd(source: []const u8, quote: usize, quote_char: u8) ?usize {
 }
 
 fn directiveBool(source: []const u8, name: []const u8) ?bool {
+    if (!sourceMayContainAtDirective(source, name, false)) return null;
     var lines: DirectiveLines = .{ .source = source };
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
