@@ -427,6 +427,8 @@ fn runSource(
     return runSourceImpl(allocator, source, source_url, argv, print_result, module_completion, conditions, test_mode, false);
 }
 
+var g_tsconfig_override: ?[]const u8 = null;
+
 fn runSourceImpl(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -502,7 +504,20 @@ fn runSourceImpl(
         );
         post_hook.deinit(allocator);
     }
-    tool_runtime.modules.installWithConditions(allocator, ctx, global, conditions);
+    var effective_conditions: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer effective_conditions.deinit(allocator);
+    try effective_conditions.appendSlice(allocator, conditions);
+    if (include_compat) {
+        var has_bun = false;
+        for (conditions) |cond| {
+            if (std.mem.eql(u8, cond, "bun")) {
+                has_bun = true;
+                break;
+            }
+        }
+        if (!has_bun) try effective_conditions.append(allocator, "bun");
+    }
+    tool_runtime.modules.installWithOptions(allocator, ctx, global, effective_conditions.items, g_tsconfig_override);
 
     const evaluation = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, source, source_url, 1);
     defer evaluation.deinit(allocator);
@@ -580,7 +595,12 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try conditions.append(allocator, command["--conditions=".len..]);
         } else if (parseCheckFlag(command, &check_cli)) {
             // Handled via check_cli.
+        } else if (std.mem.eql(u8, command, "--tsconfig-override")) {
+            g_tsconfig_override = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, command, "--tsconfig-override=")) {
+            g_tsconfig_override = command["--tsconfig-override=".len..];
         } else if (std.mem.eql(u8, command, "--smol") or
+            std.mem.eql(u8, command, "--no-env-file") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
             std.mem.eql(u8, command, "--no-deprecation") or
@@ -604,9 +624,31 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         const input = iterator.next() orelse usage();
         const flag = iterator.next();
         if (is_explicit_eval and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
+        const should_print = print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print"));
+        const uses_module_eval = !is_explicit_eval and !should_print and
+            (std.mem.indexOf(u8, input, "import") != null or
+            std.mem.indexOf(u8, input, "export") != null or
+            std.mem.indexOf(u8, input, "await ") != null or
+            std.mem.indexOf(u8, input, "await(") != null or
+            std.mem.indexOf(u8, input, "await\n") != null);
+        if (uses_module_eval) {
+            const cwd = try std.process.currentPathAlloc(g_io, allocator);
+            defer allocator.free(cwd);
+            const virtual_path = try std.fs.path.join(allocator, &.{ cwd, "[eval].ts" });
+            defer allocator.free(virtual_path);
+            const src_json = try std.json.Stringify.valueAlloc(allocator, input, .{});
+            defer allocator.free(src_json);
+            const path_json = try std.json.Stringify.valueAlloc(allocator, virtual_path, .{});
+            defer allocator.free(path_json);
+            const driver = try std.fmt.allocPrint(allocator, "Home.evalModule({s}, {s});\n", .{ src_json, path_json });
+            defer allocator.free(driver);
+            const argv = [_][]const u8{ "home", "eval" };
+            const code = try runSource(allocator, driver, "home:tool-eval", &argv, false, true, conditions.items, true);
+            if (code != 0) std.process.exit(code);
+            return;
+        }
         const emitted = try emitTypeScript(allocator, input, false);
         defer allocator.free(emitted);
-        const should_print = print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print"));
         const needs_top_level_await = !is_explicit_eval and !should_print and
             (std.mem.indexOf(u8, emitted, "await ") != null or
             std.mem.indexOf(u8, emitted, "await(") != null or
