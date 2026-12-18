@@ -2712,6 +2712,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (nextOpts && typeof nextOpts.error === 'function') errorHandler = nextOpts.error;
           if (nextOpts && nextOpts.websocket) wsHandler = nextOpts.websocket;
         },
+        fetch(reqOrUrl, init) {
+          const req = (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request)
+            ? reqOrUrl
+            : new globalThis.Request(reqOrUrl, init);
+          try {
+            return Promise.resolve(fetchHandler(req, server)).catch((err) => {
+              if (errorHandler) return Promise.resolve(errorHandler(err));
+              throw err;
+            });
+          } catch (err) {
+            if (errorHandler) return Promise.resolve(errorHandler(err));
+            return Promise.reject(err);
+          }
+        },
         ref() { try { tcpServer.ref(); } catch {} },
         unref() { try { tcpServer.unref(); } catch {} },
       };
