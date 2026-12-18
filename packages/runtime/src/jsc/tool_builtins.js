@@ -112,6 +112,10 @@
   const nativeCryptoTimingSafeEqual = globalThis.__home_tool_crypto_timing_safe_equal;
   const nativeCryptoAesGcm = globalThis.__home_tool_crypto_aes_gcm;
   const nativeCryptoEd25519 = globalThis.__home_tool_crypto_ed25519;
+  const nativeCryptoCipher = globalThis.__home_tool_crypto_cipher;
+  const nativeCryptoX25519 = globalThis.__home_tool_crypto_x25519;
+  const nativeCryptoPasswordHash = globalThis.__home_tool_crypto_password_hash;
+  const nativeCryptoPasswordVerify = globalThis.__home_tool_crypto_password_verify;
   delete globalThis.__home_tool_crypto_hash;
   delete globalThis.__home_tool_crypto_hmac;
   delete globalThis.__home_tool_crypto_pbkdf2;
@@ -119,6 +123,10 @@
   delete globalThis.__home_tool_crypto_timing_safe_equal;
   delete globalThis.__home_tool_crypto_aes_gcm;
   delete globalThis.__home_tool_crypto_ed25519;
+  delete globalThis.__home_tool_crypto_cipher;
+  delete globalThis.__home_tool_crypto_x25519;
+  delete globalThis.__home_tool_crypto_password_hash;
+  delete globalThis.__home_tool_crypto_password_verify;
   const hashStates = new WeakMap();
   function hashOptions(options) {
     if (options === undefined || options === null) return;
@@ -1928,6 +1936,8 @@
     nativeTimingSafeEqual: nativeCryptoTimingSafeEqual,
     nativeAesGcm: nativeCryptoAesGcm,
     nativeEd25519: nativeCryptoEd25519,
+    nativeCipher: nativeCryptoCipher,
+    nativeX25519: nativeCryptoX25519,
   });
   const bunExtrasFactory = globalThis.__home_tool_bun_extras_factory;
   delete globalThis.__home_tool_bun_extras_factory;
@@ -1945,6 +1955,8 @@
     inspectValue: nodeExtras.inspectValue,
     fs,
     sqliteApi: builtins['bun:sqlite'],
+    nativePasswordHash: nativeCryptoPasswordHash,
+    nativePasswordVerify: nativeCryptoPasswordVerify,
   });
   const bunTestFactory = globalThis.__home_tool_bun_test_factory;
   delete globalThis.__home_tool_bun_test_factory;
