@@ -23,6 +23,8 @@ const TranspileModuleOut = extern struct {
     import_len: usize = 0,
     dynamic_ptr: ?[*]u8 = null,
     dynamic_len: usize = 0,
+    eval_deps_ptr: ?[*]u8 = null,
+    eval_deps_len: usize = 0,
     static_imports_ptr: ?[*]u8 = null,
     static_imports_len: usize = 0,
     is_esm: u8 = 0,
@@ -339,11 +341,12 @@ fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_pat
     return resolvePackage(allocator, specifier, parent_dir, mode, conditions);
 }
 
-fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, meta_binding: *?[]u8, module_binding: *?[]u8, import_binding: *?[]u8, dynamic_binding: *?[]u8, is_esm: *bool, top_await: *bool, static_imports: *?[]u8) ?[]u8 {
+fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, meta_binding: *?[]u8, module_binding: *?[]u8, import_binding: *?[]u8, dynamic_binding: *?[]u8, eval_deps_binding: *?[]u8, is_esm: *bool, top_await: *bool, static_imports: *?[]u8) ?[]u8 {
     meta_binding.* = null;
     module_binding.* = null;
     import_binding.* = null;
     dynamic_binding.* = null;
+    eval_deps_binding.* = null;
     is_esm.* = false;
     top_await.* = false;
     static_imports.* = null;
@@ -357,6 +360,7 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
         home_tsc_free_bytes(out.module_ptr, out.module_len);
         home_tsc_free_bytes(out.import_ptr, out.import_len);
         home_tsc_free_bytes(out.dynamic_ptr, out.dynamic_len);
+        home_tsc_free_bytes(out.eval_deps_ptr, out.eval_deps_len);
         home_tsc_free_bytes(out.static_imports_ptr, out.static_imports_len);
     }
     const emitted_p = out.emitted_ptr orelse return null;
@@ -366,6 +370,7 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
     if (out.module_ptr) |p| module_binding.* = allocator.dupe(u8, p[0..out.module_len]) catch return null;
     if (out.import_ptr) |p| import_binding.* = allocator.dupe(u8, p[0..out.import_len]) catch return null;
     if (out.dynamic_ptr) |p| dynamic_binding.* = allocator.dupe(u8, p[0..out.dynamic_len]) catch return null;
+    if (out.eval_deps_ptr) |p| eval_deps_binding.* = allocator.dupe(u8, p[0..out.eval_deps_len]) catch return null;
     if (out.static_imports_ptr) |p| static_imports.* = allocator.dupe(u8, p[0..out.static_imports_len]) catch return null;
     return allocator.dupe(u8, emitted_p[0..out.emitted_len]) catch null;
 }
@@ -437,6 +442,8 @@ fn resolveModuleNative(
     var module_binding: ?[]u8 = null;
     var import_binding: ?[]u8 = null;
     var dynamic_binding: ?[]u8 = null;
+    var eval_deps_binding: ?[]u8 = null;
+    defer if (eval_deps_binding) |name| allocator.free(name);
     defer if (dynamic_binding) |name| allocator.free(name);
     defer if (import_binding) |name| allocator.free(name);
     var is_esm = false;
@@ -445,7 +452,7 @@ fn resolveModuleNative(
     defer if (static_imports) |json| allocator.free(json);
     defer if (meta_binding) |name| allocator.free(name);
     defer if (module_binding) |name| allocator.free(name);
-    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &is_esm, &top_await, &static_imports) orelse return extern_fns.JSValueMakeNull(c);
+    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(emitted);
 
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
@@ -455,6 +462,7 @@ fn resolveModuleNative(
     if (module_binding) |name| setProperty(c, object, "moduleBinding", stringValue(c, name));
     if (import_binding) |name| setProperty(c, object, "importBinding", stringValue(c, name));
     if (dynamic_binding) |name| setProperty(c, object, "dynamicImportBinding", stringValue(c, name));
+    if (eval_deps_binding) |name| setProperty(c, object, "evalDepsBinding", stringValue(c, name));
     setProperty(c, object, "esModule", extern_fns.JSValueMakeBoolean(c, is_esm));
     setProperty(c, object, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, top_await));
     if (static_imports) |json| setProperty(c, object, "staticImports", stringValue(c, json));
