@@ -344,19 +344,32 @@
     collect(root);
     if (postOrder.length === 0) return root;
 
+    // Pre-instantiate every ESM record in the cyclic graph before any body runs
+    // so non-hoisting ESM members (e.g. `export const md5 = ...`) already have
+    // a live `module.exports` container when cyclic barrels run `export * from`.
+    for (let i = 0; i < postOrder.length; i++) {
+      const rec = postOrder[i];
+      if (rec.payload.esModule && !rec.module) {
+        prepare(rec, rec === root ? asMain : false, rec === root ? parent : undefined);
+        rec.state = 'instantiating';
+      }
+    }
+
     const reExportWirers = [];
     const enteredRecords = [];
     let failedRecord = null;
 
     function evaluateSingleDirect(rec, isMainRec, parentRec) {
       if (rec.state === 'evaluated' || rec.state === 'evaluating') return rec;
-      const cachedModule = Module._cache[rec.payload.path];
-      if (cachedModule) {
-        if (!rec.module) rec.module = cachedModule;
-        return rec;
+      if (rec.state !== 'instantiating') {
+        const cachedModule = Module._cache[rec.payload.path];
+        if (cachedModule) {
+          if (!rec.module) rec.module = cachedModule;
+          return rec;
+        }
+        prepare(rec, isMainRec, parentRec);
       }
       rec.state = 'evaluating';
-      prepare(rec, isMainRec, parentRec);
       try {
         rec.execute();
         rec.module.loaded = true;
@@ -410,8 +423,10 @@
 
       const rec = postOrder[cur];
       const isRoot = rec === root;
+      if (rec.state !== 'instantiating') {
+        prepare(rec, isRoot ? asMain : false, isRoot ? parent : undefined);
+      }
       rec.state = 'evaluating';
-      prepare(rec, isRoot ? asMain : false, isRoot ? parent : undefined);
       enteredRecords.push(rec);
       let bodyStarted = false;
       try {
@@ -439,7 +454,23 @@
       }
     }
 
-    runStep(postOrder.length - 1);
+    try {
+      runStep(postOrder.length - 1);
+    } catch (error) {
+      for (let i = 0; i < postOrder.length; i++) {
+        const rec = postOrder[i];
+        if (rec.state !== 'instantiating') continue;
+        if (failedRecord && !recordDependsOn(rec, failedRecord)) {
+          rec.state = 'linked';
+          delete rec.module;
+          delete Module._cache[rec.payload.path];
+        } else {
+          rec.error = error;
+          rec.state = 'failed';
+        }
+      }
+      throw error;
+    }
     return root;
   }
   function evaluateSync(record, asMain, parent) {

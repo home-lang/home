@@ -118,4 +118,27 @@ describe('ESM circular exported function hoisting', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('pre-instantiates non-hoisting ESM modules entered via cyclic export * barrels', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'home-esm-cycle-const-entry-'))
+    try {
+      fs.writeFileSync(
+        path.join(dir, 'md5.ts'),
+        'import { createBuffer } from "./utils"\nexport const md5 = { create: () => createBuffer("md5-ok") }\n',
+      )
+      fs.writeFileSync(
+        path.join(dir, 'hash-index.ts'),
+        'export * from "./md5"\nexport function shaInit() { return "sha" }\n',
+      )
+      fs.writeFileSync(
+        path.join(dir, 'utils.ts'),
+        'import { shaInit } from "./hash-index"\nexport const hashTag = shaInit()\nexport function createBuffer(s: string) { return `${hashTag}:${s}` }\n',
+      )
+
+      const mod = await import(pathToFileURL(path.join(dir, 'md5.ts')).href)
+      expect(mod.md5.create()).toBe('sha:md5-ok')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
