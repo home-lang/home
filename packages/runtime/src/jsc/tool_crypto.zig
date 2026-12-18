@@ -31,6 +31,7 @@ fn decodeState(bytes: *const [state_length]u8) ?Sha256 {
 
 fn managedBytes(ctx: *types.JSContextRef, bytes: []const u8, exception: api.ExceptionRef) ?*types.JSValue {
     const result = api.JSObjectMakeTypedArray(ctx, .kJSTypedArrayTypeUint8Array, bytes.len, exception) orelse return null;
+    if (bytes.len == 0) return @ptrCast(result);
     const raw = api.JSObjectGetTypedArrayBytesPtr(ctx, result, exception) orelse return null;
     @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes.len], bytes);
     return @ptrCast(result);
@@ -297,6 +298,356 @@ fn cryptoTimingSafeEqual(
     return api.JSValueMakeBoolean(c, diff == 0);
 }
 
+// Pure FIPS-197 AES-192 block cipher (12 rounds, 192-bit key) to complement
+// Zig's std.crypto.core.aes.{Aes128,Aes256} for AES-192-GCM and RFC 3394 AES-192-KW.
+const aes_sbox: [256]u8 = .{
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+};
+
+const aes_inv_sbox: [256]u8 = .{
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+};
+
+fn gfMul(a_in: u8, b_in: u8) u8 {
+    var a = a_in;
+    var b = b_in;
+    var p: u8 = 0;
+    for (0..8) |_| {
+        if ((b & 1) != 0) p ^= a;
+        const hi = (a & 0x80) != 0;
+        a <<= 1;
+        if (hi) a ^= 0x1b;
+        b >>= 1;
+    }
+    return p;
+}
+
+const Aes192 = struct {
+    pub const key_bits = 192;
+    pub const block = struct {
+        pub const block_length = 16;
+    };
+    round_keys: [13][16]u8,
+
+    pub fn initEnc(key: [24]u8) Aes192 {
+        const rcon = [_]u8{ 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 };
+        var w: [52][4]u8 = undefined;
+        for (0..6) |i| {
+            w[i] = key[i * 4 ..][0..4].*;
+        }
+        var i: usize = 6;
+        while (i < 52) : (i += 1) {
+            var temp = w[i - 1];
+            if (i % 6 == 0) {
+                const t0 = temp[0];
+                temp[0] = aes_sbox[temp[1]] ^ rcon[(i / 6) - 1];
+                temp[1] = aes_sbox[temp[2]];
+                temp[2] = aes_sbox[temp[3]];
+                temp[3] = aes_sbox[t0];
+            }
+            for (0..4) |j| w[i][j] = w[i - 6][j] ^ temp[j];
+        }
+        var rk: [13][16]u8 = undefined;
+        for (0..13) |r| {
+            for (0..4) |c| {
+                rk[r][c * 4 ..][0..4].* = w[r * 4 + c];
+            }
+        }
+        return .{ .round_keys = rk };
+    }
+
+    pub fn encrypt(self: Aes192, dst: *[16]u8, src: *const [16]u8) void {
+        var s: [16]u8 = undefined;
+        for (0..16) |i| s[i] = src[i] ^ self.round_keys[0][i];
+        for (1..12) |r| {
+            // SubBytes
+            for (0..16) |i| s[i] = aes_sbox[s[i]];
+            // ShiftRows (column-major layout: row = i % 4, col = i / 4)
+            var t: [16]u8 = undefined;
+            for (0..4) |col| {
+                t[col * 4 + 0] = s[col * 4 + 0];
+                t[col * 4 + 1] = s[((col + 1) % 4) * 4 + 1];
+                t[col * 4 + 2] = s[((col + 2) % 4) * 4 + 2];
+                t[col * 4 + 3] = s[((col + 3) % 4) * 4 + 3];
+            }
+            // MixColumns + AddRoundKey
+            for (0..4) |col| {
+                const a0 = t[col * 4 + 0];
+                const a1 = t[col * 4 + 1];
+                const a2 = t[col * 4 + 2];
+                const a3 = t[col * 4 + 3];
+                s[col * 4 + 0] = gfMul(a0, 2) ^ gfMul(a1, 3) ^ a2 ^ a3 ^ self.round_keys[r][col * 4 + 0];
+                s[col * 4 + 1] = a0 ^ gfMul(a1, 2) ^ gfMul(a2, 3) ^ a3 ^ self.round_keys[r][col * 4 + 1];
+                s[col * 4 + 2] = a0 ^ a1 ^ gfMul(a2, 2) ^ gfMul(a3, 3) ^ self.round_keys[r][col * 4 + 2];
+                s[col * 4 + 3] = gfMul(a0, 3) ^ a1 ^ a2 ^ gfMul(a3, 2) ^ self.round_keys[r][col * 4 + 3];
+            }
+        }
+        // Final round (SubBytes + ShiftRows + AddRoundKey, no MixColumns)
+        for (0..16) |i| s[i] = aes_sbox[s[i]];
+        for (0..4) |col| {
+            dst[col * 4 + 0] = s[col * 4 + 0] ^ self.round_keys[12][col * 4 + 0];
+            dst[col * 4 + 1] = s[((col + 1) % 4) * 4 + 1] ^ self.round_keys[12][col * 4 + 1];
+            dst[col * 4 + 2] = s[((col + 2) % 4) * 4 + 2] ^ self.round_keys[12][col * 4 + 2];
+            dst[col * 4 + 3] = s[((col + 3) % 4) * 4 + 3] ^ self.round_keys[12][col * 4 + 3];
+        }
+    }
+
+    pub fn decrypt(self: Aes192, dst: *[16]u8, src: *const [16]u8) void {
+        var s: [16]u8 = undefined;
+        for (0..16) |i| s[i] = src[i] ^ self.round_keys[12][i];
+        var r: usize = 11;
+        while (r >= 1) : (r -= 1) {
+            // InvShiftRows + InvSubBytes
+            var t: [16]u8 = undefined;
+            for (0..4) |col| {
+                t[col * 4 + 0] = aes_inv_sbox[s[col * 4 + 0]];
+                t[col * 4 + 1] = aes_inv_sbox[s[((col + 3) % 4) * 4 + 1]];
+                t[col * 4 + 2] = aes_inv_sbox[s[((col + 2) % 4) * 4 + 2]];
+                t[col * 4 + 3] = aes_inv_sbox[s[((col + 1) % 4) * 4 + 3]];
+            }
+            // AddRoundKey
+            for (0..16) |i| t[i] ^= self.round_keys[r][i];
+            // InvMixColumns
+            for (0..4) |col| {
+                const a0 = t[col * 4 + 0];
+                const a1 = t[col * 4 + 1];
+                const a2 = t[col * 4 + 2];
+                const a3 = t[col * 4 + 3];
+                s[col * 4 + 0] = gfMul(a0, 0x0e) ^ gfMul(a1, 0x0b) ^ gfMul(a2, 0x0d) ^ gfMul(a3, 0x09);
+                s[col * 4 + 1] = gfMul(a0, 0x09) ^ gfMul(a1, 0x0e) ^ gfMul(a2, 0x0b) ^ gfMul(a3, 0x0d);
+                s[col * 4 + 2] = gfMul(a0, 0x0d) ^ gfMul(a1, 0x09) ^ gfMul(a2, 0x0e) ^ gfMul(a3, 0x0b);
+                s[col * 4 + 3] = gfMul(a0, 0x0b) ^ gfMul(a1, 0x0d) ^ gfMul(a2, 0x09) ^ gfMul(a3, 0x0e);
+            }
+        }
+        // Final round
+        for (0..4) |col| {
+            dst[col * 4 + 0] = aes_inv_sbox[s[col * 4 + 0]] ^ self.round_keys[0][col * 4 + 0];
+            dst[col * 4 + 1] = aes_inv_sbox[s[((col + 3) % 4) * 4 + 1]] ^ self.round_keys[0][col * 4 + 1];
+            dst[col * 4 + 2] = aes_inv_sbox[s[((col + 2) % 4) * 4 + 2]] ^ self.round_keys[0][col * 4 + 2];
+            dst[col * 4 + 3] = aes_inv_sbox[s[((col + 1) % 4) * 4 + 3]] ^ self.round_keys[0][col * 4 + 3];
+        }
+    }
+};
+
+fn aes192GcmCtr(aes: Aes192, dst: []u8, src: []const u8, iv_start: [16]u8) void {
+    var ctr = iv_start;
+    var offset: usize = 0;
+    while (offset < src.len) {
+        var ks: [16]u8 = undefined;
+        aes.encrypt(&ks, &ctr);
+        const take = @min(16, src.len - offset);
+        for (0..take) |i| dst[offset + i] = src[offset + i] ^ ks[i];
+        offset += take;
+        const c32 = std.mem.readInt(u32, ctr[12..16], .big);
+        std.mem.writeInt(u32, ctr[12..16], c32 +% 1, .big);
+    }
+}
+
+fn aes192GcmEncrypt(c_out: []u8, tag: *[16]u8, m: []const u8, ad: []const u8, npub: [12]u8, key: [24]u8) void {
+    const Ghash = std.crypto.onetimeauth.Ghash;
+    const aes = Aes192.initEnc(key);
+    var h: [16]u8 = undefined;
+    const zero: [16]u8 = @splat(0);
+    aes.encrypt(&h, &zero);
+
+    var j: [16]u8 = undefined;
+    j[0..12].* = npub;
+    std.mem.writeInt(u32, j[12..16], 1, .big);
+    var t: [16]u8 = undefined;
+    aes.encrypt(&t, &j);
+
+    const block_count = @divCeil(ad.len, Ghash.block_length) + @divCeil(m.len, Ghash.block_length) + 1;
+    var mac = Ghash.initForBlockCount(&h, block_count);
+    mac.update(ad);
+    mac.pad();
+
+    std.mem.writeInt(u32, j[12..16], 2, .big);
+    aes192GcmCtr(aes, c_out, m, j);
+    mac.update(c_out);
+    mac.pad();
+
+    var final_block: [16]u8 = undefined;
+    std.mem.writeInt(u64, final_block[0..8], @as(u64, ad.len) * 8, .big);
+    std.mem.writeInt(u64, final_block[8..16], @as(u64, m.len) * 8, .big);
+    mac.update(&final_block);
+    mac.final(tag);
+    for (t, 0..) |x, i| tag[i] ^= x;
+}
+
+fn aes192GcmDecrypt(m_out: []u8, c_in: []const u8, tag: [16]u8, ad: []const u8, npub: [12]u8, key: [24]u8) std.crypto.errors.AuthenticationError!void {
+    const Ghash = std.crypto.onetimeauth.Ghash;
+    const aes = Aes192.initEnc(key);
+    var h: [16]u8 = undefined;
+    const zero: [16]u8 = @splat(0);
+    aes.encrypt(&h, &zero);
+
+    var j: [16]u8 = undefined;
+    j[0..12].* = npub;
+    std.mem.writeInt(u32, j[12..16], 1, .big);
+    var t: [16]u8 = undefined;
+    aes.encrypt(&t, &j);
+
+    const block_count = @divCeil(ad.len, Ghash.block_length) + @divCeil(c_in.len, Ghash.block_length) + 1;
+    var mac = Ghash.initForBlockCount(&h, block_count);
+    mac.update(ad);
+    mac.pad();
+    mac.update(c_in);
+    mac.pad();
+
+    var final_block: [16]u8 = undefined;
+    std.mem.writeInt(u64, final_block[0..8], @as(u64, ad.len) * 8, .big);
+    std.mem.writeInt(u64, final_block[8..16], @as(u64, c_in.len) * 8, .big);
+    mac.update(&final_block);
+    var computed_tag: [16]u8 = undefined;
+    mac.final(&computed_tag);
+    for (t, 0..) |x, i| computed_tag[i] ^= x;
+
+    var diff: u8 = 0;
+    for (computed_tag, tag) |a, b| diff |= a ^ b;
+    if (diff != 0) {
+        @memset(m_out, 0);
+        return error.AuthenticationFailed;
+    }
+
+    std.mem.writeInt(u32, j[12..16], 2, .big);
+    aes192GcmCtr(aes, m_out, c_in, j);
+}
+
+fn aesBlockEncrypt(key: []const u8, dst: *[16]u8, src: *const [16]u8) void {
+    if (key.len == 16) {
+        std.crypto.core.aes.Aes128.initEnc(key[0..16].*).encrypt(dst, src);
+    } else if (key.len == 24) {
+        Aes192.initEnc(key[0..24].*).encrypt(dst, src);
+    } else {
+        std.crypto.core.aes.Aes256.initEnc(key[0..32].*).encrypt(dst, src);
+    }
+}
+
+fn aesBlockDecrypt(key: []const u8, dst: *[16]u8, src: *const [16]u8) void {
+    if (key.len == 16) {
+        std.crypto.core.aes.Aes128.initDec(key[0..16].*).decrypt(dst, src);
+    } else if (key.len == 24) {
+        Aes192.initEnc(key[0..24].*).decrypt(dst, src);
+    } else {
+        std.crypto.core.aes.Aes256.initDec(key[0..32].*).decrypt(dst, src);
+    }
+}
+
+// RFC 3394 AES Key Wrap / Unwrap (128, 192, 256-bit KEK)
+fn aesKeyWrap(kek: []const u8, plaintext: []const u8, out: []u8) void {
+    const n = plaintext.len / 8;
+    var a: [8]u8 = .{ 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6 };
+    @memcpy(out[8..], plaintext);
+    var block_in: [16]u8 = undefined;
+    var block_out: [16]u8 = undefined;
+    for (0..6) |j| {
+        for (1..n + 1) |i| {
+            block_in[0..8].* = a;
+            block_in[8..16].* = out[i * 8 ..][0..8].*;
+            aesBlockEncrypt(kek, &block_out, &block_in);
+            const t_val: u64 = @as(u64, @intCast(n * j + i));
+            const msb = std.mem.readInt(u64, block_out[0..8], .big) ^ t_val;
+            std.mem.writeInt(u64, &a, msb, .big);
+            out[i * 8 ..][0..8].* = block_out[8..16].*;
+        }
+    }
+    out[0..8].* = a;
+}
+
+fn aesKeyUnwrap(kek: []const u8, ciphertext: []const u8, out: []u8) bool {
+    const n = (ciphertext.len / 8) - 1;
+    var a: [8]u8 = ciphertext[0..8].*;
+    @memcpy(out, ciphertext[8..]);
+    var block_in: [16]u8 = undefined;
+    var block_out: [16]u8 = undefined;
+    var j: usize = 6;
+    while (j > 0) {
+        j -= 1;
+        var i: usize = n;
+        while (i >= 1) : (i -= 1) {
+            const t_val: u64 = @as(u64, @intCast(n * j + i));
+            const msb = std.mem.readInt(u64, &a, .big) ^ t_val;
+            std.mem.writeInt(u64, block_in[0..8], msb, .big);
+            block_in[8..16].* = out[(i - 1) * 8 ..][0..8].*;
+            aesBlockDecrypt(kek, &block_out, &block_in);
+            a = block_out[0..8].*;
+            out[(i - 1) * 8 ..][0..8].* = block_out[8..16].*;
+        }
+    }
+    var diff: u8 = 0;
+    for (a) |byte| diff |= byte ^ 0xA6;
+    if (diff != 0) {
+        @memset(out, 0);
+        return false;
+    }
+    return true;
+}
+
+fn cryptoAesKw(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    // (is_wrap: bool, kek: u8[16|24|32], data: u8[])
+    if (count != 3 or args[0] == null) return api.JSValueMakeBoolean(c, false);
+    const is_wrap = api.JSValueToBoolean(c, args[0]);
+    const kek = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
+    const data = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
+    if (kek.len != 16 and kek.len != 24 and kek.len != 32) return api.JSValueMakeBoolean(c, false);
+    if (data.len % 8 != 0) return api.JSValueMakeBoolean(c, false);
+
+    const allocator = std.heap.smp_allocator;
+    if (is_wrap) {
+        if (data.len < 16) return api.JSValueMakeBoolean(c, false);
+        const out = allocator.alloc(u8, data.len + 8) catch return api.JSValueMakeBoolean(c, false);
+        defer allocator.free(out);
+        aesKeyWrap(kek, data, out);
+        return managedBytes(c, out, exception);
+    } else {
+        if (data.len < 24) return api.JSValueMakeBoolean(c, false);
+        const out = allocator.alloc(u8, data.len - 8) catch return api.JSValueMakeBoolean(c, false);
+        defer allocator.free(out);
+        if (!aesKeyUnwrap(kek, data, out)) return api.JSValueMakeBoolean(c, false);
+        return managedBytes(c, out, exception);
+    }
+}
+
 fn cryptoAesGcm(
     ctx: ?*types.JSContextRef,
     function: ?*types.JSObject,
@@ -308,7 +659,7 @@ fn cryptoAesGcm(
     _ = function;
     _ = this;
     const c = ctx orelse return null;
-    // (encrypt: bool, key: u8[16|32], iv: u8[12], aad: u8[], data: u8[])
+    // (encrypt: bool, key: u8[16|24|32], iv: u8[12], aad: u8[], data: u8[])
     if (count != 5 or args[0] == null) return api.JSValueMakeBoolean(c, false);
     const is_encrypt = api.JSValueToBoolean(c, args[0]);
     const key = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
@@ -316,7 +667,7 @@ fn cryptoAesGcm(
     const aad = sliceFromUint8Array(c, args[3], exception) orelse return api.JSValueMakeBoolean(c, false);
     const data = sliceFromUint8Array(c, args[4], exception) orelse return api.JSValueMakeBoolean(c, false);
     if (iv.len != 12) return api.JSValueMakeBoolean(c, false);
-    if (key.len != 16 and key.len != 32) return api.JSValueMakeBoolean(c, false);
+    if (key.len != 16 and key.len != 24 and key.len != 32) return api.JSValueMakeBoolean(c, false);
 
     const allocator = std.heap.smp_allocator;
     if (is_encrypt) {
@@ -325,6 +676,8 @@ fn cryptoAesGcm(
         var tag: [16]u8 = undefined;
         if (key.len == 16) {
             std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..16].*);
+        } else if (key.len == 24) {
+            aes192GcmEncrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..24].*);
         } else {
             std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..32].*);
         }
@@ -338,6 +691,8 @@ fn cryptoAesGcm(
         const tag = data[ct_len..][0..16].*;
         if (key.len == 16) {
             std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..16].*) catch return api.JSValueMakeBoolean(c, false);
+        } else if (key.len == 24) {
+            aes192GcmDecrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..24].*) catch return api.JSValueMakeBoolean(c, false);
         } else {
             std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..32].*) catch return api.JSValueMakeBoolean(c, false);
         }
@@ -728,6 +1083,7 @@ pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_crypto_hkdf", cryptoHkdf);
     callback.registerCallback(ctx, global, "__home_tool_crypto_timing_safe_equal", cryptoTimingSafeEqual);
     callback.registerCallback(ctx, global, "__home_tool_crypto_aes_gcm", cryptoAesGcm);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_aes_kw", cryptoAesKw);
     callback.registerCallback(ctx, global, "__home_tool_crypto_ed25519", cryptoEd25519);
     callback.registerCallback(ctx, global, "__home_tool_crypto_rsa", cryptoRsa);
 }
@@ -753,4 +1109,69 @@ test "managed SHA256 state round trips all block boundaries and copies" {
     try std.testing.expect(decodeState(&invalid) == null);
     invalid[96] = 1;
     try std.testing.expect(decodeState(&invalid) == null);
+}
+
+test "AES-192-GCM and RFC 3394 AES-KW match NIST and RFC test vectors" {
+    // NIST SP 800-38D Test Case 7 (AES-192-GCM, 0-byte key/iv/pt)
+    const zero_key: [24]u8 = @splat(0);
+    const zero_iv: [12]u8 = @splat(0);
+    var empty_ct: [0]u8 = .{};
+    var tag: [16]u8 = undefined;
+    aes192GcmEncrypt(&empty_ct, &tag, &.{}, &.{}, zero_iv, zero_key);
+    const expected_tag_tc7 = [_]u8{ 0xcd, 0x33, 0xb2, 0x8a, 0xc7, 0x73, 0xf7, 0x4b, 0xa0, 0x0e, 0xd1, 0xf3, 0x12, 0x57, 0x24, 0x35 };
+    try std.testing.expectEqualSlices(u8, &expected_tag_tc7, &tag);
+    var empty_pt: [0]u8 = .{};
+    try aes192GcmDecrypt(&empty_pt, &empty_ct, tag, &.{}, zero_iv, zero_key);
+
+    // Non-empty AES-192-GCM roundtrip with AAD + tamper detection
+    const msg = "aes-192-gcm payload";
+    const aad = "tenant:42";
+    var ct: [msg.len]u8 = undefined;
+    aes192GcmEncrypt(&ct, &tag, msg, aad, zero_iv, zero_key);
+    var pt: [msg.len]u8 = undefined;
+    try aes192GcmDecrypt(&pt, &ct, tag, aad, zero_iv, zero_key);
+    try std.testing.expectEqualSlices(u8, msg, &pt);
+    var bad_tag = tag;
+    bad_tag[0] ^= 1;
+    try std.testing.expectError(error.AuthenticationFailed, aes192GcmDecrypt(&pt, &ct, bad_tag, aad, zero_iv, zero_key));
+
+    // RFC 3394 Section 4.1 (128-bit KEK wrapping 128-bit Key Data)
+    const kek128 = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F };
+    const kd128 = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+    const expected_kw128 = [_]u8{
+        0x1F, 0xA6, 0x8B, 0x0A, 0x81, 0x12, 0xB4, 0x47,
+        0xAE, 0xF3, 0x4B, 0xD8, 0xFB, 0x5A, 0x7B, 0x82,
+        0x9D, 0x3E, 0x86, 0x23, 0x71, 0xD2, 0xCF, 0xE5,
+    };
+    var wrapped128: [24]u8 = undefined;
+    aesKeyWrap(&kek128, &kd128, &wrapped128);
+    try std.testing.expectEqualSlices(u8, &expected_kw128, &wrapped128);
+    var unwrapped128: [16]u8 = undefined;
+    try std.testing.expect(aesKeyUnwrap(&kek128, &wrapped128, &unwrapped128));
+    try std.testing.expectEqualSlices(u8, &kd128, &unwrapped128);
+
+    // RFC 3394 Section 4.6 (256-bit KEK wrapping 256-bit Key Data)
+    const kek256 = [_]u8{
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+    };
+    const kd256 = [_]u8{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+    };
+    const expected_kw256 = [_]u8{
+        0x28, 0xC9, 0xF4, 0x04, 0xC4, 0xB8, 0x10, 0xF4,
+        0xCB, 0xCC, 0xB3, 0x5C, 0xFB, 0x87, 0xF8, 0x26,
+        0x3F, 0x57, 0x86, 0xE2, 0xD8, 0x0E, 0xD3, 0x26,
+        0xCB, 0xC7, 0xF0, 0xE7, 0x1A, 0x99, 0xF4, 0x3B,
+        0xFB, 0x98, 0x8B, 0x9B, 0x7A, 0x02, 0xDD, 0x21,
+    };
+    var wrapped256: [40]u8 = undefined;
+    aesKeyWrap(&kek256, &kd256, &wrapped256);
+    try std.testing.expectEqualSlices(u8, &expected_kw256, &wrapped256);
+    var unwrapped256: [32]u8 = undefined;
+    try std.testing.expect(aesKeyUnwrap(&kek256, &wrapped256, &unwrapped256));
+    try std.testing.expectEqualSlices(u8, &kd256, &unwrapped256);
+    wrapped256[0] ^= 0x80;
+    try std.testing.expect(!aesKeyUnwrap(&kek256, &wrapped256, &unwrapped256));
 }
