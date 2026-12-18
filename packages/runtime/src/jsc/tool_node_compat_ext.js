@@ -8217,6 +8217,36 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       };
     }
 
+    // Bridge host WeakSet/WeakMap constructors when passed into a separate VM
+    // realm so instances constructed inside the child realm keep their native
+    // weak-collection brand (`is_weak`) while sharing the host prototype.
+    const HostWeakSet = typeof globalThis.WeakSet === 'function' ? globalThis.WeakSet : null;
+    const HostWeakMap = typeof globalThis.WeakMap === 'function' ? globalThis.WeakMap : null;
+    let bridgedWeakSet = null;
+    if (HostWeakSet) {
+      bridgedWeakSet = function WeakSet(...args) {
+        if (!new.target) throw new TypeError("Constructor WeakSet requires 'new'");
+        const inst = new HostWeakSet(...args);
+        if (new.target !== bridgedWeakSet && new.target.prototype) {
+          Object.setPrototypeOf(inst, new.target.prototype);
+        }
+        return inst;
+      };
+      bridgedWeakSet.prototype = HostWeakSet.prototype;
+    }
+    let bridgedWeakMap = null;
+    if (HostWeakMap) {
+      bridgedWeakMap = function WeakMap(...args) {
+        if (!new.target) throw new TypeError("Constructor WeakMap requires 'new'");
+        const inst = new HostWeakMap(...args);
+        if (new.target !== bridgedWeakMap && new.target.prototype) {
+          Object.setPrototypeOf(inst, new.target.prototype);
+        }
+        return inst;
+      };
+      bridgedWeakMap.prototype = HostWeakMap.prototype;
+    }
+
     function syncInToRealm(sandbox, realmGlobal) {
       if (!sandbox || typeof sandbox !== 'object') return;
       const keys = Reflect.ownKeys(sandbox);
@@ -8228,6 +8258,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           if (!desc) continue;
           const existing = Object.getOwnPropertyDescriptor(realmGlobal, k);
           if (existing && !existing.configurable && !existing.writable) continue;
+          if (Object.prototype.hasOwnProperty.call(desc, 'value')) {
+            if (HostWeakSet && desc.value === HostWeakSet) {
+              Object.defineProperty(realmGlobal, k, { ...desc, value: bridgedWeakSet });
+              continue;
+            }
+            if (HostWeakMap && desc.value === HostWeakMap) {
+              Object.defineProperty(realmGlobal, k, { ...desc, value: bridgedWeakMap });
+              continue;
+            }
+          }
           Object.defineProperty(realmGlobal, k, desc);
         } catch {}
       }
@@ -8245,6 +8285,16 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         try {
           const desc = Object.getOwnPropertyDescriptor(realmGlobal, k);
           if (!desc) continue;
+          if (Object.prototype.hasOwnProperty.call(desc, 'value')) {
+            if (bridgedWeakSet && desc.value === bridgedWeakSet) {
+              Object.defineProperty(sandbox, k, { ...desc, value: HostWeakSet });
+              continue;
+            }
+            if (bridgedWeakMap && desc.value === bridgedWeakMap) {
+              Object.defineProperty(sandbox, k, { ...desc, value: HostWeakMap });
+              continue;
+            }
+          }
           Object.defineProperty(sandbox, k, desc);
         } catch {}
       }
