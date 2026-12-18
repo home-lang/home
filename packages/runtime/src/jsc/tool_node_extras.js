@@ -14,7 +14,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     Buffer, assert, strict, AssertionError, utilApi, cryptoApi, urlApi,
     posixPath, win32Path, builtins, eventsApi, childProcess, nativeRandomBytes,
     nativeHash, nativeHmac, nativePbkdf2, nativeHkdf, nativeTimingSafeEqual,
-    nativeAesGcm, nativeEd25519,
+    nativeAesGcm, nativeAesKw, nativeEd25519,
   } = deps;
 
   function argError(code, message, isRange) {
@@ -1709,6 +1709,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     async generateKey(algorithm, extractable, keyUsages) {
       const algObj = typeof algorithm === 'string' ? { name: algorithm } : { ...algorithm };
       const algName = String(algObj.name || '').toUpperCase();
+      if (algName === 'AES-GCM' || algName === 'AES-KW' || algName === 'AES-CBC' || algName === 'AES-CTR') {
+        const bitLen = Number(algObj.length || 256);
+        if (bitLen !== 128 && bitLen !== 192 && bitLen !== 256) {
+          throw new Error(`Unsupported AES key length: ${bitLen}`);
+        }
+        const raw = cryptoApi.randomBytes(bitLen / 8);
+        return {
+          type: 'secret',
+          extractable: Boolean(extractable),
+          algorithm: { name: algObj.name, length: bitLen },
+          usages: Array.from(keyUsages || []),
+          _raw: new Uint8Array(raw),
+        };
+      }
       if (algName === 'RSASSA-PKCS1-V1_5' || algName === 'RSA-PSS' || algName === 'RSA-OAEP') {
         if (typeof nativeRsa !== 'function') throw new Error('Native RSA unavailable');
         const modulusLength = Number(algObj.modulusLength || 2048);
@@ -1736,7 +1750,31 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const algName = String(alg.name || '').toUpperCase();
       if (format === 'raw') {
         const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toBytes(keyData));
-        return { type: 'secret', extractable: Boolean(extractable), algorithm: alg, usages: Array.from(keyUsages || []), _raw: raw };
+        const normalizedAlg = (algName === 'AES-GCM' || algName === 'AES-KW')
+          ? Object.assign({}, alg, { length: raw.byteLength * 8 })
+          : alg;
+        return { type: 'secret', extractable: Boolean(extractable), algorithm: normalizedAlg, usages: Array.from(keyUsages || []), _raw: raw };
+      }
+      if (format === 'jwk' && keyData && typeof keyData === 'object' && keyData.kty === 'oct' && typeof keyData.k === 'string') {
+        const raw = new Uint8Array(Buffer.from(keyData.k.replace(/-/g, '+').replace(/_/g, '/'), 'base64'));
+        const normalizedAlg = (algName === 'AES-GCM' || algName === 'AES-KW')
+          ? Object.assign({}, alg, { length: raw.byteLength * 8 })
+          : alg;
+        return { type: 'secret', extractable: Boolean(extractable), algorithm: normalizedAlg, usages: Array.from(keyUsages || []), _raw: raw };
+      }
+      if (algName === 'AES-GCM' || algName === 'AES-KW' || algName === 'AES-CBC' || algName === 'AES-CTR') {
+        const bitLen = Number(algObj.length || 256);
+        if (bitLen !== 128 && bitLen !== 192 && bitLen !== 256) {
+          throw new Error(`Unsupported AES key length: ${bitLen}`);
+        }
+        const raw = cryptoApi.randomBytes(bitLen / 8);
+        return {
+          type: 'secret',
+          extractable: Boolean(extractable),
+          algorithm: { name: algObj.name, length: bitLen },
+          usages: Array.from(keyUsages || []),
+          _raw: new Uint8Array(raw),
+        };
       }
       if (algName === 'RSASSA-PKCS1-V1_5' || algName === 'RSA-PSS' || algName === 'RSA-OAEP') {
         const hashObj = typeof alg.hash === 'string' ? { name: alg.hash } : { name: (alg.hash && alg.hash.name) || 'SHA-256' };
@@ -1773,6 +1811,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (!key.extractable) throw new Error('Key is not extractable');
       if (format === 'raw' && key._raw) {
         return key._raw.buffer.slice(key._raw.byteOffset, key._raw.byteOffset + key._raw.byteLength);
+      }
+      if (format === 'jwk' && key._raw) {
+        const k = Buffer.from(key._raw).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const algName = String(key.algorithm && key.algorithm.name || '').toUpperCase();
+        const bits = key._raw.byteLength * 8;
+        let jwkAlg;
+        if (algName === 'AES-GCM') jwkAlg = `A${bits}GCM`;
+        else if (algName === 'AES-KW') jwkAlg = `A${bits}KW`;
+        const jwk = { kty: 'oct', k, ext: true, key_ops: Array.from(key.usages || []) };
+        if (jwkAlg) jwk.alg = jwkAlg;
+        return jwk;
       }
       if (key._rsa) {
         const algName = String(key.algorithm && key.algorithm.name || '').toUpperCase();
@@ -1888,6 +1937,40 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       const res = nativeAesGcm(false, key._raw, iv, aad, cipher);
       if (!(res instanceof Uint8Array)) throw new Error('AES-GCM decryption failed');
       return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+    },
+    async wrapKey(format, key, wrappingKey, wrapAlgo) {
+      const exported = await subtleCrypto.exportKey(format, key);
+      const rawBytes = format === 'jwk'
+        ? Buffer.from(JSON.stringify(exported), 'utf8')
+        : (exported instanceof ArrayBuffer ? new Uint8Array(exported) : toBytes(exported));
+      const algName = String(typeof wrapAlgo === 'string' ? wrapAlgo : wrapAlgo && wrapAlgo.name || '').toUpperCase();
+      if (algName === 'AES-KW') {
+        if (typeof nativeAesKw !== 'function') throw new Error('Native AES-KW unavailable');
+        if (!wrappingKey || !wrappingKey._raw) throw new Error('Invalid AES-KW wrapping key');
+        const res = nativeAesKw(true, wrappingKey._raw, rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes));
+        if (!(res instanceof Uint8Array)) throw new Error('AES-KW key wrap failed');
+        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      }
+      return subtleCrypto.encrypt(wrapAlgo, wrappingKey, rawBytes);
+    },
+    async unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlgo, unwrappedKeyAlgo, extractable, keyUsages) {
+      const wrappedBytes = wrappedKey instanceof ArrayBuffer ? new Uint8Array(wrappedKey) : toBytes(wrappedKey);
+      const algName = String(typeof unwrapAlgo === 'string' ? unwrapAlgo : unwrapAlgo && unwrapAlgo.name || '').toUpperCase();
+      let plainBuf;
+      if (algName === 'AES-KW') {
+        if (typeof nativeAesKw !== 'function') throw new Error('Native AES-KW unavailable');
+        if (!unwrappingKey || !unwrappingKey._raw) throw new Error('Invalid AES-KW unwrapping key');
+        const res = nativeAesKw(false, unwrappingKey._raw, wrappedBytes instanceof Uint8Array ? wrappedBytes : new Uint8Array(wrappedBytes));
+        if (!(res instanceof Uint8Array)) throw new Error('AES-KW key unwrap failed');
+        plainBuf = res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
+      } else {
+        plainBuf = await subtleCrypto.decrypt(unwrapAlgo, unwrappingKey, wrappedBytes);
+      }
+      if (format === 'jwk') {
+        const jwk = JSON.parse(Buffer.from(plainBuf).toString('utf8'));
+        return subtleCrypto.importKey('jwk', jwk, unwrappedKeyAlgo, extractable, keyUsages);
+      }
+      return subtleCrypto.importKey(format, plainBuf, unwrappedKeyAlgo, extractable, keyUsages);
     },
   };
 
