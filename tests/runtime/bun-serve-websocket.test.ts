@@ -16,7 +16,7 @@ describe('Bun.serve RFC 6455 WebSocket server and WebSocket client', () => {
           return ok ? undefined : new Response('upgrade failed', { status: 400 })
         }
         if (url.pathname === '/host-echo') {
-          return Response.json({ host: req.headers.get('host'), url: req.url })
+          return Response.json({ host: req.headers.get('host'), url: req.url, ip: s.requestIP(req) })
         }
         return new Response('http-ok', { status: 200 })
       },
@@ -56,7 +56,11 @@ describe('Bun.serve RFC 6455 WebSocket server and WebSocket client', () => {
         headers: { Host: 'sub.localhost' },
       })
       expect(hostRes.status).toBe(200)
-      expect(await hostRes.json()).toEqual({ host: 'sub.localhost', url: 'http://sub.localhost/host-echo' })
+      const hostBody = await hostRes.json()
+      expect(hostBody.host).toBe('sub.localhost')
+      expect(hostBody.url).toBe('http://sub.localhost/host-echo')
+      expect(hostBody.ip && typeof hostBody.ip.address).toBe('string')
+      expect(hostBody.ip && hostBody.ip.port).toBeGreaterThan(0)
 
       const received: any[] = []
       const closed = new Promise<{ code: number, reason: string }>((resolve) => {
@@ -117,6 +121,27 @@ describe('Bun.serve RFC 6455 WebSocket server and WebSocket client', () => {
       ws.close(1000, 'client-bye')
       await serverClosedP
       expect(serverClose).toEqual({ code: 1000, reason: 'client-bye' })
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test('plain Bun.serve exposes server.requestIP(req) with real peer address and port', async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req, s) {
+        return Response.json({ ip: s.requestIP(req) })
+      },
+    })
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/peer`)
+      expect(res.status).toBe(200)
+      const data = await res.json()
+      expect(data.ip).toBeTruthy()
+      expect(typeof data.ip.address).toBe('string')
+      expect(data.ip.family).toBe('IPv4')
+      expect(data.ip.port).toBeGreaterThan(0)
     } finally {
       server.stop(true)
     }

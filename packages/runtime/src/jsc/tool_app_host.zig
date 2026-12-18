@@ -347,6 +347,9 @@ const HttpConn = struct {
     last_activity_ms: i64 = 0,
     is_head: bool = false,
     keep_alive: bool = false,
+    remote_ip_buf: [64]u8 = @splat(0),
+    remote_ip_len: usize = 0,
+    remote_port: u16 = 0,
 
     fn reset(self: *HttpConn, allocator: std.mem.Allocator) void {
         if (self.fd >= 0) {
@@ -871,6 +874,10 @@ pub const Host = struct {
                     conn.read_buf.clearRetainingCapacity();
                     conn.header_end = null;
                     conn.content_length = 0;
+                    const ip_bytes: [4]u8 = @bitCast(addr.addr);
+                    const formatted_ip = std.fmt.bufPrint(&conn.remote_ip_buf, "{d}.{d}.{d}.{d}", .{ ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3] }) catch "";
+                    conn.remote_ip_len = formatted_ip.len;
+                    conn.remote_port = std.mem.bigToNative(u16, addr.port);
                     conn.last_activity_ms = nowMs();
                     conn.is_head = false;
                     placed = true;
@@ -1053,6 +1060,8 @@ pub const Host = struct {
             makeJsString(self.ctx, full_url),
             makeJsString(self.ctx, hdr_json.items),
             if (body_bytes.len > 0) makeJsUint8Array(self.ctx, body_bytes) else api.JSValueMakeNull(self.ctx),
+            if (conn.remote_ip_len > 0) makeJsString(self.ctx, conn.remote_ip_buf[0..conn.remote_ip_len]) else api.JSValueMakeNull(self.ctx),
+            api.JSValueMakeNumber(self.ctx, @floatFromInt(conn.remote_port)),
         };
         var exc: ?*JSValue = null;
         _ = api.JSObjectCallAsFunction(self.ctx, handler, null, args.len, &args, &exc);

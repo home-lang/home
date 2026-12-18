@@ -2533,6 +2533,14 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         development: Boolean(options.development),
         get pendingRequests() { return pendingCount; },
         get pendingWebSockets() { return activeWs.size; },
+        requestIP(req) {
+          const ctx = req && typeof req === 'object' ? upgradeCtxMap.get(req) : null;
+          if (!ctx || !ctx.socket) return null;
+          const addr = ctx.socket.remoteAddress || '127.0.0.1';
+          const fam = ctx.socket.remoteFamily || (String(addr).includes(':') ? 'IPv6' : 'IPv4');
+          const port = Number(ctx.socket.remotePort) || 0;
+          return { address: String(addr), family: fam, port };
+        },
         upgrade(req, upgradeOpts) {
           const ctx = upgradeCtxMap.get(req);
           if (!ctx || ctx.upgraded || ctx.socket.destroyed) return false;
