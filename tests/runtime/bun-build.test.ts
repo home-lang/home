@@ -288,4 +288,44 @@ describe('Bun.build()', () => {
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('emits HTML entrypoints produced by plugin onLoad({ loader: "html" })', async () => {
+    const dir = makeTempDir('home-bun-build-html-plugin-')
+    try {
+      const entry = path.join(dir, 'page.stx')
+      const outdir = path.join(dir, 'dist')
+      fs.writeFileSync(entry, '<h1>{{ greeting }}</h1>')
+
+      const started: string[] = []
+      const res = await Bun.build({
+        entrypoints: [entry],
+        outdir,
+        plugins: [
+          {
+            name: 'stx-html-test',
+            setup(build) {
+              build.onStart(() => {
+                started.push(...(build.config.entrypoints ?? []))
+              })
+              build.onLoad({ filter: /\.stx$/ }, async args => ({
+                contents: `<!DOCTYPE html><html><body><h1>Rendered ${path.basename(args.path)}</h1></body></html>`,
+                loader: 'html',
+              }))
+            },
+          },
+        ],
+      })
+
+      expect(res.success).toBe(true)
+      expect(started).toEqual([entry])
+      const htmlOutput = res.outputs.find(o => o.path.endsWith('.html'))
+      expect(htmlOutput).toBeDefined()
+      expect(htmlOutput!.loader).toBe('html')
+      expect(htmlOutput!.type).toContain('text/html')
+      const onDisk = await Bun.file(htmlOutput!.path).text()
+      expect(onDisk).toContain('<h1>Rendered page.stx</h1>')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

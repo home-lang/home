@@ -100,6 +100,9 @@
         return 'json';
       case '.txt':
         return 'text';
+      case '.html':
+      case '.htm':
+        return 'html';
       case '.css':
         return 'css';
       default:
@@ -1029,6 +1032,12 @@
         mod.code = `module.exports = ${JSON.stringify(rawSource)};`;
         return mod;
       }
+      if (loader === 'html') {
+        mod.esModule = false;
+        mod.htmlContent = rawSource;
+        mod.code = `module.exports = ${JSON.stringify(rawSource)};`;
+        return mod;
+      }
       if (loader === 'css') {
         logs.push(makeBuildLog('error', `Bun.build CSS bundling is not implemented: ${modPath}`));
         return null;
@@ -1273,6 +1282,21 @@
       const relFromRoot = path.relative(rootDir, ep);
       const parsedRel = path.parse(relFromRoot);
       const relDir = parsedRel.dir === '.' ? '' : parsedRel.dir;
+
+      if (entryMod.loader === 'html') {
+        const html = typeof entryMod.htmlContent === 'string' ? entryMod.htmlContent : '';
+        const hash = contentHash(html);
+        const relOut = formatNaming(entryNaming, { dir: relDir, name: parsedRel.name, ext: 'html', hash });
+        const outPath = outdir ? path.resolve(outdir, relOut) : `./${relOut}`;
+        if (outdir) {
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, html, 'utf8');
+          writtenFiles.push(outPath);
+        }
+        outputs.push(makeBuildArtifact(outPath, 'entry-point', 'html', hash, html, 'text/html;charset=utf-8', null));
+        continue;
+      }
+
       const defaultExt = 'js';
 
       const parts = [];
