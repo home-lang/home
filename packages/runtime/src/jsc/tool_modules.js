@@ -307,7 +307,7 @@
     };
   }
   function evaluateSync(record, asMain, parent) {
-    if (record.builtin) return record;
+    if (record.builtin || (record.mocked && record.state === 'evaluated' && record.module)) return record;
     if (record.asynchronous) throw moduleError('ERR_REQUIRE_ASYNC_MODULE', `require() cannot evaluate an async module graph: ${record.payload.path}`);
     if (record.state === 'failed') {
       if (record.payload.esModule || !record.module) throw record.error;

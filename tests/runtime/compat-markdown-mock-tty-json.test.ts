@@ -104,4 +104,23 @@ describe('Bun.markdown.render, mock.module, tty.ReadStream, and dynamic JSON imp
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('mock.module preserves virtual unresolved module exports across dynamic import()', async () => {
+    mock.module('virtual-uninstalled-host-api', () => ({
+      window: { createOutputChannel: (name: string) => ({ name }) },
+      CodeActionKind: { QuickFix: 'quickfix' },
+    }))
+    const mod = await import('virtual-uninstalled-host-api')
+    expect(mod.window.createOutputChannel('Pickier')).toEqual({ name: 'Pickier' })
+    expect(mod.CodeActionKind.QuickFix).toBe('quickfix')
+
+    // Re-mocking updates subsequent dynamic imports
+    mock.module('virtual-uninstalled-host-api', () => ({
+      window: { createOutputChannel: (name: string) => ({ name: `v2:${name}` }) },
+      CodeActionKind: { QuickFix: 'quickfix-v2' },
+    }))
+    const mod2 = await import('virtual-uninstalled-host-api')
+    expect(mod2.window.createOutputChannel('Pickier')).toEqual({ name: 'v2:Pickier' })
+    expect(mod2.CodeActionKind.QuickFix).toBe('quickfix-v2')
+  })
 })
