@@ -237747,6 +237747,9 @@ test "checker: parameter annotation index resets with source facts" {
     try T.expect(annotation != hir_mod.none_node_id);
     try T.expect(s.checker.parameter_annotation_index_built);
     try T.expectEqual(@as(usize, 1), s.checker.parameter_annotation_index.items.len);
+    // Annotated function parameters need source recovery only when the file
+    // has parse diagnostics; model that state so the recovery index is built.
+    s.checker.setHasParseDiagnostics(true);
     _ = s.checker.recoveredParameterSyntaxForName(value_name);
     try T.expect(s.checker.recovered_parameter_use_spans.items.len > 0);
 
@@ -237768,6 +237771,9 @@ test "checker: recovered parameter syntax indexes parameter nodes only" {
     );
     defer destroySetup(s);
 
+    // Annotated function parameters are indexed for source recovery only in
+    // a file with parse diagnostics; a clean parse retains every annotation.
+    s.checker.setHasParseDiagnostics(true);
     const value_name = try s.checker.string_interner.intern("value");
     const count_name = try s.checker.string_interner.intern("count");
     const unrelated_name = try s.checker.string_interner.intern("unrelated");
@@ -238881,6 +238887,9 @@ test "checker: named shape member facts do not accept combined or obsolete facts
     };
     const original = try s.ti.internObjectType(&members);
     try s.checker.putTypeName(name, original);
+    // Facts populate lazily on the first query; populate them now so the
+    // re-registration below leaves the original shape's facts behind.
+    try T.expect(s.checker.namedShapeMemberFactsAllow(original));
     members[0].type = types.Primitive.string_t;
     members[1].type = types.Primitive.number_t;
     try s.checker.putTypeName(name, try s.ti.internObjectType(&members));
@@ -310123,10 +310132,32 @@ fn testGenericConstraintInterningAllocationFailures(allocator: std.mem.Allocator
     const parameter = try s.ti.internTypeParameter(
         try s.sint.intern("U"), types.Primitive.none, types.Primitive.none,
     );
-    const raw_union = try s.ti.internUnion(&.{ parameter, types.Primitive.number_t });
-    const raw_intersection = try s.ti.internIntersection(&.{ parameter, types.Primitive.number_t });
-    const expected_union = try s.ti.internUnion(&.{ types.Primitive.string_t, types.Primitive.number_t });
-    const expected_intersection = try s.ti.internIntersection(&.{ types.Primitive.string_t, types.Primitive.number_t });
+    // The interner normalizes up to 32 members in stack scratch. Use more
+    // members than that so the substituted union and intersection must take
+    // the heap scratch path whose allocation failure is under test.
+    const member_count = 40;
+    var raw_union_members: [member_count]TypeId = undefined;
+    var expected_union_members: [member_count]TypeId = undefined;
+    var raw_intersection_members: [member_count]TypeId = undefined;
+    var expected_intersection_members: [member_count]TypeId = undefined;
+    raw_union_members[0] = parameter;
+    expected_union_members[0] = types.Primitive.string_t;
+    raw_intersection_members[0] = parameter;
+    expected_intersection_members[0] = types.Primitive.string_t;
+    for (1..member_count) |index| {
+        const literal = try s.ti.internNumberLiteral(@floatFromInt(index));
+        raw_union_members[index] = literal;
+        expected_union_members[index] = literal;
+        var name_buffer: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "p{d}", .{index});
+        const object = try s.ti.internObjectType(&.{.{ .name = try s.sint.intern(name), .type = types.Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false }});
+        raw_intersection_members[index] = object;
+        expected_intersection_members[index] = object;
+    }
+    const raw_union = try s.ti.internUnion(&raw_union_members);
+    const raw_intersection = try s.ti.internIntersection(&raw_intersection_members);
+    const expected_union = try s.ti.internUnion(&expected_union_members);
+    const expected_intersection = try s.ti.internIntersection(&expected_intersection_members);
     var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
     defer substitutions.deinit(T.allocator);
     try substitutions.put(T.allocator, parameter, types.Primitive.string_t);
