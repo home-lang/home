@@ -4775,6 +4775,11 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
             .type_roots = if (tsconfig_options.type_roots.len == 0) null else @constCast(tsconfig_options.type_roots),
             .skip_lib_check = c.skip_lib_check orelse configured.skip_lib_check,
             .skip_default_lib_check = effective_skip_default_lib_check,
+            // The per-file sources the program checks carry no `@jsx`
+            // directive, so the driver reads the mode from this config.
+            .jsx = if (directiveValue(directive_source, "jsx")) |mode| tsconfig_mod.Jsx.fromString(mode) else null,
+            .jsx_factory = directiveValue(directive_source, "jsxFactory"),
+            .jsx_fragment_factory = directiveValue(directive_source, "jsxFragmentFactory"),
         },
         .home_options = .{},
         .extends = &.{},
@@ -4965,6 +4970,8 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
         .compiler_type_reference_names = diagnostic_type_names,
         .deduplicate_packages = c.deduplicate_packages,
     };
+    if (compiler_config.compiler_options.jsx_factory) |factory| compile_options.emit.jsx_factory = factory;
+    if (compiler_config.compiler_options.jsx_fragment_factory) |factory| compile_options.emit.jsx_fragment_factory = factory;
     compile_options.emit.import_helpers = directiveBool(directive_source, "importHelpers") orelse
         tsconfig_options.import_helpers orelse
         false;
