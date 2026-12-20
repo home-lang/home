@@ -14867,6 +14867,8 @@ pub const Checker = struct {
     fn checkUnusedNamespaceLocals(self: *Checker, node: NodeId) CheckError!void {
         if (!self.strict_flags.no_unused_locals) return;
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .namespace_decl) return;
+        // tsgo skips the unused-identifier pass for declaration files.
+        if (self.virtualSectionIsDeclarationFile(node)) return;
         var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
         defer refs.deinit(self.gpa);
         for (hir_mod.namespaceBody(self.hir, node)) |s| {
