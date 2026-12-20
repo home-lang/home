@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Non-blocking: warn when pushes to main are no longer producing workflow runs
+# (a silent GitHub Actions outage, see #753). Never fails the push.
+set -u
+
+if [ "${HOME_SKIP_CI_LIVENESS:-0}" = "1" ] || ! command -v gh >/dev/null 2>&1 || ! command -v bun >/dev/null 2>&1; then
+  exit 0
+fi
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+bun "$ROOT_DIR/scripts/check-ci-liveness.mjs" --warn-only || true
+exit 0
