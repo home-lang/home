@@ -14911,6 +14911,27 @@ pub const Checker = struct {
                 .message = msg,
             });
         }
+        try self.checkUnusedNamespaceImportAliases(node);
+    }
+
+    /// `import a = A;` inside a namespace body is a local alias like any
+    /// other: unread, it reports TS6133 (`unusedImports10`). Its own
+    /// declaration is not a read, so each alias counts references from the
+    /// other statements, which keeps `import b = a.X` a read of `a`.
+    fn checkUnusedNamespaceImportAliases(self: *Checker, node: NodeId) CheckError!void {
+        const body = hir_mod.namespaceBody(self.hir, node);
+        for (body) |raw| {
+            if (self.importEqualsAliasName(raw) == null) continue;
+            const imp = hir_mod.importOf(self.hir, raw);
+            if (imp.is_type_only or self.importDeclHasExportKeyword(raw)) continue;
+            var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+            defer refs.deinit(self.gpa);
+            for (body) |other| {
+                if (other == raw) continue;
+                try self.collectIdentifierRefsAcrossNamespaceValueBodies(other, &refs);
+            }
+            try self.reportUnusedImportBindingIfNeeded(raw, imp.default_binding, &refs);
+        }
     }
 
     fn checkUnusedTopLevelImports(self: *Checker, stmts: []const NodeId) CheckError!void {
