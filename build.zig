@@ -707,21 +707,10 @@ pub fn build(b: *std.Build) void {
     const math_pkg = createPackage(b, "packages/math/src/math.zig", target, optimize, zig_test_framework);
     const env_pkg = createPackage(b, "packages/env/src/env.zig", target, optimize, zig_test_framework);
     env_pkg.link_libc = true;
-    const syscall_pkg = createPackage(b, "packages/syscall/src/syscall.zig", target, optimize, zig_test_framework);
-    const syscall_io_pkg = createPackage(b, "packages/syscall/src/io.zig", target, optimize, zig_test_framework);
-    const syscall_fs_pkg = createPackage(b, "packages/syscall/src/fs.zig", target, optimize, zig_test_framework);
     const signal_pkg = createPackage(b, "packages/signal/src/signal.zig", target, optimize, zig_test_framework);
     const mac_pkg = createPackage(b, "packages/mac/src/mac.zig", target, optimize, zig_test_framework);
-    const tpm_pkg = createPackage(b, "packages/tpm/src/tpm.zig", target, optimize, zig_test_framework);
-    const modsign_pkg = createPackage(b, "packages/modsign/src/modsign.zig", target, optimize, zig_test_framework);
-    const coredump_pkg = createPackage(b, "packages/coredump/src/coredump.zig", target, optimize, zig_test_framework);
-    const syslog_pkg = createPackage(b, "packages/syslog/src/syslog.zig", target, optimize, zig_test_framework);
-    const usb_pkg = createPackage(b, "packages/usb/src/usb.zig", target, optimize, zig_test_framework);
-    const iommu_pkg = createPackage(b, "packages/iommu/src/iommu.zig", target, optimize, zig_test_framework);
     const timing_pkg = createPackage(b, "packages/timing/src/timing.zig", target, optimize, zig_test_framework);
-    const bootloader_pkg = createPackage(b, "packages/bootloader/src/bootloader.zig", target, optimize, zig_test_framework);
     const ipv6_pkg = createPackage(b, "packages/ipv6/src/ipv6.zig", target, optimize, zig_test_framework);
-    const dtb_pkg = createPackage(b, "packages/dtb/src/main.zig", target, optimize, zig_test_framework);
     const drivers_pkg = createPackage(b, "packages/drivers/src/main.zig", target, optimize, zig_test_framework);
     const variadic_pkg = createPackage(b, "packages/variadic/src/variadic.zig", target, optimize, zig_test_framework);
     const inline_pkg = createPackage(b, "packages/inline/src/inline.zig", target, optimize, zig_test_framework);
@@ -3770,25 +3759,6 @@ pub fn build(b: *std.Build) void {
 
     const run_env_tests = b.addRunArtifact(env_tests);
 
-    // Syscall tests
-    const syscall_tests = b.addTest(.{
-        .root_module = syscall_pkg,
-    });
-
-    const run_syscall_tests = b.addRunArtifact(syscall_tests);
-
-    const syscall_io_tests = b.addTest(.{
-        .root_module = syscall_io_pkg,
-    });
-
-    const run_syscall_io_tests = b.addRunArtifact(syscall_io_tests);
-
-    const syscall_fs_tests = b.addTest(.{
-        .root_module = syscall_fs_pkg,
-    });
-
-    const run_syscall_fs_tests = b.addRunArtifact(syscall_fs_tests);
-
     // Signal tests
     const signal_tests = b.addTest(.{
         .root_module = signal_pkg,
@@ -3814,13 +3784,6 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_mac_tests = b.addRunArtifact(mac_tests);
-
-    // TPM tests
-    const tpm_tests = b.addTest(.{
-        .root_module = tpm_pkg,
-    });
-
-    const run_tpm_tests = b.addRunArtifact(tpm_tests);
 
     const test_step = b.step("test", "Run all tests");
 
@@ -5432,13 +5395,9 @@ pub fn build(b: *std.Build) void {
     dependOnTest(test_step, &run_file_io_tests.step, test_filter, "file_package");
     dependOnTest(test_step, &run_modules_tests.step, test_filter, "modules");
     dependOnTest(test_step, &run_env_tests.step, test_filter, "env");
-    dependOnTest(test_step, &run_syscall_tests.step, test_filter, "syscall");
-    dependOnTest(test_step, &run_syscall_io_tests.step, test_filter, "syscall_io");
-    dependOnTest(test_step, &run_syscall_fs_tests.step, test_filter, "syscall_fs");
     dependOnTest(test_step, &run_signal_tests.step, test_filter, "signal");
     dependOnTest(test_step, &run_cloud_tests.step, test_filter, "cloud");
     dependOnTest(test_step, &run_mac_tests.step, test_filter, "mac");
-    dependOnTest(test_step, &run_tpm_tests.step, test_filter, "tpm");
 
     // Game package tests
     const game_loop_tests = b.addTest(.{ .root_module = game_loop_pkg });
@@ -5511,40 +5470,10 @@ pub fn build(b: *std.Build) void {
         bake_graph_step.dependOn(&run_bake_graph_tests.step);
     }
 
-    // Modsign tests
-    const modsign_tests = b.addTest(.{ .root_module = modsign_pkg });
-    const run_modsign_tests = b.addRunArtifact(modsign_tests);
-    dependOnTest(test_step, &run_modsign_tests.step, test_filter, "modsign");
-
-    // Coredump tests
-    const coredump_tests = b.addTest(.{ .root_module = coredump_pkg });
-    const run_coredump_tests = b.addRunArtifact(coredump_tests);
-    dependOnTest(test_step, &run_coredump_tests.step, test_filter, "coredump");
-
-    // Syslog tests
-    const syslog_tests = b.addTest(.{ .root_module = syslog_pkg });
-    const run_syslog_tests = b.addRunArtifact(syslog_tests);
-    dependOnTest(test_step, &run_syslog_tests.step, test_filter, "syslog");
-
-    // USB security tests
-    const usb_tests = b.addTest(.{ .root_module = usb_pkg });
-    const run_usb_tests = b.addRunArtifact(usb_tests);
-    dependOnTest(test_step, &run_usb_tests.step, test_filter, "usb");
-
-    // IOMMU tests
-    const iommu_tests = b.addTest(.{ .root_module = iommu_pkg });
-    const run_iommu_tests = b.addRunArtifact(iommu_tests);
-    dependOnTest(test_step, &run_iommu_tests.step, test_filter, "iommu");
-
     // Timing attack mitigation tests
     const timing_tests = b.addTest(.{ .root_module = timing_pkg });
     const run_timing_tests = b.addRunArtifact(timing_tests);
     dependOnTest(test_step, &run_timing_tests.step, test_filter, "timing");
-
-    // Bootloader tests
-    const bootloader_tests = b.addTest(.{ .root_module = bootloader_pkg });
-    const run_bootloader_tests = b.addRunArtifact(bootloader_tests);
-    dependOnTest(test_step, &run_bootloader_tests.step, test_filter, "bootloader");
 
     // IPv6 networking tests
     const ipv6_tests = b.addTest(.{ .root_module = ipv6_pkg });
@@ -5559,11 +5488,6 @@ pub fn build(b: *std.Build) void {
     const network_pool_tests = b.addTest(.{ .root_module = network_pool_pkg });
     const run_network_pool_tests = b.addRunArtifact(network_pool_tests);
     dependOnTest(test_step, &run_network_pool_tests.step, test_filter, "network_pool");
-
-    // Device Tree Binary tests
-    const dtb_tests = b.addTest(.{ .root_module = dtb_pkg });
-    const run_dtb_tests = b.addRunArtifact(dtb_tests);
-    dependOnTest(test_step, &run_dtb_tests.step, test_filter, "dtb");
 
     // Hardware drivers tests
     const drivers_tests = b.addTest(.{ .root_module = drivers_pkg });
