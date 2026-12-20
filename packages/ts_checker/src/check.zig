@@ -91379,19 +91379,70 @@ pub const Checker = struct {
         return false;
     }
 
-    const ContextualParameterWalkFrame = struct { type_id: TypeId, bound_len: usize };
+    /// One escaping-parameter query. The walk is a reachability search over
+    /// (type, binder environment) pairs: a type parameter is reachable and
+    /// free unless an enclosing signature on the path binds it. Interned type
+    /// graphs share most of their structure (every `lib.dom` interface reaches
+    /// the same members through many paths), so each pair is expanded at most
+    /// once. Environments are exact: environment 0 is the caller's initial
+    /// bound prefix and every appended parameter names a child environment.
+    const ContextualParameterWalk = struct {
+        bound: [64]TypeId = undefined,
+        /// Active path, consulted only once pruning is disabled. Along one
+        /// path the bound prefix is append-only, so equal lengths identify
+        /// the same binder environment.
+        active: [64]ActiveFrame = undefined,
+        env_children: std.AutoHashMapUnmanaged(EnvEdge, u32) = .empty,
+        env_count: u32 = 1,
+        visited: std.AutoHashMapUnmanaged(VisitKey, void) = .empty,
+        /// Allocation failure only disables pruning; the walk stays exact.
+        memo_enabled: bool = true,
+
+        const EnvEdge = struct { parent: u32, parameter: TypeId };
+        const VisitKey = struct { type_id: TypeId, env: u32 };
+        const ActiveFrame = struct { type_id: TypeId, bound_len: usize };
+
+        fn deinit(walk: *ContextualParameterWalk, gpa: std.mem.Allocator) void {
+            walk.env_children.deinit(gpa);
+            walk.visited.deinit(gpa);
+        }
+
+        /// Returns true the first time `(t, env)` is seen.
+        fn enter(walk: *ContextualParameterWalk, gpa: std.mem.Allocator, t: TypeId, env: u32) bool {
+            if (!walk.memo_enabled) return true;
+            const entry = walk.visited.getOrPut(gpa, .{ .type_id = t, .env = env }) catch {
+                walk.memo_enabled = false;
+                return true;
+            };
+            return !entry.found_existing;
+        }
+
+        fn childEnv(walk: *ContextualParameterWalk, gpa: std.mem.Allocator, parent: u32, parameter: TypeId) u32 {
+            if (!walk.memo_enabled) return parent;
+            const entry = walk.env_children.getOrPut(gpa, .{ .parent = parent, .parameter = parameter }) catch {
+                walk.memo_enabled = false;
+                return parent;
+            };
+            if (!entry.found_existing) {
+                entry.value_ptr.* = walk.env_count;
+                walk.env_count += 1;
+            }
+            return entry.value_ptr.*;
+        }
+    };
 
     fn containsEscapingContextualTypeParameter(self: *Checker, t: TypeId) bool {
-        var bound: [64]TypeId = undefined;
-        var active: [64]ContextualParameterWalkFrame = undefined;
-        return self.containsEscapingContextualTypeParameterInner(t, &bound, 0, &active, 0);
+        var walk: ContextualParameterWalk = .{};
+        defer walk.deinit(self.gpa);
+        return self.containsEscapingContextualTypeParameterInner(t, &walk, 0, 0, 0);
     }
 
     /// Enclosing declaration parameters already have a known identity at an
     /// explicitly instantiated callback site. They remain valid contextual
     /// types even though they are free relative to the callback signature.
     fn containsEscapingContextualTypeParameterAtNode(self: *Checker, t: TypeId, node: NodeId) bool {
-        var bound: [64]TypeId = undefined;
+        var walk: ContextualParameterWalk = .{};
+        defer walk.deinit(self.gpa);
         var bound_len: usize = 0;
         var owner = self.hir.parentOf(node);
         while (owner != hir_mod.none_node_id) : (owner = self.hir.parentOf(owner)) {
@@ -91400,111 +91451,116 @@ pub const Checker = struct {
                 if (parameter == types.Primitive.none) continue;
                 const resolved = self.resolvedTypeParameterPlaceholder(parameter);
                 for ([_]TypeId{ parameter, resolved }) |identity| {
-                    if (std.mem.indexOfScalar(TypeId, bound[0..bound_len], identity) != null) continue;
-                    if (bound_len == bound.len) return true;
-                    bound[bound_len] = identity;
+                    if (std.mem.indexOfScalar(TypeId, walk.bound[0..bound_len], identity) != null) continue;
+                    if (bound_len == walk.bound.len) return true;
+                    walk.bound[bound_len] = identity;
                     bound_len += 1;
                 }
             }
         }
-        var active: [64]ContextualParameterWalkFrame = undefined;
-        return self.containsEscapingContextualTypeParameterInner(t, &bound, bound_len, &active, 0);
+        return self.containsEscapingContextualTypeParameterInner(t, &walk, bound_len, 0, 0);
     }
 
     fn containsEscapingContextualTypeParameterInner(
         self: *Checker,
         t: TypeId,
-        bound: *[64]TypeId,
+        walk: *ContextualParameterWalk,
         bound_len: usize,
-        active: *[64]ContextualParameterWalkFrame,
+        env: u32,
         depth: u8,
     ) bool {
         if (t >= self.interner.pool.typeCount()) return false;
-        // Along the active path the bound prefix is append-only. Equal
-        // lengths therefore identify the same binder environment exactly.
-        for (active[0..depth]) |frame| {
-            if (frame.type_id == t and frame.bound_len == bound_len) return false;
+        // A pair already expanded in this query either reached an escaping
+        // parameter (which ended the whole search) or did not; revisiting it
+        // through another path cannot change the answer.
+        if (!walk.enter(self.gpa, t, env)) return false;
+        if (!walk.memo_enabled) {
+            for (walk.active[0..depth]) |frame| {
+                if (frame.type_id == t and frame.bound_len == bound_len) return false;
+            }
         }
-        if (depth == active.len) return true;
-        active[depth] = .{ .type_id = t, .bound_len = bound_len };
+        if (depth == walk.active.len) return true;
+        walk.active[depth] = .{ .type_id = t, .bound_len = bound_len };
         const flags = self.interner.pool.flagsOf(t);
         if (self.interner.isDirectTypeParameter(t)) {
             // `this` is supplied by its declaration/receiver, rather than
             // inferred as a free generic parameter of this callback.
             if (self.isThisTypeParameter(t)) return false;
-            for (bound[0..bound_len]) |owned| {
+            for (walk.bound[0..bound_len]) |owned| {
                 if (owned == t) return false;
             }
             return true;
         }
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
-                if (self.containsEscapingContextualTypeParameterInner(member, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(member, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_intersection) {
             for (self.interner.intersectionMembers(t)) |member| {
-                if (self.containsEscapingContextualTypeParameterInner(member, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(member, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_instantiation) {
             const instance = self.interner.pool.instantiation_payloads.items[self.interner.pool.payloadOf(t)];
             for (self.interner.pool.type_arg_pool.items[instance.args_start..][0..instance.args_len]) |argument| {
-                if (self.containsEscapingContextualTypeParameterInner(argument, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(argument, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_tuple) {
             const tuple = self.interner.pool.tuple_payloads.items[self.interner.pool.payloadOf(t)];
             for (self.interner.pool.tuple_element_pool.items[tuple.elements_start..][0..tuple.elements_len]) |element| {
-                if (self.containsEscapingContextualTypeParameterInner(element.type, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(element.type, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_signature) {
             var next_bound_len = bound_len;
+            var next_env = env;
             if (self.generic_signature_params.get(t)) |owned_params| {
                 for (owned_params) |owned| {
-                    if (std.mem.indexOfScalar(TypeId, bound[0..next_bound_len], owned) != null) continue;
-                    if (next_bound_len == bound.len) return true;
-                    bound[next_bound_len] = owned;
+                    if (std.mem.indexOfScalar(TypeId, walk.bound[0..next_bound_len], owned) != null) continue;
+                    if (next_bound_len == walk.bound.len) return true;
+                    walk.bound[next_bound_len] = owned;
                     next_bound_len += 1;
+                    next_env = walk.childEnv(self.gpa, next_env, owned);
                 }
             }
             for (self.interner.signatureParams(t)) |param| {
-                if (self.containsEscapingContextualTypeParameterInner(param, bound, next_bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(param, walk, next_bound_len, next_env, depth + 1)) return true;
             }
             if (self.interner.signatureReturn(t)) |ret| {
-                if (self.containsEscapingContextualTypeParameterInner(ret, bound, next_bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(ret, walk, next_bound_len, next_env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_object_type) {
             if (self.alias_type_args.get(t) orelse self.substituted_interface_display_args.get(t)) |arguments| {
                 for (arguments) |argument| {
-                    if (self.containsEscapingContextualTypeParameterInner(argument, bound, bound_len, active, depth + 1)) return true;
+                    if (self.containsEscapingContextualTypeParameterInner(argument, walk, bound_len, env, depth + 1)) return true;
                 }
             }
             for (self.interner.objectMembers(t)) |member| {
-                if (self.containsEscapingContextualTypeParameterInner(member.type, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(member.type, walk, bound_len, env, depth + 1)) return true;
             }
             const string_index = self.interner.objectStringIndex(t);
             if (string_index != types.Primitive.none and
-                self.containsEscapingContextualTypeParameterInner(string_index, bound, bound_len, active, depth + 1)) return true;
+                self.containsEscapingContextualTypeParameterInner(string_index, walk, bound_len, env, depth + 1)) return true;
             const number_index = self.interner.objectNumberIndex(t);
             return number_index != types.Primitive.none and
-                self.containsEscapingContextualTypeParameterInner(number_index, bound, bound_len, active, depth + 1);
+                self.containsEscapingContextualTypeParameterInner(number_index, walk, bound_len, env, depth + 1);
         }
         if (flags.is_keyof) {
             const payload_idx = self.interner.pool.payloadOf(t);
             if (payload_idx >= self.interner.pool.keyof_payloads.items.len) return false;
             return self.containsEscapingContextualTypeParameterInner(
                 self.interner.pool.keyof_payloads.items[payload_idx].operand,
-                bound,
+                walk,
                 bound_len,
-                active,
+                env,
                 depth + 1,
             );
         }
@@ -91512,28 +91568,28 @@ pub const Checker = struct {
             const payload_idx = self.interner.pool.payloadOf(t);
             if (payload_idx >= self.interner.pool.indexed_access_payloads.items.len) return false;
             const indexed = self.interner.pool.indexed_access_payloads.items[payload_idx];
-            return self.containsEscapingContextualTypeParameterInner(indexed.object, bound, bound_len, active, depth + 1) or
-                self.containsEscapingContextualTypeParameterInner(indexed.index, bound, bound_len, active, depth + 1);
+            return self.containsEscapingContextualTypeParameterInner(indexed.object, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(indexed.index, walk, bound_len, env, depth + 1);
         }
         if (flags.is_conditional) {
             const conditional = self.interner.conditionalPayload(t);
-            return self.containsEscapingContextualTypeParameterInner(conditional.check_type, bound, bound_len, active, depth + 1) or
-                self.containsEscapingContextualTypeParameterInner(conditional.extends_type, bound, bound_len, active, depth + 1) or
-                self.containsEscapingContextualTypeParameterInner(conditional.true_branch, bound, bound_len, active, depth + 1) or
-                self.containsEscapingContextualTypeParameterInner(conditional.false_branch, bound, bound_len, active, depth + 1);
+            return self.containsEscapingContextualTypeParameterInner(conditional.check_type, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(conditional.extends_type, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(conditional.true_branch, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(conditional.false_branch, walk, bound_len, env, depth + 1);
         }
         if (flags.is_template_literal) {
             for (self.interner.templateLiteralTypes(t)) |part| {
-                if (self.containsEscapingContextualTypeParameterInner(part, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(part, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_string_mapping) {
             return self.containsEscapingContextualTypeParameterInner(
                 self.interner.stringMappingPayload(t).inner,
-                bound,
+                walk,
                 bound_len,
-                active,
+                env,
                 depth + 1,
             );
         }
@@ -315517,6 +315573,43 @@ test "checker: contextual parameter queries retain free variables in recursive g
     try T.expect(s.checker.containsEscapingContextualTypeParameter(open));
     const closed = try s.ti.internInstantiation(definition, &.{types.Primitive.number_t});
     try T.expect(!s.checker.containsEscapingContextualTypeParameter(closed));
+}
+
+test "checker: contextual parameter queries expand shared type graphs once per binder environment" {
+    const s = try newSetup("const unused = 1;");
+    defer destroySetup(s);
+    const parameter = try s.ti.internFreshTypeParameterWithFlags(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant, false);
+    const a_name = try s.sint.intern("a");
+    const b_name = try s.sint.intern("b");
+    const leaf_name = try s.sint.intern("leaf");
+    // Every level reaches the next one through two members, so the graph has
+    // 2^48 paths but only 49 distinct types. Each must be expanded once.
+    var closed_level = try s.ti.internObjectType(&.{.{ .name = leaf_name, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false }});
+    var open_level = try s.ti.internObjectType(&.{.{ .name = leaf_name, .type = parameter, .is_optional = false, .is_readonly = false, .is_method = false }});
+    for (0..48) |_| {
+        closed_level = try s.ti.internObjectType(&.{
+            .{ .name = a_name, .type = closed_level, .is_optional = false, .is_readonly = false, .is_method = false },
+            .{ .name = b_name, .type = closed_level, .is_optional = false, .is_readonly = false, .is_method = false },
+        });
+        open_level = try s.ti.internObjectType(&.{
+            .{ .name = a_name, .type = open_level, .is_optional = false, .is_readonly = false, .is_method = false },
+            .{ .name = b_name, .type = open_level, .is_optional = false, .is_readonly = false, .is_method = false },
+        });
+    }
+    try T.expect(!s.checker.containsEscapingContextualTypeParameter(closed_level));
+    try T.expect(s.checker.containsEscapingContextualTypeParameter(open_level));
+
+    // A parameter bound by a generic signature is not escaping there, but the
+    // same parameter beside that signature still is: pruning is keyed by the
+    // exact binder environment, never by the type alone.
+    const generic = try s.ti.internSignature(&.{parameter}, parameter, false);
+    try s.checker.generic_signature_params.put(s.checker.gpa, generic, try s.checker.gpa.dupe(TypeId, &.{parameter}));
+    try T.expect(!s.checker.containsEscapingContextualTypeParameter(generic));
+    const mixed = try s.ti.internObjectType(&.{
+        .{ .name = a_name, .type = generic, .is_optional = false, .is_readonly = false, .is_method = false },
+        .{ .name = b_name, .type = parameter, .is_optional = false, .is_readonly = false, .is_method = false },
+    });
+    try T.expect(s.checker.containsEscapingContextualTypeParameter(mixed));
 }
 
 test "checker: recursive references omit identity substitution environments" {
