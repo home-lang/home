@@ -127973,6 +127973,13 @@ pub const Checker = struct {
                     try self.ensureForwardOverloadSet(c.callee, callee_name);
                     if (self.overloads.get(callee_name)) |overload_list| {
                         if (overload_list.items.len > 1) {
+                            // The overload table is keyed by name, so a
+                            // shadowing local (`const assert = ...`) can land
+                            // here. Every return below skips the shared
+                            // assertion-target check, so run it first; for an
+                            // identifier it only reports an unannotated
+                            // variable or parameter binding.
+                            try self.checkAssertionCallTarget(node, c.callee, callee_t, callee_t);
                             if (deferred_arg_mask != 0) {
                                 for (args, 0..) |arg, ai| {
                                     if (ai < 64 and (deferred_arg_mask & (@as(u64, 1) << @intCast(ai))) != 0) {
