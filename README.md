@@ -140,7 +140,7 @@ Compared to legacy bytecode bundles, AOT cuts cold start by 19× (p50 **5.65 ms*
 |---|---|---|
 | **Ownership & borrowing** | Compile-time memory safety with no garbage collector pauses and no runtime shipped beside `.home` binaries | [Memory model](https://home-lang.org/docs/advanced/memory) |
 | **Concurrency** | `async`/`await`, tasks, channels, and experimental OS threading | [Async](https://home-lang.org/docs/advanced/async) |
-| **Native & freestanding targets** | Direct x86-64 and AArch64 codegen, cross-compilation (`--target`), and freestanding OS kernel mode (`--kernel --emit=asm\|obj`) | [Operating systems](https://home-lang.org/docs/use-cases/operating-systems) · [Kernel features](https://home-lang.org/docs/KERNEL_FEATURES) |
+| **Native & freestanding targets** | Direct x86-64 and AArch64 codegen, cross-compilation (`--target`), and freestanding OS kernel mode (`--kernel --emit=asm\|obj`) | [Operating systems](https://home-lang.org/docs/use-cases/operating-systems) · [Kernel features](https://github.com/home-lang/home-os/blob/main/docs/KERNEL_FEATURES.md) |
 | **C FFI** | Call C libraries directly without a separate binding generator | [FFI](https://home-lang.org/docs/features/ffi) |
 | **TypeScript compiler (`home tsc`)** | Full TS/JS parser, binder, checker, JS/`.d.ts`/source-map emitter, watch mode, and `-b` project references | [TypeScript compiler](https://home-lang.org/docs/features/typescript) |
 | **JS/TS AOT compiler** | Whole-program typed SSA AOT (`--aot`, NEON SIMD, FP regalloc, zero-JIT `libhome-aot-rt`) and zero-runtime `--pure-native` subset | [TypeScript AOT](https://home-lang.org/docs/TS_AOT_SUBSET) |
