@@ -55729,21 +55729,28 @@ fn runOptInTsSuiteFamily(
     const enabled = std.mem.span(enabled_raw);
     if (!std.mem.eql(u8, enabled, "1")) return;
 
+    // Opt-in surveys check thousands of fixtures. The testing allocator
+    // captures a stack trace on every allocation, which dominated survey CPU
+    // time (#908); keep leak detection but drop the per-allocation traces.
+    var survey_gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const survey_gpa = survey_gpa_state.allocator();
+    defer if (survey_gpa_state.deinit() == .leak) std.debug.panic("TypeScript corpus survey leaked memory", .{});
+
     const use_tsgo_testdata = envBoolOne(env_prefix ++ "_TESTDATA");
     const paths_or_null = if (use_tsgo_testdata)
-        try resolveTsgoTestdataCaseFamilyPaths(T.allocator, family)
+        try resolveTsgoTestdataCaseFamilyPaths(survey_gpa, family)
     else
-        try resolveTsCaseFamilyPaths(T.allocator, family);
+        try resolveTsCaseFamilyPaths(survey_gpa, family);
     const paths = try requireTsSuitePaths(paths_or_null, family);
     defer {
-        T.allocator.free(paths.cases);
-        T.allocator.free(paths.baselines);
+        survey_gpa.free(paths.cases);
+        survey_gpa.free(paths.baselines);
     }
     const fallback_baseline_root = if (use_tsgo_testdata)
         null
     else
-        try resolveOriginalTsBaselineRoot(T.allocator);
-    defer if (fallback_baseline_root) |root| T.allocator.free(root);
+        try resolveOriginalTsBaselineRoot(survey_gpa);
+    defer if (fallback_baseline_root) |root| survey_gpa.free(root);
 
     const start_env = env_prefix ++ "_START";
     const limit_env = env_prefix ++ "_LIMIT";
@@ -55755,7 +55762,7 @@ fn runOptInTsSuiteFamily(
     const trace_fixtures = envBoolOne(trace_env);
     const name_filter: ?[]const u8 = if (std.c.getenv(env_prefix ++ "_FILTER")) |p| std.mem.span(p) else null;
 
-    const corpus = try loadDirectoryWithOptions(T.allocator, paths.cases, .{
+    const corpus = try loadDirectoryWithOptions(survey_gpa, paths.cases, .{
         .baseline_root = paths.baselines,
         .fallback_baseline_root = fallback_baseline_root,
         .exact_error_headers = want_exact,
@@ -55764,14 +55771,14 @@ fn runOptInTsSuiteFamily(
         .name_filter = name_filter,
     });
     defer {
-        for (corpus) |entry| freeOwnedCorpusEntry(T.allocator, entry);
-        T.allocator.free(corpus);
+        for (corpus) |entry| freeOwnedCorpusEntry(survey_gpa, entry);
+        survey_gpa.free(corpus);
     }
 
     var results: std.ArrayListUnmanaged(Result) = .empty;
     defer {
-        freeResults(T.allocator, results.items);
-        results.deinit(T.allocator);
+        freeResults(survey_gpa, results.items);
+        results.deinit(survey_gpa);
     }
 
     var stats: Stats = .{};
@@ -55781,7 +55788,7 @@ fn runOptInTsSuiteFamily(
         if (trace_fixtures) {
             std.debug.print("[ts_suite {s}] RUN {d}/{d} {s}\n", .{ label, idx + 1, display_total, entry.name });
         }
-        const r = try runOneEntry(T.allocator, .{
+        const r = try runOneEntry(survey_gpa, .{
             .name = entry.name,
             .source = entry.source,
             .path = entry.path,
@@ -55813,7 +55820,7 @@ fn runOptInTsSuiteFamily(
             .failed => stats.failed += 1,
             .skipped => stats.skipped += 1,
         }
-        try results.append(T.allocator, r);
+        try results.append(survey_gpa, r);
     }
 
     std.debug.print(
@@ -55886,23 +55893,30 @@ test "conformance: opt-in full local TypeScript corpus survey" {
     const enabled = std.mem.span(enabled_raw);
     if (!std.mem.eql(u8, enabled, "1")) return;
 
+    // Opt-in surveys check thousands of fixtures. The testing allocator
+    // captures a stack trace on every allocation, which dominated survey CPU
+    // time (#908); keep leak detection but drop the per-allocation traces.
+    var survey_gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const survey_gpa = survey_gpa_state.allocator();
+    defer if (survey_gpa_state.deinit() == .leak) std.debug.panic("TypeScript corpus survey leaked memory", .{});
+
     // Discover via shared helper so `HOME_TS_CONFORMANCE_ROOT` works
     // for both this opt-in survey and the always-on slice gate.
-    const paths_or_null = try resolveTsCorpusPaths(T.allocator);
+    const paths_or_null = try resolveTsCorpusPaths(survey_gpa);
     const paths = try requireTsSuitePaths(paths_or_null, "conformance");
     defer {
-        T.allocator.free(paths.cases);
-        T.allocator.free(paths.baselines);
+        survey_gpa.free(paths.cases);
+        survey_gpa.free(paths.baselines);
     }
     const ts_root = paths.cases;
     const baseline_root = paths.baselines;
-    const fallback_baseline_root = try resolveOriginalTsBaselineRoot(T.allocator);
-    defer if (fallback_baseline_root) |root| T.allocator.free(root);
+    const fallback_baseline_root = try resolveOriginalTsBaselineRoot(survey_gpa);
+    defer if (fallback_baseline_root) |root| survey_gpa.free(root);
 
     var results: std.ArrayListUnmanaged(Result) = .empty;
     defer {
-        freeResults(T.allocator, results.items);
-        results.deinit(T.allocator);
+        freeResults(survey_gpa, results.items);
+        results.deinit(survey_gpa);
     }
 
     const requested_start = envUsize("HOME_TS_CONFORMANCE_START", 0);
@@ -55912,7 +55926,7 @@ test "conformance: opt-in full local TypeScript corpus survey" {
     // coarse and exact surveys can be selected independently. Both fail on
     // mismatches and retain their actual outcomes.
     const want_exact = envBoolOne("HOME_TS_CONFORMANCE_EXACT");
-    const corpus = try loadDirectoryWithOptions(T.allocator, ts_root, .{
+    const corpus = try loadDirectoryWithOptions(survey_gpa, ts_root, .{
         .baseline_root = baseline_root,
         .fallback_baseline_root = fallback_baseline_root,
         .exact_error_headers = want_exact,
@@ -55921,8 +55935,8 @@ test "conformance: opt-in full local TypeScript corpus survey" {
         .name_filter = name_filter,
     });
     defer {
-        for (corpus) |entry| freeOwnedCorpusEntry(T.allocator, entry);
-        T.allocator.free(corpus);
+        for (corpus) |entry| freeOwnedCorpusEntry(survey_gpa, entry);
+        survey_gpa.free(corpus);
     }
 
     const start: usize = 0;
@@ -55951,7 +55965,7 @@ test "conformance: opt-in full local TypeScript corpus survey" {
         if (trace_fixtures) {
             std.debug.print("[ts_conformance full-corpus] RUN {d}/{d} {s}\n", .{ idx + 1, display_total, entry.name });
         }
-        const r = try runOneEntry(T.allocator, .{
+        const r = try runOneEntry(survey_gpa, .{
             .name = entry.name,
             .source = entry.source,
             .path = entry.path,
@@ -55983,7 +55997,7 @@ test "conformance: opt-in full local TypeScript corpus survey" {
             .failed => stats.failed += 1,
             .skipped => stats.skipped += 1,
         }
-        try results.append(T.allocator, r);
+        try results.append(survey_gpa, r);
     }
 
     std.debug.print(
