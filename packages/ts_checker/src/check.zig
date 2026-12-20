@@ -112238,8 +112238,10 @@ pub const Checker = struct {
         // A complete Program compares actual declarations in its shared late
         // pass. The standalone checker retains its selected-library fallback.
         if (self.resolved_library_selection != null) return false;
+        // isGlobalSymbolConstructorVarDecl requires es2015.symbol in the
+        // effective selection, including libraries that reach it through
+        // `/// <reference lib>` (es2015.iterable, es2015.symbol.wellknown).
         if (!self.isGlobalSymbolConstructorVarDecl(node)) return false;
-        if (!self.effectiveLibraryProvidesConstructor("es2015.symbol")) return false;
         const v = hir_mod.varDeclOf(self.hir, node);
         if (v.type_annotation == hir_mod.none_node_id) return false;
         if (self.hir.kindOf(v.type_annotation) == .type_ref) {
