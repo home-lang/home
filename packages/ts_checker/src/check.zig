@@ -148475,7 +148475,9 @@ pub const Checker = struct {
         var iterator = names.keyIterator();
         while (iterator.next()) |name_ptr| {
             const name = name_ptr.*;
+            var declared_t: TypeId = types.Primitive.none;
             if (self.enclosingVariableDeclaration(node, name)) |decl| {
+                declared_t = self.hir.typeOf(decl);
                 const decl_kind = self.hir.kindOf(decl);
                 const variable = if (decl_kind == .var_decl or decl_kind == .let_decl) hir_mod.varDeclOf(self.hir, decl) else null;
                 if (variable) |v| {
@@ -148490,7 +148492,12 @@ pub const Checker = struct {
             }
             const value = self.lookupNarrow(name) orelse (try self.typeOfVisibleNameNoDiag(node, name)) orelse continue;
             if (value == types.Primitive.none or value == types.Primitive.unknown) continue;
+            // A variable declared as a bare primitive keeps that type through
+            // any assignment, so there is nothing to join. One declared wider
+            // (`string | undefined`) and narrowed to the primitive can still
+            // widen in the loop (#1027).
             if (self.enum_nominal_names.count() == 0 and
+                value == declared_t and
                 (value == types.Primitive.string_t or
                     value == types.Primitive.number_t or
                     value == types.Primitive.symbol_t or
