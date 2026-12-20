@@ -138726,6 +138726,12 @@ pub const Checker = struct {
         if (self.jsxFactoryRootName(factory)) |root| {
             if (std.mem.eql(u8, root, name_text)) return true;
         }
+        // tsgo `markJsxAliasReferenced` resolves the JSX namespace for every
+        // element and marks it referenced, under `preserve` as well as
+        // `react`. Only the automatic runtimes, which import their factory
+        // implicitly, skip it.
+        if (!self.jsxUsesImplicitFactoryImport() and
+            std.mem.eql(u8, self.jsxClassicScopeName(anchor), name_text)) return true;
         if (std.mem.indexOf(u8, self.sourceSectionForNode(anchor), "<>") == null) return false;
         const fragment_factory = self.sourceJsxFragPragmaValueAt(anchor) orelse
             if (self.jsx_fragment_factory_scope_required) self.jsx_fragment_factory_name else "";
@@ -138734,6 +138740,16 @@ pub const Checker = struct {
             return std.mem.eql(u8, root, name_text);
         }
         return false;
+    }
+
+    /// tsgo `getJsxNamespaceContainerForImplicitImport`: the automatic
+    /// runtimes (`react-jsx`, `react-jsxdev`) import their factory, so no
+    /// local JSX namespace is referenced.
+    fn jsxUsesImplicitFactoryImport(self: *Checker) bool {
+        if (self.sourceDirectiveValue("jsx")) |mode| {
+            return std.ascii.eqlIgnoreCase(mode, "react-jsx") or std.ascii.eqlIgnoreCase(mode, "react-jsxdev");
+        }
+        return self.jsx_option_present and !self.jsx_classic_runtime and !self.jsx_preserve_option;
     }
 
     fn sourceJsxFactoryPragmaValueAt(self: *Checker, anchor: NodeId) ?[]const u8 {
