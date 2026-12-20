@@ -208851,10 +208851,24 @@ pub const Checker = struct {
             const flags = self.interner.pool.flagsOf(side);
             if (flags.is_union or flags.is_intersection or flags.is_signature) return null;
         }
-        const source_args = self.alias_type_args.get(source) orelse return null;
-        const target_args = self.alias_type_args.get(target) orelse return null;
-        if (source_args.len == 0 or source_args.len != target_args.len) return null;
-        if (!((try self.genericInstancesShareBase(source, target)) orelse return null)) return null;
+        // The built-in Promise carries its argument in an internal field, not
+        // in `alias_type_args`; its payload is the single argument pair.
+        var promise_source_arg: [1]TypeId = undefined;
+        var promise_target_arg: [1]TypeId = undefined;
+        const source_args: []const TypeId, const target_args: []const TypeId = promise: {
+            if (self.promisePayloadType(source)) |source_payload| {
+                if (self.promisePayloadType(target)) |target_payload| {
+                    promise_source_arg = .{source_payload};
+                    promise_target_arg = .{target_payload};
+                    break :promise .{ &promise_source_arg, &promise_target_arg };
+                }
+            }
+            const source_args = self.alias_type_args.get(source) orelse return null;
+            const target_args = self.alias_type_args.get(target) orelse return null;
+            if (source_args.len == 0 or source_args.len != target_args.len) return null;
+            if (!((try self.genericInstancesShareBase(source, target)) orelse return null)) return null;
+            break :promise .{ source_args, target_args };
+        };
         for (source_args, target_args) |source_arg, target_arg| {
             if (source_arg == target_arg) continue;
             if (source_arg == types.Primitive.any or target_arg == types.Primitive.any) continue;
