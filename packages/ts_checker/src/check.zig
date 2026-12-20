@@ -133017,6 +133017,11 @@ pub const Checker = struct {
         if (self.sourceJsxFactoryPragmaValueAt(anchor)) |name| {
             if (self.jsxFactoryRootName(name)) |root| return root;
         }
+        // tsgo `getJsxNamespace`: a configured `jsxFactory` wins over
+        // `reactNamespace`.
+        if (self.jsx_factory_compiler_option_present) {
+            if (self.jsxFactoryRootName(self.jsx_factory_name)) |root| return root;
+        }
         if (self.sourceDirectiveValue("reactNamespace")) |name| return name;
         if (self.jsx_namespace_name) |name| return name;
         return self.jsxFactoryRootName(self.jsx_factory_name) orelse "React";
