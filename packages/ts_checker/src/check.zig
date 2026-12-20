@@ -215037,6 +215037,7 @@ pub const Checker = struct {
                             continue;
                         }
                         const work_before_member = self.type_name_work;
+                        const bytes_before_member = self.type_name_bytes;
                         const member_name = (try self.allocSimpleTypeName(member)) orelse break :blk null;
                         const member_flags = self.interner.pool.flagsOf(member);
                         // A literal is a leaf, so naming one costs a single
@@ -215044,9 +215045,12 @@ pub const Checker = struct {
                         // budget for nested shapes: a spread template
                         // literal (#1011) has thousands of literals, and
                         // charging each one turned the 2,049th onwards
-                        // into `...`.
+                        // into `...`. The byte budget is refunded the same
+                        // way: the assembled union text is charged once,
+                        // and a large literal union prints only 22 names.
                         if (member_flags.is_literal and !member_flags.is_union and !member_flags.is_intersection) {
                             self.type_name_work = work_before_member;
+                            self.type_name_bytes = bytes_before_member;
                         }
                         all_template_display_members = all_template_display_members and self.typeIsTemplateUnionDisplayMember(member);
                         const is_string_literal = member_flags.is_literal and member_flags.is_string and
