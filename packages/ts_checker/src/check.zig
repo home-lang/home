@@ -138923,6 +138923,22 @@ pub const Checker = struct {
         if (self.visibleValueOnlyDeclarationExistsAt(anchor, name) or self.declareGlobalBlockHasValue(name)) {
             return types.Primitive.any;
         }
+        // An enclosing function's parameter is in scope too, e.g.
+        // `render(createElement) { return <div />; }` under
+        // `jsxFactory: createElement`.
+        var enclosing = self.hir.parentOf(anchor);
+        while (enclosing != hir_mod.none_node_id) : (enclosing = self.hir.parentOf(enclosing)) {
+            switch (self.hir.kindOf(enclosing)) {
+                .fn_decl, .fn_expr, .arrow_fn => {},
+                else => continue,
+            }
+            for (hir_mod.fnParams(self.hir, enclosing)) |parameter| {
+                if (self.hir.kindOf(parameter) != .parameter) continue;
+                const parameter_name = hir_mod.parameterOf(self.hir, parameter).name;
+                if (parameter_name == hir_mod.none_node_id or self.hir.kindOf(parameter_name) != .identifier) continue;
+                if (hir_mod.identifierOf(self.hir, parameter_name).name == name) return types.Primitive.any;
+            }
+        }
         var lexical = self.hir.parentOf(anchor);
         while (lexical != hir_mod.none_node_id) : (lexical = self.hir.parentOf(lexical)) {
             if (self.hir.kindOf(lexical) != .namespace_decl) continue;
