@@ -3564,11 +3564,62 @@ pub const Engine = struct {
                 }
             }
             if (!found) {
+                // Each constituent alone may fail where their combined
+                // property (`string & number`, i.e. `never`) relates.
+                if (try self.intersectionCombinedMemberAssignable(source_members, tm)) continue;
                 if (try self.intersectionObjectHasMemberNamed(source, tm.name)) return false;
                 if (!tm.is_optional) return false;
             }
         }
         return true;
+    }
+
+    fn intersectionCombinedMemberAssignable(self: *Engine, source_members: []const TypeId, tm: types.ObjectMember) anyerror!bool {
+        if (self.interner.isSignature(tm.type)) return false;
+        var parts: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer parts.deinit(self.gpa);
+        for (source_members) |raw_member_t| {
+            const member_t = try self.resolveRelationSurface(raw_member_t);
+            if (member_t >= self.interner.pool.typeCount()) continue;
+            const mf = self.pool().flagsOf(member_t);
+            if (!mf.is_object_type or mf.is_union or mf.is_intersection) continue;
+            const info = self.interner.objectMemberInfo(member_t, tm.name) orelse continue;
+            if (info.is_optional and !tm.is_optional) return false;
+            try parts.append(self.gpa, info.type);
+        }
+        if (parts.items.len < 2) return false;
+        // Disjoint primitive property types intersect to `never`.
+        var base: ?u8 = null;
+        for (parts.items) |part| {
+            const part_base = self.primitiveIntersectionBase(part) orelse {
+                base = null;
+                break;
+            };
+            if (base) |known| {
+                if (known != part_base) return true;
+            } else base = part_base;
+        }
+        const combined = self.interner.internIntersection(parts.items) catch return error.OutOfMemory;
+        return self.isAssignableTo(combined, tm.type);
+    }
+
+    fn primitiveIntersectionBase(self: *Engine, t: TypeId) ?u8 {
+        switch (t) {
+            Primitive.string_t => return 1,
+            Primitive.number_t => return 2,
+            Primitive.boolean_t, Primitive.true_lit, Primitive.false_lit => return 3,
+            Primitive.bigint_t => return 4,
+            Primitive.symbol_t => return 5,
+            else => {},
+        }
+        if (t >= self.pool().typeCount()) return null;
+        const flags = self.pool().flagsOf(t);
+        if (!flags.is_literal or flags.is_union or flags.is_intersection or flags.is_enum_literal) return null;
+        if (flags.is_string) return 1;
+        if (flags.is_number) return 2;
+        if (flags.is_boolean) return 3;
+        if (flags.is_bigint) return 4;
+        return null;
     }
 
     fn resolveRelationSurface(self: *Engine, t: TypeId) anyerror!TypeId {

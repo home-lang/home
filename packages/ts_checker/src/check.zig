@@ -179521,6 +179521,14 @@ pub const Checker = struct {
                 try self.inferFromPair(iterable.yield_type, arg_element_t, subs);
             }
         }
+        // An intersection source exposes each property as the intersection
+        // of its members' property types: `{ prop: string } & { prop:
+        // number }` gives `prop: never` (tsc's getPropertiesOfType).
+        if (p_flags.is_object_type and a_flags.is_intersection and
+            !p_flags.is_union and !p_flags.is_intersection and !p_flags.is_mapped and !p_flags.is_signature)
+        {
+            if (try self.inferFromIntersectionSourceMembers(param_t, arg_t, subs)) return;
+        }
         // Both sides object-typed: match each named member, plus the
         // number indexer (`T[]` parameter / array argument).
         if (p_flags.is_object_type and a_flags.is_object_type) {
@@ -179856,6 +179864,42 @@ pub const Checker = struct {
                 (self.builtinMappedSourceType(param_t) orelse return false));
         try self.inferFromPair(source_tp, arg_t, subs);
         return true;
+    }
+
+    fn inferFromIntersectionSourceMembers(
+        self: *Checker,
+        param_t: TypeId,
+        arg_t: TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        if (self.interner.pool.payloadOf(param_t) >= self.interner.pool.object_type_payloads.items.len) return false;
+        const sources = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(arg_t));
+        defer self.gpa.free(sources);
+        for (sources) |source| {
+            if (source >= self.interner.pool.typeCount()) return false;
+            const flags = self.interner.pool.flagsOf(source);
+            if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_type_parameter or flags.is_mapped) return false;
+        }
+        const params = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(param_t));
+        defer self.gpa.free(params);
+        var inferred_any = false;
+        var parts: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer parts.deinit(self.gpa);
+        for (params) |pm| {
+            if (self.syntheticSignatureMemberName(pm.name)) continue;
+            parts.clearRetainingCapacity();
+            for (sources) |source| {
+                if (self.interner.objectMember(source, pm.name)) |member_t| try parts.append(self.gpa, member_t);
+            }
+            if (parts.items.len == 0) continue;
+            const combined = if (parts.items.len == 1)
+                parts.items[0]
+            else
+                self.interner.internIntersection(parts.items) catch return error.OutOfMemory;
+            try self.inferFromPair(pm.type, combined, subs);
+            inferred_any = true;
+        }
+        return inferred_any;
     }
 
     /// `{ [P in K]: X }` with `K` a bare type parameter (`Record<K, T>`):
@@ -319109,4 +319153,21 @@ test "checker: instanceof drops structural-only members when a constituent deriv
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_property_initialization = false });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: intersection sources relate and infer through combined property types" {
+    const s = try newSetup(
+        \\declare function f<T>(x: { prop: T }): T;
+        \\declare const a: { prop: string } & { prop: number };
+        \\const ra = f(a);
+        \\const za: { q: 1 } = ra;
+        \\const t1: { prop: never } = a;
+        \\declare const c: { prop: string } & { other: number };
+        \\const t2: { prop: number } = c;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
 }
