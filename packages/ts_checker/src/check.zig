@@ -191355,7 +191355,14 @@ pub const Checker = struct {
         if (fixed_len == null and number_index != types.Primitive.none) {
             if (i > 0) try buf.appendSlice(arena, ", ");
             try buf.appendSlice(arena, "...");
-            try buf.appendSlice(arena, (try self.allocSimpleTypeName(number_index)) orelse "any");
+            // The number index unions the fixed prefix with the rest. A
+            // recorded trailing rest element is the variadic part alone.
+            const rest_t = self.tuple_trailing_rest_types.get(tuple_t) orelse number_index;
+            const rest_name = (try self.allocSimpleTypeName(rest_t)) orelse "any";
+            const rest_needs_parens = arrayElementDisplayNeedsParens(rest_name);
+            if (rest_needs_parens) try buf.append(arena, '(');
+            try buf.appendSlice(arena, rest_name);
+            if (rest_needs_parens) try buf.append(arena, ')');
             try buf.appendSlice(arena, "[]");
         }
         try buf.append(arena, ']');
@@ -215066,7 +215073,10 @@ pub const Checker = struct {
                                 }
                             }
                             try vbuf.appendSlice(arena_v, ", ...");
-                            if (try self.allocSimpleTypeName(num_idx)) |rest_name| {
+                            // The number index unions the prefix with the
+                            // rest; a recorded trailing rest is the rest alone.
+                            const rest_t = self.tuple_trailing_rest_types.get(t) orelse num_idx;
+                            if (try self.allocSimpleTypeName(rest_t)) |rest_name| {
                                 const wrap_r = arrayElementDisplayNeedsParens(rest_name);
                                 if (wrap_r) {
                                     try vbuf.append(arena_v, '(');
