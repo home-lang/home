@@ -53714,6 +53714,10 @@ pub const Checker = struct {
         obj_t: TypeId,
         prop_name: hir_mod.StringId,
     ) CheckError!void {
+        // A constructor declaration is not a property: `c.constructor`
+        // reads the inherited `Object.prototype.constructor`, whatever the
+        // declaration's accessibility.
+        if (std.mem.eql(u8, self.string_interner.get(prop_name), "constructor")) return;
         if (self.source != null and
             !self.source_may_have_protected_member and
             self.interface_extends_visibility_class.count() == 0 and
@@ -318821,4 +318825,19 @@ test "checker: forward-checked interfaces inherit members of deferred generic ba
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_does_not_satisfy_constraint));
+}
+
+test "checker: reading constructor off a protected-constructor instance is not a protected access" {
+    const s = try newSetup(
+        \\class C {
+        \\    protected constructor() { }
+        \\    static make() { return new C(); }
+        \\}
+        \\declare const c: C;
+        \\var r: Function = c.constructor;
+        \\var s: Function = C.constructor;
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.protected_member_access));
 }
