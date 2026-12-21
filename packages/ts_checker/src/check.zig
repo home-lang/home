@@ -179375,6 +179375,7 @@ pub const Checker = struct {
         if (p_flags.is_mapped and (a_flags.is_object_type or a_flags.is_intersection)) {
             if (try self.inferFromReverseMappedObjectLiteral(param_t, arg_t, subs)) return;
             if (try self.inferFromHomomorphicMappedTarget(param_t, arg_t, subs)) return;
+            if (try self.inferFromTypeParameterKeyedMappedTarget(param_t, arg_t, subs)) return;
         }
         if (p_flags.is_indexed_access) {
             if (try self.inferFromIndexedAccessTarget(param_t, arg_t, subs)) return;
@@ -179827,6 +179828,44 @@ pub const Checker = struct {
             (self.limitedReverseMappedSourceTypeParameter(param_t) orelse
                 (self.builtinMappedSourceType(param_t) orelse return false));
         try self.inferFromPair(source_tp, arg_t, subs);
+        return true;
+    }
+
+    /// `{ [P in K]: X }` with `K` a bare type parameter (`Record<K, T>`):
+    /// infer `keyof S` into `K`, then the union of `S`'s property and index
+    /// types into the template `X`. Mirrors tsc's `inferToMappedType`.
+    fn inferFromTypeParameterKeyedMappedTarget(
+        self: *Checker,
+        param_t: TypeId,
+        arg_t: TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        const mapped = self.interner.mappedPayloadOrNull(param_t) orelse return false;
+        const constraint = mapped.constraint;
+        if (constraint >= self.interner.pool.typeCount()) return false;
+        const constraint_flags = self.interner.pool.flagsOf(constraint);
+        if (!constraint_flags.is_type_parameter or constraint_flags.is_union or constraint_flags.is_intersection) return false;
+        if (!self.interner.pool.flagsOf(arg_t).is_object_type) return false;
+        const keys_t = try self.keyofTypeFromOperand(arg_t);
+        if (keys_t != types.Primitive.never) try self.inferFromPair(constraint, keys_t, subs);
+        var value_types: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer value_types.deinit(self.gpa);
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(arg_t));
+        defer self.gpa.free(members);
+        for (members) |member| try value_types.append(self.gpa, member.type);
+        for ([_]TypeId{
+            self.interner.objectStringIndex(arg_t),
+            self.interner.objectNumberIndex(arg_t),
+            self.interner.objectSymbolIndex(arg_t),
+        }) |index_t| {
+            if (index_t != types.Primitive.none) try value_types.append(self.gpa, index_t);
+        }
+        if (value_types.items.len == 0) return true;
+        const values_t = if (value_types.items.len == 1)
+            value_types.items[0]
+        else
+            self.interner.internUnion(value_types.items) catch return error.OutOfMemory;
+        try self.inferFromPair(mapped.template, values_t, subs);
         return true;
     }
 
@@ -319004,4 +319043,20 @@ test "checker: Promise.all infers a variadic tuple from a trailing array spread"
         found = true;
     }
     try T.expect(found);
+}
+
+test "checker: Record<K, T> parameters infer K from keys and T from property types" {
+    const s = try newSetup(
+        \\declare function mapObject<K extends string, T, U>(obj: Record<K, T>, f: (x: T) => U): Record<K, U>;
+        \\const rec = { foo: "hello", bar: "world", baz: "bye" };
+        \\const lengths = mapObject(rec, s => s.length);
+        \\const n: number = lengths.foo;
+        \\const missing = lengths.qux;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
 }
