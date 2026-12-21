@@ -78726,13 +78726,24 @@ pub const Checker = struct {
 
     fn genericAliasHasContainerBody(self: *Checker, body: NodeId) bool {
         if (body == hir_mod.none_node_id) return false;
-        const kind = self.hir.kindOf(body);
-        if (kind == .object_type or kind == .tuple_type or kind == .array_type or kind == .fn_type) return true;
-        if (kind == .union_type) for (hir_mod.unionTypeMembers(self.hir, body)) |member| {
-            const member_kind = self.hir.kindOf(member);
-            if (member_kind == .object_type or member_kind == .tuple_type or member_kind == .array_type or member_kind == .fn_type) return true;
+        if (self.typeNodeIsContainer(body)) return true;
+        if (self.hir.kindOf(body) == .union_type) for (hir_mod.unionTypeMembers(self.hir, body)) |member| {
+            if (self.typeNodeIsContainer(member)) return true;
         };
         return false;
+    }
+
+    /// Object, tuple, array and function type syntax. `Array<X>` and
+    /// `ReadonlyArray<X>` are array syntax spelled as a reference.
+    fn typeNodeIsContainer(self: *Checker, node: NodeId) bool {
+        const kind = self.hir.kindOf(node);
+        if (kind == .object_type or kind == .tuple_type or kind == .array_type or kind == .fn_type) return true;
+        if (kind != .type_ref) return false;
+        const reference = hir_mod.typeRefOf(self.hir, node);
+        if (reference.qualifier_len != 0 or reference.args_len != 1) return false;
+        const name = self.string_interner.get(reference.name);
+        if (!std.mem.eql(u8, name, "Array") and !std.mem.eql(u8, name, "ReadonlyArray")) return false;
+        return self.findVisibleNamedTypeDecl(node, reference.name) == null;
     }
 
     /// Whether an alias's result is a type TypeScript shares instead of
@@ -185425,7 +185436,13 @@ pub const Checker = struct {
             {
                 return t;
             }
-            const new_obj = if (new_str == types.Primitive.none and new_num == types.Primitive.none and new_sym == types.Primitive.none)
+            // An array shape keeps the interner's array origin, so `Array<T>`
+            // instantiates to `number[]`, not a bare indexer object.
+            const array_shape = self.interner.objectIsArrayType(t) and new_members.len == 1 and
+                new_str == types.Primitive.none and new_sym == types.Primitive.none and new_num != types.Primitive.none;
+            const new_obj = if (array_shape)
+                self.interner.internArrayType(self.string_interner, new_num) catch return error.OutOfMemory
+            else if (new_str == types.Primitive.none and new_num == types.Primitive.none and new_sym == types.Primitive.none)
                 self.interner.internObjectType(new_members) catch return error.OutOfMemory
             else
                 self.interner.internObjectTypeWithIndexAndSymbol(new_members, new_str, new_num, new_sym) catch return error.OutOfMemory;
@@ -319514,4 +319531,22 @@ test "checker: namespaced discriminated targets distribute enum and intersection
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+}
+
+test "checker: a recursive alias through Array<...> instantiates its element" {
+    const s = try newSetup(
+        \\type ValueOrArray<T> = T | Array<ValueOrArray<T>>;
+        \\const a1: ValueOrArray<number> = [1, [2, 3], [4, [5, [6, 7]]]];
+        \\const a2: ValueOrArray<number> = [1, ["x"]];
+        \\type ReadonlyNest<T> = T | ReadonlyArray<ReadonlyNest<T>>;
+        \\const r1: ReadonlyNest<string> = ["a", ["b"]];
+        \\type OneOrMany<T> = T | Array<T>;
+        \\declare const x: OneOrMany<number>;
+        \\if (typeof x !== "number") { const m: number[] = x.map(n => n + 1); }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
 }
