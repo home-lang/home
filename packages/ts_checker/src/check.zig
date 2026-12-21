@@ -162791,10 +162791,41 @@ pub const Checker = struct {
         var elements: std.ArrayListUnmanaged(TypeId) = .empty;
         defer elements.deinit(self.gpa);
         var is_tuple = true;
+        // A trailing spread of an array (or `any`) makes the inferred
+        // tuple variadic: `[a, ...xs]` infers `[A, ...X[]]`.
+        var rest_element: ?TypeId = null;
         const literal_arg = self.unwrapIsolatedDeclarationsConstAssertion(args[0]).expr;
         if (self.hir.kindOf(literal_arg) == .array_literal) {
-            for (hir_mod.arrayLiteralElements(self.hir, literal_arg)) |element| {
-                if (element == hir_mod.none_node_id or self.hir.kindOf(element) == .spread) return null;
+            const literal_elements = hir_mod.arrayLiteralElements(self.hir, literal_arg);
+            for (literal_elements, 0..) |element, element_index| {
+                if (element == hir_mod.none_node_id) return null;
+                if (self.hir.kindOf(element) == .spread) {
+                    if (rest_element != null) return null;
+                    const spread_t = self.hir.typeOf(hir_mod.spreadOf(self.hir, element).expression);
+                    if (spread_t == types.Primitive.none) return null;
+                    if (spread_t == types.Primitive.any) {
+                        if (element_index + 1 != literal_elements.len) return null;
+                        rest_element = types.Primitive.any;
+                        continue;
+                    }
+                    if (self.isActualTupleType(spread_t) and !self.tuple_trailing_rest_types.contains(spread_t)) {
+                        const len = self.fixedTupleLength(spread_t) orelse return null;
+                        for (0..@intCast(len)) |i| {
+                            const spread_element_t = self.tupleElementType(spread_t, i);
+                            if (spread_element_t == types.Primitive.none) return null;
+                            try elements.append(self.gpa, spread_element_t);
+                        }
+                        continue;
+                    }
+                    if (element_index + 1 != literal_elements.len) return null;
+                    if (spread_t < types.Primitive.first_dynamic or spread_t >= self.interner.pool.typeCount()) return null;
+                    const spread_flags = self.interner.pool.flagsOf(spread_t);
+                    if (spread_flags.is_union or spread_flags.is_intersection or spread_flags.is_type_parameter or !spread_flags.is_object_type) return null;
+                    const spread_element_t = self.interner.objectNumberIndex(spread_t);
+                    if (spread_element_t == types.Primitive.none) return null;
+                    rest_element = spread_element_t;
+                    continue;
+                }
                 const element_t = self.hir.typeOf(element);
                 if (element_t == types.Primitive.none) return null;
                 try elements.append(self.gpa, element_t);
@@ -162822,7 +162853,9 @@ pub const Checker = struct {
         for (elements.items) |*element_t| {
             element_t.* = self.evalAwaited(self.widenLiteralType(element_t.*));
         }
+        if (rest_element) |*rest| rest.* = self.evalAwaited(self.widenLiteralType(rest.*));
         if (is_race) {
+            if (rest_element) |rest| try elements.append(self.gpa, rest);
             if (elements.items.len == 0) return try self.buildStructuralPromise(types.Primitive.never);
             const payload_t = self.interner.internUnion(elements.items) catch return error.OutOfMemory;
             return try self.buildStructuralPromise(payload_t);
@@ -162830,6 +162863,10 @@ pub const Checker = struct {
         if (!is_tuple) {
             const array_t = self.interner.internArrayType(self.string_interner, elements.items[0]) catch return error.OutOfMemory;
             return try self.buildStructuralPromise(array_t);
+        }
+        if (rest_element) |rest| {
+            const tuple_t = try self.internTupleFromTypesWithTrailingRest(elements.items, elements.items.len, rest);
+            return try self.buildStructuralPromise(tuple_t);
         }
         return try self.buildStructuralPromise(try self.internTupleFromTypes(elements.items, false));
     }
@@ -318924,4 +318961,47 @@ test "checker: polymorphic this in an unrelated interface still fails a base con
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_does_not_satisfy_constraint));
+}
+
+test "checker: Promise.all over a tuple with an any spread keeps then contextual" {
+    const s = try newSetup(
+        \\// @target: es2015
+        \\// @lib: esnext
+        \\declare function getT<T>(): T;
+        \\Promise.all([getT<string>(), ...getT<any>()]).then((result) => {
+        \\  const head = result[0];
+        \\});
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{
+        .no_implicit_any = true,
+        .no_implicit_this = true,
+        .strict_function_types = true,
+        .strict_bind_call_apply = true,
+        .strict_builtin_iterator_return = true,
+        .strict_null_checks = true,
+        .strict_property_initialization = true,
+    });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.parameter_implicitly_any));
+}
+
+test "checker: Promise.all infers a variadic tuple from a trailing array spread" {
+    const s = try newSetup(
+        \\// @target: es2015
+        \\// @lib: esnext
+        \\declare function getT<T>(): T;
+        \\const p = Promise.all([getT<string>(), ...getT<number[]>()]);
+        \\const z: number = p;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true, .strict_null_checks = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    var found = false;
+    for (s.checker.diagnostics.items) |d| {
+        if (d.code != TsCodes.type_not_assignable) continue;
+        try T.expectEqualStrings("Type 'Promise<[string, ...number[]]>' is not assignable to type 'number'.", d.message);
+        found = true;
+    }
+    try T.expect(found);
 }
