@@ -118433,6 +118433,12 @@ pub const Checker = struct {
         if (current_flags.is_union) {
             var kept: std.ArrayListUnmanaged(TypeId) = .empty;
             defer kept.deinit(self.gpa);
+            // tsc narrows `instanceof` by derivation first. Anonymous object
+            // members that only match the class structurally are dropped
+            // when another member is related through the class hierarchy.
+            var derived_count: usize = 0;
+            var structural_only: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer structural_only.deinit(self.gpa);
             for (self.interner.unionMembers(current)) |member| {
                 if (target_class) |target_name| {
                     const member_class = self.classNameForInstanceType(member) orelse
@@ -118440,10 +118446,23 @@ pub const Checker = struct {
                     if (member_class) |member_name| {
                         if (member_name == target_name or self.classExtendsClass(member_name, target_name)) {
                             try self.appendUniqueTypeId(&kept, member);
+                            derived_count += 1;
                         } else if (self.classExtendsClass(target_name, member_name)) {
                             try self.appendUniqueTypeId(&kept, target);
+                            derived_count += 1;
                         }
                         continue;
+                    }
+                    if (member < self.interner.pool.typeCount() and
+                        self.interner.pool.flagsOf(member).is_object_type and
+                        !self.interner.pool.flagsOf(member).is_type_parameter and
+                        !self.interner.isSignature(member) and
+                        member != target and
+                        !self.instanceofGenericDisplayFamilyMatches(member, target) and
+                        !self.instanceofGenericObjectTargetMatches(member, target) and
+                        (self.engine.isAssignableTo(member, target) catch false))
+                    {
+                        try structural_only.append(self.gpa, member);
                     }
                 }
                 // Primitive constituents cannot be instances of a class,
@@ -118461,6 +118480,14 @@ pub const Checker = struct {
                 }
                 if (self.directInstanceofTargetExtendsMember(member, target_class)) {
                     try kept.append(self.gpa, target);
+                }
+            }
+            if (derived_count > 0 and structural_only.items.len > 0) {
+                var index: usize = 0;
+                while (index < kept.items.len) {
+                    if (std.mem.indexOfScalar(TypeId, structural_only.items, kept.items[index]) != null) {
+                        _ = kept.orderedRemove(index);
+                    } else index += 1;
                 }
             }
             if (kept.items.len == 0) return target;
@@ -319059,4 +319086,27 @@ test "checker: Record<K, T> parameters infer K from keys and T from property typ
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
     try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
+
+test "checker: instanceof drops structural-only members when a constituent derives from the class" {
+    const s = try newSetup(
+        \\class E { x: string | undefined }
+        \\function f3<T extends E>(v: T | { x: string }) {
+        \\    if (v instanceof E) {
+        \\        const x: T = v;
+        \\    }
+        \\    else {
+        \\        const y: { x: string } = v;
+        \\    }
+        \\}
+        \\function f4(v: { x: string }) {
+        \\    if (v instanceof E) {
+        \\        const y: { x: string } = v;
+        \\    }
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_property_initialization = false });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
 }
