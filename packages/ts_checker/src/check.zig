@@ -16975,6 +16975,45 @@ pub const Checker = struct {
         return false;
     }
 
+    /// `this` as a type argument inside `interface Bar extends Foo` is the
+    /// polymorphic `this` of Bar, whose constraint is Bar itself. A plain
+    /// constraint naming Bar or an interface Bar's heritage reaches is
+    /// satisfied even while Bar's own type is still being lowered.
+    fn thisTypeArgumentOwnerReachesConstraint(self: *Checker, arg_node: NodeId, constraint_param: TypeId, param_t: TypeId) bool {
+        if (arg_node == hir_mod.none_node_id or !self.typeNodeIsThisType(arg_node)) return false;
+        const declaration = self.type_parameter_decl_nodes.get(constraint_param) orelse
+            self.type_parameter_decl_nodes.get(param_t) orelse return false;
+        if (!self.nodeBelongsToCurrentHir(declaration) or self.hir.kindOf(declaration) != .type_parameter) return false;
+        const constraint_node = hir_mod.typeParameterOf(self.hir, declaration).constraint;
+        const target = self.unqualifiedTypeRefName(constraint_node) orelse return false;
+        if (hir_mod.typeRefOf(self.hir, constraint_node).args_len != 0) return false;
+        var current = self.hir.parentOf(arg_node);
+        while (current != hir_mod.none_node_id) : (current = self.hir.parentOf(current)) {
+            switch (self.hir.kindOf(current)) {
+                .interface_decl => {},
+                .class_decl, .class_expr, .object_literal, .fn_decl, .fn_expr, .arrow_fn => return false,
+                else => continue,
+            }
+            if (self.declarationName(current) == target) return true;
+            const container = self.hir.parentOf(current);
+            const stmts: []const NodeId = switch (self.hir.kindOf(container)) {
+                .block_stmt => hir_mod.blockStmts(self.hir, container),
+                .namespace_decl => hir_mod.namespaceBody(self.hir, container),
+                .export_decl => blk: {
+                    const outer = self.hir.parentOf(container);
+                    break :blk switch (self.hir.kindOf(outer)) {
+                        .block_stmt => hir_mod.blockStmts(self.hir, outer),
+                        .namespace_decl => hir_mod.namespaceBody(self.hir, outer),
+                        else => return false,
+                    };
+                },
+                else => return false,
+            };
+            return self.interfaceHeritageReachesName(current, target, stmts, 0);
+        }
+        return false;
+    }
+
     fn unqualifiedTypeRefName(self: *Checker, node: NodeId) ?hir_mod.StringId {
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .type_ref) return null;
         const r = hir_mod.typeRefOf(self.hir, node);
@@ -165804,6 +165843,7 @@ pub const Checker = struct {
         }
         if (constraint == types.Primitive.any or constraint == types.Primitive.unknown) return;
         if (constraint == arg_t) return;
+        if (self.thisTypeArgumentOwnerReachesConstraint(arg_node, constraint_param, param_t)) return;
         if (try self.typeArgSatisfiesKeyofConstrainedOperand(arg_t, constraint)) return;
         if (try self.typeArgResolvedIndexedAccessSatisfiesConstraint(arg_t, constraint)) return;
         if (try self.typeArgNodeResolvedIndexedAccessSatisfiesConstraint(arg_node, constraint)) return;
@@ -318840,4 +318880,38 @@ test "checker: reading constructor off a protected-constructor instance is not a
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.protected_member_access));
+}
+
+test "checker: polymorphic this in a derived interface satisfies a base constraint" {
+    const s = try newSetup(
+        \\interface BoxOfFoo<T extends Foo> {
+        \\    item: T
+        \\}
+        \\interface Foo {
+        \\    self: this;
+        \\}
+        \\interface Bar extends Foo {
+        \\    other: BoxOfFoo<this>;
+        \\}
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_does_not_satisfy_constraint));
+}
+
+test "checker: polymorphic this in an unrelated interface still fails a base constraint" {
+    const s = try newSetup(
+        \\interface BoxOfFoo<T extends Foo> {
+        \\    item: T
+        \\}
+        \\interface Foo {
+        \\    self: this;
+        \\}
+        \\interface Baz {
+        \\    other: BoxOfFoo<this>;
+        \\}
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_does_not_satisfy_constraint));
 }
