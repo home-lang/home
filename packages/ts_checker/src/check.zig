@@ -80732,13 +80732,59 @@ pub const Checker = struct {
         if (self.resolving_value_types.contains(name)) return types.Primitive.any;
         try self.resolving_value_types.put(self.gpa, name, {});
         defer _ = self.resolving_value_types.remove(name);
-        return try self.lowererLowerWithTypeParams(type_annotation);
+        return try self.lowerValueAnnotationAtDeclaration(type_annotation);
     }
 
     fn lowerActiveValueTypeAnnotation(self: *Checker, name: hir_mod.StringId, type_annotation: NodeId) CheckError!?TypeId {
         if (type_annotation == hir_mod.none_node_id) return null;
         if (self.varDeclTypeAnnotationContainsTypeofSelf(type_annotation, name)) return null;
         if (try self.uniqueSymbolVariableAnnotationType(type_annotation)) |unique_t| return unique_t;
+        return try self.lowerValueAnnotationAtDeclaration(type_annotation);
+    }
+
+    fn narrowScopesBindForeignTypeParameter(self: *Checker, annotation: NodeId) bool {
+        for (self.narrow_scopes.items) |scope| {
+            var it = scope.valueIterator();
+            while (it.next()) |value| {
+                const t = value.*;
+                if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_type_parameter) continue;
+                const decl = self.type_parameter_decl_nodes.get(t) orelse continue;
+                const owner = self.hir.parentOf(decl);
+                if (owner == hir_mod.none_node_id or !self.nodeIsAncestorOf(owner, annotation)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// A value's annotation resolves names where it is declared, not where
+    /// the value is read. A use inside a generic function body must not let
+    /// that function's type parameters (`<T>(x: T) => ...`) capture a
+    /// top-level `declare var t: T`. Annotations outside any function or
+    /// class are lowered with the narrow scopes cleared, as top-level
+    /// function signatures already are (#765).
+    fn lowerValueAnnotationAtDeclaration(self: *Checker, type_annotation: NodeId) CheckError!TypeId {
+        if (self.narrow_scopes.items.len <= 1 or self.fnDeclHasEnclosingFunctionOrClass(type_annotation) or
+            !self.narrowScopesBindForeignTypeParameter(type_annotation))
+            return try self.lowererLowerWithTypeParams(type_annotation);
+        const saved_narrow = self.narrow_scopes;
+        const saved_member_narrow = self.member_narrow_scopes;
+        const saved_special = self.perf_caches.narrow_scope_has_special;
+        const saved_floor = self.narrow_lookup_floor;
+        self.narrow_scopes = .empty;
+        self.member_narrow_scopes = .empty;
+        self.perf_caches.narrow_scope_has_special = .empty;
+        self.narrow_lookup_floor = 0;
+        defer {
+            for (self.narrow_scopes.items) |*scope| scope.deinit(self.gpa);
+            self.narrow_scopes.deinit(self.gpa);
+            for (self.member_narrow_scopes.items) |*scope| scope.deinit(self.gpa);
+            self.member_narrow_scopes.deinit(self.gpa);
+            self.perf_caches.narrow_scope_has_special.deinit(self.gpa);
+            self.narrow_scopes = saved_narrow;
+            self.member_narrow_scopes = saved_member_narrow;
+            self.perf_caches.narrow_scope_has_special = saved_special;
+            self.narrow_lookup_floor = saved_floor;
+        }
         return try self.lowererLowerWithTypeParams(type_annotation);
     }
 
@@ -319224,4 +319270,20 @@ test "checker: namespace import exports are readonly and require-alias consts re
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.readonly_property));
+}
+
+test "checker: a generic function body does not capture a top-level annotation's type name" {
+    const s = try newSetup(
+        \\interface T {
+        \\    f(x: number): void;
+        \\}
+        \\declare var t: T;
+        \\t = { f: <T>(x: T) => 1 };
+        \\t = { f: function g() { return 1 } };
+        \\t = { f: function f() { return 1 } };
+        \\t = { f: (x: string) => 1 };
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
 }
