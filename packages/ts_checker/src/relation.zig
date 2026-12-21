@@ -3839,7 +3839,11 @@ pub const Engine = struct {
                 }
                 saw_signature_member = true;
                 const ok = if (signature_member_count > 1)
-                    try self.computeSignatureAssignableWithMode(source, tm.type, .{ .strict_params = true })
+                    try self.computeSignatureAssignableWithMode(
+                        try self.eraseSignatureTypeParameters(source),
+                        try self.eraseSignatureTypeParameters(tm.type),
+                        .{ .strict_params = true },
+                    )
                 else
                     try self.isAssignableTo(source, tm.type);
                 if (!ok) return false;
@@ -3874,16 +3878,38 @@ pub const Engine = struct {
         if (target_payload_idx >= self.interner.pool.signature_payloads.items.len) return false;
         const target_is_construct = self.interner.pool.signature_payloads.items[target_payload_idx].is_construct;
         const expected_name = if (target_is_construct) "__construct" else "__call";
+        const si = self.string_interner orelse return false;
+        var overload_count: usize = 0;
         for (source_members) |sm| {
-            const si = self.string_interner orelse return false;
+            const member_name = si.getOptional(sm.name) orelse continue;
+            if (!std.mem.eql(u8, member_name, expected_name)) continue;
+            if (sm.type < self.interner.pool.typeCount() and self.pool().flagsOf(sm.type).is_signature) overload_count += 1;
+        }
+        // tsc's signaturesRelatedTo compares overload sets with generics
+        // erased (`signatureRelatedTo(s, t, /*erase*/ true)`): only a
+        // one-to-one pair keeps its type parameters.
+        const erased_target = if (overload_count > 1) try self.eraseSignatureTypeParameters(target) else target;
+        for (source_members) |sm| {
             const member_name = si.getOptional(sm.name) orelse continue;
             if (!std.mem.eql(u8, member_name, expected_name)) continue;
             if (sm.type >= self.interner.pool.typeCount()) continue;
             const sf = self.pool().flagsOf(sm.type);
             if (!sf.is_signature) continue;
-            if (try self.isAssignableTo(sm.type, target)) return true;
+            if (overload_count > 1) {
+                if (try self.isAssignableTo(try self.eraseSignatureTypeParameters(sm.type), erased_target)) return true;
+            } else if (try self.isAssignableTo(sm.type, target)) return true;
         }
         return false;
+    }
+
+    /// tsc's getErasedSignature: every type parameter of the signature
+    /// becomes `any`.
+    fn eraseSignatureTypeParameters(self: *Engine, signature: TypeId) anyerror!TypeId {
+        const binders = self.signatureTypeParameters(signature);
+        if (binders.len == 0 or binders.len > 16) return signature;
+        var pairs: [16]TpPair = undefined;
+        for (binders, 0..) |binder, i| pairs[i] = .{ .from = binder, .to = Primitive.any };
+        return self.substituteTpDeep(signature, pairs[0..binders.len]);
     }
 
     fn typeIncludesUndefined(self: *Engine, t: TypeId) bool {

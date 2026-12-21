@@ -319402,3 +319402,29 @@ test "checker: inference keeps nullish candidates beside the common supertype" {
         try T.expect(std.mem.indexOf(u8, d.message, "null") != null or std.mem.indexOf(u8, d.message, "undefined") != null);
     }
 }
+
+test "checker: overload sets relate with generics erased" {
+    const s = try newSetup(
+        \\class Base { foo!: string; }
+        \\class Derived extends Base { bar!: string; }
+        \\interface A {
+        \\    a18: {
+        \\        (x: { <T extends Derived>(a: T): T; <T extends Base>(a: T): T }): any[];
+        \\        (x: { <T extends Derived>(a: T): T; <T extends Base>(a: T): T }): any[];
+        \\    };
+        \\}
+        \\interface I extends A {
+        \\    a18: (x: <T>(a: T) => T) => any[];
+        \\}
+        \\interface B {
+        \\    b: (x: { (a: string): string; (a: number): number }) => void;
+        \\}
+        \\interface J extends B {
+        \\    b: (x: (a: boolean) => boolean) => void;
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.interface_incorrectly_extends));
+}
