@@ -88654,6 +88654,11 @@ pub const Checker = struct {
                 continue;
             };
             if (self.nodeHasAncestor(type_node, decl)) return null;
+            // An enum's HIR type is its value-side type (`number`, or none
+            // before the enum is checked). Its type meaning, the nominal
+            // enum type, comes from the lowerer's enum resolution, which
+            // already walks enclosing namespaces.
+            if (self.hir.kindOf(decl) == .enum_decl) return null;
             if (try self.crossFileProgramDeclarationReference(type_node, decl)) |merged| return merged;
             // Local generic declarations use the normal arity, constraint,
             // default and substitution pipeline. Their cached HIR type is a
@@ -88691,7 +88696,6 @@ pub const Checker = struct {
                     }
                     break :blk null;
                 },
-                .enum_decl => self.hir.typeOf(decl),
                 else => null,
             };
         }
@@ -319427,4 +319431,26 @@ test "checker: overload sets relate with generics erased" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.interface_incorrectly_extends));
+}
+
+test "checker: a namespace-local enum annotation is the nominal enum type" {
+    const s = try newSetup(
+        \\namespace N {
+        \\    enum E { A = 1, B = 2 }
+        \\    declare const v: E;
+        \\    const q0: { z: 0 } = v;
+        \\    function f(k: E) { const q1: { z: 1 } = k; }
+        \\    const h = (k: E) => { const q3: { z: 3 } = k; };
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    var count: usize = 0;
+    for (s.checker.diagnostics.items) |d| {
+        if (d.code != TsCodes.type_not_assignable) continue;
+        count += 1;
+        try T.expect(std.mem.startsWith(u8, d.message, "Type 'E' is not assignable"));
+    }
+    try T.expectEqual(@as(usize, 3), count);
 }
