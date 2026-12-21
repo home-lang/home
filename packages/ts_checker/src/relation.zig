@@ -421,6 +421,13 @@ pub const Engine = struct {
         context: *anyopaque,
         resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
     } = null,
+    /// The union of an enum's member literal types for its nominal type.
+    /// tsc's enum type is that union, so a `kind: MyEnum` discriminant
+    /// splits into one combination per member.
+    enum_member_union: ?struct {
+        context: *anyopaque,
+        resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
+    } = null,
     /// When true, function-type parameters are checked
     /// contravariantly (sound — matches `strictFunctionTypes`).
     /// When false (TS default for method declarations), parameters
@@ -3028,6 +3035,85 @@ pub const Engine = struct {
     /// `null`/`undefined`/`true`/`false`/`void` unit primitives).
     /// Mirrors tsc's `isDiscriminantProperty` /
     /// `CheckFlagsNonUniformAndLiteral` gate (relater.go:1085).
+    fn isPlainFlattenableObject(self: *Engine, t: TypeId) bool {
+        if (t >= self.pool().typeCount()) return false;
+        const flags = self.pool().flagsOf(t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_signature or flags.is_mapped) return false;
+        return self.interner.objectStringIndex(t) == Primitive.none and
+            self.interner.objectNumberIndex(t) == Primitive.none and
+            self.interner.objectSymbolIndex(t) == Primitive.none;
+    }
+
+    /// tsc's getIntersectionType distributes `A & (B | C)` into
+    /// `(A & B) | (A & C)`, so a discriminated target such as
+    /// `{ kind: E.A } | ({ kind: E.B } & ({ id?: undefined } | { id: number }))`
+    /// exposes `kind` and `id` on every constituent. Flatten such
+    /// constituents into single object types; give up (null) on anything
+    /// that is not a plain property bag.
+    fn distributeDiscriminatedTargetIntersections(self: *Engine, target: TypeId) anyerror!?TypeId {
+        if (target >= self.pool().typeCount() or !self.pool().flagsOf(target).is_union) return null;
+        const target_members = try self.gpa.dupe(TypeId, self.interner.unionMembers(target));
+        defer self.gpa.free(target_members);
+        var saw_intersection = false;
+        for (target_members) |member| {
+            if (member < self.pool().typeCount() and self.pool().flagsOf(member).is_intersection) saw_intersection = true;
+        }
+        if (!saw_intersection) return null;
+
+        var out: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer out.deinit(self.gpa);
+        for (target_members) |member| {
+            if (member >= self.pool().typeCount()) return null;
+            if (!self.pool().flagsOf(member).is_intersection) {
+                try out.append(self.gpa, member);
+                continue;
+            }
+            const parts = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(member));
+            defer self.gpa.free(parts);
+            // Each part contributes a list of alternatives.
+            var alternatives = try self.gpa.alloc([]const TypeId, parts.len);
+            defer self.gpa.free(alternatives);
+            var product: usize = 1;
+            for (parts, 0..) |part, i| {
+                if (part >= self.pool().typeCount()) return null;
+                if (self.pool().flagsOf(part).is_union) {
+                    const options = self.interner.unionMembers(part);
+                    for (options) |option| if (!self.isPlainFlattenableObject(option)) return null;
+                    alternatives[i] = options;
+                } else {
+                    if (!self.isPlainFlattenableObject(part)) return null;
+                    alternatives[i] = parts[i .. i + 1];
+                }
+                product *= alternatives[i].len;
+                if (product > 25) return null;
+            }
+            var combination: usize = 0;
+            while (combination < product) : (combination += 1) {
+                var merged: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+                defer merged.deinit(self.gpa);
+                var rest = combination;
+                for (alternatives) |options| {
+                    const chosen = options[rest % options.len];
+                    rest /= options.len;
+                    for (self.interner.objectMembers(chosen)) |property| {
+                        var found = false;
+                        for (merged.items) |*existing| {
+                            if (existing.name != property.name) continue;
+                            found = true;
+                            existing.type = self.interner.internIntersection(&.{ existing.type, property.type }) catch return error.OutOfMemory;
+                            existing.is_optional = existing.is_optional and property.is_optional;
+                            existing.is_readonly = existing.is_readonly or property.is_readonly;
+                            break;
+                        }
+                        if (!found) try merged.append(self.gpa, property);
+                    }
+                }
+                try out.append(self.gpa, self.interner.internObjectType(merged.items) catch return error.OutOfMemory);
+            }
+        }
+        return self.interner.internUnion(out.items) catch return error.OutOfMemory;
+    }
+
     fn isDiscriminantProperty(self: *Engine, target_union: TypeId, name: types.StringId) bool {
         const members = self.interner.unionMembers(target_union);
         var first_type: TypeId = Primitive.none;
@@ -3101,6 +3187,12 @@ pub const Engine = struct {
         if (t < self.pool().typeCount() and self.pool().flagsOf(t).is_union) {
             return self.gpa.dupe(TypeId, self.interner.unionMembers(t));
         }
+        if (self.enum_member_union) |hook| {
+            if (try hook.resolve(hook.context, t)) |members| {
+                if (members < self.pool().typeCount() and self.pool().flagsOf(members).is_union)
+                    return self.gpa.dupe(TypeId, self.interner.unionMembers(members));
+            }
+        }
         const one = try self.gpa.alloc(TypeId, 1);
         one[0] = t;
         return one;
@@ -3113,6 +3205,10 @@ pub const Engine = struct {
     /// non-discriminant properties of every matched constituent are
     /// satisfied by source.
     fn typeRelatedToDiscriminatedType(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        if (try self.distributeDiscriminatedTargetIntersections(target)) |normalized| {
+            if (normalized != target and normalized < self.pool().typeCount() and self.pool().flagsOf(normalized).is_union)
+                return self.typeRelatedToDiscriminatedType(source, normalized);
+        }
         const source_props = try self.collectSourceProps(source);
         defer self.gpa.free(source_props);
         if (source_props.len == 0) return false;

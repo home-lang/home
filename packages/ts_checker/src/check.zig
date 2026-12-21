@@ -8155,6 +8155,7 @@ pub const Checker = struct {
         self.engine.setRestSignatures(&self.rest_signatures);
         self.engine.indexed_access_constraint = .{ .context = self, .resolve = indexedAccessConstraintForEngine };
         self.engine.indexed_access_write_constraint = .{ .context = self, .resolve = indexedAccessWriteConstraintForEngine };
+        self.engine.enum_member_union = .{ .context = self, .resolve = enumMemberUnionForEngine };
         self.engine.setThisTypeMarkers(&self.this_type_markers);
         if (self.source) |src| try self.scanDirectives(src);
         try self.checkReferenceLibDirectives(root);
@@ -123104,6 +123105,25 @@ pub const Checker = struct {
     /// excluded from that lookup (`AccessFlags.NoIndexSignatures`) so a
     /// dictionary constraint cannot make writes to an arbitrarily narrower
     /// instantiation sound. Number index signatures remain valid.
+    fn enumMemberUnionForEngine(context: *anyopaque, t: TypeId) anyerror!?TypeId {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        const enum_name = self.enumNameFromNominal(t) orelse return null;
+        var members: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer members.deinit(self.gpa);
+        var numeric = self.enum_member_values.iterator();
+        while (numeric.next()) |entry| {
+            if (entry.key_ptr.obj_name != enum_name) continue;
+            try members.append(self.gpa, try self.interner.internEnumNumberLiteral(entry.value_ptr.*, enum_name, entry.key_ptr.prop_name));
+        }
+        var strings = self.enum_member_string_values.iterator();
+        while (strings.next()) |entry| {
+            if (entry.key_ptr.obj_name != enum_name) continue;
+            try members.append(self.gpa, try self.interner.internEnumStringLiteral(entry.value_ptr.*, enum_name, entry.key_ptr.prop_name));
+        }
+        if (members.items.len < 2) return null;
+        return try self.interner.internUnion(members.items);
+    }
+
     fn indexedAccessWriteConstraintForEngine(context: *anyopaque, t: TypeId) anyerror!?TypeId {
         const self: *Checker = @ptrCast(@alignCast(context));
         const indexed = self.indexedAccessPayloadOrNull(t) orelse return null;
@@ -319433,6 +319453,28 @@ test "checker: overload sets relate with generics erased" {
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.interface_incorrectly_extends));
 }
 
+test "checker: discriminated targets distribute intersections over unions" {
+    const s = try newSetup(
+        \\enum MyEnum { A = 1, B = 2 }
+        \\type TypeA = { kind: MyEnum.A, id?: number };
+        \\type TypeB = { kind: MyEnum.B } & ({ id?: undefined } | { id: number });
+        \\type MyType = TypeA | TypeB;
+        \\function something(a: MyType): void {}
+        \\function indirect(kind: MyEnum, id?: number): void {
+        \\    something({ kind, id });
+        \\}
+        \\type TypeC = { kind: MyEnum.B } & ({ id: string } | { id: number });
+        \\function other(a: TypeA | TypeC): void {}
+        \\function indirect2(kind: MyEnum, id: boolean): void {
+        \\    other({ kind, id });
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+}
+
 test "checker: a namespace-local enum annotation is the nominal enum type" {
     const s = try newSetup(
         \\namespace N {
@@ -319453,4 +319495,23 @@ test "checker: a namespace-local enum annotation is the nominal enum type" {
         try T.expect(std.mem.startsWith(u8, d.message, "Type 'E' is not assignable"));
     }
     try T.expectEqual(@as(usize, 3), count);
+}
+
+test "checker: namespaced discriminated targets distribute enum and intersection members" {
+    const s = try newSetup(
+        \\namespace GH58603 {
+        \\    enum MyEnum { A = 1, B = 2 }
+        \\    type TypeA = { kind: MyEnum.A, id?: number };
+        \\    type TypeB = { kind: MyEnum.B } & ({ id?: undefined } | { id: number });
+        \\    type MyType = TypeA | TypeB;
+        \\    function something(a: MyType): void {}
+        \\    function indirect(kind: MyEnum, id?: number): void {
+        \\        something({ kind, id });
+        \\    }
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
 }
