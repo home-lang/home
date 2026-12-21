@@ -84139,11 +84139,16 @@ pub const Checker = struct {
         const target_t = self.interner.internIndexedAccess(obj_t, idx_t) catch return error.OutOfMemory;
         if (try self.checkerAssignableTo(source_t, target_t)) return false;
         // A fixed object's generic key is checked against the values of
-        // every possible key. TypeScript widens a fresh return literal in
-        // that relation, while a generic object's indexed value retains the
-        // literal: a subtype of its constraint may narrow the property.
+        // every possible key. TypeScript's reportRelationError widens a fresh
+        // return literal unless that constraint could hold a singleton
+        // (`Type[keyof Type]` = `123 | "some string"` keeps `'123'`), while a
+        // generic object's indexed value retains the literal: a subtype of
+        // its constraint may narrow the property.
         const generic_object = self.typeIsGenericObjectType(obj_t, 0);
-        const report_source = if (generic_object) source_t else self.widenLiteralType(source_t);
+        const report_source = if (generic_object or self.typeCouldHaveTopLevelSingletonTypes(target_t, 0))
+            source_t
+        else
+            self.widenLiteralType(source_t);
         const source_name = (try self.literalExpressionAssignmentName(value_node, report_source)) orelse
             (try self.allocAssignmentDiagnosticTypeName(report_source)) orelse
             (try self.allocObjectTypeShape(report_source)) orelse
@@ -205820,6 +205825,13 @@ pub const Checker = struct {
             const constraint = self.typeParameterConstraint(t) orelse return false;
             return self.typeCouldHaveTopLevelSingletonTypes(constraint, depth + 1);
         }
+        if (flags.is_indexed_access) {
+            // tsc follows the constraint of every instantiable type:
+            // `Type[K]` with `K extends keyof Type` reads `Type[keyof Type]`.
+            const constraint = (self.indexedAccessBaseConstraint(t, 0) catch null) orelse return false;
+            if (constraint == t) return false;
+            return self.typeCouldHaveTopLevelSingletonTypes(constraint, depth + 1);
+        }
         return flags.is_literal or flags.is_enum_literal or flags.is_unique_symbol or
             flags.is_template_literal or flags.is_string_mapping;
     }
@@ -319549,4 +319561,18 @@ test "checker: a recursive alias through Array<...> instantiates its element" {
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
     try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+}
+
+test "checker: a literal returned to a generic indexed access keeps its literal type" {
+    const s = try newSetup(
+        \\interface Type { a: 123; b: "some string"; }
+        \\function get123<K extends keyof Type>(): Type[K] {
+        \\    return 123;
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqualStrings("Type '123' is not assignable to type 'Type[K]'.", s.checker.diagnostics.items[0].message);
 }
