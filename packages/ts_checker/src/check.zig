@@ -71189,6 +71189,17 @@ pub const Checker = struct {
                 }
             }
         }
+        // A module in another program file: `export = Point` names a type
+        // when its target has a type-space symbol there.
+        if (self.external_resolver) |resolver| {
+            const containing = if (self.importer_path.len > 0)
+                self.importer_path
+            else
+                self.virtualSectionFilenameForNode(anchor) orelse "/__root__.ts";
+            if (resolver.moduleExport(spec, containing, "")) |info| {
+                if (info.exported_type) return true;
+            }
+        }
         return false;
     }
 
