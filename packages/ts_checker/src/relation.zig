@@ -1337,6 +1337,15 @@ pub const Engine = struct {
                 }
                 if (try self.isAssignableTo(source, m)) return true;
             }
+            // A type parameter relates to the whole union through its
+            // constraint (`T extends "a" | "b"` to `"a" | "b"`), which no
+            // single member accepts on its own.
+            if (sf.is_type_parameter) {
+                if (self.typeParameterConstraint(source)) |constraint| {
+                    if (constraint == target) return true;
+                    if (constraint != source and try self.isAssignableTo(constraint, target)) return true;
+                }
+            }
             // Discriminated-union fallback: if S is an object (or
             // intersection of objects) and T is a union with a common
             // discriminant property, S may still be related to T even

@@ -319287,3 +319287,24 @@ test "checker: a generic function body does not capture a top-level annotation's
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
 }
+
+test "checker: a type parameter relates to a union target through its constraint" {
+    const s = try newSetup(
+        \\interface TypeMap {
+        \\  a: "A";
+        \\  b: "B";
+        \\}
+        \\declare const p: <T0 extends "a" | "b">(x: T0) => T0;
+        \\const p1: <T1 extends "a" | "b">(x: T1) => T1 = p;
+        \\declare const h: <T0 extends "a" | "b">(x: `${T0}`) => TypeMap[T0];
+        \\const h1: <T1 extends "a" | "b">(x: `${T1}`) => TypeMap[T1] = h;
+        \\function f<T extends "a" | "b", U extends "a" | "c">(t: T, u: U) {
+        \\    const ok: "a" | "b" | "c" = t;
+        \\    const bad: "a" | "b" = u;
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
