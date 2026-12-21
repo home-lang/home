@@ -120458,7 +120458,18 @@ pub const Checker = struct {
         {
             return;
         }
-        const type_param = self.firstFreeTypeParameter(signature) orelse return;
+        // The method's own `U` is the result (`reduce`) or the result's
+        // element (`map`/`flatMap` return `U[]`). The first free type
+        // parameter in the signature is the receiver's element when that
+        // element is itself generic (`<T>(a: T[]) => a.map(...)`).
+        const result = self.interner.signatureReturn(signature) orelse return;
+        const type_param = if (self.interner.isDirectTypeParameter(result))
+            result
+        else if (self.objectTypeIsArrayLikeContainer(result))
+            self.interner.objectNumberIndex(result)
+        else
+            (self.firstFreeTypeParameter(signature) orelse return);
+        if (!self.interner.isDirectTypeParameter(type_param)) return;
         const type_param_name = self.typeParameterName(type_param) orelse return;
         if (!std.mem.eql(u8, self.string_interner.get(type_param_name), "U")) return;
         const owned = try self.gpa.alloc(TypeId, 1);
@@ -319575,4 +319586,19 @@ test "checker: a literal returned to a generic indexed access keeps its literal 
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
     try T.expectEqualStrings("Type '123' is not assignable to type 'Type[K]'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: array map registers its own U when the element is a type parameter" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const element = try s.ti.internTypeParameter(try s.sint.intern("T"), types.Primitive.none, types.Primitive.none);
+    const result = try s.ti.internTypeParameter(try s.sint.intern("U"), types.Primitive.none, types.Primitive.none);
+    const element_array = try s.ti.internArrayType(&s.sint, element);
+    const callback = try s.ti.internSignature(&.{ element, types.Primitive.number_t, element_array }, result, false);
+    const result_array = try s.ti.internArrayType(&s.sint, result);
+    const map_signature = try s.ti.internSignature(&.{ callback, types.Primitive.any }, result_array, false);
+    try s.checker.registerSyntheticArrayMethodTypeParameters(try s.sint.intern("map"), map_signature);
+    const params = s.checker.generic_signature_params.get(map_signature) orelse return error.TestUnexpectedResult;
+    try T.expectEqual(@as(usize, 1), params.len);
+    try T.expectEqual(result, params[0]);
 }
