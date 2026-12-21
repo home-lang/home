@@ -120709,7 +120709,11 @@ pub const Checker = struct {
         if (!self.diagnosticExists(node, TsCodes.namespace_no_exported_member)) {
             var namespace: std.ArrayListUnmanaged(u8) = .empty;
             defer namespace.deinit(self.gpa);
-            try namespace.appendSlice(self.gpa, spec);
+            if (self.programImportTypeModuleSymbolName(spec)) |module_name| {
+                try namespace.append(self.gpa, '"');
+                try namespace.appendSlice(self.gpa, module_name);
+                try namespace.append(self.gpa, '"');
+            } else try namespace.appendSlice(self.gpa, spec);
             for (qualifiers) |qualifier| {
                 try namespace.append(self.gpa, '.');
                 try namespace.appendSlice(self.gpa, self.string_interner.get(hir_mod.identifierOf(self.hir, qualifier).name));
@@ -120719,6 +120723,22 @@ pub const Checker = struct {
         }
         for (hir_mod.typeRefArgs(self.hir, node)) |argument| _ = try self.lowererLowerWithTypeParams(argument);
         return self.diagnosedAnyRecovery(node, TsCodes.namespace_no_exported_member);
+    }
+
+    /// tsc names a source-file module symbol by its root-relative file name
+    /// without extension (`"foo2"` for `import("./foo2")`). Only a module in
+    /// the importer's own directory is rendered here; other layouts keep the
+    /// written specifier.
+    fn programImportTypeModuleSymbolName(self: *Checker, spec: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, spec, "./")) return null;
+        if (self.importer_path.len == 0) return null;
+        const resolver = self.external_resolver orelse return null;
+        const resolved = resolver.resolve(spec, self.importer_path) orelse return null;
+        const importer_dir = std.fs.path.dirname(self.importer_path) orelse return null;
+        const resolved_dir = std.fs.path.dirname(resolved.path) orelse return null;
+        if (!std.mem.eql(u8, importer_dir, resolved_dir)) return null;
+        const stem = std.fs.path.basename(stripProgramModuleExtension(resolved.path));
+        return if (stem.len == 0) null else stem;
     }
 
     fn programImportTypeMember(self: *Checker, node: NodeId, spec: []const u8) CheckError!?TypeId {
