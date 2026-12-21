@@ -179556,6 +179556,10 @@ pub const Checker = struct {
                 // `(...args: T) => R`), where a tuple binding must not be
                 // clobbered by a structurally-wider array candidate from a
                 // sibling argument. Keep first-wins for those.
+                if (try self.mergeNullableInferenceCandidates(existing, inferred)) |merged| {
+                    try subs.put(self.gpa, param_t, merged);
+                    return;
+                }
                 const existing_is_arraylike = existing < pool.typeCount() and
                     (pool.flagsOf(existing).is_tuple or self.interner.objectNumberIndex(existing) != types.Primitive.none);
                 const inferred_is_arraylike = inferred < pool.typeCount() and
@@ -179942,6 +179946,75 @@ pub const Checker = struct {
                 (self.builtinMappedSourceType(param_t) orelse return false));
         try self.inferFromPair(source_tp, arg_t, subs);
         return true;
+    }
+
+    const InferenceNullishSplit = struct { core: TypeId, has_null: bool, has_undefined: bool };
+
+    fn splitInferenceNullish(self: *Checker, t: TypeId) CheckError!InferenceNullishSplit {
+        if (t == types.Primitive.null_t) return .{ .core = types.Primitive.never, .has_null = true, .has_undefined = false };
+        if (t == types.Primitive.undefined_t) return .{ .core = types.Primitive.never, .has_null = false, .has_undefined = true };
+        if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_union)
+            return .{ .core = t, .has_null = false, .has_undefined = false };
+        var result: InferenceNullishSplit = .{ .core = t, .has_null = false, .has_undefined = false };
+        var core: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer core.deinit(self.gpa);
+        for (self.interner.unionMembers(t)) |member| {
+            if (member == types.Primitive.null_t) {
+                result.has_null = true;
+            } else if (member == types.Primitive.undefined_t) {
+                result.has_undefined = true;
+            } else try core.append(self.gpa, member);
+        }
+        if (!result.has_null and !result.has_undefined) return result;
+        result.core = switch (core.items.len) {
+            0 => types.Primitive.never,
+            1 => core.items[0],
+            else => self.interner.internUnion(core.items) catch return error.OutOfMemory,
+        };
+        return result;
+    }
+
+    /// tsc's getCommonSupertype under strictNullChecks: pick the supertype
+    /// among the candidates with `null` and `undefined` removed, then add
+    /// back whichever of them any candidate carried. `f<T>(a: T, b: T)`
+    /// called as `f(1, null)` infers `number | null`, and arrays of
+    /// `string | number`, `null`, `undefined` and `{}` give
+    /// `{} | null | undefined`. Without a nullish candidate the ordinary
+    /// merge rules apply.
+    fn mergeNullableInferenceCandidates(self: *Checker, existing: TypeId, inferred: TypeId) CheckError!?TypeId {
+        if (!self.strict_flags.strict_null_checks) return null;
+        const e = try self.splitInferenceNullish(existing);
+        const i = try self.splitInferenceNullish(inferred);
+        if (!e.has_null and !e.has_undefined and !i.has_null and !i.has_undefined) return null;
+        const pool = &self.interner.pool;
+        const core: TypeId = if (e.core == types.Primitive.never)
+            i.core
+        else if (i.core == types.Primitive.never or e.core == i.core)
+            e.core
+        else blk: {
+            const arraylike = (e.core < pool.typeCount() and (pool.flagsOf(e.core).is_tuple or self.interner.objectNumberIndex(e.core) != types.Primitive.none)) or
+                (i.core < pool.typeCount() and (pool.flagsOf(i.core).is_tuple or self.interner.objectNumberIndex(i.core) != types.Primitive.none));
+            if (arraylike) break :blk e.core;
+            if ((self.engine.isAssignableTo(e.core, i.core) catch false) and
+                !(self.engine.isAssignableTo(i.core, e.core) catch false)) break :blk i.core;
+            break :blk e.core;
+        };
+        var parts: [3]TypeId = undefined;
+        var len: usize = 0;
+        if (core != types.Primitive.never) {
+            parts[len] = core;
+            len += 1;
+        }
+        if (e.has_null or i.has_null) {
+            parts[len] = types.Primitive.null_t;
+            len += 1;
+        }
+        if (e.has_undefined or i.has_undefined) {
+            parts[len] = types.Primitive.undefined_t;
+            len += 1;
+        }
+        if (len == 1) return parts[0];
+        return self.interner.internUnion(parts[0..len]) catch return error.OutOfMemory;
     }
 
     fn inferFromIntersectionSourceMembers(
@@ -319307,4 +319380,25 @@ test "checker: a type parameter relates to a union target through its constraint
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: inference keeps nullish candidates beside the common supertype" {
+    const s = try newSetup(
+        \\declare function f<T>(a: T, b: T): T;
+        \\const r1 = f(1, null);
+        \\const z1: { q: 1 } = r1;
+        \\const r2 = f(undefined, "a");
+        \\const z2: { q: 1 } = r2;
+        \\const r3 = f({ a: 1 }, null);
+        \\const ok: { a: number } | null = r3;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.type_not_assignable) + checkerCountCode(s, TsCodes.property_missing_required));
+    for (s.checker.diagnostics.items) |d| {
+        if (d.code != TsCodes.type_not_assignable) continue;
+        try T.expect(std.mem.indexOf(u8, d.message, "null") != null or std.mem.indexOf(u8, d.message, "undefined") != null);
+    }
 }
