@@ -53893,6 +53893,10 @@ pub const Checker = struct {
             try self.reportReadonlyMemberAssignment(target, m.name);
             return true;
         }
+        if (try self.namespaceImportMemberIsReadonly(m.object, m.name)) {
+            try self.reportReadonlyMemberAssignment(target, m.name);
+            return true;
+        }
         if (try self.memberAccessReceiverIsWritableModuleAlias(m.object)) return false;
         if (try self.importedDefaultMemberIsReadonly(m.object, m.name)) {
             try self.reportReadonlyMemberAssignment(target, m.name);
@@ -53925,6 +53929,29 @@ pub const Checker = struct {
         }
         try self.reportReadonlyMemberAssignment(target, m.name);
         return true;
+    }
+
+    /// tsc treats every export read through an `import * as ns` binding as
+    /// readonly (`isAssignmentToReadonlyEntity`'s NamespaceImport rule).
+    /// An alias copied into a variable (`const a3 = ns`) keeps the
+    /// exports' own flags, so only the import binding itself counts.
+    fn namespaceImportMemberIsReadonly(self: *Checker, object: NodeId, member_name: hir_mod.StringId) CheckError!bool {
+        if (object == hir_mod.none_node_id or self.hir.kindOf(object) != .identifier) return false;
+        const local_name = hir_mod.identifierOf(self.hir, object).name;
+        const spec = self.namespaceImportSpecifierForLocal(local_name, object) orelse return false;
+        if (self.valueNameShadowsImport(local_name, object)) return false;
+        // Only an export that exists is a readonly property; a missing one
+        // is TS2339 and an unresolved module is `any`.
+        if (self.external_resolver) |resolver| {
+            if (resolver.moduleExport(spec, self.importer_path, self.string_interner.get(member_name)) != null) return true;
+        }
+        const object_t = blk: {
+            const declared = self.hir.typeOf(object);
+            if (declared < self.interner.pool.typeCount() and self.interner.pool.flagsOf(declared).is_object_type) break :blk declared;
+            break :blk (try self.moduleNamespaceTypeForLocalImport(local_name, object)) orelse return false;
+        };
+        if (object_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(object_t).is_object_type) return false;
+        return self.interner.objectMemberInfo(object_t, member_name) != null;
     }
 
     fn importedRequireMemberIsReadonly(
@@ -54138,6 +54165,30 @@ pub const Checker = struct {
         const is_symbol = self.isWellKnownSymbolComputedKey(e.index);
         if (index_kind != .literal_string and index_kind != .literal_number and !is_symbol) return false;
         const name = (try self.classMemberNameFromPropertyKey(e.index, true)) orelse return false;
+        const module_member_readonly = !is_symbol and
+            (try self.namespaceImportMemberIsReadonly(e.object, name) or
+                try self.importedRequireMemberIsReadonly(e.object, name));
+        if (!module_member_readonly and !try self.elementAccessTargetIsReadonly(target, e, name)) return false;
+        const prop_str = self.string_interner.get(name);
+        const display_name = if (is_symbol)
+            try std.fmt.allocPrint(self.diag_arena.allocator(), "[{s}]", .{prop_str})
+        else
+            prop_str;
+        const msg = try std.fmt.allocPrint(
+            self.diag_arena.allocator(),
+            "Cannot assign to '{s}' because it is a read-only property.",
+            .{display_name},
+        );
+        try self.diagnostics.append(self.gpa, .{
+            .node = target,
+            .pos = self.hir.spanOf(e.index).start,
+            .code = TsCodes.readonly_property,
+            .message = msg,
+        });
+        return true;
+    }
+
+    fn elementAccessTargetIsReadonly(self: *Checker, target: NodeId, e: hir_mod.ElementPayload, name: hir_mod.StringId) CheckError!bool {
         var obj_t = self.hir.typeOf(e.object);
         if (obj_t == types.Primitive.none) return false;
         if (obj_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(obj_t).is_type_parameter) {
@@ -54158,26 +54209,7 @@ pub const Checker = struct {
         } else {
             return false;
         }
-        if (self.nodeIsThisReference(e.object) and self.enclosingConstructorDeclaresReadonlyMember(target, name)) {
-            return false;
-        }
-        const prop_str = self.string_interner.get(name);
-        const display_name = if (is_symbol)
-            try std.fmt.allocPrint(self.diag_arena.allocator(), "[{s}]", .{prop_str})
-        else
-            prop_str;
-        const msg = try std.fmt.allocPrint(
-            self.diag_arena.allocator(),
-            "Cannot assign to '{s}' because it is a read-only property.",
-            .{display_name},
-        );
-        try self.diagnostics.append(self.gpa, .{
-            .node = target,
-            .pos = self.hir.spanOf(e.index).start,
-            .code = TsCodes.readonly_property,
-            .message = msg,
-        });
-        return true;
+        return !(self.nodeIsThisReference(e.object) and self.enclosingConstructorDeclaresReadonlyMember(target, name));
     }
 
     /// Helper for the union/intersection-aware leg of
@@ -319170,4 +319202,26 @@ test "checker: intersection sources relate and infer through combined property t
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
     try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: namespace import exports are readonly and require-alias consts reject element writes" {
+    const s = try newSetup(
+        \\// @module: commonjs
+        \\// @filename: a.ts
+        \\export var x = 1;
+        \\export const k = 1;
+        \\// @filename: b.ts
+        \\import * as a1 from "./a";
+        \\import a2 = require("./a");
+        \\const a3 = a1;
+        \\a1.x = 1;
+        \\a1["x"] = 1;
+        \\a2.x = 1;
+        \\a3.x = 1;
+        \\a2["k"] = 1;
+        \\function f(a1: { x: number }) { a1.x = 1; }
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.readonly_property));
 }
