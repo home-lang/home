@@ -75827,7 +75827,14 @@ pub const Checker = struct {
             if (child_iface_name) |child_name| {
                 if (self.interfaceExtendsDependsOnAliasReferencingChild(ext_node, child_name)) continue;
             }
-            const parent_t = self.lowererLowerWithTypeParams(ext_node) catch continue;
+            const lowered_parent = self.lowererLowerWithTypeParams(ext_node) catch continue;
+            // A forward check can lower a not-yet-checked generic base to a
+            // deferred instantiation. Expand it so its members are inherited.
+            const parent_t = if (lowered_parent < self.interner.pool.typeCount() and
+                self.interner.pool.flagsOf(lowered_parent).is_instantiation)
+                try self.resolveGenericType(lowered_parent)
+            else
+                lowered_parent;
             if (ext_idx < extends_type_cache.len) extends_type_cache[ext_idx] = parent_t;
             const member_parent = if (self.compactReadonlyArrayElement(parent_t)) |element|
                 try self.readonlyArrayStructuralType(element)
@@ -318757,4 +318764,30 @@ test "checker: substitution graph uses concrete arguments instead of declaration
     defer phantom_map.deinit(T.allocator);
     try phantom_map.put(T.allocator, phantom_info.params[0], types.Primitive.number_t);
     try T.expect(!try phantom.checker.substitutionGraphUnchanged(phantom_info.body, &phantom_map));
+}
+
+test "checker: forward-checked interfaces inherit members of deferred generic bases" {
+    const s = try newSetup(
+        \\// @lib: dom,es2015
+        \\declare namespace __R {
+        \\    function createFactory<P extends DOMAttributes<T>, T extends Element>(type: string): void;
+        \\    interface SyntheticEvent<T> { currentTarget: EventTarget & T; nativeEvent: Event; }
+        \\    interface ClipboardEvent<T> extends SyntheticEvent<T> { clipboardData: DataTransfer; }
+        \\    interface DragEvent<T> extends MouseEvent<T> { dataTransfer: DataTransfer; }
+        \\    interface MouseEvent<T> extends SyntheticEvent<T> { button: number; }
+        \\    interface AnimationEvent extends SyntheticEvent<{}> { animationName: string; }
+        \\    interface EventHandler<E extends SyntheticEvent<any>> { (event: E): void; }
+        \\    type ClipboardEventHandler<T> = EventHandler<ClipboardEvent<T>>;
+        \\    type DragEventHandler<T> = EventHandler<DragEvent<T>>;
+        \\    type AnimationEventHandler = EventHandler<AnimationEvent>;
+        \\    interface DOMAttributes<T> {
+        \\        onCopy?: ClipboardEventHandler<T>;
+        \\        onDrag?: DragEventHandler<T>;
+        \\        onAnimationStart?: AnimationEventHandler;
+        \\    }
+        \\}
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_does_not_satisfy_constraint));
 }
