@@ -720,6 +720,30 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       }
     }
   }
+  function resolveMockCallerPath() {
+    const stack = String((new Error()).stack || '');
+    const lines = stack.split('\n');
+    for (let i = 1; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.includes('home:tool-') || ln.includes('mockModule')) continue;
+      const fileUrlMatch = ln.match(/file:\/\/(\/[^\s:?#)]+)/);
+      if (fileUrlMatch && fileUrlMatch[1]) {
+        try { return decodeURIComponent(fileUrlMatch[1]); } catch { return fileUrlMatch[1]; }
+      }
+      const absPathMatch = ln.match(/\(?(\/[^\s:)]+):\d+:\d+\)?/);
+      if (absPathMatch && absPathMatch[1] && !absPathMatch[1].startsWith('/<')) {
+        return absPathMatch[1];
+      }
+    }
+    return (typeof process !== 'undefined' && process && Array.isArray(process.argv) && process.argv[1]) || '';
+  }
+
+  wrappedMock.module = function mockModule(specifier, factory) {
+    if (typeof Home === 'undefined' || typeof Home.mockModule !== 'function') {
+      throw new Error('Home.mockModule is unavailable in this runtime');
+    }
+    return Home.mockModule(specifier, resolveMockCallerPath(), factory);
+  };
   wrappedMock.restore = function restore() {
     for (const m of createdMocks) {
       if (m && typeof m.mockRestore === 'function') m.mockRestore();
