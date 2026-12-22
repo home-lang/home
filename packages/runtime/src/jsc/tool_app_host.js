@@ -3397,7 +3397,9 @@
       ptr() { return 0; },
       suffix: process.platform === 'darwin' ? 'dylib' : 'so',
     };
-    builtins['bun:ffi'] = ffiStub;
+    if (!builtins['bun:ffi']) {
+      builtins['bun:ffi'] = ffiStub;
+    }
 
     if (builtins['node:http'] === undefined) {
       builtins['node:http'] = builtins.http = {
