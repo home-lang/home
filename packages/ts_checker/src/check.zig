@@ -319602,3 +319602,30 @@ test "checker: array map registers its own U when the element is a type paramete
     try T.expectEqual(@as(usize, 1), params.len);
     try T.expectEqual(result, params[0]);
 }
+
+test "checker: relating expanding generic references stops at deep nesting" {
+    // Each zip compares Option<[T, ...]> references whose tuple grows at
+    // every level. Without a recursion identity for the resolved surfaces
+    // the relation never reached tsc's isDeeplyNestedType cut-off (#1122).
+    const s = try newSetup(
+        \\interface Option<T> {
+        \\    zip1<O extends Array<Option<any>>>(...others: O): Option<[T, ...UnzipOptionArray1<O>]>;
+        \\    zip2<O extends Array<Option<any>>>(...others: O): Option<[T, ...UnzipOptionArray2<O>]>;
+        \\    zip3<O extends Array<Option<any>>>(...others: O): Option<[T, ...UnzipOptionArray3<O>]>;
+        \\}
+        \\type UnzipOption<T> = T extends Option<infer V> ? V : never;
+        \\type UnzipOptionArray1<T> = { [k in keyof T]: T[k] extends Option<any> ? UnzipOption<T[k]> : never };
+        \\type UnzipOptionArray2<T> = { [k in keyof T]: UnzipOption<T[k]> };
+        \\type UnzipOptionArray3<T> = { [k in keyof T]: T[k] extends Option<infer V> ? V : never };
+        \\declare const opt1: Option<number>;
+        \\declare const opt2: Option<string>;
+        \\declare const opt3: Option<boolean>;
+        \\const zipped1 = opt1.zip1(opt2, opt3);
+        \\const zipped2 = opt1.zip2(opt2, opt3);
+        \\const zipped3 = opt1.zip3(opt2, opt3);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
+}

@@ -486,6 +486,10 @@ pub const Engine = struct {
     relation_stack_depth_overflowed: bool = false,
     source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
     target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
+    /// Recursion identity of the generic reference a relation surface was
+    /// resolved from, so `isDeeplyNestedType` still sees `Option<...>`
+    /// after `resolveRelationSurface` replaced it with an object.
+    surface_origins: std.AutoHashMapUnmanaged(TypeId, u64) = .empty,
     identity_depth: u32 = 0,
     identity_source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
     identity_target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
@@ -683,6 +687,7 @@ pub const Engine = struct {
         self.identity_active.deinit(self.gpa);
         self.upper_object_targets.deinit(self.gpa);
         self.source_stack.deinit(self.gpa);
+        self.surface_origins.deinit(self.gpa);
         self.target_stack.deinit(self.gpa);
         self.identity_source_stack.deinit(self.gpa);
         self.identity_target_stack.deinit(self.gpa);
@@ -906,6 +911,8 @@ pub const Engine = struct {
         }
         const left = if (source < Primitive.first_dynamic) source else try self.resolveRelationSurface(source);
         const right = if (target < Primitive.first_dynamic) target else try self.resolveRelationSurface(target);
+        if (left != source) try self.recordSurfaceOrigin(source, left);
+        if (right != target) try self.recordSurfaceOrigin(target, right);
         if (left != source or right != target) {
             self.relate_depth += 1;
             defer self.relate_depth -= 1;
@@ -1247,12 +1254,29 @@ pub const Engine = struct {
 
     const RecursionIdentity = u64;
 
+    fn recordSurfaceOrigin(self: *Engine, reference: TypeId, surface: TypeId) !void {
+        if (reference >= self.pool().typeCount() or surface < Primitive.first_dynamic) return;
+        const flags = self.pool().flagsOf(reference);
+        if (!flags.is_instantiation or flags.is_union or flags.is_intersection) return;
+        const identity = self.recursionIdentity(reference) orelse return;
+        try self.surface_origins.put(self.gpa, surface, identity);
+    }
+
     fn recursionIdentity(self: *Engine, t: TypeId) ?RecursionIdentity {
         if (t < Primitive.first_dynamic or t >= self.pool().typeCount()) return null;
+        if (self.surface_origins.get(t)) |identity| return identity;
         if (self.generic_instance_origins) |origins| {
             if (origins.get(t)) |origin| return (@as(u64, origin) << 1) | 1;
         }
         const flags = self.pool().flagsOf(t);
+        // An unresolved reference such as `Option<[T, ...U]>` recurses
+        // through its generic definition, exactly like a resolved instance
+        // recorded in `generic_instance_origins`.
+        if (flags.is_instantiation and !flags.is_union and !flags.is_intersection) {
+            const payload = self.pool().payloadOf(t);
+            if (payload < self.pool().instantiation_payloads.items.len)
+                return (@as(u64, self.pool().instantiation_payloads.items[payload].origin) << 1) | 1;
+        }
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
                 if (self.recursionIdentity(member)) |identity| return identity;
