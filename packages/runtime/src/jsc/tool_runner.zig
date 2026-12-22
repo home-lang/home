@@ -1048,11 +1048,13 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, command, "test")) {
+    if (std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) {
         const cwd = try std.process.currentPathAlloc(g_io, allocator);
         defer allocator.free(cwd);
         var test_files: std.ArrayListUnmanaged([]const u8) = .empty;
         defer test_files.deinit(allocator);
+        var preloads: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer preloads.deinit(allocator);
         var bail = false;
         var only_failures = false;
         var run_todo = false;
@@ -1095,6 +1097,14 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 reporter_outfile = iterator.next();
             } else if (std.mem.startsWith(u8, arg, "--reporter-outfile=")) {
                 reporter_outfile = arg["--reporter-outfile=".len..];
+            } else if (std.mem.eql(u8, arg, "--preload") or std.mem.eql(u8, arg, "-r")) {
+                if (iterator.next()) |v| try preloads.append(allocator, v);
+            } else if (std.mem.startsWith(u8, arg, "--preload=")) {
+                const v = arg["--preload=".len..];
+                if (v.len > 0) try preloads.append(allocator, v);
+            } else if (std.mem.startsWith(u8, arg, "-r=")) {
+                const v = arg["-r=".len..];
+                if (v.len > 0) try preloads.append(allocator, v);
             } else if (std.mem.eql(u8, arg, "--outcome-file")) {
                 outcome_file = iterator.next();
             } else if (std.mem.startsWith(u8, arg, "--outcome-file=")) {
@@ -1104,6 +1114,11 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             } else {
                 try test_files.append(allocator, arg);
             }
+        }
+        // When flags such as `--preload` are given with no explicit path, match
+        // `bun test` by discovering test files under the current directory.
+        if (test_files.items.len == 0) {
+            try test_files.append(allocator, ".");
         }
         // Recursive native test file discovery when a directory target is passed (#703, #202)
         var discovered: std.ArrayListUnmanaged([]u8) = .empty;
@@ -1128,8 +1143,16 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                         std.mem.endsWith(u8, base, ".test.jsx") or
                         std.mem.endsWith(u8, base, ".test.mts") or
                         std.mem.endsWith(u8, base, ".test.mjs") or
+                        std.mem.endsWith(u8, base, ".test.cts") or
+                        std.mem.endsWith(u8, base, ".test.cjs") or
                         std.mem.endsWith(u8, base, ".spec.ts") or
-                        std.mem.endsWith(u8, base, ".spec.js");
+                        std.mem.endsWith(u8, base, ".spec.tsx") or
+                        std.mem.endsWith(u8, base, ".spec.js") or
+                        std.mem.endsWith(u8, base, ".spec.jsx") or
+                        std.mem.endsWith(u8, base, ".spec.mts") or
+                        std.mem.endsWith(u8, base, ".spec.mjs") or
+                        std.mem.endsWith(u8, base, ".spec.cts") or
+                        std.mem.endsWith(u8, base, ".spec.cjs");
                     if (is_test) {
                         const full = try std.fs.path.join(allocator, &.{ resolved, entry.path });
                         try discovered.append(allocator, full);
@@ -1195,6 +1218,36 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             }
             try opts_buf.append(allocator, '"');
         }
+        if (preloads.items.len > 0) {
+            try opts_buf.appendSlice(allocator, ",preloads:[");
+            for (preloads.items, 0..) |pre, idx| {
+                if (idx > 0) try opts_buf.append(allocator, ',');
+                var owned_pre: ?[]u8 = null;
+                defer if (owned_pre) |p| allocator.free(p);
+                const resolved_pre: []const u8 = if (std.mem.startsWith(u8, pre, ".") or std.mem.startsWith(u8, pre, "/")) blk: {
+                    const rp = try std.fs.path.resolve(allocator, &.{ cwd, pre });
+                    owned_pre = rp;
+                    break :blk rp;
+                } else blk: {
+                    // Check if a relative file exists in cwd; otherwise pass specifier through for node_modules resolution.
+                    const candidate = try std.fs.path.resolve(allocator, &.{ cwd, pre });
+                    if (std.Io.Dir.cwd().access(g_io, candidate, .{})) |_| {
+                        owned_pre = candidate;
+                        break :blk candidate;
+                    } else |_| {
+                        allocator.free(candidate);
+                        break :blk pre;
+                    }
+                };
+                try opts_buf.append(allocator, '"');
+                for (resolved_pre) |ch| {
+                    if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
+                    try opts_buf.append(allocator, ch);
+                }
+                try opts_buf.append(allocator, '"');
+            }
+            try opts_buf.append(allocator, ']');
+        }
         try opts_buf.appendSlice(allocator, "};\n");
 
         const test_driver_body =
@@ -1203,10 +1256,15 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\  let failure = undefined;
             \\  let hasFailure = false;
             \\  const opts = globalThis.__home_tool_test_options || {};
+            \\  const preloadList = Array.isArray(opts.preloads) ? opts.preloads : [];
+            \\  const preloadChecks = preloadList.map(p => Home.startModule(p));
             \\  const check = Home.startModule(process.argv[1]);
             \\  const runTests = globalThis.__home_tool_run_bun_tests;
             \\  delete globalThis.__home_tool_run_bun_tests;
             \\  Promise.resolve().then(() => {
+            \\    for (let i = 0; i < preloadChecks.length; i++) {
+            \\      if (typeof preloadChecks[i] === 'function') preloadChecks[i]();
+            \\    }
             \\    if (typeof check === 'function') check();
             \\  }).then(() => runTests(opts)).then(stats => {
             \\    settled = true;
