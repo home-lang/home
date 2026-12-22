@@ -5173,6 +5173,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
     actual_count += try appendTsconfigPathsValidationDiagnostics(gpa, virtual_files.items, &actual_lines);
     actual_count += try appendJsonModuleValidationDiagnostics(gpa, virtual_files.items, &actual_lines);
     actual_count += try appendOutDirRootDirDiagnostics(gpa, virtual_files.items, &resolver, tsconfig_options, &actual_lines);
+    actual_count += try appendRootJavaScriptWithoutAllowJsDiagnostics(gpa, directive_source, virtual_files.items, &actual_lines);
     if (exact_mode) {
         std.mem.sort(ActualDiagnosticLine, actual_lines.items, {}, ActualDiagnosticLine.lessThan);
     }
@@ -6701,6 +6702,76 @@ fn appendOneTsconfigPathsValidationDiagnostics(
         i = jsonValueEnd(src, i) orelse (i + 1);
     }
     return count;
+}
+
+/// TS6504 for root JavaScript files when `allowJs` is off. Without a
+/// tsconfig, tsgo's compiler runner passes every non-JSON unit as a root,
+/// or only the last unit when `noImplicitReferences` is set or the last unit
+/// uses `require(` or a `reference path`. A JavaScript root is then left out
+/// of the program with this file-less diagnostic.
+fn appendRootJavaScriptWithoutAllowJsDiagnostics(
+    gpa: std.mem.Allocator,
+    directive_source: []const u8,
+    virtual_files: []const VirtualFile,
+    actual_lines: *std.ArrayListUnmanaged(ActualDiagnosticLine),
+) !u32 {
+    if (virtual_files.len == 0) return 0;
+    for (virtual_files) |file| {
+        const base = std.fs.path.basename(file.path);
+        if (std.ascii.eqlIgnoreCase(base, "tsconfig.json") or std.ascii.eqlIgnoreCase(base, "jsconfig.json")) return 0;
+    }
+    const allow_js = directiveBool(directive_source, "allowJs") orelse
+        (directiveBool(directive_source, "checkJs") orelse false);
+    if (allow_js) return 0;
+
+    const last = virtual_files[virtual_files.len - 1];
+    const only_last = (directiveBool(directive_source, "noImplicitReferences") orelse false) or
+        std.mem.indexOf(u8, last.source, "require(") != null or
+        sourceHasReferencePath(last.source);
+    const roots = if (only_last) virtual_files[virtual_files.len - 1 ..] else virtual_files;
+
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer paths.deinit(gpa);
+    for (roots) |file| {
+        if (!isJavaScriptRootPath(file.path)) continue;
+        try paths.append(gpa, file.path);
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    for (paths.items) |path| {
+        const text = try std.fmt.allocPrint(gpa, "error TS6504: File '{s}' is a JavaScript file. Did you mean to enable the 'allowJs' option?", .{path});
+        try actual_lines.append(gpa, .{
+            .file = "",
+            .line = 0,
+            .col = 0,
+            .code = 6504,
+            .order = actual_lines.items.len,
+            .text = text,
+        });
+    }
+    return @intCast(paths.items.len);
+}
+
+fn isJavaScriptRootPath(path: []const u8) bool {
+    inline for (.{ ".js", ".jsx", ".mjs", ".cjs" }) |ext| {
+        if (std.ascii.endsWithIgnoreCase(path, ext)) return true;
+    }
+    return false;
+}
+
+/// The `reference\spath` test tsgo's compiler runner applies to the last unit.
+fn sourceHasReferencePath(source: []const u8) bool {
+    var index: usize = 0;
+    while (std.mem.indexOfPos(u8, source, index, "reference")) |at| {
+        const after = at + "reference".len;
+        if (after + 5 <= source.len and std.ascii.isWhitespace(source[after]) and
+            std.mem.eql(u8, source[after + 1 .. after + 5], "path")) return true;
+        index = after;
+    }
+    return false;
 }
 
 fn appendJsonModuleValidationDiagnostics(
