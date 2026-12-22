@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("ast");
+const contract_verifier = @import("contract_verifier.zig");
 
 /// Categories of unproved assumptions and trust boundaries recorded in a
 /// `*.verdict.axioms` manifest (RFC 0002 Phase 1).
@@ -46,6 +47,9 @@ pub const AxiomSummary = struct {
 /// Collected axiom audit ledger for a parsed Home source file.
 pub const AxiomReport = struct {
     source_path: []const u8,
+    tier: []const u8 = "tier1-dynamic-contracts",
+    discharged_obligations: usize = 0,
+    partial_filter: ?[]const u8 = null,
     entries: std.ArrayList(AxiomEntry),
 
     pub fn deinit(self: *AxiomReport, allocator: std.mem.Allocator) void {
@@ -74,26 +78,60 @@ pub const AxiomReport = struct {
         errdefer buf.deinit(allocator);
 
         const s = self.summary();
-        const header = try std.fmt.allocPrint(
-            allocator,
-            "# Home Verification Axiom Ledger (Phase 1 - RFC 0002)\n" ++
-                "source: {s}\n" ++
-                "tier: tier1-dynamic-contracts\n" ++
-                "total_axioms: {d}\n" ++
-                "summary: unsafe_fn={d} extern_fn={d} unsafe_block={d} inline_asm={d} unproved_requires={d} unproved_ensures={d}\n",
-            .{
-                self.source_path,
-                s.total,
-                s.unsafe_fn,
-                s.extern_fn,
-                s.unsafe_block,
-                s.inline_asm,
-                s.unproved_requires,
-                s.unproved_ensures,
-            },
-        );
+        const header = if (self.discharged_obligations > 0 or !std.mem.eql(u8, self.tier, "tier1-dynamic-contracts"))
+            try std.fmt.allocPrint(
+                allocator,
+                "# Home Verification Axiom Ledger (Phase 2 - RFC 0002)\n" ++
+                    "source: {s}\n" ++
+                    "tier: {s}\n" ++
+                    "discharged_obligations: {d}\n" ++
+                    "total_axioms: {d}\n" ++
+                    "summary: unsafe_fn={d} extern_fn={d} unsafe_block={d} inline_asm={d} unproved_requires={d} unproved_ensures={d}\n",
+                .{
+                    self.source_path,
+                    self.tier,
+                    self.discharged_obligations,
+                    s.total,
+                    s.unsafe_fn,
+                    s.extern_fn,
+                    s.unsafe_block,
+                    s.inline_asm,
+                    s.unproved_requires,
+                    s.unproved_ensures,
+                },
+            )
+        else
+            try std.fmt.allocPrint(
+                allocator,
+                "# Home Verification Axiom Ledger (Phase 1 - RFC 0002)\n" ++
+                    "source: {s}\n" ++
+                    "tier: {s}\n" ++
+                    "total_axioms: {d}\n" ++
+                    "summary: unsafe_fn={d} extern_fn={d} unsafe_block={d} inline_asm={d} unproved_requires={d} unproved_ensures={d}\n",
+                .{
+                    self.source_path,
+                    self.tier,
+                    s.total,
+                    s.unsafe_fn,
+                    s.extern_fn,
+                    s.unsafe_block,
+                    s.inline_asm,
+                    s.unproved_requires,
+                    s.unproved_ensures,
+                },
+            );
         defer allocator.free(header);
         try buf.appendSlice(allocator, header);
+
+        if (self.partial_filter) |prefix| {
+            const p = try std.fmt.allocPrint(
+                allocator,
+                "verdict: partial (non-verdict; --only={s} filter active)\n",
+                .{prefix},
+            );
+            defer allocator.free(p);
+            try buf.appendSlice(allocator, p);
+        }
 
         if (self.entries.items.len == 0) {
             try buf.appendSlice(allocator, "\n(no axioms recorded)\n");
@@ -143,20 +181,38 @@ pub fn defaultOutputPath(allocator: std.mem.Allocator, base_path: []const u8) ![
 }
 
 /// Walk a parsed Home program and collect every `unsafe`, `extern`, inline-asm,
-/// and unproved contract clause into an `AxiomReport`.
+/// and unproved contract clause into an `AxiomReport` (Tier 1 — all contracts unproved).
 pub fn collectProgramAxioms(
     allocator: std.mem.Allocator,
     source_path: []const u8,
     program: *const ast.Program,
 ) !AxiomReport {
+    return collectProgramAxiomsWithVerification(allocator, source_path, program, null);
+}
+
+/// Walk a parsed Home program and collect trust assumptions, optionally
+/// accounting for static verification results (Tier 2 — RFC 0002 Phase 2).
+/// Statically discharged `ensures` clauses are counted under `discharged_obligations`
+/// instead of `unproved_ensures`, while `unsafe`/`extern`/inline-asm and all
+/// open obligations or unverified entry preconditions remain loudly recorded.
+pub fn collectProgramAxiomsWithVerification(
+    allocator: std.mem.Allocator,
+    source_path: []const u8,
+    program: *const ast.Program,
+    verification: ?*const contract_verifier.VerificationReport,
+) !AxiomReport {
     var report = AxiomReport{
         .source_path = source_path,
+        .tier = if (verification != null) "tier2-static-verification" else "tier1-dynamic-contracts",
+        .discharged_obligations = if (verification) |v| v.summary().discharged else 0,
+        .partial_filter = if (verification) |v| v.only_prefix else null,
         .entries = std.ArrayList(AxiomEntry).empty,
     };
     errdefer report.deinit(allocator);
 
+    const checks: ?*const contract_verifier.VerifiedChecks = if (verification) |v| &v.checks else null;
     for (program.statements) |stmt| {
-        try collectStmt(allocator, &report, stmt, "<top-level>");
+        try collectStmt(allocator, &report, stmt, "<top-level>", checks);
     }
 
     return report;
@@ -166,6 +222,7 @@ fn collectFnDecl(
     allocator: std.mem.Allocator,
     report: *AxiomReport,
     fn_decl: *const ast.FnDecl,
+    checks: ?*const contract_verifier.VerifiedChecks,
 ) std.mem.Allocator.Error!void {
     if (fn_decl.is_extern) {
         try report.entries.append(allocator, .{
@@ -183,29 +240,52 @@ fn collectFnDecl(
             .loc = fn_decl.node.loc,
         });
     }
+    // Check whether an internal function's preconditions were discharged at
+    // every checked call site with zero open caller obligations.
+    const internal_requires_discharged = blk: {
+        const c = checks orelse break :blk false;
+        if (fn_decl.is_public or fn_decl.is_exported or fn_decl.is_extern or std.mem.eql(u8, fn_decl.name, "main")) {
+            break :blk false;
+        }
+        if (report.partial_filter != null) break :blk false;
+        const discharged_calls = c.checked_call_requires_discharged.get(fn_decl.name) orelse 0;
+        const open_calls = c.checked_call_requires_open.get(fn_decl.name) orelse 0;
+        break :blk discharged_calls > 0 and open_calls == 0;
+    };
     for (fn_decl.requires_clauses) |clause| {
-        const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
-        try report.entries.append(allocator, .{
-            .kind = .unproved_requires,
-            .symbol = fn_decl.name,
-            .detail = "requires clause (runtime-checked; not statically discharged)",
-            .message = clause.message,
-            .loc = loc,
-        });
-        try collectExpr(allocator, report, clause.condition, fn_decl.name);
+        if (!internal_requires_discharged) {
+            const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+            try report.entries.append(allocator, .{
+                .kind = .unproved_requires,
+                .symbol = fn_decl.name,
+                .detail = if (checks != null)
+                    "requires clause (caller/entry assumption; not discharged at all boundaries)"
+                else
+                    "requires clause (runtime-checked; not statically discharged)",
+                .message = clause.message,
+                .loc = loc,
+            });
+        }
+        try collectExpr(allocator, report, clause.condition, fn_decl.name, checks);
     }
     for (fn_decl.ensures_clauses) |clause| {
-        const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
-        try report.entries.append(allocator, .{
-            .kind = .unproved_ensures,
-            .symbol = fn_decl.name,
-            .detail = "ensures clause (runtime-checked; not statically discharged)",
-            .message = clause.message,
-            .loc = loc,
-        });
-        try collectExpr(allocator, report, clause.condition, fn_decl.name);
+        const ensures_proved = if (checks) |c| c.isEnsuresDischarged(clause.condition) else false;
+        if (!ensures_proved) {
+            const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+            try report.entries.append(allocator, .{
+                .kind = .unproved_ensures,
+                .symbol = fn_decl.name,
+                .detail = if (checks != null)
+                    "ensures clause (open obligation; not statically discharged)"
+                else
+                    "ensures clause (runtime-checked; not statically discharged)",
+                .message = clause.message,
+                .loc = loc,
+            });
+        }
+        try collectExpr(allocator, report, clause.condition, fn_decl.name, checks);
     }
-    try collectBlock(allocator, report, fn_decl.body, fn_decl.name);
+    try collectBlock(allocator, report, fn_decl.body, fn_decl.name, checks);
 }
 
 fn collectBlock(
@@ -213,6 +293,7 @@ fn collectBlock(
     report: *AxiomReport,
     block: *const ast.BlockStmt,
     enclosing_symbol: []const u8,
+    checks: ?*const contract_verifier.VerifiedChecks,
 ) std.mem.Allocator.Error!void {
     if (block.is_unsafe) {
         try report.entries.append(allocator, .{
@@ -223,7 +304,7 @@ fn collectBlock(
         });
     }
     for (block.statements) |stmt| {
-        try collectStmt(allocator, report, stmt, enclosing_symbol);
+        try collectStmt(allocator, report, stmt, enclosing_symbol, checks);
     }
 }
 
@@ -232,77 +313,78 @@ fn collectStmt(
     report: *AxiomReport,
     stmt: ast.Stmt,
     enclosing_symbol: []const u8,
+    checks: ?*const contract_verifier.VerifiedChecks,
 ) std.mem.Allocator.Error!void {
     switch (stmt) {
-        .FnDecl => |fn_decl| try collectFnDecl(allocator, report, fn_decl),
+        .FnDecl => |fn_decl| try collectFnDecl(allocator, report, fn_decl, checks),
         .StructDecl => |decl| {
-            for (decl.methods) |method| try collectFnDecl(allocator, report, method);
+            for (decl.methods) |method| try collectFnDecl(allocator, report, method, checks);
         },
         .EnumDecl => |decl| {
-            for (decl.methods) |method| try collectFnDecl(allocator, report, method);
+            for (decl.methods) |method| try collectFnDecl(allocator, report, method, checks);
         },
         .ImplDecl => |decl| {
-            for (decl.methods) |method| try collectFnDecl(allocator, report, method);
+            for (decl.methods) |method| try collectFnDecl(allocator, report, method, checks);
         },
         .ExtendDecl => |decl| {
-            for (decl.methods) |method| try collectFnDecl(allocator, report, method);
+            for (decl.methods) |method| try collectFnDecl(allocator, report, method, checks);
         },
-        .ItTestDecl => |decl| try collectBlock(allocator, report, decl.body, decl.description),
-        .BlockStmt => |block| try collectBlock(allocator, report, block, enclosing_symbol),
+        .ItTestDecl => |decl| try collectBlock(allocator, report, decl.body, decl.description, checks),
+        .BlockStmt => |block| try collectBlock(allocator, report, block, enclosing_symbol, checks),
         .LetDecl => |decl| {
-            if (decl.value) |val| try collectExpr(allocator, report, val, enclosing_symbol);
+            if (decl.value) |val| try collectExpr(allocator, report, val, enclosing_symbol, checks);
         },
-        .TupleDestructureDecl => |decl| try collectExpr(allocator, report, decl.value, enclosing_symbol),
+        .TupleDestructureDecl => |decl| try collectExpr(allocator, report, decl.value, enclosing_symbol, checks),
         .ReturnStmt => |ret| {
-            if (ret.value) |val| try collectExpr(allocator, report, val, enclosing_symbol);
+            if (ret.value) |val| try collectExpr(allocator, report, val, enclosing_symbol, checks);
         },
-        .ExprStmt => |expr| try collectExpr(allocator, report, expr, enclosing_symbol),
+        .ExprStmt => |expr| try collectExpr(allocator, report, expr, enclosing_symbol, checks),
         .AssertStmt => |a| {
-            try collectExpr(allocator, report, a.condition, enclosing_symbol);
-            if (a.message) |m| try collectExpr(allocator, report, m, enclosing_symbol);
+            try collectExpr(allocator, report, a.condition, enclosing_symbol, checks);
+            if (a.message) |m| try collectExpr(allocator, report, m, enclosing_symbol, checks);
         },
-        .DeferStmt => |d| try collectExpr(allocator, report, d.body, enclosing_symbol),
+        .DeferStmt => |d| try collectExpr(allocator, report, d.body, enclosing_symbol, checks),
         .IfStmt => |if_stmt| {
-            try collectExpr(allocator, report, if_stmt.condition, enclosing_symbol);
-            try collectBlock(allocator, report, if_stmt.then_block, enclosing_symbol);
-            if (if_stmt.else_block) |eb| try collectBlock(allocator, report, eb, enclosing_symbol);
+            try collectExpr(allocator, report, if_stmt.condition, enclosing_symbol, checks);
+            try collectBlock(allocator, report, if_stmt.then_block, enclosing_symbol, checks);
+            if (if_stmt.else_block) |eb| try collectBlock(allocator, report, eb, enclosing_symbol, checks);
         },
         .IfLetStmt => |if_let| {
-            try collectExpr(allocator, report, if_let.value, enclosing_symbol);
-            try collectBlock(allocator, report, if_let.then_block, enclosing_symbol);
-            if (if_let.else_block) |eb| try collectBlock(allocator, report, eb, enclosing_symbol);
+            try collectExpr(allocator, report, if_let.value, enclosing_symbol, checks);
+            try collectBlock(allocator, report, if_let.then_block, enclosing_symbol, checks);
+            if (if_let.else_block) |eb| try collectBlock(allocator, report, eb, enclosing_symbol, checks);
         },
         .WhileStmt => |w| {
-            try collectExpr(allocator, report, w.condition, enclosing_symbol);
-            if (w.continue_expr) |ce| try collectExpr(allocator, report, ce, enclosing_symbol);
-            try collectBlock(allocator, report, w.body, enclosing_symbol);
+            try collectExpr(allocator, report, w.condition, enclosing_symbol, checks);
+            if (w.continue_expr) |ce| try collectExpr(allocator, report, ce, enclosing_symbol, checks);
+            try collectBlock(allocator, report, w.body, enclosing_symbol, checks);
         },
         .DoWhileStmt => |dw| {
-            try collectBlock(allocator, report, dw.body, enclosing_symbol);
-            try collectExpr(allocator, report, dw.condition, enclosing_symbol);
+            try collectBlock(allocator, report, dw.body, enclosing_symbol, checks);
+            try collectExpr(allocator, report, dw.condition, enclosing_symbol, checks);
         },
         .ForStmt => |f| {
-            try collectExpr(allocator, report, f.iterable, enclosing_symbol);
-            try collectBlock(allocator, report, f.body, enclosing_symbol);
+            try collectExpr(allocator, report, f.iterable, enclosing_symbol, checks);
+            try collectBlock(allocator, report, f.body, enclosing_symbol, checks);
         },
         .SwitchStmt => |sw| {
-            try collectExpr(allocator, report, sw.value, enclosing_symbol);
+            try collectExpr(allocator, report, sw.value, enclosing_symbol, checks);
             for (sw.cases) |case| {
-                for (case.patterns) |pat| try collectExpr(allocator, report, pat, enclosing_symbol);
-                for (case.body) |bs| try collectStmt(allocator, report, bs, enclosing_symbol);
+                for (case.patterns) |pat| try collectExpr(allocator, report, pat, enclosing_symbol, checks);
+                for (case.body) |bs| try collectStmt(allocator, report, bs, enclosing_symbol, checks);
             }
         },
         .MatchStmt => |m| {
-            try collectExpr(allocator, report, m.value, enclosing_symbol);
+            try collectExpr(allocator, report, m.value, enclosing_symbol, checks);
             for (m.arms) |arm| {
-                if (arm.guard) |g| try collectExpr(allocator, report, g, enclosing_symbol);
-                try collectExpr(allocator, report, arm.body, enclosing_symbol);
+                if (arm.guard) |g| try collectExpr(allocator, report, g, enclosing_symbol, checks);
+                try collectExpr(allocator, report, arm.body, enclosing_symbol, checks);
             }
         },
         .TryStmt => |t| {
-            try collectBlock(allocator, report, t.try_block, enclosing_symbol);
-            for (t.catch_clauses) |cc| try collectBlock(allocator, report, cc.body, enclosing_symbol);
-            if (t.finally_block) |fb| try collectBlock(allocator, report, fb, enclosing_symbol);
+            try collectBlock(allocator, report, t.try_block, enclosing_symbol, checks);
+            for (t.catch_clauses) |cc| try collectBlock(allocator, report, cc.body, enclosing_symbol, checks);
+            if (t.finally_block) |fb| try collectBlock(allocator, report, fb, enclosing_symbol, checks);
         },
         else => {},
     }
@@ -313,6 +395,7 @@ fn collectExpr(
     report: *AxiomReport,
     expr: *const ast.Expr,
     enclosing_symbol: []const u8,
+    checks: ?*const contract_verifier.VerifiedChecks,
 ) std.mem.Allocator.Error!void {
     switch (expr.*) {
         .InlineAsm => |asm_node| {
@@ -333,99 +416,99 @@ fn collectExpr(
                 });
             }
             for (block.statements) |stmt| {
-                try collectStmt(allocator, report, stmt, enclosing_symbol);
+                try collectStmt(allocator, report, stmt, enclosing_symbol, checks);
             }
         },
         .BinaryExpr => |b| {
-            try collectExpr(allocator, report, b.left, enclosing_symbol);
-            try collectExpr(allocator, report, b.right, enclosing_symbol);
+            try collectExpr(allocator, report, b.left, enclosing_symbol, checks);
+            try collectExpr(allocator, report, b.right, enclosing_symbol, checks);
         },
-        .UnaryExpr => |u| try collectExpr(allocator, report, u.operand, enclosing_symbol),
+        .UnaryExpr => |u| try collectExpr(allocator, report, u.operand, enclosing_symbol, checks),
         .AssignmentExpr => |a| {
-            try collectExpr(allocator, report, a.target, enclosing_symbol);
-            try collectExpr(allocator, report, a.value, enclosing_symbol);
+            try collectExpr(allocator, report, a.target, enclosing_symbol, checks);
+            try collectExpr(allocator, report, a.value, enclosing_symbol, checks);
         },
         .CallExpr => |c| {
-            try collectExpr(allocator, report, c.callee, enclosing_symbol);
-            for (c.args) |arg| try collectExpr(allocator, report, arg, enclosing_symbol);
-            for (c.named_args) |na| try collectExpr(allocator, report, na.value, enclosing_symbol);
+            try collectExpr(allocator, report, c.callee, enclosing_symbol, checks);
+            for (c.args) |arg| try collectExpr(allocator, report, arg, enclosing_symbol, checks);
+            for (c.named_args) |na| try collectExpr(allocator, report, na.value, enclosing_symbol, checks);
         },
         .StaticCallExpr => |sc| {
-            for (sc.args) |arg| try collectExpr(allocator, report, arg, enclosing_symbol);
-            for (sc.named_args) |na| try collectExpr(allocator, report, na.value, enclosing_symbol);
+            for (sc.args) |arg| try collectExpr(allocator, report, arg, enclosing_symbol, checks);
+            for (sc.named_args) |na| try collectExpr(allocator, report, na.value, enclosing_symbol, checks);
         },
         .IndexExpr => |idx| {
-            try collectExpr(allocator, report, idx.array, enclosing_symbol);
-            try collectExpr(allocator, report, idx.index, enclosing_symbol);
+            try collectExpr(allocator, report, idx.array, enclosing_symbol, checks);
+            try collectExpr(allocator, report, idx.index, enclosing_symbol, checks);
         },
-        .MemberExpr => |m| try collectExpr(allocator, report, m.object, enclosing_symbol),
+        .MemberExpr => |m| try collectExpr(allocator, report, m.object, enclosing_symbol, checks),
         .SliceExpr => |s| {
-            try collectExpr(allocator, report, s.array, enclosing_symbol);
-            if (s.start) |st| try collectExpr(allocator, report, st, enclosing_symbol);
-            if (s.end) |en| try collectExpr(allocator, report, en, enclosing_symbol);
+            try collectExpr(allocator, report, s.array, enclosing_symbol, checks);
+            if (s.start) |st| try collectExpr(allocator, report, st, enclosing_symbol, checks);
+            if (s.end) |en| try collectExpr(allocator, report, en, enclosing_symbol, checks);
         },
         .TernaryExpr => |t| {
-            try collectExpr(allocator, report, t.condition, enclosing_symbol);
-            try collectExpr(allocator, report, t.true_val, enclosing_symbol);
-            try collectExpr(allocator, report, t.false_val, enclosing_symbol);
+            try collectExpr(allocator, report, t.condition, enclosing_symbol, checks);
+            try collectExpr(allocator, report, t.true_val, enclosing_symbol, checks);
+            try collectExpr(allocator, report, t.false_val, enclosing_symbol, checks);
         },
         .PipeExpr => |p| {
-            try collectExpr(allocator, report, p.left, enclosing_symbol);
-            try collectExpr(allocator, report, p.right, enclosing_symbol);
+            try collectExpr(allocator, report, p.left, enclosing_symbol, checks);
+            try collectExpr(allocator, report, p.right, enclosing_symbol, checks);
         },
         .NullCoalesceExpr => |nc| {
-            try collectExpr(allocator, report, nc.left, enclosing_symbol);
-            try collectExpr(allocator, report, nc.right, enclosing_symbol);
+            try collectExpr(allocator, report, nc.left, enclosing_symbol, checks);
+            try collectExpr(allocator, report, nc.right, enclosing_symbol, checks);
         },
-        .SafeNavExpr => |sn| try collectExpr(allocator, report, sn.object, enclosing_symbol),
+        .SafeNavExpr => |sn| try collectExpr(allocator, report, sn.object, enclosing_symbol, checks),
         .ElvisExpr => |e| {
-            try collectExpr(allocator, report, e.left, enclosing_symbol);
-            try collectExpr(allocator, report, e.right, enclosing_symbol);
+            try collectExpr(allocator, report, e.left, enclosing_symbol, checks);
+            try collectExpr(allocator, report, e.right, enclosing_symbol, checks);
         },
         .SafeIndexExpr => |si| {
-            try collectExpr(allocator, report, si.object, enclosing_symbol);
-            try collectExpr(allocator, report, si.index, enclosing_symbol);
+            try collectExpr(allocator, report, si.object, enclosing_symbol, checks);
+            try collectExpr(allocator, report, si.index, enclosing_symbol, checks);
         },
         .IfExpr => |ie| {
-            try collectExpr(allocator, report, ie.condition, enclosing_symbol);
-            try collectExpr(allocator, report, ie.then_branch, enclosing_symbol);
-            try collectExpr(allocator, report, ie.else_branch, enclosing_symbol);
+            try collectExpr(allocator, report, ie.condition, enclosing_symbol, checks);
+            try collectExpr(allocator, report, ie.then_branch, enclosing_symbol, checks);
+            try collectExpr(allocator, report, ie.else_branch, enclosing_symbol, checks);
         },
-        .IsExpr => |is_e| try collectExpr(allocator, report, is_e.value, enclosing_symbol),
-        .TypeCastExpr => |tc| try collectExpr(allocator, report, tc.value, enclosing_symbol),
+        .IsExpr => |is_e| try collectExpr(allocator, report, is_e.value, enclosing_symbol, checks),
+        .TypeCastExpr => |tc| try collectExpr(allocator, report, tc.value, enclosing_symbol, checks),
         .RangeExpr => |r| {
-            try collectExpr(allocator, report, r.start, enclosing_symbol);
-            try collectExpr(allocator, report, r.end, enclosing_symbol);
+            try collectExpr(allocator, report, r.start, enclosing_symbol, checks);
+            try collectExpr(allocator, report, r.end, enclosing_symbol, checks);
         },
         .ArrayLiteral => |arr| {
-            for (arr.elements) |el| try collectExpr(allocator, report, el, enclosing_symbol);
+            for (arr.elements) |el| try collectExpr(allocator, report, el, enclosing_symbol, checks);
         },
         .TupleExpr => |tup| {
-            for (tup.elements) |el| try collectExpr(allocator, report, el, enclosing_symbol);
+            for (tup.elements) |el| try collectExpr(allocator, report, el, enclosing_symbol, checks);
         },
         .StructLiteral => |sl| {
-            for (sl.fields) |field| try collectExpr(allocator, report, field.value, enclosing_symbol);
+            for (sl.fields) |field| try collectExpr(allocator, report, field.value, enclosing_symbol, checks);
         },
         .MatchExpr => |m| {
-            try collectExpr(allocator, report, m.value, enclosing_symbol);
+            try collectExpr(allocator, report, m.value, enclosing_symbol, checks);
             for (m.arms) |arm| {
-                if (arm.guard) |g| try collectExpr(allocator, report, g, enclosing_symbol);
-                try collectExpr(allocator, report, arm.body, enclosing_symbol);
+                if (arm.guard) |g| try collectExpr(allocator, report, g, enclosing_symbol, checks);
+                try collectExpr(allocator, report, arm.body, enclosing_symbol, checks);
             }
         },
         .ClosureExpr => |cl| switch (cl.body) {
-            .Expression => |e| try collectExpr(allocator, report, e, enclosing_symbol),
-            .Block => |b| try collectBlock(allocator, report, b, enclosing_symbol),
+            .Expression => |e| try collectExpr(allocator, report, e, enclosing_symbol, checks),
+            .Block => |b| try collectBlock(allocator, report, b, enclosing_symbol, checks),
         },
         .TryExpr => |te| {
-            try collectExpr(allocator, report, te.operand, enclosing_symbol);
-            if (te.else_branch) |eb| try collectExpr(allocator, report, eb, enclosing_symbol);
+            try collectExpr(allocator, report, te.operand, enclosing_symbol, checks);
+            if (te.else_branch) |eb| try collectExpr(allocator, report, eb, enclosing_symbol, checks);
         },
-        .AwaitExpr => |ae| try collectExpr(allocator, report, ae.expression, enclosing_symbol),
-        .SpawnExpr => |se| try collectExpr(allocator, report, se.expression, enclosing_symbol),
-        .ComptimeExpr => |ce| try collectExpr(allocator, report, ce.expression, enclosing_symbol),
+        .AwaitExpr => |ae| try collectExpr(allocator, report, ae.expression, enclosing_symbol, checks),
+        .SpawnExpr => |se| try collectExpr(allocator, report, se.expression, enclosing_symbol, checks),
+        .ComptimeExpr => |ce| try collectExpr(allocator, report, ce.expression, enclosing_symbol, checks),
         .ReturnExpr => |re| {
-            if (re.value) |v| try collectExpr(allocator, report, v, enclosing_symbol);
+            if (re.value) |v| try collectExpr(allocator, report, v, enclosing_symbol, checks);
         },
         else => {},
     }

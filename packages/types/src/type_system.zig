@@ -1710,6 +1710,7 @@ pub const TypeChecker = struct {
         }
 
         try self.checkFunctionContracts(fn_decl);
+        try self.seedTrackersFromContracts(fn_decl);
 
         for (fn_decl.body.statements) |body_stmt| {
             self.checkStatement(body_stmt) catch |err| {
@@ -1983,6 +1984,64 @@ pub const TypeChecker = struct {
             };
             if (cond_type != .Bool and cond_type != .Unknown) {
                 try self.addError("Contract 'ensures' condition must have type bool", clause_loc);
+            }
+        }
+    }
+
+    /// Seed the intra-procedural overflow, null-safety, and bounds trackers with
+    /// sound facts stated in `requires` clauses (RFC 0002 Phase 2).
+    fn seedTrackersFromContracts(self: *TypeChecker, fn_decl: *const ast.FnDecl) TypeError!void {
+        if (fn_decl.requires_clauses.len == 0) return;
+
+        var interner = contract_verifier.KeyInterner.init(self.allocator);
+        defer interner.deinit();
+
+        var state = contract_verifier.FactState.init(self.allocator, &interner);
+        defer state.deinit();
+
+        for (fn_decl.params) |param| {
+            if (contract_verifier.intervalForTypeName(param.type_name)) |iv| {
+                try state.tightenInterval(param.name, iv);
+            }
+        }
+
+        for (fn_decl.requires_clauses) |clause| {
+            try state.assumeCondition(clause.condition, false);
+        }
+
+        if (state.unreachable_path) return;
+
+        // Propagate tightened integer intervals into `overflow_tracker` and
+        // non-null proofs into `null_safety_tracker`.
+        for (fn_decl.params) |param| {
+            if (state.intervals.get(param.name)) |iv| {
+                // Only seed when the contract actually tightened the parameter's
+                // natural machine range (avoiding spurious full-width range errors
+                // on unconstrained parameters).
+                const natural = contract_verifier.intervalForTypeName(param.type_name);
+                const tightened = if (natural) |nat|
+                    (iv.min > nat.min or iv.max < nat.max)
+                else
+                    (iv.min > contract_verifier.Interval.min_bound or iv.max < contract_verifier.Interval.max_bound);
+                if (tightened) {
+                    try self.overflow_tracker.setRange(param.name, overflow_detection.ValueRange.init(iv.min, iv.max));
+                }
+            }
+            if (state.non_null.contains(param.name)) {
+                try self.null_safety_tracker.setNullability(param.name, .NonNull);
+            }
+            const len_key = try interner.internLen(param.name);
+            if (state.intervals.get(len_key)) |len_iv| {
+                if (len_iv.min == len_iv.max and len_iv.min >= 0 and len_iv.min <= std.math.maxInt(usize)) {
+                    try self.bounds_tracker.setBounds(param.name, bounds_checking.BoundsInfo.constant(@intCast(len_iv.min)));
+                } else if (len_iv.min > 0 and len_iv.min <= std.math.maxInt(usize)) {
+                    var binfo = bounds_checking.BoundsInfo.unknown();
+                    binfo.min_length = @intCast(len_iv.min);
+                    if (len_iv.max >= len_iv.min and len_iv.max <= std.math.maxInt(usize)) {
+                        binfo.max_length = @intCast(len_iv.max);
+                    }
+                    try self.bounds_tracker.setBounds(param.name, binfo);
+                }
             }
         }
     }
@@ -4559,9 +4618,9 @@ pub const TypeChecker = struct {
                     return error.TypeMismatch;
                 }
             },
-            .Sub, .Mul, .Div, .Mod => {
+            .Sub, .Mul, .Div, .Mod, .IntDiv, .CheckedAdd, .CheckedSub, .CheckedMul, .CheckedDiv => {
                 // Check for division by zero at compile time
-                if (binary.op == .Div or binary.op == .Mod) {
+                if (binary.op == .Div or binary.op == .Mod or binary.op == .IntDiv or binary.op == .CheckedDiv) {
                     if (binary.right.* == .IntegerLiteral and binary.right.IntegerLiteral.value == 0) {
                         try self.addError("Division by zero", binary.node.loc);
                         return error.DivisionByZero;
@@ -6792,6 +6851,9 @@ pub const MoveTracker = @import("move_detection.zig").MoveTracker;
 /// Verification axiom audit ledger (RFC 0002 Phase 1) — collects and formats
 /// `unsafe`, `extern`, inline-asm, and unproved contract boundaries.
 pub const axioms = @import("axioms.zig");
+
+/// Static contract obligation verifier and check-elimination analyzer (RFC 0002 Phase 2).
+pub const contract_verifier = @import("contract_verifier.zig");
 
 // =============================================================================
 // Tests
