@@ -232,3 +232,130 @@ test "eval #805: awaiting an unresolved pending future errors instead of returni
 
     try testing.expectError(error.PendingFuture, interpreter.interpret());
 }
+
+test "eval contracts: passing requires and ensures clauses succeed" {
+    try runProgram(
+        \\fn is_in_bounds(v: i32, lo: i32, hi: i32): bool {
+        \\  return v >= lo && v <= hi
+        \\}
+        \\fn clamp(x: i32, lo: i32, hi: i32): i32
+        \\  requires lo <= hi, "lo must be <= hi"
+        \\  ensures |r| r >= lo && r <= hi, "result out of bounds"
+        \\  ensures is_in_bounds(result, lo, hi)
+        \\{
+        \\  if (x < lo) { return lo }
+        \\  if (x > hi) { return hi }
+        \\  return x
+        \\}
+        \\fn main() {
+        \\  assert(clamp(5, 0, 10) == 5)
+        \\  assert(clamp(-4, 0, 10) == 0)
+        \\  assert(clamp(42, 0, 10) == 10)
+        \\}
+    );
+}
+
+test "eval contracts: violated requires fails with ContractViolation before body runs" {
+    try testing.expectError(error.ContractViolation, runProgram(
+        \\fn safe_div(a: i32, b: i32): i32
+        \\  requires b != 0, "divisor must be non-zero"
+        \\{
+        \\  return a / b
+        \\}
+        \\fn main() {
+        \\  let _x = safe_div(10, 0)
+        \\}
+    ));
+}
+
+test "eval contracts: violated ensures with explicit binder fails with ContractViolation" {
+    try testing.expectError(error.ContractViolation, runProgram(
+        \\fn broken_abs(x: i32): i32
+        \\  ensures |r| r >= 0, "abs must be non-negative"
+        \\{
+        \\  return x
+        \\}
+        \\fn main() {
+        \\  let _x = broken_abs(-3)
+        \\}
+    ));
+}
+
+test "eval contracts: violated ensures with implicit result binder fails with ContractViolation" {
+    try testing.expectError(error.ContractViolation, runProgram(
+        \\fn broken_positive(x: i32): i32
+        \\  ensures result > 0
+        \\{
+        \\  return x - 10
+        \\}
+        \\fn main() {
+        \\  let _x = broken_positive(5)
+        \\}
+    ));
+}
+
+test "eval contracts: recursive function enforces contracts across frames" {
+    try runProgram(
+        \\fn fact(n: i32): i32
+        \\  requires n >= 0
+        \\  ensures |r| r >= 1
+        \\{
+        \\  if (n <= 1) { return 1 }
+        \\  return n * fact(n - 1)
+        \\}
+        \\fn main() {
+        \\  assert(fact(5) == 120)
+        \\}
+    );
+
+    try testing.expectError(error.ContractViolation, runProgram(
+        \\fn fact(n: i32): i32
+        \\  requires n >= 0
+        \\  ensures |r| r >= 1
+        \\{
+        \\  if (n <= 1) { return 1 }
+        \\  return n * fact(n - 1)
+        \\}
+        \\fn main() {
+        \\  let _x = fact(-1)
+        \\}
+    ));
+}
+
+test "eval contracts: impl methods enforce requires and ensures" {
+    try runProgram(
+        \\struct Counter {
+        \\  value: i32,
+        \\}
+        \\impl Counter {
+        \\  fn add(self, delta: i32): i32
+        \\    requires delta >= 0
+        \\    ensures |r| r >= self.value
+        \\  {
+        \\    return self.value + delta
+        \\  }
+        \\}
+        \\fn main() {
+        \\  let c = Counter { value: 10 }
+        \\  assert(c.add(5) == 15)
+        \\}
+    );
+
+    try testing.expectError(error.ContractViolation, runProgram(
+        \\struct Counter {
+        \\  value: i32,
+        \\}
+        \\impl Counter {
+        \\  fn add(self, delta: i32): i32
+        \\    requires delta >= 0
+        \\    ensures |r| r >= self.value
+        \\  {
+        \\    return self.value + delta
+        \\  }
+        \\}
+        \\fn main() {
+        \\  let c = Counter { value: 10 }
+        \\  let _x = c.add(-1)
+        \\}
+    ));
+}

@@ -12,7 +12,9 @@ const NativeCodegen = codegen_mod.NativeCodegen;
 const Aarch64NativeCodegen = codegen_mod.Aarch64NativeCodegen;
 const TypeRegistry = codegen_mod.TypeRegistry;
 const HomeKernelCodegen = codegen_mod.HomeKernelCodegen;
-const TypeChecker = @import("types").TypeChecker;
+const types_mod = @import("types");
+const TypeChecker = types_mod.TypeChecker;
+const axioms_mod = types_mod.axioms;
 const comptime_mod = @import("comptime");
 const ComptimeValueStore = comptime_mod.integration.ComptimeValueStore;
 const Formatter = @import("formatter").Formatter;
@@ -378,8 +380,8 @@ fn printUsage() void {
         \\  init [name]        Initialize a new Home project with complete structure
         \\  parse <file>       Tokenize an Home file and display tokens
         \\  ast <file>         Parse an Home file and display the AST
-        \\  check [--kernel] <path>
-        \\                     Type check an Home file or directory (--kernel for freestanding intrinsics)
+        \\  check [--kernel] [--emit-axioms[=<path>]] <path>
+        \\                     Type check an Home file or directory (--kernel for freestanding intrinsics, --emit-axioms for *.verdict.axioms)
         \\  tsc [tsc options]  Type-check and build TypeScript, a drop-in for `tsc`
         \\  explain <code>     Explain a diagnostic code
         \\  lint <file>        Lint and show diagnostics
@@ -754,7 +756,52 @@ fn astCommand(allocator: std.mem.Allocator, file_path: []const u8) !void {
     std.debug.print("\n{s}Success:{s} Parsed {d} statements\n", .{ Color.Green.code(), Color.Reset.code(), program.statements.len });
 }
 
-fn checkFile(allocator: std.mem.Allocator, file_path: []const u8, kernel_mode: bool) !bool {
+fn emitAxiomsManifest(
+    allocator: std.mem.Allocator,
+    source_path: []const u8,
+    program: *const ast.Program,
+    custom_path: ?[]const u8,
+) !void {
+    var report = try axioms_mod.collectProgramAxioms(allocator, source_path, program);
+    defer report.deinit(allocator);
+
+    const rendered = try report.formatAlloc(allocator);
+    defer allocator.free(rendered);
+
+    const summary = report.summary();
+    if (custom_path) |p| {
+        if (std.mem.eql(u8, p, "-")) {
+            try writeStdout(rendered);
+            return;
+        }
+        try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = p, .data = rendered });
+        std.debug.print("{s}Axioms:{s} wrote {d} axiom(s) to {s}\n", .{
+            Color.Cyan.code(),
+            Color.Reset.code(),
+            summary.total,
+            p,
+        });
+        return;
+    }
+
+    const default_path = try axioms_mod.defaultOutputPath(allocator, source_path);
+    defer allocator.free(default_path);
+    try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = default_path, .data = rendered });
+    std.debug.print("{s}Axioms:{s} wrote {d} axiom(s) to {s}\n", .{
+        Color.Cyan.code(),
+        Color.Reset.code(),
+        summary.total,
+        default_path,
+    });
+}
+
+fn checkFile(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    kernel_mode: bool,
+    emit_axioms: bool,
+    axioms_path: ?[]const u8,
+) !bool {
     // Read the file
     const source = Io.Dir.cwd().readFileAlloc(g_io, file_path, allocator, std.Io.Limit.unlimited) catch |err| {
         std.debug.print("{s}Error:{s} Failed to read file '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), file_path, err });
@@ -814,25 +861,52 @@ fn checkFile(allocator: std.mem.Allocator, file_path: []const u8, kernel_mode: b
         return false;
     } else {
         std.debug.print("{s}Success:{s} Type checking passed ✓\n", .{ Color.Green.code(), Color.Reset.code() });
+        if (emit_axioms) {
+            try emitAxiomsManifest(allocator, file_path, program, axioms_path);
+        }
         return true;
     }
 }
 
-fn checkCommand(allocator: std.mem.Allocator, file_path: []const u8, kernel_mode: bool) !void {
-    if (!try checkFile(allocator, file_path, kernel_mode)) {
+fn checkCommand(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    kernel_mode: bool,
+    emit_axioms: bool,
+    axioms_path: ?[]const u8,
+) !void {
+    if (!try checkFile(allocator, file_path, kernel_mode, emit_axioms, axioms_path)) {
         std.process.exit(1);
     }
 }
 
-fn checkPathCommand(allocator: std.mem.Allocator, path: []const u8, kernel_mode: bool) !void {
+fn checkPathCommand(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    kernel_mode: bool,
+    emit_axioms: bool,
+    axioms_path: ?[]const u8,
+) !void {
     const stat = Io.Dir.cwd().statFile(g_io, path, .{}) catch |err| {
         std.debug.print("{s}Error:{s} Cannot read '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), path, err });
         return err;
     };
 
     if (stat.kind == .file) {
-        try checkCommand(allocator, path, kernel_mode);
+        try checkCommand(allocator, path, kernel_mode, emit_axioms, axioms_path);
         return;
+    }
+
+    if (emit_axioms) {
+        if (axioms_path) |p| {
+            if (!std.mem.eql(u8, p, "-")) {
+                std.debug.print("{s}Error:{s} '--emit-axioms=<file>' requires a single file path (use '--emit-axioms' or '--emit-axioms=-' for directories)\n", .{
+                    Color.Red.code(),
+                    Color.Reset.code(),
+                });
+                std.process.exit(1);
+            }
+        }
     }
 
     var files = std.ArrayList([]const u8).empty;
@@ -850,7 +924,7 @@ fn checkPathCommand(allocator: std.mem.Allocator, path: []const u8, kernel_mode:
     std.debug.print("{s}Checking {d} Home file(s)...{s}\n\n", .{ Color.Blue.code(), files.items.len, Color.Reset.code() });
     var failed: usize = 0;
     for (files.items) |file| {
-        if (!try checkFile(allocator, file, kernel_mode)) {
+        if (!try checkFile(allocator, file, kernel_mode, emit_axioms, axioms_path)) {
             failed += 1;
         }
     }
@@ -1648,7 +1722,7 @@ fn ciCommand(allocator: std.mem.Allocator, target: []const u8) !void {
 
     try doctorCommand(allocator);
     std.debug.print("\n{s}Checking sources{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
-    try checkPathCommand(allocator, target, false);
+    try checkPathCommand(allocator, target, false, false, null);
 
     std.debug.print("\n{s}Generating declarations{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
     try pkgDeclarations(allocator, &.{});
@@ -3572,10 +3646,11 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         std.debug.print("{s}Building:{s} {s}\n", .{ Color.Blue.code(), Color.Reset.code(), file_path });
     }
 
-    // Initialize incremental compilation cache (skip for kernel mode)
+    // Initialize incremental compilation cache (skip for kernel mode or when
+    // emitting a fresh verification axiom manifest per RFC 0002 §4.2).
     var inc_compiler: ?IncrementalCompiler = null;
 
-    if (build_options.enable_ir_cache and !options.kernel_mode) {
+    if (build_options.enable_ir_cache and !options.kernel_mode and !options.emit_axioms) {
         inc_compiler = try IncrementalCompiler.init(allocator, ".home-cache", true, g_io);
         std.debug.print("{s}Incremental compilation:{s} enabled\n", .{ Color.Cyan.code(), Color.Reset.code() });
     }
@@ -3678,6 +3753,10 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         if (type_check_outcome == .fail) return error.TypeCheckFailed;
     } else {
         std.debug.print("{s}Type check passed ✓{s}\n", .{ Color.Green.code(), Color.Reset.code() });
+    }
+
+    if (options.emit_axioms) {
+        try emitAxiomsManifest(allocator, file_path, program, options.axioms_path);
     }
 
     if (!options.kernel_mode) {
@@ -6450,6 +6529,14 @@ pub fn main(init: std.process.Init) !void {
                         Color.Red.code(),
                         Color.Reset.code(),
                     }),
+                    .empty_axioms_path => std.debug.print("{s}Error:{s} '--emit-axioms=' requires a non-empty output path\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                    .emit_axioms_conflicts_with_aot => std.debug.print("{s}Error:{s} '--emit-axioms' cannot be combined with '--aot' in 'check'\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
                 }
                 std.process.exit(1);
             },
@@ -6460,7 +6547,13 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        try checkPathCommand(allocator, check_opts.target, check_opts.kernel_mode);
+        try checkPathCommand(
+            allocator,
+            check_opts.target,
+            check_opts.kernel_mode,
+            check_opts.emit_axioms,
+            check_opts.axioms_path,
+        );
         return;
     }
 

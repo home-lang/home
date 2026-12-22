@@ -1709,12 +1709,282 @@ pub const TypeChecker = struct {
             self.ownership_tracker.exitScope();
         }
 
+        try self.checkFunctionContracts(fn_decl);
+
         for (fn_decl.body.statements) |body_stmt| {
             self.checkStatement(body_stmt) catch |err| {
                 if (err != error.TypeMismatch and err != error.UndefinedVariable) return err;
             };
         }
         try self.drop_safety_tracker.exitScope(fn_decl.node.loc);
+    }
+
+    fn isImpureContractBuiltin(name: []const u8) bool {
+        const impure = [_][]const u8{
+            "print",
+            "println",
+            "eprint",
+            "eprintln",
+            "panic",
+            "exit",
+            "sleep",
+            "spawn",
+            "write_file",
+            "delete_file",
+            "arch_mmio_write8",
+            "arch_mmio_write16",
+            "arch_mmio_write32",
+            "arch_mmio_write64",
+            "barrier_full",
+        };
+        for (impure) |builtin_name| {
+            if (std.mem.eql(u8, name, builtin_name)) return true;
+        }
+        return false;
+    }
+
+    fn checkContractPurity(
+        self: *TypeChecker,
+        expr: *const ast.Expr,
+        clause_kind: []const u8,
+        fallback_loc: ast.SourceLocation,
+    ) TypeError!void {
+        const expr_loc = expr.getLocation();
+        const loc = if (expr_loc.line > 0) expr_loc else fallback_loc;
+        switch (expr.*) {
+            .AssignmentExpr => {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Contract '{s}' must be pure: assignments are not allowed",
+                    .{clause_kind},
+                );
+                defer self.allocator.free(msg);
+                try self.addError(msg, loc);
+            },
+            .InlineAsm => {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Contract '{s}' must be pure: inline assembly is not allowed",
+                    .{clause_kind},
+                );
+                defer self.allocator.free(msg);
+                try self.addError(msg, loc);
+            },
+            .SpawnExpr, .AwaitExpr => {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Contract '{s}' must be pure: async/spawn operations are not allowed",
+                    .{clause_kind},
+                );
+                defer self.allocator.free(msg);
+                try self.addError(msg, loc);
+            },
+            .ReturnExpr => {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Contract '{s}' must be pure: return expressions are not allowed",
+                    .{clause_kind},
+                );
+                defer self.allocator.free(msg);
+                try self.addError(msg, loc);
+            },
+            .BlockExpr => |block| {
+                if (block.is_unsafe) {
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Contract '{s}' must be pure: unsafe blocks are not allowed",
+                        .{clause_kind},
+                    );
+                    defer self.allocator.free(msg);
+                    try self.addError(msg, loc);
+                    return;
+                }
+                for (block.statements) |stmt| {
+                    switch (stmt) {
+                        .ExprStmt => |inner| try self.checkContractPurity(inner, clause_kind, loc),
+                        .LetDecl => |decl| {
+                            if (decl.value) |val| try self.checkContractPurity(val, clause_kind, loc);
+                        },
+                        .BlockStmt => |inner_block| {
+                            if (inner_block.is_unsafe) {
+                                const msg = try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "Contract '{s}' must be pure: unsafe blocks are not allowed",
+                                    .{clause_kind},
+                                );
+                                defer self.allocator.free(msg);
+                                try self.addError(msg, inner_block.node.loc);
+                            }
+                        },
+                        else => {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "Contract '{s}' must be pure: statement kind '{s}' is not allowed",
+                                .{ clause_kind, @tagName(stmt) },
+                            );
+                            defer self.allocator.free(msg);
+                            try self.addError(msg, loc);
+                        },
+                    }
+                }
+            },
+            .CallExpr => |call| {
+                if (call.callee.* == .Identifier) {
+                    const callee_name = call.callee.Identifier.name;
+                    if (isImpureContractBuiltin(callee_name)) {
+                        const msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "Contract '{s}' must be pure: cannot call impure function '{s}'",
+                            .{ clause_kind, callee_name },
+                        );
+                        defer self.allocator.free(msg);
+                        try self.addError(msg, loc);
+                    } else if (self.env.get(callee_name)) |callee_type| {
+                        if (callee_type == .Function and callee_type.Function.requires_unsafe) {
+                            const msg = try std.fmt.allocPrint(
+                                self.allocator,
+                                "Contract '{s}' must be pure: cannot call unsafe or extern function '{s}'",
+                                .{ clause_kind, callee_name },
+                            );
+                            defer self.allocator.free(msg);
+                            try self.addError(msg, loc);
+                        }
+                    }
+                }
+                try self.checkContractPurity(call.callee, clause_kind, loc);
+                for (call.args) |arg| try self.checkContractPurity(arg, clause_kind, loc);
+                for (call.named_args) |named_arg| try self.checkContractPurity(named_arg.value, clause_kind, loc);
+            },
+            .StaticCallExpr => |scall| {
+                for (scall.args) |arg| try self.checkContractPurity(arg, clause_kind, loc);
+                for (scall.named_args) |named_arg| try self.checkContractPurity(named_arg.value, clause_kind, loc);
+            },
+            .BinaryExpr => |bin| {
+                try self.checkContractPurity(bin.left, clause_kind, loc);
+                try self.checkContractPurity(bin.right, clause_kind, loc);
+            },
+            .UnaryExpr => |un| try self.checkContractPurity(un.operand, clause_kind, loc),
+            .IndexExpr => |idx| {
+                try self.checkContractPurity(idx.array, clause_kind, loc);
+                try self.checkContractPurity(idx.index, clause_kind, loc);
+            },
+            .MemberExpr => |mem| try self.checkContractPurity(mem.object, clause_kind, loc),
+            .SliceExpr => |sl| {
+                try self.checkContractPurity(sl.array, clause_kind, loc);
+                if (sl.start) |s| try self.checkContractPurity(s, clause_kind, loc);
+                if (sl.end) |e| try self.checkContractPurity(e, clause_kind, loc);
+            },
+            .TernaryExpr => |tern| {
+                try self.checkContractPurity(tern.condition, clause_kind, loc);
+                try self.checkContractPurity(tern.true_val, clause_kind, loc);
+                try self.checkContractPurity(tern.false_val, clause_kind, loc);
+            },
+            .PipeExpr => |pipe| {
+                try self.checkContractPurity(pipe.left, clause_kind, loc);
+                try self.checkContractPurity(pipe.right, clause_kind, loc);
+            },
+            .NullCoalesceExpr => |nc| {
+                try self.checkContractPurity(nc.left, clause_kind, loc);
+                try self.checkContractPurity(nc.right, clause_kind, loc);
+            },
+            .SafeNavExpr => |sn| try self.checkContractPurity(sn.object, clause_kind, loc),
+            .ElvisExpr => |elvis| {
+                try self.checkContractPurity(elvis.left, clause_kind, loc);
+                try self.checkContractPurity(elvis.right, clause_kind, loc);
+            },
+            .SafeIndexExpr => |si| {
+                try self.checkContractPurity(si.object, clause_kind, loc);
+                try self.checkContractPurity(si.index, clause_kind, loc);
+            },
+            .IfExpr => |if_expr| {
+                try self.checkContractPurity(if_expr.condition, clause_kind, loc);
+                try self.checkContractPurity(if_expr.then_branch, clause_kind, loc);
+                try self.checkContractPurity(if_expr.else_branch, clause_kind, loc);
+            },
+            .IsExpr => |is_expr| try self.checkContractPurity(is_expr.value, clause_kind, loc),
+            .TypeCastExpr => |cast_expr| try self.checkContractPurity(cast_expr.value, clause_kind, loc),
+            .RangeExpr => |range_expr| {
+                try self.checkContractPurity(range_expr.start, clause_kind, loc);
+                try self.checkContractPurity(range_expr.end, clause_kind, loc);
+            },
+            .ArrayLiteral => |arr| {
+                for (arr.elements) |el| try self.checkContractPurity(el, clause_kind, loc);
+            },
+            .TupleExpr => |tup| {
+                for (tup.elements) |el| try self.checkContractPurity(el, clause_kind, loc);
+            },
+            .StructLiteral => |slit| {
+                for (slit.fields) |field| try self.checkContractPurity(field.value, clause_kind, loc);
+            },
+            .MatchExpr => |m| {
+                try self.checkContractPurity(m.value, clause_kind, loc);
+                for (m.arms) |arm| {
+                    if (arm.guard) |g| try self.checkContractPurity(g, clause_kind, loc);
+                    try self.checkContractPurity(arm.body, clause_kind, loc);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn checkFunctionContracts(self: *TypeChecker, fn_decl: *const ast.FnDecl) TypeError!void {
+        if (fn_decl.requires_clauses.len == 0 and fn_decl.ensures_clauses.len == 0) return;
+
+        // Contracts are always checked outside `unsafe` contexts so even an
+        // `unsafe fn` cannot place unsafe operations inside its specification.
+        const saved_unsafe_depth = self.unsafe_depth;
+        self.unsafe_depth = 0;
+        defer self.unsafe_depth = saved_unsafe_depth;
+
+        for (fn_decl.requires_clauses) |clause| {
+            const clause_loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+            const errors_before = self.errors.items.len;
+            try self.checkContractPurity(clause.condition, "requires", clause_loc);
+            if (self.errors.items.len > errors_before) continue;
+
+            const cond_type = self.synthesizeExpression(clause.condition) catch |err| blk: {
+                if (err != error.TypeMismatch and err != error.UndefinedVariable) return err;
+                break :blk Type.Unknown;
+            };
+            if (cond_type != .Bool and cond_type != .Unknown) {
+                try self.addError("Contract 'requires' condition must have type bool", clause_loc);
+            }
+        }
+
+        const return_type = self.current_function_return_type orelse Type.Void;
+        for (fn_decl.ensures_clauses) |clause| {
+            const clause_loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+
+            const outer_env_ptr = try self.allocator.create(TypeEnvironment);
+            outer_env_ptr.* = self.env;
+            var ensures_env = TypeEnvironment.init(self.allocator);
+            ensures_env.parent = outer_env_ptr;
+
+            if (clause.result_binding) |binding_name| {
+                try ensures_env.define(binding_name, return_type);
+            } else if (outer_env_ptr.get("result") == null) {
+                try ensures_env.define("result", return_type);
+            }
+
+            self.env = ensures_env;
+            defer {
+                self.env.deinit();
+                self.env = outer_env_ptr.*;
+                self.allocator.destroy(outer_env_ptr);
+            }
+
+            const errors_before = self.errors.items.len;
+            try self.checkContractPurity(clause.condition, "ensures", clause_loc);
+            if (self.errors.items.len > errors_before) continue;
+
+            const cond_type = self.synthesizeExpression(clause.condition) catch |err| blk: {
+                if (err != error.TypeMismatch and err != error.UndefinedVariable) return err;
+                break :blk Type.Unknown;
+            };
+            if (cond_type != .Bool and cond_type != .Unknown) {
+                try self.addError("Contract 'ensures' condition must have type bool", clause_loc);
+            }
+        }
     }
 
     fn checkTestDecl(self: *TypeChecker, test_decl: *const ast.ItTestDecl) TypeError!void {
@@ -6518,6 +6788,10 @@ pub const LifetimeTracker = @import("lifetime_analysis.zig").LifetimeTracker;
 ///   * `MoveSemantics.Move` types are invalidated on move; later use is an error.
 ///   * Partial moves of struct fields are tracked individually.
 pub const MoveTracker = @import("move_detection.zig").MoveTracker;
+
+/// Verification axiom audit ledger (RFC 0002 Phase 1) — collects and formats
+/// `unsafe`, `extern`, inline-asm, and unproved contract boundaries.
+pub const axioms = @import("axioms.zig");
 
 // =============================================================================
 // Tests

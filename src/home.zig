@@ -36,6 +36,7 @@ pub const types = struct {
     pub const Type = types_pkg.Type;
     pub const TypeChecker = types_pkg.TypeChecker;
     pub const TypeEnvironment = types_pkg.TypeEnvironment;
+    pub const axioms = types_pkg.axioms;
 };
 
 pub const linter = struct {
