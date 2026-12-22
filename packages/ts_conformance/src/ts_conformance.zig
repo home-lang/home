@@ -5173,7 +5173,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
     actual_count += try appendTsconfigPathsValidationDiagnostics(gpa, virtual_files.items, &actual_lines);
     actual_count += try appendJsonModuleValidationDiagnostics(gpa, virtual_files.items, &actual_lines);
     actual_count += try appendOutDirRootDirDiagnostics(gpa, virtual_files.items, &resolver, tsconfig_options, &actual_lines);
-    actual_count += try appendRootJavaScriptWithoutAllowJsDiagnostics(gpa, directive_source, virtual_files.items, &actual_lines);
+    actual_count += try appendRootFileExtensionDiagnostics(gpa, directive_source, virtual_files.items, &actual_lines);
     if (exact_mode) {
         std.mem.sort(ActualDiagnosticLine, actual_lines.items, {}, ActualDiagnosticLine.lessThan);
     }
@@ -6704,12 +6704,13 @@ fn appendOneTsconfigPathsValidationDiagnostics(
     return count;
 }
 
-/// TS6504 for root JavaScript files when `allowJs` is off. Without a
-/// tsconfig, tsgo's compiler runner passes every non-JSON unit as a root,
-/// or only the last unit when `noImplicitReferences` is set or the last unit
-/// uses `require(` or a `reference path`. A JavaScript root is then left out
-/// of the program with this file-less diagnostic.
-fn appendRootJavaScriptWithoutAllowJsDiagnostics(
+/// Root-file extension diagnostics. Without a tsconfig, tsgo's compiler
+/// runner passes every non-JSON unit as a root file, or only the last unit
+/// when `noImplicitReferences` is set or the last unit uses `require(` or a
+/// `reference path`. A root whose extension the program does not support is
+/// left out with a file-less diagnostic: TS6504 for a JavaScript file
+/// without `allowJs`, TS6054 for any other extension.
+fn appendRootFileExtensionDiagnostics(
     gpa: std.mem.Allocator,
     directive_source: []const u8,
     virtual_files: []const VirtualFile,
@@ -6722,7 +6723,6 @@ fn appendRootJavaScriptWithoutAllowJsDiagnostics(
     }
     const allow_js = directiveBool(directive_source, "allowJs") orelse
         (directiveBool(directive_source, "checkJs") orelse false);
-    if (allow_js) return 0;
 
     const last = virtual_files[virtual_files.len - 1];
     const only_last = (directiveBool(directive_source, "noImplicitReferences") orelse false) or
@@ -6730,29 +6730,51 @@ fn appendRootJavaScriptWithoutAllowJsDiagnostics(
         sourceHasReferencePath(last.source);
     const roots = if (only_last) virtual_files[virtual_files.len - 1 ..] else virtual_files;
 
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer paths.deinit(gpa);
+    const Unsupported = struct { path: []const u8, code: u32 };
+    var found: std.ArrayListUnmanaged(Unsupported) = .empty;
+    defer found.deinit(gpa);
     for (roots) |file| {
-        if (!isJavaScriptRootPath(file.path)) continue;
-        try paths.append(gpa, file.path);
+        const base = std.fs.path.basename(file.path);
+        if (std.mem.indexOfScalar(u8, base, '.') == null) continue;
+        if (std.ascii.endsWithIgnoreCase(base, ".json") or std.ascii.endsWithIgnoreCase(base, ".tsbuildinfo")) continue;
+        if (isTypeScriptRootPath(base)) continue;
+        if (isJavaScriptRootPath(base)) {
+            if (!allow_js) try found.append(gpa, .{ .path = file.path, .code = 6504 });
+            continue;
+        }
+        try found.append(gpa, .{ .path = file.path, .code = 6054 });
     }
-    std.mem.sort([]const u8, paths.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
+    std.mem.sort(Unsupported, found.items, {}, struct {
+        fn lessThan(_: void, a: Unsupported, b: Unsupported) bool {
+            return std.mem.order(u8, a.path, b.path) == .lt;
         }
     }.lessThan);
-    for (paths.items) |path| {
-        const text = try std.fmt.allocPrint(gpa, "error TS6504: File '{s}' is a JavaScript file. Did you mean to enable the 'allowJs' option?", .{path});
+    const supported = if (allow_js)
+        "'.ts', '.tsx', '.d.ts', '.js', '.jsx', '.cts', '.d.cts', '.cjs', '.mts', '.d.mts', '.mjs'"
+    else
+        "'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'";
+    for (found.items) |entry| {
+        const text = if (entry.code == 6504)
+            try std.fmt.allocPrint(gpa, "error TS6504: File '{s}' is a JavaScript file. Did you mean to enable the 'allowJs' option?", .{entry.path})
+        else
+            try std.fmt.allocPrint(gpa, "error TS6054: File '{s}' has an unsupported extension. The only supported extensions are {s}.", .{ entry.path, supported });
         try actual_lines.append(gpa, .{
             .file = "",
             .line = 0,
             .col = 0,
-            .code = 6504,
+            .code = entry.code,
             .order = actual_lines.items.len,
             .text = text,
         });
     }
-    return @intCast(paths.items.len);
+    return @intCast(found.items.len);
+}
+
+fn isTypeScriptRootPath(path: []const u8) bool {
+    inline for (.{ ".ts", ".tsx", ".cts", ".mts" }) |ext| {
+        if (std.ascii.endsWithIgnoreCase(path, ext)) return true;
+    }
+    return false;
 }
 
 fn isJavaScriptRootPath(path: []const u8) bool {
