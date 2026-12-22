@@ -16,8 +16,8 @@ Home is a modern programming language for systems, apps, and games that combines
 
 ## Contracts, soundness & proof verification
 
-- Read `docs/docs/rfcs/0002-contracts-and-proof-verification.md` (capturing lessons from Anthropic's Rattle), `docs/docs/SOUND_MODE.md`, and `docs/docs/rfcs/0001-sound-machine-types.md` before designing or modifying contracts, static verification, soundness rules, borrow checking, or check-eliminating optimizations.
-- **Current state**: `.home` `requires`/`ensures` clauses are already lexed and parsed into `FnDecl.requires_clauses` / `FnDecl.ensures_clauses` (`packages/ast/src/ast.zig`, `packages/parser/src/parser.zig`), and unsafe/extern boundaries are checked in `packages/types/src/type_system.zig`, but downstream passes do not yet enforce or statically discharge contracts.
+- Read `docs/docs/rfcs/0002-contracts-and-proof-verification.md` (capturing lessons from Anthropic's Rattle), `skills/home-verify/SKILL.md` (operational verification loop), `docs/docs/SOUND_MODE.md`, and `docs/docs/rfcs/0001-sound-machine-types.md` before designing or modifying contracts, static verification, soundness rules, borrow checking, or check-eliminating optimizations.
+- **Current state**: `.home` `requires`/`ensures` and `while` `invariant`/`decreases` clauses are parsed, type/purity-checked, enforced at runtime in `packages/interpreter`, statically verified with `HM91xx` open-goal diagnostics and proof-driven x86-64 check elimination (`packages/types/src/contract_verifier.zig`, `home verify`), independently rechecked by `packages/types/src/proof_cert.zig`, and audited via `*.verdict.axioms` (`packages/types/src/axioms.zig`).
 - **Design rules**:
   - Keep specifications/contracts cleanly separated from implementation bodies; treat function contracts as opaque interfaces so callers rely on signatures/contracts rather than bodies.
   - Keep the Trusted Computing Base (TCB) small and explicit: prefer untrusted analysis/proof generators checked by a small verifier, and surface every unproved assumption (`unsafe`, `extern`/FFI, `home.sound` escape hatches, `--unproved` builds) in an explicit axiom ledger rather than silently passing.

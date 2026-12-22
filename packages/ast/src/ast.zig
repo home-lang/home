@@ -1749,6 +1749,10 @@ pub const WhileStmt = struct {
     /// When present, `cexpr` is evaluated after each body iteration AND on
     /// `continue` jumps, immediately before the next condition test.
     continue_expr: ?*Expr = null,
+    /// Optional loop invariants (`while (cond) invariant expr [, "msg"] { ... }`)
+    invariant_clauses: []const ContractClause = &.{},
+    /// Optional termination measures (`while (cond) decreases expr [, "msg"] { ... }`)
+    decreases_clauses: []const ContractClause = &.{},
 
     pub fn init(allocator: std.mem.Allocator, condition: *Expr, body: *BlockStmt, loc: SourceLocation) !*WhileStmt {
         const stmt = try allocator.create(WhileStmt);
@@ -2635,6 +2639,18 @@ pub const Program = struct {
             .WhileStmt => |while_stmt| {
                 deinitExpr(while_stmt.condition, allocator);
                 if (while_stmt.continue_expr) |cexpr| deinitExpr(cexpr, allocator);
+                for (while_stmt.invariant_clauses) |clause| {
+                    deinitExpr(clause.condition, allocator);
+                }
+                if (while_stmt.invariant_clauses.len > 0) {
+                    allocator.free(while_stmt.invariant_clauses);
+                }
+                for (while_stmt.decreases_clauses) |clause| {
+                    deinitExpr(clause.condition, allocator);
+                }
+                if (while_stmt.decreases_clauses.len > 0) {
+                    allocator.free(while_stmt.decreases_clauses);
+                }
                 deinitBlockStmt(while_stmt.body, allocator);
                 allocator.destroy(while_stmt);
             },

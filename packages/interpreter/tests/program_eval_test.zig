@@ -359,3 +359,49 @@ test "eval contracts: impl methods enforce requires and ensures" {
         \\}
     ));
 }
+
+test "eval contracts: while invariant and decreases clauses pass and trap on violation" {
+    try runProgram(
+        \\fn count_to(n: i32): i32
+        \\  requires n >= 0
+        \\  ensures |r| r == n
+        \\{
+        \\  let mut i: i32 = 0
+        \\  while (i < n)
+        \\    invariant i >= 0 && i <= n
+        \\    decreases n - i
+        \\  {
+        \\    i = i + 1
+        \\  }
+        \\  return i
+        \\}
+        \\fn main() {
+        \\  assert(count_to(5) == 5)
+        \\  assert(count_to(0) == 0)
+        \\}
+    );
+
+    // Violated loop invariant fails with ContractViolation.
+    try testing.expectError(error.ContractViolation, runProgram(
+        \\fn main() {
+        \\  let mut i: i32 = 0
+        \\  while (i < 5)
+        \\    invariant i <= 3, "bounded by 3"
+        \\  {
+        \\    i = i + 1
+        \\  }
+        \\}
+    ));
+
+    // Non-decreasing loop measure fails with ContractViolation.
+    try testing.expectError(error.ContractViolation, runProgram(
+        \\fn main() {
+        \\  let mut i: i32 = 0
+        \\  while (i < 5)
+        \\    decreases 10
+        \\  {
+        \\    i = i + 1
+        \\  }
+        \\}
+    ));
+}

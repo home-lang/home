@@ -38,6 +38,7 @@ pub const types = struct {
     pub const TypeEnvironment = types_pkg.TypeEnvironment;
     pub const axioms = types_pkg.axioms;
     pub const contract_verifier = types_pkg.contract_verifier;
+    pub const proof_cert = types_pkg.proof_cert;
 };
 
 pub const linter = struct {

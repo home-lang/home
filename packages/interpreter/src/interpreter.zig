@@ -372,11 +372,58 @@ pub const Interpreter = struct {
                 try self.loop_labels.append(self.allocator, while_stmt.label);
                 defer _ = self.loop_labels.pop();
 
+                const prev_decreases: []i64 = if (while_stmt.decreases_clauses.len > 0)
+                    try self.allocator.alloc(i64, while_stmt.decreases_clauses.len)
+                else
+                    &.{};
+                defer if (while_stmt.decreases_clauses.len > 0) self.allocator.free(prev_decreases);
+
                 outer: while (true) {
+                    // Enforce loop invariants at every loop header (entry + post-iteration).
+                    for (while_stmt.invariant_clauses) |clause| {
+                        const inv_val = try self.evaluateExpression(clause.condition, env);
+                        const ok = switch (inv_val) {
+                            .Bool => |b| b,
+                            else => false,
+                        };
+                        if (!ok) {
+                            const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                            if (clause.message) |msg| {
+                                std.debug.print("Contract violation (invariant) at line {d}: {s}\n", .{ loc.line, msg });
+                            } else {
+                                std.debug.print("Contract violation (invariant) at line {d}\n", .{loc.line});
+                            }
+                            return error.ContractViolation;
+                        }
+                    }
+
                     const condition = try self.evaluateExpression(while_stmt.condition, env);
                     const should_continue = condition.isTrue();
 
                     if (!should_continue) break;
+
+                    // Capture pre-iteration termination measures and require `measure >= 0`.
+                    for (while_stmt.decreases_clauses, 0..) |clause, di| {
+                        const dec_val = try self.evaluateExpression(clause.condition, env);
+                        const m: i64 = switch (dec_val) {
+                            .Int => |v| v,
+                            else => {
+                                const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                                std.debug.print("Contract violation (decreases) at line {d}: measure must evaluate to an integer\n", .{loc.line});
+                                return error.ContractViolation;
+                            },
+                        };
+                        if (m < 0) {
+                            const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                            if (clause.message) |msg| {
+                                std.debug.print("Contract violation (decreases) at line {d}: measure {d} < 0 ({s})\n", .{ loc.line, m, msg });
+                            } else {
+                                std.debug.print("Contract violation (decreases) at line {d}: measure {d} must be non-negative\n", .{ loc.line, m });
+                            }
+                            return error.ContractViolation;
+                        }
+                        prev_decreases[di] = m;
+                    }
 
                     // Create a new scope for each iteration (for defer support)
                     var iter_env = Environment.init(self.arena.allocator(), env);
@@ -416,6 +463,18 @@ pub const Interpreter = struct {
                                 if (while_stmt.continue_expr) |cexpr| {
                                     _ = try self.evaluateExpression(cexpr, env);
                                 }
+                                for (while_stmt.decreases_clauses, 0..) |clause, di| {
+                                    const next_val = try self.evaluateExpression(clause.condition, env);
+                                    const next_m: i64 = switch (next_val) {
+                                        .Int => |v| v,
+                                        else => return error.ContractViolation,
+                                    };
+                                    if (next_m >= prev_decreases[di]) {
+                                        const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                                        std.debug.print("Contract violation (decreases) at line {d}: measure did not strictly decrease ({d} -> {d})\n", .{ loc.line, prev_decreases[di], next_m });
+                                        return error.ContractViolation;
+                                    }
+                                }
                                 continue :outer;
                             } else {
                                 return err;
@@ -428,6 +487,24 @@ pub const Interpreter = struct {
                     // (e.g. `i += 1`) before re-testing the condition.
                     if (while_stmt.continue_expr) |cexpr| {
                         _ = try self.evaluateExpression(cexpr, env);
+                    }
+
+                    // Verify every termination measure strictly decreased.
+                    for (while_stmt.decreases_clauses, 0..) |clause, di| {
+                        const next_val = try self.evaluateExpression(clause.condition, env);
+                        const next_m: i64 = switch (next_val) {
+                            .Int => |v| v,
+                            else => return error.ContractViolation,
+                        };
+                        if (next_m >= prev_decreases[di]) {
+                            const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                            if (clause.message) |msg| {
+                                std.debug.print("Contract violation (decreases) at line {d}: measure did not strictly decrease ({d} -> {d}; {s})\n", .{ loc.line, prev_decreases[di], next_m, msg });
+                            } else {
+                                std.debug.print("Contract violation (decreases) at line {d}: measure did not strictly decrease ({d} -> {d})\n", .{ loc.line, prev_decreases[di], next_m });
+                            }
+                            return error.ContractViolation;
+                        }
                     }
                 }
             },
