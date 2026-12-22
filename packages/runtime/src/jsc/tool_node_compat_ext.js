@@ -2469,6 +2469,29 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           },
         };
       }
+      function normalizeCompatFilePath(target) {
+        if (typeof target === 'string') return target;
+        if (target && typeof target === 'object') {
+          if (typeof target.__homeFilePath === 'string') return target.__homeFilePath;
+          if ((typeof URL === 'function' && target instanceof URL) ||
+              (typeof target.href === 'string' && typeof target.protocol === 'string' && typeof target.pathname === 'string')) {
+            if (target.protocol !== 'file:') {
+              throw new TypeError('URL must be a non-empty "file:" path');
+            }
+            if (builtins.url && typeof builtins.url.fileURLToPath === 'function') {
+              return builtins.url.fileURLToPath(target);
+            }
+            return decodeURIComponent(target.pathname);
+          }
+          if (ArrayBuffer.isView(target)) {
+            return Buffer.from(target.buffer, target.byteOffset, target.byteLength).toString('utf8');
+          }
+          if (target instanceof ArrayBuffer) {
+            return Buffer.from(target).toString('utf8');
+          }
+        }
+        return String(target);
+      }
       globalThis.Bun.file = function bunFileCompat(path, opts) {
         if (typeof path === 'number' && builtins.fs) {
           const fd = path;
@@ -2526,7 +2549,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           };
           return fdFile;
         }
-        const f = origBunFile(path, opts);
+        const normalizedPath = normalizeCompatFilePath(path);
+        const f = origBunFile(normalizedPath, opts);
         if (f && typeof f === 'object') {
           if (opts && typeof opts === 'object' && typeof opts.type === 'string') {
             try { Object.defineProperty(f, 'type', { value: opts.type, configurable: true, enumerable: true, writable: true }); } catch {}
@@ -2551,15 +2575,26 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             };
           }
           if (typeof f.stat !== 'function' && builtins.fs) {
-            f.stat = async () => builtins.fs.statSync(String(path));
+            f.stat = async () => builtins.fs.statSync(normalizedPath);
           }
           if (typeof f.unlink !== 'function' && builtins.fs) {
-            f.unlink = async () => builtins.fs.unlinkSync(String(path));
+            f.unlink = async () => builtins.fs.unlinkSync(normalizedPath);
             f.delete = f.unlink;
           }
         }
         return f;
       };
+      if (typeof globalThis.Bun.write === 'function') {
+        const origBunWrite = globalThis.Bun.write;
+        globalThis.Bun.write = function bunWriteCompat(dest, data, opts) {
+          if (dest && typeof dest === 'object' &&
+              ((typeof URL === 'function' && dest instanceof URL) ||
+               (typeof dest.href === 'string' && typeof dest.protocol === 'string' && typeof dest.pathname === 'string'))) {
+            dest = normalizeCompatFilePath(dest);
+          }
+          return origBunWrite.call(this, dest, data, opts);
+        };
+      }
     }
 
     function makeCompatTranspiler(OrigTranspiler) {
