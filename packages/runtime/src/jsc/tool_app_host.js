@@ -3044,7 +3044,13 @@
   if (typeof bunApi.CryptoHasher !== 'function' && cryptoMod && typeof cryptoMod.createHash === 'function') {
     bunApi.CryptoHasher = class CryptoHasher {
       constructor(alg) { this._h = cryptoMod.createHash(alg); }
-      update(data, enc) { this._h.update(data, enc); return this; }
+      update(data, enc) {
+        const input = (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer))
+          ? new Uint8Array(data)
+          : data;
+        this._h.update(input, enc);
+        return this;
+      }
       digest(enc) { return this._h.digest(enc); }
     };
   }

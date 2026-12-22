@@ -174,7 +174,10 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       this._inner = hmacKey !== undefined ? cryptoApi.createHmac(this._alg, hmacKey) : cryptoApi.createHash(this._alg);
     }
     update(data, encoding) {
-      this._inner.update(data, encoding);
+      const input = (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer))
+        ? new Uint8Array(data)
+        : data;
+      this._inner.update(input, encoding);
       return this;
     }
     digest(encoding) {
