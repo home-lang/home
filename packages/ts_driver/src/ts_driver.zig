@@ -446,6 +446,10 @@ pub const CompileOptions = struct {
     /// Effective `--module` value when the caller already resolved it
     /// from conformance directives or matrix baseline selection.
     module_kind: []const u8 = "",
+    /// Whole conformance fixture text whose `// @` compiler-option
+    /// directives apply to every file of a multi-file program. Empty means
+    /// the file's own source carries its directives.
+    option_directive_source: []const u8 = "",
     /// True when the nearest package.json classifies an ambiguous
     /// `.ts`/`.tsx`/`.js`/`.jsx` input as ESM via `"type": "module"`.
     package_type_module: bool = false,
@@ -608,12 +612,111 @@ fn ignoresTypeScriptSixDeprecations(source: []const u8, options: CompileOptions)
     return false;
 }
 
+const NodeModuleOption = enum { node16, node18, node20, nodenext };
+
+fn nodeModuleOption(raw: []const u8) ?NodeModuleOption {
+    if (std.ascii.eqlIgnoreCase(raw, "node16")) return .node16;
+    if (std.ascii.eqlIgnoreCase(raw, "node18")) return .node18;
+    if (std.ascii.eqlIgnoreCase(raw, "node20")) return .node20;
+    if (std.ascii.eqlIgnoreCase(raw, "nodenext")) return .nodenext;
+    return null;
+}
+
+fn nodeModuleOptionName(kind: NodeModuleOption) []const u8 {
+    return switch (kind) {
+        .node16 => "Node16",
+        .node18 => "Node18",
+        .node20 => "Node20",
+        .nodenext => "NodeNext",
+    };
+}
+
+fn appendGlobalOptionDiagnostic(
+    gpa: std.mem.Allocator,
+    c: *Compilation,
+    code: u32,
+    comptime fmt: []const u8,
+    args: anytype,
+) CompileError!void {
+    try c.diagnostics.append(gpa, .{
+        .phase = .parse,
+        .pos = 0,
+        .line = 0,
+        .code = code,
+        .is_global = true,
+        .message = std.fmt.allocPrint(gpa, fmt, args) catch return error.OutOfMemory,
+    });
+    c.has_errors = true;
+}
+
+/// tsgo `verifyCompilerOptions`: `moduleResolution` Node16/NodeNext needs a
+/// Node module kind (TS5110), a Node module kind needs Node resolution
+/// (TS5109), and `bundler` needs an ES, CommonJS or preserve module (TS5095).
+/// Both values are the effective ones, so an unset resolution follows the
+/// module kind and an unset module follows the target. Legacy AMD/UMD/System
+/// modules and classic/node10 resolution are left alone, as tsgo's harness
+/// does not run them.
+fn reportModuleResolutionCompatibility(
+    gpa: std.mem.Allocator,
+    c: *Compilation,
+    source: []const u8,
+    options: CompileOptions,
+) CompileError!void {
+    const module_directive = compilerOptionDirectiveValue(source, "module");
+    const resolution_directive = compilerOptionDirectiveValue(source, "moduleResolution");
+    if (module_directive == null and resolution_directive == null) return;
+
+    const module_raw = std.mem.trim(u8, if (module_directive) |value|
+        (if (options.module_kind.len > 0) options.module_kind else firstCsvField(value))
+    else
+        "", " \t");
+    if (std.ascii.eqlIgnoreCase(module_raw, "amd") or
+        std.ascii.eqlIgnoreCase(module_raw, "umd") or
+        std.ascii.eqlIgnoreCase(module_raw, "system")) return;
+    const node_module = nodeModuleOption(module_raw);
+
+    const resolution_raw = std.mem.trim(u8, if (resolution_directive) |value|
+        (if (options.module_resolution.len > 0) options.module_resolution else firstCsvField(value))
+    else
+        "", " \t");
+    const Resolution = enum { node16, nodenext, bundler };
+    const resolution: Resolution = if (std.ascii.eqlIgnoreCase(resolution_raw, "node16"))
+        .node16
+    else if (std.ascii.eqlIgnoreCase(resolution_raw, "nodenext"))
+        .nodenext
+    else if (std.ascii.eqlIgnoreCase(resolution_raw, "bundler"))
+        .bundler
+    else if (resolution_raw.len == 0) blk: {
+        const kind = node_module orelse break :blk .bundler;
+        break :blk if (kind == .nodenext) .nodenext else .node16;
+    } else return;
+
+    if (resolution == .bundler and node_module != null) {
+        try appendGlobalOptionDiagnostic(gpa, c, 5095, "Option '{s}' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later.", .{"bundler"});
+    }
+    if (node_module) |kind| {
+        if (resolution == .bundler) {
+            const required = if (kind == .nodenext) "NodeNext" else "Node16";
+            try appendGlobalOptionDiagnostic(gpa, c, 5109, "Option 'moduleResolution' must be set to '{s}' (or left unspecified) when option 'module' is set to '{s}'.", .{ required, nodeModuleOptionName(kind) });
+        }
+    } else if (resolution != .bundler) {
+        const name = if (resolution == .nodenext) "NodeNext" else "Node16";
+        try appendGlobalOptionDiagnostic(gpa, c, 5110, "Option 'module' must be set to '{s}' when option 'moduleResolution' is set to '{s}'.", .{ name, name });
+    }
+}
+
 fn reportDeprecatedOptionDirectives(
     gpa: std.mem.Allocator,
     c: *Compilation,
     source: []const u8,
     options: CompileOptions,
 ) CompileError!void {
+    try reportModuleResolutionCompatibility(
+        gpa,
+        c,
+        if (options.option_directive_source.len > 0) options.option_directive_source else source,
+        options,
+    );
     const emit_decorator_metadata = directiveBool(source, "emitDecoratorMetadata") orelse
         if (options.pub_tsconfig) |cfg| cfg.compiler_options.emit_decorator_metadata orelse false else false;
     const experimental_decorators = directiveBool(source, "experimentalDecorators") orelse
@@ -9572,4 +9675,57 @@ test "driver: runtime Unicode property literals retain string keys" {
     try T.expect(std.mem.indexOf(u8, js, "\"😀\": 17") != null);
     try T.expect(std.mem.indexOf(u8, js, "Ω: 23") != null);
     try T.expect(std.mem.indexOf(u8, js, "\"€\" = 42") != null);
+}
+
+test "driver: module and moduleResolution compatibility mirrors tsgo" {
+    const Case = struct { source: []const u8, code: u32, message: []const u8 };
+    const cases = [_]Case{
+        .{
+            .source = "// @moduleResolution: node16\nexport {};\n",
+            .code = 5110,
+            .message = "Option 'module' must be set to 'Node16' when option 'moduleResolution' is set to 'Node16'.",
+        },
+        .{
+            .source = "// @module: esnext\n// @moduleResolution: nodenext\nexport {};\n",
+            .code = 5110,
+            .message = "Option 'module' must be set to 'NodeNext' when option 'moduleResolution' is set to 'NodeNext'.",
+        },
+        .{
+            .source = "// @module: node20\n// @moduleResolution: bundler\nexport {};\n",
+            .code = 5109,
+            .message = "Option 'moduleResolution' must be set to 'Node16' (or left unspecified) when option 'module' is set to 'Node20'.",
+        },
+    };
+    for (cases) |case| {
+        var c = try compileSource(T.allocator, case.source, .{ .no_emit = true });
+        defer {
+            c.deinit();
+            T.allocator.destroy(c);
+        }
+        var found = false;
+        for (c.diagnostics.items) |d| {
+            if (d.code == case.code and d.is_global and std.mem.eql(u8, d.message, case.message)) found = true;
+        }
+        try T.expect(found);
+    }
+
+    // Matching pairs, an unset resolution that follows the module, and
+    // legacy module kinds stay quiet.
+    const quiet = [_][]const u8{
+        "// @module: node16\n// @moduleResolution: node16\nexport {};\n",
+        "// @module: nodenext\nexport {};\n",
+        "// @module: esnext\n// @moduleResolution: bundler\nexport {};\n",
+        "// @module: commonjs\n// @moduleResolution: bundler\nexport {};\n",
+        "// @module: amd\n// @moduleResolution: node16\nexport {};\n",
+    };
+    for (quiet) |source| {
+        var c = try compileSource(T.allocator, source, .{ .no_emit = true });
+        defer {
+            c.deinit();
+            T.allocator.destroy(c);
+        }
+        for (c.diagnostics.items) |d| {
+            try T.expect(d.code != 5095 and d.code != 5109 and d.code != 5110);
+        }
+    }
 }

@@ -4965,6 +4965,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
         .external_resolver = external,
         .module_resolution = module_resolution_label,
         .module_kind = module_kind_label,
+        .option_directive_source = directive_source,
         .known_reference_paths = known_reference_paths.items,
         .known_type_reference_names = known_type_reference_names.items,
         .compiler_type_reference_names = diagnostic_type_names,
