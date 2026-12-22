@@ -711,12 +711,15 @@ fn reportDeprecatedOptionDirectives(
     source: []const u8,
     options: CompileOptions,
 ) CompileError!void {
-    try reportModuleResolutionCompatibility(
-        gpa,
-        c,
-        if (options.option_directive_source.len > 0) options.option_directive_source else source,
-        options,
-    );
+    const option_source = if (options.option_directive_source.len > 0) options.option_directive_source else source;
+    try reportModuleResolutionCompatibility(gpa, c, option_source, options);
+    // tsgo reads `allowJs` from `checkJs` only when it is unset, so this
+    // reports just an explicit `allowJs: false` beside `checkJs: true`.
+    if ((directiveBool(option_source, "checkJs") orelse false) and
+        !(directiveBool(option_source, "allowJs") orelse true))
+    {
+        try appendGlobalOptionDiagnostic(gpa, c, 5052, "Option '{s}' cannot be specified without specifying option '{s}'.", .{ "checkJs", "allowJs" });
+    }
     const emit_decorator_metadata = directiveBool(source, "emitDecoratorMetadata") orelse
         if (options.pub_tsconfig) |cfg| cfg.compiler_options.emit_decorator_metadata orelse false else false;
     const experimental_decorators = directiveBool(source, "experimentalDecorators") orelse
