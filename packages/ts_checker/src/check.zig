@@ -63739,6 +63739,16 @@ pub const Checker = struct {
     fn declarationFileSpecifierResolvesToSourceImplementation(self: *Checker, node: NodeId, spec: []const u8) CheckError!bool {
         const impl_spec = try self.declarationFileSourceImplementationSpecifier(spec) orelse return false;
         defer self.gpa.free(impl_spec);
+        if (try self.declarationImplementationSpecifierResolves(node, impl_spec)) return true;
+        // tsgo strips `.d.ts` and tries `.ts`, then `.tsx`, before the
+        // declaration file itself.
+        if (!std.mem.endsWith(u8, spec, ".d.ts")) return false;
+        const tsx_spec = try std.fmt.allocPrint(self.gpa, "{s}x", .{impl_spec});
+        defer self.gpa.free(tsx_spec);
+        return try self.declarationImplementationSpecifierResolves(node, tsx_spec);
+    }
+
+    fn declarationImplementationSpecifierResolves(self: *Checker, node: NodeId, impl_spec: []const u8) CheckError!bool {
         if (self.sourceHasVirtualFilenameSections()) {
             const from = self.virtualSectionFilenameForNode(node) orelse return false;
             const resolved = try self.resolveVirtualRelativePath(from, impl_spec);
@@ -319628,4 +319638,20 @@ test "checker: relating expanding generic references stops at deep nesting" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
+}
+
+test "checker: a .d.ts specifier resolves to a .tsx source" {
+    const s = try newSetup(
+        \\// @allowImportingTsExtensions: true
+        \\// @noEmit: true
+        \\// @filename: /tsx.tsx
+        \\export {};
+        \\// @filename: /b.ts
+        \\import type {} from "./tsx.d.ts";
+        \\import type {} from "./missing.d.ts";
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    // Only the specifier with no source behind it is unresolved.
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.cannot_find_module));
 }
