@@ -36,49 +36,75 @@ pub const Context = struct {
     sources: std.StringHashMapUnmanaged(?[]const u8) = .empty,
     stack: std.ArrayListUnmanaged([]const u8) = .empty,
 
+    const InternalResolution = struct {
+        resolution: Resolution,
+        explicit_base_url: bool = false,
+    };
+
     pub fn resolveFile(self: *Context, requested_path: []const u8) !Resolution {
+        return (try self.resolveFileInternal(requested_path)).resolution;
+    }
+
+    fn resolveFileInternal(self: *Context, requested_path: []const u8) !InternalResolution {
         const config_path = try canonicalPath(self.arena, requested_path);
         for (self.stack.items) |ancestor| {
             if (std.ascii.eqlIgnoreCase(ancestor, config_path)) {
                 return .{
-                    .config_path = config_path,
-                    .failure = .{ .kind = .circular, .path = config_path },
+                    .resolution = .{
+                        .config_path = config_path,
+                        .failure = .{ .kind = .circular, .path = config_path },
+                    },
                 };
             }
         }
 
         const file = try self.findFile(config_path) orelse return .{
-            .config_path = config_path,
-            .failure = .{ .kind = .missing, .path = config_path },
+            .resolution = .{
+                .config_path = config_path,
+                .failure = .{ .kind = .missing, .path = config_path },
+            },
         };
         var own = tsconfig.parseString(self.gpa, self.arena, file) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{
-                .config_path = config_path,
-                .failure = .{ .kind = .invalid, .path = config_path },
+                .resolution = .{
+                    .config_path = config_path,
+                    .failure = .{ .kind = .invalid, .path = config_path },
+                },
             },
         };
         own.setFilePath(config_path);
+        const own_has_explicit_base = own.compiler_options.base_url != null;
         try normalizeOwnPathOptions(self.arena, &own, config_path);
 
         try self.stack.append(self.gpa, config_path);
         defer _ = self.stack.pop();
 
         var inherited: ?tsconfig.TsConfig = null;
+        var inherited_has_explicit_base = false;
         for (own.extends) |specifier| {
             const extended_path = try self.resolveExtendsPath(config_path, specifier) orelse return .{
-                .config_path = config_path,
-                .failure = .{ .kind = .missing, .path = try self.arena.dupe(u8, specifier) },
+                .resolution = .{
+                    .config_path = config_path,
+                    .failure = .{ .kind = .missing, .path = try self.arena.dupe(u8, specifier) },
+                },
             };
-            const extended = try self.resolveFile(extended_path);
-            if (extended.failure != null) return extended;
+            const extended = try self.resolveFileInternal(extended_path);
+            if (extended.resolution.failure != null) return extended;
             var rebased = try rebaseInheritedConfig(
                 self.arena,
-                extended.config.?,
-                extended.config_path,
+                extended.resolution.config.?,
+                extended.resolution.config_path,
                 config_path,
             );
             rebased.file_path = config_path;
+            if (extended.explicit_base_url) {
+                inherited_has_explicit_base = true;
+            } else if (inherited_has_explicit_base and rebased.compiler_options.base_url != null) {
+                // Preserve an earlier extended config's explicit baseUrl over
+                // a later extended config's synthetic paths-only origin.
+                rebased.compiler_options.base_url = null;
+            }
             inherited = if (inherited) |prior|
                 try tsconfig.merge(self.arena, prior, rebased)
             else
@@ -90,15 +116,21 @@ pub const Context = struct {
         else
             own;
         resolved.file_path = config_path;
+        const explicit_base_url = own_has_explicit_base or inherited_has_explicit_base;
         // Since TypeScript 4.1, `paths` is legal without `baseUrl`. In that
         // shape its substitutions are relative to the config that declared
-        // them. A recursively resolved parent reaches this point before it is
-        // rebased into its child, so recording the absolute origin here keeps
-        // both direct and inherited mappings faithful.
-        if (resolved.compiler_options.paths != null and resolved.compiler_options.base_url == null) {
+        // them. A child config that declares its own `paths` without an
+        // explicit `baseUrl` must resolve those substitutions relative to its
+        // own directory rather than inheriting a parent's synthetic origin.
+        if (!explicit_base_url and own.compiler_options.paths != null) {
+            resolved.compiler_options.base_url = try self.arena.dupe(u8, dirname(config_path));
+        } else if (resolved.compiler_options.paths != null and resolved.compiler_options.base_url == null) {
             resolved.compiler_options.base_url = try self.arena.dupe(u8, dirname(config_path));
         }
-        return .{ .config = resolved, .config_path = config_path };
+        return .{
+            .resolution = .{ .config = resolved, .config_path = config_path },
+            .explicit_base_url = explicit_base_url,
+        };
     }
 
     fn findFile(self: *Context, requested_path: []const u8) !?[]const u8 {
@@ -332,4 +364,45 @@ fn dirname(path: []const u8) []const u8 {
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return "/";
     if (slash == 0) return "/";
     return path[0..slash];
+}
+
+test "config_graph: child paths without baseUrl resolve relative to child dir, not parent synthetic paths base" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var fs = ts_resolver.VirtualFs.init(std.testing.allocator);
+    defer fs.deinit();
+
+    // Case 1: Parent has paths without baseUrl; child extends parent and declares its own paths without baseUrl.
+    try fs.addFile("/repo/tsconfig.json",
+        \\{"compilerOptions":{"paths":{"@pkg/core":["./packages/core/src"]}}}
+    );
+    try fs.addFile("/repo/packages/app/tsconfig.json",
+        \\{"extends":"../../tsconfig.json","compilerOptions":{"paths":{"@pkg/core":["../core/src"]}}}
+    );
+    const child_own = try resolve(std.testing.allocator, arena.allocator(), fs.fs(), "/repo/packages/app/tsconfig.json");
+    try std.testing.expect(child_own.failure == null);
+    const cfg1 = child_own.config orelse return error.TestExpectedSome;
+    try std.testing.expectEqualStrings("/repo/packages/app", cfg1.compiler_options.base_url.?);
+    try std.testing.expectEqualStrings("../core/src", cfg1.compiler_options.paths.?.substitutions[0][0]);
+
+    // Case 2: Child extends parent with paths (no baseUrl) and does NOT override paths -> keeps parent dir.
+    try fs.addFile("/repo/packages/inherit/tsconfig.json",
+        \\{"extends":"../../tsconfig.json","compilerOptions":{"noEmit":true}}
+    );
+    const child_inherit = try resolve(std.testing.allocator, arena.allocator(), fs.fs(), "/repo/packages/inherit/tsconfig.json");
+    try std.testing.expect(child_inherit.failure == null);
+    const cfg2 = child_inherit.config orelse return error.TestExpectedSome;
+    try std.testing.expectEqualStrings("/repo", cfg2.compiler_options.base_url.?);
+
+    // Case 3: Parent has explicit baseUrl; child declares its own paths without baseUrl -> preserves parent explicit baseUrl.
+    try fs.addFile("/repo/base-explicit/tsconfig.json",
+        \\{"compilerOptions":{"baseUrl":".","paths":{"@pkg/core":["./root-core/src"]}}}
+    );
+    try fs.addFile("/repo/base-explicit/sub/tsconfig.json",
+        \\{"extends":"../tsconfig.json","compilerOptions":{"paths":{"@pkg/core":["./alt-core/src"]}}}
+    );
+    const child_explicit = try resolve(std.testing.allocator, arena.allocator(), fs.fs(), "/repo/base-explicit/sub/tsconfig.json");
+    try std.testing.expect(child_explicit.failure == null);
+    const cfg3 = child_explicit.config orelse return error.TestExpectedSome;
+    try std.testing.expectEqualStrings("/repo/base-explicit", cfg3.compiler_options.base_url.?);
 }
