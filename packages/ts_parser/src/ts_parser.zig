@@ -20197,6 +20197,13 @@ pub const Parser = struct {
                 .no_substitution_template, .template_head => {
                     node = try self.parseTaggedTemplateWithTypeArgs(node, &.{});
                 },
+                .bang => {
+                    if (t.flags.preceded_by_newline) break;
+                    _ = self.advance();
+                    const sp: Span = .{ .start = self.hir.spanOf(node).start, .end = t.span.end };
+                    try self.reportNonNullOnlyInTsIfNeeded(sp.start);
+                    node = try self.builder.addNonNullExpression(sp, node);
+                },
                 else => break,
             }
         }
@@ -38526,5 +38533,49 @@ test "parser: postfix bang before slash, arrow generic fn type param, and ternar
         defer destroyTestSetup(s);
         _ = try s.parser.parseSourceFile();
         try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
+}
+
+test "parser: new callee retains postfix non-null assertions before member and call suffixes" {
+    {
+        var s = try newTestSetup("new window.YT!.Player(el, opts);");
+        defer destroyTestSetup(s);
+        const root = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+        const stmts = hir_mod.blockStmts(&s.hir, root);
+        try T.expectEqual(@as(usize, 1), stmts.len);
+        try T.expectEqual(hir_mod.NodeKind.new_expr, s.hir.kindOf(stmts[0]));
+        const new_call = hir_mod.callOf(&s.hir, stmts[0]);
+        try T.expectEqual(@as(usize, 2), hir_mod.callArgs(&s.hir, stmts[0]).len);
+        try T.expectEqual(hir_mod.NodeKind.member_access, s.hir.kindOf(new_call.callee));
+        const member = hir_mod.memberOf(&s.hir, new_call.callee);
+        try T.expectEqualStrings("Player", s.interner.get(member.name));
+        try T.expectEqual(hir_mod.NodeKind.non_null_expr, s.hir.kindOf(member.object));
+    }
+    {
+        var s = try newTestSetup("new Factory!(1);");
+        defer destroyTestSetup(s);
+        const root = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+        const stmts = hir_mod.blockStmts(&s.hir, root);
+        try T.expectEqual(@as(usize, 1), stmts.len);
+        try T.expectEqual(hir_mod.NodeKind.new_expr, s.hir.kindOf(stmts[0]));
+        const new_call = hir_mod.callOf(&s.hir, stmts[0]);
+        try T.expectEqual(@as(usize, 1), hir_mod.callArgs(&s.hir, stmts[0]).len);
+        try T.expectEqual(hir_mod.NodeKind.non_null_expr, s.hir.kindOf(new_call.callee));
+    }
+    {
+        var s = try newTestSetup("new registry![key]<number>(x);");
+        defer destroyTestSetup(s);
+        const root = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+        const stmts = hir_mod.blockStmts(&s.hir, root);
+        try T.expectEqual(@as(usize, 1), stmts.len);
+        try T.expectEqual(hir_mod.NodeKind.new_expr, s.hir.kindOf(stmts[0]));
+        try T.expectEqual(@as(usize, 1), hir_mod.callTypeArgs(&s.hir, stmts[0]).len);
+        try T.expectEqual(@as(usize, 1), hir_mod.callArgs(&s.hir, stmts[0]).len);
+        const new_call = hir_mod.callOf(&s.hir, stmts[0]);
+        try T.expectEqual(hir_mod.NodeKind.element_access, s.hir.kindOf(new_call.callee));
+        try T.expectEqual(hir_mod.NodeKind.non_null_expr, s.hir.kindOf(hir_mod.elementOf(&s.hir, new_call.callee).object));
     }
 }

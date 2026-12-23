@@ -9787,10 +9787,12 @@ pub const Printer = struct {
     fn printExpr(self: *Printer, node: NodeId, level: Level) anyerror!void {
         const kind = self.hir.kindOf(node);
         // `forbid_call` only propagates down the `new`-target call spine
-        // (member/element object, call callee). Any other expression form is
-        // a fresh context, so clear it — the leftmost atom of a spine clears
-        // it before any argument/index is printed.
-        if (kind != .member_access and kind != .element_access and kind != .call_expr) {
+        // (member/element object, call callee, and erased TS assertions). Any
+        // other expression form is a fresh context, so clear it — the leftmost
+        // atom of a spine clears it before any argument/index is printed.
+        if (kind != .member_access and kind != .element_access and kind != .call_expr and
+            kind != .non_null_expr and kind != .as_expr and kind != .satisfies_expr and kind != .type_assertion)
+        {
             self.forbid_call = false;
         }
         switch (kind) {
@@ -10820,20 +10822,6 @@ pub const Printer = struct {
 
     /// Escape cooked template text for emission inside a `` ` `` literal:
     /// backtick, backslash, and a `${` substitution opener.
-    fn writeTemplateCooked(self: *Printer, s: []const u8) !void {
-        var i: usize = 0;
-        while (i < s.len) : (i += 1) {
-            switch (s[i]) {
-                '`' => try self.write("\\`"),
-                '\\' => try self.write("\\\\"),
-                '$' => {
-                    if (i + 1 < s.len and s[i + 1] == '{') try self.write("\\$") else try self.write("$");
-                },
-                else => try self.write(s[i .. i + 1]),
-            }
-        }
-    }
-
     /// Emit a string literal from its RAW inner source bytes with
     /// Bun-compatible quote selection + escaping. Mirrors js_printer's
     /// `bestQuoteCharForString` + `writePreQuotedString`
@@ -10946,11 +10934,15 @@ pub const Printer = struct {
         try self.write("`");
         const args = hir_mod.callArgs(self.hir, node);
         if (args.len > 0 and self.hir.kindOf(args[0]) == .array_literal) {
-            const cooked = hir_mod.arrayLiteralElements(self.hir, args[0]);
+            const raw_segments = hir_mod.arrayLiteralElements(self.hir, args[0]);
             const values = args[1..];
-            for (cooked, 0..) |seg, i| {
+            for (raw_segments, 0..) |seg, i| {
                 if (self.hir.kindOf(seg) == .literal_string) {
-                    try self.writeTemplateCooked(self.interner.get(hir_mod.literalStringOf(self.hir, seg).value));
+                    // Tagged template segments are already stored as raw lexer
+                    // slices in ts_parser (matching untagged template_literal),
+                    // so emit them verbatim without double-escaping `\`, `` ` ``,
+                    // or `${`.
+                    try self.write(self.interner.get(hir_mod.literalStringOf(self.hir, seg).value));
                 }
                 if (i < values.len) {
                     try self.write("${");
@@ -18719,4 +18711,28 @@ test "emit: live_cjs_imports keeps ESM bindings live, preserves indirect call re
     const plain = try emitWithOpts("import { fmt, prefixExponent } from \"./mod\"; export const x = fmt(prefixExponent);", .{ .module_kind = .commonjs });
     defer T.allocator.free(plain);
     try T.expect(std.mem.indexOf(u8, plain, "const { fmt, prefixExponent } = require(\"./mod\");") != null);
+}
+
+test "emit: tagged templates preserve raw escape sequences verbatim" {
+    const out = try emit(
+        \\const r1 = String.raw`(?:([\w.-]+\/[\w.-]+))?#([1-9]\d*)(?![\w-])`;
+        \\const r2 = String.raw`(?<![\w/-])${r1}\n\`\${x}`;
+    );
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "String.raw`(?:([\\w.-]+\\/[\\w.-]+))?#([1-9]\\d*)(?![\\w-])`") != null);
+    try T.expect(std.mem.indexOf(u8, out, "String.raw`(?<![\\w/-])${r1}\\n\\`\\${x}`") != null);
+    // Must not double-escape backslashes.
+    try T.expect(std.mem.indexOf(u8, out, "\\\\w") == null);
+}
+
+test "emit: new callee with postfix non-null assertion preserves member chain and call parens" {
+    const out = try emit(
+        \\const a = new window.YT!.Player(el, opts);
+        \\const b = new Factory!(1);
+        \\const c = new (getYT()!).Player(2);
+    );
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "new window.YT.Player(el, opts)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "new Factory(1)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "new (getYT()).Player(2)") != null);
 }
