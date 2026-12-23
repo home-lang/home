@@ -1521,7 +1521,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\  const check = Home.startModule(process.argv[1]);
             \\  const runTests = globalThis.__home_tool_run_bun_tests;
             \\  delete globalThis.__home_tool_run_bun_tests;
-            \\  Promise.resolve().then(() => {
+            \\  Promise.all(preloadChecks.map(c => c && c.promise).concat([check && check.promise])).then(() => {
             \\    for (let i = 0; i < preloadChecks.length; i++) {
             \\      if (typeof preloadChecks[i] === 'function') preloadChecks[i]();
             \\    }
@@ -1563,8 +1563,11 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\    failure = err;
             \\  });
             \\  return () => {
-            \\    if (!settled) throw new Error('Test runner did not settle before exit');
             \\    if (hasFailure) throw failure;
+            \\    if (!settled) {
+            \\      if (typeof check === 'function') check();
+            \\      throw new Error('Test runner did not settle before exit');
+            \\    }
             \\  };
             \\})();
         ;

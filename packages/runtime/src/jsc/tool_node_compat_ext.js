@@ -4861,18 +4861,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return new PromisesInterface(input, output, completer, terminal);
       },
     };
-    const readlineMod = {
-      Interface,
-      createInterface,
-      emitKeypressEvents,
-      clearLine,
-      clearScreenDown,
-      cursorTo,
-      moveCursor,
-      promises: readlinePromises,
-    };
-    builtins.readline = readlineMod;
-    builtins['node:readline'] = readlineMod;
+    const existingRl = builtins.readline && typeof builtins.readline === 'object' ? builtins.readline : null;
+    const rlTarget = existingRl || {};
+    rlTarget.Interface = Interface;
+    rlTarget.createInterface = createInterface;
+    rlTarget.emitKeypressEvents = emitKeypressEvents;
+    if (typeof rlTarget.clearLine !== 'function') rlTarget.clearLine = clearLine;
+    if (typeof rlTarget.clearScreenDown !== 'function') rlTarget.clearScreenDown = clearScreenDown;
+    if (typeof rlTarget.cursorTo !== 'function') rlTarget.cursorTo = cursorTo;
+    if (typeof rlTarget.moveCursor !== 'function') rlTarget.moveCursor = moveCursor;
+    rlTarget.promises = readlinePromises;
+    builtins.readline = rlTarget;
+    builtins['node:readline'] = rlTarget;
     builtins['readline/promises'] = readlinePromises;
     builtins['node:readline/promises'] = readlinePromises;
   }

@@ -1147,7 +1147,9 @@
     let off = 0;
     while (off < size) {
       const n = fsReadInto(filePath, off, buf, off, size - off);
-      if (n <= 0) break;
+      if (typeof n === 'string') throw makeErrnoError(n, 'open', filePath);
+      if (n < 0) throw makeErrnoError('EIO', 'read', filePath);
+      if (n === 0) break;
       off += n;
     }
     return off === size ? buf : buf.subarray(0, off);
@@ -1156,6 +1158,7 @@
   function writeFileZeroCopy(filePath, data, append) {
     const bytes = toUint8(data);
     const n = fsWriteFrom(filePath, bytes, 0, bytes.byteLength, Boolean(append));
+    if (typeof n === 'string') throw makeErrnoError(n, 'open', filePath);
     if (n < 0) throw makeErrnoError('EIO', 'write', filePath);
     return n;
   }
@@ -2536,7 +2539,7 @@
           const want = Math.min(hwm, limit - offset);
           const buf = BufferCtor.allocUnsafe(want);
           const n = fsReadInto(p, offset, buf, 0, want);
-          if (n < 0) { ee.emit('error', makeErrnoError('EIO', 'read', p)); ee.emit('close'); return; }
+          if (typeof n === 'string' || n < 0) { ee.emit('error', makeErrnoError(typeof n === 'string' ? n : 'EIO', 'read', p)); ee.emit('close'); return; }
           if (n === 0) { ee.emit('end'); ee.emit('close'); return; }
           offset += n;
           const chunk = n === want ? buf : buf.subarray(0, n);
@@ -2649,7 +2652,7 @@
         }
         const p = String(targetPath);
         const o = typeof opts === 'string' ? { encoding: opts } : (opts || {});
-        if (!o.flag || o.flag === 'w' || o.flag === 'a') {
+        if ((!o.flag || o.flag === 'w' || o.flag === 'a') && o.mode === undefined) {
           const bytes = typeof data === 'string' ? BufferCtor.from(data, o.encoding || 'utf8') : toUint8(data);
           writeFileZeroCopy(p, bytes, o.flag === 'a');
           return;
