@@ -317,6 +317,7 @@ pub const Resolver = struct {
     /// mirrors tsc's lower-level lookup cache so repeated candidates can
     /// report TS6239/TS6240 instead of hitting the filesystem again.
     file_exists_cache: std.StringHashMapUnmanaged(bool) = .empty,
+    directory_exists_cache: std.StringHashMapUnmanaged(bool) = .empty,
     /// Watch mode retains file probes that failed before a resolution either
     /// succeeded or failed. A later creation at one of these paths can change
     /// import priority even when no admitted source is edited.
@@ -367,6 +368,7 @@ pub const Resolver = struct {
         self.relative_files.deinit(self.gpa);
         self.relative_file_directories.deinit(self.gpa);
         self.file_exists_cache.deinit(self.gpa);
+        self.directory_exists_cache.deinit(self.gpa);
         self.cache.deinit(self.gpa);
         self.arena.deinit();
     }
@@ -384,11 +386,13 @@ pub const Resolver = struct {
         self.relative_files.deinit(self.gpa);
         self.relative_file_directories.deinit(self.gpa);
         self.file_exists_cache.deinit(self.gpa);
+        self.directory_exists_cache.deinit(self.gpa);
         self.cache.deinit(self.gpa);
         self.package_type_module_by_directory = .empty;
         self.relative_files = .empty;
         self.relative_file_directories = .empty;
         self.file_exists_cache = .empty;
+        self.directory_exists_cache = .empty;
         self.cache = .empty;
         self.ambiguous_root = null;
         self.alternate_mode = false;
@@ -1323,6 +1327,15 @@ pub const Resolver = struct {
     /// (TS6097 "File 'X' exists - use it as a name resolution result." /
     /// TS6096 "File 'X' does not exist."). Repeated probes use the
     /// lookup cache traces TS6239/TS6240. No-op tracing when no sink.
+    fn directoryExistsCached(self: *Resolver, path: []const u8) bool {
+        if (self.directory_exists_cache.get(path)) |exists| return exists;
+        const exists = self.fs.directoryExists(path);
+        if (self.ar().dupe(u8, path)) |key| {
+            self.directory_exists_cache.put(self.gpa, key, exists) catch {};
+        } else |_| {}
+        return exists;
+    }
+
     fn fileExistsTraced(self: *Resolver, path: []const u8) ResolveError!bool {
         if (self.file_exists_cache.get(path)) |exists| {
             if (self.trace != null) {
@@ -1337,10 +1350,12 @@ pub const Resolver = struct {
         }
         if (self.relativeDirectoryFileExists(path)) |exists| {
             if (!exists) try self.recordWatchFailedLookup(path);
-            if (self.ar().dupe(u8, path)) |key| {
-                self.file_exists_cache.put(self.gpa, key, exists) catch {};
-            } else |_| {}
-            self.traceFileExists(path, exists);
+            if (self.trace != null) {
+                if (self.ar().dupe(u8, path)) |key| {
+                    self.file_exists_cache.put(self.gpa, key, exists) catch {};
+                } else |_| {}
+                self.traceFileExists(path, exists);
+            }
             return exists;
         }
         const exists = self.fs.fileExists(path);
@@ -1446,13 +1461,24 @@ pub const Resolver = struct {
             self.config.module_suffixes
         else
             &.{""};
+        var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
         for (suffixes) |suffix| {
-            const candidate = std.fmt.allocPrint(self.ar(), "{s}{s}{s}", .{ stem, suffix, ext }) catch return error.OutOfMemory;
+            const total_len = stem.len + suffix.len + ext.len;
+            const candidate: []const u8 = if (total_len <= stack_buf.len) blk: {
+                @memcpy(stack_buf[0..stem.len], stem);
+                @memcpy(stack_buf[stem.len .. stem.len + suffix.len], suffix);
+                @memcpy(stack_buf[stem.len + suffix.len .. total_len], ext);
+                break :blk stack_buf[0..total_len];
+            } else std.fmt.allocPrint(self.ar(), "{s}{s}{s}", .{ stem, suffix, ext }) catch return error.OutOfMemory;
             if (try self.fileExistsTraced(candidate)) {
+                const owned = if (total_len <= stack_buf.len)
+                    self.ar().dupe(u8, candidate) catch return error.OutOfMemory
+                else
+                    candidate;
                 return .{
-                    .path = candidate,
+                    .path = owned,
                     .source = source,
-                    .is_declaration = isDeclarationPath(candidate),
+                    .is_declaration = isDeclarationPath(owned),
                 };
             }
         }
@@ -1553,7 +1579,7 @@ pub const Resolver = struct {
         // directory-only specifier `"."` as `<dir>/` and resolves it
         // through `<dir>/index.{ts,…}`).
         const trimmed = if (dir.len > 1 and dir[dir.len - 1] == '/') dir[0 .. dir.len - 1] else dir;
-        if (!self.fs.directoryExists(trimmed)) return null;
+        if (!self.directoryExistsCached(trimmed)) return null;
         // Try package.json first.
         const pkg_path = try self.joinPath(trimmed, "package.json");
         if (self.fs.fileExists(pkg_path)) {
@@ -1570,7 +1596,7 @@ pub const Resolver = struct {
     /// `main` field selects ONE entry, and a nested `package.json`
     /// living inside the directory it names must NOT redirect again.
     fn tryDirectoryIndexNoPkg(self: *Resolver, dir: []const u8) ResolveError!?Resolution {
-        if (!self.fs.directoryExists(dir)) return null;
+        if (!self.directoryExistsCached(dir)) return null;
         const stem = std.fmt.allocPrint(self.ar(), "{s}/index", .{dir}) catch return error.OutOfMemory;
         for (self.config.extensions) |ext| {
             if (try self.tryModuleSuffixedFile(stem, ext, .index_file)) |resolution| return resolution;

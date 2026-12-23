@@ -159,6 +159,22 @@ pub const Query = struct {
         context: *const anyopaque,
         lookup: *const fn (*const anyopaque, []const u8) ?*driver.Compilation,
     };
+    const ResolveKey = struct {
+        path: []const u8,
+        name: []const u8,
+    };
+    const ResolveKeyContext = struct {
+        pub fn hash(_: ResolveKeyContext, key: ResolveKey) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(key.path);
+            h.update(&.{0});
+            h.update(key.name);
+            return h.final();
+        }
+        pub fn eql(_: ResolveKeyContext, a: ResolveKey, b: ResolveKey) bool {
+            return std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.path, b.path);
+        }
+    };
     /// A compiler host may resolve physical paths that are outside its
     /// current Program. Apply admission before consulting cached owners too.
     source_filter: ?SourceFilter = null,
@@ -176,6 +192,7 @@ pub const Query = struct {
     ambient_indexed: std.AutoHashMapUnmanaged(*const driver.Compilation, void) = .empty,
     ambient_indexed_count: usize = 0,
     ambient_modules: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(ScopedOwner)) = .empty,
+    resolve_cache: std.HashMapUnmanaged(ResolveKey, Origins, ResolveKeyContext, 80) = .empty,
     pending: std.ArrayListUnmanaged(State) = .empty,
     visited: std.HashMapUnmanaged(State, void, StateContext, 80) = .empty,
     result: Origins = .{},
@@ -188,6 +205,7 @@ pub const Query = struct {
 
     pub fn deinit(self: *Query) void {
         self.indexes.deinit(self.gpa);
+        self.resolve_cache.deinit(self.gpa);
         self.ambient_indexed.deinit(self.gpa);
         self.ambient_modules.deinit(self.gpa);
         self.index_arena.deinit();
@@ -207,6 +225,9 @@ pub const Query = struct {
 
     pub fn borrow(self: *Query, path: []const u8, source: *driver.Compilation) !void {
         std.debug.assert(!self.files.contains(path));
+        if (source.source_markers.contains("module") and source.source_markers.contains("declare")) {
+            self.resolve_cache.clearRetainingCapacity();
+        }
         try self.ordered_files.ensureUnusedCapacity(self.gpa, 1);
         try self.files.put(self.gpa, path, .{ .compilation = source, .owned = false });
         self.ordered_files.appendAssumeCapacity(path);
@@ -491,11 +512,21 @@ pub const Query = struct {
     }
 
     pub fn resolve(self: *Query, path: []const u8, name: []const u8) !Origins {
+        if (self.source_filter == null) {
+            if (self.resolve_cache.get(.{ .path = path, .name = name })) |cached| return cached;
+        }
         self.pending.clearRetainingCapacity();
         self.visited.clearRetainingCapacity();
         self.result = .{};
         try self.enqueue(.{ .path = path, .name = name });
-        return self.finish();
+        const result = try self.finish();
+        if (self.source_filter == null) {
+            const arena = self.index_arena.allocator();
+            const key_path = try arena.dupe(u8, path);
+            const key_name = try arena.dupe(u8, name);
+            try self.resolve_cache.put(self.gpa, .{ .path = key_path, .name = key_name }, result);
+        }
+        return result;
     }
 
     pub fn resolveModule(self: *Query, specifier: []const u8, from: []const u8, name: []const u8) !Origins {

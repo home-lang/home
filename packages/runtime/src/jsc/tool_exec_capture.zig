@@ -34,6 +34,13 @@ fn stop(pid: std.posix.pid_t) void {
     // cannot have been recycled, even when two streams fail concurrently.
     _ = std.c.kill(pid, .KILL);
 }
+fn stopWithSignal(pid: std.posix.pid_t, sig: u8) void {
+    if (sig == 0 or sig > 64) {
+        _ = std.c.kill(pid, .KILL);
+        return;
+    }
+    _ = std.c.kill(pid, @enumFromInt(sig));
+}
 fn readPipe(io: std.Io, stream: *Stream) std.Io.Cancelable!void {
     defer stream.file.close(io);
     var storage: [8192]u8 = undefined;
@@ -72,6 +79,7 @@ pub const Options = struct {
     stdio: [3]Stdio = .{ .pipe, .pipe, .pipe },
     search_path: bool = false,
     timeout_ms: u64 = 0,
+    kill_signal: u8 = 9,
 };
 
 fn nowMonotonicNs() u64 {
@@ -83,6 +91,7 @@ fn nowMonotonicNs() u64 {
 const Watchdog = struct {
     pid: std.posix.pid_t,
     deadline_ns: u64,
+    kill_signal: u8 = 9,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     timed_out: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
@@ -91,7 +100,7 @@ fn runWatchdog(wd: *Watchdog) void {
     while (!wd.done.load(.acquire)) {
         if (nowMonotonicNs() >= wd.deadline_ns) {
             wd.timed_out.store(true, .release);
-            stop(wd.pid);
+            stopWithSignal(wd.pid, wd.kill_signal);
             return;
         }
         var req = std.c.timespec{ .sec = 0, .nsec = 5 * 1_000_000 };
@@ -179,6 +188,7 @@ pub fn runOptions(allocator: std.mem.Allocator, io: std.Io, argv: []const []cons
     var wd: Watchdog = .{
         .pid = pid,
         .deadline_ns = if (options.timeout_ms > 0) nowMonotonicNs() +| (options.timeout_ms *| 1_000_000) else 0,
+        .kill_signal = options.kill_signal,
     };
     var wd_thread: ?std.Thread = null;
     if (options.timeout_ms > 0) {
@@ -229,7 +239,7 @@ pub fn runOptions(allocator: std.mem.Allocator, io: std.Io, argv: []const []cons
             }
             if (nowMonotonicNs() >= wd.deadline_ns) {
                 wd.timed_out.store(true, .release);
-                stop(pid);
+                stopWithSignal(pid, wd.kill_signal);
                 term = try child.wait(io);
                 break;
             }

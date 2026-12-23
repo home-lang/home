@@ -1637,12 +1637,26 @@ pub const Builder = struct {
 
     /// Allocate a new node and return its NodeId.
     fn newNode(self: *Builder, kind: NodeKind, span: Span, payload: u32) !NodeId {
-        const id: NodeId = @intCast(self.hir.kinds.items.len);
-        try self.hir.kinds.append(self.hir.gpa, kind);
-        try self.hir.spans.append(self.hir.gpa, span);
-        try self.hir.parents.append(self.hir.gpa, self.currentParent());
-        try self.hir.types.append(self.hir.gpa, reserved_type_ids.none);
-        try self.hir.payloads.append(self.hir.gpa, payload);
+        const len = self.hir.kinds.items.len;
+        if (len == self.hir.kinds.capacity or
+            len == self.hir.spans.capacity or
+            len == self.hir.parents.capacity or
+            len == self.hir.types.capacity or
+            len == self.hir.payloads.capacity)
+        {
+            const gpa = self.hir.gpa;
+            try self.hir.kinds.ensureUnusedCapacity(gpa, 1);
+            try self.hir.spans.ensureUnusedCapacity(gpa, 1);
+            try self.hir.parents.ensureUnusedCapacity(gpa, 1);
+            try self.hir.types.ensureUnusedCapacity(gpa, 1);
+            try self.hir.payloads.ensureUnusedCapacity(gpa, 1);
+        }
+        const id: NodeId = @intCast(len);
+        self.hir.kinds.appendAssumeCapacity(kind);
+        self.hir.spans.appendAssumeCapacity(span);
+        self.hir.parents.appendAssumeCapacity(self.currentParent());
+        self.hir.types.appendAssumeCapacity(reserved_type_ids.none);
+        self.hir.payloads.appendAssumeCapacity(payload);
         return id;
     }
 
