@@ -4,6 +4,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   const {
     bunApi, Buffer, cryptoApi, zlibApi, urlApi, posixPath, childProcess,
     timers, isDeepStrictEqual, isDeepEqual, inspectValue, fs, sqliteApi,
+    nativePasswordHash, nativePasswordVerify,
   } = deps;
 
   bunApi.version = '1.4.4';
@@ -2605,6 +2606,74 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     static decode(bytes) { return new BunImage(bytes); }
   }
   bunApi.Image = BunImage;
+
+  if (typeof nativePasswordHash === 'function' && typeof nativePasswordVerify === 'function') {
+    function encodePwBytes(input) {
+      if (typeof input === 'string') return new Uint8Array(Buffer.from(input, 'utf8'));
+      if (input instanceof ArrayBuffer) return new Uint8Array(input);
+      if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      throw new TypeError('Password must be a string or BufferSource');
+    }
+    function parsePasswordOpts(algorithmOrOpts) {
+      if (algorithmOrOpts === undefined || algorithmOrOpts === null) {
+        return { algoId: 2, p1: 2, p2: 65536 }; // default argon2id
+      }
+      if (typeof algorithmOrOpts === 'string') {
+        const a = algorithmOrOpts.toLowerCase();
+        if (a === 'argon2i') return { algoId: 0, p1: 2, p2: 65536 };
+        if (a === 'argon2d') return { algoId: 1, p1: 2, p2: 65536 };
+        if (a === 'argon2id') return { algoId: 2, p1: 2, p2: 65536 };
+        if (a === 'bcrypt') return { algoId: 3, p1: 10, p2: 0 };
+        throw new TypeError(`Unsupported password algorithm: ${algorithmOrOpts}`);
+      }
+      if (typeof algorithmOrOpts !== 'object') {
+        throw new TypeError('Password options must be an algorithm string or options object');
+      }
+      const a = String(algorithmOrOpts.algorithm || 'argon2id').toLowerCase();
+      if (a === 'bcrypt') {
+        const cost = algorithmOrOpts.cost !== undefined ? Number(algorithmOrOpts.cost) : 10;
+        if (!Number.isInteger(cost) || cost < 4 || cost > 31) {
+          throw new RangeError('bcrypt cost must be an integer between 4 and 31');
+        }
+        return { algoId: 3, p1: cost, p2: 0 };
+      }
+      const algoId = a === 'argon2i' ? 0 : (a === 'argon2d' ? 1 : (a === 'argon2id' ? 2 : -1));
+      if (algoId === -1) throw new TypeError(`Unsupported password algorithm: ${a}`);
+      const timeCost = algorithmOrOpts.timeCost !== undefined ? Number(algorithmOrOpts.timeCost) : 2;
+      const memoryCost = algorithmOrOpts.memoryCost !== undefined ? Number(algorithmOrOpts.memoryCost) : 65536;
+      if (!Number.isInteger(timeCost) || timeCost < 1) throw new RangeError('argon2 timeCost must be a positive integer');
+      if (!Number.isInteger(memoryCost) || memoryCost < 8) throw new RangeError('argon2 memoryCost must be an integer >= 8');
+      return { algoId, p1: timeCost, p2: memoryCost };
+    }
+    const passwordApi = {
+      hashSync(password, algorithm) {
+        const pwBytes = encodePwBytes(password);
+        const { algoId, p1, p2 } = parsePasswordOpts(algorithm);
+        const res = nativePasswordHash(pwBytes, algoId, p1, p2);
+        if (typeof res !== 'string') throw new Error('Password hashing failed');
+        return res;
+      },
+      verifySync(password, hash, algorithm) {
+        const pwBytes = encodePwBytes(password);
+        const hashBytes = encodePwBytes(hash);
+        if (algorithm !== undefined) {
+          const a = String(algorithm).toLowerCase();
+          const hStr = Buffer.from(hashBytes).toString('utf8');
+          if (a === 'bcrypt' && !hStr.startsWith('$2')) return false;
+          if ((a === 'argon2id' || a === 'argon2i' || a === 'argon2d') && !hStr.startsWith(`$${a}$`)) return false;
+        }
+        const rc = nativePasswordVerify(pwBytes, hashBytes);
+        return rc === 1;
+      },
+      async hash(password, algorithm) {
+        return passwordApi.hashSync(password, algorithm);
+      },
+      async verify(password, hash, algorithm) {
+        return passwordApi.verifySync(password, hash, algorithm);
+      },
+    };
+    bunApi.password = passwordApi;
+  }
 
   // ---- Bun.resolveSync & Bun.resolve ----
   if (typeof bunApi.resolveSync !== 'function') {

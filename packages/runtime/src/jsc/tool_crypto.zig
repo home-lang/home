@@ -1129,6 +1129,256 @@ fn cryptoRsa(
     return api.JSValueMakeNull(c);
 }
 
+fn aesCbcCrypt(comptime Aes: type, encrypt: bool, key: []const u8, iv: *const [16]u8, data: []const u8, out: []u8) void {
+    var prev: [16]u8 = iv.*;
+    if (encrypt) {
+        const enc = Aes.initEnc(key[0..Aes.key_bits / 8].*);
+        var offset: usize = 0;
+        while (offset < data.len) : (offset += 16) {
+            var block: [16]u8 = undefined;
+            for (0..16) |i| block[i] = data[offset + i] ^ prev[i];
+            enc.encrypt(out[offset..][0..16], &block);
+            prev = out[offset..][0..16].*;
+        }
+    } else {
+        const dec = Aes.initDec(key[0..Aes.key_bits / 8].*);
+        var offset: usize = 0;
+        while (offset < data.len) : (offset += 16) {
+            var block: [16]u8 = undefined;
+            dec.decrypt(&block, data[offset..][0..16]);
+            for (0..16) |i| out[offset + i] = block[i] ^ prev[i];
+            prev = data[offset..][0..16].*;
+        }
+    }
+}
+
+fn aesCtrCrypt(comptime Aes: type, key: []const u8, iv: *const [16]u8, data: []const u8, out: []u8) void {
+    const enc = Aes.initEnc(key[0..Aes.key_bits / 8].*);
+    var ctr: [16]u8 = iv.*;
+    var offset: usize = 0;
+    while (offset < data.len) : (offset += 16) {
+        var ks: [16]u8 = undefined;
+        enc.encrypt(&ks, &ctr);
+        const take = @min(@as(usize, 16), data.len - offset);
+        for (0..take) |i| out[offset + i] = data[offset + i] ^ ks[i];
+        // Big-endian 128-bit counter increment (matches OpenSSL/Node aes-*-ctr).
+        var idx: usize = 16;
+        while (idx > 0) {
+            idx -= 1;
+            ctr[idx] +%= 1;
+            if (ctr[idx] != 0) break;
+        }
+    }
+}
+
+/// `__home_tool_crypto_cipher(mode, encrypt, key, iv, aad, data)` -> Uint8Array | null
+/// mode 0 = chacha20-poly1305 (encrypt outputs ct||tag16; decrypt takes ct||tag16)
+/// mode 1 = aes-128-cbc / aes-256-cbc (data length must be a multiple of 16)
+/// mode 2 = aes-128-ctr / aes-256-ctr (arbitrary data length)
+fn cryptoCipher(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 6 or args[0] == null or args[2] == null or args[3] == null or args[4] == null or args[5] == null) {
+        return api.JSValueMakeNull(c);
+    }
+    const mode: i32 = @intFromFloat(api.JSValueToNumber(c, args[0], exception));
+    const encrypt = api.JSValueToBoolean(c, args[1]);
+    const key = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeNull(c);
+    const iv = sliceFromUint8Array(c, args[3], exception) orelse return api.JSValueMakeNull(c);
+    const aad = sliceFromUint8Array(c, args[4], exception) orelse return api.JSValueMakeNull(c);
+    const data = sliceFromUint8Array(c, args[5], exception) orelse return api.JSValueMakeNull(c);
+    const allocator = std.heap.smp_allocator;
+
+    if (mode == 0) {
+        const ChaCha = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+        if (key.len != ChaCha.key_length or iv.len != ChaCha.nonce_length) return api.JSValueMakeNull(c);
+        if (encrypt) {
+            const out = allocator.alloc(u8, data.len + ChaCha.tag_length) catch return api.JSValueMakeNull(c);
+            defer allocator.free(out);
+            var tag: [ChaCha.tag_length]u8 = undefined;
+            ChaCha.encrypt(out[0..data.len], &tag, data, aad, iv[0..ChaCha.nonce_length].*, key[0..ChaCha.key_length].*);
+            @memcpy(out[data.len..], &tag);
+            return managedBytes(c, out, exception);
+        } else {
+            if (data.len < ChaCha.tag_length) return api.JSValueMakeNull(c);
+            const ct_len = data.len - ChaCha.tag_length;
+            const out = allocator.alloc(u8, ct_len) catch return api.JSValueMakeNull(c);
+            defer allocator.free(out);
+            ChaCha.decrypt(out, data[0..ct_len], data[ct_len..][0..ChaCha.tag_length].*, aad, iv[0..ChaCha.nonce_length].*, key[0..ChaCha.key_length].*) catch {
+                return api.JSValueMakeNull(c);
+            };
+            return managedBytes(c, out, exception);
+        }
+    }
+
+    if (mode == 1) {
+        if (iv.len != 16 or (data.len % 16) != 0) return api.JSValueMakeNull(c);
+        if (key.len != 16 and key.len != 32) return api.JSValueMakeNull(c);
+        const out = allocator.alloc(u8, data.len) catch return api.JSValueMakeNull(c);
+        defer allocator.free(out);
+        if (key.len == 16) {
+            aesCbcCrypt(std.crypto.core.aes.Aes128, encrypt, key, iv[0..16], data, out);
+        } else {
+            aesCbcCrypt(std.crypto.core.aes.Aes256, encrypt, key, iv[0..16], data, out);
+        }
+        return managedBytes(c, out, exception);
+    }
+
+    if (mode == 2) {
+        if (iv.len != 16) return api.JSValueMakeNull(c);
+        if (key.len != 16 and key.len != 32) return api.JSValueMakeNull(c);
+        const out = allocator.alloc(u8, data.len) catch return api.JSValueMakeNull(c);
+        defer allocator.free(out);
+        if (key.len == 16) {
+            aesCtrCrypt(std.crypto.core.aes.Aes128, key, iv[0..16], data, out);
+        } else {
+            aesCtrCrypt(std.crypto.core.aes.Aes256, key, iv[0..16], data, out);
+        }
+        return managedBytes(c, out, exception);
+    }
+
+    return api.JSValueMakeNull(c);
+}
+
+/// `__home_tool_crypto_x25519(op, a?, b?)` -> Uint8Array | null
+/// op 0: generate() -> 64-byte priv(32) || pub(32)
+/// op 1: publicFromPrivate(priv32) -> 32-byte pub
+/// op 2: scalarmult(priv32, peerPub32) -> 32-byte shared secret
+fn cryptoX25519(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 1 or args[0] == null) return api.JSValueMakeNull(c);
+    const op: i32 = @intFromFloat(api.JSValueToNumber(c, args[0], exception));
+    const X25519 = std.crypto.dh.X25519;
+
+    if (op == 0) {
+        var seed: [X25519.secret_length]u8 = undefined;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        io.randomSecure(&seed) catch return api.JSValueMakeNull(c);
+        const kp = X25519.KeyPair.generateDeterministic(seed) catch return api.JSValueMakeNull(c);
+        var out: [64]u8 = undefined;
+        @memcpy(out[0..32], &kp.secret_key);
+        @memcpy(out[32..64], &kp.public_key);
+        return managedBytes(c, &out, exception);
+    }
+    if (op == 1 and count >= 2) {
+        const priv = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeNull(c);
+        if (priv.len != X25519.secret_length) return api.JSValueMakeNull(c);
+        const pub_key = X25519.recoverPublicKey(priv[0..32].*) catch return api.JSValueMakeNull(c);
+        return managedBytes(c, &pub_key, exception);
+    }
+    if (op == 2 and count >= 3) {
+        const priv = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeNull(c);
+        const peer = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeNull(c);
+        if (priv.len != X25519.secret_length or peer.len != X25519.public_length) return api.JSValueMakeNull(c);
+        const shared = X25519.scalarmult(priv[0..32].*, peer[0..32].*) catch return api.JSValueMakeNull(c);
+        return managedBytes(c, &shared, exception);
+    }
+    return api.JSValueMakeNull(c);
+}
+
+/// `__home_tool_crypto_password_hash(passwordBytes, algoId, p1, p2)` -> string | null
+/// algoId: 0=argon2i, 1=argon2d, 2=argon2id, 3=bcrypt
+fn cryptoPasswordHash(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 4 or args[0] == null or args[1] == null or args[2] == null or args[3] == null) {
+        return api.JSValueMakeNull(c);
+    }
+    const password = sliceFromUint8Array(c, args[0], exception) orelse return api.JSValueMakeNull(c);
+    const algo_id: u8 = @intFromFloat(@max(0.0, api.JSValueToNumber(c, args[1], null)));
+    const p1: u32 = @intFromFloat(@max(0.0, api.JSValueToNumber(c, args[2], null)));
+    const p2: u32 = @intFromFloat(@max(0.0, api.JSValueToNumber(c, args[3], null)));
+    const allocator = std.heap.smp_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var outbuf: [4096]u8 = undefined;
+
+    switch (algo_id) {
+        0, 1, 2 => {
+            const defaults = std.crypto.pwhash.argon2.Params.interactive_2id;
+            const params = std.crypto.pwhash.argon2.Params{
+                .t = if (p1 == 0) defaults.t else p1,
+                .m = if (p2 == 0) defaults.m else p2,
+                .p = 1,
+            };
+            const mode: std.crypto.pwhash.argon2.Mode = switch (algo_id) {
+                0 => .argon2i,
+                1 => .argon2d,
+                else => .argon2id,
+            };
+            const out = std.crypto.pwhash.argon2.strHash(password, .{
+                .allocator = allocator,
+                .params = params,
+                .mode = mode,
+                .encoding = .phc,
+            }, &outbuf, io) catch return api.JSValueMakeNull(c);
+            return rsaMakeJsString(c, out);
+        },
+        3 => {
+            const cost: u6 = @intCast(@min(@as(u32, 31), @max(@as(u32, 4), if (p1 == 0) @as(u32, 10) else p1)));
+            const out = std.crypto.pwhash.bcrypt.strHash(password, .{
+                .params = .{ .rounds_log = cost, .silently_truncate_password = true },
+                .encoding = .crypt,
+            }, &outbuf, io) catch return api.JSValueMakeNull(c);
+            return rsaMakeJsString(c, out);
+        },
+        else => return api.JSValueMakeNull(c),
+    }
+}
+
+/// `__home_tool_crypto_password_verify(passwordBytes, hashBytes)` -> 1 (ok) | 0 (mismatch) | -1 (unsupported)
+fn cryptoPasswordVerify(
+    ctx: ?*types.JSContextRef,
+    _: ?*types.JSObject,
+    _: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (count < 2 or args[0] == null or args[1] == null) return api.JSValueMakeNumber(c, 0);
+    const password = sliceFromUint8Array(c, args[0], exception) orelse return api.JSValueMakeNumber(c, 0);
+    const hash = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeNumber(c, 0);
+    if (hash.len == 0) return api.JSValueMakeNumber(c, 0);
+
+    const allocator = std.heap.smp_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    if (std.mem.startsWith(u8, hash, "$argon2")) {
+        std.crypto.pwhash.argon2.strVerify(hash, password, .{ .allocator = allocator }, io) catch |err| {
+            if (err == error.PasswordVerificationFailed) return api.JSValueMakeNumber(c, 0);
+            return api.JSValueMakeNumber(c, -1);
+        };
+        return api.JSValueMakeNumber(c, 1);
+    }
+    if (std.mem.startsWith(u8, hash, "$2")) {
+        std.crypto.pwhash.bcrypt.strVerify(hash, password, .{ .silently_truncate_password = true }) catch |err| {
+            if (err == error.PasswordVerificationFailed) return api.JSValueMakeNumber(c, 0);
+            return api.JSValueMakeNumber(c, -1);
+        };
+        return api.JSValueMakeNumber(c, 1);
+    }
+    return api.JSValueMakeNumber(c, -1);
+}
+
 fn ecdsaGenerate(comptime Curve: type, c: *types.JSContextRef, exception: api.ExceptionRef) ?*types.JSValue {
     const Scheme = std.crypto.sign.ecdsa.Ecdsa(Curve, std.crypto.hash.sha2.Sha256);
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1316,6 +1566,10 @@ pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_crypto_aes_kw", cryptoAesKw);
     callback.registerCallback(ctx, global, "__home_tool_crypto_ed25519", cryptoEd25519);
     callback.registerCallback(ctx, global, "__home_tool_crypto_rsa", cryptoRsa);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_cipher", cryptoCipher);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_x25519", cryptoX25519);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_password_hash", cryptoPasswordHash);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_password_verify", cryptoPasswordVerify);
     callback.registerCallback(ctx, global, "__home_tool_crypto_ecdsa", cryptoEcdsa);
     callback.registerCallback(ctx, global, "__home_tool_crypto_scrypt", cryptoScrypt);
 }
@@ -1341,6 +1595,56 @@ test "managed SHA256 state round trips all block boundaries and copies" {
     try std.testing.expect(decodeState(&invalid) == null);
     invalid[96] = 1;
     try std.testing.expect(decodeState(&invalid) == null);
+}
+
+test "native AES-CBC, AES-CTR, X25519, and Argon2/bcrypt round trips" {
+    const key16 = [_]u8{ 0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c };
+    const iv16 = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
+    const pt16 = [_]u8{ 0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a };
+    // NIST SP 800-38A F.2.1 AES-128-CBC Block 1 expected ciphertext
+    const expected_cbc = [_]u8{ 0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46, 0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d };
+    var ct16: [16]u8 = undefined;
+    var dec16: [16]u8 = undefined;
+    aesCbcCrypt(std.crypto.core.aes.Aes128, true, &key16, &iv16, &pt16, &ct16);
+    try std.testing.expectEqualSlices(u8, &expected_cbc, &ct16);
+    aesCbcCrypt(std.crypto.core.aes.Aes128, false, &key16, &iv16, &ct16, &dec16);
+    try std.testing.expectEqualSlices(u8, &pt16, &dec16);
+
+    // AES-128-CTR round trip on non-block-aligned payload
+    const msg = "streaming aes-ctr payload 12345";
+    var ctr_ct: [msg.len]u8 = undefined;
+    var ctr_pt: [msg.len]u8 = undefined;
+    aesCtrCrypt(std.crypto.core.aes.Aes128, &key16, &iv16, msg, &ctr_ct);
+    aesCtrCrypt(std.crypto.core.aes.Aes128, &key16, &iv16, &ctr_ct, &ctr_pt);
+    try std.testing.expectEqualSlices(u8, msg, &ctr_pt);
+
+    // X25519 RFC 7748 agreement
+    const X25519 = std.crypto.dh.X25519;
+    const alice_seed: [32]u8 = @splat(0x11);
+    const bob_seed: [32]u8 = @splat(0x22);
+    const alice = try X25519.KeyPair.generateDeterministic(alice_seed);
+    const bob = try X25519.KeyPair.generateDeterministic(bob_seed);
+    const s1 = try X25519.scalarmult(alice.secret_key, bob.public_key);
+    const s2 = try X25519.scalarmult(bob.secret_key, alice.public_key);
+    try std.testing.expectEqualSlices(u8, &s1, &s2);
+
+    // Argon2id + bcrypt round trip
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var hbuf: [512]u8 = undefined;
+    const a2 = try std.crypto.pwhash.argon2.strHash("hunter2", .{
+        .allocator = std.testing.allocator,
+        .params = .{ .t = 1, .m = 1024, .p = 1 },
+        .mode = .argon2id,
+        .encoding = .phc,
+    }, &hbuf, io);
+    try std.testing.expect(std.mem.startsWith(u8, a2, "$argon2id$"));
+    try std.crypto.pwhash.argon2.strVerify(a2, "hunter2", .{ .allocator = std.testing.allocator }, io);
+    const bc = try std.crypto.pwhash.bcrypt.strHash("hunter2", .{
+        .params = .{ .rounds_log = 4, .silently_truncate_password = true },
+        .encoding = .crypt,
+    }, &hbuf, io);
+    try std.testing.expect(std.mem.startsWith(u8, bc, "$2b$04$"));
+    try std.crypto.pwhash.bcrypt.strVerify(bc, "hunter2", .{ .silently_truncate_password = true });
 }
 
 test "AES-192-GCM and RFC 3394 AES-KW match NIST and RFC test vectors" {

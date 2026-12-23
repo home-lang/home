@@ -113,6 +113,10 @@
   const nativeCryptoAesGcm = globalThis.__home_tool_crypto_aes_gcm;
   const nativeCryptoAesKw = globalThis.__home_tool_crypto_aes_kw;
   const nativeCryptoEd25519 = globalThis.__home_tool_crypto_ed25519;
+  const nativeCryptoCipher = globalThis.__home_tool_crypto_cipher;
+  const nativeCryptoX25519 = globalThis.__home_tool_crypto_x25519;
+  const nativeCryptoPasswordHash = globalThis.__home_tool_crypto_password_hash;
+  const nativeCryptoPasswordVerify = globalThis.__home_tool_crypto_password_verify;
   const nativeCryptoEcdsa = globalThis.__home_tool_crypto_ecdsa;
   const nativeCryptoScrypt = globalThis.__home_tool_crypto_scrypt;
   delete globalThis.__home_tool_crypto_hash;
@@ -123,6 +127,10 @@
   delete globalThis.__home_tool_crypto_aes_gcm;
   delete globalThis.__home_tool_crypto_aes_kw;
   delete globalThis.__home_tool_crypto_ed25519;
+  delete globalThis.__home_tool_crypto_cipher;
+  delete globalThis.__home_tool_crypto_x25519;
+  delete globalThis.__home_tool_crypto_password_hash;
+  delete globalThis.__home_tool_crypto_password_verify;
   delete globalThis.__home_tool_crypto_ecdsa;
   delete globalThis.__home_tool_crypto_scrypt;
   const hashStates = new WeakMap();
@@ -1954,6 +1962,8 @@
     nativeAesGcm: nativeCryptoAesGcm,
     nativeAesKw: nativeCryptoAesKw,
     nativeEd25519: nativeCryptoEd25519,
+    nativeCipher: nativeCryptoCipher,
+    nativeX25519: nativeCryptoX25519,
     nativeEcdsa: nativeCryptoEcdsa,
     nativeScrypt: nativeCryptoScrypt,
   });
@@ -1973,6 +1983,8 @@
     inspectValue: nodeExtras.inspectValue,
     fs,
     sqliteApi: builtins['bun:sqlite'],
+    nativePasswordHash: nativeCryptoPasswordHash,
+    nativePasswordVerify: nativeCryptoPasswordVerify,
   });
   const bunTestFactory = globalThis.__home_tool_bun_test_factory;
   delete globalThis.__home_tool_bun_test_factory;
