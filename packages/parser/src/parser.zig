@@ -1554,17 +1554,44 @@ pub const Parser = struct {
         //   `fn name(args) RetType callconv(.C) { ... }`.
         try self.consumeOptionalCallconvSuffix();
 
-        // Parse contract clauses: requires and ensures
+        // Parse contract clauses: interleaved `requires` (preconditions) and
+        // `ensures` (postconditions) in any order.
         var requires_clauses = std.ArrayList(ast.ContractClause).empty;
-        defer requires_clauses.deinit(self.allocator);
+        errdefer {
+            for (requires_clauses.items) |clause| ast.Program.deinitExpr(clause.condition, self.allocator);
+            requires_clauses.deinit(self.allocator);
+        }
         var ensures_clauses = std.ArrayList(ast.ContractClause).empty;
-        defer ensures_clauses.deinit(self.allocator);
+        errdefer {
+            for (ensures_clauses.items) |clause| ast.Program.deinitExpr(clause.condition, self.allocator);
+            ensures_clauses.deinit(self.allocator);
+        }
 
-        // Parse requires clauses (preconditions)
-        while (self.match(&.{.Requires})) {
-            const condition = try self.expression();
+        while (self.check(.Requires) or self.check(.Ensures)) {
+            const kw_token = self.advance();
+            const is_ensures = kw_token.type == .Ensures;
+            const clause_loc = ast.SourceLocation.fromToken(kw_token);
+
+            // Optional return-value binder for postconditions: `ensures |result| cond`
+            var result_binding: ?[]const u8 = null;
+            if (is_ensures and self.match(&.{.Pipe})) {
+                const bind_tok = try self.expect(.Identifier, "Expected identifier inside 'ensures |...|'");
+                result_binding = bind_tok.lexeme;
+                _ = try self.expect(.Pipe, "Expected '|' after ensures result binding");
+            }
+
+            // Suppress struct literals so `requires flag { ... }` does not
+            // swallow the function body block as a `flag { ... }` literal.
+            self.suppress_struct_literal += 1;
+            const condition = self.expression() catch |err| {
+                self.suppress_struct_literal -= 1;
+                return err;
+            };
+            self.suppress_struct_literal -= 1;
+            errdefer ast.Program.deinitExpr(condition, self.allocator);
+
             var message: ?[]const u8 = null;
-            // Optional message: requires expr, "message"
+            // Optional message: requires/ensures expr, "message"
             if (self.match(&.{.Comma})) {
                 const msg_token = try self.expect(.String, "Expected string message after ','");
                 // Remove quotes from string
@@ -1573,28 +1600,18 @@ pub const Parser = struct {
                 else
                     msg_token.lexeme;
             }
-            try requires_clauses.append(self.allocator, .{
-                .condition = condition,
-                .message = message,
-            });
-        }
 
-        // Parse ensures clauses (postconditions)
-        // Syntax: ensures |result| condition or ensures condition
-        while (self.match(&.{.Ensures})) {
-            const condition = try self.expression();
-            var message: ?[]const u8 = null;
-            if (self.match(&.{.Comma})) {
-                const msg_token = try self.expect(.String, "Expected string message after ','");
-                message = if (msg_token.lexeme.len >= 2)
-                    msg_token.lexeme[1 .. msg_token.lexeme.len - 1]
-                else
-                    msg_token.lexeme;
-            }
-            try ensures_clauses.append(self.allocator, .{
+            const clause = ast.ContractClause{
                 .condition = condition,
                 .message = message,
-            });
+                .result_binding = result_binding,
+                .loc = clause_loc,
+            };
+            if (is_ensures) {
+                try ensures_clauses.append(self.allocator, clause);
+            } else {
+                try requires_clauses.append(self.allocator, clause);
+            }
         }
 
         // Parse optional where clause (skip it for now - just consume tokens until '{' or newline for extern)

@@ -64,6 +64,8 @@ pub const Options = struct {
     windows_gui: bool = false,
     macos_app: bool = false,
     dump_ir: bool = false,
+    emit_axioms: bool = false,
+    axioms_path: ?[]const u8 = null,
 
     pub fn keepSlice(self: *const Options) []const []const u8 {
         return self.keep_features[0..self.keep_count];
@@ -114,6 +116,8 @@ pub const CheckOptions = struct {
     kernel_mode: bool = false,
     aot: bool = false,
     explain: ExplainMode = .text,
+    emit_axioms: bool = false,
+    axioms_path: ?[]const u8 = null,
 };
 
 pub const CheckErrorKind = enum {
@@ -123,6 +127,8 @@ pub const CheckErrorKind = enum {
     unsupported_explain,
     explain_requires_aot,
     kernel_conflicts_with_aot,
+    empty_axioms_path,
+    emit_axioms_conflicts_with_aot,
 };
 
 pub const CheckParseError = struct {
@@ -141,6 +147,8 @@ pub fn parseCheck(args: []const [:0]const u8) CheckParseResult {
     var aot = false;
     var explain: ExplainMode = .text;
     var explain_explicit = false;
+    var emit_axioms = false;
+    var axioms_path: ?[]const u8 = null;
     var positional_only = false;
 
     for (args) |raw| {
@@ -154,6 +162,15 @@ pub fn parseCheck(args: []const [:0]const u8) CheckParseResult {
                 kernel_mode = true;
             } else if (std.mem.eql(u8, arg, "--aot")) {
                 aot = true;
+            } else if (std.mem.eql(u8, arg, "--emit-axioms")) {
+                emit_axioms = true;
+            } else if (std.mem.startsWith(u8, arg, "--emit-axioms=")) {
+                const value = arg["--emit-axioms=".len..];
+                if (value.len == 0) {
+                    return .{ .err = .{ .kind = .empty_axioms_path, .argument = arg } };
+                }
+                emit_axioms = true;
+                axioms_path = value;
             } else if (std.mem.eql(u8, arg, "--explain") or
                 std.mem.eql(u8, arg, "--explain-aot") or
                 std.mem.eql(u8, arg, "--explain=text"))
@@ -181,6 +198,9 @@ pub fn parseCheck(args: []const [:0]const u8) CheckParseResult {
     if (kernel_mode and aot) {
         return .{ .err = .{ .kind = .kernel_conflicts_with_aot } };
     }
+    if (emit_axioms and aot) {
+        return .{ .err = .{ .kind = .emit_axioms_conflicts_with_aot } };
+    }
     if (explain_explicit and !aot) {
         return .{ .err = .{ .kind = .explain_requires_aot } };
     }
@@ -190,6 +210,127 @@ pub fn parseCheck(args: []const [:0]const u8) CheckParseResult {
         .kernel_mode = kernel_mode,
         .aot = aot,
         .explain = explain,
+        .emit_axioms = emit_axioms,
+        .axioms_path = axioms_path,
+    } };
+}
+
+pub const VerifyFormat = enum {
+    text,
+    json,
+};
+
+pub const VerifyOptions = struct {
+    target: []const u8,
+    kernel_mode: bool = false,
+    only_prefix: ?[]const u8 = null,
+    format: VerifyFormat = .text,
+    emit_axioms: bool = false,
+    axioms_path: ?[]const u8 = null,
+};
+
+pub const VerifyErrorKind = enum {
+    missing_path,
+    duplicate_path,
+    unknown_option,
+    missing_only_value,
+    empty_only_value,
+    missing_format_value,
+    unsupported_format,
+    empty_axioms_path,
+};
+
+pub const VerifyParseError = struct {
+    kind: VerifyErrorKind,
+    argument: ?[]const u8 = null,
+};
+
+pub const VerifyParseResult = union(enum) {
+    ok: VerifyOptions,
+    err: VerifyParseError,
+};
+
+pub fn parseVerify(args: []const [:0]const u8) VerifyParseResult {
+    var target: ?[]const u8 = null;
+    var kernel_mode = false;
+    var only_prefix: ?[]const u8 = null;
+    var format: VerifyFormat = .text;
+    var emit_axioms = false;
+    var axioms_path: ?[]const u8 = null;
+    var positional_only = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (!positional_only and std.mem.eql(u8, arg, "--")) {
+            positional_only = true;
+            continue;
+        }
+        if (!positional_only and std.mem.startsWith(u8, arg, "-") and arg.len > 1) {
+            if (std.mem.eql(u8, arg, "--kernel")) {
+                kernel_mode = true;
+            } else if (std.mem.eql(u8, arg, "--only")) {
+                if (i + 1 >= args.len) {
+                    return .{ .err = .{ .kind = .missing_only_value, .argument = arg } };
+                }
+                i += 1;
+                if (args[i].len == 0) {
+                    return .{ .err = .{ .kind = .empty_only_value, .argument = arg } };
+                }
+                only_prefix = args[i];
+            } else if (std.mem.startsWith(u8, arg, "--only=")) {
+                const value = arg["--only=".len..];
+                if (value.len == 0) {
+                    return .{ .err = .{ .kind = .empty_only_value, .argument = arg } };
+                }
+                only_prefix = value;
+            } else if (std.mem.eql(u8, arg, "--json") or std.mem.eql(u8, arg, "--format=json")) {
+                format = .json;
+            } else if (std.mem.eql(u8, arg, "--format=text")) {
+                format = .text;
+            } else if (std.mem.eql(u8, arg, "--format")) {
+                if (i + 1 >= args.len) {
+                    return .{ .err = .{ .kind = .missing_format_value, .argument = arg } };
+                }
+                i += 1;
+                if (std.mem.eql(u8, args[i], "text")) {
+                    format = .text;
+                } else if (std.mem.eql(u8, args[i], "json")) {
+                    format = .json;
+                } else {
+                    return .{ .err = .{ .kind = .unsupported_format, .argument = args[i] } };
+                }
+            } else if (std.mem.startsWith(u8, arg, "--format=")) {
+                return .{ .err = .{ .kind = .unsupported_format, .argument = arg["--format=".len..] } };
+            } else if (std.mem.eql(u8, arg, "--emit-axioms")) {
+                emit_axioms = true;
+            } else if (std.mem.startsWith(u8, arg, "--emit-axioms=")) {
+                const value = arg["--emit-axioms=".len..];
+                if (value.len == 0) {
+                    return .{ .err = .{ .kind = .empty_axioms_path, .argument = arg } };
+                }
+                emit_axioms = true;
+                axioms_path = value;
+            } else {
+                return .{ .err = .{ .kind = .unknown_option, .argument = arg } };
+            }
+            continue;
+        }
+
+        if (target != null) {
+            return .{ .err = .{ .kind = .duplicate_path, .argument = arg } };
+        }
+        target = arg;
+    }
+
+    const path = target orelse return .{ .err = .{ .kind = .missing_path } };
+    return .{ .ok = .{
+        .target = path,
+        .kernel_mode = kernel_mode,
+        .only_prefix = only_prefix,
+        .format = format,
+        .emit_axioms = emit_axioms,
+        .axioms_path = axioms_path,
     } };
 }
 
@@ -290,6 +431,8 @@ fn parseImpl(args: []const [:0]const u8, default_compile_aot: bool) ParseResult 
     var windows_gui = false;
     var macos_app = false;
     var dump_ir = false;
+    var emit_axioms = false;
+    var axioms_path: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -368,6 +511,13 @@ fn parseImpl(args: []const [:0]const u8, default_compile_aot: bool) ParseResult 
             macos_app = true;
         } else if (std.mem.eql(u8, arg, "--dump-ir")) {
             dump_ir = true;
+        } else if (std.mem.eql(u8, arg, "--emit-axioms")) {
+            emit_axioms = true;
+        } else if (std.mem.startsWith(u8, arg, "--emit-axioms=")) {
+            const value = arg["--emit-axioms=".len..];
+            if (value.len == 0) return .{ .err = .{ .kind = .empty_value, .argument = "--emit-axioms" } };
+            emit_axioms = true;
+            axioms_path = value;
         } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--outfile")) {
             if (i + 1 >= args.len) return .{ .err = .{ .kind = .missing_value, .argument = arg } };
             i += 1;
@@ -504,6 +654,8 @@ fn parseImpl(args: []const [:0]const u8, default_compile_aot: bool) ParseResult 
         .windows_gui = windows_gui,
         .macos_app = macos_app,
         .dump_ir = dump_ir,
+        .emit_axioms = emit_axioms,
+        .axioms_path = axioms_path,
     } };
 }
 
@@ -776,12 +928,100 @@ test "check options reject unknown flags, missing/duplicate paths, and conflicts
         .{ .args = &.{ "--aot", "--explain=xml", "cli.ts" }, .kind = .unsupported_explain },
         .{ .args = &.{ "--explain=json", "cli.ts" }, .kind = .explain_requires_aot },
         .{ .args = &.{ "--kernel", "--aot", "uart.home" }, .kind = .kernel_conflicts_with_aot },
+        .{ .args = &.{ "--emit-axioms=", "app.home" }, .kind = .empty_axioms_path },
+        .{ .args = &.{ "--emit-axioms", "--aot", "app.ts" }, .kind = .emit_axioms_conflicts_with_aot },
     };
 
     for (cases) |c| {
         switch (parseCheck(c.args)) {
             .err => |e| try std.testing.expectEqual(c.kind, e.kind),
             .ok => return error.ExpectedCheckParseError,
+        }
+    }
+}
+
+test "check and build options support --emit-axioms[=<path>] (RFC 0002)" {
+    const check_default = [_][:0]const u8{ "--emit-axioms", "app.home" };
+    const check_default_opts = switch (parseCheck(&check_default)) {
+        .ok => |v| v,
+        .err => return error.ExpectedCheckOptions,
+    };
+    try std.testing.expect(check_default_opts.emit_axioms);
+    try std.testing.expect(check_default_opts.axioms_path == null);
+    try std.testing.expectEqualStrings("app.home", check_default_opts.target);
+
+    const check_custom = [_][:0]const u8{ "app.home", "--emit-axioms=out.verdict.axioms" };
+    const check_custom_opts = switch (parseCheck(&check_custom)) {
+        .ok => |v| v,
+        .err => return error.ExpectedCheckOptions,
+    };
+    try std.testing.expect(check_custom_opts.emit_axioms);
+    try std.testing.expectEqualStrings("out.verdict.axioms", check_custom_opts.axioms_path.?);
+
+    const build_default = [_][:0]const u8{ "--emit-axioms", "app.home" };
+    const build_default_opts = switch (parse(&build_default)) {
+        .ok => |v| v,
+        .err => return error.ExpectedBuildOptions,
+    };
+    try std.testing.expect(build_default_opts.emit_axioms);
+    try std.testing.expect(build_default_opts.axioms_path == null);
+
+    const build_custom = [_][:0]const u8{ "--emit-axioms=-", "app.home" };
+    const build_custom_opts = switch (parse(&build_custom)) {
+        .ok => |v| v,
+        .err => return error.ExpectedBuildOptions,
+    };
+    try std.testing.expect(build_custom_opts.emit_axioms);
+    try std.testing.expectEqualStrings("-", build_custom_opts.axioms_path.?);
+
+    const build_empty = [_][:0]const u8{ "--emit-axioms=", "app.home" };
+    switch (parse(&build_empty)) {
+        .err => |e| try std.testing.expectEqual(ErrorKind.empty_value, e.kind),
+        .ok => return error.ExpectedBuildParseError,
+    }
+}
+
+test "verify options parse --only, --format, --kernel, and --emit-axioms (RFC 0002 Phase 2)" {
+    const basic = [_][:0]const u8{ "--only", "clamp", "--format=json", "--emit-axioms=-", "math.home" };
+    const opts = switch (parseVerify(&basic)) {
+        .ok => |v| v,
+        .err => return error.ExpectedVerifyOptions,
+    };
+    try std.testing.expectEqualStrings("math.home", opts.target);
+    try std.testing.expectEqualStrings("clamp", opts.only_prefix.?);
+    try std.testing.expectEqual(VerifyFormat.json, opts.format);
+    try std.testing.expect(opts.emit_axioms);
+    try std.testing.expectEqualStrings("-", opts.axioms_path.?);
+    try std.testing.expect(!opts.kernel_mode);
+
+    const eq_only = [_][:0]const u8{ "driver.home", "--only=poke", "--kernel", "--json", "--emit-axioms" };
+    const opts2 = switch (parseVerify(&eq_only)) {
+        .ok => |v| v,
+        .err => return error.ExpectedVerifyOptions,
+    };
+    try std.testing.expectEqualStrings("poke", opts2.only_prefix.?);
+    try std.testing.expect(opts2.kernel_mode);
+    try std.testing.expectEqual(VerifyFormat.json, opts2.format);
+    try std.testing.expect(opts2.emit_axioms);
+    try std.testing.expect(opts2.axioms_path == null);
+
+    const bad_cases = [_]struct {
+        args: []const [:0]const u8,
+        kind: VerifyErrorKind,
+    }{
+        .{ .args = &.{}, .kind = .missing_path },
+        .{ .args = &.{ "a.home", "b.home" }, .kind = .duplicate_path },
+        .{ .args = &.{ "--only", }, .kind = .missing_only_value },
+        .{ .args = &.{ "--only=", "a.home" }, .kind = .empty_only_value },
+        .{ .args = &.{ "--format", }, .kind = .missing_format_value },
+        .{ .args = &.{ "--format=xml", "a.home" }, .kind = .unsupported_format },
+        .{ .args = &.{ "--emit-axioms=", "a.home" }, .kind = .empty_axioms_path },
+        .{ .args = &.{ "--unknown", "a.home" }, .kind = .unknown_option },
+    };
+    for (bad_cases) |c| {
+        switch (parseVerify(c.args)) {
+            .err => |e| try std.testing.expectEqual(c.kind, e.kind),
+            .ok => return error.ExpectedVerifyParseError,
         }
     }
 }

@@ -15,6 +15,8 @@ pub const BorrowChecker = borrow_checker_mod.BorrowChecker;
 const comptime_mod = @import("comptime");
 const ComptimeValueStore = comptime_mod.integration.ComptimeValueStore;
 const ComptimeValue = comptime_mod.ComptimeValue;
+const types_mod = @import("types");
+const VerifiedChecks = types_mod.contract_verifier.VerifiedChecks;
 const type_registry_mod = @import("type_registry.zig");
 pub const TypeRegistry = type_registry_mod.TypeRegistry;
 const checked_cast = @import("checked_cast.zig");
@@ -704,6 +706,15 @@ pub const NativeCodegen = struct {
     // Borrow checking
     /// Borrow checker for reference lifetime analysis
     borrow_checker: ?BorrowChecker,
+
+    // Proof-driven check elimination (RFC 0002 Phase 2)
+    /// Optional statically verified obligation facts from `types.contract_verifier`.
+    /// When set, proven division-by-zero and checked-overflow guards are elided.
+    verified_checks: ?*const VerifiedChecks = null,
+    /// Number of runtime division-by-zero checks elided via static proofs.
+    elided_div_checks: usize = 0,
+    /// Number of runtime checked-arithmetic overflow checks elided via static proofs.
+    elided_overflow_checks: usize = 0,
 
     // Source file location
     /// Root directory for resolving imports (project root)
@@ -8108,21 +8119,29 @@ pub const NativeCodegen = struct {
                     .Sub => try self.assembler.subRegReg(.rax, .rcx),
                     .Mul => try self.assembler.imulRegReg(.rax, .rcx),
                     .Div, .Mod, .IntDiv => {
-                        // Check for division by zero to avoid a hardware SIGFPE.
-                        try self.assembler.testRegReg(.rcx, .rcx);
-                        const jnz_patch = self.assembler.getPosition();
-                        try self.assembler.jnzRel32(0); // skip panic if rcx != 0
+                        const div_proved = if (self.verified_checks) |vc|
+                            vc.isDivNonZeroProved(binary)
+                        else
+                            false;
+                        if (div_proved) {
+                            self.elided_div_checks += 1;
+                        } else {
+                            // Check for division by zero to avoid a hardware SIGFPE.
+                            try self.assembler.testRegReg(.rcx, .rcx);
+                            const jnz_patch = self.assembler.getPosition();
+                            try self.assembler.jnzRel32(0); // skip panic if rcx != 0
 
-                        // Division by zero: exit with code 1 and a message.
-                        try self.assembler.movRegImm64(.rdi, 1);
-                        const dz_exit = self.target.x64SyscallExit();
-                        try self.assembler.movRegImm64(.rax, dz_exit);
-                        try self.assembler.syscall();
+                            // Division by zero: exit with code 1 and a message.
+                            try self.assembler.movRegImm64(.rdi, 1);
+                            const dz_exit = self.target.x64SyscallExit();
+                            try self.assembler.movRegImm64(.rax, dz_exit);
+                            try self.assembler.syscall();
 
-                        // Patch jnz to here (normal path).
-                        const ok_pos = self.assembler.getPosition();
-                        const jnz_off = @as(i32, @intCast(ok_pos)) - @as(i32, @intCast(jnz_patch + 6));
-                        try self.assembler.patchJnzRel32(jnz_patch, jnz_off);
+                            // Patch jnz to here (normal path).
+                            const ok_pos = self.assembler.getPosition();
+                            const jnz_off = @as(i32, @intCast(ok_pos)) - @as(i32, @intCast(jnz_patch + 6));
+                            try self.assembler.patchJnzRel32(jnz_patch, jnz_off);
+                        }
 
                         // Sign-extend rax into rdx, then divide.
                         try self.assembler.cqo();
@@ -8246,44 +8265,72 @@ pub const NativeCodegen = struct {
                     // before performing the op so the panic path can print
                     // them. The panic body is now large (itoa + 4 syscalls)
                     // so we must use rel32 jumps for the jno-over-panic.
-                    .CheckedAdd => try self.emitCheckedBinaryOp(
-                        .Add,
-                        "panic: integer overflow in checked add: ",
-                        " + ",
-                    ),
-                    .CheckedSub => try self.emitCheckedBinaryOp(
-                        .Sub,
-                        "panic: integer overflow in checked sub: ",
-                        " - ",
-                    ),
-                    .CheckedMul => try self.emitCheckedBinaryOp(
-                        .Mul,
-                        "panic: integer overflow in checked mul: ",
-                        " * ",
-                    ),
+                    .CheckedAdd => {
+                        if (if (self.verified_checks) |vc| vc.isOverflowFreeProved(binary) else false) {
+                            self.elided_overflow_checks += 1;
+                            try self.assembler.addRegReg(.rax, .rcx);
+                        } else {
+                            try self.emitCheckedBinaryOp(
+                                .Add,
+                                "panic: integer overflow in checked add: ",
+                                " + ",
+                            );
+                        }
+                    },
+                    .CheckedSub => {
+                        if (if (self.verified_checks) |vc| vc.isOverflowFreeProved(binary) else false) {
+                            self.elided_overflow_checks += 1;
+                            try self.assembler.subRegReg(.rax, .rcx);
+                        } else {
+                            try self.emitCheckedBinaryOp(
+                                .Sub,
+                                "panic: integer overflow in checked sub: ",
+                                " - ",
+                            );
+                        }
+                    },
+                    .CheckedMul => {
+                        if (if (self.verified_checks) |vc| vc.isOverflowFreeProved(binary) else false) {
+                            self.elided_overflow_checks += 1;
+                            try self.assembler.imulRegReg(.rax, .rcx);
+                        } else {
+                            try self.emitCheckedBinaryOp(
+                                .Mul,
+                                "panic: integer overflow in checked mul: ",
+                                " * ",
+                            );
+                        }
+                    },
                     .CheckedDiv => {
-                        // Check for division by zero before dividing. We
-                        // also capture the dividend so the panic path can
-                        // report "panic: division by zero: N / 0".
-                        try self.assembler.pushReg(.rax); // lhs (dividend)
-                        try self.assembler.pushReg(.rcx); // rhs (divisor, known 0 on panic)
-                        try self.assembler.testRegReg(.rcx, .rcx);
-                        const jnz_patch = self.assembler.getPosition();
-                        try self.assembler.jnzRel32(0); // skip panic if non-zero
-                        try self.emitCheckedOpPanic(
-                            "panic: division by zero in checked div: ",
-                            " / ",
-                        );
-                        const after_panic = self.assembler.getPosition();
-                        try self.assembler.patchJnzRel32(
-                            jnz_patch,
-                            @as(i32, @intCast(after_panic)) - @as(i32, @intCast(jnz_patch + 6)),
-                        );
-                        // Drop the two pushed operands from the happy path.
-                        try self.assembler.addRegImm(.rsp, 16);
-                        // Perform division (rax already holds dividend; cqo sign-extends).
-                        try self.assembler.cqo();
-                        try self.assembler.idivReg(.rcx);
+                        if (if (self.verified_checks) |vc| vc.isDivNonZeroProved(binary) else false) {
+                            self.elided_div_checks += 1;
+                            // Sign-extend rax into rdx, then divide directly.
+                            try self.assembler.cqo();
+                            try self.assembler.idivReg(.rcx);
+                        } else {
+                            // Check for division by zero before dividing. We
+                            // also capture the dividend so the panic path can
+                            // report "panic: division by zero: N / 0".
+                            try self.assembler.pushReg(.rax); // lhs (dividend)
+                            try self.assembler.pushReg(.rcx); // rhs (divisor, known 0 on panic)
+                            try self.assembler.testRegReg(.rcx, .rcx);
+                            const jnz_patch = self.assembler.getPosition();
+                            try self.assembler.jnzRel32(0); // skip panic if non-zero
+                            try self.emitCheckedOpPanic(
+                                "panic: division by zero in checked div: ",
+                                " / ",
+                            );
+                            const after_panic = self.assembler.getPosition();
+                            try self.assembler.patchJnzRel32(
+                                jnz_patch,
+                                @as(i32, @intCast(after_panic)) - @as(i32, @intCast(jnz_patch + 6)),
+                            );
+                            // Drop the two pushed operands from the happy path.
+                            try self.assembler.addRegImm(.rsp, 16);
+                            // Perform division (rax already holds dividend; cqo sign-extends).
+                            try self.assembler.cqo();
+                            try self.assembler.idivReg(.rcx);
+                        }
                     },
                     // Saturating arithmetic — on overflow, clamp at i64::MAX
                     // or i64::MIN based on the sign of the mathematically
