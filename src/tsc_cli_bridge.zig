@@ -311,6 +311,7 @@ export fn home_tsc_transpile_module(
             }
         }
         options.emit.commonjs_import_binding = import_binding;
+        options.emit.live_cjs_imports = true;
     }
 
     const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch return 1;
