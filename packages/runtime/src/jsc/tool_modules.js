@@ -143,7 +143,7 @@
   function isCompatMode() {
     return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
   }
-  function link(specifier, parentPath, importMode) {
+  function link(specifier, parentPath, importMode, urlSuffix) {
     if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
       return mockedRecords[specifier];
     }
@@ -154,19 +154,21 @@
     }
     const resolved = resolveNative(specifier, parentPath || '', true, importMode);
     if (resolved === null) throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
-    if (Object.prototype.hasOwnProperty.call(records, resolved.path)) {
+    const suffix = urlSuffix || '';
+    const cacheKey = suffix ? `${resolved.path}${suffix}` : resolved.path;
+    if (Object.prototype.hasOwnProperty.call(records, cacheKey)) {
       if (isCompatMode()) {
-        const existing = records[resolved.path];
-        if ((existing.state === 'evaluated' && !existing.mocked && !Object.prototype.hasOwnProperty.call(Module._cache, resolved.path)) || existing.state === 'failed') {
-          delete records[resolved.path];
+        const existing = records[cacheKey];
+        if ((existing.state === 'evaluated' && !existing.mocked && !Object.prototype.hasOwnProperty.call(Module._cache, cacheKey)) || existing.state === 'failed') {
+          delete records[cacheKey];
         }
       }
-      if (Object.prototype.hasOwnProperty.call(records, resolved.path)) return records[resolved.path];
+      if (Object.prototype.hasOwnProperty.call(records, cacheKey)) return records[cacheKey];
     }
     const payload = resolveNative(resolved.path, '');
     if (payload === null) throw new Error(`cannot emit module ${resolved.path}`);
-    const record = { payload: payload, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
-    records[payload.path] = record;
+    const record = { payload: payload, cacheKey: cacheKey, urlSuffix: suffix, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
+    records[cacheKey] = record;
     try {
       JSON.parse(payload.staticImports || '[]').forEach(function(request) {
         record.dependencies.push({ request: request, record: link(request, payload.path, true) });
@@ -181,8 +183,8 @@
     }
     return record;
   }
-  function graph(specifier, parentPath, importMode) {
-    const root = link(specifier, parentPath, importMode);
+  function graph(specifier, parentPath, importMode, urlSuffix) {
+    const root = link(specifier, parentPath, importMode, urlSuffix);
     let changed = true;
     // Async evaluation propagates through static ESM edges, including cycles.
     // This fixed point never executes module bodies.
@@ -208,13 +210,13 @@
     if (asMain) module.id = '.';
     if (payload.esModule) Object.defineProperty(module.exports, '__esModule', { value: true });
     record.module = module;
-    Module._cache[payload.path] = module;
+    Module._cache[record.cacheKey || payload.path] = module;
     if (asMain) mainModule = module;
     const slash = payload.path.lastIndexOf('/');
     const directory = slash < 0 ? '.' : payload.path.slice(0, slash);
     const localRequire = makeRequire(module);
     const metadata = Object.create(null);
-    metadata.url = fileURL(payload.path);
+    metadata.url = fileURL(payload.path) + (record.urlSuffix || '');
     metadata.path = payload.path;
     metadata.dir = directory;
     metadata.file = payload.path.slice(slash + 1);
@@ -241,6 +243,7 @@
     }
     function dynamicImport(specifier, options) {
       let request;
+      let urlSuffix = '';
       const callerAncestry = evalAncestry ? evalAncestry.getStore() : null;
       const compatMode = isCompatMode();
       try {
@@ -267,11 +270,24 @@
           }
         }
         if (request.slice(0, 5).toLowerCase() === 'file:') {
-          if (request.includes('?') || request.includes('#')) throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import URL queries and fragments are not implemented');
-          request = builtins['node:url'].fileURLToPath(request);
+          if (request.includes('?') || request.includes('#')) {
+            if (!compatMode) throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import URL queries and fragments are not implemented');
+            const parsedUrl = new builtins['node:url'].URL(request);
+            urlSuffix = `${parsedUrl.search || ''}${parsedUrl.hash || ''}`;
+            parsedUrl.search = '';
+            parsedUrl.hash = '';
+            request = builtins['node:url'].fileURLToPath(parsedUrl.href);
+          } else {
+            request = builtins['node:url'].fileURLToPath(request);
+          }
         }
         else if ((request.startsWith('/') || request.startsWith('./') || request.startsWith('../')) && (request.includes('?') || request.includes('#'))) {
-          throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import URL queries and fragments are not implemented');
+          if (!compatMode) throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import URL queries and fragments are not implemented');
+          const qIdx = request.indexOf('?');
+          const hIdx = request.indexOf('#');
+          const cut = qIdx === -1 ? hIdx : (hIdx === -1 ? qIdx : Math.min(qIdx, hIdx));
+          urlSuffix = request.slice(cut);
+          request = request.slice(0, cut);
         }
       }
       catch (error) {
@@ -280,7 +296,7 @@
       // Defer linkage and evaluation until after the current execution turn.
       // The static graph and explicit source require() remain independent.
       return Promise.resolve().then(function() {
-        const root = graph(request, payload.path, true);
+        const root = graph(request, payload.path, true, urlSuffix);
         if (!compatMode && !root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
         return evaluateAsync(root, false, [], callerAncestry);
       }).then(namespaceFor);
@@ -517,7 +533,8 @@
       if (record.payload.esModule || !record.module) throw record.error;
       record.state = 'linked';
     }
-    const cachedModule = Module._cache[record.payload.path];
+    const cacheKey = record.cacheKey || record.payload.path;
+    const cachedModule = Module._cache[cacheKey];
     if (cachedModule) {
       if (!record.module) record.module = cachedModule;
       return record;
@@ -548,7 +565,7 @@
       record.error = error;
       record.state = 'failed';
       if (!record.payload.esModule) {
-        delete Module._cache[record.payload.path];
+        delete Module._cache[cacheKey];
         if (parent && parent.children) {
           const index = parent.children.indexOf(record.module);
           if (index !== -1) parent.children.splice(index, 1);
