@@ -111,6 +111,7 @@
   const nativeCryptoHkdf = globalThis.__home_tool_crypto_hkdf;
   const nativeCryptoTimingSafeEqual = globalThis.__home_tool_crypto_timing_safe_equal;
   const nativeCryptoAesGcm = globalThis.__home_tool_crypto_aes_gcm;
+  const nativeCryptoAesKw = globalThis.__home_tool_crypto_aes_kw;
   const nativeCryptoEd25519 = globalThis.__home_tool_crypto_ed25519;
   const nativeCryptoEcdsa = globalThis.__home_tool_crypto_ecdsa;
   const nativeCryptoScrypt = globalThis.__home_tool_crypto_scrypt;
@@ -120,6 +121,7 @@
   delete globalThis.__home_tool_crypto_hkdf;
   delete globalThis.__home_tool_crypto_timing_safe_equal;
   delete globalThis.__home_tool_crypto_aes_gcm;
+  delete globalThis.__home_tool_crypto_aes_kw;
   delete globalThis.__home_tool_crypto_ed25519;
   delete globalThis.__home_tool_crypto_ecdsa;
   delete globalThis.__home_tool_crypto_scrypt;
@@ -1950,6 +1952,7 @@
     nativeHkdf: nativeCryptoHkdf,
     nativeTimingSafeEqual: nativeCryptoTimingSafeEqual,
     nativeAesGcm: nativeCryptoAesGcm,
+    nativeAesKw: nativeCryptoAesKw,
     nativeEd25519: nativeCryptoEd25519,
     nativeEcdsa: nativeCryptoEcdsa,
     nativeScrypt: nativeCryptoScrypt,

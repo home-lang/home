@@ -13642,6 +13642,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
+  // Ensure process.stdout and process.stderr expose EventEmitter methods in compat mode.
+  if (typeof process !== 'undefined' && process && typeof EventEmitter === 'function') {
+    for (const streamName of ['stdout', 'stderr']) {
+      const st = process[streamName];
+      if (st && typeof st === 'object' && typeof st.on !== 'function') {
+        const ee = new EventEmitter();
+        for (const m of [
+          'on', 'once', 'off', 'addListener', 'removeListener', 'removeAllListeners',
+          'emit', 'listeners', 'rawListeners', 'listenerCount', 'eventNames',
+          'setMaxListeners', 'getMaxListeners', 'prependListener', 'prependOnceListener',
+        ]) {
+          if (typeof ee[m] === 'function') st[m] = ee[m].bind(ee);
+        }
+      }
+    }
+  }
+
   // Expose node:tty ReadStream constructor for CLI prompt libraries (e.g. @stacksjs/clapp)
   if (builtins.tty && typeof builtins.tty.ReadStream !== 'function' && builtins.stream) {
     const BaseReadable = builtins.stream.Duplex || builtins.stream.Readable;
