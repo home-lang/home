@@ -23,8 +23,33 @@ const TranspileModuleOut = extern struct {
     import_len: usize = 0,
     dynamic_ptr: ?[*]u8 = null,
     dynamic_len: usize = 0,
+    eval_deps_ptr: ?[*]u8 = null,
+    eval_deps_len: usize = 0,
     static_imports_ptr: ?[*]u8 = null,
     static_imports_len: usize = 0,
+    is_esm: u8 = 0,
+    top_await: u8 = 0,
+};
+
+const TranspileBundleModuleOut = extern struct {
+    emitted_ptr: ?[*]u8 = null,
+    emitted_len: usize = 0,
+    meta_ptr: ?[*]u8 = null,
+    meta_len: usize = 0,
+    module_ptr: ?[*]u8 = null,
+    module_len: usize = 0,
+    import_ptr: ?[*]u8 = null,
+    import_len: usize = 0,
+    dynamic_ptr: ?[*]u8 = null,
+    dynamic_len: usize = 0,
+    static_imports_ptr: ?[*]u8 = null,
+    static_imports_len: usize = 0,
+    export_names_ptr: ?[*]u8 = null,
+    export_names_len: usize = 0,
+    star_exports_ptr: ?[*]u8 = null,
+    star_exports_len: usize = 0,
+    error_ptr: ?[*]u8 = null,
+    error_len: usize = 0,
     is_esm: u8 = 0,
     top_await: u8 = 0,
 };
@@ -36,9 +61,18 @@ extern fn home_tsc_transpile_module(
     path_len: usize,
     out: *TranspileModuleOut,
 ) callconv(.c) c_int;
-extern fn home_tsc_transpile_esm_source(
+extern fn home_tsc_transpile_bundle_module(
     src_ptr: [*]const u8,
     src_len: usize,
+    path_ptr: [*]const u8,
+    path_len: usize,
+    is_tsx: u8,
+    out: *TranspileBundleModuleOut,
+) callconv(.c) c_int;
+extern fn home_tsc_transpile_esm_source_ex(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    is_tsx: u8,
     out_ptr: *?[*]u8,
     out_len: *usize,
 ) callconv(.c) c_int;
@@ -51,7 +85,7 @@ const JSGlobalObject = opaques.JSGlobalObject;
 const g_io = std.Io.Threaded.global_single_threaded.io();
 
 // Native filenames participate in lookup, but never in source evaluation.
-const extensions = [_][]const u8{ ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json", ".node" };
+const extensions = [_][]const u8{ ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node" };
 
 fn valueToOwnedUtf8(ctx: *JSContextRef, value: *JSValue, allocator: std.mem.Allocator) ?[]u8 {
     const string = extern_fns.JSValueToStringCopy(ctx, value, null) orelse return null;
@@ -307,7 +341,7 @@ fn resolvePackage(allocator: std.mem.Allocator, specifier: []const u8, parent_di
     return null;
 }
 
-fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_path: []const u8, mode: package_exports.Mode, conditions: []const []const u8) !?[]u8 {
+fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_path: []const u8, mode: package_exports.Mode, conditions: []const []const u8, allow_dot_dir: bool) !?[]u8 {
     if (specifier.len == 0) return null;
     const parent_dir = if (parent_path.len == 0)
         "."
@@ -315,8 +349,8 @@ fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_pat
         std.fs.path.dirname(parent_path) orelse ".";
     if (specifier[0] == '#') return resolvePackageImport(allocator, specifier, parent_dir);
     // CommonJS LOAD_AS_DIRECTORY accepts the exact current/parent names too.
-    // Keep this require-only; ESM directory imports are a separate contract.
-    const dot_directory = mode == .require and
+    // Compat mode (Bun/bundler semantics) also permits `.` / `..` ESM directory imports.
+    const dot_directory = (mode == .require or allow_dot_dir) and
         (std.mem.eql(u8, specifier, ".") or std.mem.eql(u8, specifier, ".."));
     const path_like = dot_directory or std.fs.path.isAbsolute(specifier) or
         std.mem.startsWith(u8, specifier, "./") or
@@ -339,11 +373,12 @@ fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_pat
     return resolvePackage(allocator, specifier, parent_dir, mode, conditions);
 }
 
-fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, meta_binding: *?[]u8, module_binding: *?[]u8, import_binding: *?[]u8, dynamic_binding: *?[]u8, is_esm: *bool, top_await: *bool, static_imports: *?[]u8) ?[]u8 {
+fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, meta_binding: *?[]u8, module_binding: *?[]u8, import_binding: *?[]u8, dynamic_binding: *?[]u8, eval_deps_binding: *?[]u8, is_esm: *bool, top_await: *bool, static_imports: *?[]u8) ?[]u8 {
     meta_binding.* = null;
     module_binding.* = null;
     import_binding.* = null;
     dynamic_binding.* = null;
+    eval_deps_binding.* = null;
     is_esm.* = false;
     top_await.* = false;
     static_imports.* = null;
@@ -357,6 +392,7 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
         home_tsc_free_bytes(out.module_ptr, out.module_len);
         home_tsc_free_bytes(out.import_ptr, out.import_len);
         home_tsc_free_bytes(out.dynamic_ptr, out.dynamic_len);
+        home_tsc_free_bytes(out.eval_deps_ptr, out.eval_deps_len);
         home_tsc_free_bytes(out.static_imports_ptr, out.static_imports_len);
     }
     const emitted_p = out.emitted_ptr orelse return null;
@@ -366,6 +402,7 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
     if (out.module_ptr) |p| module_binding.* = allocator.dupe(u8, p[0..out.module_len]) catch return null;
     if (out.import_ptr) |p| import_binding.* = allocator.dupe(u8, p[0..out.import_len]) catch return null;
     if (out.dynamic_ptr) |p| dynamic_binding.* = allocator.dupe(u8, p[0..out.dynamic_len]) catch return null;
+    if (out.eval_deps_ptr) |p| eval_deps_binding.* = allocator.dupe(u8, p[0..out.eval_deps_len]) catch return null;
     if (out.static_imports_ptr) |p| static_imports.* = allocator.dupe(u8, p[0..out.static_imports_len]) catch return null;
     return allocator.dupe(u8, emitted_p[0..out.emitted_len]) catch null;
 }
@@ -389,7 +426,12 @@ fn resolveModuleNative(
     defer allocator.free(specifier);
     const parent_path = valueToOwnedUtf8(c, arguments[1].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(parent_path);
-    const alias = @import("tool_paths.zig").resolve(allocator, specifier, parent_path, tryPath) catch |err| {
+    const tsconfig_override = if (argument_count > 6 and arguments[6] != null and extern_fns.JSValueIsString(c, arguments[6]))
+        valueToOwnedUtf8(c, arguments[6].?, allocator) orelse return extern_fns.JSValueMakeNull(c)
+    else
+        allocator.dupe(u8, "") catch return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(tsconfig_override);
+    const alias = @import("tool_paths.zig").resolveWithOverride(allocator, specifier, parent_path, tsconfig_override, tryPath) catch |err| {
         const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
         setProperty(c, object, "error", stringValue(c, @errorName(err)));
         setProperty(c, object, "code", stringValue(c, "ERR_HOME_TSCONFIG"));
@@ -406,7 +448,8 @@ fn resolveModuleNative(
         return extern_fns.JSValueMakeNull(c);
     defer conditions.deinit();
     const mode: package_exports.Mode = if (argument_count > 3 and arguments[3] != null and extern_fns.JSValueToBoolean(c, arguments[3])) .import else .require;
-    const path = alias orelse (resolveModule(allocator, specifier, parent_path, mode, conditions.value) catch |err| {
+    const allow_dot_dir = argument_count > 5 and arguments[5] != null and extern_fns.JSValueToBoolean(c, arguments[5]);
+    const path = alias orelse (resolveModule(allocator, specifier, parent_path, mode, conditions.value, allow_dot_dir) catch |err| {
         const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
         setProperty(c, object, "error", stringValue(c, @errorName(err)));
         const code = if (err == error.ExportedFileNotFound and mode == .import) "ERR_MODULE_NOT_FOUND" else package_exports.code(err);
@@ -437,6 +480,8 @@ fn resolveModuleNative(
     var module_binding: ?[]u8 = null;
     var import_binding: ?[]u8 = null;
     var dynamic_binding: ?[]u8 = null;
+    var eval_deps_binding: ?[]u8 = null;
+    defer if (eval_deps_binding) |name| allocator.free(name);
     defer if (dynamic_binding) |name| allocator.free(name);
     defer if (import_binding) |name| allocator.free(name);
     var is_esm = false;
@@ -445,7 +490,7 @@ fn resolveModuleNative(
     defer if (static_imports) |json| allocator.free(json);
     defer if (meta_binding) |name| allocator.free(name);
     defer if (module_binding) |name| allocator.free(name);
-    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &is_esm, &top_await, &static_imports) orelse return extern_fns.JSValueMakeNull(c);
+    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(emitted);
 
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
@@ -455,6 +500,7 @@ fn resolveModuleNative(
     if (module_binding) |name| setProperty(c, object, "moduleBinding", stringValue(c, name));
     if (import_binding) |name| setProperty(c, object, "importBinding", stringValue(c, name));
     if (dynamic_binding) |name| setProperty(c, object, "dynamicImportBinding", stringValue(c, name));
+    if (eval_deps_binding) |name| setProperty(c, object, "evalDepsBinding", stringValue(c, name));
     setProperty(c, object, "esModule", extern_fns.JSValueMakeBoolean(c, is_esm));
     setProperty(c, object, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, top_await));
     if (static_imports) |json| setProperty(c, object, "staticImports", stringValue(c, json));
@@ -474,14 +520,15 @@ fn transformTypeScriptNative(
     _: extern_fns.ExceptionRef,
 ) callconv(.c) ?*JSValue {
     const c = ctx orelse return null;
-    if (count != 1 or !extern_fns.JSValueIsString(c, args[0])) return extern_fns.JSValueMakeNull(c);
+    if (count < 1 or count > 2 or !extern_fns.JSValueIsString(c, args[0])) return extern_fns.JSValueMakeNull(c);
     const allocator = std.heap.smp_allocator;
     const source = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(source);
+    const is_tsx: u8 = if (count == 2 and args[1] != null and extern_fns.JSValueToBoolean(c, args[1])) 1 else 0;
     const result = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     var out_ptr: ?[*]u8 = null;
     var out_len: usize = 0;
-    const rc = home_tsc_transpile_esm_source(source.ptr, source.len, &out_ptr, &out_len);
+    const rc = home_tsc_transpile_esm_source_ex(source.ptr, source.len, is_tsx, &out_ptr, &out_len);
     defer home_tsc_free_bytes(out_ptr, out_len);
     const out_slice: []const u8 = if (out_ptr) |p| p[0..out_len] else "";
     if (rc == 1) {
@@ -515,13 +562,112 @@ fn evaluateModuleNative(
     return extern_fns.JSEvaluateScript(c, source, null, url, 1, exception);
 }
 
+fn transpileVirtualModuleNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    argument_count: usize,
+    arguments: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const c = ctx orelse return null;
+    if (argument_count < 2 or arguments[0] == null or arguments[1] == null) return extern_fns.JSValueMakeNull(c);
+    const allocator = std.heap.smp_allocator;
+    const source = valueToOwnedUtf8(c, arguments[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(source);
+    const path = valueToOwnedUtf8(c, arguments[1].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(path);
+    var meta_binding: ?[]u8 = null;
+    var module_binding: ?[]u8 = null;
+    var import_binding: ?[]u8 = null;
+    var dynamic_binding: ?[]u8 = null;
+    var eval_deps_binding: ?[]u8 = null;
+    defer if (eval_deps_binding) |name| allocator.free(name);
+    defer if (dynamic_binding) |name| allocator.free(name);
+    defer if (import_binding) |name| allocator.free(name);
+    defer if (meta_binding) |name| allocator.free(name);
+    defer if (module_binding) |name| allocator.free(name);
+    var is_esm = false;
+    var top_await = false;
+    var static_imports: ?[]u8 = null;
+    defer if (static_imports) |json| allocator.free(json);
+    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(emitted);
+    const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
+    setProperty(c, object, "path", stringValue(c, path));
+    setProperty(c, object, "source", stringValue(c, emitted));
+    if (meta_binding) |name| setProperty(c, object, "metaBinding", stringValue(c, name));
+    if (module_binding) |name| setProperty(c, object, "moduleBinding", stringValue(c, name));
+    if (import_binding) |name| setProperty(c, object, "importBinding", stringValue(c, name));
+    if (dynamic_binding) |name| setProperty(c, object, "dynamicImportBinding", stringValue(c, name));
+    if (eval_deps_binding) |name| setProperty(c, object, "evalDepsBinding", stringValue(c, name));
+    setProperty(c, object, "esModule", extern_fns.JSValueMakeBoolean(c, is_esm));
+    setProperty(c, object, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, top_await));
+    if (static_imports) |json| setProperty(c, object, "staticImports", stringValue(c, json));
+    setProperty(c, object, "format", stringValue(c, "commonjs"));
+    return @ptrCast(object);
+}
+
+fn transpileBundleModuleNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const c = ctx orelse return null;
+    if (count < 2 or args[0] == null or args[1] == null) return extern_fns.JSValueMakeNull(c);
+    const allocator = std.heap.smp_allocator;
+    const source = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(source);
+    const path = valueToOwnedUtf8(c, args[1].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(path);
+    const is_tsx: u8 = if (count > 2 and args[2] != null and extern_fns.JSValueToBoolean(c, args[2])) 1 else 0;
+    const result = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
+    var out: TranspileBundleModuleOut = .{};
+    const rc = home_tsc_transpile_bundle_module(source.ptr, source.len, path.ptr, path.len, is_tsx, &out);
+    defer {
+        home_tsc_free_bytes(out.emitted_ptr, out.emitted_len);
+        home_tsc_free_bytes(out.meta_ptr, out.meta_len);
+        home_tsc_free_bytes(out.module_ptr, out.module_len);
+        home_tsc_free_bytes(out.import_ptr, out.import_len);
+        home_tsc_free_bytes(out.dynamic_ptr, out.dynamic_len);
+        home_tsc_free_bytes(out.static_imports_ptr, out.static_imports_len);
+        home_tsc_free_bytes(out.export_names_ptr, out.export_names_len);
+        home_tsc_free_bytes(out.star_exports_ptr, out.star_exports_len);
+        home_tsc_free_bytes(out.error_ptr, out.error_len);
+    }
+    if (rc != 0 or out.emitted_ptr == null) {
+        const err_slice: []const u8 = if (out.error_ptr) |p| p[0..out.error_len] else "TranspileFailed";
+        setProperty(c, result, "error", stringValue(c, err_slice));
+        return @ptrCast(result);
+    }
+    setProperty(c, result, "source", stringValue(c, out.emitted_ptr.?[0..out.emitted_len]));
+    if (out.meta_ptr) |p| setProperty(c, result, "metaBinding", stringValue(c, p[0..out.meta_len]));
+    if (out.module_ptr) |p| setProperty(c, result, "moduleBinding", stringValue(c, p[0..out.module_len]));
+    if (out.import_ptr) |p| setProperty(c, result, "importBinding", stringValue(c, p[0..out.import_len]));
+    if (out.dynamic_ptr) |p| setProperty(c, result, "dynamicImportBinding", stringValue(c, p[0..out.dynamic_len]));
+    if (out.static_imports_ptr) |p| setProperty(c, result, "staticImports", stringValue(c, p[0..out.static_imports_len]));
+    if (out.export_names_ptr) |p| setProperty(c, result, "exportNames", stringValue(c, p[0..out.export_names_len]));
+    if (out.star_exports_ptr) |p| setProperty(c, result, "starExports", stringValue(c, p[0..out.star_exports_len]));
+    setProperty(c, result, "esModule", extern_fns.JSValueMakeBoolean(c, out.is_esm != 0));
+    setProperty(c, result, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, out.top_await != 0));
+    return @ptrCast(result);
+}
+
 const install_glue = @embedFile("tool_modules.js");
+const bundler_glue = @embedFile("tool_bundler.js");
 
 pub fn install(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject) void {
-    installWithConditions(allocator, ctx, global, &.{});
+    installWithOptions(allocator, ctx, global, &.{}, null);
 }
 
 pub fn installWithConditions(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject, conditions: []const []const u8) void {
+    installWithOptions(allocator, ctx, global, conditions, null);
+}
+
+pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject, conditions: []const []const u8, tsconfig_override: ?[]const u8) void {
     callback.registerCallback(ctx, global, "__home_tool_transform_ts", transformTypeScriptNative);
     const transpiler = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_transpiler.js"), "home:tool-transpiler-install", 1) catch return;
     defer transpiler.deinit(allocator);
@@ -529,9 +675,16 @@ pub fn installWithConditions(allocator: std.mem.Allocator, ctx: *JSContextRef, g
     const json = std.json.Stringify.valueAlloc(allocator, conditions, .{}) catch return;
     defer allocator.free(json);
     setProperty(ctx, @ptrCast(global), "__home_tool_conditions", stringValue(ctx, json));
+    if (tsconfig_override) |override_path| {
+        setProperty(ctx, @ptrCast(global), "__home_tool_tsconfig_override", stringValue(ctx, override_path));
+    }
     callback.registerCallback(ctx, global, "__home_tool_resolve_module", resolveModuleNative);
+    callback.registerCallback(ctx, global, "__home_tool_transpile_virtual_module", transpileVirtualModuleNative);
+    callback.registerCallback(ctx, global, "__home_tool_bundle_transpile", transpileBundleModuleNative);
     if (comptime !@import("build_options").use_zig_js)
         callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-module-install", 1) catch return;
     result.deinit(allocator);
+    const bundler_res = evaluate.evaluateUtf8Detailed(allocator, ctx, bundler_glue, "home:tool-bundler-install", 1) catch return;
+    bundler_res.deinit(allocator);
 }

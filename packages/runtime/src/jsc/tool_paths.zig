@@ -74,6 +74,16 @@ pub fn resolve(
     importer: []const u8,
     try_path: *const fn (std.mem.Allocator, []const u8) ?[]u8,
 ) !?[]u8 {
+    return resolveWithOverride(allocator, specifier, importer, "", try_path);
+}
+
+pub fn resolveWithOverride(
+    allocator: std.mem.Allocator,
+    specifier: []const u8,
+    importer: []const u8,
+    tsconfig_override: []const u8,
+    try_path: *const fn (std.mem.Allocator, []const u8) ?[]u8,
+) !?[]u8 {
     if (specifier.len == 0 or specifier[0] == '#' or specifier[0] == '/' or
         std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../")) return null;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -83,64 +93,81 @@ pub fn resolve(
     const cwd = try std.process.currentPathAlloc(io, temporary);
     var directory: []const u8 = try std.fs.path.resolvePosix(temporary, &.{ cwd, parent });
     var disk: Disk = .{};
+    if (tsconfig_override.len > 0) {
+        const override_path = try std.fs.path.resolvePosix(temporary, &.{ cwd, tsconfig_override });
+        if (!Disk.fileExists(&disk, override_path)) return null;
+        return resolveFromConfigPath(allocator, temporary, &disk, override_path, specifier, try_path);
+    }
     while (true) {
         // Bun runtime aliases use the nearest config even for dependencies;
         // an installed package may supply its own config or inherit the app's.
         const path = try std.fs.path.join(temporary, &.{ directory, "tsconfig.json" });
         if (Disk.fileExists(&disk, path)) {
-            const result = try config_graph.resolve(allocator, temporary, disk.fs(), path);
-            if (result.failure) |failure| {
-                if (disk.invalid_source) return error.InvalidRuntimeConfig;
-                const message = try config_graph.formatFailure(temporary, failure);
-                std.debug.print("home-tool tsconfig: {s}\n", .{message});
-                return error.InvalidRuntimeConfig;
-            }
-            const config = result.config orelse return error.InvalidRuntimeConfig;
-            const paths = config.compiler_options.paths orelse return null;
-            // Exact keys precede wildcard keys. Among wildcard matches, prefer
-            // the longest prefix, then longest suffix; retain source order on ties.
-            var best: ?usize = null;
-            var prefix_length: usize = 0;
-            var suffix_length: usize = 0;
-            var substitution: []const u8 = "";
-            for (paths.patterns, 0..) |pattern, index| {
-                if (std.mem.count(u8, pattern, "*") > 1) return error.UnsupportedPathsWildcard;
-                const matched = resolver.matchPattern(pattern, specifier) orelse continue;
-                const star = std.mem.indexOfScalar(u8, pattern, '*');
-                if (star == null) {
-                    best = index;
-                    substitution = matched;
-                    break;
-                }
-                const suffix = pattern.len - star.? - 1;
-                if (best == null or star.? > prefix_length or (star.? == prefix_length and suffix > suffix_length)) {
-                    best = index;
-                    prefix_length = star.?;
-                    suffix_length = suffix;
-                    substitution = matched;
-                }
-            }
-            const index = best orelse return null;
-            const base = config.compiler_options.base_url orelse directory;
-            for (paths.substitutions[index]) |target| {
-                if (std.mem.count(u8, target, "*") > 1) return error.UnsupportedPathsWildcard;
-                const expanded = if (std.mem.indexOfScalar(u8, target, '*')) |star|
-                    try std.mem.concat(temporary, u8, &.{ target[0..star], substitution, target[star + 1 ..] })
-                else
-                    target;
-                const candidate = try std.fs.path.resolve(temporary, &.{ base, expanded });
-                if (try_path(allocator, candidate)) |found| {
-                    if (std.mem.endsWith(u8, found, ".d.ts") or std.mem.endsWith(u8, found, ".d.mts") or std.mem.endsWith(u8, found, ".d.cts")) {
-                        allocator.free(found);
-                        return error.UnsupportedDeclarationAlias;
-                    }
-                    return found;
-                }
-            }
-            return null;
+            return resolveFromConfigPath(allocator, temporary, &disk, path, specifier, try_path);
         }
         const next = std.fs.path.dirname(directory) orelse return null;
         if (std.mem.eql(u8, next, directory)) return null;
         directory = next;
     }
+}
+
+fn resolveFromConfigPath(
+    allocator: std.mem.Allocator,
+    temporary: std.mem.Allocator,
+    disk: *Disk,
+    path: []const u8,
+    specifier: []const u8,
+    try_path: *const fn (std.mem.Allocator, []const u8) ?[]u8,
+) !?[]u8 {
+    const directory = std.fs.path.dirname(path) orelse ".";
+    const result = try config_graph.resolve(allocator, temporary, disk.fs(), path);
+    if (result.failure) |failure| {
+        if (disk.invalid_source) return error.InvalidRuntimeConfig;
+        const message = try config_graph.formatFailure(temporary, failure);
+        std.debug.print("home-tool tsconfig: {s}\n", .{message});
+        return error.InvalidRuntimeConfig;
+    }
+    const config = result.config orelse return error.InvalidRuntimeConfig;
+    const paths = config.compiler_options.paths orelse return null;
+    // Exact keys precede wildcard keys. Among wildcard matches, prefer
+    // the longest prefix, then longest suffix; retain source order on ties.
+    var best: ?usize = null;
+    var prefix_length: usize = 0;
+    var suffix_length: usize = 0;
+    var substitution: []const u8 = "";
+    for (paths.patterns, 0..) |pattern, index| {
+        if (std.mem.count(u8, pattern, "*") > 1) return error.UnsupportedPathsWildcard;
+        const matched = resolver.matchPattern(pattern, specifier) orelse continue;
+        const star = std.mem.indexOfScalar(u8, pattern, '*');
+        if (star == null) {
+            best = index;
+            substitution = matched;
+            break;
+        }
+        const suffix = pattern.len - star.? - 1;
+        if (best == null or star.? > prefix_length or (star.? == prefix_length and suffix > suffix_length)) {
+            best = index;
+            prefix_length = star.?;
+            suffix_length = suffix;
+            substitution = matched;
+        }
+    }
+    const index = best orelse return null;
+    const base = config.compiler_options.base_url orelse directory;
+    for (paths.substitutions[index]) |target| {
+        if (std.mem.count(u8, target, "*") > 1) return error.UnsupportedPathsWildcard;
+        const expanded = if (std.mem.indexOfScalar(u8, target, '*')) |star|
+            try std.mem.concat(temporary, u8, &.{ target[0..star], substitution, target[star + 1 ..] })
+        else
+            target;
+        const candidate = try std.fs.path.resolve(temporary, &.{ base, expanded });
+        if (try_path(allocator, candidate)) |found| {
+            if (std.mem.endsWith(u8, found, ".d.ts") or std.mem.endsWith(u8, found, ".d.mts") or std.mem.endsWith(u8, found, ".d.cts")) {
+                allocator.free(found);
+                return error.UnsupportedDeclarationAlias;
+            }
+            return found;
+        }
+    }
+    return null;
 }

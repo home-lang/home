@@ -113,6 +113,8 @@
   const nativeCryptoAesGcm = globalThis.__home_tool_crypto_aes_gcm;
   const nativeCryptoAesKw = globalThis.__home_tool_crypto_aes_kw;
   const nativeCryptoEd25519 = globalThis.__home_tool_crypto_ed25519;
+  const nativeCryptoEcdsa = globalThis.__home_tool_crypto_ecdsa;
+  const nativeCryptoScrypt = globalThis.__home_tool_crypto_scrypt;
   delete globalThis.__home_tool_crypto_hash;
   delete globalThis.__home_tool_crypto_hmac;
   delete globalThis.__home_tool_crypto_pbkdf2;
@@ -121,6 +123,8 @@
   delete globalThis.__home_tool_crypto_aes_gcm;
   delete globalThis.__home_tool_crypto_aes_kw;
   delete globalThis.__home_tool_crypto_ed25519;
+  delete globalThis.__home_tool_crypto_ecdsa;
+  delete globalThis.__home_tool_crypto_scrypt;
   const hashStates = new WeakMap();
   function hashOptions(options) {
     if (options === undefined || options === null) return;
@@ -282,12 +286,31 @@
     if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new TypeError(`Expected boolean ${key}`);
     return options[key] === true;
   }
+  const FS_ERRNO_DESC = {
+    ENOENT: 'no such file or directory',
+    EEXIST: 'file already exists',
+    EISDIR: 'illegal operation on a directory',
+    ENOTDIR: 'not a directory',
+    EACCES: 'permission denied',
+    EPERM: 'operation not permitted',
+    ENOTEMPTY: 'directory not empty',
+    EINVAL: 'invalid argument',
+    EBADF: 'bad file descriptor',
+    EMFILE: 'too many open files',
+    ENOSPC: 'no space left on device',
+    EXDEV: 'cross-device link not permitted',
+    EROFS: 'read-only file system',
+    ELOOP: 'too many symbolic links encountered',
+    ENAMETOOLONG: 'file name too long',
+  };
   function fsOperation(operation, path, recursive, force, mode) {
     path = filePath(path);
     const result = nativeFs(operation, path, recursive, force, mode);
     if (result === null) throw new Error('Native filesystem operation failed');
     if (result.error) {
-      const error = new Error(`${result.error}: ${operation} '${path}'${result.detail ? ` (${result.detail})` : ''}`);
+      const desc = FS_ERRNO_DESC[result.error];
+      const prefix = desc ? `${result.error}: ${desc}, ` : `${result.error}: `;
+      const error = new Error(`${prefix}${operation} '${path}'${result.detail ? ` (${result.detail})` : ''}`);
       error.code = result.error;
       error.syscall = result.syscall || operation;
       if (result.errno !== undefined) error.errno = result.errno;
@@ -1931,6 +1954,8 @@
     nativeAesGcm: nativeCryptoAesGcm,
     nativeAesKw: nativeCryptoAesKw,
     nativeEd25519: nativeCryptoEd25519,
+    nativeEcdsa: nativeCryptoEcdsa,
+    nativeScrypt: nativeCryptoScrypt,
   });
   const bunExtrasFactory = globalThis.__home_tool_bun_extras_factory;
   delete globalThis.__home_tool_bun_extras_factory;

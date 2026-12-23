@@ -154,6 +154,26 @@ fn cryptoHash(
         var out: [std.crypto.hash.Md5.digest_length]u8 = undefined;
         std.crypto.hash.Md5.hash(data, &out, .{});
         return managedBytes(c, &out, exception);
+    } else if (alg_num == 6) {
+        var out: [std.crypto.hash.sha3.Sha3_256.digest_length]u8 = undefined;
+        std.crypto.hash.sha3.Sha3_256.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 7) {
+        var out: [std.crypto.hash.sha3.Sha3_384.digest_length]u8 = undefined;
+        std.crypto.hash.sha3.Sha3_384.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 8) {
+        var out: [std.crypto.hash.sha3.Sha3_512.digest_length]u8 = undefined;
+        std.crypto.hash.sha3.Sha3_512.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 9) {
+        var out: [std.crypto.hash.blake2.Blake2b512.digest_length]u8 = undefined;
+        std.crypto.hash.blake2.Blake2b512.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 10) {
+        var out: [std.crypto.hash.blake2.Blake2s256.digest_length]u8 = undefined;
+        std.crypto.hash.blake2.Blake2s256.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
     }
     return api.JSValueMakeBoolean(c, false);
 }
@@ -195,6 +215,31 @@ fn cryptoHmac(
         return managedBytes(c, &out, exception);
     } else if (alg_num == 5) {
         const Hmac = std.crypto.auth.hmac.HmacMd5;
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 6) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha3.Sha3_256);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 7) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha3.Sha3_384);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 8) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha3.Sha3_512);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 9) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.blake2.Blake2b512);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 10) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.blake2.Blake2s256);
         var out: [Hmac.mac_length]u8 = undefined;
         Hmac.create(&out, data, key);
         return managedBytes(c, &out, exception);
@@ -262,8 +307,18 @@ fn cryptoHkdf(
     const allocator = std.heap.smp_allocator;
     const out = allocator.alloc(u8, keylen) catch return api.JSValueMakeBoolean(c, false);
     defer allocator.free(out);
-    if (alg_num == 2) {
+    if (alg_num == 1) {
+        const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.HmacSha1);
+        if (keylen > 255 * Hkdf.prk_length) return api.JSValueMakeBoolean(c, false);
+        const prk = Hkdf.extract(salt, ikm);
+        Hkdf.expand(out, info, prk);
+    } else if (alg_num == 2) {
         const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+        if (keylen > 255 * Hkdf.prk_length) return api.JSValueMakeBoolean(c, false);
+        const prk = Hkdf.extract(salt, ikm);
+        Hkdf.expand(out, info, prk);
+    } else if (alg_num == 3) {
+        const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
         if (keylen > 255 * Hkdf.prk_length) return api.JSValueMakeBoolean(c, false);
         const prk = Hkdf.extract(salt, ikm);
         Hkdf.expand(out, info, prk);
@@ -1074,6 +1129,181 @@ fn cryptoRsa(
     return api.JSValueMakeNull(c);
 }
 
+fn ecdsaGenerate(comptime Curve: type, c: *types.JSContextRef, exception: api.ExceptionRef) ?*types.JSValue {
+    const Scheme = std.crypto.sign.ecdsa.Ecdsa(Curve, std.crypto.hash.sha2.Sha256);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const kp = Scheme.KeyPair.generate(io);
+    const priv = kp.secret_key.toBytes();
+    const pub_sec1 = kp.public_key.toUncompressedSec1();
+    var out: [priv.len + pub_sec1.len]u8 = undefined;
+    @memcpy(out[0..priv.len], &priv);
+    @memcpy(out[priv.len..], &pub_sec1);
+    return managedBytes(c, &out, exception);
+}
+
+fn ecdsaDerivePublic(comptime Curve: type, c: *types.JSContextRef, priv_bytes: []const u8, exception: api.ExceptionRef) ?*types.JSValue {
+    const Scheme = std.crypto.sign.ecdsa.Ecdsa(Curve, std.crypto.hash.sha2.Sha256);
+    if (priv_bytes.len != Scheme.SecretKey.encoded_length) return api.JSValueMakeBoolean(c, false);
+    const sk = Scheme.SecretKey.fromBytes(priv_bytes[0..Scheme.SecretKey.encoded_length].*) catch return api.JSValueMakeBoolean(c, false);
+    const kp = Scheme.KeyPair.fromSecretKey(sk) catch return api.JSValueMakeBoolean(c, false);
+    const pub_sec1 = kp.public_key.toUncompressedSec1();
+    return managedBytes(c, &pub_sec1, exception);
+}
+
+fn ecdsaSignWithHash(comptime Curve: type, comptime Hash: type, c: *types.JSContextRef, priv_bytes: []const u8, msg: []const u8, ieee: bool, exception: api.ExceptionRef) ?*types.JSValue {
+    const Scheme = std.crypto.sign.ecdsa.Ecdsa(Curve, Hash);
+    if (priv_bytes.len != Scheme.SecretKey.encoded_length) return api.JSValueMakeBoolean(c, false);
+    const sk = Scheme.SecretKey.fromBytes(priv_bytes[0..Scheme.SecretKey.encoded_length].*) catch return api.JSValueMakeBoolean(c, false);
+    const kp = Scheme.KeyPair.fromSecretKey(sk) catch return api.JSValueMakeBoolean(c, false);
+    var noise: [Scheme.noise_length]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    io.randomSecure(&noise) catch return api.JSValueMakeBoolean(c, false);
+    const sig = kp.sign(msg, noise) catch return api.JSValueMakeBoolean(c, false);
+    if (ieee) {
+        const raw = sig.toBytes();
+        return managedBytes(c, &raw, exception);
+    }
+    var der_buf: [Scheme.Signature.der_encoded_length_max]u8 = undefined;
+    const der = sig.toDer(&der_buf);
+    return managedBytes(c, der, exception);
+}
+
+fn ecdsaVerifyWithHash(comptime Curve: type, comptime Hash: type, c: *types.JSContextRef, pub_sec1: []const u8, msg: []const u8, sig_bytes: []const u8, ieee: bool) ?*types.JSValue {
+    const Scheme = std.crypto.sign.ecdsa.Ecdsa(Curve, Hash);
+    const pk = Scheme.PublicKey.fromSec1(pub_sec1) catch return api.JSValueMakeBoolean(c, false);
+    const sig = if (ieee) blk: {
+        if (sig_bytes.len != Scheme.Signature.encoded_length) return api.JSValueMakeBoolean(c, false);
+        break :blk Scheme.Signature.fromBytes(sig_bytes[0..Scheme.Signature.encoded_length].*);
+    } else Scheme.Signature.fromDer(sig_bytes) catch return api.JSValueMakeBoolean(c, false);
+    sig.verify(msg, pk) catch return api.JSValueMakeBoolean(c, false);
+    return api.JSValueMakeBoolean(c, true);
+}
+
+fn ecdsaDispatchSign(comptime Curve: type, hash_id: i32, c: *types.JSContextRef, priv_bytes: []const u8, msg: []const u8, ieee: bool, exception: api.ExceptionRef) ?*types.JSValue {
+    return switch (hash_id) {
+        0 => ecdsaSignWithHash(Curve, std.crypto.hash.sha2.Sha256, c, priv_bytes, msg, ieee, exception),
+        1 => ecdsaSignWithHash(Curve, std.crypto.hash.sha2.Sha384, c, priv_bytes, msg, ieee, exception),
+        2 => ecdsaSignWithHash(Curve, std.crypto.hash.sha2.Sha512, c, priv_bytes, msg, ieee, exception),
+        3 => ecdsaSignWithHash(Curve, std.crypto.hash.Sha1, c, priv_bytes, msg, ieee, exception),
+        else => api.JSValueMakeBoolean(c, false),
+    };
+}
+
+fn ecdsaDispatchVerify(comptime Curve: type, hash_id: i32, c: *types.JSContextRef, pub_sec1: []const u8, msg: []const u8, sig_bytes: []const u8, ieee: bool) ?*types.JSValue {
+    return switch (hash_id) {
+        0 => ecdsaVerifyWithHash(Curve, std.crypto.hash.sha2.Sha256, c, pub_sec1, msg, sig_bytes, ieee),
+        1 => ecdsaVerifyWithHash(Curve, std.crypto.hash.sha2.Sha384, c, pub_sec1, msg, sig_bytes, ieee),
+        2 => ecdsaVerifyWithHash(Curve, std.crypto.hash.sha2.Sha512, c, pub_sec1, msg, sig_bytes, ieee),
+        3 => ecdsaVerifyWithHash(Curve, std.crypto.hash.Sha1, c, pub_sec1, msg, sig_bytes, ieee),
+        else => api.JSValueMakeBoolean(c, false),
+    };
+}
+
+fn cryptoEcdsa(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count < 2 or args[0] == null or args[1] == null) return api.JSValueMakeBoolean(c, false);
+    const op: i32 = @intFromFloat(api.JSValueToNumber(c, args[0], exception));
+    const curve_id: i32 = @intFromFloat(api.JSValueToNumber(c, args[1], exception));
+
+    // op 0: generate(curveId) -> [priv || uncompressed_sec1_pub]
+    if (op == 0) {
+        return switch (curve_id) {
+            0 => ecdsaGenerate(std.crypto.ecc.P256, c, exception),
+            1 => ecdsaGenerate(std.crypto.ecc.P384, c, exception),
+            2 => ecdsaGenerate(std.crypto.ecc.Secp256k1, c, exception),
+            else => api.JSValueMakeBoolean(c, false),
+        };
+    }
+    // op 1: derivePublic(curveId, privBytes) -> uncompressed_sec1_pub
+    if (op == 1 and count >= 3) {
+        const priv = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
+        return switch (curve_id) {
+            0 => ecdsaDerivePublic(std.crypto.ecc.P256, c, priv, exception),
+            1 => ecdsaDerivePublic(std.crypto.ecc.P384, c, priv, exception),
+            2 => ecdsaDerivePublic(std.crypto.ecc.Secp256k1, c, priv, exception),
+            else => api.JSValueMakeBoolean(c, false),
+        };
+    }
+    // op 2: sign(curveId, hashId, privBytes, msgBytes, ieeeFlag) -> sigBytes
+    if (op == 2 and count >= 6) {
+        const hash_id: i32 = @intFromFloat(api.JSValueToNumber(c, args[2], exception));
+        const priv = sliceFromUint8Array(c, args[3], exception) orelse return api.JSValueMakeBoolean(c, false);
+        const msg = sliceFromUint8Array(c, args[4], exception) orelse return api.JSValueMakeBoolean(c, false);
+        const ieee = api.JSValueToBoolean(c, args[5]);
+        return switch (curve_id) {
+            0 => ecdsaDispatchSign(std.crypto.ecc.P256, hash_id, c, priv, msg, ieee, exception),
+            1 => ecdsaDispatchSign(std.crypto.ecc.P384, hash_id, c, priv, msg, ieee, exception),
+            2 => ecdsaDispatchSign(std.crypto.ecc.Secp256k1, hash_id, c, priv, msg, ieee, exception),
+            else => api.JSValueMakeBoolean(c, false),
+        };
+    }
+    // op 3: verify(curveId, hashId, pubSec1Bytes, msgBytes, sigBytes, ieeeFlag) -> bool
+    if (op == 3 and count >= 7) {
+        const hash_id: i32 = @intFromFloat(api.JSValueToNumber(c, args[2], exception));
+        const pub_sec1 = sliceFromUint8Array(c, args[3], exception) orelse return api.JSValueMakeBoolean(c, false);
+        const msg = sliceFromUint8Array(c, args[4], exception) orelse return api.JSValueMakeBoolean(c, false);
+        const sig = sliceFromUint8Array(c, args[5], exception) orelse return api.JSValueMakeBoolean(c, false);
+        const ieee = api.JSValueToBoolean(c, args[6]);
+        return switch (curve_id) {
+            0 => ecdsaDispatchVerify(std.crypto.ecc.P256, hash_id, c, pub_sec1, msg, sig, ieee),
+            1 => ecdsaDispatchVerify(std.crypto.ecc.P384, hash_id, c, pub_sec1, msg, sig, ieee),
+            2 => ecdsaDispatchVerify(std.crypto.ecc.Secp256k1, hash_id, c, pub_sec1, msg, sig, ieee),
+            else => api.JSValueMakeBoolean(c, false),
+        };
+    }
+    return api.JSValueMakeBoolean(c, false);
+}
+
+fn cryptoScrypt(
+    ctx: ?*types.JSContextRef,
+    function: ?*types.JSObject,
+    this: ?*types.JSObject,
+    count: usize,
+    args: [*c]const ?*types.JSValue,
+    exception: api.ExceptionRef,
+) callconv(.c) ?*types.JSValue {
+    _ = function;
+    _ = this;
+    const c = ctx orelse return null;
+    if (count < 6) return api.JSValueMakeNull(c);
+    const password = sliceFromUint8Array(c, args[0], exception) orelse return api.JSValueMakeNull(c);
+    const salt = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeNull(c);
+    const keylen_f = api.JSValueToNumber(c, args[2], exception);
+    const n_f = api.JSValueToNumber(c, args[3], exception);
+    const r_f = api.JSValueToNumber(c, args[4], exception);
+    const p_f = api.JSValueToNumber(c, args[5], exception);
+    const maxmem_f = if (count >= 7 and args[6] != null) api.JSValueToNumber(c, args[6], exception) else 32.0 * 1024.0 * 1024.0;
+    if (!(keylen_f >= 0 and keylen_f <= 16 * 1024 * 1024)) return api.JSValueMakeNull(c);
+    if (!(n_f >= 2 and r_f >= 1 and p_f >= 1 and maxmem_f >= 0)) return api.JSValueMakeNull(c);
+    const keylen: usize = @intFromFloat(keylen_f);
+    const n_val: u64 = @intFromFloat(n_f);
+    const r_val: u30 = @intFromFloat(@min(r_f, @as(f64, @floatFromInt(std.math.maxInt(u30)))));
+    const p_val: u30 = @intFromFloat(@min(p_f, @as(f64, @floatFromInt(std.math.maxInt(u30)))));
+    if ((n_val & (n_val - 1)) != 0) return api.JSValueMakeNull(c);
+    const ln: u6 = @intCast(@ctz(n_val));
+    if (ln == 0 or ln > 30) return api.JSValueMakeNull(c);
+    const required_mem: u128 = 128 * @as(u128, n_val) * @as(u128, r_val);
+    if (required_mem > @as(u128, @intFromFloat(maxmem_f))) return api.JSValueMakeNull(c);
+    if (keylen == 0) {
+        const empty: [0]u8 = .{};
+        return managedBytes(c, &empty, exception);
+    }
+    const allocator = std.heap.smp_allocator;
+    const out = allocator.alloc(u8, keylen) catch return api.JSValueMakeNull(c);
+    defer allocator.free(out);
+    std.crypto.pwhash.scrypt.kdf(allocator, out, password, salt, .{ .ln = ln, .r = r_val, .p = p_val }) catch return api.JSValueMakeNull(c);
+    return managedBytes(c, out, exception);
+}
+
 pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_random_bytes", randomBytes);
     callback.registerCallback(ctx, global, "__home_tool_sha256", sha256);
@@ -1086,6 +1316,8 @@ pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_crypto_aes_kw", cryptoAesKw);
     callback.registerCallback(ctx, global, "__home_tool_crypto_ed25519", cryptoEd25519);
     callback.registerCallback(ctx, global, "__home_tool_crypto_rsa", cryptoRsa);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_ecdsa", cryptoEcdsa);
+    callback.registerCallback(ctx, global, "__home_tool_crypto_scrypt", cryptoScrypt);
 }
 
 test "managed SHA256 state round trips all block boundaries and copies" {
