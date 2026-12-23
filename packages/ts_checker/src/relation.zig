@@ -421,6 +421,13 @@ pub const Engine = struct {
         context: *anyopaque,
         resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
     } = null,
+    /// The union of an enum's member literal types for its nominal type.
+    /// tsc's enum type is that union, so a `kind: MyEnum` discriminant
+    /// splits into one combination per member.
+    enum_member_union: ?struct {
+        context: *anyopaque,
+        resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
+    } = null,
     /// When true, function-type parameters are checked
     /// contravariantly (sound — matches `strictFunctionTypes`).
     /// When false (TS default for method declarations), parameters
@@ -479,6 +486,10 @@ pub const Engine = struct {
     relation_stack_depth_overflowed: bool = false,
     source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
     target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
+    /// Recursion identity of the generic reference a relation surface was
+    /// resolved from, so `isDeeplyNestedType` still sees `Option<...>`
+    /// after `resolveRelationSurface` replaced it with an object.
+    surface_origins: std.AutoHashMapUnmanaged(TypeId, u64) = .empty,
     identity_depth: u32 = 0,
     identity_source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
     identity_target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
@@ -676,6 +687,7 @@ pub const Engine = struct {
         self.identity_active.deinit(self.gpa);
         self.upper_object_targets.deinit(self.gpa);
         self.source_stack.deinit(self.gpa);
+        self.surface_origins.deinit(self.gpa);
         self.target_stack.deinit(self.gpa);
         self.identity_source_stack.deinit(self.gpa);
         self.identity_target_stack.deinit(self.gpa);
@@ -899,6 +911,8 @@ pub const Engine = struct {
         }
         const left = if (source < Primitive.first_dynamic) source else try self.resolveRelationSurface(source);
         const right = if (target < Primitive.first_dynamic) target else try self.resolveRelationSurface(target);
+        if (left != source) try self.recordSurfaceOrigin(source, left);
+        if (right != target) try self.recordSurfaceOrigin(target, right);
         if (left != source or right != target) {
             self.relate_depth += 1;
             defer self.relate_depth -= 1;
@@ -1240,12 +1254,29 @@ pub const Engine = struct {
 
     const RecursionIdentity = u64;
 
+    fn recordSurfaceOrigin(self: *Engine, reference: TypeId, surface: TypeId) !void {
+        if (reference >= self.pool().typeCount() or surface < Primitive.first_dynamic) return;
+        const flags = self.pool().flagsOf(reference);
+        if (!flags.is_instantiation or flags.is_union or flags.is_intersection) return;
+        const identity = self.recursionIdentity(reference) orelse return;
+        try self.surface_origins.put(self.gpa, surface, identity);
+    }
+
     fn recursionIdentity(self: *Engine, t: TypeId) ?RecursionIdentity {
         if (t < Primitive.first_dynamic or t >= self.pool().typeCount()) return null;
+        if (self.surface_origins.get(t)) |identity| return identity;
         if (self.generic_instance_origins) |origins| {
             if (origins.get(t)) |origin| return (@as(u64, origin) << 1) | 1;
         }
         const flags = self.pool().flagsOf(t);
+        // An unresolved reference such as `Option<[T, ...U]>` recurses
+        // through its generic definition, exactly like a resolved instance
+        // recorded in `generic_instance_origins`.
+        if (flags.is_instantiation and !flags.is_union and !flags.is_intersection) {
+            const payload = self.pool().payloadOf(t);
+            if (payload < self.pool().instantiation_payloads.items.len)
+                return (@as(u64, self.pool().instantiation_payloads.items[payload].origin) << 1) | 1;
+        }
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
                 if (self.recursionIdentity(member)) |identity| return identity;
@@ -1336,6 +1367,15 @@ pub const Engine = struct {
                     continue;
                 }
                 if (try self.isAssignableTo(source, m)) return true;
+            }
+            // A type parameter relates to the whole union through its
+            // constraint (`T extends "a" | "b"` to `"a" | "b"`), which no
+            // single member accepts on its own.
+            if (sf.is_type_parameter) {
+                if (self.typeParameterConstraint(source)) |constraint| {
+                    if (constraint == target) return true;
+                    if (constraint != source and try self.isAssignableTo(constraint, target)) return true;
+                }
             }
             // Discriminated-union fallback: if S is an object (or
             // intersection of objects) and T is a union with a common
@@ -3019,6 +3059,85 @@ pub const Engine = struct {
     /// `null`/`undefined`/`true`/`false`/`void` unit primitives).
     /// Mirrors tsc's `isDiscriminantProperty` /
     /// `CheckFlagsNonUniformAndLiteral` gate (relater.go:1085).
+    fn isPlainFlattenableObject(self: *Engine, t: TypeId) bool {
+        if (t >= self.pool().typeCount()) return false;
+        const flags = self.pool().flagsOf(t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_signature or flags.is_mapped) return false;
+        return self.interner.objectStringIndex(t) == Primitive.none and
+            self.interner.objectNumberIndex(t) == Primitive.none and
+            self.interner.objectSymbolIndex(t) == Primitive.none;
+    }
+
+    /// tsc's getIntersectionType distributes `A & (B | C)` into
+    /// `(A & B) | (A & C)`, so a discriminated target such as
+    /// `{ kind: E.A } | ({ kind: E.B } & ({ id?: undefined } | { id: number }))`
+    /// exposes `kind` and `id` on every constituent. Flatten such
+    /// constituents into single object types; give up (null) on anything
+    /// that is not a plain property bag.
+    fn distributeDiscriminatedTargetIntersections(self: *Engine, target: TypeId) anyerror!?TypeId {
+        if (target >= self.pool().typeCount() or !self.pool().flagsOf(target).is_union) return null;
+        const target_members = try self.gpa.dupe(TypeId, self.interner.unionMembers(target));
+        defer self.gpa.free(target_members);
+        var saw_intersection = false;
+        for (target_members) |member| {
+            if (member < self.pool().typeCount() and self.pool().flagsOf(member).is_intersection) saw_intersection = true;
+        }
+        if (!saw_intersection) return null;
+
+        var out: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer out.deinit(self.gpa);
+        for (target_members) |member| {
+            if (member >= self.pool().typeCount()) return null;
+            if (!self.pool().flagsOf(member).is_intersection) {
+                try out.append(self.gpa, member);
+                continue;
+            }
+            const parts = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(member));
+            defer self.gpa.free(parts);
+            // Each part contributes a list of alternatives.
+            var alternatives = try self.gpa.alloc([]const TypeId, parts.len);
+            defer self.gpa.free(alternatives);
+            var product: usize = 1;
+            for (parts, 0..) |part, i| {
+                if (part >= self.pool().typeCount()) return null;
+                if (self.pool().flagsOf(part).is_union) {
+                    const options = self.interner.unionMembers(part);
+                    for (options) |option| if (!self.isPlainFlattenableObject(option)) return null;
+                    alternatives[i] = options;
+                } else {
+                    if (!self.isPlainFlattenableObject(part)) return null;
+                    alternatives[i] = parts[i .. i + 1];
+                }
+                product *= alternatives[i].len;
+                if (product > 25) return null;
+            }
+            var combination: usize = 0;
+            while (combination < product) : (combination += 1) {
+                var merged: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+                defer merged.deinit(self.gpa);
+                var rest = combination;
+                for (alternatives) |options| {
+                    const chosen = options[rest % options.len];
+                    rest /= options.len;
+                    for (self.interner.objectMembers(chosen)) |property| {
+                        var found = false;
+                        for (merged.items) |*existing| {
+                            if (existing.name != property.name) continue;
+                            found = true;
+                            existing.type = self.interner.internIntersection(&.{ existing.type, property.type }) catch return error.OutOfMemory;
+                            existing.is_optional = existing.is_optional and property.is_optional;
+                            existing.is_readonly = existing.is_readonly or property.is_readonly;
+                            break;
+                        }
+                        if (!found) try merged.append(self.gpa, property);
+                    }
+                }
+                try out.append(self.gpa, self.interner.internObjectType(merged.items) catch return error.OutOfMemory);
+            }
+        }
+        return self.interner.internUnion(out.items) catch return error.OutOfMemory;
+    }
+
     fn isDiscriminantProperty(self: *Engine, target_union: TypeId, name: types.StringId) bool {
         const members = self.interner.unionMembers(target_union);
         var first_type: TypeId = Primitive.none;
@@ -3092,6 +3211,12 @@ pub const Engine = struct {
         if (t < self.pool().typeCount() and self.pool().flagsOf(t).is_union) {
             return self.gpa.dupe(TypeId, self.interner.unionMembers(t));
         }
+        if (self.enum_member_union) |hook| {
+            if (try hook.resolve(hook.context, t)) |members| {
+                if (members < self.pool().typeCount() and self.pool().flagsOf(members).is_union)
+                    return self.gpa.dupe(TypeId, self.interner.unionMembers(members));
+            }
+        }
         const one = try self.gpa.alloc(TypeId, 1);
         one[0] = t;
         return one;
@@ -3104,6 +3229,10 @@ pub const Engine = struct {
     /// non-discriminant properties of every matched constituent are
     /// satisfied by source.
     fn typeRelatedToDiscriminatedType(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        if (try self.distributeDiscriminatedTargetIntersections(target)) |normalized| {
+            if (normalized != target and normalized < self.pool().typeCount() and self.pool().flagsOf(normalized).is_union)
+                return self.typeRelatedToDiscriminatedType(source, normalized);
+        }
         const source_props = try self.collectSourceProps(source);
         defer self.gpa.free(source_props);
         if (source_props.len == 0) return false;
@@ -3564,11 +3693,62 @@ pub const Engine = struct {
                 }
             }
             if (!found) {
+                // Each constituent alone may fail where their combined
+                // property (`string & number`, i.e. `never`) relates.
+                if (try self.intersectionCombinedMemberAssignable(source_members, tm)) continue;
                 if (try self.intersectionObjectHasMemberNamed(source, tm.name)) return false;
                 if (!tm.is_optional) return false;
             }
         }
         return true;
+    }
+
+    fn intersectionCombinedMemberAssignable(self: *Engine, source_members: []const TypeId, tm: types.ObjectMember) anyerror!bool {
+        if (self.interner.isSignature(tm.type)) return false;
+        var parts: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer parts.deinit(self.gpa);
+        for (source_members) |raw_member_t| {
+            const member_t = try self.resolveRelationSurface(raw_member_t);
+            if (member_t >= self.interner.pool.typeCount()) continue;
+            const mf = self.pool().flagsOf(member_t);
+            if (!mf.is_object_type or mf.is_union or mf.is_intersection) continue;
+            const info = self.interner.objectMemberInfo(member_t, tm.name) orelse continue;
+            if (info.is_optional and !tm.is_optional) return false;
+            try parts.append(self.gpa, info.type);
+        }
+        if (parts.items.len < 2) return false;
+        // Disjoint primitive property types intersect to `never`.
+        var base: ?u8 = null;
+        for (parts.items) |part| {
+            const part_base = self.primitiveIntersectionBase(part) orelse {
+                base = null;
+                break;
+            };
+            if (base) |known| {
+                if (known != part_base) return true;
+            } else base = part_base;
+        }
+        const combined = self.interner.internIntersection(parts.items) catch return error.OutOfMemory;
+        return self.isAssignableTo(combined, tm.type);
+    }
+
+    fn primitiveIntersectionBase(self: *Engine, t: TypeId) ?u8 {
+        switch (t) {
+            Primitive.string_t => return 1,
+            Primitive.number_t => return 2,
+            Primitive.boolean_t, Primitive.true_lit, Primitive.false_lit => return 3,
+            Primitive.bigint_t => return 4,
+            Primitive.symbol_t => return 5,
+            else => {},
+        }
+        if (t >= self.pool().typeCount()) return null;
+        const flags = self.pool().flagsOf(t);
+        if (!flags.is_literal or flags.is_union or flags.is_intersection or flags.is_enum_literal) return null;
+        if (flags.is_string) return 1;
+        if (flags.is_number) return 2;
+        if (flags.is_boolean) return 3;
+        if (flags.is_bigint) return 4;
+        return null;
     }
 
     fn resolveRelationSurface(self: *Engine, t: TypeId) anyerror!TypeId {
@@ -3779,7 +3959,11 @@ pub const Engine = struct {
                 }
                 saw_signature_member = true;
                 const ok = if (signature_member_count > 1)
-                    try self.computeSignatureAssignableWithMode(source, tm.type, .{ .strict_params = true })
+                    try self.computeSignatureAssignableWithMode(
+                        try self.eraseSignatureTypeParameters(source),
+                        try self.eraseSignatureTypeParameters(tm.type),
+                        .{ .strict_params = true },
+                    )
                 else
                     try self.isAssignableTo(source, tm.type);
                 if (!ok) return false;
@@ -3814,16 +3998,38 @@ pub const Engine = struct {
         if (target_payload_idx >= self.interner.pool.signature_payloads.items.len) return false;
         const target_is_construct = self.interner.pool.signature_payloads.items[target_payload_idx].is_construct;
         const expected_name = if (target_is_construct) "__construct" else "__call";
+        const si = self.string_interner orelse return false;
+        var overload_count: usize = 0;
         for (source_members) |sm| {
-            const si = self.string_interner orelse return false;
+            const member_name = si.getOptional(sm.name) orelse continue;
+            if (!std.mem.eql(u8, member_name, expected_name)) continue;
+            if (sm.type < self.interner.pool.typeCount() and self.pool().flagsOf(sm.type).is_signature) overload_count += 1;
+        }
+        // tsc's signaturesRelatedTo compares overload sets with generics
+        // erased (`signatureRelatedTo(s, t, /*erase*/ true)`): only a
+        // one-to-one pair keeps its type parameters.
+        const erased_target = if (overload_count > 1) try self.eraseSignatureTypeParameters(target) else target;
+        for (source_members) |sm| {
             const member_name = si.getOptional(sm.name) orelse continue;
             if (!std.mem.eql(u8, member_name, expected_name)) continue;
             if (sm.type >= self.interner.pool.typeCount()) continue;
             const sf = self.pool().flagsOf(sm.type);
             if (!sf.is_signature) continue;
-            if (try self.isAssignableTo(sm.type, target)) return true;
+            if (overload_count > 1) {
+                if (try self.isAssignableTo(try self.eraseSignatureTypeParameters(sm.type), erased_target)) return true;
+            } else if (try self.isAssignableTo(sm.type, target)) return true;
         }
         return false;
+    }
+
+    /// tsc's getErasedSignature: every type parameter of the signature
+    /// becomes `any`.
+    fn eraseSignatureTypeParameters(self: *Engine, signature: TypeId) anyerror!TypeId {
+        const binders = self.signatureTypeParameters(signature);
+        if (binders.len == 0 or binders.len > 16) return signature;
+        var pairs: [16]TpPair = undefined;
+        for (binders, 0..) |binder, i| pairs[i] = .{ .from = binder, .to = Primitive.any };
+        return self.substituteTpDeep(signature, pairs[0..binders.len]);
     }
 
     fn typeIncludesUndefined(self: *Engine, t: TypeId) bool {

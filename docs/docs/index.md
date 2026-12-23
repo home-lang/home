@@ -44,7 +44,7 @@ Read these in order to learn `.home` syntax and idioms:
 - [Async & Concurrency](/docs/advanced/async) — `async`/`await`, tasks, and channels.
 - [Error Handling](/docs/advanced/error-handling) — `Result<T, E>` and `?` propagation.
 - [Performance](/docs/advanced/performance) & [Metaprogramming](/docs/advanced/metaprogramming).
-- [Kernel Features](/docs/KERNEL_FEATURES) & [Kernel Architecture](/docs/KERNEL_ARCHITECTURE) — freestanding OS targets.
+- [Kernel Features](https://github.com/home-lang/home-os/blob/main/docs/KERNEL_FEATURES.md) & [Kernel Architecture](/docs/KERNEL_ARCHITECTURE) — freestanding OS targets.
 
 ## TypeScript, AOT & toolchain
 
