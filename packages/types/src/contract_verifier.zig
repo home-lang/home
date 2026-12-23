@@ -1,8 +1,9 @@
 const std = @import("std");
 const ast = @import("ast");
 const overflow_detection = @import("overflow_detection.zig");
+const proof_cert = @import("proof_cert.zig");
 
-/// Diagnostic codes for static verification obligations (RFC 0002 Phase 2).
+/// Diagnostic codes for static verification obligations (RFC 0002 Phase 2 & 3).
 /// Reserves the HM91xx range alongside `home.sound`'s HM90xx rules.
 pub const ObligationKind = enum {
     ensures,
@@ -10,6 +11,8 @@ pub const ObligationKind = enum {
     bounds,
     div_non_zero,
     overflow,
+    loop_invariant,
+    loop_decreases,
 
     pub fn code(self: ObligationKind) []const u8 {
         return switch (self) {
@@ -18,6 +21,8 @@ pub const ObligationKind = enum {
             .bounds => "HM9103",
             .div_non_zero => "HM9104",
             .overflow => "HM9105",
+            .loop_invariant => "HM9106",
+            .loop_decreases => "HM9107",
         };
     }
 
@@ -28,6 +33,8 @@ pub const ObligationKind = enum {
             .bounds => "bounds",
             .div_non_zero => "div_non_zero",
             .overflow => "overflow",
+            .loop_invariant => "loop_invariant",
+            .loop_decreases => "loop_decreases",
         };
     }
 };
@@ -131,6 +138,7 @@ pub const VerificationReport = struct {
     functions_skipped: usize = 0,
     obligations: std.ArrayList(Obligation),
     checks: VerifiedChecks,
+    certificates: proof_cert.CertificateBundle,
 
     pub fn init(allocator: std.mem.Allocator, source_path: []const u8, only_prefix: ?[]const u8) VerificationReport {
         return .{
@@ -138,6 +146,7 @@ pub const VerificationReport = struct {
             .only_prefix = only_prefix,
             .obligations = std.ArrayList(Obligation).empty,
             .checks = VerifiedChecks.init(allocator),
+            .certificates = proof_cert.CertificateBundle.init(source_path),
         };
     }
 
@@ -145,6 +154,13 @@ pub const VerificationReport = struct {
         for (self.obligations.items) |*ob| ob.deinit(allocator);
         self.obligations.deinit(allocator);
         self.checks.deinit();
+        self.certificates.deinit(allocator);
+    }
+
+    /// Independently recheck every emitted proof certificate using the minimal
+    /// zero-dependency `proof_cert.verifyCertificate` kernel (RFC 0002 Phase 3).
+    pub fn recheckCertificates(self: *const VerificationReport) proof_cert.RecheckResult {
+        return self.certificates.verifyAll();
     }
 
     pub fn isPartial(self: *const VerificationReport) bool {
@@ -769,6 +785,329 @@ pub const FactState = struct {
         return best;
     }
 
+    /// Soundly update all facts for a self-affine assignment `x = x + delta`.
+    /// Existing intervals shift by `+delta`; diff edges `x - y <= k` shift to
+    /// `x - y <= k + delta`, and `y - x <= k` shift to `y - x <= k - delta`.
+    pub fn shiftVar(self: *FactState, var_name: []const u8, delta: i128) std.mem.Allocator.Error!void {
+        if (delta == 0) return;
+
+        // Shift interval if present; drop if arithmetic would overflow i128.
+        if (self.intervals.get(var_name)) |iv| {
+            const new_lo = safeAdd(iv.min, delta);
+            const new_hi = safeAdd(iv.max, delta);
+            if (new_lo != null and new_hi != null) {
+                const shifted = Interval{ .min = new_lo.?, .max = new_hi.? };
+                try self.intervals.put(var_name, shifted);
+                _ = self.non_zero.remove(var_name);
+                if (!shifted.containsZero()) {
+                    try self.non_zero.put(var_name, {});
+                }
+            } else {
+                _ = self.intervals.remove(var_name);
+                _ = self.non_zero.remove(var_name);
+            }
+        } else {
+            _ = self.non_zero.remove(var_name);
+        }
+        _ = self.non_null.remove(var_name);
+
+        // Shift difference edges touching `var_name`.
+        var i: usize = 0;
+        while (i < self.diffs.items.len) {
+            var d = &self.diffs.items[i];
+            const is_lhs = std.mem.eql(u8, d.lhs, var_name);
+            const is_rhs = std.mem.eql(u8, d.rhs, var_name);
+            if (is_lhs and !is_rhs) {
+                if (safeAdd(d.k, delta)) |nk| {
+                    d.k = nk;
+                    i += 1;
+                } else {
+                    _ = self.diffs.swapRemove(i);
+                }
+            } else if (is_rhs and !is_lhs) {
+                if (safeSub(d.k, delta)) |nk| {
+                    d.k = nk;
+                    i += 1;
+                } else {
+                    _ = self.diffs.swapRemove(i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        // Conservatively drop symbolic disequalities involving `var_name`.
+        i = 0;
+        while (i < self.neqs.items.len) {
+            const p = self.neqs.items[i];
+            if (isOwnedByVar(p.lhs, var_name) or isOwnedByVar(p.rhs, var_name)) {
+                _ = self.neqs.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Reconstruct an explicit telescoping sequence of `diffs` indices from `lhs`
+    /// to `rhs` whose weight sum is `<= target_k`. Used to emit checkable
+    /// `proof_cert.Witness.diff_chain` certificates.
+    pub fn findDiffChain(
+        self: *const FactState,
+        allocator: std.mem.Allocator,
+        lhs: []const u8,
+        rhs: []const u8,
+        target_k: i128,
+    ) std.mem.Allocator.Error!?[]usize {
+        if (self.diffs.items.len == 0 or std.mem.eql(u8, lhs, rhs)) return null;
+
+        var dist = std.StringHashMap(i128).init(allocator);
+        defer dist.deinit();
+        var pred_edge = std.StringHashMap(usize).init(allocator);
+        defer pred_edge.deinit();
+
+        try dist.put(lhs, 0);
+        const max_iters = @min(self.diffs.items.len, 16);
+        var iter: usize = 0;
+        while (iter < max_iters) : (iter += 1) {
+            var changed = false;
+            for (self.diffs.items, 0..) |edge, ei| {
+                if (dist.get(edge.lhs)) |d_u| {
+                    const cand = safeAdd(d_u, edge.k) orelse continue;
+                    const better = if (dist.get(edge.rhs)) |d_v| cand < d_v else true;
+                    if (better) {
+                        try dist.put(edge.rhs, cand);
+                        try pred_edge.put(edge.rhs, ei);
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+
+        const total = dist.get(rhs) orelse return null;
+        if (total > target_k) return null;
+
+        // Walk backward from `rhs` to `lhs`, bounded by `self.diffs.items.len` to guard against cycles.
+        var rev = std.ArrayList(usize).empty;
+        defer rev.deinit(allocator);
+
+        var cur: []const u8 = rhs;
+        var steps: usize = 0;
+        while (!std.mem.eql(u8, cur, lhs)) {
+            if (steps >= self.diffs.items.len) return null;
+            const ei = pred_edge.get(cur) orelse return null;
+            try rev.append(allocator, ei);
+            cur = self.diffs.items[ei].lhs;
+            steps += 1;
+        }
+        if (rev.items.len == 0) return null;
+
+        // Reverse into forward order `lhs -> ... -> rhs`.
+        const chain = try allocator.alloc(usize, rev.items.len);
+        for (rev.items, 0..) |ei, idx| {
+            chain[rev.items.len - 1 - idx] = ei;
+        }
+        return chain;
+    }
+
+    /// Export a certificate premise snapshot and emit a `proof_cert.Certificate`
+    /// for a discharged `lhs - rhs <= k` claim.
+    pub fn buildDiffCertificate(
+        self: *const FactState,
+        allocator: std.mem.Allocator,
+        code: []const u8,
+        fn_name: []const u8,
+        goal_text: []const u8,
+        loc: ast.SourceLocation,
+        lhs: []const u8,
+        rhs: []const u8,
+        k: i128,
+    ) std.mem.Allocator.Error!?proof_cert.Certificate {
+        if (std.mem.eql(u8, lhs, rhs) and k >= 0) {
+            return proof_cert.Certificate{
+                .code = code,
+                .function_name = try allocator.dupe(u8, fn_name),
+                .goal_text = try allocator.dupe(u8, goal_text),
+                .line = loc.line,
+                .column = loc.column,
+                .premises = &.{},
+                .claim = .{ .diff_leq = .{
+                    .lhs = try allocator.dupe(u8, lhs),
+                    .rhs = try allocator.dupe(u8, rhs),
+                    .k = k,
+                } },
+                .witness = .const_true,
+            };
+        }
+
+        // Prefer a direct diff chain witness.
+        if (try self.findDiffChain(allocator, lhs, rhs, k)) |raw_chain| {
+            defer allocator.free(raw_chain);
+            var premises = try allocator.alloc(proof_cert.Premise, raw_chain.len);
+            var built: usize = 0;
+            errdefer {
+                for (premises[0..built]) |p| p.deinit(allocator);
+                allocator.free(premises);
+            }
+            var witness_indices = try allocator.alloc(usize, raw_chain.len);
+            errdefer allocator.free(witness_indices);
+            for (raw_chain, 0..) |edge_idx, i| {
+                const e = self.diffs.items[edge_idx];
+                premises[i] = .{ .diff = .{
+                    .lhs = try allocator.dupe(u8, e.lhs),
+                    .rhs = try allocator.dupe(u8, e.rhs),
+                    .k = e.k,
+                } };
+                built += 1;
+                witness_indices[i] = i;
+            }
+            return proof_cert.Certificate{
+                .code = code,
+                .function_name = try allocator.dupe(u8, fn_name),
+                .goal_text = try allocator.dupe(u8, goal_text),
+                .line = loc.line,
+                .column = loc.column,
+                .premises = premises,
+                .claim = .{ .diff_leq = .{
+                    .lhs = try allocator.dupe(u8, lhs),
+                    .rhs = try allocator.dupe(u8, rhs),
+                    .k = k,
+                } },
+                .witness = .{ .diff_chain = witness_indices },
+            };
+        }
+
+        // Fallback: interval difference witness (`lhs.max - rhs.min <= k`).
+        if (self.intervals.get(lhs)) |l_iv| {
+            if (self.intervals.get(rhs)) |r_iv| {
+                if (safeSub(l_iv.max, r_iv.min)) |bound| {
+                    if (bound <= k) {
+                        var premises = try allocator.alloc(proof_cert.Premise, 2);
+                        errdefer allocator.free(premises);
+                        premises[0] = .{ .interval = .{ .term = try allocator.dupe(u8, lhs), .min = l_iv.min, .max = l_iv.max } };
+                        errdefer premises[0].deinit(allocator);
+                        premises[1] = .{ .interval = .{ .term = try allocator.dupe(u8, rhs), .min = r_iv.min, .max = r_iv.max } };
+                        return proof_cert.Certificate{
+                            .code = code,
+                            .function_name = try allocator.dupe(u8, fn_name),
+                            .goal_text = try allocator.dupe(u8, goal_text),
+                            .line = loc.line,
+                            .column = loc.column,
+                            .premises = premises,
+                            .claim = .{ .diff_leq = .{
+                                .lhs = try allocator.dupe(u8, lhs),
+                                .rhs = try allocator.dupe(u8, rhs),
+                                .k = k,
+                            } },
+                            .witness = .{ .interval_diff = .{ .lhs_idx = 0, .rhs_idx = 1 } },
+                        };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    pub fn buildVarBoundCertificate(
+        self: *const FactState,
+        allocator: std.mem.Allocator,
+        code: []const u8,
+        fn_name: []const u8,
+        goal_text: []const u8,
+        loc: ast.SourceLocation,
+        term: []const u8,
+        is_ge: bool,
+        c: i128,
+    ) std.mem.Allocator.Error!?proof_cert.Certificate {
+        const iv = self.intervals.get(term) orelse return null;
+        if (is_ge and iv.min < c) return null;
+        if (!is_ge and iv.max > c) return null;
+
+        var premises = try allocator.alloc(proof_cert.Premise, 1);
+        errdefer allocator.free(premises);
+        premises[0] = .{ .interval = .{ .term = try allocator.dupe(u8, term), .min = iv.min, .max = iv.max } };
+        errdefer premises[0].deinit(allocator);
+
+        const claim: proof_cert.Claim = if (is_ge)
+            .{ .var_ge = .{ .term = try allocator.dupe(u8, term), .c = c } }
+        else
+            .{ .var_le = .{ .term = try allocator.dupe(u8, term), .c = c } };
+
+        return proof_cert.Certificate{
+            .code = code,
+            .function_name = try allocator.dupe(u8, fn_name),
+            .goal_text = try allocator.dupe(u8, goal_text),
+            .line = loc.line,
+            .column = loc.column,
+            .premises = premises,
+            .claim = claim,
+            .witness = .{ .interval_ref = 0 },
+        };
+    }
+
+    pub fn buildNonZeroCertificate(
+        self: *const FactState,
+        allocator: std.mem.Allocator,
+        code: []const u8,
+        fn_name: []const u8,
+        goal_text: []const u8,
+        loc: ast.SourceLocation,
+        expr: *const ast.Expr,
+    ) std.mem.Allocator.Error!?proof_cert.Certificate {
+        if (try self.toAffineTerm(expr)) |t| {
+            if (t.term == null and t.offset != 0) {
+                return proof_cert.Certificate{
+                    .code = code,
+                    .function_name = try allocator.dupe(u8, fn_name),
+                    .goal_text = try allocator.dupe(u8, goal_text),
+                    .line = loc.line,
+                    .column = loc.column,
+                    .premises = &.{},
+                    .claim = .const_true,
+                    .witness = .const_true,
+                };
+            }
+            if (t.term != null and t.offset == 0) {
+                const key = t.term.?;
+                if (self.intervals.get(key)) |iv| {
+                    if (!iv.containsZero()) {
+                        var premises = try allocator.alloc(proof_cert.Premise, 1);
+                        errdefer allocator.free(premises);
+                        premises[0] = .{ .interval = .{ .term = try allocator.dupe(u8, key), .min = iv.min, .max = iv.max } };
+                        errdefer premises[0].deinit(allocator);
+                        return proof_cert.Certificate{
+                            .code = code,
+                            .function_name = try allocator.dupe(u8, fn_name),
+                            .goal_text = try allocator.dupe(u8, goal_text),
+                            .line = loc.line,
+                            .column = loc.column,
+                            .premises = premises,
+                            .claim = .{ .non_zero = .{ .term = try allocator.dupe(u8, key) } },
+                            .witness = .{ .interval_ref = 0 },
+                        };
+                    }
+                }
+                if (self.non_zero.contains(key)) {
+                    var premises = try allocator.alloc(proof_cert.Premise, 1);
+                    errdefer allocator.free(premises);
+                    premises[0] = .{ .non_zero = .{ .term = try allocator.dupe(u8, key) } };
+                    errdefer premises[0].deinit(allocator);
+                    return proof_cert.Certificate{
+                        .code = code,
+                        .function_name = try allocator.dupe(u8, fn_name),
+                        .goal_text = try allocator.dupe(u8, goal_text),
+                        .line = loc.line,
+                        .column = loc.column,
+                        .premises = premises,
+                        .claim = .{ .non_zero = .{ .term = try allocator.dupe(u8, key) } },
+                        .witness = .{ .non_zero_ref = 0 },
+                    };
+                }
+            }
+        }
+        return null;
+    }
+
     pub fn proveDiffLeq(self: *const FactState, lhs: []const u8, rhs: []const u8, k: i128) bool {
         if (self.unreachable_path) return true;
         if (self.bestDiffBound(lhs, rhs)) |bound| {
@@ -901,16 +1240,62 @@ pub const FactState = struct {
                 return null;
             },
             .BinaryExpr => |bin| {
+                if (bin.op == .Sub or bin.op == .CheckedSub) {
+                    var lo: i128 = 0;
+                    var hi: i128 = 0;
+                    var has_lo = false;
+                    var has_hi = false;
+
+                    if (try self.evalInterval(bin.left)) |l| {
+                        if (try self.evalInterval(bin.right)) |r| {
+                            if (safeSub(l.min, r.max)) |sub_lo| {
+                                lo = sub_lo;
+                                has_lo = true;
+                            }
+                            if (safeSub(l.max, r.min)) |sub_hi| {
+                                hi = sub_hi;
+                                has_hi = true;
+                            }
+                        }
+                    }
+
+                    // Tighten `a - b` using relational difference bounds even when
+                    // unary intervals on `a` or `b` are unavailable (e.g. post-loop havoc):
+                    //   a - b <= bestDiffBound(a, b)
+                    //   a - b >= -bestDiffBound(b, a)
+                    if (try self.toAffineTerm(bin.left)) |la| {
+                        if (try self.toAffineTerm(bin.right)) |ra| {
+                            if (la.term != null and ra.term != null) {
+                                if (safeSub(la.offset, ra.offset)) |off| {
+                                    if (self.bestDiffBound(la.term.?, ra.term.?)) |ub| {
+                                        if (safeAdd(ub, off)) |rel_hi| {
+                                            hi = if (has_hi) @min(hi, rel_hi) else rel_hi;
+                                            has_hi = true;
+                                        }
+                                    }
+                                    if (self.bestDiffBound(ra.term.?, la.term.?)) |lb_neg| {
+                                        if (safeSub(0, lb_neg)) |neg| {
+                                            if (safeAdd(neg, off)) |rel_lo| {
+                                                lo = if (has_lo) @max(lo, rel_lo) else rel_lo;
+                                                has_lo = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (has_lo and has_hi) return .{ .min = lo, .max = hi };
+                    return null;
+                }
+
                 const l = (try self.evalInterval(bin.left)) orelse return null;
                 const r = (try self.evalInterval(bin.right)) orelse return null;
                 return switch (bin.op) {
                     .Add, .CheckedAdd => .{
                         .min = safeAdd(l.min, r.min) orelse return null,
                         .max = safeAdd(l.max, r.max) orelse return null,
-                    },
-                    .Sub, .CheckedSub => .{
-                        .min = safeSub(l.min, r.max) orelse return null,
-                        .max = safeSub(l.max, r.min) orelse return null,
                     },
                     .Mul, .CheckedMul => blk: {
                         const p1 = safeMul(l.min, r.min) orelse return null;
@@ -921,6 +1306,30 @@ pub const FactState = struct {
                             .min = @min(@min(p1, p2), @min(p3, p4)),
                             .max = @max(@max(p1, p2), @max(p3, p4)),
                         };
+                    },
+                    .Div, .IntDiv, .CheckedDiv => blk: {
+                        // Sound interval for truncating integer division when divisor is strictly positive.
+                        if (r.min < 1) return null;
+                        if (l.min >= 0) {
+                            break :blk .{
+                                .min = @divTrunc(l.min, r.max),
+                                .max = @divTrunc(l.max, r.min),
+                            };
+                        }
+                        break :blk .{
+                            .min = @min(@divTrunc(l.min, r.min), 0),
+                            .max = @max(@divTrunc(l.max, r.min), 0),
+                        };
+                    },
+                    .Mod => blk: {
+                        // Sound interval for truncating integer remainder when divisor is strictly positive.
+                        if (r.min < 1) return null;
+                        const bound = safeSub(r.max, 1) orelse return null;
+                        if (l.min >= 0) {
+                            break :blk .{ .min = 0, .max = @min(l.max, bound) };
+                        }
+                        const neg_bound = safeSub(0, bound) orelse return null;
+                        break :blk .{ .min = neg_bound, .max = bound };
                     },
                     else => null,
                 };
@@ -1673,24 +2082,99 @@ const Verifier = struct {
                 return false;
             },
             .WhileStmt => |w| {
-                // Soundly havoc every variable mutated inside the loop before
-                // checking the condition and loop body.
+                // Collect every variable mutated inside the loop body / continue_expr.
                 var modified = std.StringHashMap(void).init(self.allocator);
                 defer modified.deinit();
                 try collectAssignedVarsInBlock(w.body, &modified);
-                var it = modified.iterator();
-                while (it.next()) |e| state.havoc(e.key_ptr.*);
+                if (w.continue_expr) |ce| try collectAssignedVarsInExpr(ce, &modified);
 
-                try self.verifyExpr(w.condition, state);
+                if (w.invariant_clauses.len > 0) {
+                    // 1. Base case: prove every invariant holds on loop entry.
+                    for (w.invariant_clauses) |clause| {
+                        const base_ok = try state.proveCondition(clause.condition);
+                        const raw = try formatExprAlloc(self.allocator, clause.condition);
+                        defer self.allocator.free(raw);
+                        const goal_text = try std.fmt.allocPrint(self.allocator, "invariant(entry): {s}", .{raw});
+                        const loc = if (clause.loc.line > 0) clause.loc else w.node.loc;
+                        if (base_ok) {
+                            try self.emitConditionCertificates(.loop_invariant, clause.condition, loc, state);
+                        }
+                        try self.recordObligation(.loop_invariant, base_ok, goal_text, clause.message, loc, state, null);
+                    }
 
-                var body_state = try state.clone();
-                defer body_state.deinit();
-                try body_state.assumeCondition(w.condition, false);
-                _ = try self.verifyBlock(w.body, &body_state);
+                    // 2. Inductive step: havoc modified variables, assume invariants + loop condition,
+                    // verify body & continue_expr, then prove invariants are re-established.
+                    var body_state = try state.clone();
+                    defer body_state.deinit();
+                    var it = modified.iterator();
+                    while (it.next()) |e| body_state.havoc(e.key_ptr.*);
+                    for (w.invariant_clauses) |clause| {
+                        try body_state.assumeCondition(clause.condition, false);
+                    }
+                    try self.verifyExpr(w.condition, &body_state);
+                    try body_state.assumeCondition(w.condition, false);
 
-                // Post-loop state: modified variables remain havoced.
-                var it2 = modified.iterator();
-                while (it2.next()) |e| state.havoc(e.key_ptr.*);
+                    // Snapshot termination measures before body execution.
+                    var dec_snaps = std.ArrayList(DecreasesSnapshot).empty;
+                    defer dec_snaps.deinit(self.allocator);
+                    try self.checkAndSnapshotDecreases(w.decreases_clauses, w.node.loc, &body_state, &dec_snaps);
+
+                    const body_always_returns = try self.verifyBlock(w.body, &body_state);
+                    if (!body_always_returns) {
+                        if (w.continue_expr) |ce| try self.verifyExpr(ce, &body_state);
+
+                        // Re-prove every invariant at end of iteration.
+                        for (w.invariant_clauses) |clause| {
+                            const step_ok = try body_state.proveCondition(clause.condition);
+                            const raw = try formatExprAlloc(self.allocator, clause.condition);
+                            defer self.allocator.free(raw);
+                            const goal_text = try std.fmt.allocPrint(self.allocator, "invariant(step): {s}", .{raw});
+                            const loc = if (clause.loc.line > 0) clause.loc else w.node.loc;
+                            if (step_ok) {
+                                try self.emitConditionCertificates(.loop_invariant, clause.condition, loc, &body_state);
+                            }
+                            try self.recordObligation(.loop_invariant, step_ok, goal_text, clause.message, loc, &body_state, null);
+                        }
+
+                        // Prove strict decrease of every termination measure.
+                        try self.verifyDecreasesProgress(w.decreases_clauses, dec_snaps.items, w.node.loc, &body_state);
+                    }
+
+                    // 3. Post-loop state: havoc modified variables, assume invariants,
+                    // and assume `!cond` when the loop body has no `break`.
+                    var it2 = modified.iterator();
+                    while (it2.next()) |e| state.havoc(e.key_ptr.*);
+                    for (w.invariant_clauses) |clause| {
+                        try state.assumeCondition(clause.condition, false);
+                    }
+                    if (!blockContainsBreak(w.body)) {
+                        try state.assumeCondition(w.condition, true);
+                    }
+                } else {
+                    // Unannotated loop: soundly havoc all mutated variables.
+                    var it = modified.iterator();
+                    while (it.next()) |e| state.havoc(e.key_ptr.*);
+
+                    try self.verifyExpr(w.condition, state);
+
+                    var body_state = try state.clone();
+                    defer body_state.deinit();
+                    try body_state.assumeCondition(w.condition, false);
+
+                    var dec_snaps = std.ArrayList(DecreasesSnapshot).empty;
+                    defer dec_snaps.deinit(self.allocator);
+                    try self.checkAndSnapshotDecreases(w.decreases_clauses, w.node.loc, &body_state, &dec_snaps);
+
+                    const body_always_returns = try self.verifyBlock(w.body, &body_state);
+                    if (!body_always_returns) {
+                        if (w.continue_expr) |ce| try self.verifyExpr(ce, &body_state);
+                        try self.verifyDecreasesProgress(w.decreases_clauses, dec_snaps.items, w.node.loc, &body_state);
+                    }
+
+                    // Post-loop state: modified variables remain havoced.
+                    var it2 = modified.iterator();
+                    while (it2.next()) |e| state.havoc(e.key_ptr.*);
+                }
                 return false;
             },
             .ForStmt => |f| {
@@ -1800,10 +2284,28 @@ const Verifier = struct {
                 try self.verifyExpr(assign.value, state);
                 if (assign.target.* == .Identifier) {
                     const target_name = assign.target.Identifier.name;
-                    // Evaluate affine/interval BEFORE havoc if RHS mentions target,
-                    // otherwise safely havoc first.
+                    // Handle self-affine update (`i = i + 1`, `n = n - 1`)
+                    // while preserving relational edges (critical for inductive loops).
+                    if (try state.toAffineTerm(assign.value)) |aff| {
+                        if (aff.term != null and std.mem.eql(u8, aff.term.?, target_name)) {
+                            try state.shiftVar(target_name, aff.offset);
+                            return;
+                        }
+                    }
+                    // Otherwise evaluate interval/affine before havoc, then re-bind cleanly.
                     const rhs_iv = try state.evalInterval(assign.value);
+                    const rhs_aff = try state.toAffineTerm(assign.value);
                     state.havoc(target_name);
+                    if (rhs_aff) |aff| {
+                        if (aff.term == null) {
+                            try state.tightenInterval(target_name, Interval.fromConst(aff.offset));
+                        } else if (!std.mem.eql(u8, target_name, aff.term.?)) {
+                            try state.addDiff(target_name, aff.term.?, aff.offset);
+                            if (safeSub(0, aff.offset)) |neg| {
+                                try state.addDiff(aff.term.?, target_name, neg);
+                            }
+                        }
+                    }
                     if (rhs_iv) |iv| try state.tightenInterval(target_name, iv);
                 } else {
                     try self.verifyExpr(assign.target, state);
@@ -1822,6 +2324,12 @@ const Verifier = struct {
                     const rhs_s = try formatExprAlloc(self.allocator, bin.right);
                     defer self.allocator.free(rhs_s);
                     const goal_text = try std.fmt.allocPrint(self.allocator, "{s} != 0", .{rhs_s});
+                    if (proved) {
+                        const fn_name = if (self.current_fn) |f| f.name else "<top-level>";
+                        if (try state.buildNonZeroCertificate(self.allocator, ObligationKind.div_non_zero.code(), fn_name, goal_text, bin.node.loc, bin.right)) |cert| {
+                            try self.report.certificates.certificates.append(self.allocator, cert);
+                        }
+                    }
                     try self.recordObligation(.div_non_zero, proved, goal_text, null, bin.node.loc, state, null);
                 }
 
@@ -1834,6 +2342,9 @@ const Verifier = struct {
                     const expr_s = try formatExprAlloc(self.allocator, expr);
                     defer self.allocator.free(expr_s);
                     const goal_text = try std.fmt.allocPrint(self.allocator, "no_overflow({s})", .{expr_s});
+                    if (proved) {
+                        try self.emitOverflowCertificate(bin, goal_text, state);
+                    }
                     try self.recordObligation(.overflow, proved, goal_text, null, bin.node.loc, state, null);
                 }
             },
@@ -2012,7 +2523,283 @@ const Verifier = struct {
             const proved = try eval_state.proveCondition(clause.condition);
             const loc = if (return_loc.line > 0) return_loc else clause.loc;
             const goal_text = try formatExprAlloc(self.allocator, clause.condition);
+            if (proved) {
+                try self.emitConditionCertificates(.ensures, clause.condition, loc, &eval_state);
+            }
             try self.recordObligation(.ensures, proved, goal_text, clause.message, loc, &eval_state, clause.condition);
+        }
+    }
+
+    const DecreasesForm = union(enum) {
+        single: struct { term: []const u8, offset: i128, snap: []const u8 },
+        diff: struct { lhs: []const u8, rhs: []const u8, offset: i128, snap_lhs: []const u8, snap_rhs: []const u8 },
+        unsupported: void,
+    };
+
+    const DecreasesSnapshot = struct {
+        form: DecreasesForm,
+    };
+
+    fn parseDecreasesExpr(self: *Verifier, expr: *const ast.Expr, state: *const FactState, idx: usize) std.mem.Allocator.Error!DecreasesForm {
+        // Case 1: single affine term `v + c`.
+        if (try state.toAffineTerm(expr)) |aff| {
+            if (aff.term) |t| {
+                const snap_buf = try std.fmt.allocPrint(self.allocator, "__dec_s_{d}", .{idx});
+                defer self.allocator.free(snap_buf);
+                const snap = try self.interner.intern(snap_buf);
+                return .{ .single = .{ .term = t, .offset = aff.offset, .snap = snap } };
+            }
+        }
+        // Case 2: difference of two affine terms `(a + c1) - (b + c2)` => `a - b + (c1 - c2)` (e.g., `n - i`, `hi - lo`).
+        if (expr.* == .BinaryExpr and (expr.BinaryExpr.op == .Sub or expr.BinaryExpr.op == .CheckedSub)) {
+            if (try state.toAffineTerm(expr.BinaryExpr.left)) |l| {
+                if (try state.toAffineTerm(expr.BinaryExpr.right)) |r| {
+                    if (l.term != null and r.term != null) {
+                        const off = safeSub(l.offset, r.offset) orelse return .unsupported;
+                        const sa_buf = try std.fmt.allocPrint(self.allocator, "__dec_a_{d}", .{idx});
+                        defer self.allocator.free(sa_buf);
+                        const sb_buf = try std.fmt.allocPrint(self.allocator, "__dec_b_{d}", .{idx});
+                        defer self.allocator.free(sb_buf);
+                        return .{ .diff = .{
+                            .lhs = l.term.?,
+                            .rhs = r.term.?,
+                            .offset = off,
+                            .snap_lhs = try self.interner.intern(sa_buf),
+                            .snap_rhs = try self.interner.intern(sb_buf),
+                        } };
+                    }
+                }
+            }
+        }
+        return .unsupported;
+    }
+
+    fn checkAndSnapshotDecreases(
+        self: *Verifier,
+        clauses: []const ast.ContractClause,
+        fallback_loc: ast.SourceLocation,
+        state: *FactState,
+        out_snaps: *std.ArrayList(DecreasesSnapshot),
+    ) std.mem.Allocator.Error!void {
+        for (clauses, 0..) |clause, di| {
+            const loc = if (clause.loc.line > 0) clause.loc else fallback_loc;
+            const form = try self.parseDecreasesExpr(clause.condition, state, di);
+            try out_snaps.append(self.allocator, .{ .form = form });
+
+            const non_neg = switch (form) {
+                .single => |s| blk: {
+                    const min_needed = safeSub(0, s.offset) orelse break :blk false;
+                    break :blk state.proveVarVsConst(s.term, .GreaterEq, min_needed);
+                },
+                .diff => |d| state.proveDiffLeq(d.rhs, d.lhs, d.offset),
+                .unsupported => blk: {
+                    if (try state.evalInterval(clause.condition)) |iv| break :blk iv.min >= 0;
+                    break :blk false;
+                },
+            };
+
+            const raw = try formatExprAlloc(self.allocator, clause.condition);
+            defer self.allocator.free(raw);
+            const goal_text = try std.fmt.allocPrint(self.allocator, "decreases(non_negative): {s} >= 0", .{raw});
+            if (non_neg) {
+                const fn_name = if (self.current_fn) |f| f.name else "<top-level>";
+                switch (form) {
+                    .diff => |d| {
+                        if (try state.buildDiffCertificate(self.allocator, ObligationKind.loop_decreases.code(), fn_name, goal_text, loc, d.rhs, d.lhs, d.offset)) |cert| {
+                            try self.report.certificates.certificates.append(self.allocator, cert);
+                        }
+                    },
+                    .single => |s| {
+                        if (safeSub(0, s.offset)) |min_needed| {
+                            if (try state.buildVarBoundCertificate(self.allocator, ObligationKind.loop_decreases.code(), fn_name, goal_text, loc, s.term, true, min_needed)) |cert| {
+                                try self.report.certificates.certificates.append(self.allocator, cert);
+                            }
+                        }
+                    },
+                    .unsupported => {},
+                }
+            }
+            try self.recordObligation(.loop_decreases, non_neg, goal_text, clause.message, loc, state, null);
+
+            // Seed pre-iteration equality snapshots so post-body strict decrease can be proved.
+            switch (form) {
+                .single => |s| {
+                    try state.addDiff(s.term, s.snap, 0);
+                    try state.addDiff(s.snap, s.term, 0);
+                },
+                .diff => |d| {
+                    try state.addDiff(d.lhs, d.snap_lhs, 0);
+                    try state.addDiff(d.snap_lhs, d.lhs, 0);
+                    try state.addDiff(d.rhs, d.snap_rhs, 0);
+                    try state.addDiff(d.snap_rhs, d.rhs, 0);
+                },
+                .unsupported => {},
+            }
+        }
+    }
+
+    fn verifyDecreasesProgress(
+        self: *Verifier,
+        clauses: []const ast.ContractClause,
+        snaps: []const DecreasesSnapshot,
+        fallback_loc: ast.SourceLocation,
+        state: *const FactState,
+    ) std.mem.Allocator.Error!void {
+        for (clauses, 0..) |clause, di| {
+            const loc = if (clause.loc.line > 0) clause.loc else fallback_loc;
+            const form = if (di < snaps.len) snaps[di].form else DecreasesForm.unsupported;
+            const decreased = switch (form) {
+                .single => |s| state.proveDiffLeq(s.term, s.snap, -1),
+                .diff => |d| blk: {
+                    const da = state.bestDiffBound(d.lhs, d.snap_lhs) orelse break :blk false;
+                    const db = state.bestDiffBound(d.snap_rhs, d.rhs) orelse break :blk false;
+                    const delta = safeAdd(da, db) orelse break :blk false;
+                    break :blk delta <= -1;
+                },
+                .unsupported => false,
+            };
+
+            const raw = try formatExprAlloc(self.allocator, clause.condition);
+            defer self.allocator.free(raw);
+            const goal_text = try std.fmt.allocPrint(self.allocator, "decreases(strict): {s} < old({s})", .{ raw, raw });
+            if (decreased) {
+                const fn_name = if (self.current_fn) |f| f.name else "<top-level>";
+                switch (form) {
+                    .single => |s| {
+                        if (try state.buildDiffCertificate(self.allocator, ObligationKind.loop_decreases.code(), fn_name, goal_text, loc, s.term, s.snap, -1)) |cert| {
+                            try self.report.certificates.certificates.append(self.allocator, cert);
+                        }
+                    },
+                    .diff => |d| {
+                        // Emit certificates for both halves of `(a_after - a_before) + (b_before - b_after) <= -1`.
+                        if (state.bestDiffBound(d.lhs, d.snap_lhs)) |da| {
+                            if (try state.buildDiffCertificate(self.allocator, ObligationKind.loop_decreases.code(), fn_name, goal_text, loc, d.lhs, d.snap_lhs, da)) |cert| {
+                                try self.report.certificates.certificates.append(self.allocator, cert);
+                            }
+                        }
+                        if (state.bestDiffBound(d.snap_rhs, d.rhs)) |db| {
+                            if (try state.buildDiffCertificate(self.allocator, ObligationKind.loop_decreases.code(), fn_name, goal_text, loc, d.snap_rhs, d.rhs, db)) |cert| {
+                                try self.report.certificates.certificates.append(self.allocator, cert);
+                            }
+                        }
+                    },
+                    .unsupported => {},
+                }
+            }
+            try self.recordObligation(.loop_decreases, decreased, goal_text, clause.message, loc, state, null);
+        }
+    }
+
+    fn emitOverflowCertificate(
+        self: *Verifier,
+        bin: *const ast.BinaryExpr,
+        goal_text: []const u8,
+        state: *const FactState,
+    ) std.mem.Allocator.Error!void {
+        const l = (try state.evalInterval(bin.left)) orelse return;
+        const r = (try state.evalInterval(bin.right)) orelse return;
+        const op: proof_cert.ArithOp = switch (bin.op) {
+            .CheckedAdd => .add,
+            .CheckedSub => .sub,
+            .CheckedMul => .mul,
+            else => return,
+        };
+        const fn_name = if (self.current_fn) |f| f.name else "<top-level>";
+        try self.report.certificates.certificates.append(self.allocator, .{
+            .code = ObligationKind.overflow.code(),
+            .function_name = try self.allocator.dupe(u8, fn_name),
+            .goal_text = try self.allocator.dupe(u8, goal_text),
+            .line = bin.node.loc.line,
+            .column = bin.node.loc.column,
+            .premises = &.{},
+            .claim = .{ .no_overflow_i64 = .{
+                .op = op,
+                .l_min = l.min,
+                .l_max = l.max,
+                .r_min = r.min,
+                .r_max = r.max,
+            } },
+            .witness = .overflow_bounds,
+        });
+    }
+
+    fn emitConditionCertificates(
+        self: *Verifier,
+        kind: ObligationKind,
+        cond: *const ast.Expr,
+        loc: ast.SourceLocation,
+        state: *const FactState,
+    ) std.mem.Allocator.Error!void {
+        switch (cond.*) {
+            .BinaryExpr => |bin| {
+                if (bin.op == .And) {
+                    try self.emitConditionCertificates(kind, bin.left, loc, state);
+                    try self.emitConditionCertificates(kind, bin.right, loc, state);
+                    return;
+                }
+                const l_opt = try state.toAffineTerm(bin.left);
+                const r_opt = try state.toAffineTerm(bin.right);
+                if (l_opt == null or r_opt == null) return;
+                const l = l_opt.?;
+                const r = r_opt.?;
+                const fn_name = if (self.current_fn) |f| f.name else "<top-level>";
+                const goal_text = try formatExprAlloc(self.allocator, cond);
+                defer self.allocator.free(goal_text);
+
+                if (l.term != null and r.term == null) {
+                    const c = safeSub(r.offset, l.offset) orelse return;
+                    const maybe_cert: ?proof_cert.Certificate = switch (bin.op) {
+                        .GreaterEq => try state.buildVarBoundCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, l.term.?, true, c),
+                        .Greater => if (safeAdd(c, 1)) |c1| try state.buildVarBoundCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, l.term.?, true, c1) else null,
+                        .LessEq => try state.buildVarBoundCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, l.term.?, false, c),
+                        .Less => if (safeSub(c, 1)) |c1| try state.buildVarBoundCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, l.term.?, false, c1) else null,
+                        else => null,
+                    };
+                    if (maybe_cert) |cert| try self.report.certificates.certificates.append(self.allocator, cert);
+                } else if (l.term != null and r.term != null) {
+                    const delta = safeSub(r.offset, l.offset) orelse return;
+                    switch (bin.op) {
+                        .LessEq => {
+                            if (try state.buildDiffCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, l.term.?, r.term.?, delta)) |cert| {
+                                try self.report.certificates.certificates.append(self.allocator, cert);
+                            }
+                        },
+                        .Less => {
+                            if (safeSub(delta, 1)) |k| {
+                                if (try state.buildDiffCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, l.term.?, r.term.?, k)) |cert| {
+                                    try self.report.certificates.certificates.append(self.allocator, cert);
+                                }
+                            }
+                        },
+                        .GreaterEq => {
+                            if (safeSub(0, delta)) |k| {
+                                if (try state.buildDiffCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, r.term.?, l.term.?, k)) |cert| {
+                                    try self.report.certificates.certificates.append(self.allocator, cert);
+                                }
+                            }
+                        },
+                        .Greater => {
+                            if (safeSub(-1, delta)) |k| {
+                                if (try state.buildDiffCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, r.term.?, l.term.?, k)) |cert| {
+                                    try self.report.certificates.certificates.append(self.allocator, cert);
+                                }
+                            }
+                        },
+                        .Equal => {
+                            if (try state.buildDiffCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, l.term.?, r.term.?, delta)) |cert| {
+                                try self.report.certificates.certificates.append(self.allocator, cert);
+                            }
+                            if (safeSub(0, delta)) |k| {
+                                if (try state.buildDiffCertificate(self.allocator, kind.code(), fn_name, goal_text, loc, r.term.?, l.term.?, k)) |cert| {
+                                    try self.report.certificates.certificates.append(self.allocator, cert);
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            },
+            else => {},
         }
     }
 
@@ -2291,6 +3078,21 @@ fn parseFixedArrayLen(type_name: []const u8) ?usize {
     const semi = std.mem.indexOfScalar(u8, inner, ';') orelse return null;
     const len_str = std.mem.trim(u8, inner[semi + 1 ..], " \t");
     return std.fmt.parseInt(usize, len_str, 10) catch null;
+}
+
+fn blockContainsBreak(block: *const ast.BlockStmt) bool {
+    for (block.statements) |stmt| {
+        switch (stmt) {
+            .BreakStmt => return true,
+            .BlockStmt => |b| if (blockContainsBreak(b)) return true,
+            .IfStmt => |is| {
+                if (blockContainsBreak(is.then_block)) return true;
+                if (is.else_block) |eb| if (blockContainsBreak(eb)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn collectAssignedVarsInBlock(block: *const ast.BlockStmt, out: *std.StringHashMap(void)) std.mem.Allocator.Error!void {

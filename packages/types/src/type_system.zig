@@ -2684,6 +2684,43 @@ pub const TypeChecker = struct {
                     return error.TypeMismatch;
                 }
 
+                // Type-check and purity-check loop invariants & termination measures (RFC 0002 Phase 3)
+                if (while_stmt.invariant_clauses.len > 0 or while_stmt.decreases_clauses.len > 0) {
+                    const saved_unsafe_depth = self.unsafe_depth;
+                    self.unsafe_depth = 0;
+                    defer self.unsafe_depth = saved_unsafe_depth;
+
+                    for (while_stmt.invariant_clauses) |clause| {
+                        const clause_loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                        const errors_before = self.errors.items.len;
+                        try self.checkContractPurity(clause.condition, "invariant", clause_loc);
+                        if (self.errors.items.len > errors_before) continue;
+
+                        const inv_type = self.synthesizeExpression(clause.condition) catch |err| blk: {
+                            if (err != error.TypeMismatch and err != error.UndefinedVariable) return err;
+                            break :blk Type.Unknown;
+                        };
+                        if (inv_type != .Bool and inv_type != .Unknown) {
+                            try self.addError("Loop 'invariant' condition must have type bool", clause_loc);
+                        }
+                    }
+
+                    for (while_stmt.decreases_clauses) |clause| {
+                        const clause_loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                        const errors_before = self.errors.items.len;
+                        try self.checkContractPurity(clause.condition, "decreases", clause_loc);
+                        if (self.errors.items.len > errors_before) continue;
+
+                        const dec_type = self.synthesizeExpression(clause.condition) catch |err| blk: {
+                            if (err != error.TypeMismatch and err != error.UndefinedVariable) return err;
+                            break :blk Type.Unknown;
+                        };
+                        if (!isIntegerType(dec_type) and dec_type != .Unknown) {
+                            try self.addError("Loop 'decreases' measure must have an integer type", clause_loc);
+                        }
+                    }
+                }
+
                 // Check body
                 for (while_stmt.body.statements) |body_stmt| {
                     self.checkStatement(body_stmt) catch |err| {
@@ -6854,6 +6891,9 @@ pub const axioms = @import("axioms.zig");
 
 /// Static contract obligation verifier and check-elimination analyzer (RFC 0002 Phase 2).
 pub const contract_verifier = @import("contract_verifier.zig");
+
+/// Minimal independent proof-certificate rechecker kernel (RFC 0002 Phase 3).
+pub const proof_cert = @import("proof_cert.zig");
 
 // =============================================================================
 // Tests

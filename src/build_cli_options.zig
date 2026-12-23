@@ -227,6 +227,9 @@ pub const VerifyOptions = struct {
     format: VerifyFormat = .text,
     emit_axioms: bool = false,
     axioms_path: ?[]const u8 = null,
+    recheck: bool = false,
+    emit_cert: bool = false,
+    cert_path: ?[]const u8 = null,
 };
 
 pub const VerifyErrorKind = enum {
@@ -238,6 +241,7 @@ pub const VerifyErrorKind = enum {
     missing_format_value,
     unsupported_format,
     empty_axioms_path,
+    empty_cert_path,
 };
 
 pub const VerifyParseError = struct {
@@ -257,6 +261,9 @@ pub fn parseVerify(args: []const [:0]const u8) VerifyParseResult {
     var format: VerifyFormat = .text;
     var emit_axioms = false;
     var axioms_path: ?[]const u8 = null;
+    var recheck = false;
+    var emit_cert = false;
+    var cert_path: ?[]const u8 = null;
     var positional_only = false;
 
     var i: usize = 0;
@@ -311,6 +318,19 @@ pub fn parseVerify(args: []const [:0]const u8) VerifyParseResult {
                 }
                 emit_axioms = true;
                 axioms_path = value;
+            } else if (std.mem.eql(u8, arg, "--recheck")) {
+                recheck = true;
+            } else if (std.mem.eql(u8, arg, "--emit-cert")) {
+                emit_cert = true;
+                recheck = true;
+            } else if (std.mem.startsWith(u8, arg, "--emit-cert=")) {
+                const value = arg["--emit-cert=".len..];
+                if (value.len == 0) {
+                    return .{ .err = .{ .kind = .empty_cert_path, .argument = arg } };
+                }
+                emit_cert = true;
+                recheck = true;
+                cert_path = value;
             } else {
                 return .{ .err = .{ .kind = .unknown_option, .argument = arg } };
             }
@@ -331,6 +351,9 @@ pub fn parseVerify(args: []const [:0]const u8) VerifyParseResult {
         .format = format,
         .emit_axioms = emit_axioms,
         .axioms_path = axioms_path,
+        .recheck = recheck,
+        .emit_cert = emit_cert,
+        .cert_path = cert_path,
     } };
 }
 
@@ -994,7 +1017,7 @@ test "verify options parse --only, --format, --kernel, and --emit-axioms (RFC 00
     try std.testing.expectEqualStrings("-", opts.axioms_path.?);
     try std.testing.expect(!opts.kernel_mode);
 
-    const eq_only = [_][:0]const u8{ "driver.home", "--only=poke", "--kernel", "--json", "--emit-axioms" };
+    const eq_only = [_][:0]const u8{ "driver.home", "--only=poke", "--kernel", "--json", "--emit-axioms", "--recheck", "--emit-cert=out.cert" };
     const opts2 = switch (parseVerify(&eq_only)) {
         .ok => |v| v,
         .err => return error.ExpectedVerifyOptions,
@@ -1004,6 +1027,9 @@ test "verify options parse --only, --format, --kernel, and --emit-axioms (RFC 00
     try std.testing.expectEqual(VerifyFormat.json, opts2.format);
     try std.testing.expect(opts2.emit_axioms);
     try std.testing.expect(opts2.axioms_path == null);
+    try std.testing.expect(opts2.recheck);
+    try std.testing.expect(opts2.emit_cert);
+    try std.testing.expectEqualStrings("out.cert", opts2.cert_path.?);
 
     const bad_cases = [_]struct {
         args: []const [:0]const u8,
@@ -1011,11 +1037,12 @@ test "verify options parse --only, --format, --kernel, and --emit-axioms (RFC 00
     }{
         .{ .args = &.{}, .kind = .missing_path },
         .{ .args = &.{ "a.home", "b.home" }, .kind = .duplicate_path },
-        .{ .args = &.{ "--only", }, .kind = .missing_only_value },
+        .{ .args = &.{"--only"}, .kind = .missing_only_value },
         .{ .args = &.{ "--only=", "a.home" }, .kind = .empty_only_value },
-        .{ .args = &.{ "--format", }, .kind = .missing_format_value },
+        .{ .args = &.{"--format"}, .kind = .missing_format_value },
         .{ .args = &.{ "--format=xml", "a.home" }, .kind = .unsupported_format },
         .{ .args = &.{ "--emit-axioms=", "a.home" }, .kind = .empty_axioms_path },
+        .{ .args = &.{ "--emit-cert=", "a.home" }, .kind = .empty_cert_path },
         .{ .args = &.{ "--unknown", "a.home" }, .kind = .unknown_option },
     };
     for (bad_cases) |c| {

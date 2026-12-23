@@ -4225,6 +4225,18 @@ pub const Parser = struct {
         const continue_expr = try self.parseOptionalWhileContinueExpr();
         errdefer if (continue_expr) |ce| ast.Program.deinitExpr(ce, self.allocator);
 
+        var invariant_clauses = std.ArrayList(ast.ContractClause).empty;
+        errdefer {
+            for (invariant_clauses.items) |c| ast.Program.deinitExpr(c.condition, self.allocator);
+            invariant_clauses.deinit(self.allocator);
+        }
+        var decreases_clauses = std.ArrayList(ast.ContractClause).empty;
+        errdefer {
+            for (decreases_clauses.items) |c| ast.Program.deinitExpr(c.condition, self.allocator);
+            decreases_clauses.deinit(self.allocator);
+        }
+        try self.parseWhileContractClauses(&invariant_clauses, &decreases_clauses);
+
         const body = try self.blockStatement();
         errdefer ast.Program.deinitBlockStmt(body, self.allocator);
 
@@ -4236,6 +4248,8 @@ pub const Parser = struct {
             null,
             ast.SourceLocation.fromToken(while_token),
         );
+        stmt.invariant_clauses = try invariant_clauses.toOwnedSlice(self.allocator);
+        stmt.decreases_clauses = try decreases_clauses.toOwnedSlice(self.allocator);
 
         return ast.Stmt{ .WhileStmt = stmt };
     }
@@ -4255,6 +4269,18 @@ pub const Parser = struct {
         const continue_expr = try self.parseOptionalWhileContinueExpr();
         errdefer if (continue_expr) |ce| ast.Program.deinitExpr(ce, self.allocator);
 
+        var invariant_clauses = std.ArrayList(ast.ContractClause).empty;
+        errdefer {
+            for (invariant_clauses.items) |c| ast.Program.deinitExpr(c.condition, self.allocator);
+            invariant_clauses.deinit(self.allocator);
+        }
+        var decreases_clauses = std.ArrayList(ast.ContractClause).empty;
+        errdefer {
+            for (decreases_clauses.items) |c| ast.Program.deinitExpr(c.condition, self.allocator);
+            decreases_clauses.deinit(self.allocator);
+        }
+        try self.parseWhileContractClauses(&invariant_clauses, &decreases_clauses);
+
         const body = try self.blockStatement();
         errdefer ast.Program.deinitBlockStmt(body, self.allocator);
 
@@ -4266,8 +4292,57 @@ pub const Parser = struct {
             label,
             ast.SourceLocation.fromToken(while_token),
         );
+        stmt.invariant_clauses = try invariant_clauses.toOwnedSlice(self.allocator);
+        stmt.decreases_clauses = try decreases_clauses.toOwnedSlice(self.allocator);
 
         return ast.Stmt{ .WhileStmt = stmt };
+    }
+
+    /// Parse contextual `invariant <expr> [, "msg"]` and `decreases <expr> [, "msg"]`
+    /// clauses attached to a `while` loop header before `{` (RFC 0002 Phase 3).
+    /// Using contextual identifiers preserves full compatibility with existing
+    /// variables or functions named `invariant` or `decreases`.
+    fn parseWhileContractClauses(
+        self: *Parser,
+        invariant_clauses: *std.ArrayList(ast.ContractClause),
+        decreases_clauses: *std.ArrayList(ast.ContractClause),
+    ) !void {
+        while (self.check(.Identifier) and
+            (std.mem.eql(u8, self.peek().lexeme, "invariant") or
+                std.mem.eql(u8, self.peek().lexeme, "decreases")))
+        {
+            const kw_token = self.advance();
+            const is_decreases = std.mem.eql(u8, kw_token.lexeme, "decreases");
+            const clause_loc = ast.SourceLocation.fromToken(kw_token);
+
+            self.suppress_struct_literal += 1;
+            const condition = self.expression() catch |err| {
+                self.suppress_struct_literal -= 1;
+                return err;
+            };
+            self.suppress_struct_literal -= 1;
+            errdefer ast.Program.deinitExpr(condition, self.allocator);
+
+            var message: ?[]const u8 = null;
+            if (self.match(&.{.Comma})) {
+                const msg_token = try self.expect(.String, "Expected string message after ','");
+                message = if (msg_token.lexeme.len >= 2)
+                    msg_token.lexeme[1 .. msg_token.lexeme.len - 1]
+                else
+                    msg_token.lexeme;
+            }
+
+            const clause = ast.ContractClause{
+                .condition = condition,
+                .message = message,
+                .loc = clause_loc,
+            };
+            if (is_decreases) {
+                try decreases_clauses.append(self.allocator, clause);
+            } else {
+                try invariant_clauses.append(self.allocator, clause);
+            }
+        }
     }
 
     /// Parse the optional Zig-style payload that follows a while-loop

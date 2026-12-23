@@ -3022,6 +3022,16 @@ pub fn build(b: *std.Build) void {
     types_contracts_tests.root_module.addImport("home", home_module);
     const run_types_contracts_tests = b.addRunArtifact(types_contracts_tests);
 
+    const differential_verify_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("packages/types/tests/differential_verify_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    differential_verify_tests.root_module.addImport("home", home_module);
+    const run_differential_verify_tests = b.addRunArtifact(differential_verify_tests);
+
     const types_inference_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("packages/types/tests/type_inference_test.zig"),
@@ -5311,6 +5321,7 @@ pub fn build(b: *std.Build) void {
     dependOnTest(test_step, &run_types_control_flow_tests.step, test_filter, "types_control_flow");
     dependOnTest(test_step, &run_types_assert_tests.step, test_filter, "types_assert");
     dependOnTest(test_step, &run_types_contracts_tests.step, test_filter, "types_contracts");
+    dependOnTest(test_step, &run_differential_verify_tests.step, test_filter, "differential_verify");
     dependOnTest(test_step, &run_types_inference_tests.step, test_filter, "types_inference");
     dependOnTest(test_step, &run_http_router_tests.step, test_filter, "http_router");
     dependOnTest(test_step, &run_craft_tests.step, test_filter, "craft");

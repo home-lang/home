@@ -16,6 +16,7 @@ const types_mod = @import("types");
 const TypeChecker = types_mod.TypeChecker;
 const axioms_mod = types_mod.axioms;
 const contract_verifier_mod = types_mod.contract_verifier;
+const proof_cert_mod = types_mod.proof_cert;
 const comptime_mod = @import("comptime");
 const ComptimeValueStore = comptime_mod.integration.ComptimeValueStore;
 const Formatter = @import("formatter").Formatter;
@@ -383,8 +384,8 @@ fn printUsage() void {
         \\  ast <file>         Parse an Home file and display the AST
         \\  check [--kernel] [--emit-axioms[=<path>]] <path>
         \\                     Type check an Home file or directory (--kernel for freestanding intrinsics, --emit-axioms for *.verdict.axioms)
-        \\  verify [--only <prefix>] [--kernel] [--format=text|json] [--emit-axioms[=<path>]] <path>
-        \\                     Statically verify Home contracts, report open goals (HM91xx), and identify check elisions
+        \\  verify [--only <prefix>] [--kernel] [--format=text|json] [--recheck] [--emit-cert[=<path>]] [--emit-axioms[=<path>]] <path>
+        \\                     Statically verify Home contracts, recheck proof certificates, report open goals (HM91xx), and identify check elisions
         \\  tsc [tsc options]  Type-check and build TypeScript, a drop-in for `tsc`
         \\  explain <code>     Explain a diagnostic code
         \\  lint <file>        Lint and show diagnostics
@@ -863,11 +864,60 @@ fn verifyFile(
     defer allocator.free(rendered);
     try writeStdout(rendered);
 
+    var recheck_ok = true;
+    if (opts.recheck) {
+        const recheck_res = report.recheckCertificates();
+        if (!recheck_res.allVerified()) {
+            recheck_ok = false;
+            std.debug.print("{s}Error:{s} Independent certificate kernel rejected {d} of {d} proof certificate(s)!\n", .{
+                Color.Red.code(),
+                Color.Reset.code(),
+                recheck_res.rejected,
+                recheck_res.total,
+            });
+        } else if (opts.format == .text) {
+            std.debug.print("{s}Recheck:{s} independent kernel verified {d}/{d} proof certificate(s) ✓\n", .{
+                Color.Green.code(),
+                Color.Reset.code(),
+                recheck_res.verified,
+                recheck_res.total,
+            });
+        }
+    }
+
+    if (opts.emit_cert) {
+        const cert_text = try report.certificates.formatAlloc(allocator);
+        defer allocator.free(cert_text);
+        if (opts.cert_path) |cp| {
+            if (std.mem.eql(u8, cp, "-")) {
+                try writeStdout(cert_text);
+            } else {
+                try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = cp, .data = cert_text });
+                std.debug.print("{s}Certificates:{s} wrote {d} certificate(s) to {s}\n", .{
+                    Color.Cyan.code(),
+                    Color.Reset.code(),
+                    report.certificates.certificates.items.len,
+                    cp,
+                });
+            }
+        } else {
+            const default_cert = try proof_cert_mod.defaultOutputPath(allocator, file_path);
+            defer allocator.free(default_cert);
+            try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = default_cert, .data = cert_text });
+            std.debug.print("{s}Certificates:{s} wrote {d} certificate(s) to {s}\n", .{
+                Color.Cyan.code(),
+                Color.Reset.code(),
+                report.certificates.certificates.items.len,
+                default_cert,
+            });
+        }
+    }
+
     if (opts.emit_axioms) {
         try emitAxiomsManifestWithVerification(allocator, file_path, program, opts.axioms_path, &report);
     }
 
-    return report.allDischarged();
+    return report.allDischarged() and recheck_ok;
 }
 
 fn verifyPathCommand(allocator: std.mem.Allocator, opts: build_cli_options.VerifyOptions) !void {
@@ -6729,6 +6779,10 @@ pub fn main(init: std.process.Init) !void {
                         parse_err.argument orelse "",
                     }),
                     .empty_axioms_path => std.debug.print("{s}Error:{s} '--emit-axioms=' requires a non-empty output path\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                    .empty_cert_path => std.debug.print("{s}Error:{s} '--emit-cert=' requires a non-empty output path\n", .{
                         Color.Red.code(),
                         Color.Reset.code(),
                     }),

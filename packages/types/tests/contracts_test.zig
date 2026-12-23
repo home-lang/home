@@ -582,3 +582,275 @@ test "NativeCodegen elides proven div-by-zero and checked-overflow guards in x86
     try std.testing.expectEqual(@as(usize, 1), cg_opt.elided_overflow_checks);
     try std.testing.expect(opt_bytes.len < base_bytes.len);
 }
+
+// ============================================================================
+// RFC 0002 Phase 3: Inductive Loop Invariants, Decreases & Certificate Kernel
+// ============================================================================
+
+test "parser and type checker handle contextual while invariant and decreases clauses without breaking identifiers" {
+    const allocator = std.testing.allocator;
+    // Contextual identifiers named `invariant` and `decreases` still work normally.
+    try std.testing.expect(try checkSource(
+        \\fn ok_names(): i32 {
+        \\  let invariant: i32 = 1
+        \\  let decreases: i32 = 2
+        \\  return invariant + decreases
+        \\}
+    ));
+
+    // Non-bool invariant and non-integer decreases are rejected.
+    try std.testing.expect(try checkSourceContainsError(
+        \\fn bad_inv(n: i32) {
+        \\  let mut i: i32 = 0
+        \\  while (i < n)
+        \\    invariant i + 1
+        \\  {
+        \\    i = i + 1
+        \\  }
+        \\}
+    , "Loop 'invariant' condition must have type bool"));
+
+    try std.testing.expect(try checkSourceContainsError(
+        \\fn bad_dec(n: i32) {
+        \\  let mut i: i32 = 0
+        \\  while (i < n)
+        \\    decreases true
+        \\  {
+        \\    i = i + 1
+        \\  }
+        \\}
+    , "Loop 'decreases' measure must have an integer type"));
+
+    // Verify AST parsing & leak-free deinit with interleaved clauses and messages.
+    const prog = try parseSource(allocator,
+        \\fn count_to(n: i32): i32
+        \\  requires n >= 0
+        \\  ensures |r| r == n
+        \\{
+        \\  let mut i: i32 = 0
+        \\  while (i < n)
+        \\    decreases n - i, "progress"
+        \\    invariant i >= 0 && i <= n, "bounds"
+        \\  {
+        \\    i = i + 1
+        \\  }
+        \\  return i
+        \\}
+    );
+    defer prog.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), prog.statements.len);
+}
+
+test "verifier statically discharges inductive loop invariants, decreases termination, and post-loop ensures" {
+    const allocator = std.testing.allocator;
+    const prog = try parseSource(allocator,
+        \\fn count_to(n: i32): i32
+        \\  requires n >= 0
+        \\  ensures |r| r == n
+        \\{
+        \\  let mut i: i32 = 0
+        \\  while (i < n)
+        \\    invariant i >= 0 && i <= n
+        \\    decreases n - i
+        \\  {
+        \\    i = i + 1
+        \\  }
+        \\  return i
+        \\}
+        \\fn converge(a: i32, b: i32): i32
+        \\  requires a <= b
+        \\  ensures |r| r == 0
+        \\{
+        \\  let mut lo = a
+        \\  let mut hi = b
+        \\  while (lo < hi)
+        \\    invariant lo <= hi
+        \\    decreases hi - lo
+        \\  {
+        \\    lo = lo + 1
+        \\  }
+        \\  return hi - lo
+        \\}
+    );
+    defer prog.deinit(allocator);
+
+    var report = try home.types.contract_verifier.verifyProgram(allocator, "loops.home", prog, .{});
+    defer report.deinit(allocator);
+
+    try std.testing.expect(report.allDischarged());
+    try std.testing.expectEqual(@as(usize, 0), report.summary().open);
+
+    // Independent certificate kernel must verify every emitted proof certificate!
+    const recheck = report.recheckCertificates();
+    try std.testing.expect(recheck.total > 0);
+    try std.testing.expect(recheck.allVerified());
+    try std.testing.expectEqual(@as(usize, 0), recheck.rejected);
+
+    const cert_text = try report.certificates.formatAlloc(allocator);
+    defer allocator.free(cert_text);
+    try std.testing.expect(std.mem.indexOf(u8, cert_text, "rejected=0") != null);
+}
+
+test "verifier flags broken loop invariant (HM9106), non-decreasing measure (HM9107), and stays sound with break" {
+    const allocator = std.testing.allocator;
+    const bad_loop = try parseSource(allocator,
+        \\fn broken_loop(n: i32): i32
+        \\  requires n >= 0
+        \\{
+        \\  let mut i: i32 = 0
+        \\  while (i < n)
+        \\    invariant i >= 0 && i <= n
+        \\    decreases n - i
+        \\  {
+        \\    i = i + 2
+        \\  }
+        \\  return i
+        \\}
+        \\fn stalled_loop(n: i32): i32
+        \\  requires n >= 0
+        \\{
+        \\  let mut i: i32 = 0
+        \\  while (i < n)
+        \\    invariant i >= 0 && i <= n
+        \\    decreases n - i
+        \\  {
+        \\    let _noop = i
+        \\  }
+        \\  return i
+        \\}
+    );
+    defer bad_loop.deinit(allocator);
+
+    var report = try home.types.contract_verifier.verifyProgram(allocator, "bad_loops.home", bad_loop, .{});
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.allDischarged());
+    const text = try report.formatTextAlloc(allocator);
+    defer allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "error[HM9106]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "error[HM9107]") != null);
+
+    // A loop containing `break` must NOT assume `!cond` after exit.
+    const break_prog = try parseSource(allocator,
+        \\fn early_break(n: i32): i32
+        \\  requires n >= 0
+        \\  ensures |r| r == n
+        \\{
+        \\  let mut i: i32 = 0
+        \\  while (i < n)
+        \\    invariant i >= 0 && i <= n
+        \\  {
+        \\    break
+        \\  }
+        \\  return i
+        \\}
+    );
+    defer break_prog.deinit(allocator);
+    var break_report = try home.types.contract_verifier.verifyProgram(allocator, "break.home", break_prog, .{});
+    defer break_report.deinit(allocator);
+    try std.testing.expect(!break_report.allDischarged());
+}
+
+test "independent proof_cert kernel rejects tampered diff chains, wrong bounds, and overflowing intervals" {
+    const pc = home.types.proof_cert;
+
+    // 1. Valid 2-hop telescoping chain: a - b <= 0, b - c <= -1  |-  a - c <= -1
+    const good_premises = [_]pc.Premise{
+        .{ .diff = .{ .lhs = "a", .rhs = "b", .k = 0 } },
+        .{ .diff = .{ .lhs = "b", .rhs = "c", .k = -1 } },
+    };
+    const good_edges = [_]usize{ 0, 1 };
+    const good_cert = pc.Certificate{
+        .code = "HM9101",
+        .function_name = "f",
+        .goal_text = "a < c",
+        .line = 1,
+        .column = 1,
+        .premises = &good_premises,
+        .claim = .{ .diff_leq = .{ .lhs = "a", .rhs = "c", .k = -1 } },
+        .witness = .{ .diff_chain = &good_edges },
+    };
+    try pc.verifyCertificate(&good_cert);
+
+    // 2. Tampered claim bound (claims a - c <= -2 from sum -1) -> BoundNotImplied
+    var bad_bound = good_cert;
+    bad_bound.claim = .{ .diff_leq = .{ .lhs = "a", .rhs = "c", .k = -2 } };
+    try std.testing.expectError(error.BoundNotImplied, pc.verifyCertificate(&bad_bound));
+
+    // 3. Broken telescoping chain (edges reversed: [1, 0]) -> BrokenDiffChain
+    const reversed_edges = [_]usize{ 1, 0 };
+    var broken_chain = good_cert;
+    broken_chain.witness = .{ .diff_chain = &reversed_edges };
+    try std.testing.expectError(error.BrokenDiffChain, pc.verifyCertificate(&broken_chain));
+
+    // 4. Out-of-bounds premise index -> PremiseIndexOutOfBounds
+    const oob_edges = [_]usize{ 0, 99 };
+    var oob_cert = good_cert;
+    oob_cert.witness = .{ .diff_chain = &oob_edges };
+    try std.testing.expectError(error.PremiseIndexOutOfBounds, pc.verifyCertificate(&oob_cert));
+
+    // 5. Overflowing interval witness -> OverflowPossible
+    const bad_ovf = pc.Certificate{
+        .code = "HM9105",
+        .function_name = "f",
+        .goal_text = "no_overflow",
+        .line = 1,
+        .column = 1,
+        .premises = &.{},
+        .claim = .{ .no_overflow_i64 = .{
+            .op = .add,
+            .l_min = 0,
+            .l_max = std.math.maxInt(i64),
+            .r_min = 1,
+            .r_max = 1,
+        } },
+        .witness = .overflow_bounds,
+    };
+    try std.testing.expectError(error.OverflowPossible, pc.verifyCertificate(&bad_ovf));
+
+    // 6. Interval containing zero passed for non_zero claim -> IntervalContainsZero
+    const zero_iv = [_]pc.Premise{
+        .{ .interval = .{ .term = "d", .min = -5, .max = 5 } },
+    };
+    const bad_nz = pc.Certificate{
+        .code = "HM9104",
+        .function_name = "f",
+        .goal_text = "d != 0",
+        .line = 1,
+        .column = 1,
+        .premises = &zero_iv,
+        .claim = .{ .non_zero = .{ .term = "d" } },
+        .witness = .{ .interval_ref = 0 },
+    };
+    try std.testing.expectError(error.IntervalContainsZero, pc.verifyCertificate(&bad_nz));
+}
+
+test "verifier: relational subtraction discharges post-loop converge without unary bounds" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\fn converge(a: i64, b: i64): i64
+        \\  requires a <= b
+        \\  ensures |r| r == 0
+        \\{
+        \\  let mut lo = a
+        \\  let hi = b
+        \\  while (lo < hi)
+        \\    invariant lo <= hi
+        \\    decreases hi - lo
+        \\  {
+        \\    lo = lo + 1
+        \\  }
+        \\  return hi - lo
+        \\}
+    ;
+
+    const program = try parseSource(allocator, source);
+    defer program.deinit(allocator);
+
+    var report = try home.types.contract_verifier.verifyProgram(allocator, "converge_rel.home", program, .{});
+    defer report.deinit(allocator);
+
+    try std.testing.expect(report.allDischarged());
+    const recheck = report.recheckCertificates();
+    try std.testing.expect(recheck.allVerified());
+    try std.testing.expect(recheck.verified >= 5);
+}
