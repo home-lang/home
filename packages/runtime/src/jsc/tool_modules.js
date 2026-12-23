@@ -89,6 +89,48 @@
   };
   Module.Module = Module;
   Module._cache = Object.create(null);
+  Module._nodeModulePaths = function(from) {
+    const resolved = pathApi.resolve(from || '.');
+    if (resolved === '/') return ['/node_modules'];
+    const paths = [];
+    let current = resolved;
+    while (true) {
+      if (pathApi.basename(current) !== 'node_modules') {
+        paths.push(current === '/' ? '/node_modules' : `${current}/node_modules`);
+      }
+      const parent = pathApi.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    return paths;
+  };
+  Module._resolveLookupPaths = function(request, parent) {
+    moduleId(request);
+    if (isBuiltin(request)) return null;
+    const isRelative = request === '.' || request === '..' ||
+      request.startsWith('./') || request.startsWith('../');
+    const baseDir = parent && typeof parent.filename === 'string' && parent.filename.length > 0
+      ? pathApi.dirname(parent.filename)
+      : (parent && typeof parent.path === 'string' && parent.path.length > 0
+        ? pathApi.resolve(parent.path)
+        : (typeof process !== 'undefined' && typeof process.cwd === 'function' ? process.cwd() : '.'));
+    if (isRelative) return [baseDir];
+    const paths = Module._nodeModulePaths(baseDir);
+    const nodePathEnv = typeof process !== 'undefined' && process.env && process.env.NODE_PATH;
+    if (typeof nodePathEnv === 'string' && nodePathEnv.length > 0) {
+      nodePathEnv.split(':').forEach(function(entry) {
+        if (entry && paths.indexOf(entry) === -1) paths.push(entry);
+      });
+    }
+    const homeDir = typeof process !== 'undefined' && process.env && process.env.HOME;
+    if (typeof homeDir === 'string' && homeDir.length > 0) {
+      const userMods = `${homeDir}/.node_modules`;
+      const userLibs = `${homeDir}/.node_libraries`;
+      if (paths.indexOf(userMods) === -1) paths.push(userMods);
+      if (paths.indexOf(userLibs) === -1) paths.push(userLibs);
+    }
+    return paths;
+  };
   // Keep Node's hook signature; this host has no main-only symlink policy.
   // eslint-disable-next-line pickier/no-unused-vars
   Module._resolveFilename = function(request, parent, isMain, options) {
@@ -109,6 +151,23 @@
   globalThis.__importDefault = function(value) {
     return value && value.__esModule ? value : { default: value };
   };
+  const processEventMethods = new Set([
+    'addListener', 'on', 'once', 'prependListener', 'prependOnceListener',
+    'removeListener', 'off', 'removeAllListeners', 'emit', 'listeners',
+    'rawListeners', 'listenerCount', 'eventNames', 'setMaxListeners', 'getMaxListeners',
+  ]);
+  const boundProcessMethods = Object.create(null);
+  function namespaceMember(value, key) {
+    const member = value[key];
+    if (value === globalThis.process && typeof member === 'function' && processEventMethods.has(key)) {
+      const cached = boundProcessMethods[key];
+      if (cached && cached.orig === member) return cached.bound;
+      const bound = member.bind(value);
+      boundProcessMethods[key] = { orig: member, bound: bound };
+      return bound;
+    }
+    return member;
+  }
   globalThis.__importStar = function(value) {
     if (value && value.__esModule) return value;
     const namespace = {};
@@ -117,7 +176,7 @@
       let descriptor = Object.getOwnPropertyDescriptor(Object(value), key);
       if (!descriptor || 'get' in descriptor || descriptor.writable || descriptor.configurable) {
         descriptor = { enumerable: true, get: function() {
-          return value[key];
+          return namespaceMember(value, key);
         } };
       }
       Object.defineProperty(namespace, key, descriptor);
@@ -134,6 +193,9 @@
     }
     localRequire.resolve = function(request, options) {
       return Module._resolveFilename(moduleId(request), module, false, options);
+    };
+    localRequire.resolve.paths = function(request) {
+      return Module._resolveLookupPaths(moduleId(request), module);
     };
     localRequire.cache = Module._cache;
     Object.defineProperty(localRequire, 'main', { get: function() {
@@ -855,7 +917,7 @@
     names.sort().forEach(function(name) {
       if (!esm && name === 'default') Object.defineProperty(namespace, name, { enumerable: true, value: exports });
       else Object.defineProperty(namespace, name, { enumerable: true, get: function() {
-        return exports[name];
+        return namespaceMember(exports, name);
       } });
     });
     Object.defineProperty(namespace, Symbol.toStringTag, { value: 'Module' });

@@ -2241,7 +2241,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       throw e;
     }
     const ivBuf = iv instanceof ArrayBuffer ? Buffer.from(iv) : Buffer.from(toBytes(iv));
-    if (ivBuf.byteLength !== spec.ivLen) {
+    if (spec.kind === 'gcm') {
+      if (ivBuf.byteLength === 0) {
+        const e = new RangeError('Invalid initialization vector: length must be at least 1');
+        e.code = 'ERR_CRYPTO_INVALID_IV';
+        throw e;
+      }
+    } else if (ivBuf.byteLength !== spec.ivLen) {
       const e = new RangeError(`Invalid initialization vector: expected ${spec.ivLen}, got ${ivBuf.byteLength}`);
       e.code = 'ERR_CRYPTO_INVALID_IV';
       throw e;
@@ -2363,6 +2369,415 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   cryptoApi.createDecipheriv = function createDecipheriv(algorithm, key, iv, options) {
     return makeCipherivInstance(algorithm, key, iv, options, true);
   };
+
+  // ---- RFC 5280 ASN.1 DER / PEM crypto.X509Certificate ----
+  const X509_OID_NAMES = {
+    '2.5.4.3': 'CN',
+    '2.5.4.4': 'SN',
+    '2.5.4.5': 'serialNumber',
+    '2.5.4.6': 'C',
+    '2.5.4.7': 'L',
+    '2.5.4.8': 'ST',
+    '2.5.4.9': 'street',
+    '2.5.4.10': 'O',
+    '2.5.4.11': 'OU',
+    '2.5.4.12': 'title',
+    '2.5.4.42': 'GN',
+    '1.2.840.113549.1.9.1': 'emailAddress',
+    '0.9.2342.19200300.100.1.1': 'UID',
+    '0.9.2342.19200300.100.1.25': 'DC',
+  };
+  const X509_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  function x509ReadTlv(buf, offset, limit) {
+    if (offset >= limit) throw new Error('Truncated ASN.1 DER element');
+    const tag = buf[offset];
+    let pos = offset + 1;
+    if (pos >= limit) throw new Error('Truncated ASN.1 DER length');
+    let len = buf[pos++];
+    if (len & 0x80) {
+      const count = len & 0x7f;
+      if (count === 0 || count > 4 || pos + count > limit) throw new Error('Invalid ASN.1 DER length');
+      len = 0;
+      for (let i = 0; i < count; i++) len = (len << 8) | buf[pos++];
+    }
+    if (pos + len > limit) throw new Error('ASN.1 DER element exceeds bounds');
+    return { tag, start: offset, valueStart: pos, valueEnd: pos + len, end: pos + len };
+  }
+  function x509Children(buf, start, end) {
+    const out = [];
+    let pos = start;
+    while (pos < end) {
+      const tlv = x509ReadTlv(buf, pos, end);
+      out.push(tlv);
+      pos = tlv.end;
+    }
+    return out;
+  }
+  function x509DecodeOid(buf, start, end) {
+    if (start >= end) throw new Error('Empty ASN.1 OID');
+    const first = buf[start];
+    const parts = [Math.floor(first / 40), first % 40];
+    let acc = 0;
+    for (let i = start + 1; i < end; i++) {
+      const b = buf[i];
+      acc = acc * 128 + (b & 0x7f);
+      if ((b & 0x80) === 0) {
+        parts.push(acc);
+        acc = 0;
+      }
+    }
+    return parts.join('.');
+  }
+  function x509DecodeString(buf, tlv) {
+    const slice = buf.subarray(tlv.valueStart, tlv.valueEnd);
+    if (tlv.tag === 0x1e) {
+      // BMPString (UCS-2 big-endian)
+      let s = '';
+      for (let i = 0; i + 1 < slice.length; i += 2) {
+        s += String.fromCharCode((slice[i] << 8) | slice[i + 1]);
+      }
+      return s;
+    }
+    return Buffer.from(slice).toString('utf8');
+  }
+  function x509FormatName(buf, nameTlv) {
+    const rdns = x509Children(buf, nameTlv.valueStart, nameTlv.valueEnd);
+    const lines = [];
+    const attrs = {};
+    for (const rdn of rdns) {
+      if (rdn.tag !== 0x31) continue;
+      const avas = x509Children(buf, rdn.valueStart, rdn.valueEnd);
+      for (const ava of avas) {
+        if (ava.tag !== 0x30) continue;
+        const fields = x509Children(buf, ava.valueStart, ava.valueEnd);
+        if (fields.length < 2 || fields[0].tag !== 0x06) continue;
+        const oid = x509DecodeOid(buf, fields[0].valueStart, fields[0].valueEnd);
+        const key = X509_OID_NAMES[oid] || oid;
+        const val = x509DecodeString(buf, fields[1]);
+        lines.push(`${key}=${val}`);
+        if (!attrs[key]) attrs[key] = [];
+        attrs[key].push(val);
+      }
+    }
+    return { text: lines.join('\n'), attrs };
+  }
+  function x509ParseTime(buf, tlv) {
+    const raw = Buffer.from(buf.subarray(tlv.valueStart, tlv.valueEnd)).toString('ascii');
+    let year, month, day, hour, min, sec;
+    if (tlv.tag === 0x17) {
+      // UTCTime: YYMMDDHHMM[SS]Z
+      const yy = parseInt(raw.slice(0, 2), 10);
+      year = yy >= 50 ? 1900 + yy : 2000 + yy;
+      month = parseInt(raw.slice(2, 4), 10);
+      day = parseInt(raw.slice(4, 6), 10);
+      hour = parseInt(raw.slice(6, 8), 10);
+      min = parseInt(raw.slice(8, 10), 10);
+      sec = raw.length >= 12 && raw[10] !== 'Z' ? parseInt(raw.slice(10, 12), 10) : 0;
+    } else if (tlv.tag === 0x18) {
+      // GeneralizedTime: YYYYMMDDHHMM[SS]Z
+      year = parseInt(raw.slice(0, 4), 10);
+      month = parseInt(raw.slice(4, 6), 10);
+      day = parseInt(raw.slice(6, 8), 10);
+      hour = parseInt(raw.slice(8, 10), 10);
+      min = parseInt(raw.slice(10, 12), 10);
+      sec = raw.length >= 14 && raw[12] !== 'Z' ? parseInt(raw.slice(12, 14), 10) : 0;
+    } else {
+      throw new Error('Unsupported X.509 time tag');
+    }
+    const date = new Date(Date.UTC(year, month - 1, day, hour, min, sec));
+    const pad2 = (n) => (n < 10 ? `0${n}` : String(n));
+    const dayStr = day < 10 ? ` ${day}` : String(day);
+    const text = `${X509_MONTHS[month - 1]} ${dayStr} ${pad2(hour)}:${pad2(min)}:${pad2(sec)} ${year} GMT`;
+    return { date, text };
+  }
+  function x509FormatIp(bytes) {
+    if (bytes.length === 4) return `${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}`;
+    if (bytes.length === 16) {
+      const groups = [];
+      for (let i = 0; i < 16; i += 2) {
+        groups.push(((bytes[i] << 8) | bytes[i + 1]).toString(16));
+      }
+      return groups.join(':');
+    }
+    return Buffer.from(bytes).toString('hex');
+  }
+  function x509NormalizeIp(ip) {
+    const s = String(ip || '').trim().toLowerCase();
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) {
+      const p = s.split('.').map(Number);
+      if (p.every((n) => n >= 0 && n <= 255)) return p.join('.');
+    }
+    return s;
+  }
+  function x509FormatColonHex(bytes) {
+    const hex = Buffer.from(bytes).toString('hex').toUpperCase();
+    const parts = [];
+    for (let i = 0; i < hex.length; i += 2) parts.push(hex.slice(i, i + 2));
+    return parts.join(':');
+  }
+  function x509MatchDns(host, pattern, allowWildcards) {
+    const h = host.toLowerCase();
+    const p = pattern.toLowerCase();
+    if (h === p) return true;
+    if (!allowWildcards || !p.startsWith('*.')) return false;
+    const suffix = p.slice(1); // '.example.com'
+    if (!h.endsWith(suffix)) return false;
+    const label = h.slice(0, h.length - suffix.length);
+    return label.length > 0 && !label.includes('.');
+  }
+  function x509ToDer(input) {
+    let rawStr = null;
+    if (typeof input === 'string') {
+      rawStr = input;
+    } else if (input instanceof ArrayBuffer) {
+      const b = Buffer.from(input);
+      const s = b.toString('utf8');
+      if (s.includes('-----BEGIN CERTIFICATE-----')) rawStr = s;
+      else return b;
+    } else if (ArrayBuffer.isView(input)) {
+      const b = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+      const s = b.toString('utf8');
+      if (s.includes('-----BEGIN CERTIFICATE-----')) rawStr = s;
+      else return b;
+    } else {
+      const err = new TypeError('The "buffer" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer');
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    const match = /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/.exec(rawStr);
+    if (!match) {
+      const err = new Error('Invalid X.509 certificate');
+      err.code = 'ERR_CRYPTO_INVALID_CERT';
+      throw err;
+    }
+    const b64 = match[1].replace(/\s+/g, '');
+    return Buffer.from(b64, 'base64');
+  }
+
+  class X509Certificate {
+    constructor(buffer) {
+      const der = x509ToDer(buffer);
+      if (der.length === 0) throw new Error('Invalid X.509 certificate');
+      const certTlv = x509ReadTlv(der, 0, der.length);
+      if (certTlv.tag !== 0x30) throw new Error('Invalid X.509 certificate: expected SEQUENCE');
+      const certFields = x509Children(der, certTlv.valueStart, certTlv.valueEnd);
+      if (certFields.length < 3 || certFields[0].tag !== 0x30) {
+        throw new Error('Invalid X.509 certificate: malformed TBSCertificate');
+      }
+      const tbsFields = x509Children(der, certFields[0].valueStart, certFields[0].valueEnd);
+      let idx = 0;
+      // Optional [0] EXPLICIT version
+      if (idx < tbsFields.length && tbsFields[idx].tag === 0xa0) idx++;
+      if (idx + 5 >= tbsFields.length) throw new Error('Invalid X.509 TBSCertificate');
+      const serialTlv = tbsFields[idx++];
+      idx++; // signature AlgorithmIdentifier
+      const issuerTlv = tbsFields[idx++];
+      const validityTlv = tbsFields[idx++];
+      const subjectTlv = tbsFields[idx++];
+      const spkiTlv = tbsFields[idx++];
+
+      let serialBytes = der.subarray(serialTlv.valueStart, serialTlv.valueEnd);
+      if (serialBytes.length > 1 && serialBytes[0] === 0x00) serialBytes = serialBytes.subarray(1);
+      const serialNumber = Buffer.from(serialBytes).toString('hex').toUpperCase();
+
+      const issuerInfo = x509FormatName(der, issuerTlv);
+      const subjectInfo = x509FormatName(der, subjectTlv);
+      const validityFields = x509Children(der, validityTlv.valueStart, validityTlv.valueEnd);
+      if (validityFields.length < 2) throw new Error('Invalid X.509 validity');
+      const validFromParsed = x509ParseTime(der, validityFields[0]);
+      const validToParsed = x509ParseTime(der, validityFields[1]);
+
+      let ca = false;
+      const sanEntries = [];
+      const sanDns = [];
+      const sanIps = [];
+      const sanEmails = [];
+      let extKeyUsage = undefined;
+      let skiHex = null;
+      let akiKeyIdHex = null;
+      let infoAccessLines = [];
+
+      while (idx < tbsFields.length) {
+        const field = tbsFields[idx++];
+        if (field.tag === 0xa3) {
+          const extSeq = x509ReadTlv(der, field.valueStart, field.valueEnd);
+          const exts = x509Children(der, extSeq.valueStart, extSeq.valueEnd);
+          for (const ext of exts) {
+            if (ext.tag !== 0x30) continue;
+            const ef = x509Children(der, ext.valueStart, ext.valueEnd);
+            if (ef.length < 2 || ef[0].tag !== 0x06) continue;
+            const oid = x509DecodeOid(der, ef[0].valueStart, ef[0].valueEnd);
+            const octTlv = ef[ef.length - 1];
+            if (octTlv.tag !== 0x04) continue;
+            const valStart = octTlv.valueStart;
+            const valEnd = octTlv.valueEnd;
+            if (oid === '2.5.29.19') {
+              // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+              try {
+                const bcSeq = x509ReadTlv(der, valStart, valEnd);
+                const bcFields = x509Children(der, bcSeq.valueStart, bcSeq.valueEnd);
+                if (bcFields.length > 0 && bcFields[0].tag === 0x01 && bcFields[0].valueEnd > bcFields[0].valueStart) {
+                  ca = der[bcFields[0].valueStart] !== 0;
+                }
+              } catch {}
+            } else if (oid === '2.5.29.17') {
+              // SubjectAltName ::= GeneralNames
+              try {
+                const sanSeq = x509ReadTlv(der, valStart, valEnd);
+                const names = x509Children(der, sanSeq.valueStart, sanSeq.valueEnd);
+                for (const gn of names) {
+                  const rawBytes = der.subarray(gn.valueStart, gn.valueEnd);
+                  if (gn.tag === 0x82) {
+                    const dns = Buffer.from(rawBytes).toString('utf8');
+                    sanDns.push(dns);
+                    sanEntries.push(`DNS:${dns}`);
+                  } else if (gn.tag === 0x87) {
+                    const ip = x509FormatIp(rawBytes);
+                    sanIps.push(ip);
+                    sanEntries.push(`IP Address:${ip}`);
+                  } else if (gn.tag === 0x81) {
+                    const email = Buffer.from(rawBytes).toString('utf8');
+                    sanEmails.push(email);
+                    sanEntries.push(`email:${email}`);
+                  } else if (gn.tag === 0x86) {
+                    const uri = Buffer.from(rawBytes).toString('utf8');
+                    sanEntries.push(`URI:${uri}`);
+                  }
+                }
+              } catch {}
+            } else if (oid === '2.5.29.37') {
+              // ExtKeyUsageSyntax ::= SEQUENCE OF KeyPurposeId
+              try {
+                const ekuSeq = x509ReadTlv(der, valStart, valEnd);
+                const oids = x509Children(der, ekuSeq.valueStart, ekuSeq.valueEnd)
+                  .filter((o) => o.tag === 0x06)
+                  .map((o) => x509DecodeOid(der, o.valueStart, o.valueEnd));
+                if (oids.length > 0) extKeyUsage = oids;
+              } catch {}
+            } else if (oid === '2.5.29.14') {
+              try {
+                const skiTlv = x509ReadTlv(der, valStart, valEnd);
+                skiHex = Buffer.from(der.subarray(skiTlv.valueStart, skiTlv.valueEnd)).toString('hex');
+              } catch {}
+            } else if (oid === '2.5.29.35') {
+              try {
+                const akiSeq = x509ReadTlv(der, valStart, valEnd);
+                for (const ak of x509Children(der, akiSeq.valueStart, akiSeq.valueEnd)) {
+                  if (ak.tag === 0x80) {
+                    akiKeyIdHex = Buffer.from(der.subarray(ak.valueStart, ak.valueEnd)).toString('hex');
+                  }
+                }
+              } catch {}
+            } else if (oid === '1.3.6.1.5.5.7.1.1') {
+              // AuthorityInfoAccess
+              try {
+                const aiaSeq = x509ReadTlv(der, valStart, valEnd);
+                for (const ad of x509Children(der, aiaSeq.valueStart, aiaSeq.valueEnd)) {
+                  if (ad.tag !== 0x30) continue;
+                  const adf = x509Children(der, ad.valueStart, ad.valueEnd);
+                  if (adf.length >= 2 && adf[0].tag === 0x06 && adf[1].tag === 0x86) {
+                    const mOid = x509DecodeOid(der, adf[0].valueStart, adf[0].valueEnd);
+                    const uri = Buffer.from(der.subarray(adf[1].valueStart, adf[1].valueEnd)).toString('utf8');
+                    const label = mOid === '1.3.6.1.5.5.7.48.1' ? 'OCSP' : (mOid === '1.3.6.1.5.5.7.48.2' ? 'CA Issuers' : mOid);
+                    infoAccessLines.push(`${label} - URI:${uri}`);
+                  }
+                }
+              } catch {}
+            }
+          }
+        }
+      }
+
+      const rawCopy = Buffer.from(der.subarray(0, certTlv.end));
+      const spkiDer = Buffer.from(der.subarray(spkiTlv.start, spkiTlv.end));
+      this.raw = rawCopy;
+      this.subject = subjectInfo.text;
+      this.issuer = issuerInfo.text;
+      this.serialNumber = serialNumber;
+      this.validFrom = validFromParsed.text;
+      this.validTo = validToParsed.text;
+      this.validFromDate = validFromParsed.date;
+      this.validToDate = validToParsed.date;
+      this.fingerprint = x509FormatColonHex(cryptoApi.createHash('sha1').update(rawCopy).digest());
+      this.fingerprint256 = x509FormatColonHex(cryptoApi.createHash('sha256').update(rawCopy).digest());
+      this.fingerprint512 = x509FormatColonHex(cryptoApi.createHash('sha512').update(rawCopy).digest());
+      this.subjectAltName = sanEntries.length > 0 ? sanEntries.join(', ') : undefined;
+      this.infoAccess = infoAccessLines.length > 0 ? `${infoAccessLines.join('\n')}\n` : undefined;
+      this.ca = ca;
+      this.keyUsage = extKeyUsage;
+      this._sanDns = sanDns;
+      this._sanIps = sanIps;
+      this._sanEmails = sanEmails;
+      this._subjectAttrs = subjectInfo.attrs;
+      this._skiHex = skiHex;
+      this._akiKeyIdHex = akiKeyIdHex;
+      this._spkiDer = spkiDer;
+    }
+    get publicKey() {
+      if (typeof cryptoApi.createPublicKey === 'function') {
+        return cryptoApi.createPublicKey({ key: this._spkiDer, format: 'der', type: 'spki' });
+      }
+      return undefined;
+    }
+    toString() {
+      const b64 = this.raw.toString('base64');
+      const lines = [];
+      for (let i = 0; i < b64.length; i += 64) lines.push(b64.slice(i, i + 64));
+      return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
+    }
+    toJSON() {
+      return this.toString();
+    }
+    checkHost(name, options) {
+      if (typeof name !== 'string' || !name) return undefined;
+      const allowWildcards = !options || options.wildcards !== false;
+      const subjectMode = (options && options.subject) || 'default';
+      if (this._sanDns.length > 0) {
+        for (const dns of this._sanDns) {
+          if (x509MatchDns(name, dns, allowWildcards)) return dns;
+        }
+        if (subjectMode !== 'always') return undefined;
+      }
+      if (subjectMode === 'never') return undefined;
+      const cns = this._subjectAttrs.CN || [];
+      for (const cn of cns) {
+        if (x509MatchDns(name, cn, allowWildcards)) return cn;
+      }
+      return undefined;
+    }
+    checkIP(ip) {
+      if (typeof ip !== 'string' || !ip) return undefined;
+      const target = x509NormalizeIp(ip);
+      for (const candidate of this._sanIps) {
+        if (x509NormalizeIp(candidate) === target) return candidate;
+      }
+      return undefined;
+    }
+    checkEmail(email, options) {
+      if (typeof email !== 'string' || !email) return undefined;
+      const target = email.toLowerCase();
+      const subjectMode = (options && options.subject) || 'default';
+      if (this._sanEmails.length > 0) {
+        for (const candidate of this._sanEmails) {
+          if (candidate.toLowerCase() === target) return candidate;
+        }
+        if (subjectMode !== 'always') return undefined;
+      }
+      if (subjectMode === 'never') return undefined;
+      const emails = this._subjectAttrs.emailAddress || [];
+      for (const candidate of emails) {
+        if (candidate.toLowerCase() === target) return candidate;
+      }
+      return undefined;
+    }
+    checkIssued(otherCert) {
+      if (!(otherCert instanceof X509Certificate)) return false;
+      if (this.issuer !== otherCert.subject) return false;
+      if (this._akiKeyIdHex && otherCert._skiHex && this._akiKeyIdHex !== otherCert._skiHex) return false;
+      return true;
+    }
+  }
+  cryptoApi.X509Certificate = X509Certificate;
 
   // ---- Ed25519 + ECDSA + RSA KeyObject / createPublicKey / createPrivateKey / generateKeyPair / sign / verify / createSign / createVerify / scrypt ----
 
