@@ -639,5 +639,4 @@
     return load(specifier, null, true);
   };
   globalThis.require = Home.require;
-  delete globalThis.__home_tool_resolve_module;
 })();

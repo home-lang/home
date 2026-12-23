@@ -29,12 +29,43 @@ const TranspileModuleOut = extern struct {
     top_await: u8 = 0,
 };
 
+const TranspileBundleModuleOut = extern struct {
+    emitted_ptr: ?[*]u8 = null,
+    emitted_len: usize = 0,
+    meta_ptr: ?[*]u8 = null,
+    meta_len: usize = 0,
+    module_ptr: ?[*]u8 = null,
+    module_len: usize = 0,
+    import_ptr: ?[*]u8 = null,
+    import_len: usize = 0,
+    dynamic_ptr: ?[*]u8 = null,
+    dynamic_len: usize = 0,
+    static_imports_ptr: ?[*]u8 = null,
+    static_imports_len: usize = 0,
+    export_names_ptr: ?[*]u8 = null,
+    export_names_len: usize = 0,
+    star_exports_ptr: ?[*]u8 = null,
+    star_exports_len: usize = 0,
+    error_ptr: ?[*]u8 = null,
+    error_len: usize = 0,
+    is_esm: u8 = 0,
+    top_await: u8 = 0,
+};
+
 extern fn home_tsc_transpile_module(
     src_ptr: [*]const u8,
     src_len: usize,
     path_ptr: [*]const u8,
     path_len: usize,
     out: *TranspileModuleOut,
+) callconv(.c) c_int;
+extern fn home_tsc_transpile_bundle_module(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    path_ptr: [*]const u8,
+    path_len: usize,
+    is_tsx: u8,
+    out: *TranspileBundleModuleOut,
 ) callconv(.c) c_int;
 extern fn home_tsc_transpile_esm_source_ex(
     src_ptr: [*]const u8,
@@ -52,7 +83,7 @@ const JSGlobalObject = opaques.JSGlobalObject;
 const g_io = std.Io.Threaded.global_single_threaded.io();
 
 // Native filenames participate in lookup, but never in source evaluation.
-const extensions = [_][]const u8{ ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json", ".node" };
+const extensions = [_][]const u8{ ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node" };
 
 fn valueToOwnedUtf8(ctx: *JSContextRef, value: *JSValue, allocator: std.mem.Allocator) ?[]u8 {
     const string = extern_fns.JSValueToStringCopy(ctx, value, null) orelse return null;
@@ -517,7 +548,56 @@ fn evaluateModuleNative(
     return extern_fns.JSEvaluateScript(c, source, null, url, 1, exception);
 }
 
+fn transpileBundleModuleNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const c = ctx orelse return null;
+    if (count < 2 or args[0] == null or args[1] == null) return extern_fns.JSValueMakeNull(c);
+    const allocator = std.heap.smp_allocator;
+    const source = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(source);
+    const path = valueToOwnedUtf8(c, args[1].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(path);
+    const is_tsx: u8 = if (count > 2 and args[2] != null and extern_fns.JSValueToBoolean(c, args[2])) 1 else 0;
+    const result = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
+    var out: TranspileBundleModuleOut = .{};
+    const rc = home_tsc_transpile_bundle_module(source.ptr, source.len, path.ptr, path.len, is_tsx, &out);
+    defer {
+        home_tsc_free_bytes(out.emitted_ptr, out.emitted_len);
+        home_tsc_free_bytes(out.meta_ptr, out.meta_len);
+        home_tsc_free_bytes(out.module_ptr, out.module_len);
+        home_tsc_free_bytes(out.import_ptr, out.import_len);
+        home_tsc_free_bytes(out.dynamic_ptr, out.dynamic_len);
+        home_tsc_free_bytes(out.static_imports_ptr, out.static_imports_len);
+        home_tsc_free_bytes(out.export_names_ptr, out.export_names_len);
+        home_tsc_free_bytes(out.star_exports_ptr, out.star_exports_len);
+        home_tsc_free_bytes(out.error_ptr, out.error_len);
+    }
+    if (rc != 0 or out.emitted_ptr == null) {
+        const err_slice: []const u8 = if (out.error_ptr) |p| p[0..out.error_len] else "TranspileFailed";
+        setProperty(c, result, "error", stringValue(c, err_slice));
+        return @ptrCast(result);
+    }
+    setProperty(c, result, "source", stringValue(c, out.emitted_ptr.?[0..out.emitted_len]));
+    if (out.meta_ptr) |p| setProperty(c, result, "metaBinding", stringValue(c, p[0..out.meta_len]));
+    if (out.module_ptr) |p| setProperty(c, result, "moduleBinding", stringValue(c, p[0..out.module_len]));
+    if (out.import_ptr) |p| setProperty(c, result, "importBinding", stringValue(c, p[0..out.import_len]));
+    if (out.dynamic_ptr) |p| setProperty(c, result, "dynamicImportBinding", stringValue(c, p[0..out.dynamic_len]));
+    if (out.static_imports_ptr) |p| setProperty(c, result, "staticImports", stringValue(c, p[0..out.static_imports_len]));
+    if (out.export_names_ptr) |p| setProperty(c, result, "exportNames", stringValue(c, p[0..out.export_names_len]));
+    if (out.star_exports_ptr) |p| setProperty(c, result, "starExports", stringValue(c, p[0..out.star_exports_len]));
+    setProperty(c, result, "esModule", extern_fns.JSValueMakeBoolean(c, out.is_esm != 0));
+    setProperty(c, result, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, out.top_await != 0));
+    return @ptrCast(result);
+}
+
 const install_glue = @embedFile("tool_modules.js");
+const bundler_glue = @embedFile("tool_bundler.js");
 
 pub fn install(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject) void {
     installWithConditions(allocator, ctx, global, &.{});
@@ -532,8 +612,11 @@ pub fn installWithConditions(allocator: std.mem.Allocator, ctx: *JSContextRef, g
     defer allocator.free(json);
     setProperty(ctx, @ptrCast(global), "__home_tool_conditions", stringValue(ctx, json));
     callback.registerCallback(ctx, global, "__home_tool_resolve_module", resolveModuleNative);
+    callback.registerCallback(ctx, global, "__home_tool_bundle_transpile", transpileBundleModuleNative);
     if (comptime !@import("build_options").use_zig_js)
         callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-module-install", 1) catch return;
     result.deinit(allocator);
+    const bundler_res = evaluate.evaluateUtf8Detailed(allocator, ctx, bundler_glue, "home:tool-bundler-install", 1) catch return;
+    bundler_res.deinit(allocator);
 }
