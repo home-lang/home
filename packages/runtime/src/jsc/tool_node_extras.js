@@ -3058,6 +3058,15 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return true;
   }
 
+  function b64UrlToExactBytes(str, expectedLen) {
+    if (typeof str !== 'string') return null;
+    const s = str.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4));
+    const buf = Buffer.from(s + pad, 'base64');
+    if (buf.byteLength !== expectedLen) return null;
+    return new Uint8Array(buf);
+  }
+
   function makeEd25519KeyObject(type, raw32) {
     const raw = new Uint8Array(raw32);
     return {
@@ -3067,7 +3076,58 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       _ed25519Raw: raw,
       export(opts = {}) {
         const format = opts.format || 'pem';
+        if (format === 'jwk') {
+          const pub = type === 'public'
+            ? raw
+            : (typeof nativeEd25519 === 'function' ? nativeEd25519(1, raw) : null);
+          if (!(pub instanceof Uint8Array) || pub.byteLength !== 32) {
+            throw new Error('Failed to derive Ed25519 public key for JWK export');
+          }
+          const jwk = {
+            crv: 'Ed25519',
+            x: bytesToB64Url(pub),
+            kty: 'OKP',
+          };
+          if (type === 'private') jwk.d = bytesToB64Url(raw);
+          return jwk;
+        }
         const prefix = type === 'public' ? ED25519_SPKI_PREFIX : ED25519_PKCS8_PREFIX;
+        const der = Buffer.allocUnsafe(prefix.length + 32);
+        der.set(prefix, 0);
+        der.set(raw, prefix.length);
+        if (format === 'der') return der;
+        const label = type === 'public' ? 'PUBLIC KEY' : 'PRIVATE KEY';
+        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+      },
+    };
+  }
+
+  function makeX25519KeyObject(type, raw32) {
+    const raw = new Uint8Array(raw32);
+    return {
+      type,
+      asymmetricKeyType: 'x25519',
+      asymmetricKeyDetails: {},
+      _x25519Raw: raw,
+      export(opts = {}) {
+        const format = opts.format || 'pem';
+        if (format === 'jwk') {
+          const pub = type === 'public'
+            ? raw
+            : (typeof nativeX25519 === 'function' ? nativeX25519(1, raw) : null);
+          if (!(pub instanceof Uint8Array) || pub.byteLength !== 32) {
+            throw new Error('Failed to derive X25519 public key for JWK export');
+          }
+          const jwk = {
+            crv: 'X25519',
+            x: bytesToB64Url(pub),
+            kty: 'OKP',
+          };
+          if (type === 'private') jwk.d = bytesToB64Url(raw);
+          return jwk;
+        }
+        const prefix = type === 'public' ? X25519_SPKI_PREFIX : X25519_PKCS8_PREFIX;
         const der = Buffer.allocUnsafe(prefix.length + 32);
         der.set(prefix, 0);
         der.set(raw, prefix.length);
@@ -3136,6 +3196,13 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
         return makeEd25519KeyObject('public', pub);
       }
+      if (input && typeof input === 'object' && input._x25519Raw) {
+        if (input.type === 'public') return input;
+        if (typeof nativeX25519 !== 'function') throw new Error('Native X25519 unavailable');
+        const pub = nativeX25519(1, input._x25519Raw);
+        if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive X25519 public key');
+        return makeX25519KeyObject('public', pub);
+      }
       if (input && typeof input === 'object' && input._ec) {
         if (input.type === 'public') return input;
         return makeEcKeyObject('public', input._ec.curve, null, input._ec.pub || (typeof nativeEcdsa === 'function' ? nativeEcdsa(1, input._ec.curve.id, input._ec.priv) : null));
@@ -3143,10 +3210,36 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (input && typeof input === 'object' && input._rsa) {
         return makeRsaKeyObject('public', { n: input._rsa.n, e: input._rsa.e });
       }
-      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._ec || input.key._rsa)) {
+      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ec || input.key._rsa)) {
         return cryptoApi.createPublicKey(input.key);
       }
       if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
+        if (input.key.kty === 'OKP') {
+          if (input.key.crv === 'Ed25519') {
+            if (input.key.d !== undefined) {
+              const d = b64UrlToExactBytes(input.key.d, 32);
+              if (!d) throw new Error('Invalid Ed25519 JWK private key');
+              const pub = nativeEd25519(1, d);
+              if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
+              return makeEd25519KeyObject('public', pub);
+            }
+            const x = b64UrlToExactBytes(input.key.x, 32);
+            if (!x) throw new Error('Invalid Ed25519 JWK public key');
+            return makeEd25519KeyObject('public', x);
+          }
+          if (input.key.crv === 'X25519' && typeof nativeX25519 === 'function') {
+            if (input.key.d !== undefined) {
+              const d = b64UrlToExactBytes(input.key.d, 32);
+              if (!d) throw new Error('Invalid X25519 JWK private key');
+              const pub = nativeX25519(1, d);
+              if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive X25519 public key');
+              return makeX25519KeyObject('public', pub);
+            }
+            const x = b64UrlToExactBytes(input.key.x, 32);
+            if (!x) throw new Error('Invalid X25519 JWK public key');
+            return makeX25519KeyObject('public', x);
+          }
+        }
         if (input.key.kty === 'RSA') {
           return makeRsaKeyObject('public', { n: b64UrlToHex(input.key.n), e: b64UrlToHex(input.key.e) });
         }
@@ -3165,6 +3258,16 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
         return makeEd25519KeyObject('public', pub);
       }
+      if (typeof nativeX25519 === 'function') {
+        if (bytes.byteLength === X25519_SPKI_PREFIX.length + 32 && bytesPrefixMatch(bytes, X25519_SPKI_PREFIX)) {
+          return makeX25519KeyObject('public', bytes.subarray(X25519_SPKI_PREFIX.length));
+        }
+        if (bytes.byteLength === X25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, X25519_PKCS8_PREFIX)) {
+          const pub = nativeX25519(1, bytes.subarray(X25519_PKCS8_PREFIX.length));
+          if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive X25519 public key');
+          return makeX25519KeyObject('public', pub);
+        }
+      }
       const parsedEc = parseEcDer(bytes);
       if (parsedEc) {
         return makeEcKeyObject('public', parsedEc.curve, null, parsedEc.pub);
@@ -3179,12 +3282,19 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
     cryptoApi.createPrivateKey = function createPrivateKey(input) {
       if (input && typeof input === 'object' && input._ed25519Raw && input.type === 'private') return input;
+      if (input && typeof input === 'object' && input._x25519Raw && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._ec && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._rsa && input.type === 'private') return input;
-      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._ec || input.key._rsa)) {
+      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._x25519Raw || input.key._ec || input.key._rsa)) {
         return cryptoApi.createPrivateKey(input.key);
       }
       if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
+        if (input.key.kty === 'OKP' && input.key.d !== undefined) {
+          const d = b64UrlToExactBytes(input.key.d, 32);
+          if (!d) throw new Error('Invalid OKP JWK private key');
+          if (input.key.crv === 'Ed25519') return makeEd25519KeyObject('private', d);
+          if (input.key.crv === 'X25519' && typeof nativeX25519 === 'function') return makeX25519KeyObject('private', d);
+        }
         if (input.key.kty === 'RSA' && input.key.d) {
           const j = input.key;
           return makeRsaKeyObject('private', {
@@ -3206,6 +3316,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_PKCS8_PREFIX)) {
         return makeEd25519KeyObject('private', bytes.subarray(ED25519_PKCS8_PREFIX.length));
       }
+      if (typeof nativeX25519 === 'function' && bytes.byteLength === X25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, X25519_PKCS8_PREFIX)) {
+        return makeX25519KeyObject('private', bytes.subarray(X25519_PKCS8_PREFIX.length));
+      }
       const parsedEc = parseEcDer(bytes);
       if (parsedEc && parsedEc.type === 'private') {
         return makeEcKeyObject('private', parsedEc.curve, parsedEc.priv, parsedEc.pub);
@@ -3225,6 +3338,17 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
         const priv = makeEd25519KeyObject('private', pair.subarray(0, 32));
         const pub = makeEd25519KeyObject('public', pair.subarray(32, 64));
+        return {
+          publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+          privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+        };
+      }
+      if (kind === 'x25519') {
+        if (typeof nativeX25519 !== 'function') throw new Error('Native X25519 unavailable');
+        const pair = nativeX25519(0);
+        if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('X25519 key generation failed');
+        const priv = makeX25519KeyObject('private', pair.subarray(0, 32));
+        const pub = makeX25519KeyObject('public', pair.subarray(32, 64));
         return {
           publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
           privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
@@ -3261,6 +3385,20 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       }
       throw new Error(`Unsupported key pair type: ${type}`);
     };
+
+    if (typeof nativeX25519 === 'function' && typeof cryptoApi.diffieHellman !== 'function') {
+      cryptoApi.diffieHellman = function diffieHellman(options) {
+        if (!options || typeof options !== 'object') argError('ERR_INVALID_ARG_TYPE', 'The "options" argument must be an object');
+        const priv = (options.privateKey && options.privateKey._x25519Raw) ? options.privateKey : cryptoApi.createPrivateKey(options.privateKey);
+        const pub = (options.publicKey && options.publicKey._x25519Raw) ? options.publicKey : cryptoApi.createPublicKey(options.publicKey);
+        if (!priv || !priv._x25519Raw || priv.type !== 'private' || !pub || !pub._x25519Raw || pub.type !== 'public') {
+          throw new Error('Unsupported key type for crypto.diffieHellman');
+        }
+        const shared = nativeX25519(2, priv._x25519Raw, pub._x25519Raw);
+        if (!(shared instanceof Uint8Array)) throw new Error('X25519 diffieHellman derivation failed');
+        return Buffer.from(shared);
+      };
+    }
 
     cryptoApi.generateKeyPair = function generateKeyPair(type, options, callback) {
       if (typeof options === 'function') { callback = options; options = {}; }
