@@ -164,7 +164,56 @@ pub const TypeKey = union(Kind) {
         instantiation,
     };
 
+    inline fn mix64(z_in: u64) u64 {
+        var z = z_in +% 0x9e3779b97f4a7c15;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        return z ^ (z >> 31);
+    }
+
     pub fn hash(self: TypeKey) u64 {
+        const tag: u64 = @backingInt(@as(Kind, self));
+        switch (self) {
+            .string_lit => |id| return mix64((tag << 56) ^ @as(u64, id)),
+            .number_lit => |bits| return mix64((tag << 56) ^ bits),
+            .bigint_lit => |id| return mix64((tag << 56) ^ @as(u64, id)),
+            .boolean_lit => |b| return mix64((tag << 56) ^ @as(u64, @intFromBool(b))),
+            .keyof => |op| return mix64((tag << 56) ^ @as(u64, op)),
+            .union_t => |u| {
+                if (u.alias == null and u.members.len == 2) {
+                    return mix64((tag << 56) ^ (@as(u64, u.members[0]) << 32) ^ @as(u64, u.members[1]));
+                }
+            },
+            .intersection => |members| {
+                if (members.len == 2) {
+                    return mix64((tag << 56) ^ (@as(u64, members[0]) << 32) ^ @as(u64, members[1]));
+                }
+            },
+            .indexed_access => |ia| return mix64((tag << 56) ^ (@as(u64, ia.object) << 32) ^ @as(u64, ia.index)),
+            .conditional => |c| return mix64(
+                mix64((tag << 56) ^ (@as(u64, c.check_type) << 32) ^ @as(u64, c.extends_type)) ^
+                    ((@as(u64, c.true_branch) << 32) ^ @as(u64, c.false_branch)),
+            ),
+            .mapped => |m| return mix64(
+                (tag << 56) ^
+                    (@as(u64, m.constraint) << 32) ^
+                    @as(u64, m.template) ^
+                    (@as(u64, @backingInt(m.readonly)) << 48) ^
+                    (@as(u64, @backingInt(m.optional)) << 50),
+            ),
+            .string_mapping => |sm| return mix64((tag << 56) ^ (@as(u64, @backingInt(sm.kind)) << 48) ^ @as(u64, sm.inner)),
+            .instantiation => |inst| {
+                if (inst.args.len == 1) {
+                    return mix64((tag << 56) ^ (@as(u64, inst.origin) << 32) ^ @as(u64, inst.args[0]));
+                } else if (inst.args.len == 2) {
+                    return mix64(
+                        mix64((tag << 56) ^ @as(u64, inst.origin)) ^
+                            ((@as(u64, inst.args[0]) << 32) ^ @as(u64, inst.args[1])),
+                    );
+                }
+            },
+            else => {},
+        }
         var hasher = std.hash.Wyhash.init(0xC73C73C73C73C73C);
         hasher.update(&[_]u8{@backingInt(@as(Kind, self))});
         switch (self) {
@@ -564,6 +613,23 @@ pub const Interner = struct {
     pub fn internUnion(self: *Interner, members: []const TypeId) !TypeId {
         if (members.len == 0) return Primitive.never;
         if (members.len == 1) return members[0];
+        if (members.len == 2) {
+            const a = members[0];
+            const b = members[1];
+            if (a == b) return a;
+            const fa = self.pool.flagsOf(a);
+            const fb = self.pool.flagsOf(b);
+            if (!fa.is_union and !fb.is_union) {
+                if (a == Primitive.boolean_t and (b == Primitive.true_lit or b == Primitive.false_lit)) return Primitive.boolean_t;
+                if (b == Primitive.boolean_t and (a == Primitive.true_lit or a == Primitive.false_lit)) return Primitive.boolean_t;
+                const pair = if (a < b) [2]TypeId{ a, b } else [2]TypeId{ b, a };
+                const fa_bits: u32 = @bitCast(fa);
+                const fb_bits: u32 = @bitCast(fb);
+                var flags: types.TypeFlags = @bitCast(fa_bits | fb_bits);
+                flags.is_union = true;
+                return try self.internKeyWithSlice(.union_t, &pair, flags, null);
+            }
+        }
 
         // Nested unions are already flat. Count the complete normalization
         // workspace before copying so short probes need no heap allocation.

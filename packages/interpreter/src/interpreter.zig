@@ -20,6 +20,7 @@ var g_prng = std.Random.DefaultPrng.init(0x853c49e6748fea9b);
 
 pub const InterpreterError = error{
     RuntimeError,
+    ContractViolation,
     UndefinedVariable,
     UndefinedFunction,
     TypeMismatch,
@@ -170,6 +171,8 @@ pub const Interpreter = struct {
             .name = function.name,
             .params = function.params,
             .body = function.body,
+            .requires_clauses = function.requires_clauses,
+            .ensures_clauses = function.ensures_clauses,
         }, args, &self.global_env);
     }
 
@@ -284,6 +287,8 @@ pub const Interpreter = struct {
                         .name = fn_decl.name,
                         .params = fn_decl.params,
                         .body = fn_decl.body,
+                        .requires_clauses = fn_decl.requires_clauses,
+                        .ensures_clauses = fn_decl.ensures_clauses,
                     },
                 };
                 try env.define(fn_decl.name, func_value);
@@ -11636,6 +11641,9 @@ pub const Interpreter = struct {
             }
         }
 
+        // Enforce `requires` preconditions before executing the body
+        try self.checkRequiresClauses(func.name, func.requires_clauses, &func_env);
+
         // Execute function body
         var func_err: ?InterpreterError = null;
         for (func.body.statements) |stmt| {
@@ -11654,18 +11662,77 @@ pub const Interpreter = struct {
         }
 
         // Handle return or error
-        if (func_err) |err| {
+        const ret_value: Value = if (func_err) |err| blk: {
             if (err == error.Return) {
-                // Return statement was executed
-                const ret_value = self.return_value.?;
+                const v = self.return_value.?;
                 self.return_value = null;
-                return ret_value;
+                break :blk v;
             }
             return err;
-        }
+        } else Value.Void;
 
-        // No explicit return, return void
-        return Value.Void;
+        // Enforce `ensures` postconditions on normal return
+        try self.checkEnsuresClauses(func.name, func.ensures_clauses, ret_value, &func_env);
+        return ret_value;
+    }
+
+    fn checkRequiresClauses(
+        self: *Interpreter,
+        fn_name: []const u8,
+        clauses: []const ast.ContractClause,
+        env: *Environment,
+    ) InterpreterError!void {
+        for (clauses) |clause| {
+            const cond_val = try self.evaluateExpression(clause.condition, env);
+            const ok = switch (cond_val) {
+                .Bool => |b| b,
+                else => false,
+            };
+            if (!ok) {
+                const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                if (clause.message) |msg| {
+                    std.debug.print("Contract violation (requires) in '{s}' at line {d}: {s}\n", .{ fn_name, loc.line, msg });
+                } else {
+                    std.debug.print("Contract violation (requires) in '{s}' at line {d}\n", .{ fn_name, loc.line });
+                }
+                return error.ContractViolation;
+            }
+        }
+    }
+
+    fn checkEnsuresClauses(
+        self: *Interpreter,
+        fn_name: []const u8,
+        clauses: []const ast.ContractClause,
+        ret_value: Value,
+        func_env: *Environment,
+    ) InterpreterError!void {
+        if (clauses.len == 0) return;
+        for (clauses) |clause| {
+            var ensures_env = Environment.init(self.arena.allocator(), func_env);
+            defer ensures_env.deinit();
+
+            if (clause.result_binding) |binding_name| {
+                try ensures_env.define(binding_name, ret_value);
+            } else if (func_env.get("result") == null) {
+                try ensures_env.define("result", ret_value);
+            }
+
+            const cond_val = try self.evaluateExpression(clause.condition, &ensures_env);
+            const ok = switch (cond_val) {
+                .Bool => |b| b,
+                else => false,
+            };
+            if (!ok) {
+                const loc = if (clause.loc.line > 0) clause.loc else clause.condition.getLocation();
+                if (clause.message) |msg| {
+                    std.debug.print("Contract violation (ensures) in '{s}' at line {d}: {s}\n", .{ fn_name, loc.line, msg });
+                } else {
+                    std.debug.print("Contract violation (ensures) in '{s}' at line {d}\n", .{ fn_name, loc.line });
+                }
+                return error.ContractViolation;
+            }
+        }
     }
 
     /// Call an impl method with self binding
@@ -11717,6 +11784,9 @@ pub const Interpreter = struct {
             try method_env.define(param.name, arg_value);
         }
 
+        // Enforce `requires` preconditions before executing the method body
+        try self.checkRequiresClauses(method.name, method.requires_clauses, &method_env);
+
         // Execute method body
         var method_err: ?InterpreterError = null;
         for (method.body.statements) |stmt| {
@@ -11735,18 +11805,18 @@ pub const Interpreter = struct {
         }
 
         // Handle return or error
-        if (method_err) |err| {
+        const ret_value: Value = if (method_err) |err| blk: {
             if (err == error.Return) {
-                // Return statement was executed
-                const ret_value = self.return_value.?;
+                const v = self.return_value.?;
                 self.return_value = null;
-                return ret_value;
+                break :blk v;
             }
             return err;
-        }
+        } else Value.Void;
 
-        // No explicit return, return void
-        return Value.Void;
+        // Enforce `ensures` postconditions on normal return
+        try self.checkEnsuresClauses(method.name, method.ensures_clauses, ret_value, &method_env);
+        return ret_value;
     }
 
     /// Execute a default trait method implementation

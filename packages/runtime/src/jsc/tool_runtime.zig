@@ -28,6 +28,7 @@ pub const sqlite = @import("tool_sqlite.zig");
 pub const host = @import("tool_host.zig");
 pub const app_host = @import("tool_app_host.zig");
 pub const builtins = @import("tool_builtins.zig");
+pub const ffi = @import("tool_ffi.zig");
 pub const yaml = @import("tool_yaml.zig");
 pub const modules = @import("tool_modules.zig");
 pub const rejections = @import("tool_rejections.zig");

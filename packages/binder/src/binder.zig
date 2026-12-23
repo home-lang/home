@@ -368,13 +368,14 @@ pub const Binder = struct {
             .type => &scope.types,
             .namespace => &scope.namespaces,
         };
-        if (map.get(name)) |existing| {
-            const ar = self.module.arena.allocator();
-            try existing.addDecl(ar, decl, flags);
-            return existing;
+        const ar = self.module.arena.allocator();
+        const gop = try map.getOrPut(ar, name);
+        if (gop.found_existing) {
+            try gop.value_ptr.*.addDecl(ar, decl, flags);
+            return gop.value_ptr.*;
         }
         const s = try self.newSymbol(scope, name, flags, decl);
-        try map.put(self.module.arena.allocator(), name, s);
+        gop.value_ptr.* = s;
         return s;
     }
 
@@ -384,6 +385,13 @@ pub const Binder = struct {
     pub fn bindSourceFile(self: *Binder, root: NodeId) !void {
         self.module.root.introducing_node = root;
         const stmts = hir_mod.blockStmts(self.hir, root);
+        if (stmts.len >= 16) {
+            const ar = self.module.arena.allocator();
+            const cap: u32 = @intCast(@min(stmts.len, 65536));
+            try self.module.root.values.ensureTotalCapacity(ar, cap);
+            try self.module.root.types.ensureTotalCapacity(ar, cap / 2 + 8);
+            try self.module.symbols.ensureTotalCapacity(ar, stmts.len);
+        }
         for (stmts) |stmt| {
             try self.bindStatement(stmt);
         }
@@ -510,9 +518,28 @@ pub const Binder = struct {
         }
     }
 
+    fn blockNeedsOwnScope(self: *const Binder, stmts: []const NodeId) bool {
+        for (stmts) |raw| {
+            const s = if (self.hir.kindOf(raw) == .export_decl)
+                hir_mod.exportOf(self.hir, raw).decl
+            else
+                raw;
+            if (s == hir_mod.none_node_id) continue;
+            switch (self.hir.kindOf(s)) {
+                .let_decl, .const_decl, .fn_decl, .class_decl, .interface_decl, .type_alias_decl, .enum_decl, .namespace_decl, .import_decl => return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn bindBlock(self: *Binder, node: NodeId) anyerror!void {
-        _ = try self.openScope(.block, node);
         const stmts = hir_mod.blockStmts(self.hir, node);
+        if (!self.blockNeedsOwnScope(stmts)) {
+            for (stmts) |s| try self.bindStatement(s);
+            return;
+        }
+        _ = try self.openScope(.block, node);
         for (stmts) |s| try self.bindStatement(s);
         self.closeScope();
     }

@@ -177,21 +177,32 @@ pub const Builder = struct {
             // another declaration fragment. Index its exact module and
             // enclosing namespace path once, so a reference from a namespace
             // member can resolve the class without guessing from one origin.
-            var node: hir.NodeId = 1;
-            while (node < c.hir.nodeCount()) : (node += 1) {
-                if (c.hir.kindOf(node) != .class_decl) continue;
-                const name_node = hir.classOf(&c.hir, node).name;
-                if (name_node == 0 or c.hir.kindOf(name_node) != .identifier) continue;
-                const scope = enclosingNamespace(c, node);
-                if (scope == 0) continue;
-                const parent = c.hir.parentOf(node);
-                if (c.hir.kindOf(parent) != .export_decl and !c.is_declaration_file and !hir.namespaceOf(&c.hir, scope).is_ambient) continue;
-                const text = c.interner.get(hir.identifierOf(&c.hir, name_node).name);
-                const scope_key = (try ambientNamespaceKey(arena, c, scope, text)) orelse continue;
-                const entry = try result.ambient_class_types.getOrPut(arena, scope_key);
-                if (!entry.found_existing) entry.value_ptr.* = .{};
-                if (entry.value_ptr.class != null) entry.value_ptr.conflicting_type = true;
-                entry.value_ptr.class = .{ .source = source, .node = node };
+            var has_namespace_scope = false;
+            if (c.source_markers.contains("class")) {
+                for (c.module.scopes.items) |scope| {
+                    if (scope.kind == .namespace) {
+                        has_namespace_scope = true;
+                        break;
+                    }
+                }
+            }
+            if (has_namespace_scope) {
+                var node: hir.NodeId = 1;
+                while (node < c.hir.nodeCount()) : (node += 1) {
+                    if (c.hir.kindOf(node) != .class_decl) continue;
+                    const name_node = hir.classOf(&c.hir, node).name;
+                    if (name_node == 0 or c.hir.kindOf(name_node) != .identifier) continue;
+                    const scope = enclosingNamespace(c, node);
+                    if (scope == 0) continue;
+                    const parent = c.hir.parentOf(node);
+                    if (c.hir.kindOf(parent) != .export_decl and !c.is_declaration_file and !hir.namespaceOf(&c.hir, scope).is_ambient) continue;
+                    const text = c.interner.get(hir.identifierOf(&c.hir, name_node).name);
+                    const scope_key = (try ambientNamespaceKey(arena, c, scope, text)) orelse continue;
+                    const entry = try result.ambient_class_types.getOrPut(arena, scope_key);
+                    if (!entry.found_existing) entry.value_ptr.* = .{};
+                    if (entry.value_ptr.class != null) entry.value_ptr.conflicting_type = true;
+                    entry.value_ptr.class = .{ .source = source, .node = node };
+                }
             }
         }
         return result;
