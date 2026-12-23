@@ -153,6 +153,26 @@ fn cryptoHash(
         var out: [std.crypto.hash.Md5.digest_length]u8 = undefined;
         std.crypto.hash.Md5.hash(data, &out, .{});
         return managedBytes(c, &out, exception);
+    } else if (alg_num == 6) {
+        var out: [std.crypto.hash.sha3.Sha3_256.digest_length]u8 = undefined;
+        std.crypto.hash.sha3.Sha3_256.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 7) {
+        var out: [std.crypto.hash.sha3.Sha3_384.digest_length]u8 = undefined;
+        std.crypto.hash.sha3.Sha3_384.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 8) {
+        var out: [std.crypto.hash.sha3.Sha3_512.digest_length]u8 = undefined;
+        std.crypto.hash.sha3.Sha3_512.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 9) {
+        var out: [std.crypto.hash.blake2.Blake2b512.digest_length]u8 = undefined;
+        std.crypto.hash.blake2.Blake2b512.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 10) {
+        var out: [std.crypto.hash.blake2.Blake2s256.digest_length]u8 = undefined;
+        std.crypto.hash.blake2.Blake2s256.hash(data, &out, .{});
+        return managedBytes(c, &out, exception);
     }
     return api.JSValueMakeBoolean(c, false);
 }
@@ -194,6 +214,31 @@ fn cryptoHmac(
         return managedBytes(c, &out, exception);
     } else if (alg_num == 5) {
         const Hmac = std.crypto.auth.hmac.HmacMd5;
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 6) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha3.Sha3_256);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 7) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha3.Sha3_384);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 8) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.sha3.Sha3_512);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 9) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.blake2.Blake2b512);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return managedBytes(c, &out, exception);
+    } else if (alg_num == 10) {
+        const Hmac = std.crypto.auth.hmac.Hmac(std.crypto.hash.blake2.Blake2s256);
         var out: [Hmac.mac_length]u8 = undefined;
         Hmac.create(&out, data, key);
         return managedBytes(c, &out, exception);
@@ -261,8 +306,18 @@ fn cryptoHkdf(
     const allocator = std.heap.smp_allocator;
     const out = allocator.alloc(u8, keylen) catch return api.JSValueMakeBoolean(c, false);
     defer allocator.free(out);
-    if (alg_num == 2) {
+    if (alg_num == 1) {
+        const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.HmacSha1);
+        if (keylen > 255 * Hkdf.prk_length) return api.JSValueMakeBoolean(c, false);
+        const prk = Hkdf.extract(salt, ikm);
+        Hkdf.expand(out, info, prk);
+    } else if (alg_num == 2) {
         const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+        if (keylen > 255 * Hkdf.prk_length) return api.JSValueMakeBoolean(c, false);
+        const prk = Hkdf.extract(salt, ikm);
+        Hkdf.expand(out, info, prk);
+    } else if (alg_num == 3) {
+        const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
         if (keylen > 255 * Hkdf.prk_length) return api.JSValueMakeBoolean(c, false);
         const prk = Hkdf.extract(salt, ikm);
         Hkdf.expand(out, info, prk);

@@ -230,6 +230,249 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     try { return inspectValue(v, { depth: 3 }, 0, null); } catch { return String(v); }
   }
 
+  // ---- Bun .snap v1 snapshot engine & bunfig.toml [test] preload loader ----
+  let currentTestSnapBase = '';
+  let currentTestFilePath = '';
+  const snapCounters = new Map();
+  const snapFileCache = new Map();
+
+  function formatSnapInner(val, depth, seen) {
+    if (val === null) return 'null';
+    if (val === undefined) return 'undefined';
+    const t = typeof val;
+    if (t === 'boolean' || t === 'number') return Object.is(val, -0) ? '-0' : String(val);
+    if (t === 'bigint') return `${val}n`;
+    if (t === 'symbol') return String(val);
+    if (t === 'function') return val.name ? `[Function: ${val.name}]` : '[Function]';
+    if (t === 'string') {
+      const normalized = val.replace(/\r\n/g, '\n');
+      return normalized.includes('\n') ? `\n"${normalized}"\n` : `"${normalized}"`;
+    }
+    if (val instanceof RegExp) return String(val);
+    if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
+    if (val instanceof Error) return val.message ? `[${val.name || 'Error'}: ${val.message}]` : `[${val.name || 'Error'}]`;
+    if (val && typeof val === 'object' && val[ASYM]) return val.label || 'Anything';
+    if (seen.has(val)) return '[Circular]';
+    seen.add(val);
+    const pad = '  '.repeat(depth + 1);
+    const closePad = '  '.repeat(depth);
+    try {
+      if (Array.isArray(val)) {
+        if (val.length === 0) return '[]';
+        let out = '[\n';
+        for (let i = 0; i < val.length; i++) {
+          const item = i in val ? formatSnapInner(val[i], depth + 1, seen) : '';
+          out += `${pad}${item},\n`;
+        }
+        return out + closePad + ']';
+      }
+      if (val instanceof Set) {
+        if (val.size === 0) return 'Set {}';
+        let out = '\nSet {\n';
+        for (const item of val) out += `${pad}${formatSnapInner(item, depth + 1, seen)},\n`;
+        return out + closePad + '}\n';
+      }
+      if (val instanceof Map) {
+        if (val.size === 0) return 'Map {}';
+        let out = '\nMap {\n';
+        for (const [k, v] of val.entries()) {
+          out += `${pad}${formatSnapInner(k, depth + 1, seen)} => ${formatSnapInner(v, depth + 1, seen)},\n`;
+        }
+        return out + closePad + '}\n';
+      }
+      const ctor = val.constructor;
+      const prefix = ctor && ctor.name && ctor.name !== 'Object' ? `${ctor.name} ` : '';
+      const keys = Object.keys(val).sort();
+      if (keys.length === 0) return `${prefix}{}`;
+      let out = `${prefix}{\n`;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        out += `${pad}"${k}": ${formatSnapInner(val[k], depth + 1, seen)},\n`;
+      }
+      return out + closePad + '}';
+    } finally {
+      seen.delete(val);
+    }
+  }
+
+  function formatBunSnapshot(val) {
+    const inner = formatSnapInner(val, 0, new Set());
+    if (!inner.startsWith('\n') && inner.includes('\n')) return `\n${inner}\n`;
+    return inner;
+  }
+
+  function applyPropertyMatchers(val, matchers) {
+    if (!matchers || typeof matchers !== 'object' || !val || typeof val !== 'object') return val;
+    if (Array.isArray(val) && Array.isArray(matchers)) {
+      return val.map((el, idx) => idx < matchers.length ? applyPropertyMatchers(el, matchers[idx]) : el);
+    }
+    const clone = Object.assign({}, val);
+    for (const k of Object.keys(matchers)) {
+      const m = matchers[k];
+      if (m && typeof m === 'object' && m[ASYM]) clone[k] = m;
+      else if (m && typeof m === 'object' && clone[k] && typeof clone[k] === 'object') {
+        clone[k] = applyPropertyMatchers(clone[k], m);
+      }
+    }
+    return clone;
+  }
+
+  function getFsAndPath() {
+    const builtins = globalThis.__home_tool_builtins;
+    if (builtins && (builtins['node:fs'] || builtins.fs) && (builtins['node:path'] || builtins.path)) {
+      return { fs: builtins['node:fs'] || builtins.fs, path: builtins['node:path'] || builtins.path };
+    }
+    const req = (globalThis.Home && typeof globalThis.Home.require === 'function')
+      ? globalThis.Home.require
+      : (typeof globalThis.require === 'function' ? globalThis.require : null);
+    if (req) {
+      try {
+        return { fs: req('node:fs'), path: req('node:path') };
+      } catch {}
+    }
+    return { fs: null, path: null };
+  }
+
+  function loadSnapExports(testFile) {
+    const { fs, path } = getFsAndPath();
+    if (!fs || !path || !testFile) {
+      throw new Error('Snapshot runtime missing fs/path context');
+    }
+    const snapPath = path.join(path.dirname(testFile), '__snapshots__', `${path.basename(testFile)}.snap`);
+    if (snapFileCache.has(snapPath)) return { snapPath, exportsObj: snapFileCache.get(snapPath) };
+    if (!fs.existsSync(snapPath)) {
+      return { snapPath, exportsObj: null };
+    }
+    const raw = fs.readFileSync(snapPath, 'utf8');
+    const exportsObj = Object.create(null);
+    const loader = new Function('exports', raw);
+    loader(exportsObj);
+    snapFileCache.set(snapPath, exportsObj);
+    return { snapPath, exportsObj };
+  }
+
+  function stripTomlComment(line) {
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '\\' && inDouble) { i++; continue; }
+      if (ch === "'" && !inDouble) inSingle = !inSingle;
+      else if (ch === '"' && !inSingle) inDouble = !inDouble;
+      else if (ch === '#' && !inSingle && !inDouble) return line.slice(0, i);
+    }
+    return line;
+  }
+
+  function extractTomlStrings(src) {
+    const out = [];
+    let i = 0;
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        i++;
+        let buf = '';
+        while (i < src.length && src[i] !== quote) {
+          if (quote === '"' && src[i] === '\\' && i + 1 < src.length) {
+            const esc = src[++i];
+            if (esc === 'n') buf += '\n';
+            else if (esc === 'r') buf += '\r';
+            else if (esc === 't') buf += '\t';
+            else buf += esc;
+          } else {
+            buf += src[i];
+          }
+          i++;
+        }
+        i++; // closing quote
+        if (buf.length > 0) out.push(buf);
+      } else {
+        i++;
+      }
+    }
+    return out;
+  }
+
+  function discoverBunfigPreloads(noConfig, customConfigPath) {
+    if (noConfig) return [];
+    const { fs, path } = getFsAndPath();
+    const proc = globalThis.process;
+    if (!fs || !path || !proc || typeof proc.cwd !== 'function') return [];
+    const cwd = proc.cwd();
+    const bunfigPath = customConfigPath ? path.resolve(cwd, String(customConfigPath)) : path.join(cwd, 'bunfig.toml');
+    if (!fs.existsSync(bunfigPath)) return [];
+    let content;
+    try { content = fs.readFileSync(bunfigPath, 'utf8'); } catch { return []; }
+    const lines = content.split(/\r?\n/);
+    let section = '';
+    const rawSpecs = [];
+    for (let idx = 0; idx < lines.length; idx++) {
+      const clean = stripTomlComment(lines[idx]).trim();
+      if (!clean) continue;
+      if (clean.startsWith('[') && !clean.startsWith('[[')) {
+        const hm = /^\[\s*([^\]]+?)\s*\]$/.exec(clean);
+        if (hm) {
+          section = hm[1].trim();
+          continue;
+        }
+      }
+      let rhs = null;
+      if (section === 'test') {
+        const km = /^preload\s*=\s*(.*)$/.exec(clean);
+        if (km) rhs = km[1].trim();
+      } else if (section === '') {
+        const dm = /^test\.preload\s*=\s*(.*)$/.exec(clean);
+        if (dm) rhs = dm[1].trim();
+      }
+      if (rhs === null) continue;
+      if (rhs.startsWith('[')) {
+        let collected = rhs;
+        let depth = 0;
+        let inS = false, inD = false;
+        const countBrackets = (str) => {
+          for (let j = 0; j < str.length; j++) {
+            const c = str[j];
+            if (c === '\\' && inD) { j++; continue; }
+            if (c === "'" && !inD) inS = !inS;
+            else if (c === '"' && !inS) inD = !inD;
+            else if (!inS && !inD) {
+              if (c === '[') depth++;
+              else if (c === ']') depth--;
+            }
+          }
+        };
+        countBrackets(rhs);
+        while (depth > 0 && idx + 1 < lines.length) {
+          const nextClean = stripTomlComment(lines[++idx]);
+          collected += '\n' + nextClean;
+          countBrackets(nextClean);
+        }
+        for (const s of extractTomlStrings(collected)) rawSpecs.push(s);
+      } else {
+        for (const s of extractTomlStrings(rhs)) rawSpecs.push(s);
+      }
+    }
+    const resolved = [];
+    const homeObj = globalThis.Home;
+    for (const spec of rawSpecs) {
+      if (homeObj && typeof homeObj.resolveModule === 'function') {
+        try {
+          resolved.push(homeObj.resolveModule(spec, bunfigPath));
+          continue;
+        } catch {}
+      }
+      if (spec.startsWith('.') || spec.startsWith('/')) {
+        resolved.push(path.resolve(cwd, spec));
+      } else {
+        const localCand = path.resolve(cwd, spec);
+        resolved.push(fs.existsSync(localCand) ? localCand : spec);
+      }
+    }
+    return resolved;
+  }
+  globalThis.__home_tool_discover_bunfig_preloads = discoverBunfigPreloads;
+
   function buildMatchers(actual, negated) {
     function check(pass, msg) {
       if (negated ? pass : !pass) {
@@ -476,6 +719,46 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
       toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
       toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
+      toMatchSnapshot(propOrHint, maybeHint) {
+        let propMatchers = null;
+        let hint = '';
+        if (typeof propOrHint === 'string') {
+          hint = propOrHint;
+        } else if (propOrHint && typeof propOrHint === 'object') {
+          propMatchers = propOrHint;
+          if (typeof maybeHint === 'string') hint = maybeHint;
+        }
+        if (propMatchers) {
+          check(matchSubset(actual, propMatchers), `Expected ${fmt(actual)} to match snapshot property matchers ${fmt(propMatchers)}`);
+        }
+        const testFile = currentTestFilePath || (globalThis.process && Array.isArray(globalThis.process.argv) ? globalThis.process.argv[1] : '');
+        const baseName = currentTestSnapBase || 'unknown';
+        const counterBase = hint ? `${baseName}: ${hint}` : baseName;
+        const count = (snapCounters.get(counterBase) || 0) + 1;
+        snapCounters.set(counterBase, count);
+        const snapKey = `${counterBase} ${count}`;
+        const { snapPath, exportsObj } = loadSnapExports(testFile);
+        if (!exportsObj) {
+          check(false, `Snapshot file not found: ${snapPath} (for "${snapKey}")`);
+          return;
+        }
+        if (!Object.prototype.hasOwnProperty.call(exportsObj, snapKey)) {
+          check(false, `Snapshot "${snapKey}" not found in ${snapPath}`);
+          return;
+        }
+        const expectedSnap = String(exportsObj[snapKey]).replace(/\r\n/g, '\n');
+        const effectiveVal = propMatchers ? applyPropertyMatchers(actual, propMatchers) : actual;
+        const actualSnap = formatBunSnapshot(effectiveVal);
+        const ok = actualSnap === expectedSnap;
+        check(ok, `Snapshot "${snapKey}" mismatch:\n  Expected: ${JSON.stringify(expectedSnap)}\n  Received: ${JSON.stringify(actualSnap)}`);
+      },
+      toThrowErrorMatchingSnapshot(hint) {
+        let threw = false, err;
+        try { actual(); } catch (e) { threw = true; err = e; }
+        if (!threw) { check(false, 'Expected function to throw'); return; }
+        const msg = err && err.message !== undefined ? String(err.message) : String(err);
+        return buildMatchers(msg, negated).toMatchSnapshot(hint);
+      },
       toMatchInlineSnapshot(expected) {
         if (expected === undefined) return;
         const normExp = normalizeInlineSnapshot(expected);
@@ -631,6 +914,8 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
     const runStart = Date.now();
     const stats = { pass: 0, fail: 0, skip: 0, todo: 0, filtered: 0, bailed: false, durationMs: 0, failures: [], cases: [] };
+    currentTestFilePath = (globalThis.process && Array.isArray(globalThis.process.argv) && globalThis.process.argv[1]) || '';
+    snapCounters.clear();
 
     function suiteHasOnly(s) {
       return s.only || s.tests.some(t => t.only) || s.suites.some(suiteHasOnly);
@@ -655,9 +940,10 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       }
     }
 
-    async function runSuite(suite, prefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip) {
+    async function runSuite(suite, prefix, snapPrefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip) {
       if (stats.bailed) return;
       const fullPrefix = suite.name ? (prefix ? `${prefix} > ${suite.name}` : suite.name) : prefix;
+      const fullSnapPrefix = suite.name ? (snapPrefix ? `${snapPrefix} ${suite.name}` : suite.name) : snapPrefix;
       const effectiveSkip = parentSkip || suite.skip;
       const effectiveOnly = parentOnly || suite.only;
       if (hasOnly && !effectiveOnly && !suiteHasOnly(suite)) return;
@@ -696,6 +982,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
               expectedAssertionCount = null;
               requireAtLeastOneAssertion = false;
               pendingExpectations = [];
+              currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
               try {
                 if (typeof t.fn === 'function') await invokeWithTimeout(t.fn);
                 if (pendingExpectations.length > 0) {
@@ -710,6 +997,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
                 }
                 if (t.failing) throw new Error('Expected failing test to fail, but it passed');
               } finally {
+                currentTestSnapBase = '';
                 for (const h of myAfterEach) await invokeHookOrTest(h);
               }
               stats.pass++;
@@ -727,12 +1015,15 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
               console.error(`FAIL ${label}\n  ${msg}`);
               }
             }
+            if (typeof realTimers.setImmediate === 'function' && ((stats.pass + stats.fail) & 7) === 7) {
+              await new Promise(resolve => realTimers.setImmediate(resolve));
+            }
           }
         }
 
         for (const child of suite.suites) {
           if (stats.bailed) break;
-          await runSuite(child, fullPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip);
+          await runSuite(child, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip);
         }
       } finally {
         if (!effectiveSkip) {
@@ -741,7 +1032,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       }
     }
 
-    await runSuite(rootSuite, '', [], [], false, false);
+    await runSuite(rootSuite, '', '', [], [], false, false);
     stats.durationMs = Date.now() - runStart;
     stats.formatJunitXml = (filePath) => formatJunitXml(filePath, stats);
     return stats;

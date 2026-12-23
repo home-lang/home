@@ -832,12 +832,20 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
     defer conditions.deinit(allocator);
     var check_cli: RunCheckCliOverrides = .{};
+    var top_no_config = false;
+    var top_config_path: ?[]const u8 = null;
     var command = iterator.next() orelse usage();
     while (true) {
         if (std.mem.eql(u8, command, "--conditions")) {
             try conditions.append(allocator, iterator.next() orelse usage());
         } else if (std.mem.startsWith(u8, command, "--conditions=")) {
             try conditions.append(allocator, command["--conditions=".len..]);
+        } else if (std.mem.eql(u8, command, "--no-config")) {
+            top_no_config = true;
+        } else if (std.mem.eql(u8, command, "-c") or std.mem.eql(u8, command, "--config")) {
+            top_config_path = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, command, "--config=")) {
+            top_config_path = command["--config=".len..];
         } else if (parseCheckFlag(command, &check_cli)) {
             // Handled via check_cli.
         } else if (std.mem.eql(u8, command, "--smol") or
@@ -1319,6 +1327,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         var only_failures = false;
         var run_todo = false;
         var pass_with_no_tests = false;
+        var no_config = top_no_config;
+        var config_path: ?[]const u8 = top_config_path;
         var timeout_ms: u64 = 0;
         var rerun_each: u32 = 1;
         var name_pattern: ?[]const u8 = null;
@@ -1335,6 +1345,12 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 run_todo = true;
             } else if (std.mem.eql(u8, arg, "--pass-with-no-tests")) {
                 pass_with_no_tests = true;
+            } else if (std.mem.eql(u8, arg, "--no-config")) {
+                no_config = true;
+            } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
+                config_path = iterator.next();
+            } else if (std.mem.startsWith(u8, arg, "--config=")) {
+                config_path = arg["--config=".len..];
             } else if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--test-name-pattern") or std.mem.eql(u8, arg, "--grep")) {
                 name_pattern = iterator.next();
             } else if (std.mem.startsWith(u8, arg, "--test-name-pattern=")) {
@@ -1437,11 +1453,12 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         var opts_buf: std.ArrayList(u8) = .empty;
         defer opts_buf.deinit(allocator);
         try opts_buf.appendSlice(allocator, "globalThis.__home_tool_test_options = {");
-        try opts_buf.print(allocator, "bail:{s},onlyFailures:{s},todo:{s},passWithNoTests:{s},timeout:{d},rerunEach:{d}", .{
+        try opts_buf.print(allocator, "bail:{s},onlyFailures:{s},todo:{s},passWithNoTests:{s},noConfig:{s},timeout:{d},rerunEach:{d}", .{
             if (bail) "true" else "false",
             if (only_failures) "true" else "false",
             if (run_todo) "true" else "false",
             if (pass_with_no_tests) "true" else "false",
+            if (no_config) "true" else "false",
             timeout_ms,
             rerun_each,
         });
@@ -1473,6 +1490,15 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try opts_buf.appendSlice(allocator, ",outcomeFile:");
             try opts_buf.append(allocator, '"');
             for (of) |ch| {
+                if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
+                try opts_buf.append(allocator, ch);
+            }
+            try opts_buf.append(allocator, '"');
+        }
+        if (config_path) |cfgp| {
+            try opts_buf.appendSlice(allocator, ",configPath:");
+            try opts_buf.append(allocator, '"');
+            for (cfgp) |ch| {
                 if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
                 try opts_buf.append(allocator, ch);
             }
@@ -1516,17 +1542,50 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\  let failure = undefined;
             \\  let hasFailure = false;
             \\  const opts = globalThis.__home_tool_test_options || {};
-            \\  const preloadList = Array.isArray(opts.preloads) ? opts.preloads : [];
-            \\  const preloadChecks = preloadList.map(p => Home.startModule(p));
-            \\  const check = Home.startModule(process.argv[1]);
+            \\  const discoverBunfig = globalThis.__home_tool_discover_bunfig_preloads;
+            \\  delete globalThis.__home_tool_discover_bunfig_preloads;
+            \\  const quiesceTestLoop = globalThis.__home_tool_quiesce_test_loop;
+            \\  delete globalThis.__home_tool_quiesce_test_loop;
             \\  const runTests = globalThis.__home_tool_run_bun_tests;
             \\  delete globalThis.__home_tool_run_bun_tests;
-            \\  Promise.all(preloadChecks.map(c => c && c.promise).concat([check && check.promise])).then(() => {
-            \\    for (let i = 0; i < preloadChecks.length; i++) {
-            \\      if (typeof preloadChecks[i] === 'function') preloadChecks[i]();
+            \\  const bunfigPreloads = typeof discoverBunfig === 'function' ? discoverBunfig(Boolean(opts.noConfig), opts.configPath || '') : [];
+            \\  const cliPreloads = Array.isArray(opts.preloads) ? opts.preloads : [];
+            \\  const allPreloads = [...bunfigPreloads, ...cliPreloads];
+            \\  let check = null;
+            \\  const startEntry = () => {
+            \\    check = Home.startModule(process.argv[1]);
+            \\    return Promise.resolve(check && check.promise).then(() => {
+            \\      if (typeof check === 'function') check();
+            \\    });
+            \\  };
+            \\  let ready;
+            \\  try {
+            \\    let chain = null;
+            \\    for (let i = 0; i < allPreloads.length; i++) {
+            \\      const spec = allPreloads[i];
+            \\      if (chain) {
+            \\        chain = chain.then(() => {
+            \\          const pc = Home.startModule(spec);
+            \\          return Promise.resolve(pc && pc.promise).then(() => {
+            \\            if (typeof pc === 'function') pc();
+            \\          });
+            \\        });
+            \\      } else {
+            \\        const pc = Home.startModule(spec);
+            \\        if (pc && pc.promise) {
+            \\          chain = Promise.resolve(pc.promise).then(() => {
+            \\            if (typeof pc === 'function') pc();
+            \\          });
+            \\        } else if (typeof pc === 'function') {
+            \\          pc();
+            \\        }
+            \\      }
             \\    }
-            \\    if (typeof check === 'function') check();
-            \\  }).then(() => runTests(opts)).then(stats => {
+            \\    ready = chain ? chain.then(startEntry) : startEntry();
+            \\  } catch (syncErr) {
+            \\    ready = Promise.reject(syncErr);
+            \\  }
+            \\  ready.then(() => runTests(opts)).then(stats => {
             \\    settled = true;
             \\    if (opts.reporter === 'junit' && typeof stats.formatJunitXml === 'function') {
             \\      const xml = stats.formatJunitXml(process.argv[1]);
@@ -1557,10 +1616,13 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\      const filt = stats.filtered ? `, ${stats.filtered} filtered` : '';
             \\      console.log(`PASS ${process.argv[1]} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo${filt})`);
             \\    }
+            \\    const totalCases = (stats.pass || 0) + (stats.fail || 0) + (stats.skip || 0) + (stats.todo || 0);
+            \\    if (totalCases > 0 && typeof quiesceTestLoop === 'function') quiesceTestLoop();
             \\  }, err => {
             \\    settled = true;
             \\    hasFailure = true;
             \\    failure = err;
+            \\    if (typeof quiesceTestLoop === 'function') quiesceTestLoop();
             \\  });
             \\  return () => {
             \\    if (hasFailure) throw failure;

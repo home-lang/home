@@ -704,6 +704,9 @@ pub const Host = struct {
     gc_work_ops: u32 = 0,
     gc_requested: bool = false,
     last_gc_ms: i64 = 0,
+    // Set by `home test` once all test suites and afterAll hooks settle so
+    // lingering user setIntervals / Bun.serve handles do not hang exit.
+    force_quiesce: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, ctx: *JSContextRef) Host {
         installPosixSignals();
@@ -792,6 +795,7 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_buf_from_string", bufFromStringNative);
         callback.registerCallback(self.ctx, global, "__home_app_gc", gcRequestNative);
         callback.registerCallback(self.ctx, global, "__home_app_set_event_tick", setEventTickNative);
+        callback.registerCallback(self.ctx, global, "__home_app_quiesce_test_loop", quiesceTestLoopNative);
 
         // Flag controlling whether Bun.file / Bun.spawn keep home-tool's
         // strict bounded contract or unlock full app-runtime mode.
@@ -1143,6 +1147,7 @@ pub const Host = struct {
                 } else {
                     if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
                 }
+                if (self.force_quiesce) return null;
                 idle_iters = 0;
                 continue;
             }
@@ -1162,6 +1167,10 @@ pub const Host = struct {
             }
 
             // 5. Check exit condition
+            if (self.force_quiesce) {
+                if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
+                return null;
+            }
             const keep_alive = timers.hasReferences() or self.hasActiveServer() or tick.active or hasActiveFetches();
             if (!keep_alive) {
                 // One final microtask drain before exiting
@@ -3176,5 +3185,13 @@ fn setEventTickNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: u
     if (host.event_tick_fn) |prev| api.JSValueUnprotect(cx, @ptrCast(prev));
     api.JSValueProtect(cx, @ptrCast(fn_obj));
     host.event_tick_fn = fn_obj;
+    return api.JSValueMakeBoolean(cx, true);
+}
+
+fn quiesceTestLoopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeBoolean(cx, false);
+    host.force_quiesce = true;
+    host.stopServer();
     return api.JSValueMakeBoolean(cx, true);
 }

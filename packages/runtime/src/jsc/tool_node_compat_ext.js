@@ -2811,6 +2811,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   }
 
   // ---- 10. Web Streams: pipeTo, pipeThrough, tee, blob/bytes/text/json/arrayBuffer ----
+  if (typeof globalThis.ReadableStreamDefaultReader === 'function' &&
+      globalThis.ReadableStreamDefaultReader.prototype &&
+      typeof globalThis.ReadableStreamDefaultReader.prototype.releaseLock === 'function') {
+    const origReleaseLock = globalThis.ReadableStreamDefaultReader.prototype.releaseLock;
+    globalThis.ReadableStreamDefaultReader.prototype.releaseLock = function releaseLock() {
+      try {
+        const closed = this && this.closed;
+        if (closed && typeof closed.catch === 'function') closed.catch(() => {});
+      } catch {}
+      return origReleaseLock.call(this);
+    };
+  }
   if (typeof globalThis.ReadableStream === 'function') {
     const RSProto = globalThis.ReadableStream.prototype;
     if (typeof RSProto.pipeTo !== 'function') {
@@ -2819,6 +2831,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           throw new TypeError('pipeTo requires a WritableStream destination');
         }
         const reader = this.getReader();
+        if (reader && reader.closed && typeof reader.closed.catch === 'function') reader.closed.catch(() => {});
         const writer = dest.getWriter();
         const { preventClose = false, preventAbort = false, preventCancel = false, signal } = options || {};
         if (signal && signal.aborted) {
@@ -2867,6 +2880,48 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         this.pipeTo(transform.writable, options).catch(() => {});
         return transform.readable;
+      };
+    }
+    if (typeof RSProto.values !== 'function') {
+      RSProto.values = function values(options) {
+        const preventCancel = Boolean(options && options.preventCancel);
+        const reader = this.getReader();
+        if (reader && reader.closed && typeof reader.closed.catch === 'function') reader.closed.catch(() => {});
+        let finished = false;
+        return {
+          async next() {
+            if (finished) return { value: undefined, done: true };
+            try {
+              const step = await reader.read();
+              if (step.done) {
+                finished = true;
+                try { reader.releaseLock(); } catch {}
+                return { value: undefined, done: true };
+              }
+              return { value: step.value, done: false };
+            } catch (err) {
+              finished = true;
+              try { reader.releaseLock(); } catch {}
+              throw err;
+            }
+          },
+          async return(value) {
+            if (!finished) {
+              finished = true;
+              if (!preventCancel) {
+                try { await reader.cancel(value); } catch {}
+              }
+              try { reader.releaseLock(); } catch {}
+            }
+            return { value, done: true };
+          },
+          [Symbol.asyncIterator]() { return this; },
+        };
+      };
+    }
+    if (typeof RSProto[Symbol.asyncIterator] !== 'function') {
+      RSProto[Symbol.asyncIterator] = function asyncIterator() {
+        return this.values();
       };
     }
     if (typeof RSProto.tee !== 'function') {
