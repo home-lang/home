@@ -1,5 +1,6 @@
 (function() {
   globalThis.__home_tool_glob_factory = function(native) {
+    const isCompatOrApp = Boolean(globalThis.__home_tool_test_mode || globalThis.__home_tool_app_mode);
     const patterns = new WeakMap();
     function patternFor(receiver) {
       if (!patterns.has(receiver)) throw new TypeError('Invalid Glob receiver');
@@ -45,8 +46,35 @@
       }
       return result;
     }
+    function splitAbsoluteCompatPattern(pattern, options) {
+      if (!isCompatOrApp || !pattern.startsWith('/') || pattern.startsWith('!')) {
+        return { pattern, options };
+      }
+      let firstMeta = pattern.length;
+      for (let i = 0; i < pattern.length; i++) {
+        const ch = pattern[i];
+        if (ch === '\\') { i++; continue; }
+        if (ch === '*' || ch === '?' || ch === '[' || ch === '{') {
+          firstMeta = i;
+          break;
+        }
+      }
+      const slash = pattern.lastIndexOf('/', firstMeta);
+      const baseDir = slash <= 0 ? '/' : pattern.slice(0, slash);
+      const relPat = pattern.slice(slash + 1) || '*';
+      return {
+        pattern: relPat,
+        options: {
+          cwd: baseDir,
+          dot: options.dot,
+          absolute: true,
+          onlyFiles: options.onlyFiles,
+        },
+      };
+    }
     function files(pattern, options) {
-      return JSON.parse(request('scan', pattern, options.cwd, options.dot, options.absolute, options.onlyFiles).json);
+      const split = splitAbsoluteCompatPattern(pattern, options);
+      return JSON.parse(request('scan', split.pattern, split.options.cwd, split.options.dot, split.options.absolute, split.options.onlyFiles).json);
     }
     class Glob {
       constructor(pattern) {
@@ -55,7 +83,13 @@
       }
       match(path) {
         if (typeof path !== 'string') throw new TypeError('Glob path must be a string');
-        return request('match', patternFor(this), path).matches;
+        let pat = patternFor(this);
+        let target = path;
+        if (isCompatOrApp && pat.startsWith('/') && target.startsWith('/')) {
+          pat = pat.replace(/^\/+/, '');
+          target = target.replace(/^\/+/, '');
+        }
+        return request('match', pat, target).matches;
       }
       scanSync(options) {
         const pattern = patternFor(this);

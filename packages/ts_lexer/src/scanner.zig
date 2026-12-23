@@ -126,6 +126,11 @@ pub const Scanner = struct {
     /// `.eof` so the first token in a file is treated as
     /// expression-allowed.
     last_significant_kind: TokenKind,
+    /// True when the immediately preceding `.bang` token was a postfix
+    /// TypeScript non-null assertion (e.g. `expr!`, `arr[0]!`, `x!!`) rather
+    /// than a prefix logical negation (`!expr`), so a following `/` scans as
+    /// arithmetic division instead of a regex literal.
+    last_bang_is_postfix: bool,
     /// Set by `scanEscapedUnicodeCodePoint` when a malformed
     /// `\u{…}` escape has already been reported AND the offending
     /// character would otherwise tip the outer string/template scan
@@ -164,6 +169,7 @@ pub const Scanner = struct {
             .template_brace_stack = .empty,
             .template_tagged_stack = .empty,
             .last_significant_kind = .eof,
+            .last_bang_is_postfix = false,
             .suppress_unterminated_literal = false,
             .pending_unterm_string_start = null,
             .pending_unterm_string_line = 1,
@@ -1221,7 +1227,16 @@ pub const Scanner = struct {
         // hide whatever produced the final-significant-token state if
         // a caller peeks past EOF. EOF carries no expression-position
         // information of its own.
-        if (tok_.kind != .eof) self.last_significant_kind = tok_.kind;
+        if (tok_.kind != .eof) {
+            if (tok_.kind == .bang) {
+                const prev_was_postfix_bang = self.last_significant_kind == .bang and self.last_bang_is_postfix;
+                const prev_ends_expr = !slashStartsRegex(self.last_significant_kind) or prev_was_postfix_bang;
+                self.last_bang_is_postfix = !tok_.flags.preceded_by_newline and prev_ends_expr;
+            } else {
+                self.last_bang_is_postfix = false;
+            }
+            self.last_significant_kind = tok_.kind;
+        }
         return tok_;
     }
 
@@ -1495,7 +1510,7 @@ pub const Scanner = struct {
                         return self.tok(start, .slash, flags, line);
                     }
                 }
-                if (slashStartsRegex(self.last_significant_kind)) {
+                if (slashStartsRegex(self.last_significant_kind) and !(self.last_significant_kind == .bang and self.last_bang_is_postfix)) {
                     if (self.scanRegexLiteral(gpa, start, line, flags)) |tok_| return tok_;
                     // Fall through to division if the body looks
                     // structurally invalid (no terminating `/`).
@@ -2799,4 +2814,48 @@ test "Scanner: slashStartsRegex truth table — sample of operand vs allowed" {
     try t.expect(Scanner.slashStartsRegex(.kw_typeof));
     try t.expect(Scanner.slashStartsRegex(.bang));
     try t.expect(Scanner.slashStartsRegex(.plus));
+}
+
+test "Scanner: postfix non-null bang before slash scans as division while prefix bang scans as regex" {
+    // Postfix `! /` with another `/` or `//` later on the same line must emit `.slash`, not `.regex_literal`.
+    {
+        var s = Scanner.init(t.allocator, "const x = (foo(y)! / budget) * 1000 / 10;");
+        defer s.deinit(t.allocator);
+        var toks = try s.tokenize(t.allocator);
+        defer toks.deinit(t.allocator);
+        for (toks.items) |tok| {
+            try t.expect(tok.kind != .regex_literal);
+        }
+    }
+    {
+        var s = Scanner.init(t.allocator, "setInterval(fn, this.opts.win! / 2) // comment");
+        defer s.deinit(t.allocator);
+        var toks = try s.tokenize(t.allocator);
+        defer toks.deinit(t.allocator);
+        for (toks.items) |tok| {
+            try t.expect(tok.kind != .regex_literal);
+        }
+    }
+    // Chained postfix `x!! / y / z`.
+    {
+        var s = Scanner.init(t.allocator, "const z = x!! / y / 2;");
+        defer s.deinit(t.allocator);
+        var toks = try s.tokenize(t.allocator);
+        defer toks.deinit(t.allocator);
+        for (toks.items) |tok| {
+            try t.expect(tok.kind != .regex_literal);
+        }
+    }
+    // Prefix `!/foo/` and `!!/foo/` and newline-separated `a\n!/foo/` still scan as regex literals.
+    {
+        var s = Scanner.init(t.allocator, "const r1 = !/foo/.test(x); const r2 = !!/bar/.test(y); a\n!/baz/.test(z);");
+        defer s.deinit(t.allocator);
+        var toks = try s.tokenize(t.allocator);
+        defer toks.deinit(t.allocator);
+        var regex_count: usize = 0;
+        for (toks.items) |tok| {
+            if (tok.kind == .regex_literal) regex_count += 1;
+        }
+        try t.expectEqual(@as(usize, 3), regex_count);
+    }
 }

@@ -4775,6 +4775,11 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
             .type_roots = if (tsconfig_options.type_roots.len == 0) null else @constCast(tsconfig_options.type_roots),
             .skip_lib_check = c.skip_lib_check orelse configured.skip_lib_check,
             .skip_default_lib_check = effective_skip_default_lib_check,
+            // The per-file sources the program checks carry no `@jsx`
+            // directive, so the driver reads the mode from this config.
+            .jsx = if (directiveValue(directive_source, "jsx")) |mode| tsconfig_mod.Jsx.fromString(mode) else null,
+            .jsx_factory = directiveValue(directive_source, "jsxFactory"),
+            .jsx_fragment_factory = directiveValue(directive_source, "jsxFragmentFactory"),
         },
         .home_options = .{},
         .extends = &.{},
@@ -4960,11 +4965,14 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
         .external_resolver = external,
         .module_resolution = module_resolution_label,
         .module_kind = module_kind_label,
+        .option_directive_source = directive_source,
         .known_reference_paths = known_reference_paths.items,
         .known_type_reference_names = known_type_reference_names.items,
         .compiler_type_reference_names = diagnostic_type_names,
         .deduplicate_packages = c.deduplicate_packages,
     };
+    if (compiler_config.compiler_options.jsx_factory) |factory| compile_options.emit.jsx_factory = factory;
+    if (compiler_config.compiler_options.jsx_fragment_factory) |factory| compile_options.emit.jsx_fragment_factory = factory;
     compile_options.emit.import_helpers = directiveBool(directive_source, "importHelpers") orelse
         tsconfig_options.import_helpers orelse
         false;
@@ -5165,6 +5173,7 @@ fn runProgram(gpa: std.mem.Allocator, c: Case) !?Result {
     actual_count += try appendTsconfigPathsValidationDiagnostics(gpa, virtual_files.items, &actual_lines);
     actual_count += try appendJsonModuleValidationDiagnostics(gpa, virtual_files.items, &actual_lines);
     actual_count += try appendOutDirRootDirDiagnostics(gpa, virtual_files.items, &resolver, tsconfig_options, &actual_lines);
+    actual_count += try appendRootFileExtensionDiagnostics(gpa, directive_source, virtual_files.items, &actual_lines);
     if (exact_mode) {
         std.mem.sort(ActualDiagnosticLine, actual_lines.items, {}, ActualDiagnosticLine.lessThan);
     }
@@ -6693,6 +6702,98 @@ fn appendOneTsconfigPathsValidationDiagnostics(
         i = jsonValueEnd(src, i) orelse (i + 1);
     }
     return count;
+}
+
+/// Root-file extension diagnostics. Without a tsconfig, tsgo's compiler
+/// runner passes every non-JSON unit as a root file, or only the last unit
+/// when `noImplicitReferences` is set or the last unit uses `require(` or a
+/// `reference path`. A root whose extension the program does not support is
+/// left out with a file-less diagnostic: TS6504 for a JavaScript file
+/// without `allowJs`, TS6054 for any other extension.
+fn appendRootFileExtensionDiagnostics(
+    gpa: std.mem.Allocator,
+    directive_source: []const u8,
+    virtual_files: []const VirtualFile,
+    actual_lines: *std.ArrayListUnmanaged(ActualDiagnosticLine),
+) !u32 {
+    if (virtual_files.len == 0) return 0;
+    for (virtual_files) |file| {
+        const base = std.fs.path.basename(file.path);
+        if (std.ascii.eqlIgnoreCase(base, "tsconfig.json") or std.ascii.eqlIgnoreCase(base, "jsconfig.json")) return 0;
+    }
+    const allow_js = directiveBool(directive_source, "allowJs") orelse
+        (directiveBool(directive_source, "checkJs") orelse false);
+
+    const last = virtual_files[virtual_files.len - 1];
+    const only_last = (directiveBool(directive_source, "noImplicitReferences") orelse false) or
+        std.mem.indexOf(u8, last.source, "require(") != null or
+        sourceHasReferencePath(last.source);
+    const roots = if (only_last) virtual_files[virtual_files.len - 1 ..] else virtual_files;
+
+    const Unsupported = struct { path: []const u8, code: u32 };
+    var found: std.ArrayListUnmanaged(Unsupported) = .empty;
+    defer found.deinit(gpa);
+    for (roots) |file| {
+        const base = std.fs.path.basename(file.path);
+        if (std.mem.indexOfScalar(u8, base, '.') == null) continue;
+        if (std.ascii.endsWithIgnoreCase(base, ".json") or std.ascii.endsWithIgnoreCase(base, ".tsbuildinfo")) continue;
+        if (isTypeScriptRootPath(base)) continue;
+        if (isJavaScriptRootPath(base)) {
+            if (!allow_js) try found.append(gpa, .{ .path = file.path, .code = 6504 });
+            continue;
+        }
+        try found.append(gpa, .{ .path = file.path, .code = 6054 });
+    }
+    std.mem.sort(Unsupported, found.items, {}, struct {
+        fn lessThan(_: void, a: Unsupported, b: Unsupported) bool {
+            return std.mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.lessThan);
+    const supported = if (allow_js)
+        "'.ts', '.tsx', '.d.ts', '.js', '.jsx', '.cts', '.d.cts', '.cjs', '.mts', '.d.mts', '.mjs'"
+    else
+        "'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'";
+    for (found.items) |entry| {
+        const text = if (entry.code == 6504)
+            try std.fmt.allocPrint(gpa, "error TS6504: File '{s}' is a JavaScript file. Did you mean to enable the 'allowJs' option?", .{entry.path})
+        else
+            try std.fmt.allocPrint(gpa, "error TS6054: File '{s}' has an unsupported extension. The only supported extensions are {s}.", .{ entry.path, supported });
+        try actual_lines.append(gpa, .{
+            .file = "",
+            .line = 0,
+            .col = 0,
+            .code = entry.code,
+            .order = actual_lines.items.len,
+            .text = text,
+        });
+    }
+    return @intCast(found.items.len);
+}
+
+fn isTypeScriptRootPath(path: []const u8) bool {
+    inline for (.{ ".ts", ".tsx", ".cts", ".mts" }) |ext| {
+        if (std.ascii.endsWithIgnoreCase(path, ext)) return true;
+    }
+    return false;
+}
+
+fn isJavaScriptRootPath(path: []const u8) bool {
+    inline for (.{ ".js", ".jsx", ".mjs", ".cjs" }) |ext| {
+        if (std.ascii.endsWithIgnoreCase(path, ext)) return true;
+    }
+    return false;
+}
+
+/// The `reference\spath` test tsgo's compiler runner applies to the last unit.
+fn sourceHasReferencePath(source: []const u8) bool {
+    var index: usize = 0;
+    while (std.mem.indexOfPos(u8, source, index, "reference")) |at| {
+        const after = at + "reference".len;
+        if (after + 5 <= source.len and std.ascii.isWhitespace(source[after]) and
+            std.mem.eql(u8, source[after + 1 .. after + 5], "path")) return true;
+        index = after;
+    }
+    return false;
 }
 
 fn appendJsonModuleValidationDiagnostics(
@@ -55729,21 +55830,28 @@ fn runOptInTsSuiteFamily(
     const enabled = std.mem.span(enabled_raw);
     if (!std.mem.eql(u8, enabled, "1")) return;
 
+    // Opt-in surveys check thousands of fixtures. The testing allocator
+    // captures a stack trace on every allocation, which dominated survey CPU
+    // time (#908); keep leak detection but drop the per-allocation traces.
+    var survey_gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const survey_gpa = survey_gpa_state.allocator();
+    defer if (survey_gpa_state.deinit() == .leak) std.debug.panic("TypeScript corpus survey leaked memory", .{});
+
     const use_tsgo_testdata = envBoolOne(env_prefix ++ "_TESTDATA");
     const paths_or_null = if (use_tsgo_testdata)
-        try resolveTsgoTestdataCaseFamilyPaths(T.allocator, family)
+        try resolveTsgoTestdataCaseFamilyPaths(survey_gpa, family)
     else
-        try resolveTsCaseFamilyPaths(T.allocator, family);
+        try resolveTsCaseFamilyPaths(survey_gpa, family);
     const paths = try requireTsSuitePaths(paths_or_null, family);
     defer {
-        T.allocator.free(paths.cases);
-        T.allocator.free(paths.baselines);
+        survey_gpa.free(paths.cases);
+        survey_gpa.free(paths.baselines);
     }
     const fallback_baseline_root = if (use_tsgo_testdata)
         null
     else
-        try resolveOriginalTsBaselineRoot(T.allocator);
-    defer if (fallback_baseline_root) |root| T.allocator.free(root);
+        try resolveOriginalTsBaselineRoot(survey_gpa);
+    defer if (fallback_baseline_root) |root| survey_gpa.free(root);
 
     const start_env = env_prefix ++ "_START";
     const limit_env = env_prefix ++ "_LIMIT";
@@ -55755,7 +55863,7 @@ fn runOptInTsSuiteFamily(
     const trace_fixtures = envBoolOne(trace_env);
     const name_filter: ?[]const u8 = if (std.c.getenv(env_prefix ++ "_FILTER")) |p| std.mem.span(p) else null;
 
-    const corpus = try loadDirectoryWithOptions(T.allocator, paths.cases, .{
+    const corpus = try loadDirectoryWithOptions(survey_gpa, paths.cases, .{
         .baseline_root = paths.baselines,
         .fallback_baseline_root = fallback_baseline_root,
         .exact_error_headers = want_exact,
@@ -55764,14 +55872,14 @@ fn runOptInTsSuiteFamily(
         .name_filter = name_filter,
     });
     defer {
-        for (corpus) |entry| freeOwnedCorpusEntry(T.allocator, entry);
-        T.allocator.free(corpus);
+        for (corpus) |entry| freeOwnedCorpusEntry(survey_gpa, entry);
+        survey_gpa.free(corpus);
     }
 
     var results: std.ArrayListUnmanaged(Result) = .empty;
     defer {
-        freeResults(T.allocator, results.items);
-        results.deinit(T.allocator);
+        freeResults(survey_gpa, results.items);
+        results.deinit(survey_gpa);
     }
 
     var stats: Stats = .{};
@@ -55781,7 +55889,7 @@ fn runOptInTsSuiteFamily(
         if (trace_fixtures) {
             std.debug.print("[ts_suite {s}] RUN {d}/{d} {s}\n", .{ label, idx + 1, display_total, entry.name });
         }
-        const r = try runOneEntry(T.allocator, .{
+        const r = try runOneEntry(survey_gpa, .{
             .name = entry.name,
             .source = entry.source,
             .path = entry.path,
@@ -55813,7 +55921,7 @@ fn runOptInTsSuiteFamily(
             .failed => stats.failed += 1,
             .skipped => stats.skipped += 1,
         }
-        try results.append(T.allocator, r);
+        try results.append(survey_gpa, r);
     }
 
     std.debug.print(
@@ -55886,23 +55994,30 @@ test "conformance: opt-in full local TypeScript corpus survey" {
     const enabled = std.mem.span(enabled_raw);
     if (!std.mem.eql(u8, enabled, "1")) return;
 
+    // Opt-in surveys check thousands of fixtures. The testing allocator
+    // captures a stack trace on every allocation, which dominated survey CPU
+    // time (#908); keep leak detection but drop the per-allocation traces.
+    var survey_gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
+    const survey_gpa = survey_gpa_state.allocator();
+    defer if (survey_gpa_state.deinit() == .leak) std.debug.panic("TypeScript corpus survey leaked memory", .{});
+
     // Discover via shared helper so `HOME_TS_CONFORMANCE_ROOT` works
     // for both this opt-in survey and the always-on slice gate.
-    const paths_or_null = try resolveTsCorpusPaths(T.allocator);
+    const paths_or_null = try resolveTsCorpusPaths(survey_gpa);
     const paths = try requireTsSuitePaths(paths_or_null, "conformance");
     defer {
-        T.allocator.free(paths.cases);
-        T.allocator.free(paths.baselines);
+        survey_gpa.free(paths.cases);
+        survey_gpa.free(paths.baselines);
     }
     const ts_root = paths.cases;
     const baseline_root = paths.baselines;
-    const fallback_baseline_root = try resolveOriginalTsBaselineRoot(T.allocator);
-    defer if (fallback_baseline_root) |root| T.allocator.free(root);
+    const fallback_baseline_root = try resolveOriginalTsBaselineRoot(survey_gpa);
+    defer if (fallback_baseline_root) |root| survey_gpa.free(root);
 
     var results: std.ArrayListUnmanaged(Result) = .empty;
     defer {
-        freeResults(T.allocator, results.items);
-        results.deinit(T.allocator);
+        freeResults(survey_gpa, results.items);
+        results.deinit(survey_gpa);
     }
 
     const requested_start = envUsize("HOME_TS_CONFORMANCE_START", 0);
@@ -55912,7 +56027,7 @@ test "conformance: opt-in full local TypeScript corpus survey" {
     // coarse and exact surveys can be selected independently. Both fail on
     // mismatches and retain their actual outcomes.
     const want_exact = envBoolOne("HOME_TS_CONFORMANCE_EXACT");
-    const corpus = try loadDirectoryWithOptions(T.allocator, ts_root, .{
+    const corpus = try loadDirectoryWithOptions(survey_gpa, ts_root, .{
         .baseline_root = baseline_root,
         .fallback_baseline_root = fallback_baseline_root,
         .exact_error_headers = want_exact,
@@ -55921,8 +56036,8 @@ test "conformance: opt-in full local TypeScript corpus survey" {
         .name_filter = name_filter,
     });
     defer {
-        for (corpus) |entry| freeOwnedCorpusEntry(T.allocator, entry);
-        T.allocator.free(corpus);
+        for (corpus) |entry| freeOwnedCorpusEntry(survey_gpa, entry);
+        survey_gpa.free(corpus);
     }
 
     const start: usize = 0;
@@ -55951,7 +56066,7 @@ test "conformance: opt-in full local TypeScript corpus survey" {
         if (trace_fixtures) {
             std.debug.print("[ts_conformance full-corpus] RUN {d}/{d} {s}\n", .{ idx + 1, display_total, entry.name });
         }
-        const r = try runOneEntry(T.allocator, .{
+        const r = try runOneEntry(survey_gpa, .{
             .name = entry.name,
             .source = entry.source,
             .path = entry.path,
@@ -55983,7 +56098,7 @@ test "conformance: opt-in full local TypeScript corpus survey" {
             .failed => stats.failed += 1,
             .skipped => stats.skipped += 1,
         }
-        try results.append(T.allocator, r);
+        try results.append(survey_gpa, r);
     }
 
     std.debug.print(

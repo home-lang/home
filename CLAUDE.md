@@ -14,6 +14,16 @@ Home is a modern programming language for systems, apps, and games that combines
 - When emitting `TSxxxx` diagnostic codes for parity, **only implement codes in the REACHABLE set** — codes the reference compiler (typescript-go) actually emits. About half the `catalog-only` rows in `docs/TS_DIAGNOSTIC_CODE_STATUS.md` are **dead** (obsolete/superseded wording tsgo never produces, e.g. TS6015→TS6705); emitting those is anti-parity, not progress.
 - Pick work from `docs/TS_DIAGNOSTIC_REACHABILITY.md` (regenerate with `node scripts/gen-ts-reachability.mjs`). Do not chase dead codes to inflate the ledger.
 
+## Contracts, soundness & proof verification
+
+- Read `docs/docs/rfcs/0002-contracts-and-proof-verification.md` (capturing lessons from Anthropic's Rattle), `docs/docs/SOUND_MODE.md`, and `docs/docs/rfcs/0001-sound-machine-types.md` before designing or modifying contracts, static verification, soundness rules, borrow checking, or check-eliminating optimizations.
+- **Current state**: `.home` `requires`/`ensures` clauses are already lexed and parsed into `FnDecl.requires_clauses` / `FnDecl.ensures_clauses` (`packages/ast/src/ast.zig`, `packages/parser/src/parser.zig`), and unsafe/extern boundaries are checked in `packages/types/src/type_system.zig`, but downstream passes do not yet enforce or statically discharge contracts.
+- **Design rules**:
+  - Keep specifications/contracts cleanly separated from implementation bodies; treat function contracts as opaque interfaces so callers rely on signatures/contracts rather than bodies.
+  - Keep the Trusted Computing Base (TCB) small and explicit: prefer untrusted analysis/proof generators checked by a small verifier, and surface every unproved assumption (`unsafe`, `extern`/FFI, `home.sound` escape hatches, `--unproved` builds) in an explicit axiom ledger rather than silently passing.
+  - Never game verification: never earn a pass by weakening `ensures`, strengthening `requires`, adding `unsafe`/FFI axioms, disabling `home.sound`, or skipping checks unless explicitly requested — report open obligations and their blockers directly.
+  - Treat incremental/cached runs and `--unproved` builds as fast dev loops, never as authoritative verification verdicts.
+
 ## Linting
 
 - Use **pickier** for linting — never use eslint directly
