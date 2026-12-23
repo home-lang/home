@@ -703,6 +703,123 @@ fn cryptoAesKw(
     }
 }
 
+fn aesGcmCtrWithKey(key: []const u8, dst: []u8, src: []const u8, iv_start: [16]u8) void {
+    var ctr = iv_start;
+    var offset: usize = 0;
+    if (key.len == 16) {
+        const aes = std.crypto.core.aes.Aes128.initEnc(key[0..16].*);
+        while (offset < src.len) {
+            var ks: [16]u8 = undefined;
+            aes.encrypt(&ks, &ctr);
+            const take = @min(16, src.len - offset);
+            for (0..take) |i| dst[offset + i] = src[offset + i] ^ ks[i];
+            offset += take;
+            const c32 = std.mem.readInt(u32, ctr[12..16], .big);
+            std.mem.writeInt(u32, ctr[12..16], c32 +% 1, .big);
+        }
+    } else if (key.len == 24) {
+        const aes = Aes192.initEnc(key[0..24].*);
+        aes192GcmCtr(aes, dst, src, iv_start);
+    } else {
+        const aes = std.crypto.core.aes.Aes256.initEnc(key[0..32].*);
+        while (offset < src.len) {
+            var ks: [16]u8 = undefined;
+            aes.encrypt(&ks, &ctr);
+            const take = @min(16, src.len - offset);
+            for (0..take) |i| dst[offset + i] = src[offset + i] ^ ks[i];
+            offset += take;
+            const c32 = std.mem.readInt(u32, ctr[12..16], .big);
+            std.mem.writeInt(u32, ctr[12..16], c32 +% 1, .big);
+        }
+    }
+}
+
+// NIST SP 800-38D Section 7.1 J0 derivation for arbitrary non-empty IV lengths.
+fn aesGcmDeriveJ0(h: *const [16]u8, iv: []const u8) [16]u8 {
+    var j0: [16]u8 = undefined;
+    if (iv.len == 12) {
+        j0[0..12].* = iv[0..12].*;
+        std.mem.writeInt(u32, j0[12..16], 1, .big);
+        return j0;
+    }
+    const Ghash = std.crypto.onetimeauth.Ghash;
+    const j0_blocks = @divCeil(iv.len, Ghash.block_length) + 1;
+    var j0_mac = Ghash.initForBlockCount(h, j0_blocks);
+    j0_mac.update(iv);
+    j0_mac.pad();
+    var len_block: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, len_block[8..16], @as(u64, iv.len) * 8, .big);
+    j0_mac.update(&len_block);
+    j0_mac.final(&j0);
+    return j0;
+}
+
+fn aesGcmAnyIvEncrypt(c_out: []u8, tag: *[16]u8, m: []const u8, ad: []const u8, iv: []const u8, key: []const u8) void {
+    const Ghash = std.crypto.onetimeauth.Ghash;
+    var h: [16]u8 = undefined;
+    const zero: [16]u8 = @splat(0);
+    aesBlockEncrypt(key, &h, &zero);
+
+    var j = aesGcmDeriveJ0(&h, iv);
+    var t: [16]u8 = undefined;
+    aesBlockEncrypt(key, &t, &j);
+
+    const block_count = @divCeil(ad.len, Ghash.block_length) + @divCeil(m.len, Ghash.block_length) + 1;
+    var mac = Ghash.initForBlockCount(&h, block_count);
+    mac.update(ad);
+    mac.pad();
+
+    const c32 = std.mem.readInt(u32, j[12..16], .big);
+    std.mem.writeInt(u32, j[12..16], c32 +% 1, .big);
+    aesGcmCtrWithKey(key, c_out, m, j);
+    mac.update(c_out);
+    mac.pad();
+
+    var final_block: [16]u8 = undefined;
+    std.mem.writeInt(u64, final_block[0..8], @as(u64, ad.len) * 8, .big);
+    std.mem.writeInt(u64, final_block[8..16], @as(u64, m.len) * 8, .big);
+    mac.update(&final_block);
+    mac.final(tag);
+    for (t, 0..) |x, i| tag[i] ^= x;
+}
+
+fn aesGcmAnyIvDecrypt(m_out: []u8, c_in: []const u8, tag: [16]u8, ad: []const u8, iv: []const u8, key: []const u8) std.crypto.errors.AuthenticationError!void {
+    const Ghash = std.crypto.onetimeauth.Ghash;
+    var h: [16]u8 = undefined;
+    const zero: [16]u8 = @splat(0);
+    aesBlockEncrypt(key, &h, &zero);
+
+    var j = aesGcmDeriveJ0(&h, iv);
+    var t: [16]u8 = undefined;
+    aesBlockEncrypt(key, &t, &j);
+
+    const block_count = @divCeil(ad.len, Ghash.block_length) + @divCeil(c_in.len, Ghash.block_length) + 1;
+    var mac = Ghash.initForBlockCount(&h, block_count);
+    mac.update(ad);
+    mac.pad();
+    mac.update(c_in);
+    mac.pad();
+
+    var final_block: [16]u8 = undefined;
+    std.mem.writeInt(u64, final_block[0..8], @as(u64, ad.len) * 8, .big);
+    std.mem.writeInt(u64, final_block[8..16], @as(u64, c_in.len) * 8, .big);
+    mac.update(&final_block);
+    var computed_tag: [16]u8 = undefined;
+    mac.final(&computed_tag);
+    for (t, 0..) |x, i| computed_tag[i] ^= x;
+
+    var diff: u8 = 0;
+    for (computed_tag, tag) |a, b| diff |= a ^ b;
+    if (diff != 0) {
+        @memset(m_out, 0);
+        return error.AuthenticationFailed;
+    }
+
+    const c32 = std.mem.readInt(u32, j[12..16], .big);
+    std.mem.writeInt(u32, j[12..16], c32 +% 1, .big);
+    aesGcmCtrWithKey(key, m_out, c_in, j);
+}
+
 fn cryptoAesGcm(
     ctx: ?*types.JSContextRef,
     function: ?*types.JSObject,
@@ -714,14 +831,14 @@ fn cryptoAesGcm(
     _ = function;
     _ = this;
     const c = ctx orelse return null;
-    // (encrypt: bool, key: u8[16|24|32], iv: u8[12], aad: u8[], data: u8[])
+    // (encrypt: bool, key: u8[16|24|32], iv: u8[>=1], aad: u8[], data: u8[])
     if (count != 5 or args[0] == null) return api.JSValueMakeBoolean(c, false);
     const is_encrypt = api.JSValueToBoolean(c, args[0]);
     const key = sliceFromUint8Array(c, args[1], exception) orelse return api.JSValueMakeBoolean(c, false);
     const iv = sliceFromUint8Array(c, args[2], exception) orelse return api.JSValueMakeBoolean(c, false);
     const aad = sliceFromUint8Array(c, args[3], exception) orelse return api.JSValueMakeBoolean(c, false);
     const data = sliceFromUint8Array(c, args[4], exception) orelse return api.JSValueMakeBoolean(c, false);
-    if (iv.len != 12) return api.JSValueMakeBoolean(c, false);
+    if (iv.len == 0) return api.JSValueMakeBoolean(c, false);
     if (key.len != 16 and key.len != 24 and key.len != 32) return api.JSValueMakeBoolean(c, false);
 
     const allocator = std.heap.smp_allocator;
@@ -729,12 +846,16 @@ fn cryptoAesGcm(
         const out = allocator.alloc(u8, data.len + 16) catch return api.JSValueMakeBoolean(c, false);
         defer allocator.free(out);
         var tag: [16]u8 = undefined;
-        if (key.len == 16) {
-            std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..16].*);
-        } else if (key.len == 24) {
-            aes192GcmEncrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..24].*);
+        if (iv.len == 12) {
+            if (key.len == 16) {
+                std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..16].*);
+            } else if (key.len == 24) {
+                aes192GcmEncrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..24].*);
+            } else {
+                std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..32].*);
+            }
         } else {
-            std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(out[0..data.len], &tag, data, aad, iv[0..12].*, key[0..32].*);
+            aesGcmAnyIvEncrypt(out[0..data.len], &tag, data, aad, iv, key);
         }
         @memcpy(out[data.len..][0..16], &tag);
         return managedBytes(c, out, exception);
@@ -744,12 +865,16 @@ fn cryptoAesGcm(
         const out = allocator.alloc(u8, ct_len) catch return api.JSValueMakeBoolean(c, false);
         defer allocator.free(out);
         const tag = data[ct_len..][0..16].*;
-        if (key.len == 16) {
-            std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..16].*) catch return api.JSValueMakeBoolean(c, false);
-        } else if (key.len == 24) {
-            aes192GcmDecrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..24].*) catch return api.JSValueMakeBoolean(c, false);
+        if (iv.len == 12) {
+            if (key.len == 16) {
+                std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..16].*) catch return api.JSValueMakeBoolean(c, false);
+            } else if (key.len == 24) {
+                aes192GcmDecrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..24].*) catch return api.JSValueMakeBoolean(c, false);
+            } else {
+                std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..32].*) catch return api.JSValueMakeBoolean(c, false);
+            }
         } else {
-            std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(out, data[0..ct_len], tag, aad, iv[0..12].*, key[0..32].*) catch return api.JSValueMakeBoolean(c, false);
+            aesGcmAnyIvDecrypt(out, data[0..ct_len], tag, aad, iv, key) catch return api.JSValueMakeBoolean(c, false);
         }
         return managedBytes(c, out, exception);
     }
@@ -1710,4 +1835,40 @@ test "AES-192-GCM and RFC 3394 AES-KW match NIST and RFC test vectors" {
     try std.testing.expectEqualSlices(u8, &kd256, &unwrapped256);
     wrapped256[0] ^= 0x80;
     try std.testing.expect(!aesKeyUnwrap(&kek256, &wrapped256, &unwrapped256));
+}
+
+test "NIST SP 800-38D AES-GCM arbitrary IV lengths (8 and 16 bytes)" {
+    const pt = "hello arbitrary-iv gcm!";
+    const aad = "aad-vec";
+    const key16: [16]u8 = @splat(0x11);
+    const key24: [24]u8 = @splat(0x11);
+    const key32: [32]u8 = @splat(0x11);
+    const iv16: [16]u8 = @splat(0x22);
+    const iv8: [8]u8 = @splat(0x22);
+
+    const cases = .{
+        .{ &key16, &iv16, "9b5d0fb3b578f591f6c989400736810e3309ebd9f38f86", "7ca795bb705f5317051e04733af115f1" },
+        .{ &key24, &iv16, "be9baae6c34cb66799f075777de718dcf3fdb3acb980c7", "6c731206ce08f9a97fb3f697bc4ea1ac" },
+        .{ &key32, &iv16, "74d67d43f1c7fec051989245ae5e44096eab4fc24e3213", "0598881bbd46f9c48eb3947bd5ef9ea6" },
+        .{ &key32, &iv8, "343e3e636a5ac6711cd1393064263e09fb93207ace446f", "04416079ffcddde3d6473955c77ba1fc" },
+    };
+    inline for (cases) |c| {
+        var ct: [pt.len]u8 = undefined;
+        var tag: [16]u8 = undefined;
+        aesGcmAnyIvEncrypt(&ct, &tag, pt, aad, c[1], c[0]);
+        var exp_ct: [pt.len]u8 = undefined;
+        var exp_tag: [16]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&exp_ct, c[2]);
+        _ = try std.fmt.hexToBytes(&exp_tag, c[3]);
+        try std.testing.expectEqualSlices(u8, &exp_ct, &ct);
+        try std.testing.expectEqualSlices(u8, &exp_tag, &tag);
+
+        var dec: [pt.len]u8 = undefined;
+        try aesGcmAnyIvDecrypt(&dec, &ct, tag, aad, c[1], c[0]);
+        try std.testing.expectEqualSlices(u8, pt, &dec);
+
+        var bad_tag = tag;
+        bad_tag[15] ^= 0x01;
+        try std.testing.expectError(error.AuthenticationFailed, aesGcmAnyIvDecrypt(&dec, &ct, bad_tag, aad, c[1], c[0]));
+    }
 }

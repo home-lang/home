@@ -212,46 +212,47 @@ fn tryPath(allocator: std.mem.Allocator, base: []const u8) ?[]u8 {
     return null;
 }
 
-fn resolvePackageImport(allocator: std.mem.Allocator, specifier: []const u8, parent_dir: []const u8) ?[]u8 {
-    if (specifier.len < 2 or specifier[1] == '/') return null;
-    var search_dir = std.fs.path.resolve(allocator, &.{parent_dir}) catch return null;
+fn resolvePackageImport(allocator: std.mem.Allocator, specifier: []const u8, parent_dir: []const u8, mode: package_exports.Mode, conditions: []const []const u8) !?[]u8 {
+    if (specifier.len < 2 or specifier[1] == '/') return error.InvalidModuleSpecifier;
+    var search_dir = try std.fs.path.resolve(allocator, &.{parent_dir});
     defer allocator.free(search_dir);
     while (true) {
         // Node's LOOKUP_PACKAGE_SCOPE stops at the nearest package.json and
         // never inherits a repository's private imports through node_modules.
         // https://nodejs.org/api/packages.html#subpath-imports
         if (std.mem.eql(u8, std.fs.path.basename(search_dir), "node_modules")) return null;
-        const package_path = std.fs.path.join(allocator, &.{ search_dir, "package.json" }) catch return null;
+        const package_path = try std.fs.path.join(allocator, &.{ search_dir, "package.json" });
         defer allocator.free(package_path);
         if (isFile(package_path)) {
-            const source = std.Io.Dir.cwd().readFileAlloc(g_io, package_path, allocator, .limited(1024 * 1024)) catch return null;
+            const source = std.Io.Dir.cwd().readFileAlloc(g_io, package_path, allocator, .limited(1024 * 1024)) catch return error.InvalidPackageConfig;
             defer allocator.free(source);
-            const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{}) catch return null;
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{}) catch return error.InvalidPackageConfig;
             defer parsed.deinit();
-            if (parsed.value != .object) return null;
+            if (parsed.value != .object) return error.InvalidPackageConfig;
             const imports = parsed.value.object.get("imports") orelse return null;
             if (imports != .object) return null;
-            const target = imports.object.get(specifier) orelse return null;
-            // This host currently supports exact, unconditional relative file
-            // targets. Conditions, patterns and external targets stay refused
-            // until their actual resolver contracts are implemented.
-            if (target != .string or !std.mem.startsWith(u8, target.string, "./")) return null;
-            const relative = target.string[2..];
-            if (relative.len == 0 or std.mem.findAny(u8, relative, "\\%?#") != null) return null;
-            var segments = std.mem.splitScalar(u8, relative, '/');
-            while (segments.next()) |segment| {
-                if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..") or
-                    std.mem.eql(u8, segment, "node_modules")) return null;
+            const resolved_target = package_exports.resolveImportWithConditions(allocator, imports, specifier, mode, conditions) catch |err| switch (err) {
+                error.PackageImportNotDefined => return null,
+                else => return err,
+            };
+            switch (resolved_target) {
+                .local => |relative| {
+                    defer allocator.free(relative);
+                    const candidate = try std.fs.path.join(allocator, &.{ search_dir, relative });
+                    defer allocator.free(candidate);
+                    // Import targets are exact files: no extension or directory-main
+                    // fallback may turn a missing/blocked target into another module.
+                    return resolvedFile(allocator, candidate);
+                },
+                .package => |pkg_spec| {
+                    defer allocator.free(pkg_spec);
+                    return try resolvePackage(allocator, pkg_spec, search_dir, mode, conditions);
+                },
             }
-            const candidate = std.fs.path.join(allocator, &.{ search_dir, relative }) catch return null;
-            defer allocator.free(candidate);
-            // Import targets are exact files: no extension or directory-main
-            // fallback may turn a missing/blocked target into another module.
-            return resolvedFile(allocator, candidate);
         }
         const next = std.fs.path.dirname(search_dir) orelse return null;
         if (std.mem.eql(u8, next, search_dir)) return null;
-        const replacement = allocator.dupe(u8, next) catch return null;
+        const replacement = try allocator.dupe(u8, next);
         allocator.free(search_dir);
         search_dir = replacement;
     }
@@ -347,7 +348,7 @@ fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_pat
         "."
     else
         std.fs.path.dirname(parent_path) orelse ".";
-    if (specifier[0] == '#') return resolvePackageImport(allocator, specifier, parent_dir);
+    if (specifier[0] == '#') return resolvePackageImport(allocator, specifier, parent_dir, mode, conditions);
     // CommonJS LOAD_AS_DIRECTORY accepts the exact current/parent names too.
     // Compat mode (Bun/bundler semantics) also permits `.` / `..` ESM directory imports.
     const dot_directory = (mode == .require or allow_dot_dir) and
