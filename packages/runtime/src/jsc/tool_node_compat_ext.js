@@ -3310,11 +3310,15 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return out;
         }
         scan(code) {
-          const imports = this.scanImports(code);
+          const s = typeof code === 'string'
+            ? code
+            : (ArrayBuffer.isView(code) ? Buffer.from(code.buffer, code.byteOffset, code.byteLength).toString('utf8') : String(code));
+          this.transformSync(s);
+          const imports = this.scanImports(s);
           const exports = [];
           const expRe = /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g;
           let m;
-          while ((m = expRe.exec(String(code))) !== null) exports.push(m[1]);
+          while ((m = expRe.exec(s)) !== null) exports.push(m[1]);
           return { imports, exports };
         }
       };

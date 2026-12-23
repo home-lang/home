@@ -3,16 +3,23 @@
   'use strict';
   const rawResolve = globalThis.__home_tool_resolve_module;
   const rawEvaluate = globalThis.__home_tool_evaluate_module;
+  const rawTranspileVirtual = globalThis.__home_tool_transpile_virtual_module;
   delete globalThis.__home_tool_evaluate_module;
+  delete globalThis.__home_tool_transpile_virtual_module;
   const conditions = globalThis.__home_tool_conditions;
   delete globalThis.__home_tool_conditions;
+  const tsconfigOverride = globalThis.__home_tool_tsconfig_override || '';
+  delete globalThis.__home_tool_tsconfig_override;
+  const builtins = globalThis.__home_tool_builtins || Object.create(null);
+  delete globalThis.__home_tool_builtins;
+  function isCompatMode() {
+    return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
+  }
   function resolveNative(specifier, parent, lookupOnly, importMode) {
-    const result = rawResolve(specifier, parent, lookupOnly, !!importMode, conditions);
+    const result = rawResolve(specifier, parent, lookupOnly, !!importMode, conditions, isCompatMode(), tsconfigOverride);
     if (result && result.error) throw moduleError(result.code, `Cannot resolve ${specifier} from ${parent}: ${result.error}`);
     return result;
   }
-  const builtins = globalThis.__home_tool_builtins || Object.create(null);
-  delete globalThis.__home_tool_builtins;
   const AsyncLocalStorageCtor = builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
   const evalAncestry = typeof AsyncLocalStorageCtor === 'function' ? new AsyncLocalStorageCtor() : null;
   function isBuiltin(request) {
@@ -140,12 +147,19 @@
     return error;
   }
   const mockedRecords = Object.create(null);
-  function isCompatMode() {
-    return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
-  }
   function link(specifier, parentPath, importMode, urlSuffix) {
     if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
       return mockedRecords[specifier];
+    }
+    if (isCompatMode() && typeof specifier === 'string' && specifier.slice(0, 5).toLowerCase() === 'file:') {
+      try {
+        const parsed = new builtins['node:url'].URL(specifier);
+        parsed.search = '';
+        parsed.hash = '';
+        specifier = builtins['node:url'].fileURLToPath(parsed.href);
+      } catch {
+        specifier = builtins['node:url'].fileURLToPath(specifier);
+      }
     }
     if (isBuiltin(specifier)) {
       const key = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
@@ -715,6 +729,81 @@
     const resolved = resolveNative(String(specifier), String(parentPath || ''), true);
     if (resolved === null) throw new Error(`cannot resolve module ${specifier}`);
     return resolved.path;
+  };
+  Home.resolveSync = function(specifier, root) {
+    specifier = String(specifier);
+    if (isBuiltin(specifier)) return specifier;
+    let parent = '';
+    if (root !== undefined && root !== null && String(root).length > 0) {
+      let r = String(root);
+      if (r.slice(0, 5).toLowerCase() === 'file:') {
+        r = builtins['node:url'].fileURLToPath(r);
+      }
+      const fsMod = builtins['node:fs'];
+      let isDir = false;
+      if (fsMod && typeof fsMod.statSync === 'function') {
+        try { isDir = fsMod.statSync(r).isDirectory(); } catch {}
+      }
+      parent = isDir || r.endsWith('/') ? pathApi.join(r, '__home_resolve__.js') : r;
+    } else if (typeof process !== 'undefined' && typeof process.cwd === 'function') {
+      parent = pathApi.join(process.cwd(), '__home_resolve__.js');
+    }
+    let resolved = null;
+    try { resolved = resolveNative(specifier, parent, true, true); } catch (e) {
+      try { resolved = resolveNative(specifier, parent, true, false); } catch { throw e; }
+    }
+    if (resolved === null) {
+      resolved = resolveNative(specifier, parent, true, false);
+    }
+    if (resolved === null) {
+      throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot resolve "${specifier}" from "${root || ''}"`);
+    }
+    return resolved.path;
+  };
+  Home.evalModule = function(source, virtualPath) {
+    if (typeof rawTranspileVirtual !== 'function') throw new Error('Virtual module transpiler unavailable');
+    const vpath = String(virtualPath || pathApi.join(process.cwd(), '[eval].ts'));
+    const payload = rawTranspileVirtual(String(source), vpath);
+    if (payload === null) throw new Error(`cannot emit eval module ${vpath}`);
+    const record = { payload: payload, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
+    records[vpath] = record;
+    try {
+      JSON.parse(payload.staticImports || '[]').forEach(function(request) {
+        record.dependencies.push({ request: request, record: link(request, payload.path, true) });
+      });
+    } catch (error) {
+      record.state = 'failed';
+      record.error = error;
+      throw error;
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      Object.keys(records).forEach(function(path) {
+        const rec = records[path];
+        if (!rec.asynchronous && rec.dependencies.some(function(edge) { return edge.record.asynchronous; })) {
+          rec.asynchronous = true;
+          changed = true;
+        }
+      });
+    }
+    let state = 'pending';
+    let failure;
+    if (!record.asynchronous) {
+      evaluateSync(record, true);
+      state = 'fulfilled';
+    } else {
+      evaluateAsync(record, true, []).then(function() {
+        state = 'fulfilled';
+      }, function(error) {
+        state = 'rejected';
+        failure = error;
+      });
+    }
+    return function() {
+      if (state === 'rejected') throw failure;
+      if (state !== 'fulfilled') throw moduleError('ERR_HOME_UNSETTLED_MODULE', `Module evaluation is still pending: ${vpath}`);
+    };
   };
   Home.createRequire = function(parentPath) {
     if (typeof parentPath !== 'string' || parentPath.charAt(0) !== '/' || parentPath.indexOf('\0') !== -1) throw new TypeError('Home require referrer must be an absolute POSIX filename');

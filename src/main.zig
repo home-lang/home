@@ -6446,6 +6446,9 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--print") or
             std.mem.eql(u8, command, "--conditions") or
             std.mem.startsWith(u8, command, "--conditions=") or
+            std.mem.eql(u8, command, "--tsconfig-override") or
+            std.mem.startsWith(u8, command, "--tsconfig-override=") or
+            std.mem.eql(u8, command, "--no-env-file") or
             std.mem.eql(u8, command, "--smol") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
