@@ -4755,6 +4755,34 @@ test "driver: runtime emission preserves empty if bodies and checked grammar dia
     try T.expect(saw_grammar_error);
 }
 
+test "driver: runtime emission permits Annex B regex decimal escapes while retaining TS1533/TS1534" {
+    const source = "const a = /(x)\\2/; const b = /x\\1/;";
+    var prepared = try prepareSource(T.allocator, source, .{});
+    defer {
+        prepared.deinit();
+        T.allocator.destroy(prepared);
+    }
+    try T.expect(!prepared.has_syntactic_parse_diagnostics);
+    const js = try emitPreparedSource(prepared, .{});
+    defer T.allocator.free(js);
+    try T.expect(std.mem.indexOf(u8, js, "/(x)\\2/") != null);
+    try T.expect(std.mem.indexOf(u8, js, "/x\\1/") != null);
+
+    var checked = try compileSource(T.allocator, source, .{ .no_emit = true });
+    defer {
+        checked.deinit();
+        T.allocator.destroy(checked);
+    }
+    var saw_1533 = false;
+    var saw_1534 = false;
+    for (checked.diagnostics.items) |diagnostic| {
+        if (diagnostic.code == 1533) saw_1533 = true;
+        if (diagnostic.code == 1534) saw_1534 = true;
+    }
+    try T.expect(saw_1533);
+    try T.expect(saw_1534);
+}
+
 test {
     _ = @import("directive_lines.zig");
     _ = source_owners;

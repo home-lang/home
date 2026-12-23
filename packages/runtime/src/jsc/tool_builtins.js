@@ -1986,6 +1986,39 @@
     nativePasswordHash: nativeCryptoPasswordHash,
     nativePasswordVerify: nativeCryptoPasswordVerify,
   });
+  if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
+    const rsProto = globalThis.ReadableStream.prototype;
+    if (typeof rsProto.values !== 'function') {
+      rsProto.values = async function* values(options) {
+        const preventCancel = Boolean(options && options.preventCancel);
+        const reader = this.getReader();
+        let finished = false;
+        try {
+          while (true) {
+            const step = await reader.read();
+            if (step.done) {
+              finished = true;
+              return;
+            }
+            yield step.value;
+          }
+        } finally {
+          if (!finished && !preventCancel && typeof reader.cancel === 'function') {
+            try { await reader.cancel(); } catch {}
+          }
+          if (reader.closed && typeof reader.closed.catch === 'function') {
+            reader.closed.catch(() => {});
+          }
+          if (typeof reader.releaseLock === 'function') {
+            try { reader.releaseLock(); } catch {}
+          }
+        }
+      };
+    }
+    if (typeof rsProto[Symbol.asyncIterator] !== 'function') {
+      rsProto[Symbol.asyncIterator] = rsProto.values;
+    }
+  }
   const bunTestFactory = globalThis.__home_tool_bun_test_factory;
   delete globalThis.__home_tool_bun_test_factory;
   const isTestMode = globalThis.__home_tool_test_mode === true;
