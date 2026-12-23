@@ -52,6 +52,7 @@
   const bufFromStringNative = globalThis.__home_app_buf_from_string;
   const gcRequestNative = globalThis.__home_app_gc;
   const setEventTick = globalThis.__home_app_set_event_tick;
+  const quiesceTestLoop = globalThis.__home_app_quiesce_test_loop;
   const fullAppMode = Boolean(globalThis.__home_app_full_mode);
 
   const internalNames = [
@@ -69,10 +70,13 @@
     '__home_app_os_loadavg', '__home_app_os_sysinfo', '__home_app_os_network_interfaces',
     '__home_app_process_ppid', '__home_app_process_exec_path', '__home_app_buf_index_of',
     '__home_app_buf_to_string', '__home_app_buf_from_string',
-    '__home_app_gc', '__home_app_set_event_tick', '__home_app_full_mode',
+    '__home_app_gc', '__home_app_set_event_tick', '__home_app_quiesce_test_loop', '__home_app_full_mode',
   ];
   for (let i = 0; i < internalNames.length; i++) {
     try { delete globalThis[internalNames[i]]; } catch {}
+  }
+  if (typeof quiesceTestLoop === 'function' && typeof globalThis.__home_tool_run_bun_tests === 'function') {
+    globalThis.__home_tool_quiesce_test_loop = quiesceTestLoop;
   }
   if (typeof httpServeRaw === 'function' && typeof httpFinishRaw === 'function') {
     globalThis.__home_app_http_raw = { serve: httpServeRaw, finish: httpFinishRaw, stop: httpStop };
@@ -122,8 +126,28 @@
     return BufferCtor.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
   }
 
+  const APP_ERRNO_DESC = {
+    ENOENT: 'no such file or directory',
+    EACCES: 'permission denied',
+    EEXIST: 'file already exists',
+    EISDIR: 'illegal operation on a directory',
+    ENOTDIR: 'not a directory',
+    ENOTEMPTY: 'directory not empty',
+    EBADF: 'bad file descriptor',
+    EINVAL: 'invalid argument',
+    EMFILE: 'too many open files',
+    ENOSPC: 'no space left on device',
+    EPERM: 'operation not permitted',
+    EROFS: 'read-only file system',
+    EIO: 'i/o error',
+  };
+
   function makeErrnoError(code, syscall, targetPath, msg) {
-    const err = new Error(msg || `${code}: ${syscall}${targetPath ? ` '${targetPath}'` : ''}`);
+    const desc = APP_ERRNO_DESC[code];
+    const defaultMsg = desc
+      ? `${code}: ${desc}, ${syscall}${targetPath ? ` '${targetPath}'` : ''}`
+      : `${code}: ${syscall}${targetPath ? ` '${targetPath}'` : ''}`;
+    const err = new Error(msg || defaultMsg);
     err.code = code;
     err.syscall = syscall;
     if (targetPath !== undefined) err.path = targetPath;
@@ -905,6 +929,23 @@
       }
     }
     globalThis.Blob = HomeBlob;
+  } else if (globalThis.Blob.prototype && typeof globalThis.Blob.prototype.stream !== 'function') {
+    globalThis.Blob.prototype.stream = function stream() {
+      const self = this;
+      if (self._bytes instanceof Uint8Array) return makeByteStream(self._bytes);
+      return new globalThis.ReadableStream({
+        async start(controller) {
+          try {
+            const ab = await self.arrayBuffer();
+            const bytes = new Uint8Array(ab);
+            if (bytes.byteLength > 0) controller.enqueue(bytes);
+            controller.close();
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+      });
+    };
   }
 
   async function drainStreamToBytes(stream) {
@@ -948,7 +989,7 @@
           this._bodyBytes = input._bodyBytes;
           this._bodyStream = input._bodyStream || null;
         }
-        this.signal = (init && init.signal) || input.signal || null;
+        this.signal = (init && init.signal) || input.signal || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       } else {
         this.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
         this.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
@@ -968,7 +1009,7 @@
         } else {
           this._bodyBytes = null;
         }
-        this.signal = (init && init.signal) || null;
+        this.signal = (init && init.signal) || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       }
       this.bodyUsed = false;
     }
@@ -1147,7 +1188,9 @@
     let off = 0;
     while (off < size) {
       const n = fsReadInto(filePath, off, buf, off, size - off);
-      if (n <= 0) break;
+      if (typeof n === 'string') throw makeErrnoError(n, 'open', filePath);
+      if (n < 0) throw makeErrnoError('EIO', 'read', filePath);
+      if (n === 0) break;
       off += n;
     }
     return off === size ? buf : buf.subarray(0, off);
@@ -1156,6 +1199,7 @@
   function writeFileZeroCopy(filePath, data, append) {
     const bytes = toUint8(data);
     const n = fsWriteFrom(filePath, bytes, 0, bytes.byteLength, Boolean(append));
+    if (typeof n === 'string') throw makeErrnoError(n, 'open', filePath);
     if (n < 0) throw makeErrnoError('EIO', 'write', filePath);
     return n;
   }
@@ -1343,49 +1387,56 @@
       return progressed;
     }
 
-    const pipe = {
-      _drain: drain,
-      _hasPending() { return !closed && (queue.length > 0 || ending); },
-      write(chunk, enc, cb) {
-        if (typeof enc === 'function') { cb = enc; enc = undefined; }
-        if (closed || fd < 0) {
-          const err = makeErrnoError('EPIPE', 'write');
-          if (cb) { cb(err); return false; }
-          throw err;
-        }
-        const bytes = typeof chunk === 'string' ? BufferCtor.from(chunk, enc || 'utf8') : toUint8(chunk);
-        if (bytes.byteLength === 0) {
-          if (cb) cb(null);
-          return true;
-        }
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        queue.push({ bytes: copy, offset: 0, cb: typeof cb === 'function' ? cb : null });
-        drain();
-        return queue.length === 0;
-      },
-      flush() {
-        if (closed || fd < 0) return 0;
-        drain();
-        if (queue.length === 0) return 0;
-        return new Promise((resolve, reject) => flushWaiters.push({ resolve, reject }));
-      },
-      end(chunk, enc, cb) {
-        if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
-        else if (typeof enc === 'function') { cb = enc; enc = undefined; }
-        if (chunk !== undefined) {
-          try { this.write(chunk, enc); } catch {}
-        }
-        ending = true;
-        drain();
-        if (cb) cb();
-      },
-      destroy() {
-        ending = true;
-        finishClose();
-        failAll(makeErrnoError('EPIPE', 'write'));
-      },
-      on() { return this; },
+    const pipe = new EventEmitter();
+    pipe.writable = true;
+    pipe.destroyed = false;
+    pipe._drain = drain;
+    pipe._hasPending = function() { return !closed && (queue.length > 0 || ending); };
+    pipe.write = function(chunk, enc, cb) {
+      if (typeof enc === 'function') { cb = enc; enc = undefined; }
+      if (closed || fd < 0) {
+        const err = makeErrnoError('EPIPE', 'write');
+        if (cb) { cb(err); return false; }
+        if (pipe.listenerCount('error') > 0) { pipe.emit('error', err); return false; }
+        throw err;
+      }
+      const bytes = typeof chunk === 'string' ? BufferCtor.from(chunk, enc || 'utf8') : toUint8(chunk);
+      if (bytes.byteLength === 0) {
+        if (cb) cb(null);
+        return true;
+      }
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      queue.push({ bytes: copy, offset: 0, cb: typeof cb === 'function' ? cb : null });
+      drain();
+      return queue.length === 0;
+    };
+    pipe.flush = function() {
+      if (closed || fd < 0) return 0;
+      drain();
+      if (queue.length === 0) return 0;
+      return new Promise((resolve, reject) => flushWaiters.push({ resolve, reject }));
+    };
+    pipe.end = function(chunk, enc, cb) {
+      if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+      else if (typeof enc === 'function') { cb = enc; enc = undefined; }
+      if (chunk !== undefined) {
+        try { this.write(chunk, enc); } catch {}
+      }
+      ending = true;
+      drain();
+      pipe.writable = false;
+      pipe.emit('finish');
+      if (cb) cb();
+    };
+    pipe.destroy = function(err) {
+      ending = true;
+      pipe.writable = false;
+      pipe.destroyed = true;
+      finishClose();
+      failAll(err || makeErrnoError('EPIPE', 'write'));
+      if (err && pipe.listenerCount('error') > 0) pipe.emit('error', err);
+      pipe.emit('close');
     };
     return pipe;
   }
@@ -1642,6 +1693,7 @@
     let fetchHandler = options.fetch;
     let errorHandler = typeof options.error === 'function' ? options.error : null;
     const pendingReqs = new Map();
+    const reqIpMap = new WeakMap();
     const finishPending = (reqId) => {
       const rec = pendingReqs.get(reqId);
       if (!rec) return false;
@@ -1650,7 +1702,7 @@
       return true;
     };
 
-    const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes) {
+    const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes, remoteAddress, remotePort) {
       let parsedHeaders = [];
       try { parsedHeaders = JSON.parse(headersJson || '[]'); } catch {}
       const reqAbort = new globalThis.AbortController();
@@ -1666,6 +1718,13 @@
         body: bodyBytes || null,
         signal: reqAbort.signal,
       });
+      if (typeof remoteAddress === 'string' && remoteAddress.length > 0) {
+        reqIpMap.set(req, {
+          address: remoteAddress,
+          family: remoteAddress.includes(':') ? 'IPv6' : 'IPv4',
+          port: Number(remotePort) || 0,
+        });
+      }
 
       function sendResponse(resp) {
         if (!finishPending(reqId)) return;
@@ -1805,6 +1864,23 @@
         if (nextOpts && typeof nextOpts.fetch === 'function') fetchHandler = nextOpts.fetch;
         if (nextOpts && typeof nextOpts.error === 'function') errorHandler = nextOpts.error;
       },
+      requestIP(req) {
+        return req && typeof req === 'object' ? (reqIpMap.get(req) || null) : null;
+      },
+      fetch(reqOrUrl, init) {
+        const req = (reqOrUrl instanceof HomeRequest || (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request))
+          ? reqOrUrl
+          : new HomeRequest(reqOrUrl, init);
+        try {
+          return Promise.resolve(fetchHandler(req, server)).catch((err) => {
+            if (errorHandler) return Promise.resolve(errorHandler(err));
+            throw err;
+          });
+        } catch (err) {
+          if (errorHandler) return Promise.resolve(errorHandler(err));
+          return Promise.reject(err);
+        }
+      },
       ref() {},
       unref() {},
     };
@@ -1875,7 +1951,8 @@
               sock.on('connect', () => {
                 const pairs = f.reqHeaders ? headersToPairs(f.reqHeaders) : [];
                 const bodyBuf = f.reqBody ? BufferCtor.from(f.reqBody) : BufferCtor.alloc(0);
-                let head = `${f.method || 'GET'} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\nHost: ${tu.host}\r\nConnection: close\r\n`;
+                const hasHost = pairs.some(([k]) => String(k).toLowerCase() === 'host');
+                let head = `${f.method || 'GET'} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\n${hasHost ? '' : `Host: ${tu.host}\r\n`}Connection: close\r\n`;
                 if (bodyBuf.length > 0) head += `Content-Length: ${bodyBuf.length}\r\n`;
                 for (const [k, v] of pairs) head += `${k}: ${v}\r\n`;
                 head += '\r\n';
@@ -2510,7 +2587,7 @@
           const want = Math.min(hwm, limit - offset);
           const buf = BufferCtor.allocUnsafe(want);
           const n = fsReadInto(p, offset, buf, 0, want);
-          if (n < 0) { ee.emit('error', makeErrnoError('EIO', 'read', p)); ee.emit('close'); return; }
+          if (typeof n === 'string' || n < 0) { ee.emit('error', makeErrnoError(typeof n === 'string' ? n : 'EIO', 'read', p)); ee.emit('close'); return; }
           if (n === 0) { ee.emit('end'); ee.emit('close'); return; }
           offset += n;
           const chunk = n === want ? buf : buf.subarray(0, n);
@@ -2623,7 +2700,7 @@
         }
         const p = String(targetPath);
         const o = typeof opts === 'string' ? { encoding: opts } : (opts || {});
-        if (!o.flag || o.flag === 'w' || o.flag === 'a') {
+        if ((!o.flag || o.flag === 'w' || o.flag === 'a') && o.mode === undefined) {
           const bytes = typeof data === 'string' ? BufferCtor.from(data, o.encoding || 'utf8') : toUint8(data);
           writeFileZeroCopy(p, bytes, o.flag === 'a');
           return;
@@ -3044,7 +3121,13 @@
   if (typeof bunApi.CryptoHasher !== 'function' && cryptoMod && typeof cryptoMod.createHash === 'function') {
     bunApi.CryptoHasher = class CryptoHasher {
       constructor(alg) { this._h = cryptoMod.createHash(alg); }
-      update(data, enc) { this._h.update(data, enc); return this; }
+      update(data, enc) {
+        const input = (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer))
+          ? new Uint8Array(data)
+          : data;
+        this._h.update(input, enc);
+        return this;
+      }
       digest(enc) { return this._h.digest(enc); }
     };
   }
@@ -3077,9 +3160,33 @@
   }
 
   if (fullAppMode) {
+    function normalizeBunFilePath(target) {
+      if (typeof target === 'string') return target;
+      if (target && typeof target === 'object') {
+        if (typeof target.__homeFilePath === 'string') return target.__homeFilePath;
+        if ((typeof URL === 'function' && target instanceof URL) ||
+            (typeof target.href === 'string' && typeof target.protocol === 'string' && typeof target.pathname === 'string')) {
+          if (target.protocol !== 'file:') {
+            throw new TypeError('URL must be a non-empty "file:" path');
+          }
+          if (urlBuilt && typeof urlBuilt.fileURLToPath === 'function') {
+            return urlBuilt.fileURLToPath(target);
+          }
+          return decodeURIComponent(target.pathname);
+        }
+        if (ArrayBuffer.isView(target)) {
+          return decodeUtf8(new Uint8Array(target.buffer, target.byteOffset, target.byteLength));
+        }
+        if (target instanceof ArrayBuffer) {
+          return decodeUtf8(new Uint8Array(target));
+        }
+      }
+      return String(target);
+    }
+
     // Full app-runtime Bun.file(path): zero-copy, unlimited size, tagged for Bun.serve streaming
     bunApi.file = function bunFile(targetPath) {
-      const p = String(targetPath);
+      const p = normalizeBunFilePath(targetPath);
       const mime = mimeForPath(p);
       return {
         __homeFilePath: p,
@@ -3126,7 +3233,7 @@
       if (typeof dest === 'number') {
         return fdWriteFrom(dest, bytes, 0, bytes.byteLength);
       }
-      const p = typeof dest === 'string' ? dest : (dest && dest.__homeFilePath ? dest.__homeFilePath : String(dest));
+      const p = normalizeBunFilePath(dest);
       try {
         return writeFileZeroCopy(p, bytes, false);
       } catch (err) {
@@ -3397,7 +3504,9 @@
       ptr() { return 0; },
       suffix: process.platform === 'darwin' ? 'dylib' : 'so',
     };
-    builtins['bun:ffi'] = ffiStub;
+    if (!builtins['bun:ffi']) {
+      builtins['bun:ffi'] = ffiStub;
+    }
 
     if (builtins['node:http'] === undefined) {
       builtins['node:http'] = builtins.http = {

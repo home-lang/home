@@ -19,6 +19,26 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
     if (value.includes('\0')) invalid(`${label} cannot contain NUL`, 'ERR_INVALID_ARG_VALUE');
     return value;
   }
+  const SIGNALS = {
+    SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+    SIGFPE: 8, SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15,
+  };
+  function parseKillSignal(value) {
+    if (value === undefined) return 9;
+    if (typeof value === 'number') {
+      if (!Number.isInteger(value) || value < 1 || value > 64) {
+        invalid(`Unknown signal: ${value}`, 'ERR_UNKNOWN_SIGNAL');
+      }
+      return value;
+    }
+    if (typeof value === 'string') {
+      const upper = value.toUpperCase();
+      const name = upper.startsWith('SIG') ? upper : `SIG${upper}`;
+      if (Object.prototype.hasOwnProperty.call(SIGNALS, name)) return SIGNALS[name];
+      invalid(`Unknown signal: ${value}`, 'ERR_UNKNOWN_SIGNAL');
+    }
+    invalid('The "options.killSignal" property must be a string or number');
+  }
   function bytes(...args) { return apply(from, Buffer, args); }
   function capture(file, args, options, displayCommand) {
     if (args === undefined || args === null) args = [];
@@ -34,8 +54,9 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
     if (options.stdio === 'inherit') return inherited(file, args, options);
     if (options.stdio !== undefined && options.stdio !== null && options.stdio !== 'pipe') unsupported('Home captured execFileSync requires pipe stdio');
     for (const key of Object.keys(options)) {
-      if (!['stdio', 'cwd', 'env', 'input', 'maxBuffer', 'encoding', 'windowsHide', 'timeout'].includes(key)) unsupported(`Unsupported Home captured execFileSync option: ${key}`);
+      if (!['stdio', 'cwd', 'env', 'input', 'maxBuffer', 'encoding', 'windowsHide', 'timeout', 'killSignal'].includes(key)) unsupported(`Unsupported Home captured execFileSync option: ${key}`);
     }
+    const killSignal = parseKillSignal(options.killSignal);
     let timeoutMs = 0;
     if (options.timeout !== undefined) {
       if (typeof options.timeout !== 'number' || !Number.isFinite(options.timeout) || options.timeout < 0) {
@@ -69,7 +90,7 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
       if (!key || key.includes('=')) invalid('Invalid environment key', 'ERR_INVALID_ARG_VALUE');
       if (env[key] !== undefined) { keys.push(key); values.push(string(String(env[key]), 'Environment value')); }
     }
-    const result = native(encode({ op: 'exec_file', argv: [file, ...args], cwd, keys, values, max_buffer: maximum, mirror_stderr: options.stdio == null, timeout_ms: timeoutMs }), input);
+    const result = native(encode({ op: 'exec_file', argv: [file, ...args], cwd, keys, values, max_buffer: maximum, mirror_stderr: options.stdio == null, timeout_ms: timeoutMs, kill_signal: killSignal }), input);
     if (!result) throw new Error('Native captured subprocess operation failed');
     const stdout = result.stdoutBytes && ArrayBuffer.isView(result.stdoutBytes) ? bytes(result.stdoutBytes) : null;
     const stderr = result.stderrBytes && ArrayBuffer.isView(result.stderrBytes) ? bytes(result.stderrBytes) : null;
@@ -132,8 +153,9 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
     if (args.length > 4095) unsupported('Too many subprocess arguments');
     args = args.map(value => string(value, 'Argument'));
     for (const key of Object.keys(options)) {
-      if (!['stdio', 'cwd', 'env', 'input', 'maxBuffer', 'encoding', 'windowsHide', 'timeout', 'shell'].includes(key)) unsupported(`Unsupported Home spawnSync option: ${key}`);
+      if (!['stdio', 'cwd', 'env', 'input', 'maxBuffer', 'encoding', 'windowsHide', 'timeout', 'shell', 'killSignal'].includes(key)) unsupported(`Unsupported Home spawnSync option: ${key}`);
     }
+    const killSignal = parseKillSignal(options.killSignal);
     if (options.shell !== undefined && options.shell !== false) unsupported('Home spawnSync currently requires literal argv without a shell');
     let timeoutMs = 0;
     if (options.timeout !== undefined) {
@@ -175,7 +197,7 @@ globalThis.__home_tool_exec_factory = function(native, Buffer, inherited) {
       if (env[key] !== undefined) { keys.push(key); values.push(string(String(env[key]), 'Environment value')); }
     }
     const cwd = options.cwd == null ? null : string(options.cwd, 'cwd');
-    const captured = native(encode({op: 'spawn_sync', argv: [file, ...args], cwd, keys, values, stdio, max_buffer: maximum, timeout_ms: timeoutMs}), input);
+    const captured = native(encode({op: 'spawn_sync', argv: [file, ...args], cwd, keys, values, stdio, max_buffer: maximum, timeout_ms: timeoutMs, kill_signal: killSignal}), input);
     if (!captured) throw new Error('Native synchronous subprocess operation failed');
     const decode = value => {
       if (!value || !ArrayBuffer.isView(value)) return null;

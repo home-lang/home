@@ -631,7 +631,8 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
                     if (pair != .array or pair.array.items.len < 2) continue;
                     const k = if (pair.array.items[0] == .string) pair.array.items[0].string else continue;
                     const v = if (pair.array.items[1] == .string) pair.array.items[1].string else continue;
-                    if (std.ascii.eqlIgnoreCase(k, "host") or std.ascii.eqlIgnoreCase(k, "content-length") or std.ascii.eqlIgnoreCase(k, "connection")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "content-length") or std.ascii.eqlIgnoreCase(k, "connection")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "host")) { std_headers.host = .{ .override = v }; continue; }
                     if (std.ascii.eqlIgnoreCase(k, "user-agent")) { std_headers.user_agent = .{ .override = v }; continue; }
                     if (std.ascii.eqlIgnoreCase(k, "accept-encoding")) { std_headers.accept_encoding = .{ .override = v }; continue; }
                     if (std.ascii.eqlIgnoreCase(k, "content-type")) { std_headers.content_type = .{ .override = v }; continue; }
