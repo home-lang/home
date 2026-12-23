@@ -686,7 +686,56 @@ fn runSource(
     return runSourceImpl(allocator, source, source_url, argv, print_result, module_completion, conditions, test_mode, false);
 }
 
+const ToolZigString = extern struct {
+    ptr: [*]const u8,
+    len: usize,
+};
+
+extern fn JSGlobalObject__setTimeZone(
+    global: *tool_runtime.opaques.JSContextRef,
+    time_zone: *const ToolZigString,
+) callconv(.c) bool;
+
+fn isJsIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '$';
+}
+
+fn hasEvalModuleSyntax(input: []const u8) bool {
+    var i: usize = 0;
+    while (i < input.len) : (i += 1) {
+        const prev_is_ident = i > 0 and isJsIdentChar(input[i - 1]);
+        if (prev_is_ident) continue;
+        if (std.mem.startsWith(u8, input[i..], "import")) {
+            const after = i + "import".len;
+            if (after < input.len) {
+                const next = input[after];
+                if (std.ascii.isWhitespace(next) or next == '{' or next == '*' or next == '\'' or next == '"' or next == '(') {
+                    return true;
+                }
+            }
+        } else if (std.mem.startsWith(u8, input[i..], "export")) {
+            const after = i + "export".len;
+            if (after < input.len) {
+                const next = input[after];
+                if (std.ascii.isWhitespace(next) or next == '{' or next == '*') {
+                    return true;
+                }
+            }
+        } else if (std.mem.startsWith(u8, input[i..], "await")) {
+            const after = i + "await".len;
+            if (after < input.len) {
+                const next = input[after];
+                if (std.ascii.isWhitespace(next) or next == '(' or next == '\'' or next == '"' or next == '`' or next == '{' or next == '[' or next == '+' or next == '-' or next == '!' or next == '~') {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 var g_tsconfig_override: ?[]const u8 = null;
+var g_test_default_utc: bool = false;
 
 fn runSourceImpl(
     allocator: std.mem.Allocator,
@@ -704,6 +753,12 @@ fn runSourceImpl(
 
     const ctx = engine.currentContext();
     configureScriptCache(ctx);
+    if (comptime build_options.use_zig_js) {
+        if (g_test_default_utc) {
+            const utc_tz: ToolZigString = .{ .ptr = "UTC", .len = 3 };
+            _ = JSGlobalObject__setTimeZone(ctx, &utc_tz);
+        }
+    }
     const global = engine.currentGlobalObject();
     var timers = try tool_runtime.timers.Loop.init(allocator, ctx);
     defer timers.deinit();
@@ -893,12 +948,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         const flag = iterator.next();
         if (is_explicit_eval and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
         const should_print = print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print"));
-        const uses_module_eval = !is_explicit_eval and !should_print and
-            (std.mem.indexOf(u8, input, "import") != null or
-            std.mem.indexOf(u8, input, "export") != null or
-            std.mem.indexOf(u8, input, "await ") != null or
-            std.mem.indexOf(u8, input, "await(") != null or
-            std.mem.indexOf(u8, input, "await\n") != null);
+        const uses_module_eval = !should_print and hasEvalModuleSyntax(input);
         if (uses_module_eval) {
             const cwd = try std.process.currentPathAlloc(g_io, allocator);
             defer allocator.free(cwd);
@@ -911,7 +961,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             const driver = try std.fmt.allocPrint(allocator, "Home.evalModule({s}, {s});\n", .{ src_json, path_json });
             defer allocator.free(driver);
             const argv = [_][]const u8{ "home", "eval" };
-            const code = try runSource(allocator, driver, "home:tool-eval", &argv, false, true, conditions.items, true);
+            const code = try runSource(allocator, driver, "home:tool-eval", &argv, false, true, conditions.items, !is_explicit_eval);
             if (code != 0) std.process.exit(code);
             return;
         }
@@ -1676,6 +1726,10 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             \\})();
         ;
         try opts_buf.appendSlice(allocator, test_driver_body);
+
+        const tz_env = std.c.getenv("TZ");
+        g_test_default_utc = tz_env == null or std.mem.span(tz_env.?).len == 0;
+        defer g_test_default_utc = false;
 
         var any_failed = false;
         for (discovered.items) |entry_path| {

@@ -770,10 +770,34 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     };
     for (const [k, fn] of Object.entries(customMatchers)) {
       m[k] = (...args) => {
-        const res = fn.call({ isNot: negated, equals: isDeepStrictEqual, utils: {} }, actual, ...args);
-        if (res && typeof res === 'object') {
-          check(Boolean(res.pass), typeof res.message === 'function' ? res.message() : `Custom matcher ${k} failed`);
+        const applyResult = (resolved) => {
+          if (resolved && typeof resolved === 'object') {
+            const ok = Boolean(resolved.pass);
+            if (negated ? ok : !ok) {
+              const msg = typeof resolved.message === 'function'
+                ? resolved.message()
+                : (negated ? `Expected NOT: Custom matcher ${k} failed` : `Custom matcher ${k} failed`);
+              const err = new Error(msg);
+              err.name = 'ExpectError';
+              throw err;
+            }
+          }
+        };
+        const matcherContext = {
+          isNot: negated,
+          equals: isDeepStrictEqual,
+          promise: '',
+          utils: {
+            matcherHint: (name) => name,
+            printExpected: fmt,
+            printReceived: fmt,
+          },
+        };
+        const res = fn.call(matcherContext, actual, ...args);
+        if (res && (typeof res === 'object' || typeof res === 'function') && typeof res.then === 'function') {
+          return Promise.resolve(res).then(applyResult);
         }
+        applyResult(res);
       };
     }
     return m;
