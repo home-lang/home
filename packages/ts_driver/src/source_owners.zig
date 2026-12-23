@@ -174,74 +174,111 @@ pub const Registry = struct {
     /// single publication. String interning is caller-owned and may retain
     /// unused strings/capacity on failure; no type or declaration refers to
     /// them until success. Registered owners themselves are not unregistered.
+    pub const Selection = checker.checked_transfer.Selection;
+
     pub fn importOwner(
         self: *Registry,
         target: *checker.Interner,
         target_strings: *strings.Interner,
         owner: OwnerId,
     ) Error!Imported {
-        return self.importOwnerRoots(target, target_strings, owner, null);
+        return self.importOwnerRoots(target, target_strings, owner, null, null);
     }
 
     pub fn importOwnerReachable(self: *Registry, target: *checker.Interner, target_strings: *strings.Interner, owner: OwnerId, roots: checker.checked_transfer.Roots) Error!Imported {
-        return self.importOwnerRoots(target, target_strings, owner, roots);
+        return self.importOwnerRoots(target, target_strings, owner, roots, null);
     }
 
-    fn importOwnerRoots(self: *Registry, target: *checker.Interner, target_strings: *strings.Interner, owner: OwnerId, roots: ?checker.checked_transfer.Roots) Error!Imported {
+    pub fn importOwnerSelection(self: *Registry, target: *checker.Interner, target_strings: *strings.Interner, owner: OwnerId, preselected: *const checker.checked_transfer.Selection) Error!Imported {
+        return self.importOwnerRoots(target, target_strings, owner, null, preselected);
+    }
+
+    inline fn typeOriginFromSlice(source_origins: []const TypeOrigin, owner: OwnerId, id: checker.TypeId) TypeOrigin {
+        if (id < source_origins.len and source_origins[id].owner != .none) return source_origins[id];
+        return .{ .owner = owner, .id = id };
+    }
+
+    fn importOwnerRoots(self: *Registry, target: *checker.Interner, target_strings: *strings.Interner, owner: OwnerId, roots: ?checker.checked_transfer.Roots, preselected: ?*const checker.checked_transfer.Selection) Error!Imported {
         const view = try self.source(owner);
         if (view.types == target) return error.InvalidTypeGraph;
         const source_count = view.types.pool.typeCount();
         const target_count = target.pool.typeCount();
         if (source_count > std.math.maxInt(u32) - target_count) return error.TypeIdOverflow;
-        var selection: ?checker.checked_transfer.Selection = if (roots) |requested|
-            try checker.checked_transfer.Selection.init(self.allocator, view.types, view.checked, requested)
+        var owned_selection: ?checker.checked_transfer.Selection = if (preselected == null and roots != null)
+            try checker.checked_transfer.Selection.init(self.allocator, view.types, view.checked, roots.?)
         else
             null;
-        defer if (selection) |*selected| selected.deinit();
+        defer if (owned_selection) |*selected| selected.deinit();
+        const selection: ?*const checker.checked_transfer.Selection = preselected orelse if (owned_selection) |*s| s else null;
+        const source_origins: []const TypeOrigin = if (self.target_types.getPtr(view.types)) |s| s.origins.items else &.{};
         // Verify transitive owners even when their payloads can be reused. A
         // cached destination ID does not make a tombstoned source revision live.
-        for (checker.Primitive.first_dynamic..source_count) |index| {
-            if (selection) |*selected| if (!selected.payloads.selected[index]) continue;
-            const origin = self.typeOrigin(view.types, owner, @intCast(index));
-            _ = self.source(origin.owner) catch return error.UnmappedName;
+        if (selection) |selected| {
+            for (selected.payloads.ids.items) |id| {
+                const origin = typeOriginFromSlice(source_origins, owner, id);
+                _ = self.source(origin.owner) catch return error.UnmappedName;
+            }
+        } else {
+            for (checker.Primitive.first_dynamic..source_count) |index| {
+                const origin = typeOriginFromSlice(source_origins, owner, @intCast(index));
+                _ = self.source(origin.owner) catch return error.UnmappedName;
+            }
         }
         const slot = try self.target_types.getOrPut(self.allocator, target);
         if (!slot.found_existing) slot.value_ptr.* = .{};
+        // Re-fetch source_origins in case target_types rehashed above.
+        const stable_source_origins: []const TypeOrigin = if (self.target_types.getPtr(view.types)) |s| s.origins.items else &.{};
         // Imported diamonds may already have every source identity. Reserve
         // only for new origins: reserving the complete source again can grow
         // both tables even when the payload transaction adds no types.
         var new_origins: u32 = 0;
         var extra_target_types: u32 = 0;
-        for (checker.Primitive.first_dynamic..source_count) |index| {
-            if (selection) |*selected| if (!selected.payloads.selected[index]) continue;
-            const id: checker.TypeId = @intCast(index);
-            const origin = self.typeOrigin(view.types, owner, id);
-            if (!slot.value_ptr.canonical.contains(origin)) {
-                new_origins += 1;
-                // Materializing an aliased union interns both the underlying
-                // union and its distinct alias wrapper in target.pool.
-                if (view.types.union_alias_info.contains(id)) extra_target_types += 1;
+        if (selection) |selected| {
+            for (selected.payloads.ids.items) |id| {
+                const origin = typeOriginFromSlice(stable_source_origins, owner, id);
+                if (!slot.value_ptr.canonical.contains(origin)) {
+                    new_origins += 1;
+                    if (view.types.union_alias_info.contains(id)) extra_target_types += 1;
+                }
+            }
+        } else {
+            for (checker.Primitive.first_dynamic..source_count) |index| {
+                const id: checker.TypeId = @intCast(index);
+                const origin = typeOriginFromSlice(stable_source_origins, owner, id);
+                if (!slot.value_ptr.canonical.contains(origin)) {
+                    new_origins += 1;
+                    // Materializing an aliased union interns both the underlying
+                    // union and its distinct alias wrapper in target.pool.
+                    if (view.types.union_alias_info.contains(id)) extra_target_types += 1;
+                }
             }
         }
         try slot.value_ptr.canonical.ensureUnusedCapacity(self.allocator, new_origins);
         try slot.value_ptr.origins.ensureTotalCapacity(self.allocator, target_count + new_origins + extra_target_types);
         const first = self.nodes.items.len;
         errdefer self.cancelDeclarations(first);
-        var context = Context{ .registry = self, .owner = owner, .from = view.strings, .to = target_strings, .source_types = view.types, .target_types = target };
+        var context = Context{
+            .registry = self,
+            .owner = owner,
+            .from = view.strings,
+            .to = target_strings,
+            .source_origins = stable_source_origins,
+            .target_state = slot.value_ptr,
+        };
         const callbacks: checker.type_transfer.Names = .{
             .context = &context,
             .string = Context.string,
             .declaration = Context.node,
             .reuse_type = Context.reuseType,
         };
-        const imported = if (selection) |*selected|
+        const imported = if (selection) |selected|
             try checker.checked_transfer.appendSelection(target, view.types, view.checked, callbacks, selected)
         else
             try checker.checked_transfer.append(target, view.types, view.checked, callbacks);
         // Capacity was reserved before the payload transaction. Still guard
         // against any intermediate helper types interned during transfer so
         // origins.items.len can never exceed origins.capacity.
-        const state = self.target_types.getPtr(target).?;
+        const state = slot.value_ptr;
         const final_count = target.pool.typeCount();
         if (final_count > state.origins.capacity) {
             try state.origins.ensureTotalCapacity(self.allocator, final_count);
@@ -251,13 +288,23 @@ pub const Registry = struct {
             state.origins.items.len = final_count;
             @memset(state.origins.items[previous..], TypeOrigin{});
         }
-        for (checker.Primitive.first_dynamic..source_count) |index| {
-            const id: checker.TypeId = @intCast(index);
-            const mapped = imported.ids.ids[id];
-            if (mapped == checker.Primitive.none) continue;
-            const origin = self.typeOrigin(view.types, owner, id);
-            if (state.origins.items[mapped].owner == .none) state.origins.items[mapped] = origin;
-            state.canonical.putAssumeCapacity(origin, mapped);
+        if (selection) |selected| {
+            for (selected.payloads.ids.items) |id| {
+                const mapped = imported.ids.ids[id];
+                if (mapped == checker.Primitive.none) continue;
+                const origin = typeOriginFromSlice(stable_source_origins, owner, id);
+                if (state.origins.items[mapped].owner == .none) state.origins.items[mapped] = origin;
+                state.canonical.putAssumeCapacity(origin, mapped);
+            }
+        } else {
+            for (checker.Primitive.first_dynamic..source_count) |index| {
+                const id: checker.TypeId = @intCast(index);
+                const mapped = imported.ids.ids[id];
+                if (mapped == checker.Primitive.none) continue;
+                const origin = typeOriginFromSlice(stable_source_origins, owner, id);
+                if (state.origins.items[mapped].owner == .none) state.origins.items[mapped] = origin;
+                state.canonical.putAssumeCapacity(origin, mapped);
+            }
         }
         return .{ .owner = owner, .types = imported };
     }
@@ -268,18 +315,19 @@ const Context = struct {
     owner: OwnerId,
     from: *const strings.Interner,
     to: *strings.Interner,
-    source_types: ?*const checker.Interner = null,
-    target_types: ?*const checker.Interner = null,
+    source_origins: []const TypeOrigin = &.{},
+    target_state: ?*TargetTypes = null,
 
     fn reuseType(context: *anyopaque, id: checker.TypeId) checker.type_transfer.Error!?checker.TypeId {
         const self: *Context = @ptrCast(@alignCast(context));
-        const origin = self.registry.typeOrigin(self.source_types.?, self.owner, id);
-        const state = self.registry.target_types.get(self.target_types.?) orelse return null;
+        const origin = Registry.typeOriginFromSlice(self.source_origins, self.owner, id);
+        const state = self.target_state orelse return null;
         return state.canonical.get(origin);
     }
 
     fn string(context: *anyopaque, id: hir.StringId) checker.type_transfer.Error!hir.StringId {
         const self: *Context = @ptrCast(@alignCast(context));
+        if (self.from.sharesStorageWith(self.to)) return id;
         const value = self.from.getOptional(id) orelse return error.UnmappedName;
         return self.to.intern(value) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,

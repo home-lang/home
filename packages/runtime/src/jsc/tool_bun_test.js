@@ -138,22 +138,62 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     return { [ASYM]: true, match: check, asymmetricMatch: check, label };
   }
 
-  function matchEqual(actual, expected, strict) {
+  function isSpecialObject(v) {
+    return v instanceof Date || v instanceof RegExp || v instanceof Map || v instanceof Set ||
+      v instanceof Error || v instanceof ArrayBuffer || ArrayBuffer.isView(v) ||
+      (typeof URL === 'function' && v instanceof URL);
+  }
+
+  function matchEqual(actual, expected, strict, seen) {
     if (expected && typeof expected === 'object' && expected[ASYM]) {
       return expected.match(actual);
     }
     if (strict ? isDeepStrictEqual(actual, expected) : isDeepEqual(actual, expected)) return true;
     if (actual && expected && typeof actual === 'object' && typeof expected === 'object') {
+      if (!seen) seen = new WeakMap();
+      let mapped = seen.get(actual);
+      if (mapped && mapped.has(expected)) return true;
+      if (!mapped) {
+        mapped = new WeakSet();
+        seen.set(actual, mapped);
+      }
+      mapped.add(expected);
       if (Array.isArray(actual) && Array.isArray(expected)) {
         if (actual.length !== expected.length) return false;
-        return expected.every((item, i) => matchEqual(actual[i], item, strict));
+        for (let i = 0; i < expected.length; i++) {
+          if (strict && ((i in actual) !== (i in expected))) return false;
+          if (!matchEqual(actual[i], expected[i], strict, seen)) return false;
+        }
+        return true;
       }
       if (!Array.isArray(actual) && !Array.isArray(expected) &&
-          Object.getPrototypeOf(actual) === Object.prototype &&
-          Object.getPrototypeOf(expected) === Object.prototype) {
-        const ak = Object.keys(actual), ek = Object.keys(expected);
-        if (ak.length !== ek.length) return false;
-        return ek.every(k => Object.prototype.hasOwnProperty.call(actual, k) && matchEqual(actual[k], expected[k], strict));
+          !isSpecialObject(actual) && !isSpecialObject(expected)) {
+        if (strict) {
+          if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) return false;
+          const ak = Object.keys(actual), ek = Object.keys(expected);
+          if (ak.length !== ek.length) return false;
+          return ek.every(k => Object.prototype.hasOwnProperty.call(actual, k) && matchEqual(actual[k], expected[k], true, seen));
+        }
+        const ak = Object.keys(actual);
+        const ek = Object.keys(expected);
+        const allKeys = new Set([...ak, ...ek]);
+        for (const k of allKeys) {
+          const inA = Object.prototype.hasOwnProperty.call(actual, k);
+          const inE = Object.prototype.hasOwnProperty.call(expected, k);
+          if (inA && inE) {
+            if (!matchEqual(actual[k], expected[k], false, seen)) return false;
+          } else if (inA) {
+            if (actual[k] !== undefined) return false;
+          } else {
+            const ev = expected[k];
+            if (ev && typeof ev === 'object' && ev[ASYM]) {
+              if (!ev.match(undefined)) return false;
+            } else if (ev !== undefined) {
+              return false;
+            }
+          }
+        }
+        return true;
       }
     }
     return false;
@@ -720,6 +760,30 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
       }
     }
   }
+  function resolveMockCallerPath() {
+    const stack = String((new Error()).stack || '');
+    const lines = stack.split('\n');
+    for (let i = 1; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.includes('home:tool-') || ln.includes('mockModule')) continue;
+      const fileUrlMatch = ln.match(/file:\/\/(\/[^\s:?#)]+)/);
+      if (fileUrlMatch && fileUrlMatch[1]) {
+        try { return decodeURIComponent(fileUrlMatch[1]); } catch { return fileUrlMatch[1]; }
+      }
+      const absPathMatch = ln.match(/\(?(\/[^\s:)]+):\d+:\d+\)?/);
+      if (absPathMatch && absPathMatch[1] && !absPathMatch[1].startsWith('/<')) {
+        return absPathMatch[1];
+      }
+    }
+    return (typeof process !== 'undefined' && process && Array.isArray(process.argv) && process.argv[1]) || '';
+  }
+
+  wrappedMock.module = function mockModule(specifier, factory) {
+    if (typeof Home === 'undefined' || typeof Home.mockModule !== 'function') {
+      throw new Error('Home.mockModule is unavailable in this runtime');
+    }
+    return Home.mockModule(specifier, resolveMockCallerPath(), factory);
+  };
   wrappedMock.restore = function restore() {
     for (const m of createdMocks) {
       if (m && typeof m.mockRestore === 'function') m.mockRestore();

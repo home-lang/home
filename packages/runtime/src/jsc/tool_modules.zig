@@ -67,9 +67,10 @@ extern fn home_tsc_transpile_bundle_module(
     is_tsx: u8,
     out: *TranspileBundleModuleOut,
 ) callconv(.c) c_int;
-extern fn home_tsc_transpile_esm_source(
+extern fn home_tsc_transpile_esm_source_ex(
     src_ptr: [*]const u8,
     src_len: usize,
+    is_tsx: u8,
     out_ptr: *?[*]u8,
     out_len: *usize,
 ) callconv(.c) c_int;
@@ -505,14 +506,15 @@ fn transformTypeScriptNative(
     _: extern_fns.ExceptionRef,
 ) callconv(.c) ?*JSValue {
     const c = ctx orelse return null;
-    if (count != 1 or !extern_fns.JSValueIsString(c, args[0])) return extern_fns.JSValueMakeNull(c);
+    if (count < 1 or count > 2 or !extern_fns.JSValueIsString(c, args[0])) return extern_fns.JSValueMakeNull(c);
     const allocator = std.heap.smp_allocator;
     const source = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(source);
+    const is_tsx: u8 = if (count == 2 and args[1] != null and extern_fns.JSValueToBoolean(c, args[1])) 1 else 0;
     const result = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     var out_ptr: ?[*]u8 = null;
     var out_len: usize = 0;
-    const rc = home_tsc_transpile_esm_source(source.ptr, source.len, &out_ptr, &out_len);
+    const rc = home_tsc_transpile_esm_source_ex(source.ptr, source.len, is_tsx, &out_ptr, &out_len);
     defer home_tsc_free_bytes(out_ptr, out_len);
     const out_slice: []const u8 = if (out_ptr) |p| p[0..out_len] else "";
     if (rc == 1) {

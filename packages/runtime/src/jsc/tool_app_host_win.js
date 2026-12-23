@@ -3041,7 +3041,7 @@
     'node:worker_threads': workerThreadsMod, worker_threads: workerThreadsMod,
     'node:module': moduleMod, module: moduleMod,
     'bun:sqlite': sqliteMod,
-    'bun:ffi': ffiMod,
+    'bun:ffi': (globalThis.__home_tool_builtins && globalThis.__home_tool_builtins['bun:ffi']) || ffiMod,
     'bun:test': {},
     bun: { ...BunObj, default: BunObj },
   });

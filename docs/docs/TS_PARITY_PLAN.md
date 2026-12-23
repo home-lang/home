@@ -3996,7 +3996,7 @@ The Home repo at `<repo>/packages/` already ships **substantial runtime-adjacent
 | `packages/threading/`, `packages/queue/`, `packages/scheduler/` | §12.3, §12.7.t worker_threads | `EXISTING_PACKAGES_AUDIT.md#threading` |
 | `packages/http/`, `packages/http-client/`, `packages/http2/` | §12.5.a fetch, §12.6.a Home.serve, §12.7.j node:http | `EXISTING_PACKAGES_AUDIT.md#http` |
 | `packages/websocket/` | §12.5.e WebSocket, §12.6.a Home.serve upgrade path | `EXISTING_PACKAGES_AUDIT.md#websocket` |
-| `packages/fs/`, `packages/file/`, `packages/syscall/` | §12.6.b Home.file, §12.7.a node:fs | `EXISTING_PACKAGES_AUDIT.md#fs` |
+| `packages/fs/`, `packages/file/`, `packages/syscall/` (now in home-os) | §12.6.b Home.file, §12.7.a node:fs | `EXISTING_PACKAGES_AUDIT.md#fs` |
 | `packages/net/`, `packages/network/`, `packages/ipv6/` | §12.7.k node:net, §12.7.y node:dgram | `EXISTING_PACKAGES_AUDIT.md#net` |
 | `packages/database/`, `packages/storage/`, `packages/redis/` | §12.6.d Home.sql | `EXISTING_PACKAGES_AUDIT.md#database` |
 | `packages/ffi/` | §12.6.e Home.dlopen / Home.FFI | `EXISTING_PACKAGES_AUDIT.md#ffi` |

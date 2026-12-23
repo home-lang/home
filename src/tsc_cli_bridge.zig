@@ -214,7 +214,7 @@ export fn home_tsc_transpile_module(
     out.* = .{};
     const source = src_ptr[0..src_len];
     const path = path_ptr[0..path_len];
-    const is_tsx = std.mem.endsWith(u8, path, ".tsx");
+    const is_tsx = std.mem.endsWith(u8, path, ".tsx") or std.mem.endsWith(u8, path, ".jsx");
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
@@ -340,11 +340,25 @@ export fn home_tsc_transpile_esm_source(
     out_ptr: *?[*]u8,
     out_len: *usize,
 ) callconv(.c) c_int {
+    return home_tsc_transpile_esm_source_ex(src_ptr, src_len, 0, out_ptr, out_len);
+}
+
+/// Returns: 0 = ok (source in out), 1 = syntax error (message in out), 2 = error (error name in out).
+export fn home_tsc_transpile_esm_source_ex(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    is_tsx: u8,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int {
     out_ptr.* = null;
     out_len.* = 0;
+    const tsx = is_tsx != 0;
     const options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .is_tsx = tsx,
+        .jsx_option_present = tsx,
         .bind_only = true,
         .no_resolve = true,
         .no_lib = true,

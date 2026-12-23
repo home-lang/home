@@ -40,7 +40,9 @@ Home separates larger subsystems into their own packages. Examples include:
 - `packages/net/` for networking implementation.
 - `packages/database/` for database work.
 - `packages/threading/` for threading and synchronization.
-- `packages/kernel/` and `packages/drivers/` for freestanding targets.
+- `packages/drivers/` for freestanding targets; the kernel and OS support
+  packages (kernel, bootloader, iommu, tpm, usb, ...) live in
+  [home-lang/home-os](https://github.com/home-lang/home-os).
 
 Package names and source files are useful when contributing to Home, but they
 are not a substitute for an end-to-end language test.

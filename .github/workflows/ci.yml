@@ -268,48 +268,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # =========================================================================
-  # Kernel Tests
-  # =========================================================================
-  test-kernel:
-    name: Kernel Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: '0.17.0-dev.2163+89ff10d56'
-
-      - name: Run kernel memory tests
-        run: |
-          zig build-exe --name test_memory --dep testing --dep memory \
-            -Mroot=packages/kernel/tests/test_memory.zig \
-            -Mtesting=packages/testing/src/modern_test.zig \
-            -Mmemory=packages/kernel/src/memory.zig
-          ./test_memory
-
-      - name: Run kernel paging tests
-        run: |
-          zig build-exe --name test_paging --dep testing \
-            -Mroot=packages/kernel/tests/test_paging.zig \
-            -Mtesting=packages/testing/src/modern_test.zig
-          ./test_paging
-
-      - name: Run scheduler tests
-        run: |
-          zig build-exe --name test_scheduler --dep testing \
-            -Mroot=packages/kernel/tests/test_scheduler.zig \
-            -Mtesting=packages/testing/src/modern_test.zig
-          ./test_scheduler
-
-      - name: Run integration tests
-        run: |
-          zig build-exe --name test_integration --dep testing \
-            -Mroot=packages/kernel/tests/test_integration.zig \
-            -Mtesting=packages/testing/src/modern_test.zig
-          ./test_integration
+  # Kernel and OS support packages (kernel, bootloader, iommu, syslog,
+  # coredump, dtb, usb, modsign, tpm, syscall) live in home-lang/home-os
+  # since #6; their tests run in that repository's CI.
 
   # =========================================================================
   # Fuzzing (issue #10)

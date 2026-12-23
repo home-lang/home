@@ -155,18 +155,33 @@ pub const RwLock = struct {
     }
 };
 
+const MAX_CHUNKS: usize = 21;
+const FIRST_CHUNK_CAP: u32 = 64;
+
+inline fn chunkCapacity(chunk_idx: usize) usize {
+    return @as(usize, FIRST_CHUNK_CAP) << @intCast(chunk_idx);
+}
+
+inline fn chunkPos(local: u32) struct { chunk: usize, offset: usize } {
+    const x: u32 = local + FIRST_CHUNK_CAP;
+    const k: u5 = @intCast(25 - @clz(x));
+    const offset: usize = @intCast(x - (FIRST_CHUNK_CAP << k));
+    return .{ .chunk = @as(usize, k), .offset = offset };
+}
+
 const Shard = struct {
     mu: RwLock align(64),
     /// Bytes-of-string → local-index. Keys are slices into our per-shard
     /// arena (i.e., owned), so equality is content equality even after
     /// hash collision.
     table: std.StringHashMapUnmanaged(u32),
-    /// Local-index → bytes-of-string. Same lifetime as the keys above.
-    strings: std.ArrayListUnmanaged([]const u8),
-    /// Direct-mapped hint for recently resolved hashes. The packed value
-    /// stores a 32-bit hash fingerprint and local-index-plus-one. Every hit
-    /// is verified against the owned bytes under `mu`, so collisions only
-    /// fall through to the canonical table and cannot affect identity.
+    /// Lock-free geometric chunked storage for local-index → bytes-of-string.
+    /// Chunks never reallocate or move, so `get()` / `getOptional()` are
+    /// completely lock-free even under concurrent writers.
+    chunks: [MAX_CHUNKS]std.atomic.Value(?[*][]const u8),
+    len: std.atomic.Value(u32),
+    /// Direct-mapped hint for recently resolved hashes. Updated only under
+    /// exclusive write lock so shared reads never bounce cache lines.
     hot_cache: [HOT_CACHE_LEN]std.atomic.Value(u64),
     /// Backing arena for the duped string bytes. Cleared en masse at
     /// interner teardown.
@@ -176,37 +191,49 @@ const Shard = struct {
         var shard: Shard = .{
             .mu = RwLock.init(),
             .table = .empty,
-            .strings = .empty,
+            .chunks = undefined,
+            .len = std.atomic.Value(u32).init(0),
             .hot_cache = undefined,
             .bytes_arena = std.heap.ArenaAllocator.init(child),
         };
+        for (&shard.chunks) |*c| c.* = std.atomic.Value(?[*][]const u8).init(null);
         for (&shard.hot_cache) |*entry| entry.* = std.atomic.Value(u64).init(0);
         return shard;
     }
 
     fn deinit(self: *Shard, parent: std.mem.Allocator) void {
         self.table.deinit(parent);
-        self.strings.deinit(parent);
+        for (&self.chunks, 0..) |*c, idx| {
+            if (c.load(.monotonic)) |ptr| {
+                parent.free(ptr[0..chunkCapacity(idx)]);
+            }
+        }
         self.bytes_arena.deinit();
+    }
+
+    inline fn sliceAt(self: *const Shard, local: u32) []const u8 {
+        const pos = chunkPos(local);
+        const ptr = self.chunks[pos.chunk].load(.acquire).?;
+        return ptr[pos.offset];
     }
 
     fn cachedLocal(self: *const Shard, hash: u64) ?u32 {
         const slot: usize = @intCast((hash >> SHARD_BITS) & HOT_CACHE_MASK);
-        const cache_word = self.hot_cache[slot].load(.monotonic);
+        const cache_word = self.hot_cache[slot].load(.acquire);
         const encoded_local: u32 = @truncate(cache_word);
         if (encoded_local == 0) return null;
         const fingerprint: u32 = @truncate(hash >> 32);
         if (@as(u32, @truncate(cache_word >> 32)) != fingerprint) return null;
-        const local = encoded_local - 1;
-        if (local >= self.strings.items.len) return null;
-        return local;
+        return encoded_local - 1;
     }
 
     fn remember(self: *Shard, hash: u64, local: u32) void {
         const slot: usize = @intCast((hash >> SHARD_BITS) & HOT_CACHE_MASK);
         const fingerprint: u32 = @truncate(hash >> 32);
         const cache_word = (@as(u64, fingerprint) << 32) | @as(u64, local + 1);
-        self.hot_cache[slot].store(cache_word, .monotonic);
+        if (self.hot_cache[slot].load(.monotonic) != cache_word) {
+            self.hot_cache[slot].store(cache_word, .release);
+        }
     }
 };
 
@@ -293,16 +320,20 @@ pub const Interner = struct {
     /// `init` to force the empty string into shard 0.
     fn internAt(self: *Interner, shard_idx: u32, bytes: []const u8, hash: u64) InternError!StringId {
         const shard = &self.shards[shard_idx];
+
+        // Lock-free hot-cache fast path: chunks are pointer-stable and
+        // `remember()` publishes with `.release`, so a verified match
+        // requires zero locks or atomic RMWs.
+        if (shard.cachedLocal(hash)) |local| {
+            if (std.mem.eql(u8, bytes, shard.sliceAt(local))) {
+                return packId(shard_idx, local);
+            }
+        }
+
         const key: PrehashedString = .{ .bytes = bytes, .hash = hash };
 
         // Read path: optimistic shared-lock lookup.
         shard.mu.lockShared();
-        if (shard.cachedLocal(hash)) |local| {
-            if (std.mem.eql(u8, bytes, shard.strings.items[local])) {
-                shard.mu.unlockShared();
-                return packId(shard_idx, local);
-            }
-        }
         if (shard.table.getAdapted(key, PrehashedStringContext{})) |local| {
             shard.remember(hash, local);
             shard.mu.unlockShared();
@@ -316,24 +347,40 @@ pub const Interner = struct {
         defer shard.mu.unlock();
 
         if (shard.table.getAdapted(key, PrehashedStringContext{})) |local| {
+            shard.remember(hash, local);
             return packId(shard_idx, local);
         }
 
-        if (shard.strings.items.len >= MAX_LOCAL) {
+        return self.insertNewLocked(shard, shard_idx, bytes, hash, key);
+    }
+
+    fn insertNewLocked(
+        self: *Interner,
+        shard: *Shard,
+        shard_idx: u32,
+        bytes: []const u8,
+        hash: u64,
+        key: PrehashedString,
+    ) InternError!StringId {
+        const local = shard.len.load(.monotonic);
+        if (local >= MAX_LOCAL) {
             return error.ShardCapacityExceeded;
         }
+        const pos = chunkPos(local);
+        var chunk_ptr = shard.chunks[pos.chunk].load(.monotonic);
+        if (chunk_ptr == null) {
+            const mem = try self.allocator.alloc([]const u8, chunkCapacity(pos.chunk));
+            chunk_ptr = mem.ptr;
+            shard.chunks[pos.chunk].store(chunk_ptr, .release);
+        }
 
-        // Dupe the bytes into the shard's arena so their lifetime is
-        // tied to the interner.
+        // Reserve hash-map capacity and dupe bytes before publishing into
+        // `chunks` and `len` so OOM leaves the shard completely consistent.
+        try shard.table.ensureUnusedCapacity(self.allocator, 1);
         const owned = try shard.bytes_arena.allocator().dupe(u8, bytes);
 
-        const local: u32 = @intCast(shard.strings.items.len);
-
-        // Reserve hash-map capacity *before* publishing into `strings`
-        // so an OOM here can't leave us with `owned` referenced by
-        // `strings` but not by `table`.
-        try shard.table.ensureUnusedCapacity(self.allocator, 1);
-        try shard.strings.append(self.allocator, owned);
+        chunk_ptr.?[pos.offset] = owned;
+        shard.len.store(local + 1, .release);
         const entry = shard.table.getOrPutAssumeCapacityAdapted(key, PrehashedStringContext{});
         std.debug.assert(!entry.found_existing);
         entry.key_ptr.* = owned;
@@ -343,38 +390,24 @@ pub const Interner = struct {
         return packId(shard_idx, local);
     }
 
-    /// Resolve a `StringId` to its underlying bytes. The returned slice
-    /// is owned by the shared store and remains valid while any owner lives.
+    /// Resolve a `StringId` to its underlying bytes. Lock-free even under
+    /// concurrent writers because chunks are pointer-stable.
     pub fn get(self: *const Interner, id: StringId) []const u8 {
         const shard_idx = shardOfId(id);
         const local = localOfId(id);
         std.debug.assert(shard_idx < N_SHARDS);
-        const shard = &self.shards[shard_idx];
-
-        // We take a shared lock because Zig's ArrayListUnmanaged growth
-        // reallocates the backing buffer; concurrent intern() could move
-        // the slice headers out from under us. The lock makes the read
-        // trivially safe.
-        var mut_shard: *Shard = @constCast(shard);
-        mut_shard.mu.lockShared();
-        defer mut_shard.mu.unlockShared();
-        return shard.strings.items[local];
+        return self.shards[shard_idx].sliceAt(local);
     }
 
     /// Resolve a `StringId` if it is present in this interner.
-    /// Returns null for out-of-bounds IDs. IDs do not encode store identity:
-    /// callers must not mix independent keyspaces, even if an ID is in bounds.
+    /// Returns null for out-of-bounds IDs. Lock-free.
     pub fn getOptional(self: *const Interner, id: StringId) ?[]const u8 {
         const shard_idx = shardOfId(id);
         const local = localOfId(id);
         if (shard_idx >= N_SHARDS) return null;
         const shard = &self.shards[shard_idx];
-
-        var mut_shard: *Shard = @constCast(shard);
-        mut_shard.mu.lockShared();
-        defer mut_shard.mu.unlockShared();
-        if (local >= shard.strings.items.len) return null;
-        return shard.strings.items[local];
+        if (local >= shard.len.load(.acquire)) return null;
+        return shard.sliceAt(local);
     }
 
     /// Look up a string without interning. Returns `null` if not present.
@@ -384,16 +417,17 @@ pub const Interner = struct {
         const hash = shardHash(bytes);
         const shard_idx = shardIndexFromHash(hash);
         const shard = &self.shards[shard_idx];
-        const key: PrehashedString = .{ .bytes = bytes, .hash = hash };
 
-        var mut_shard: *Shard = @constCast(shard);
-        mut_shard.mu.lockShared();
-        defer mut_shard.mu.unlockShared();
         if (shard.cachedLocal(hash)) |local| {
-            if (std.mem.eql(u8, bytes, shard.strings.items[local])) {
+            if (std.mem.eql(u8, bytes, shard.sliceAt(local))) {
                 return packId(shard_idx, local);
             }
         }
+
+        const key: PrehashedString = .{ .bytes = bytes, .hash = hash };
+        var mut_shard: *Shard = @constCast(shard);
+        mut_shard.mu.lockShared();
+        defer mut_shard.mu.unlockShared();
         if (shard.table.getAdapted(key, PrehashedStringContext{})) |local| {
             mut_shard.remember(hash, local);
             return packId(shard_idx, local);
@@ -407,11 +441,7 @@ pub const Interner = struct {
         var n: usize = 0;
         var i: u32 = 0;
         while (i < N_SHARDS) : (i += 1) {
-            const shard = &self.shards[i];
-            var mut_shard: *Shard = @constCast(shard);
-            mut_shard.mu.lockShared();
-            n += shard.strings.items.len;
-            mut_shard.mu.unlockShared();
+            n += self.shards[i].len.load(.acquire);
         }
         return n;
     }
@@ -589,7 +619,7 @@ test "Interner: many strings spread across shards" {
     var nonempty_shards: u32 = 0;
     var s_idx: u32 = 0;
     while (s_idx < N_SHARDS) : (s_idx += 1) {
-        if (i.shards[s_idx].strings.items.len > 0) nonempty_shards += 1;
+        if (i.shards[s_idx].len.load(.acquire) > 0) nonempty_shards += 1;
     }
     try t.expect(nonempty_shards >= 50);
 }
