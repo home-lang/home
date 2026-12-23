@@ -14,7 +14,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     Buffer, assert, strict, AssertionError, utilApi, cryptoApi, urlApi,
     posixPath, win32Path, builtins, eventsApi, childProcess, nativeRandomBytes,
     nativeHash, nativeHmac, nativePbkdf2, nativeHkdf, nativeTimingSafeEqual,
-    nativeAesGcm, nativeEd25519,
+    nativeAesGcm, nativeEd25519, nativeEcdsa, nativeScrypt,
   } = deps;
 
   function argError(code, message, isRange) {
@@ -1608,8 +1608,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const em = hexToBytes(emHex, emLen);
     const mHash = cryptoApi.createHash(h).update(data).digest();
     const hLen = mHash.length;
-    const sLen = saltLen !== undefined ? Number(saltLen) : hLen;
-    if (emLen < hLen + sLen + 2 || em[emLen - 1] !== 0xbc) return false;
+    const autoSalt = saltLen === undefined || Number(saltLen) === -2;
+    const explicitSaltLen = Number(saltLen) === -1 ? hLen : (autoSalt ? -1 : Number(saltLen));
+    if (emLen < hLen + 2 || em[emLen - 1] !== 0xbc) return false;
     const maskedDb = em.subarray(0, emLen - hLen - 1);
     const H = em.subarray(emLen - hLen - 1, emLen - 1);
     const unusedBits = 8 * emLen - emBits;
@@ -1618,10 +1619,18 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     const db = Buffer.alloc(maskedDb.length);
     for (let i = 0; i < db.length; i++) db[i] = maskedDb[i] ^ dbMask[i];
     if (unusedBits > 0) db[0] &= (0xff >> unusedBits);
-    const psEnd = emLen - hLen - sLen - 2;
-    for (let i = 0; i < psEnd; i++) if (db[i] !== 0) return false;
-    if (db[psEnd] !== 0x01) return false;
-    const salt = db.subarray(db.length - sLen);
+    let psEnd = 0;
+    if (autoSalt) {
+      while (psEnd < db.length && db[psEnd] === 0) psEnd++;
+      if (psEnd >= db.length || db[psEnd] !== 0x01) return false;
+    } else {
+      const sLen = explicitSaltLen;
+      if (sLen < 0 || emLen < hLen + sLen + 2) return false;
+      psEnd = emLen - hLen - sLen - 2;
+      for (let i = 0; i < psEnd; i++) if (db[i] !== 0) return false;
+      if (db[psEnd] !== 0x01) return false;
+    }
+    const salt = db.subarray(psEnd + 1);
     const mPrime = Buffer.concat([Buffer.alloc(8), mHash, salt]);
     const hPrime = cryptoApi.createHash(h).update(mPrime).digest();
     return cryptoApi.timingSafeEqual(H, hPrime);
@@ -1746,6 +1755,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           privateKey: { type: 'private', extractable: Boolean(extractable), algorithm: fullAlg, usages: privUsages, _rsa: rsa },
         };
       }
+      if (algName === 'ECDSA' && typeof nativeEcdsa === 'function') {
+        const curve = resolveEcCurve(algObj.namedCurve);
+        if (!curve) throw new Error(`Unsupported EC curve: ${String(algObj.namedCurve)}`);
+        const pair = nativeEcdsa(0, curve.id);
+        if (!(pair instanceof Uint8Array) || pair.byteLength !== curve.coordLen + 1 + 2 * curve.coordLen) {
+          throw new Error('ECDSA key generation failed');
+        }
+        const priv = new Uint8Array(pair.subarray(0, curve.coordLen));
+        const pub = new Uint8Array(pair.subarray(curve.coordLen));
+        const fullAlg = { name: 'ECDSA', namedCurve: curve.jwkCrv };
+        const usages = Array.from(keyUsages || []);
+        return {
+          publicKey: { type: 'public', extractable: true, algorithm: fullAlg, usages: usages.filter(u => u === 'verify'), _ec: { curve, pub } },
+          privateKey: { type: 'private', extractable: Boolean(extractable), algorithm: fullAlg, usages: usages.filter(u => u === 'sign'), _ec: { curve, priv, pub } },
+        };
+      }
       throw new Error(`Unsupported SubtleCrypto generateKey algorithm: ${algName}`);
     },
     async importKey(format, keyData, algorithm, extractable, keyUsages) {
@@ -1783,6 +1808,28 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           return { type: keyType, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _rsa: rsa };
         }
       }
+      if (algName === 'ECDSA' && typeof nativeEcdsa === 'function') {
+        const curve = resolveEcCurve(alg.namedCurve);
+        if (format === 'spki' || format === 'pkcs8') {
+          const bytes = keyData instanceof ArrayBuffer ? Buffer.from(keyData) : Buffer.from(toBytes(keyData));
+          const parsed = parseEcDer(bytes);
+          if (!parsed) throw new Error(`Invalid EC ${format} key`);
+          if (format === 'spki' && parsed.type !== 'public') throw new Error('Expected SPKI public key');
+          if (format === 'pkcs8' && parsed.type !== 'private') throw new Error('Expected PKCS8 private key');
+          const fullAlg = { name: 'ECDSA', namedCurve: parsed.curve.jwkCrv };
+          return { type: parsed.type, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _ec: parsed };
+        }
+        if (format === 'jwk') {
+          const parsed = parseEcJwk(keyData);
+          if (!parsed) throw new Error('Invalid EC JWK');
+          const fullAlg = { name: 'ECDSA', namedCurve: parsed.curve.jwkCrv };
+          return { type: parsed.type, extractable: Boolean(extractable), algorithm: fullAlg, usages: Array.from(keyUsages || []), _ec: parsed };
+        }
+        if (format === 'raw' && curve) {
+          const pub = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(toBytes(keyData));
+          return { type: 'public', extractable: Boolean(extractable), algorithm: { name: 'ECDSA', namedCurve: curve.jwkCrv }, usages: Array.from(keyUsages || []), _ec: { curve, pub } };
+        }
+      }
       throw new Error(`Unsupported SubtleCrypto key format: ${format}`);
     },
     async exportKey(format, key) {
@@ -1812,6 +1859,27 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
           return jwk;
         }
       }
+      if (key._ec) {
+        if (format === 'spki') {
+          if (key.type !== 'public') throw new Error('Cannot export private key as spki');
+          const der = encodeEcSpki(key._ec.curve, key._ec.pub);
+          return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
+        }
+        if (format === 'pkcs8') {
+          if (key.type !== 'private') throw new Error('Cannot export public key as pkcs8');
+          const der = encodeEcPkcs8(key._ec.curve, key._ec.priv, key._ec.pub);
+          return der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength);
+        }
+        if (format === 'jwk') {
+          const jwk = makeEcKeyObject(key.type, key._ec.curve, key._ec.priv, key._ec.pub).export({ format: 'jwk' });
+          jwk.ext = true;
+          jwk.key_ops = Array.from(key.usages || []);
+          return jwk;
+        }
+        if (format === 'raw' && key.type === 'public') {
+          return key._ec.pub.buffer.slice(key._ec.pub.byteOffset, key._ec.pub.byteOffset + key._ec.pub.byteLength);
+        }
+      }
       throw new Error(`Unsupported key export format: ${format}`);
     },
     async sign(algorithm, key, data) {
@@ -1831,6 +1899,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const sig = rsaPssSign(key._rsa, bytes, key.algorithm.hash, saltLen);
         return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
       }
+      if (algName === 'ECDSA' && key && key._ec && typeof nativeEcdsa === 'function') {
+        const hashName = typeof algorithm === 'object' ? (typeof algorithm.hash === 'string' ? algorithm.hash : algorithm.hash && algorithm.hash.name) : 'sha256';
+        const sig = nativeEcdsa(2, key._ec.curve.id, ecHashId(hashName), key._ec.priv, bytes, true);
+        if (!(sig instanceof Uint8Array)) throw new Error('ECDSA signing failed');
+        return sig.buffer.slice(sig.byteOffset, sig.byteOffset + sig.byteLength);
+      }
       throw new Error(`Unsupported SubtleCrypto sign algorithm: ${algName}`);
     },
     async verify(algorithm, key, signature, data) {
@@ -1843,6 +1917,11 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       if (algName === 'RSA-PSS' && key && key._rsa) {
         const saltLen = typeof algorithm === 'object' ? algorithm.saltLength : undefined;
         return rsaPssVerify(key._rsa, bytes, actual, key.algorithm.hash, saltLen);
+      }
+      if (algName === 'ECDSA' && key && key._ec && typeof nativeEcdsa === 'function') {
+        const hashName = typeof algorithm === 'object' ? (typeof algorithm.hash === 'string' ? algorithm.hash : algorithm.hash && algorithm.hash.name) : 'sha256';
+        const pub = key._ec.pub || nativeEcdsa(1, key._ec.curve.id, key._ec.priv);
+        return Boolean(nativeEcdsa(3, key._ec.curve.id, ecHashId(hashName), pub, bytes, actual, true));
       }
       const expected = new Uint8Array(await subtleCrypto.sign(algorithm, key, data));
       if (expected.byteLength !== actual.byteLength) return false;
@@ -1908,9 +1987,271 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     },
   };
 
-  // ---- Ed25519 + RSA KeyObject / createPublicKey / createPrivateKey / generateKeyPair / sign / verify ----
+  // ---- Ed25519 + ECDSA + RSA KeyObject / createPublicKey / createPrivateKey / generateKeyPair / sign / verify / createSign / createVerify / scrypt ----
   const ED25519_SPKI_PREFIX = new Uint8Array([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
   const ED25519_PKCS8_PREFIX = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+
+  const EC_PUBLIC_KEY_OID = Buffer.from([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
+  const EC_CURVES = [
+    {
+      id: 0,
+      namedCurve: 'prime256v1',
+      jwkCrv: 'P-256',
+      aliases: ['p-256', 'p256', 'prime256v1', 'secp256r1', 'nistp256'],
+      coordLen: 32,
+      oid: Buffer.from([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
+      defaultHash: 'sha256',
+    },
+    {
+      id: 1,
+      namedCurve: 'secp384r1',
+      jwkCrv: 'P-384',
+      aliases: ['p-384', 'p384', 'secp384r1', 'nistp384'],
+      coordLen: 48,
+      oid: Buffer.from([0x2b, 0x81, 0x04, 0x00, 0x22]),
+      defaultHash: 'sha384',
+    },
+    {
+      id: 2,
+      namedCurve: 'secp256k1',
+      jwkCrv: 'secp256k1',
+      aliases: ['secp256k1'],
+      coordLen: 32,
+      oid: Buffer.from([0x2b, 0x81, 0x04, 0x00, 0x0a]),
+      defaultHash: 'sha256',
+    },
+  ];
+
+  function resolveEcCurve(name) {
+    if (!name) return null;
+    const norm = String(name).trim().toLowerCase();
+    for (let i = 0; i < EC_CURVES.length; i++) {
+      if (EC_CURVES[i].aliases.includes(norm)) return EC_CURVES[i];
+    }
+    return null;
+  }
+
+  function resolveEcCurveByOid(oidVal) {
+    for (let i = 0; i < EC_CURVES.length; i++) {
+      const target = EC_CURVES[i].oid;
+      if (oidVal.byteLength === target.byteLength && bytesPrefixMatch(oidVal, target)) return EC_CURVES[i];
+    }
+    return null;
+  }
+
+  function ecNormalizeScalar(raw, coordLen) {
+    let bytes = raw instanceof Uint8Array ? raw : Buffer.from(raw);
+    if (bytes.byteLength === coordLen + 1 && bytes[0] === 0x00) bytes = bytes.subarray(1);
+    if (bytes.byteLength > coordLen) return null;
+    if (bytes.byteLength === coordLen) return new Uint8Array(bytes);
+    const padded = new Uint8Array(coordLen);
+    padded.set(bytes, coordLen - bytes.byteLength);
+    return padded;
+  }
+
+  function ecHashId(algorithm, defaultHash) {
+    const raw = algorithm ? String(algorithm).toLowerCase().replace(/[^a-z0-9]/g, '') : (defaultHash || 'sha256');
+    if (raw.includes('sha384') || raw === 'es384') return 1;
+    if (raw.includes('sha512') || raw === 'es512') return 2;
+    if (raw === 'sha1' || raw === 'rsasha1' || raw === 'ecdsawithsha1' || raw === 'sha1withrsaencryption') return 3;
+    return 0; // sha256 default
+  }
+
+  function normalizeSignAlgorithm(algorithm) {
+    if (!algorithm) return 'sha256';
+    const raw = String(algorithm).trim().toLowerCase();
+    const compact = raw.replace(/[^a-z0-9]/g, '');
+    if (compact === 'rsasha256' || compact === 'sha256' || compact === 'sha256withrsaencryption' || compact === 'ecdsawithsha256') return 'sha256';
+    if (compact === 'rsasha384' || compact === 'sha384' || compact === 'sha384withrsaencryption' || compact === 'ecdsawithsha384') return 'sha384';
+    if (compact === 'rsasha512' || compact === 'sha512' || compact === 'sha512withrsaencryption' || compact === 'ecdsawithsha512') return 'sha512';
+    if (compact === 'rsasha1' || compact === 'sha1' || compact === 'sha1withrsaencryption' || compact === 'ecdsawithsha1') return 'sha1';
+    if (compact === 'rsamd5' || compact === 'md5') return 'md5';
+    return raw;
+  }
+
+  function encodeEcSpki(curve, pubSec1) {
+    const algId = derSeq([derTag(0x06, EC_PUBLIC_KEY_OID), derTag(0x06, curve.oid)]);
+    return derSeq([algId, derBitString(Buffer.from(pubSec1))]);
+  }
+
+  function encodeEcSec1(curve, privBytes, pubSec1) {
+    const parts = [
+      derInt('1'),
+      derTag(0x04, Buffer.from(privBytes)),
+      derTag(0xa0, derTag(0x06, curve.oid)),
+    ];
+    if (pubSec1) parts.push(derTag(0xa1, derBitString(Buffer.from(pubSec1))));
+    return derSeq(parts);
+  }
+
+  function encodeEcPkcs8(curve, privBytes, pubSec1) {
+    const algId = derSeq([derTag(0x06, EC_PUBLIC_KEY_OID), derTag(0x06, curve.oid)]);
+    const innerParts = [derInt('1'), derTag(0x04, Buffer.from(privBytes))];
+    if (pubSec1) innerParts.push(derTag(0xa1, derBitString(Buffer.from(pubSec1))));
+    const innerEcKey = derSeq(innerParts);
+    return derSeq([derInt('0'), algId, derTag(0x04, innerEcKey)]);
+  }
+
+  function bytesToB64Url(bytes) {
+    return Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64UrlToFixedBytes(str, expectedLen) {
+    const s = String(str).replace(/-/g, '+').replace(/_/g, '/');
+    const pad = s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4));
+    const buf = Buffer.from(s + pad, 'base64');
+    return ecNormalizeScalar(buf, expectedLen);
+  }
+
+  function parseEcJwk(jwk) {
+    if (!jwk || typeof jwk !== 'object' || jwk.kty !== 'EC') return null;
+    const curve = resolveEcCurve(jwk.crv);
+    if (!curve) return null;
+    let pub = null;
+    if (jwk.x && jwk.y) {
+      const x = b64UrlToFixedBytes(jwk.x, curve.coordLen);
+      const y = b64UrlToFixedBytes(jwk.y, curve.coordLen);
+      if (!x || !y) return null;
+      pub = new Uint8Array(1 + 2 * curve.coordLen);
+      pub[0] = 0x04;
+      pub.set(x, 1);
+      pub.set(y, 1 + curve.coordLen);
+    }
+    if (jwk.d) {
+      const priv = b64UrlToFixedBytes(jwk.d, curve.coordLen);
+      if (!priv) return null;
+      if (!pub && typeof nativeEcdsa === 'function') {
+        const derived = nativeEcdsa(1, curve.id, priv);
+        if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
+      }
+      return { type: 'private', curve, priv, pub };
+    }
+    if (!pub) return null;
+    return { type: 'public', curve, pub };
+  }
+
+  function parseEcDer(bytes) {
+    try {
+      const root = derReadTlv(bytes, 0);
+      if (root.tag !== 0x30) return null;
+      const children = derReadChildren(root.value);
+      // SPKI: SEQUENCE { SEQUENCE { OID(id-ecPublicKey), OID(curve) }, BIT STRING(0x00 || sec1) }
+      if (children.length === 2 && children[0].tag === 0x30 && children[1].tag === 0x03) {
+        const algParts = derReadChildren(children[0].value);
+        if (algParts.length >= 2 && algParts[0].tag === 0x06 && algParts[1].tag === 0x06 &&
+            algParts[0].value.byteLength === EC_PUBLIC_KEY_OID.byteLength &&
+            bytesPrefixMatch(algParts[0].value, EC_PUBLIC_KEY_OID)) {
+          const curve = resolveEcCurveByOid(algParts[1].value);
+          if (!curve) return null;
+          if (children[1].value.byteLength < 2 || children[1].value[0] !== 0x00) return null;
+          const pub = new Uint8Array(children[1].value.subarray(1));
+          return { type: 'public', curve, pub };
+        }
+      }
+      // PKCS8: SEQUENCE { INTEGER(0), SEQUENCE { OID(id-ecPublicKey), OID(curve) }, OCTET STRING(SEC1) }
+      if (children.length >= 3 && children[0].tag === 0x02 && children[1].tag === 0x30 && children[2].tag === 0x04) {
+        const algParts = derReadChildren(children[1].value);
+        if (algParts.length >= 2 && algParts[0].tag === 0x06 && algParts[1].tag === 0x06 &&
+            algParts[0].value.byteLength === EC_PUBLIC_KEY_OID.byteLength &&
+            bytesPrefixMatch(algParts[0].value, EC_PUBLIC_KEY_OID)) {
+          const curve = resolveEcCurveByOid(algParts[1].value);
+          if (!curve) return null;
+          const ecSeq = derReadTlv(children[2].value, 0);
+          if (ecSeq.tag !== 0x30) return null;
+          const ecParts = derReadChildren(ecSeq.value);
+          if (ecParts.length < 2 || ecParts[1].tag !== 0x04) return null;
+          const priv = ecNormalizeScalar(ecParts[1].value, curve.coordLen);
+          if (!priv) return null;
+          let pub = null;
+          for (let i = 2; i < ecParts.length; i++) {
+            if (ecParts[i].tag === 0xa1) {
+              const bs = derReadTlv(ecParts[i].value, 0);
+              if (bs.tag === 0x03 && bs.value.byteLength > 1 && bs.value[0] === 0x00) {
+                pub = new Uint8Array(bs.value.subarray(1));
+              }
+            }
+          }
+          if (!pub && typeof nativeEcdsa === 'function') {
+            const derived = nativeEcdsa(1, curve.id, priv);
+            if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
+          }
+          return { type: 'private', curve, priv, pub };
+        }
+      }
+      // SEC1: SEQUENCE { INTEGER(1), OCTET STRING(priv), [0] OID(curve), [1] BIT STRING(pub)? }
+      if (children.length >= 2 && children[0].tag === 0x02 && children[0].value.byteLength === 1 && children[0].value[0] === 1 && children[1].tag === 0x04) {
+        let curve = null;
+        let pub = null;
+        for (let i = 2; i < children.length; i++) {
+          if (children[i].tag === 0xa0) {
+            const oidTlv = derReadTlv(children[i].value, 0);
+            if (oidTlv.tag === 0x06) curve = resolveEcCurveByOid(oidTlv.value);
+          } else if (children[i].tag === 0xa1) {
+            const bs = derReadTlv(children[i].value, 0);
+            if (bs.tag === 0x03 && bs.value.byteLength > 1 && bs.value[0] === 0x00) {
+              pub = new Uint8Array(bs.value.subarray(1));
+            }
+          }
+        }
+        if (!curve) return null;
+        const priv = ecNormalizeScalar(children[1].value, curve.coordLen);
+        if (!priv) return null;
+        if (!pub && typeof nativeEcdsa === 'function') {
+          const derived = nativeEcdsa(1, curve.id, priv);
+          if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
+        }
+        return { type: 'private', curve, priv, pub };
+      }
+    } catch {}
+    return null;
+  }
+
+  function makeEcKeyObject(type, curve, privBytes, pubSec1Bytes) {
+    const priv = privBytes ? new Uint8Array(privBytes) : null;
+    let pub = pubSec1Bytes ? new Uint8Array(pubSec1Bytes) : null;
+    if (!pub && priv && typeof nativeEcdsa === 'function') {
+      const derived = nativeEcdsa(1, curve.id, priv);
+      if (derived instanceof Uint8Array) pub = new Uint8Array(derived);
+    }
+    return {
+      type,
+      asymmetricKeyType: 'ec',
+      asymmetricKeyDetails: { namedCurve: curve.namedCurve },
+      _ec: { curve, priv, pub },
+      export(opts = {}) {
+        const format = opts.format || 'pem';
+        if (format === 'jwk') {
+          if (!pub || pub.byteLength !== 1 + 2 * curve.coordLen || pub[0] !== 0x04) {
+            throw new Error('EC public key point unavailable for JWK export');
+          }
+          const jwk = {
+            kty: 'EC',
+            crv: curve.jwkCrv,
+            x: bytesToB64Url(pub.subarray(1, 1 + curve.coordLen)),
+            y: bytesToB64Url(pub.subarray(1 + curve.coordLen)),
+          };
+          if (type === 'private' && priv) jwk.d = bytesToB64Url(priv);
+          return jwk;
+        }
+        const encType = opts.type || (type === 'public' ? 'spki' : 'pkcs8');
+        let der;
+        let label;
+        if (type === 'public' || encType === 'spki') {
+          der = encodeEcSpki(curve, pub);
+          label = 'PUBLIC KEY';
+        } else if (encType === 'sec1') {
+          der = encodeEcSec1(curve, priv, pub);
+          label = 'EC PRIVATE KEY';
+        } else {
+          der = encodeEcPkcs8(curve, priv, pub);
+          label = 'PRIVATE KEY';
+        }
+        if (format === 'der') return der;
+        const b64 = der.toString('base64').replace(/.{1,64}/g, '$&\n');
+        return `-----BEGIN ${label}-----\n${b64}-----END ${label}-----\n`;
+      },
+    };
+  }
 
   function decodePemOrDer(input) {
     if (typeof input === 'string') {
@@ -1932,6 +2273,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return {
       type,
       asymmetricKeyType: 'ed25519',
+      asymmetricKeyDetails: {},
       _ed25519Raw: raw,
       export(opts = {}) {
         const format = opts.format || 'pem';
@@ -1947,6 +2289,55 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
   }
 
+  cryptoApi.constants = Object.assign({
+    RSA_PKCS1_PADDING: 1,
+    RSA_NO_PADDING: 3,
+    RSA_PKCS1_OAEP_PADDING: 4,
+    RSA_PKCS1_PSS_PADDING: 6,
+    RSA_PSS_SALTLEN_DIGEST: -1,
+    RSA_PSS_SALTLEN_MAX_SIGN: -2,
+    RSA_PSS_SALTLEN_AUTO: -2,
+  }, cryptoApi.constants || {});
+
+  if (typeof nativeScrypt === 'function') {
+    cryptoApi.scryptSync = function scryptSync(password, salt, keylen, options = {}) {
+      const pwBytes = toBytes(password);
+      const saltBytes = toBytes(salt);
+      const klen = Number(keylen);
+      if (!Number.isInteger(klen) || klen < 0) {
+        argError('ERR_INVALID_ARG_VALUE', 'Invalid keylen', true);
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const N = Number(opts.N !== undefined ? opts.N : (opts.cost !== undefined ? opts.cost : 16384));
+      const r = Number(opts.r !== undefined ? opts.r : (opts.blockSize !== undefined ? opts.blockSize : 8));
+      const p = Number(opts.p !== undefined ? opts.p : (opts.parallelization !== undefined ? opts.parallelization : 1));
+      const maxmem = Number(opts.maxmem !== undefined ? opts.maxmem : 32 * 1024 * 1024);
+      if (!Number.isInteger(N) || N < 2 || (N & (N - 1)) !== 0 || !Number.isInteger(r) || r < 1 || !Number.isInteger(p) || p < 1) {
+        argError('ERR_CRYPTO_INVALID_SCRYPT_PARAMS', 'Invalid scrypt params', true);
+      }
+      if (128 * N * r > maxmem) {
+        const err = new Error('Memory limit exceeded');
+        err.code = 'ERR_CRYPTO_INVALID_SCRYPT_PARAMS';
+        throw err;
+      }
+      const out = nativeScrypt(pwBytes, saltBytes, klen, N, r, p, maxmem);
+      if (!(out instanceof Uint8Array)) throw new Error('scrypt derivation failed');
+      return Buffer.from(out);
+    };
+
+    cryptoApi.scrypt = function scrypt(password, salt, keylen, options, callback) {
+      if (typeof options === 'function') { callback = options; options = {}; }
+      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function');
+      queueMicrotask(() => {
+        try {
+          callback(null, cryptoApi.scryptSync(password, salt, keylen, options));
+        } catch (err) {
+          callback(err);
+        }
+      });
+    };
+  }
+
   if (typeof nativeEd25519 === 'function') {
     cryptoApi.createPublicKey = function createPublicKey(input) {
       if (input && typeof input === 'object' && input._ed25519Raw) {
@@ -1955,11 +2346,24 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
         return makeEd25519KeyObject('public', pub);
       }
+      if (input && typeof input === 'object' && input._ec) {
+        if (input.type === 'public') return input;
+        return makeEcKeyObject('public', input._ec.curve, null, input._ec.pub || (typeof nativeEcdsa === 'function' ? nativeEcdsa(1, input._ec.curve.id, input._ec.priv) : null));
+      }
       if (input && typeof input === 'object' && input._rsa) {
         return makeRsaKeyObject('public', { n: input._rsa.n, e: input._rsa.e });
       }
-      if (input && typeof input === 'object' && input.format === 'jwk' && input.key && input.key.kty === 'RSA') {
-        return makeRsaKeyObject('public', { n: b64UrlToHex(input.key.n), e: b64UrlToHex(input.key.e) });
+      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._ec || input.key._rsa)) {
+        return cryptoApi.createPublicKey(input.key);
+      }
+      if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
+        if (input.key.kty === 'RSA') {
+          return makeRsaKeyObject('public', { n: b64UrlToHex(input.key.n), e: b64UrlToHex(input.key.e) });
+        }
+        if (input.key.kty === 'EC') {
+          const parsedEcJwk = parseEcJwk(input.key);
+          if (parsedEcJwk) return makeEcKeyObject('public', parsedEcJwk.curve, null, parsedEcJwk.pub);
+        }
       }
       const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
       const bytes = decodePemOrDer(keyData);
@@ -1971,7 +2375,12 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pub instanceof Uint8Array)) throw new Error('Failed to derive Ed25519 public key');
         return makeEd25519KeyObject('public', pub);
       }
-      const parsedRsa = parseRsaDer(bytes);
+      const parsedEc = parseEcDer(bytes);
+      if (parsedEc) {
+        return makeEcKeyObject('public', parsedEc.curve, null, parsedEc.pub);
+      }
+      let parsedRsa = null;
+      try { parsedRsa = parseRsaDer(bytes); } catch {}
       if (parsedRsa) {
         return makeRsaKeyObject('public', { n: parsedRsa.rsa.n, e: parsedRsa.rsa.e });
       }
@@ -1980,22 +2389,39 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
 
     cryptoApi.createPrivateKey = function createPrivateKey(input) {
       if (input && typeof input === 'object' && input._ed25519Raw && input.type === 'private') return input;
+      if (input && typeof input === 'object' && input._ec && input.type === 'private') return input;
       if (input && typeof input === 'object' && input._rsa && input.type === 'private') return input;
-      if (input && typeof input === 'object' && input.format === 'jwk' && input.key && input.key.kty === 'RSA' && input.key.d) {
-        const j = input.key;
-        return makeRsaKeyObject('private', {
-          n: b64UrlToHex(j.n), e: b64UrlToHex(j.e), d: b64UrlToHex(j.d),
-          p: j.p ? b64UrlToHex(j.p) : undefined, q: j.q ? b64UrlToHex(j.q) : undefined,
-          dp: j.dp ? b64UrlToHex(j.dp) : undefined, dq: j.dq ? b64UrlToHex(j.dq) : undefined,
-          qi: j.qi ? b64UrlToHex(j.qi) : undefined,
-        });
+      if (input && typeof input === 'object' && 'key' in input && input.key && typeof input.key === 'object' && (input.key._ed25519Raw || input.key._ec || input.key._rsa)) {
+        return cryptoApi.createPrivateKey(input.key);
+      }
+      if (input && typeof input === 'object' && input.format === 'jwk' && input.key) {
+        if (input.key.kty === 'RSA' && input.key.d) {
+          const j = input.key;
+          return makeRsaKeyObject('private', {
+            n: b64UrlToHex(j.n), e: b64UrlToHex(j.e), d: b64UrlToHex(j.d),
+            p: j.p ? b64UrlToHex(j.p) : undefined, q: j.q ? b64UrlToHex(j.q) : undefined,
+            dp: j.dp ? b64UrlToHex(j.dp) : undefined, dq: j.dq ? b64UrlToHex(j.dq) : undefined,
+            qi: j.qi ? b64UrlToHex(j.qi) : undefined,
+          });
+        }
+        if (input.key.kty === 'EC' && input.key.d) {
+          const parsedEcJwk = parseEcJwk(input.key);
+          if (parsedEcJwk && parsedEcJwk.type === 'private') {
+            return makeEcKeyObject('private', parsedEcJwk.curve, parsedEcJwk.priv, parsedEcJwk.pub);
+          }
+        }
       }
       const keyData = (input && typeof input === 'object' && 'key' in input) ? input.key : input;
       const bytes = decodePemOrDer(keyData);
       if (bytes.byteLength === ED25519_PKCS8_PREFIX.length + 32 && bytesPrefixMatch(bytes, ED25519_PKCS8_PREFIX)) {
         return makeEd25519KeyObject('private', bytes.subarray(ED25519_PKCS8_PREFIX.length));
       }
-      const parsedRsa = parseRsaDer(bytes);
+      const parsedEc = parseEcDer(bytes);
+      if (parsedEc && parsedEc.type === 'private') {
+        return makeEcKeyObject('private', parsedEc.curve, parsedEc.priv, parsedEc.pub);
+      }
+      let parsedRsa = null;
+      try { parsedRsa = parseRsaDer(bytes); } catch {}
       if (parsedRsa && parsedRsa.type === 'private') {
         return makeRsaKeyObject('private', parsedRsa.rsa);
       }
@@ -2009,6 +2435,22 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         if (!(pair instanceof Uint8Array) || pair.byteLength !== 64) throw new Error('Ed25519 key generation failed');
         const priv = makeEd25519KeyObject('private', pair.subarray(0, 32));
         const pub = makeEd25519KeyObject('public', pair.subarray(32, 64));
+        return {
+          publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
+          privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
+        };
+      }
+      if (kind === 'ec') {
+        if (typeof nativeEcdsa !== 'function') throw new Error('Native ECDSA unavailable');
+        const curve = resolveEcCurve(options && options.namedCurve);
+        if (!curve) throw new Error(`Unsupported EC namedCurve: ${String(options && options.namedCurve)}`);
+        const pair = nativeEcdsa(0, curve.id);
+        const expectedLen = curve.coordLen + 1 + 2 * curve.coordLen;
+        if (!(pair instanceof Uint8Array) || pair.byteLength !== expectedLen) throw new Error('EC key generation failed');
+        const privRaw = pair.subarray(0, curve.coordLen);
+        const pubRaw = pair.subarray(curve.coordLen);
+        const priv = makeEcKeyObject('private', curve, privRaw, pubRaw);
+        const pub = makeEcKeyObject('public', curve, null, pubRaw);
         return {
           publicKey: options && options.publicKeyEncoding ? pub.export(options.publicKeyEncoding) : pub,
           privateKey: options && options.privateKeyEncoding ? priv.export(options.privateKeyEncoding) : priv,
@@ -2044,39 +2486,94 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     };
 
     cryptoApi.sign = function sign(algorithm, data, key) {
-      const kObj = (key && (key._ed25519Raw || key._rsa)) ? key : cryptoApi.createPrivateKey(key);
+      const kObj = (key && (key._ed25519Raw || key._ec || key._rsa)) ? key : cryptoApi.createPrivateKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       if (kObj.asymmetricKeyType === 'ed25519' && kObj.type === 'private') {
         const sig = nativeEd25519(2, kObj._ed25519Raw, msg);
         if (!(sig instanceof Uint8Array)) throw new Error('Ed25519 signing failed');
         return Buffer.from(sig);
       }
+      if (kObj.asymmetricKeyType === 'ec' && kObj.type === 'private' && typeof nativeEcdsa === 'function') {
+        const dsaEncoding = key && typeof key === 'object' ? key.dsaEncoding : undefined;
+        const ieee = dsaEncoding === 'ieee-p1363';
+        const sig = nativeEcdsa(2, kObj._ec.curve.id, ecHashId(algorithm, kObj._ec.curve.defaultHash), kObj._ec.priv, msg, ieee);
+        if (!(sig instanceof Uint8Array)) throw new Error('ECDSA signing failed');
+        return Buffer.from(sig);
+      }
       if (kObj.asymmetricKeyType === 'rsa' && kObj.type === 'private') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;
+        const normAlg = normalizeSignAlgorithm(algorithm || 'sha256');
         if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
-          return rsaPssSign(kObj._rsa, msg, algorithm || 'sha256', key.saltLength);
+          return rsaPssSign(kObj._rsa, msg, normAlg, key.saltLength);
         }
-        return rsaPkcs1Sign(kObj._rsa, msg, algorithm || 'sha256');
+        return rsaPkcs1Sign(kObj._rsa, msg, normAlg);
       }
       throw new Error('Unsupported private key for crypto.sign');
     };
 
     cryptoApi.verify = function verify(algorithm, data, key, signature) {
-      const kObj = (key && (key._ed25519Raw || key._rsa)) ? key : cryptoApi.createPublicKey(key);
+      const kObj = (key && (key._ed25519Raw || key._ec || key._rsa)) ? key : cryptoApi.createPublicKey(key);
       const msg = data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data));
       const sig = signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature));
       if (kObj.asymmetricKeyType === 'ed25519') {
         const pubRaw = kObj.type === 'public' ? kObj._ed25519Raw : nativeEd25519(1, kObj._ed25519Raw);
         return Boolean(nativeEd25519(3, pubRaw, msg, sig));
       }
+      if (kObj.asymmetricKeyType === 'ec' && typeof nativeEcdsa === 'function') {
+        const dsaEncoding = key && typeof key === 'object' ? key.dsaEncoding : undefined;
+        const ieee = dsaEncoding === 'ieee-p1363';
+        const pub = kObj._ec.pub || nativeEcdsa(1, kObj._ec.curve.id, kObj._ec.priv);
+        return Boolean(nativeEcdsa(3, kObj._ec.curve.id, ecHashId(algorithm, kObj._ec.curve.defaultHash), pub, msg, sig, ieee));
+      }
       if (kObj.asymmetricKeyType === 'rsa') {
         const pad = key && typeof key === 'object' ? key.padding : undefined;
+        const normAlg = normalizeSignAlgorithm(algorithm || 'sha256');
         if (pad === 6 /* RSA_PKCS1_PSS_PADDING */) {
-          return rsaPssVerify(kObj._rsa, msg, sig, algorithm || 'sha256', key.saltLength);
+          return rsaPssVerify(kObj._rsa, msg, sig, normAlg, key.saltLength);
         }
-        return rsaPkcs1Verify(kObj._rsa, msg, sig, algorithm || 'sha256');
+        return rsaPkcs1Verify(kObj._rsa, msg, sig, normAlg);
       }
       throw new Error('Unsupported public key for crypto.verify');
+    };
+
+    cryptoApi.createSign = function createSign(algorithm) {
+      const alg = normalizeSignAlgorithm(algorithm);
+      const chunks = [];
+      return {
+        update(data, inputEncoding) {
+          if (typeof data === 'string') chunks.push(Buffer.from(data, inputEncoding || 'utf8'));
+          else if (data instanceof ArrayBuffer) chunks.push(Buffer.from(data));
+          else chunks.push(Buffer.from(toBytes(data)));
+          return this;
+        },
+        end() { return this; },
+        sign(privateKey, outputEncoding) {
+          const msg = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+          const sig = cryptoApi.sign(alg, msg, privateKey);
+          return outputEncoding ? sig.toString(outputEncoding) : sig;
+        },
+      };
+    };
+
+    cryptoApi.createVerify = function createVerify(algorithm) {
+      const alg = normalizeSignAlgorithm(algorithm);
+      const chunks = [];
+      return {
+        update(data, inputEncoding) {
+          if (typeof data === 'string') chunks.push(Buffer.from(data, inputEncoding || 'utf8'));
+          else if (data instanceof ArrayBuffer) chunks.push(Buffer.from(data));
+          else chunks.push(Buffer.from(toBytes(data)));
+          return this;
+        },
+        end() { return this; },
+        verify(publicKey, signature, signatureEncoding) {
+          const msg = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+          const sigBuf = typeof signature === 'string'
+            ? Buffer.from(signature, signatureEncoding || 'utf8')
+            : (signature instanceof ArrayBuffer ? Buffer.from(signature) : Buffer.from(toBytes(signature)));
+          return cryptoApi.verify(alg, msg, publicKey, sigBuf);
+        },
+      };
     };
 
     cryptoApi.publicEncrypt = function publicEncrypt(keyOrOpts, buffer) {

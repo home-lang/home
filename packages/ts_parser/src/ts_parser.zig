@@ -50,6 +50,37 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
+fn SmallList(comptime Elem: type, comptime N: usize) type {
+    return struct {
+        buf: [N]Elem = undefined,
+        inline_len: usize = 0,
+        heap: std.ArrayListUnmanaged(Elem) = .empty,
+        on_heap: bool = false,
+
+        inline fn append(self: *@This(), gpa: std.mem.Allocator, item: Elem) !void {
+            if (!self.on_heap) {
+                if (self.inline_len < N) {
+                    self.buf[self.inline_len] = item;
+                    self.inline_len += 1;
+                    return;
+                }
+                try self.heap.ensureTotalCapacity(gpa, N * 2);
+                self.heap.appendSliceAssumeCapacity(self.buf[0..self.inline_len]);
+                self.on_heap = true;
+            }
+            try self.heap.append(gpa, item);
+        }
+
+        inline fn slice(self: *const @This()) []const Elem {
+            return if (self.on_heap) self.heap.items else self.buf[0..self.inline_len];
+        }
+
+        inline fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+            if (self.on_heap) self.heap.deinit(gpa);
+        }
+    };
+}
+
 /// One "related information" anchor on a parser diagnostic — tsc's
 /// `relatedInformation[]`. Used for TS1007 (matched-pair recovery
 /// anchored at the opening `(`/`{`/`[` token) and similar
@@ -421,6 +452,31 @@ pub const Parser = struct {
     /// recovery because one bad JSX statement commonly leaves several
     /// expression-shaped token tails before the next synchronization point.
     recover_source_after_partial_jsx: bool,
+    precomputed_has_jsdoc: ?bool = null,
+    precomputed_has_at: ?bool = null,
+    precomputed_has_import_or_export: ?bool = null,
+
+    pub const PrecomputedSourceMarkers = struct {
+        has_virtual_sections: bool,
+        has_jsdoc: bool,
+        has_at: bool,
+        has_import_or_export: bool,
+    };
+
+    pub fn initWithMarkers(
+        gpa: std.mem.Allocator,
+        hir: *Hir,
+        interner: *string_interner.Interner,
+        source: []const u8,
+        tokens: []const Token,
+        markers: PrecomputedSourceMarkers,
+    ) Parser {
+        var p = initRaw(gpa, hir, interner, source, tokens, markers.has_virtual_sections);
+        p.precomputed_has_jsdoc = markers.has_jsdoc;
+        p.precomputed_has_at = markers.has_at;
+        p.precomputed_has_import_or_export = markers.has_import_or_export;
+        return p;
+    }
 
     /// The scanner can report errors in text later claimed by a contextual
     /// regex/template rescan. Keep this source interpretation shared by every
@@ -444,6 +500,19 @@ pub const Parser = struct {
         source: []const u8,
         tokens: []const Token,
     ) Parser {
+        const has_virtual = std.mem.indexOf(u8, source, "@filename:") != null or
+            std.mem.indexOf(u8, source, "@Filename:") != null;
+        return initRaw(gpa, hir, interner, source, tokens, has_virtual);
+    }
+
+    fn initRaw(
+        gpa: std.mem.Allocator,
+        hir: *Hir,
+        interner: *string_interner.Interner,
+        source: []const u8,
+        tokens: []const Token,
+        has_virtual_sections: bool,
+    ) Parser {
         return .{
             .gpa = gpa,
             .tokens = tokens,
@@ -461,8 +530,7 @@ pub const Parser = struct {
             .builder = hir_mod.Builder.init(hir),
             .interner = interner,
             .source = source,
-            .has_virtual_sections = std.mem.indexOf(u8, source, "@filename:") != null or
-                std.mem.indexOf(u8, source, "@Filename:") != null,
+            .has_virtual_sections = has_virtual_sections,
             .diagnostics = .empty,
             .pending_statements = .empty,
             .for_init_extras = .empty,
@@ -653,7 +721,7 @@ pub const Parser = struct {
             return tok;
         }
         const tok = self.tokens[self.cursor];
-        if (tok.kind.isKeyword() and tok.flags.has_escape) {
+        if (tok.flags.has_escape and tok.kind.isKeyword()) {
             self.reportEscapedKeywordNoFail(tok);
         }
         if (tok.kind != .eof) self.cursor += 1;
@@ -1049,11 +1117,7 @@ pub const Parser = struct {
 
     fn lineAt(self: *const Parser, pos: u32) u32 {
         const end = @min(@as(usize, @intCast(pos)), self.source.len);
-        var line: u32 = 1;
-        for (self.source[0..end]) |ch| {
-            if (ch == '\n') line += 1;
-        }
-        return line;
+        return 1 + @as(u32, @intCast(std.mem.count(u8, self.source[0..end], "\n")));
     }
 
     fn utf8ColumnAdjustedPosOnLine(self: *const Parser, pos: u32) u32 {
@@ -1297,14 +1361,28 @@ pub const Parser = struct {
 
     /// Parse TypeScript source elements into a source-file block.
     pub fn parseSourceFile(self: *Parser) ParseError!NodeId {
-        if (self.report_jsdoc_diagnostics and std.mem.indexOf(u8, self.source, "/**") != null) {
+        const has_jsdoc = self.precomputed_has_jsdoc orelse (std.mem.indexOf(u8, self.source, "/**") != null);
+        if (self.report_jsdoc_diagnostics and has_jsdoc) {
             try self.reportJSDocTypeArgumentSyntaxDiagnostics();
         }
-        if (std.mem.indexOfScalar(u8, self.source, '@') != null and self.sourceHasStrictTrueDirective()) {
+        const has_at = self.precomputed_has_at orelse (std.mem.indexOfScalar(u8, self.source, '@') != null);
+        if (has_at and self.sourceHasStrictTrueDirective()) {
             self.strict_grammar_mode = true;
         }
-        self.top_level_external_module_indicator = self.sourceHasTopLevelExternalModuleIndicator();
-        self.top_level_module_syntax_indicator = self.sourceHasTopLevelModuleSyntaxIndicator();
+        if (self.precomputed_has_import_or_export) |has_mod| {
+            if (has_mod) {
+                const mod_flags = self.detectTopLevelModuleIndicators();
+                self.top_level_external_module_indicator = mod_flags.external;
+                self.top_level_module_syntax_indicator = mod_flags.syntax;
+            } else {
+                self.top_level_external_module_indicator = false;
+                self.top_level_module_syntax_indicator = false;
+            }
+        } else {
+            const mod_flags = self.detectTopLevelModuleIndicators();
+            self.top_level_external_module_indicator = mod_flags.external;
+            self.top_level_module_syntax_indicator = mod_flags.syntax;
+        }
         if (self.top_level_external_module_indicator) self.strict_mode = true;
         var stmts: std.ArrayListUnmanaged(NodeId) = .empty;
         defer stmts.deinit(self.gpa);
@@ -1349,13 +1427,15 @@ pub const Parser = struct {
         // chain. See `validateInferTypePositions` for the algorithm.
         try self.validateInferTypePositions();
         try self.reportJavaScriptTypeAnnotations();
-        self.suppressVarLetStrictGrammarWhenFileHasParseErrors();
-        self.suppressOutsidePrivateBrandGrammarWhenFileHasParseErrors();
-        self.suppressOptionalParameterInitializerGrammarWhenFileHasParseErrors();
-        self.suppressWithUnsupportedWhenFileHasParseErrors();
-        self.suppressJSDocGrammarWhenFileHasParseErrors();
-        self.suppressJsxRecoveryCascades();
-        try self.normalizeJsxClosingSpreadRecovery();
+        if (self.diagnostics.items.len > 0) {
+            self.suppressVarLetStrictGrammarWhenFileHasParseErrors();
+            self.suppressOutsidePrivateBrandGrammarWhenFileHasParseErrors();
+            self.suppressOptionalParameterInitializerGrammarWhenFileHasParseErrors();
+            self.suppressWithUnsupportedWhenFileHasParseErrors();
+            self.suppressJSDocGrammarWhenFileHasParseErrors();
+            self.suppressJsxRecoveryCascades();
+            try self.normalizeJsxClosingSpreadRecovery();
+        }
         return root;
     }
 
@@ -1632,6 +1712,7 @@ pub const Parser = struct {
     ///
     /// Mirrors upstream `inferTypes1.ts(82,12)` and (83,16/43/53).
     fn validateInferTypePositions(self: *Parser) ParseError!void {
+        if (self.hir.infer_type_payloads.items.len == 0) return;
         const count = self.hir.nodeCount();
         var id: NodeId = 0;
         while (id < count) : (id += 1) {
@@ -2542,8 +2623,9 @@ pub const Parser = struct {
         return c == ' ' or c == '\t' or c == '\r' or c == '\n';
     }
 
-    fn sourceHasTopLevelExternalModuleIndicator(self: *const Parser) bool {
+    fn detectTopLevelModuleIndicators(self: *const Parser) struct { external: bool, syntax: bool } {
         var depth: u32 = 0;
+        var external = false;
         var i: usize = 0;
         while (i < self.tokens.len) : (i += 1) {
             const tok = self.tokens[i];
@@ -2552,34 +2634,20 @@ pub const Parser = struct {
                 .close_brace, .close_paren, .close_bracket => if (depth > 0) {
                     depth -= 1;
                 },
-                .kw_import => {
-                    if (depth == 0) return true;
+                .kw_export => if (depth == 0) {
+                    return .{ .external = true, .syntax = true };
                 },
-                .kw_export => if (depth == 0) return true,
-                .eof => return false,
+                .kw_import => if (depth == 0) {
+                    external = true;
+                    if (i + 1 >= self.tokens.len or self.tokens[i + 1].kind != .open_paren) {
+                        return .{ .external = true, .syntax = true };
+                    }
+                },
+                .eof => break,
                 else => {},
             }
         }
-        return false;
-    }
-
-    fn sourceHasTopLevelModuleSyntaxIndicator(self: *const Parser) bool {
-        var depth: u32 = 0;
-        var i: usize = 0;
-        while (i < self.tokens.len) : (i += 1) {
-            const tok = self.tokens[i];
-            switch (tok.kind) {
-                .open_brace, .open_paren, .open_bracket => depth += 1,
-                .close_brace, .close_paren, .close_bracket => if (depth > 0) {
-                    depth -= 1;
-                },
-                .kw_export => if (depth == 0) return true,
-                .kw_import => if (depth == 0 and (i + 1 >= self.tokens.len or self.tokens[i + 1].kind != .open_paren)) return true,
-                .eof => return false,
-                else => {},
-            }
-        }
-        return false;
+        return .{ .external = external, .syntax = false };
     }
 
     /// True when the `@filename:` virtual section that contains `pos` has
@@ -5112,6 +5180,9 @@ pub const Parser = struct {
             const prev_generator_depth = self.generator_depth;
             self.generator_depth = if (is_generator) prev_generator_depth else 0;
             defer self.generator_depth = prev_generator_depth;
+            const prev_param_initializer_depth = self.param_initializer_depth;
+            self.param_initializer_depth = 0;
+            defer self.param_initializer_depth = prev_param_initializer_depth;
             // Iteration/switch nesting is reset across function
             // boundaries — an unlabeled `break`/`continue` inside the
             // nested function body cannot reach an outer loop. The
@@ -5286,8 +5357,12 @@ pub const Parser = struct {
         const open_paren = try self.expect(.open_paren, "'(' for parameter list");
         var params: std.ArrayListUnmanaged(NodeId) = .empty;
         errdefer params.deinit(self.gpa);
+        const SeenParam = struct { name: hir_mod.StringId, span: Span };
+        var seen_inline: [8]SeenParam = undefined;
+        var seen_inline_len: usize = 0;
         var seen_names: std.AutoHashMapUnmanaged(hir_mod.StringId, Span) = .empty;
         defer seen_names.deinit(self.gpa);
+        var seen_on_heap = false;
         var missing_close_reported = false;
         if (self.peek().kind != .close_paren) {
             while (true) {
@@ -5696,7 +5771,29 @@ pub const Parser = struct {
                 if (self.hir.kindOf(name_node) == .identifier) {
                     const id = hir_mod.identifierOf(self.hir, name_node);
                     const name_span = self.hir.spanOf(name_node);
-                    if (seen_names.get(id.name)) |prev| {
+                    if (!seen_on_heap) {
+                        var dup_prev: ?Span = null;
+                        for (seen_inline[0..seen_inline_len]) |entry| {
+                            if (entry.name == id.name) {
+                                dup_prev = entry.span;
+                                break;
+                            }
+                        }
+                        if (dup_prev) |prev| {
+                            try self.reportDuplicateIdentifierNamed(prev.start, self.lineAt(prev.start), id.name);
+                            try self.reportDuplicateIdentifierNamed(name_span.start, self.lineAt(name_span.start), id.name);
+                        } else if (seen_inline_len < seen_inline.len) {
+                            seen_inline[seen_inline_len] = .{ .name = id.name, .span = name_span };
+                            seen_inline_len += 1;
+                        } else {
+                            try seen_names.ensureTotalCapacity(self.gpa, 16);
+                            for (seen_inline[0..seen_inline_len]) |entry| {
+                                seen_names.putAssumeCapacity(entry.name, entry.span);
+                            }
+                            seen_names.putAssumeCapacity(id.name, name_span);
+                            seen_on_heap = true;
+                        }
+                    } else if (seen_names.get(id.name)) |prev| {
                         try self.reportDuplicateIdentifierNamed(prev.start, self.lineAt(prev.start), id.name);
                         try self.reportDuplicateIdentifierNamed(name_span.start, self.lineAt(name_span.start), id.name);
                     } else {
@@ -5705,6 +5802,12 @@ pub const Parser = struct {
                 } else if (self.hir.kindOf(name_node) == .object_pattern or
                     self.hir.kindOf(name_node) == .array_pattern)
                 {
+                    if (!seen_on_heap) {
+                        for (seen_inline[0..seen_inline_len]) |entry| {
+                            try seen_names.put(self.gpa, entry.name, entry.span);
+                        }
+                        seen_on_heap = true;
+                    }
                     var pattern_names: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
                     defer pattern_names.deinit(self.gpa);
                     try self.recordParameterPatternNames(name_node, &seen_names, &pattern_names);
@@ -6457,13 +6560,12 @@ pub const Parser = struct {
                 } else if (self.hir.kindOf(extends) == .member_access) {
                     extends = try self.memberAccessToTypeRef(extends, args);
                 } else if (self.hir.kindOf(extends) == .call_expr) {
-                    extends = try self.builder.addCallWithTypeArgs(
+                    extends = try self.builder.addInstantiationExpression(
                         .{
                             .start = self.hir.spanOf(extends).start,
                             .end = self.tokens[self.cursor - 1].span.end,
                         },
                         extends,
-                        &.{},
                         args,
                     );
                 }
@@ -6899,7 +7001,10 @@ pub const Parser = struct {
                     self.function_depth += 1;
                     const prev_generator_depth = self.generator_depth;
                     self.generator_depth = 0;
+                    const prev_param_initializer_depth = self.param_initializer_depth;
+                    self.param_initializer_depth = 0;
                     defer {
+                        self.param_initializer_depth = prev_param_initializer_depth;
                         self.generator_depth = prev_generator_depth;
                         self.function_depth -= 1;
                     }
@@ -7142,6 +7247,9 @@ pub const Parser = struct {
                         const prev_generator_depth = self.generator_depth;
                         self.generator_depth = if (is_generator) prev_generator_depth + 1 else 0;
                         defer self.generator_depth = prev_generator_depth;
+                        const prev_param_initializer_depth = self.param_initializer_depth;
+                        self.param_initializer_depth = 0;
+                        defer self.param_initializer_depth = prev_param_initializer_depth;
                         const is_constructor_body = name_tok.kind == .kw_constructor;
                         if (is_constructor_body) self.new_target_depth += 1;
                         self.function_depth += 1;
@@ -7387,6 +7495,9 @@ pub const Parser = struct {
                     mods.is_accessor,
                 );
                 self.builder.setClassFieldModifiers(prop, is_optional_member, mods.is_readonly);
+                if (mods.declare_token != null or mods.is_abstract) {
+                    self.builder.setClassFieldAmbientModifiers(prop, mods.declare_token != null, mods.is_abstract);
+                }
                 try members.append(self.gpa, prop);
                 continue;
             }
@@ -8624,9 +8735,12 @@ pub const Parser = struct {
             if (self.peek().kind == .open_brace) {
                 const prev_generator_depth = self.generator_depth;
                 self.generator_depth = if (is_generator) prev_generator_depth + 1 else 0;
+                const prev_param_initializer_depth = self.param_initializer_depth;
+                self.param_initializer_depth = 0;
                 self.function_depth += 1;
                 if (mods.is_async) self.async_function_depth += 1;
                 defer {
+                    self.param_initializer_depth = prev_param_initializer_depth;
                     self.generator_depth = prev_generator_depth;
                     self.function_depth -= 1;
                     if (mods.is_async) self.async_function_depth -= 1;
@@ -8687,6 +8801,9 @@ pub const Parser = struct {
             mods.is_override,
         );
         self.builder.setClassFieldModifiers(property, is_optional_field, mods.is_readonly);
+        if (mods.declare_token != null or mods.is_abstract) {
+            self.builder.setClassFieldAmbientModifiers(property, mods.declare_token != null, mods.is_abstract);
+        }
         return property;
     }
 
@@ -11749,7 +11866,7 @@ pub const Parser = struct {
         const prev_in_case_clause = self.in_switch_case_clause;
         self.in_switch_case_clause = false;
         defer self.in_switch_case_clause = prev_in_case_clause;
-        var stmts: std.ArrayListUnmanaged(NodeId) = .empty;
+        var stmts: SmallList(NodeId, 16) = .{};
         defer stmts.deinit(self.gpa);
         var recovered_class_member_boundary = false;
         while (self.hasPendingStatement() or (self.peek().kind != .close_brace and self.peek().kind != .eof)) {
@@ -11763,12 +11880,12 @@ pub const Parser = struct {
         }
         if (recovered_class_member_boundary) {
             const end_pos = if (self.cursor > 0) self.tokens[self.cursor - 1].span.end else open.span.end;
-            return try self.builder.addBlock(.{ .start = open.span.start, .end = end_pos }, stmts.items);
+            return try self.builder.addBlock(.{ .start = open.span.start, .end = end_pos }, stmts.slice());
         }
         if (self.peek().kind == .eof) {
             const at = self.peek();
             if (self.suppress_eof_block_close_after_labeled_var_recovery) {
-                return try self.builder.addBlock(.{ .start = open.span.start, .end = at.span.start }, stmts.items);
+                return try self.builder.addBlock(.{ .start = open.span.start, .end = at.span.start }, stmts.slice());
             }
             var missing_open_already_reported = false;
             for (self.diagnostics.items) |diagnostic| {
@@ -11780,7 +11897,7 @@ pub const Parser = struct {
                 }
             }
             if (missing_open_already_reported) {
-                return try self.builder.addBlock(.{ .start = open.span.start, .end = at.span.start }, stmts.items);
+                return try self.builder.addBlock(.{ .start = open.span.start, .end = at.span.start }, stmts.slice());
             }
             if (open_parsed) {
                 try self.reportCodeAtWithMatchedPair(
@@ -11795,7 +11912,7 @@ pub const Parser = struct {
             } else {
                 try self.reportCodeAt(at.span.start, at.line, 1005, "'}' expected.");
             }
-            return try self.builder.addBlock(.{ .start = open.span.start, .end = at.span.start }, stmts.items);
+            return try self.builder.addBlock(.{ .start = open.span.start, .end = at.span.start }, stmts.slice());
         }
         const close = if (open_parsed)
             try self.expectClosingMatch(.close_brace, "'}' to close block", open.span.start, "{", "}")
@@ -11812,7 +11929,7 @@ pub const Parser = struct {
             try self.reportCodeAt(eq.span.start, eq.line, 2809, "Declaration or statement expected. This '=' follows a block of statements, so if you intended to write a destructuring assignment, you might need to wrap the whole assignment in parentheses.");
             _ = self.advance();
         }
-        return try self.builder.addBlock(span(open, close), stmts.items);
+        return try self.builder.addBlock(span(open, close), stmts.slice());
     }
 
     fn classMethodBlockHitClassMemberBoundary(self: *const Parser) bool {
@@ -12424,18 +12541,19 @@ pub const Parser = struct {
         else
             try self.parseIntersectionType();
         if (self.peek().kind != .pipe) return first;
-        var members: std.ArrayListUnmanaged(NodeId) = .empty;
+        var members: SmallList(NodeId, 8) = .{};
         defer members.deinit(self.gpa);
         try members.append(self.gpa, first);
         while (self.match(.pipe)) {
             const m = try self.parseFunctionOrConstructorTypeToError(.union_type);
             try members.append(self.gpa, m);
         }
+        const items = members.slice();
         const sp: Span = .{
             .start = self.hir.spanOf(first).start,
-            .end = self.hir.spanOf(members.items[members.items.len - 1]).end,
+            .end = self.hir.spanOf(items[items.len - 1]).end,
         };
-        return try self.builder.addUnionType(sp, members.items);
+        return try self.builder.addUnionType(sp, items);
     }
 
     fn parseIntersectionType(self: *Parser) ParseError!NodeId {
@@ -12445,18 +12563,19 @@ pub const Parser = struct {
         else
             try self.parseTypeOperator();
         if (self.peek().kind != .ampersand) return first;
-        var members: std.ArrayListUnmanaged(NodeId) = .empty;
+        var members: SmallList(NodeId, 8) = .{};
         defer members.deinit(self.gpa);
         try members.append(self.gpa, first);
         while (self.match(.ampersand)) {
             const m = try self.parseFunctionOrConstructorTypeToError(.intersection_type);
             try members.append(self.gpa, m);
         }
+        const items = members.slice();
         const sp: Span = .{
             .start = self.hir.spanOf(first).start,
-            .end = self.hir.spanOf(members.items[members.items.len - 1]).end,
+            .end = self.hir.spanOf(items[items.len - 1]).end,
         };
-        return try self.builder.addIntersectionType(sp, members.items);
+        return try self.builder.addIntersectionType(sp, items);
     }
 
     const FunctionOrConstructorTypeDiagnosticContext = enum { union_type, intersection_type };
@@ -12608,10 +12727,9 @@ pub const Parser = struct {
                 const ref = try self.builder.addIdentifier(.{ .start = ref_start.span.start, .end = ref_name_end }, ref_id);
                 const operand = if (has_type_args) blk: {
                     const end_pos = self.tokens[self.cursor - 1].span.end;
-                    break :blk try self.builder.addCallWithTypeArgs(
+                    break :blk try self.builder.addInstantiationExpression(
                         .{ .start = ref_start.span.start, .end = end_pos },
                         ref,
-                        &.{},
                         type_args,
                     );
                 } else ref;
@@ -13443,8 +13561,12 @@ pub const Parser = struct {
         const fn_type_open = try self.expect(.open_paren, "'(' for fn-type parameter list");
         var params: std.ArrayListUnmanaged(NodeId) = .empty;
         errdefer params.deinit(self.gpa);
+        const SeenParam = struct { name: hir_mod.StringId, span: Span };
+        var seen_inline: [8]SeenParam = undefined;
+        var seen_inline_len: usize = 0;
         var seen_names: std.AutoHashMapUnmanaged(hir_mod.StringId, Span) = .empty;
         defer seen_names.deinit(self.gpa);
+        var seen_on_heap = false;
         if (self.peek().kind != .close_paren) {
             while (true) {
                 const ps = self.peek();
@@ -13536,7 +13658,29 @@ pub const Parser = struct {
                     try self.reportCodeAt(param_property_anchor.span.start, param_property_anchor.line, 2369, "A parameter property is only allowed in a constructor implementation.");
                 }
                 if (seen_name) |name_id| {
-                    if (seen_names.get(name_id)) |prev| {
+                    if (!seen_on_heap) {
+                        var dup_prev: ?Span = null;
+                        for (seen_inline[0..seen_inline_len]) |entry| {
+                            if (entry.name == name_id) {
+                                dup_prev = entry.span;
+                                break;
+                            }
+                        }
+                        if (dup_prev) |prev| {
+                            try self.reportDuplicateIdentifierNamed(prev.start, self.lineAt(prev.start), name_id);
+                            try self.reportDuplicateIdentifierNamed(name_span.start, self.lineAt(name_span.start), name_id);
+                        } else if (seen_inline_len < seen_inline.len) {
+                            seen_inline[seen_inline_len] = .{ .name = name_id, .span = name_span };
+                            seen_inline_len += 1;
+                        } else {
+                            try seen_names.ensureTotalCapacity(self.gpa, 16);
+                            for (seen_inline[0..seen_inline_len]) |entry| {
+                                seen_names.putAssumeCapacity(entry.name, entry.span);
+                            }
+                            seen_names.putAssumeCapacity(name_id, name_span);
+                            seen_on_heap = true;
+                        }
+                    } else if (seen_names.get(name_id)) |prev| {
                         try self.reportDuplicateIdentifierNamed(prev.start, self.lineAt(prev.start), name_id);
                         try self.reportDuplicateIdentifierNamed(name_span.start, self.lineAt(name_span.start), name_id);
                     } else {
@@ -13691,9 +13835,9 @@ pub const Parser = struct {
         const open = try self.expect(.open_bracket, "'[' to start tuple type");
         self.tuple_type_depth += 1;
         defer self.tuple_type_depth -= 1;
-        var elems: std.ArrayListUnmanaged(NodeId) = .empty;
+        var elems: SmallList(NodeId, 8) = .{};
         defer elems.deinit(self.gpa);
-        var labels: std.ArrayListUnmanaged(hir_mod.StringId) = .empty;
+        var labels: SmallList(hir_mod.StringId, 8) = .{};
         defer labels.deinit(self.gpa);
         var saw_optional = false;
         var saw_definite_rest = false;
@@ -13825,7 +13969,7 @@ pub const Parser = struct {
             );
             break :blk pos;
         };
-        return try self.builder.addTupleType(.{ .start = open.span.start, .end = end_pos }, elems.items, labels.items);
+        return try self.builder.addTupleType(.{ .start = open.span.start, .end = end_pos }, elems.slice(), labels.slice());
     }
 
     fn tupleRestOperandIsDefiniteArray(self: *Parser, node: NodeId) bool {
@@ -13998,7 +14142,7 @@ pub const Parser = struct {
                 return a.name == b.name;
             }
         };
-        var duplicate_members: std.ArrayListUnmanaged(DuplicateMember) = .empty;
+        var duplicate_members: SmallList(DuplicateMember, 16) = .{};
         defer duplicate_members.deinit(self.gpa);
         var method_optionality = std.AutoHashMapUnmanaged(hir_mod.StringId, MethodOptionality){};
         defer method_optionality.deinit(self.gpa);
@@ -14486,7 +14630,33 @@ pub const Parser = struct {
             });
             try out.append(self.gpa, member);
         }
-        for (duplicate_members.items, 0..) |candidate, candidate_index| {
+        const dup_items = duplicate_members.slice();
+        var has_any_duplicate = false;
+        if (dup_items.len > 1) {
+            if (dup_items.len <= 8) {
+                outer_dup: for (dup_items, 0..) |a, ai| {
+                    for (dup_items[ai + 1 ..]) |b| {
+                        if (a.sameKey(b)) {
+                            has_any_duplicate = true;
+                            break :outer_dup;
+                        }
+                    }
+                }
+            } else {
+                var seen_keys: std.AutoHashMapUnmanaged(u64, void) = .empty;
+                defer seen_keys.deinit(self.gpa);
+                try seen_keys.ensureTotalCapacity(self.gpa, @intCast(dup_items.len));
+                for (dup_items) |m| {
+                    const key: u64 = (@as(u64, @intFromBool(m.late_bound)) << 63) |
+                        @as(u64, if (m.late_bound) m.display_name else m.name);
+                    if (seen_keys.getOrPutAssumeCapacity(key).found_existing) {
+                        has_any_duplicate = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (has_any_duplicate) for (dup_items, 0..) |candidate, candidate_index| {
             var getter_count: usize = 0;
             var setter_count: usize = 0;
             var property_count: usize = 0;
@@ -14494,7 +14664,7 @@ pub const Parser = struct {
             var computed_display_name: ?hir_mod.StringId = null;
             var plain_property_display_name: ?hir_mod.StringId = null;
             var has_plain_property = false;
-            for (duplicate_members.items) |member| {
+            for (dup_items) |member| {
                 if (!member.sameKey(candidate)) continue;
                 switch (member.kind) {
                     .getter => getter_count += 1,
@@ -14520,7 +14690,7 @@ pub const Parser = struct {
                 std.mem.startsWith(u8, self.interner.get(candidate.name), "Symbol.");
             var first_type_node: NodeId = hir_mod.none_node_id;
             if (identical_well_known_computed_properties) {
-                for (duplicate_members.items) |member| {
+                for (dup_items) |member| {
                     if (!member.sameKey(candidate)) continue;
                     if (member.kind != .property or !member.is_computed or member.type_node == hir_mod.none_node_id) {
                         identical_well_known_computed_properties = false;
@@ -14548,7 +14718,7 @@ pub const Parser = struct {
                 (property_count > 0 and method_count > 0);
             if (!invalid_group) continue;
             var already_reported = false;
-            for (duplicate_members.items[0..candidate_index]) |prior| {
+            for (dup_items[0..candidate_index]) |prior| {
                 if (prior.sameKey(candidate) and prior.span.start == candidate.span.start) {
                     already_reported = true;
                     break;
@@ -14565,7 +14735,7 @@ pub const Parser = struct {
                     display_name,
                 );
             }
-        }
+        };
         return self.type_member_list_leave_close;
     }
 
@@ -16378,7 +16548,10 @@ pub const Parser = struct {
             if (is_async) self.async_function_depth += 1;
             const prev_generator_depth = self.generator_depth;
             self.generator_depth = 0;
+            const prev_param_initializer_depth = self.param_initializer_depth;
+            self.param_initializer_depth = 0;
             defer {
+                self.param_initializer_depth = prev_param_initializer_depth;
                 self.generator_depth = prev_generator_depth;
                 self.function_depth -= 1;
                 if (is_async) self.async_function_depth -= 1;
@@ -16673,7 +16846,10 @@ pub const Parser = struct {
         if (is_async) self.async_function_depth += 1;
         const prev_generator_depth = self.generator_depth;
         self.generator_depth = 0;
+        const prev_param_initializer_depth = self.param_initializer_depth;
+        self.param_initializer_depth = 0;
         defer {
+            self.param_initializer_depth = prev_param_initializer_depth;
             self.generator_depth = prev_generator_depth;
             self.function_depth -= 1;
             if (is_async) self.async_function_depth -= 1;
@@ -16725,16 +16901,24 @@ pub const Parser = struct {
         var paren_depth: u32 = 0;
         var bracket_depth: u32 = 0;
         var brace_depth: u32 = 0;
+        var angle_depth: u32 = 0;
+        var in_type_ann = false;
         var at_parameter_start = true;
         var i = open_idx + 1;
         while (i < close_idx) : (i += 1) {
             const kind = self.tokens[i].kind;
-            const at_top = paren_depth == 0 and bracket_depth == 0 and brace_depth == 0;
+            const at_top = paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and angle_depth == 0;
             if (at_top) {
                 if (at_parameter_start and kind == .open_paren) return true;
                 if (kind == .comma) {
                     at_parameter_start = true;
+                    in_type_ann = false;
                     continue;
+                }
+                if (kind == .colon) {
+                    in_type_ann = true;
+                } else if (kind == .equal) {
+                    in_type_ann = false;
                 }
                 if (at_parameter_start) at_parameter_start = false;
             }
@@ -16750,6 +16934,21 @@ pub const Parser = struct {
                 .open_brace => brace_depth += 1,
                 .close_brace => if (brace_depth > 0) {
                     brace_depth -= 1;
+                },
+                .less_than => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    angle_depth += 1;
+                },
+                .less_less => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    angle_depth += 2;
+                },
+                .greater_than => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and angle_depth > 0) {
+                    angle_depth -= 1;
+                },
+                .greater_greater => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    angle_depth -|= 2;
+                },
+                .greater_greater_greater => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    angle_depth -|= 3;
                 },
                 else => {},
             }
@@ -16871,7 +17070,10 @@ pub const Parser = struct {
         if (is_async) self.async_function_depth += 1;
         const prev_generator_depth = self.generator_depth;
         self.generator_depth = 0;
+        const prev_param_initializer_depth = self.param_initializer_depth;
+        self.param_initializer_depth = 0;
         defer {
+            self.param_initializer_depth = prev_param_initializer_depth;
             self.generator_depth = prev_generator_depth;
             self.function_depth -= 1;
             if (is_async) self.async_function_depth -= 1;
@@ -16909,14 +17111,76 @@ pub const Parser = struct {
     /// Conservative: we bail on tokens that don't appear in TS
     /// type-arg lists (assignment, semicolon, EOF, etc.) since they
     /// indicate the `<` was a comparison.
+    /// Skip a balanced `()`, `[]`, or `{}` inside a speculative type-argument
+    /// scan, rejecting expression-only tokens (`as` outside mapped-type
+    /// `[...]`, `satisfies`, `=`, `;`, logical `||`/`&&`/`??`) inside `(...)`
+    /// so relational/ternary comparisons like `(a as number) < (b as number) ? -1 : (a as number) > (b as number)`
+    /// are never mistaken for generic type arguments.
+    fn skipTypeArgBalancedFrom(self: *Parser, start: u32) ?u32 {
+        if (start >= self.tokens.len) return null;
+        const opener = self.tokens[start].kind;
+        switch (opener) {
+            .open_paren, .open_bracket, .open_brace => {},
+            else => return null,
+        }
+        var paren_depth: i32 = if (opener == .open_paren) 1 else 0;
+        var bracket_depth: i32 = if (opener == .open_bracket) 1 else 0;
+        var brace_depth: i32 = if (opener == .open_brace) 1 else 0;
+        var i: u32 = start + 1;
+        while (i < self.tokens.len) : (i += 1) {
+            const tk = self.tokens[i].kind;
+            switch (tk) {
+                .open_paren => paren_depth += 1,
+                .close_paren => {
+                    paren_depth -= 1;
+                    if (paren_depth < 0) return null;
+                    if (opener == .open_paren and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) return i + 1;
+                },
+                .open_bracket => bracket_depth += 1,
+                .close_bracket => {
+                    bracket_depth -= 1;
+                    if (bracket_depth < 0) return null;
+                    if (opener == .open_bracket and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) return i + 1;
+                },
+                .open_brace => brace_depth += 1,
+                .close_brace => {
+                    brace_depth -= 1;
+                    if (brace_depth < 0) return null;
+                    if (opener == .open_brace and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) return i + 1;
+                },
+                .kw_as => if (bracket_depth == 0 and brace_depth == 0) return null,
+                .kw_satisfies,
+                .equal,
+                .pipe_pipe,
+                .ampersand_ampersand,
+                .question_question,
+                .question_dot,
+                .invalid,
+                .eof,
+                => return null,
+                .semicolon => if (brace_depth == 0) return null,
+                else => {},
+            }
+        }
+        return null;
+    }
+
     fn findCallTypeArgsEnd(self: *Parser, start: u32) ?u32 {
-        if (start >= self.tokens.len or self.tokens[start].kind != .less_than) return null;
-        var depth: i32 = 1;
+        if (start >= self.tokens.len) return null;
+        const started_with_less_less = self.tokens[start].kind == .less_less;
+        var depth: i32 = switch (self.tokens[start].kind) {
+            .less_than => 1,
+            .less_less => 2,
+            else => return null,
+        };
+        var saw_arrow_at_depth1 = false;
+        var saw_extends = false;
         var i: u32 = start + 1;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
             switch (tk) {
                 .less_than => depth += 1,
+                .less_less => depth += 2,
                 .greater_than, .greater_greater, .greater_greater_greater => {
                     const count: u8 = switch (tk) {
                         .greater_than => 1,
@@ -16928,6 +17192,7 @@ pub const Parser = struct {
                     while (n < count) : (n += 1) {
                         depth -= 1;
                         if (depth == 0) {
+                            if (started_with_less_less and !saw_arrow_at_depth1) return null;
                             // Next token must be `(` or a template
                             // literal for this to be a generic call /
                             // tagged-template call.
@@ -16945,20 +17210,62 @@ pub const Parser = struct {
                 },
                 // Balanced delimiters that may appear inside type args.
                 .open_paren, .open_bracket, .open_brace => {
-                    if (self.skipBalancedFrom(i)) |after| {
+                    if (self.skipTypeArgBalancedFrom(i)) |after| {
                         i = after - 1; // -1 because the loop increments
                     } else return null;
                 },
-                // Logical operators cannot occur in a type-argument list.
+                // Function types `(...) => R` and constructor types `new (...) => R`
+                // inside type arguments always have `)` immediately before `=>`.
+                // Bare identifier arrows (`c => ...`) are expressions, not types.
+                .arrow => {
+                    if (i == 0 or self.tokens[i - 1].kind != .close_paren) return null;
+                    if (depth == 1) saw_arrow_at_depth1 = true;
+                },
+                .kw_extends => saw_extends = true,
+                .question => if (!saw_extends) return null,
+                // Logical / expression-only operators cannot occur in a type-argument list.
                 // Otherwise `x < (a ? b : c) || x > (d)` is mistaken for
                 // a generic call spanning both relational expressions.
+                .close_paren,
+                .close_bracket,
+                .close_brace,
+                .kw_as,
+                .kw_satisfies,
                 .equal,
+                .equal_equal,
+                .equal_equal_equal,
+                .bang_equal,
+                .bang_equal_equal,
+                .less_than_equal,
+                .greater_than_equal,
+                .plus,
+                .percent,
+                .plus_plus,
+                .minus_minus,
+                .plus_equal,
+                .minus_equal,
+                .asterisk_equal,
+                .slash_equal,
                 .semicolon,
-                .arrow,
                 .question_dot,
                 .pipe_pipe,
                 .ampersand_ampersand,
                 .question_question,
+                .kw_return,
+                .kw_if,
+                .kw_else,
+                .kw_for,
+                .kw_while,
+                .kw_do,
+                .kw_switch,
+                .kw_throw,
+                .kw_var,
+                .kw_let,
+                .kw_break,
+                .kw_continue,
+                .kw_try,
+                .kw_catch,
+                .kw_finally,
                 .invalid,
                 .eof,
                 => return null,
@@ -16969,13 +17276,21 @@ pub const Parser = struct {
     }
 
     fn findInstantiationTypeArgsEnd(self: *Parser, start: u32) ?u32 {
-        if (start >= self.tokens.len or self.tokens[start].kind != .less_than) return null;
-        var depth: i32 = 1;
+        if (start >= self.tokens.len) return null;
+        const started_with_less_less = self.tokens[start].kind == .less_less;
+        var depth: i32 = switch (self.tokens[start].kind) {
+            .less_than => 1,
+            .less_less => 2,
+            else => return null,
+        };
+        var saw_arrow_at_depth1 = false;
+        var saw_extends = false;
         var i: u32 = start + 1;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
             switch (tk) {
                 .less_than => depth += 1,
+                .less_less => depth += 2,
                 .greater_than, .greater_greater, .greater_greater_greater => {
                     const count: u8 = switch (tk) {
                         .greater_than => 1,
@@ -16987,23 +17302,63 @@ pub const Parser = struct {
                     while (n < count) : (n += 1) {
                         depth -= 1;
                         if (depth == 0) {
+                            if (started_with_less_less and !saw_arrow_at_depth1) return null;
                             const next = i + 1;
                             return if (self.canFollowInstantiationTypeArguments(next)) next else null;
                         }
                     }
                 },
                 .open_paren, .open_bracket, .open_brace => {
-                    if (self.skipBalancedFrom(i)) |after| {
+                    if (self.skipTypeArgBalancedFrom(i)) |after| {
                         i = after - 1;
                     } else return null;
                 },
+                .arrow => {
+                    if (i == 0 or self.tokens[i - 1].kind != .close_paren) return null;
+                    if (depth == 1) saw_arrow_at_depth1 = true;
+                },
+                .kw_extends => saw_extends = true,
+                .question => if (!saw_extends) return null,
+                .close_paren,
+                .close_bracket,
+                .close_brace,
+                .kw_as,
+                .kw_satisfies,
                 .equal,
+                .equal_equal,
+                .equal_equal_equal,
+                .bang_equal,
+                .bang_equal_equal,
+                .less_than_equal,
+                .greater_than_equal,
+                .plus,
+                .percent,
+                .plus_plus,
+                .minus_minus,
+                .plus_equal,
+                .minus_equal,
+                .asterisk_equal,
+                .slash_equal,
                 .semicolon,
-                .arrow,
                 .question_dot,
                 .pipe_pipe,
                 .ampersand_ampersand,
                 .question_question,
+                .kw_return,
+                .kw_if,
+                .kw_else,
+                .kw_for,
+                .kw_while,
+                .kw_do,
+                .kw_switch,
+                .kw_throw,
+                .kw_var,
+                .kw_let,
+                .kw_break,
+                .kw_continue,
+                .kw_try,
+                .kw_catch,
+                .kw_finally,
                 .invalid,
                 .eof,
                 => return null,
@@ -17034,9 +17389,9 @@ pub const Parser = struct {
     fn parseExplicitCallTypeArgs(self: *Parser, after_gt: u32) ParseError![]NodeId {
         var args: std.ArrayListUnmanaged(NodeId) = .empty;
         errdefer args.deinit(self.gpa);
-        // Skip the opening `<`.
-        std.debug.assert(self.peek().kind == .less_than);
-        _ = self.advance();
+        // Skip the opening `<` (splitting `<<` for `fn<<T>() => T>(...)`).
+        std.debug.assert(self.peek().kind == .less_than or self.peek().kind == .less_less);
+        _ = try self.consumeTypeLess("'<'");
         while (self.peek().kind != .greater_than) {
             const t = try self.parseTypeAnnotation();
             try args.append(self.gpa, t);
@@ -18684,12 +19039,15 @@ pub const Parser = struct {
     /// return true if we eventually hit `=>` at the top level. Don't cross
     /// ASI into a later statement and attach its arrow to a ternary arm.
     fn scanForArrowAfterColon(self: *Parser, idx: u32) bool {
-        var depth: i32 = 0;
+        var paren_depth: i32 = 0;
+        var brace_depth: i32 = 0;
+        var bracket_depth: i32 = 0;
+        var angle_depth: i32 = 0;
         var i: u32 = idx;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
-            if (self.typeCloserEndsInArrow(i, depth)) return true;
-            if (depth == 0) {
+            if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0 and self.typeCloserEndsInArrow(i, angle_depth)) return true;
+            if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0 and angle_depth == 0) {
                 if (tk == .arrow) return true;
                 if (self.arrowReturnTypeHasStatementBoundary(i) or tk == .semicolon or tk == .comma or tk == .close_paren or
                     tk == .close_brace or tk == .close_bracket or tk == .eof)
@@ -18698,15 +19056,35 @@ pub const Parser = struct {
                 }
             }
             switch (tk) {
-                .less_than, .open_paren, .open_brace, .open_bracket => depth += 1,
-                .greater_than, .close_paren, .close_brace, .close_bracket => {
-                    if (depth > 0) depth -= 1;
+                .open_paren => paren_depth += 1,
+                .close_paren => if (paren_depth > 0) {
+                    paren_depth -= 1;
+                },
+                .open_brace => brace_depth += 1,
+                .close_brace => if (brace_depth > 0) {
+                    brace_depth -= 1;
+                },
+                .open_bracket => bracket_depth += 1,
+                .close_bracket => if (bracket_depth > 0) {
+                    bracket_depth -= 1;
+                },
+                .less_than => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
+                    angle_depth += 1;
+                },
+                .greater_than => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0 and angle_depth > 0) {
+                    angle_depth -= 1;
                 },
                 // The lexer packs nested generic closers into shift tokens.
-                // Count every closer here without changing expression tokens.
-                .greater_than_equal => depth = @max(0, depth - 1),
-                .greater_greater, .greater_greater_equal => depth = @max(0, depth - 2),
-                .greater_greater_greater, .greater_greater_greater_equal => depth = @max(0, depth - 3),
+                // Count every closer here without collapsing unrelated parens/braces.
+                .greater_than_equal => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 1);
+                },
+                .greater_greater, .greater_greater_equal => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 2);
+                },
+                .greater_greater_greater, .greater_greater_greater_equal => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 3);
+                },
                 else => {},
             }
         }
@@ -18726,13 +19104,15 @@ pub const Parser = struct {
     }
 
     fn scanForMissingArrowBlockAfterColon(self: *Parser, idx: u32) bool {
-        var depth: i32 = 0;
+        var paren_depth: i32 = 0;
+        var bracket_depth: i32 = 0;
+        var angle_depth: i32 = 0;
         var saw_type_token = false;
         var i: u32 = idx;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
-            if (self.typeCloserEndsInArrow(i, depth)) return false;
-            if (depth == 0) {
+            if (paren_depth == 0 and bracket_depth == 0 and self.typeCloserEndsInArrow(i, angle_depth)) return false;
+            if (paren_depth == 0 and bracket_depth == 0 and angle_depth == 0) {
                 if (tk == .open_brace) return saw_type_token;
                 if (self.arrowReturnTypeHasStatementBoundary(i) or tk == .semicolon or tk == .comma or tk == .close_paren or
                     tk == .close_brace or tk == .close_bracket or tk == .eof)
@@ -18742,13 +19122,29 @@ pub const Parser = struct {
                 saw_type_token = true;
             }
             switch (tk) {
-                .less_than, .open_paren, .open_bracket => depth += 1,
-                .greater_than, .close_paren, .close_bracket => {
-                    if (depth > 0) depth -= 1;
+                .open_paren => paren_depth += 1,
+                .close_paren => if (paren_depth > 0) {
+                    paren_depth -= 1;
                 },
-                .greater_than_equal => depth = @max(0, depth - 1),
-                .greater_greater, .greater_greater_equal => depth = @max(0, depth - 2),
-                .greater_greater_greater, .greater_greater_greater_equal => depth = @max(0, depth - 3),
+                .open_bracket => bracket_depth += 1,
+                .close_bracket => if (bracket_depth > 0) {
+                    bracket_depth -= 1;
+                },
+                .less_than => if (paren_depth == 0 and bracket_depth == 0) {
+                    angle_depth += 1;
+                },
+                .greater_than => if (paren_depth == 0 and bracket_depth == 0 and angle_depth > 0) {
+                    angle_depth -= 1;
+                },
+                .greater_than_equal => if (paren_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 1);
+                },
+                .greater_greater, .greater_greater_equal => if (paren_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 2);
+                },
+                .greater_greater_greater, .greater_greater_greater_equal => if (paren_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 3);
+                },
                 else => {},
             }
         }
@@ -19886,12 +20282,12 @@ pub const Parser = struct {
                     const sp: Span = .{ .start = self.hir.spanOf(node).start, .end = close_pos };
                     node = try self.builder.addCall(sp, node, args);
                 },
-                .less_than => {
+                .less_than, .less_less => {
                     // Speculative: `id<T, U>(...)` — explicit type args
                     // for a generic call. We accept the form only when
                     // a matching `>` is followed immediately by `(` or
                     // a tagged-template literal. Otherwise we bail out
-                    // and leave `<` to the binop path.
+                    // and leave `<` / `<<` to the binop path.
                     if (self.findCallTypeArgsEnd(self.cursor)) |after_gt| {
                         // `super<T>(...)` — TS2754 fires unconditionally at
                         // the `<`, mirroring typescript-go parser.go where
@@ -19933,7 +20329,7 @@ pub const Parser = struct {
                         }
                         const end_pos = if (self.cursor > 0) self.tokens[self.cursor - 1].span.end else self.hir.spanOf(node).end;
                         const sp: Span = .{ .start = self.hir.spanOf(node).start, .end = end_pos };
-                        node = try self.builder.addCallWithTypeArgs(sp, node, &.{}, type_args);
+                        node = try self.builder.addInstantiationExpression(sp, node, type_args);
                     } else break;
                 },
                 .open_bracket => {
@@ -20289,7 +20685,7 @@ pub const Parser = struct {
                 const id = try self.internStringLiteral(t);
                 return try self.builder.addLiteralString(tokenSpan(t), id);
             },
-            .regex_literal, .slash => {
+            .regex_literal, .slash, .slash_equal => {
                 return try self.parseRegexLiteralExpression();
             },
             .no_substitution_template => {
@@ -20690,10 +21086,9 @@ pub const Parser = struct {
                             defer self.gpa.free(type_args);
                             try self.reportTypeArgumentsOnlyInTsIfNeeded(type_args);
                             const end_pos = self.tokens[self.cursor - 1].span.end;
-                            return try self.builder.addCallWithTypeArgs(
+                            return try self.builder.addInstantiationExpression(
                                 .{ .start = t.span.start, .end = end_pos },
                                 callee,
-                                &.{},
                                 type_args,
                             );
                         }
@@ -20917,6 +21312,7 @@ pub const Parser = struct {
         return switch (self.hir.kindOf(operand)) {
             .identifier => !self.isThisIdentifier(operand),
             .member_access, .element_access => true,
+            .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => self.isValidUpdateOperand(hir_mod.asExpressionOf(self.hir, operand).expr),
             else => false,
         };
     }
@@ -21078,9 +21474,18 @@ pub const Parser = struct {
         // approximation when the operand lacks a token line.
         const diag_line = op_tok.line;
         try self.reportInvalidStrictIdentifierNode(operand);
-        switch (self.hir.kindOf(operand)) {
+        var unwrapped_target = operand;
+        while (true) {
+            switch (self.hir.kindOf(unwrapped_target)) {
+                .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => {
+                    unwrapped_target = hir_mod.asExpressionOf(self.hir, unwrapped_target).expr;
+                },
+                else => break,
+            }
+        }
+        switch (self.hir.kindOf(unwrapped_target)) {
             .identifier => {
-                const id = hir_mod.identifierOf(self.hir, operand);
+                const id = hir_mod.identifierOf(self.hir, unwrapped_target);
                 if (std.mem.eql(u8, self.interner.get(id.name), "this")) {
                     try self.reportCodeAt(diag_pos, diag_line, 2357, "The operand of an increment or decrement operator must be a variable or a property access.");
                 }
@@ -21196,14 +21601,9 @@ pub const Parser = struct {
     }
 
     fn lineForPos(self: *const Parser, pos: u32) u32 {
-        var line: u32 = 1;
-        var i: usize = 0;
         const raw: usize = @intCast(pos);
         const end: usize = @min(raw, self.source.len);
-        while (i < end) : (i += 1) {
-            if (self.source[i] == '\n') line += 1;
-        }
-        return line;
+        return 1 + @as(u32, @intCast(std.mem.count(u8, self.source[0..end], "\n")));
     }
 
     fn reportJsxCommaExpressionIfNeeded(self: *Parser, expr: NodeId) ParseError!void {
@@ -22148,8 +22548,11 @@ pub const Parser = struct {
                 if (t.span.start >= end) return end;
             }
             if (t.span.start > last_child_end and self.jsxTextShouldBecomeChild(last_child_end, t.span.start)) {
-                try self.reportJsxTextStrayTokens(last_child_end, self.lineAt(last_child_end), t.span.start);
-                const id = self.interner.intern(self.source[last_child_end..t.span.start]) catch return error.OutOfMemory;
+                const text_bytes = self.source[last_child_end..t.span.start];
+                if (std.mem.indexOfAny(u8, text_bytes, ">}") != null) {
+                    try self.reportJsxTextStrayTokens(last_child_end, self.lineAt(last_child_end), t.span.start);
+                }
+                const id = self.interner.intern(text_bytes) catch return error.OutOfMemory;
                 const text = try self.builder.addLiteralString(.{ .start = last_child_end, .end = t.span.start }, id);
                 try out.append(self.gpa, text);
                 last_child_end = t.span.start;
@@ -22336,17 +22739,17 @@ pub const Parser = struct {
         const saved_disallow_arrow_rt = self.disallow_arrow_return_type;
         self.disallow_arrow_return_type = false;
         defer self.disallow_arrow_return_type = saved_disallow_arrow_rt;
-        var elements: std.ArrayListUnmanaged(NodeId) = .empty;
+        var elements: SmallList(NodeId, 8) = .{};
         defer elements.deinit(self.gpa);
         while (self.peek().kind != .close_bracket and self.peek().kind != .eof) {
             if (self.peek().kind == .close_brace or self.peek().kind == .close_paren) {
                 const close = self.peek();
-                if (close.kind == .close_paren and elements.items.len > 0) {
+                if (close.kind == .close_paren and elements.slice().len > 0) {
                     try self.reportCodeAt(close.span.start, close.line, 1005, "',' expected.");
                 } else {
                     try self.reportCodeAt(close.span.start, close.line, 1137, "Expression or comma expected.");
                 }
-                return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = close.span.start }, elements.items);
+                return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = close.span.start }, elements.slice());
             }
             if (self.peek().kind == .comma) {
                 // Hole — represent as `none` for now. (TS treats
@@ -22376,7 +22779,7 @@ pub const Parser = struct {
             if (self.peek().kind == .semicolon) {
                 try self.reportCodeAt(self.peek().span.start, self.peek().line, 1005, "',' expected.");
                 const end = if (self.cursor > 0) self.tokens[self.cursor - 1].span.end else start.span.end;
-                return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = end }, elements.items);
+                return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = end }, elements.slice());
             }
             if (arrayLiteralElementCanStart(self.peek().kind)) {
                 try self.reportCodeAt(self.peek().span.start, self.peek().line, 1005, "',' expected.");
@@ -22389,12 +22792,12 @@ pub const Parser = struct {
                 } else {
                     try self.reportCodeAt(close.span.start, close.line, 1137, "Expression or comma expected.");
                 }
-                return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = close.span.start }, elements.items);
+                return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = close.span.start }, elements.slice());
             }
             break;
         }
         const close = try self.expectClosingMatch(.close_bracket, "']' to close array literal", start.span.start, "[", "]");
-        return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = close.span.end }, elements.items);
+        return try self.builder.addArrayLiteral(.{ .start = start.span.start, .end = close.span.end }, elements.slice());
     }
 
     fn parseObjectLiteral(self: *Parser) ParseError!NodeId {
@@ -22697,7 +23100,10 @@ pub const Parser = struct {
                     self.function_depth += 1;
                     const prev_generator_depth = self.generator_depth;
                     self.generator_depth = 0;
+                    const prev_param_initializer_depth = self.param_initializer_depth;
+                    self.param_initializer_depth = 0;
                     defer {
+                        self.param_initializer_depth = prev_param_initializer_depth;
                         self.generator_depth = prev_generator_depth;
                         self.function_depth -= 1;
                     }
@@ -22947,6 +23353,9 @@ pub const Parser = struct {
                     const prev_generator_depth = self.generator_depth;
                     self.generator_depth = if (method_is_generator) prev_generator_depth + 1 else 0;
                     defer self.generator_depth = prev_generator_depth;
+                    const prev_param_initializer_depth = self.param_initializer_depth;
+                    self.param_initializer_depth = 0;
+                    defer self.param_initializer_depth = prev_param_initializer_depth;
                     self.function_depth += 1;
                     if (method_is_async) self.async_function_depth += 1;
                     defer {
@@ -24666,6 +25075,48 @@ test "parser: arrow return lookahead stops before later statements" {
         const body = hir_mod.blockStmts(&s.hir, hir_mod.fnDeclOf(&s.hir, stmts[0]).body);
         try T.expectEqual(hir_mod.NodeKind.conditional, s.hir.kindOf(hir_mod.varDeclOf(&s.hir, body[0]).init));
     }
+}
+
+test "parser: generic calls and instantiations with function type arguments" {
+    const cases = [_][]const u8{
+        "const x = fn<() => unknown>(a);",
+        "const x = arr.reduceRight<() => unknown>((next, wrap) => () => wrap(next), base)();",
+        "const x = cond ? arr.reduceRight<() => unknown>((next, wrap) => () => wrap(next), base)() : base();",
+        "const x = fn<(a: string, b: number) => Promise<void>>(cb);",
+        "const x = fn<new (x: number) => Foo>(Ctor);",
+        "const x = fn<<T>(x: T) => T>(id);",
+        "const x = fn<() => () => unknown>(factory);",
+        "const g = fn<() => unknown>;",
+    };
+    for (cases) |source| {
+        var s = try newTestSetup(source);
+        defer destroyTestSetup(s);
+        _ = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
+
+    // Bare-identifier arrow functions after a relational `<` must still not
+    // be mistaken for generic calls.
+    var s2 = try newTestSetup("foo(a < b, c => d > (e));");
+    defer destroyTestSetup(s2);
+    const root2 = try s2.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s2.parser.diagnostics.items.len);
+    const stmts2 = hir_mod.blockStmts(&s2.hir, root2);
+    try T.expectEqual(@as(usize, 1), stmts2.len);
+    const call2 = stmts2[0];
+    try T.expectEqual(hir_mod.NodeKind.call_expr, s2.hir.kindOf(call2));
+    try T.expectEqual(@as(usize, 2), hir_mod.callArgs(&s2.hir, call2).len);
+
+    // Bitshift chains `a << b >> (c)` must still parse as binary ops, not generic calls.
+    var s3 = try newTestSetup("const y = a << b >> (c);");
+    defer destroyTestSetup(s3);
+    const root3 = try s3.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s3.parser.diagnostics.items.len);
+    const stmts3 = hir_mod.blockStmts(&s3.hir, root3);
+    try T.expectEqual(@as(usize, 1), stmts3.len);
+    const init3 = hir_mod.varDeclOf(&s3.hir, stmts3[0]).init;
+    try T.expectEqual(hir_mod.NodeKind.binary_op, s3.hir.kindOf(init3));
+    try T.expectEqual(hir_mod.BinOp.shr, hir_mod.binopOf(&s3.hir, init3).op);
 }
 
 test "parser: logical comparison chains are not generic calls" {
@@ -38013,5 +38464,62 @@ test "parser: runtime setter initializers retain checked grammar without parse e
     try T.expectEqual(@as(u32, 2), countDiag(s, 1052));
     for (s.parser.diagnostics.items) |diagnostic| {
         try T.expect(!diagnosticIsSyntacticParseError(diagnostic));
+    }
+}
+
+test "parser: chained as-assertion relational ternaries are not mistaken for generic calls" {
+    const source =
+        \\function ascending(a: unknown, b: unknown): number {
+        \\  return (a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : (a as number) >= (b as number) ? 0 : NaN;
+        \\}
+    ;
+    var s = try newTestSetup(source);
+    defer destroyTestSetup(s);
+    _ = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+}
+
+test "parser: non-null and type-asserted lvalues allow increment and decrement" {
+    const source =
+        \\const templates: number[] = [0];
+        \\templates[templates.length - 1]!++;
+        \\templates[templates.length - 1]!--;
+        \\++templates[0]!;
+        \\(templates[0] as number)++;
+    ;
+    var s = try newTestSetup(source);
+    defer destroyTestSetup(s);
+    _ = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+}
+
+test "parser: nested async function and arrow bodies inside parameter initializers allow await" {
+    const source =
+        \\async function plan(
+        \\  specs: string[],
+        \\  deps: (domain: string) => Promise<string[]> = async domain => (await fetchDeps(domain)).map(x => x),
+        \\  fnDefault = async function(d: string) { return await fetchDeps(d); },
+        \\) {
+        \\  return deps(specs[0]!);
+        \\}
+    ;
+    var s = try newTestSetup(source);
+    defer destroyTestSetup(s);
+    _ = try s.parser.parseSourceFile();
+    try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+}
+
+test "parser: postfix bang before slash, arrow generic fn type param, and ternary comparison arrows" {
+    const cases = [_][]const u8{
+        "const pct = Math.round((finite(x)! / budget) * 1000) / 10;",
+        "setInterval(fn, this.options.windowSize! / 2) // cleanup",
+        "const liveBox = (instance = live(), extra: Record<string, (...args: any[]) => unknown> = {}) => extra;",
+        "const executeFunc = stmt ? (isSelect ? (params.length > 0 ? () => stmt.all(...params) : () => stmt.all()) : (params.length > 0 ? () => stmt.run(...params) : () => stmt.run())) : null;",
+    };
+    for (cases) |src| {
+        var s = try newTestSetup(src);
+        defer destroyTestSetup(s);
+        _ = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
     }
 }

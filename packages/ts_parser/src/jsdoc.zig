@@ -129,6 +129,7 @@ pub fn parse(gpa: std.mem.Allocator, body: []const u8) ![]Tag {
 }
 
 fn nextInlineTagStart(line: []const u8, start: usize) ?usize {
+    if (start >= line.len or std.mem.indexOfScalarPos(u8, line, start, '@') == null) return null;
     var braces: usize = 0;
     var parens: usize = 0;
     var brackets: usize = 0;
@@ -393,6 +394,7 @@ fn parseTypeExpression(rest: []const u8) ?ParsedTypeExpression {
 /// primary/postfix type. `T?[]` and `T?!` are parse errors at `?`; callers use
 /// the offset both for diagnostics and for TS-like tag recovery.
 pub fn firstInvalidPostfixNullableOffset(type_text: []const u8) ?usize {
+    if (std.mem.indexOfScalar(u8, type_text, '?') == null) return null;
     var paren_depth: i32 = 0;
     var bracket_depth: i32 = 0;
     var brace_depth: i32 = 0;

@@ -13,6 +13,8 @@
   }
   const builtins = globalThis.__home_tool_builtins || Object.create(null);
   delete globalThis.__home_tool_builtins;
+  const AsyncLocalStorageCtor = builtins['node:async_hooks'] && builtins['node:async_hooks'].AsyncLocalStorage;
+  const evalAncestry = typeof AsyncLocalStorageCtor === 'function' ? new AsyncLocalStorageCtor() : null;
   function isBuiltin(request) {
     return Object.prototype.hasOwnProperty.call(builtins, request);
   }
@@ -137,7 +139,14 @@
     error.code = code;
     return error;
   }
+  const mockedRecords = Object.create(null);
+  function isCompatMode() {
+    return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
+  }
   function link(specifier, parentPath, importMode) {
+    if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
+      return mockedRecords[specifier];
+    }
     if (isBuiltin(specifier)) {
       const key = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
       if (!builtinRecords[key]) builtinRecords[key] = { builtin: true, exports: builtins[specifier] };
@@ -145,7 +154,15 @@
     }
     const resolved = resolveNative(specifier, parentPath || '', true, importMode);
     if (resolved === null) throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
-    if (Object.prototype.hasOwnProperty.call(records, resolved.path)) return records[resolved.path];
+    if (Object.prototype.hasOwnProperty.call(records, resolved.path)) {
+      if (isCompatMode()) {
+        const existing = records[resolved.path];
+        if ((existing.state === 'evaluated' && !existing.mocked && !Object.prototype.hasOwnProperty.call(Module._cache, resolved.path)) || existing.state === 'failed') {
+          delete records[resolved.path];
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(records, resolved.path)) return records[resolved.path];
+    }
     const payload = resolveNative(resolved.path, '');
     if (payload === null) throw new Error(`cannot emit module ${resolved.path}`);
     const record = { payload: payload, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
@@ -183,6 +200,7 @@
     }
     return root;
   }
+  let instantiatingGraph = false;
   function prepare(record, asMain, parent) {
     const payload = record.payload;
     const module = new Module(payload.path, parent);
@@ -213,18 +231,41 @@
       const dependency = edge.record;
       if (dependency.builtin) return dependency.exports;
       if (dependency.state === 'failed') throw dependency.error;
-      if (dependency.asynchronous && dependency.state !== 'evaluated') throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
+      if (dependency.asynchronous && dependency.state !== 'evaluated' && !dependency.executingBody) throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
       const mod = dependency.module || Module._cache[dependency.payload.path];
-      if (!mod) throw moduleError('ERR_HOME_MODULE_LINK', `Dependency module not initialized: ${request}`);
+      if (!mod) {
+        if (instantiatingGraph) return {};
+        throw moduleError('ERR_HOME_MODULE_LINK', `Dependency module not initialized: ${request}`);
+      }
       return mod.exports;
     }
     function dynamicImport(specifier, options) {
       let request;
+      const callerAncestry = evalAncestry ? evalAncestry.getStore() : null;
+      const compatMode = isCompatMode();
       try {
         // EvaluateImportCall performs ToString now (string hint, rejecting
         // Symbols), but reports conversion/loading failures through a promise.
         request = `${specifier}`;
-        if (options !== undefined) throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+        if (options !== undefined) {
+          if (!compatMode || options === null || typeof options !== 'object') {
+            throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+          }
+          const attr = options.with !== undefined ? options.with : options.assert;
+          if (attr !== undefined) {
+            if (attr === null || typeof attr !== 'object') {
+              throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+            }
+            const keys = Object.keys(attr);
+            for (let i = 0; i < keys.length; i++) {
+              if (keys[i] !== 'type' || attr.type !== 'json') {
+                throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+              }
+            }
+          } else if (Object.keys(options).length > 0) {
+            throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+          }
+        }
         if (request.slice(0, 5).toLowerCase() === 'file:') {
           if (request.includes('?') || request.includes('#')) throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import URL queries and fragments are not implemented');
           request = builtins['node:url'].fileURLToPath(request);
@@ -240,11 +281,11 @@
       // The static graph and explicit source require() remain independent.
       return Promise.resolve().then(function() {
         const root = graph(request, payload.path, true);
-        if (!root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
-        return evaluateAsync(root, false, []);
+        if (!compatMode && !root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
+        return evaluateAsync(root, false, [], callerAncestry);
       }).then(namespaceFor);
     }
-    record.execute = function() {
+    record.execute = function(evalDepsFn) {
       if (payload.format === 'json') {
         module.exports = JSON.parse(payload.source);
         return;
@@ -264,16 +305,213 @@
       // Attribute retained function/async frames to this emitted module. The
       // encoded file URL keeps path line breaks out of the directive; the
       // suffix distinguishes generated positions from original TS locations.
-      const factorySource = `(function(${payload.metaBinding}, module, ${payload.importBinding || '__home_unused_import'}, ${payload.dynamicImportBinding || '__home_unused_dynamic_import'}) { return ${!payload.esModule && record.asynchronous ? 'async ' : ''}function(exports, require, ${payload.moduleBinding || 'module'}, __filename, __dirname) {\n${strict}${source}\n}; })\n//# sourceURL=${metadata.url}?home-emitted`;
+      const factorySource = `(function(${payload.metaBinding}, module, ${payload.importBinding || '__home_unused_import'}, ${payload.dynamicImportBinding || '__home_unused_dynamic_import'}, ${payload.evalDepsBinding || '__home_unused_eval_deps'}) { return ${!payload.esModule && record.asynchronous ? 'async ' : ''}function(exports, require, ${payload.moduleBinding || 'module'}, __filename, __dirname) {\n${strict}${source}\n}; })\n//# sourceURL=${metadata.url}?home-emitted`;
       // Zig-js retains the directive without a new evaluation boundary, so
       // its enclosing evaluation budget remains shared across module loads.
       const factory = rawEvaluate ? rawEvaluate(factorySource, `${metadata.url}?home-emitted`) : (0, eval)(factorySource);
-      const wrapper = factory(metadata, module, staticImport, dynamicImport);
+      const wrapper = factory(metadata, module, staticImport, dynamicImport, evalDepsFn || function() {});
       return wrapper.call(payload.esModule ? undefined : module.exports, module.exports, localRequire, module, payload.path, directory);
     };
   }
+  function hasHoistHook(record) {
+    return !!(
+      record &&
+      !record.builtin &&
+      record.payload &&
+      record.payload.esModule &&
+      record.payload.evalDepsBinding &&
+      record.payload.source.indexOf(record.payload.evalDepsBinding) !== -1
+    );
+  }
+  function graphHasCycle(root) {
+    const visiting = new Set();
+    const visited = new Set();
+    function dfs(rec) {
+      if (!rec || rec.builtin || rec.asynchronous || rec.state === 'evaluated' || rec.state === 'evaluating') return false;
+      if (visiting.has(rec)) return true;
+      if (visited.has(rec)) return false;
+      visiting.add(rec);
+      for (let i = 0; i < rec.dependencies.length; i++) {
+        if (dfs(rec.dependencies[i].record)) return true;
+      }
+      visiting.delete(rec);
+      visited.add(rec);
+      return false;
+    }
+    return dfs(root);
+  }
+  function recordDependsOn(start, target) {
+    if (start === target) return true;
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || seen.has(cur)) continue;
+      seen.add(cur);
+      if (cur === target) return true;
+      if (cur.dependencies) {
+        for (let i = 0; i < cur.dependencies.length; i++) {
+          stack.push(cur.dependencies[i].record);
+        }
+      }
+    }
+    return false;
+  }
+  function evaluateSyncCyclicGraph(root, asMain, parent) {
+    const postOrder = [];
+    const seen = new Set();
+    function collect(rec) {
+      if (!rec || rec.builtin || seen.has(rec)) return;
+      if (rec.asynchronous) throw moduleError('ERR_REQUIRE_ASYNC_MODULE', `require() cannot evaluate an async module graph: ${rec.payload.path}`);
+      if (rec.state === 'failed') {
+        if (rec.payload.esModule || !rec.module) throw rec.error;
+        rec.state = 'linked';
+      }
+      const cachedModule = Module._cache[rec.payload.path];
+      if (cachedModule) {
+        if (!rec.module) rec.module = cachedModule;
+        return;
+      }
+      seen.add(rec);
+      for (let i = 0; i < rec.dependencies.length; i++) {
+        collect(rec.dependencies[i].record);
+      }
+      postOrder.push(rec);
+    }
+    collect(root);
+    if (postOrder.length === 0) return root;
+
+    // Pre-instantiate every ESM record in the cyclic graph before any body runs
+    // so non-hoisting ESM members (e.g. `export const md5 = ...`) already have
+    // a live `module.exports` container when cyclic barrels run `export * from`.
+    for (let i = 0; i < postOrder.length; i++) {
+      const rec = postOrder[i];
+      if (rec.payload.esModule && !rec.module) {
+        prepare(rec, rec === root ? asMain : false, rec === root ? parent : undefined);
+        rec.state = 'instantiating';
+      }
+    }
+
+    const reExportWirers = [];
+    const enteredRecords = [];
+    let failedRecord = null;
+
+    function evaluateSingleDirect(rec, isMainRec, parentRec) {
+      if (rec.state === 'evaluated' || rec.state === 'evaluating') return rec;
+      if (rec.state !== 'instantiating') {
+        const cachedModule = Module._cache[rec.payload.path];
+        if (cachedModule) {
+          if (!rec.module) rec.module = cachedModule;
+          return rec;
+        }
+        prepare(rec, isMainRec, parentRec);
+      }
+      rec.state = 'evaluating';
+      try {
+        rec.execute();
+        rec.module.loaded = true;
+        rec.state = 'evaluated';
+        return rec;
+      } catch (error) {
+        if (!failedRecord) failedRecord = rec;
+        rec.error = error;
+        rec.state = 'failed';
+        if (!rec.payload.esModule) {
+          delete Module._cache[rec.payload.path];
+          if (parentRec && parentRec.children) {
+            const index = parentRec.children.indexOf(rec.module);
+            if (index !== -1) parentRec.children.splice(index, 1);
+          }
+        }
+        throw error;
+      }
+    }
+
+    function runStep(idx) {
+      let cur = idx;
+      while (cur >= 0 && !hasHoistHook(postOrder[cur])) {
+        cur -= 1;
+      }
+      if (cur < 0) {
+        instantiatingGraph = true;
+        try {
+          for (let pass = 0; pass < 8 && reExportWirers.length > 0; pass++) {
+            let before = 0;
+            for (let i = 0; i < enteredRecords.length; i++) {
+              before += Object.keys(enteredRecords[i].module.exports).length;
+            }
+            for (let i = 0; i < reExportWirers.length; i++) {
+              reExportWirers[i]();
+            }
+            let after = 0;
+            for (let i = 0; i < enteredRecords.length; i++) {
+              after += Object.keys(enteredRecords[i].module.exports).length;
+            }
+            if (after === before) break;
+          }
+        } finally {
+          instantiatingGraph = false;
+        }
+        for (let j = 0; j <= idx; j++) {
+          evaluateSingleDirect(postOrder[j], postOrder[j] === root ? asMain : false, postOrder[j] === root ? parent : undefined);
+        }
+        return;
+      }
+
+      const rec = postOrder[cur];
+      const isRoot = rec === root;
+      if (rec.state !== 'instantiating') {
+        prepare(rec, isRoot ? asMain : false, isRoot ? parent : undefined);
+      }
+      rec.state = 'evaluating';
+      enteredRecords.push(rec);
+      let bodyStarted = false;
+      try {
+        rec.execute(function(wireReExports) {
+          if (typeof wireReExports === 'function') reExportWirers.push(wireReExports);
+          runStep(cur - 1);
+          bodyStarted = true;
+        });
+        rec.module.loaded = true;
+        rec.state = 'evaluated';
+      } catch (error) {
+        if (!failedRecord) failedRecord = rec;
+        if (!bodyStarted && failedRecord !== rec && !recordDependsOn(rec, failedRecord)) {
+          rec.state = 'linked';
+          delete rec.module;
+          delete Module._cache[rec.payload.path];
+        } else {
+          rec.error = error;
+          rec.state = 'failed';
+        }
+        throw error;
+      }
+      for (let j = cur + 1; j <= idx; j++) {
+        evaluateSingleDirect(postOrder[j], postOrder[j] === root ? asMain : false, postOrder[j] === root ? parent : undefined);
+      }
+    }
+
+    try {
+      runStep(postOrder.length - 1);
+    } catch (error) {
+      for (let i = 0; i < postOrder.length; i++) {
+        const rec = postOrder[i];
+        if (rec.state !== 'instantiating') continue;
+        if (failedRecord && !recordDependsOn(rec, failedRecord)) {
+          rec.state = 'linked';
+          delete rec.module;
+          delete Module._cache[rec.payload.path];
+        } else {
+          rec.error = error;
+          rec.state = 'failed';
+        }
+      }
+      throw error;
+    }
+    return root;
+  }
   function evaluateSync(record, asMain, parent) {
-    if (record.builtin) return record;
+    if (record.builtin || (record.mocked && record.state === 'evaluated' && record.module)) return record;
     if (record.asynchronous) throw moduleError('ERR_REQUIRE_ASYNC_MODULE', `require() cannot evaluate an async module graph: ${record.payload.path}`);
     if (record.state === 'failed') {
       if (record.payload.esModule || !record.module) throw record.error;
@@ -284,13 +522,24 @@
       if (!record.module) record.module = cachedModule;
       return record;
     }
+    if (record.payload.esModule && graphHasCycle(record)) {
+      return evaluateSyncCyclicGraph(record, asMain, parent);
+    }
     record.state = 'evaluating';
     prepare(record, asMain, parent);
     try {
-      record.dependencies.forEach(function(edge) {
-        evaluateSync(edge.record, false);
-      });
-      record.execute();
+      if (hasHoistHook(record)) {
+        record.execute(function() {
+          record.dependencies.forEach(function(edge) {
+            evaluateSync(edge.record, false);
+          });
+        });
+      } else {
+        record.dependencies.forEach(function(edge) {
+          evaluateSync(edge.record, false);
+        });
+        record.execute();
+      }
       record.module.loaded = true;
       record.state = 'evaluated';
       return record;
@@ -308,21 +557,36 @@
       throw error;
     }
   }
-  function evaluateAsync(record, asMain, ancestors) {
+  function evaluateAsync(record, asMain, ancestors, causalAncestry) {
     if (record.builtin || !record.asynchronous) return Promise.resolve(evaluateSync(record, asMain));
     if (record.state === 'failed') return Promise.reject(record.error);
     if (record.state === 'evaluated') return Promise.resolve(record);
     if (ancestors.indexOf(record) !== -1) return Promise.reject(moduleError('ERR_HOME_ASYNC_MODULE_CYCLE', `Async module cycles are not implemented: ${record.payload.path}`));
+    if (record.executingBody && causalAncestry && causalAncestry.has(record)) return Promise.resolve(record);
     if (record.promise) return record.promise;
     record.state = 'evaluating';
     prepare(record, asMain);
     const chain = ancestors.concat([record]);
+    function runBody() {
+      if (record.payload.topLevelAwait) {
+        record.executingBody = true;
+        if (evalAncestry) {
+          const prev = evalAncestry.getStore();
+          const next = new Set(prev ? Array.from(prev) : []);
+          next.add(record);
+          return evalAncestry.run(next, function() {
+            return record.execute();
+          });
+        }
+      }
+      return record.execute();
+    }
     try {
       // ECMA-262 InnerModuleEvaluation starts later independent siblings even
       // while an earlier dependency is suspended. Serial awaiting can deadlock
       // a valid graph where a later sibling resolves the earlier one's await.
       const dependencies = record.dependencies.map(function(edge) {
-        return evaluateAsync(edge.record, false, chain);
+        return evaluateAsync(edge.record, false, chain, causalAncestry);
       });
       const hasAsyncDependency = record.dependencies.some(function(edge) {
         return edge.record.asynchronous;
@@ -331,21 +595,24 @@
       // await. An extra checkpoint here would reorder sibling side effects.
       const execution = hasAsyncDependency
         ? Promise.all(dependencies).then(function() {
-          return record.execute();
+          return runBody();
         })
-        : record.execute();
+        : runBody();
       record.promise = Promise.resolve(execution).then(function() {
+        record.executingBody = false;
         record.module.loaded = true;
         record.state = 'evaluated';
         // Return the record, never raw exports: CJS may export a thenable.
         return record;
       }, function(error) {
+        record.executingBody = false;
         record.error = error;
         record.state = 'failed';
         throw error;
       });
     }
     catch (error) {
+      record.executingBody = false;
       record.error = error;
       record.state = 'failed';
       record.promise = Promise.reject(error);
@@ -375,6 +642,9 @@
     return namespace;
   }
   function load(specifier, parent, asMain) {
+    if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
+      return mockedRecords[specifier].module.exports;
+    }
     // Resolve through the live hook before inspecting the actual shared cache.
     // A cached module's exports may be replaced without executing its source.
     const filename = Module._resolveFilename(specifier, parent, asMain);
@@ -398,13 +668,15 @@
   Home.startModule = function(specifier) {
     let state = 'pending';
     let failure;
+    let settledPromise = null;
     const root = graph(String(specifier), '', true);
     if (!root.asynchronous) {
       evaluateSync(root, true);
       state = 'fulfilled';
+      settledPromise = Promise.resolve();
     }
     else {
-      evaluateAsync(root, true, []).then(function() {
+      settledPromise = evaluateAsync(root, true, [], null).then(function() {
         state = 'fulfilled';
       }, function(error) {
         state = 'rejected';
@@ -413,10 +685,12 @@
     }
     // The native runner protects this closure across the engine's microtask
     // checkpoint, then invokes it. A pending or rejected entry cannot exit 0.
-    return function() {
+    const check = function() {
       if (state === 'rejected') throw failure;
       if (state !== 'fulfilled') throw moduleError('ERR_HOME_UNSETTLED_MODULE', `Module evaluation is still pending: ${specifier}`);
     };
+    check.promise = settledPromise;
+    return check;
   };
   Home.resolveModule = function(specifier, parentPath) {
     specifier = String(specifier);
@@ -432,6 +706,169 @@
     module.filename = parentPath;
     return makeRequire(module);
   };
+  function applyMockExportsInPlace(target, replacement, isEsmTarget) {
+    const src = (replacement !== null && (typeof replacement === 'object' || typeof replacement === 'function'))
+      ? replacement
+      : { default: replacement };
+    if (isEsmTarget) {
+      for (const k of Object.keys(target)) {
+        if (k === '__esModule') continue;
+        if (!(k in src)) {
+          try { delete target[k]; } catch {}
+        }
+      }
+    }
+    const keys = Object.keys(src);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const rawVal = src[k];
+      try {
+        Object.defineProperty(target, k, {
+          value: rawVal,
+          writable: true,
+          enumerable: k !== '__esModule',
+          configurable: true,
+        });
+      } catch {
+        try { target[k] = rawVal; } catch {}
+      }
+    }
+    if ('default' in src && !Object.prototype.hasOwnProperty.call(target, 'default')) {
+      try {
+        Object.defineProperty(target, 'default', {
+          value: src.default,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {}
+    }
+    if (isEsmTarget && !Object.prototype.hasOwnProperty.call(target, '__esModule')) {
+      try {
+        Object.defineProperty(target, '__esModule', { value: true, configurable: true });
+      } catch {}
+    }
+  }
+
+  function restoreMockDescriptors(target, origDescs) {
+    for (const k of Object.keys(target)) {
+      if (!Object.prototype.hasOwnProperty.call(origDescs, k)) {
+        try { delete target[k]; } catch {}
+      }
+    }
+    for (const k of Object.keys(origDescs)) {
+      try { Object.defineProperty(target, k, origDescs[k]); } catch {}
+    }
+  }
+
+  Home.mockModule = function(specifier, parentPath, factory) {
+    specifier = String(specifier);
+    if (typeof factory !== 'function') throw new TypeError('mock.module() requires a factory function');
+    const disposeSym = typeof Symbol === 'function' && Symbol.dispose ? Symbol.dispose : Symbol.for('nodejs.dispose');
+
+    if (isBuiltin(specifier)) {
+      const bare = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
+      const target = builtins[specifier];
+      const origDescs = Object.getOwnPropertyDescriptors(target);
+      const applyVal = (val) => {
+        applyMockExportsInPlace(target, val, false);
+        if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
+      };
+      const clear = () => {
+        restoreMockDescriptors(target, origDescs);
+        if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
+      };
+      const handle = { clear, [disposeSym]: clear };
+      const out = factory();
+      if (out !== null && (typeof out === 'object' || typeof out === 'function') && typeof out.then === 'function') {
+        return Promise.resolve(out).then((resolvedVal) => { applyVal(resolvedVal); return handle; });
+      }
+      applyVal(out);
+      return handle;
+    }
+
+    const resolved = resolveNative(specifier, String(parentPath || ''), true, true) ||
+      resolveNative(specifier, String(parentPath || ''), true, false);
+
+    if (resolved && resolved.path) {
+      const modPath = resolved.path;
+      const hadCache = Object.prototype.hasOwnProperty.call(Module._cache, modPath);
+      const hadRecord = Object.prototype.hasOwnProperty.call(records, modPath);
+      const prevRecord = hadRecord ? records[modPath] : null;
+      const existingMod = hadCache ? Module._cache[modPath] : (prevRecord && prevRecord.module ? prevRecord.module : null);
+      const origDescs = existingMod ? Object.getOwnPropertyDescriptors(existingMod.exports) : null;
+
+      const applyVal = (val) => {
+        if (existingMod) {
+          applyMockExportsInPlace(existingMod.exports, val, true);
+          Module._cache[modPath] = existingMod;
+          if (records[modPath]) {
+            records[modPath].mocked = true;
+            delete records[modPath].namespace;
+          }
+        } else {
+          const mod = new Module(modPath, null);
+          mod.filename = modPath;
+          mod.loaded = true;
+          applyMockExportsInPlace(mod.exports, val, true);
+          Module._cache[modPath] = mod;
+          records[modPath] = {
+            payload: { path: modPath, esModule: true, topLevelAwait: false, format: 'commonjs' },
+            dependencies: [],
+            asynchronous: false,
+            state: 'evaluated',
+            mocked: true,
+            module: mod,
+          };
+        }
+      };
+      const clear = () => {
+        if (existingMod && origDescs) {
+          restoreMockDescriptors(existingMod.exports, origDescs);
+          if (records[modPath]) {
+            delete records[modPath].mocked;
+            delete records[modPath].namespace;
+          }
+        } else {
+          delete Module._cache[modPath];
+          if (hadRecord && prevRecord) records[modPath] = prevRecord;
+          else delete records[modPath];
+        }
+      };
+      const handle = { clear, [disposeSym]: clear };
+      const out = factory();
+      if (out !== null && (typeof out === 'object' || typeof out === 'function') && typeof out.then === 'function') {
+        return Promise.resolve(out).then((resolvedVal) => { applyVal(resolvedVal); return handle; });
+      }
+      applyVal(out);
+      return handle;
+    }
+
+    // Virtual / unresolved bare module mock
+    const applyVirtual = (val) => {
+      const mod = mockedRecords[specifier] ? mockedRecords[specifier].module : new Module(specifier, null);
+      mod.filename = specifier;
+      mod.loaded = true;
+      applyMockExportsInPlace(mod.exports, val, true);
+      mockedRecords[specifier] = {
+        payload: { path: specifier, esModule: true, topLevelAwait: false, format: 'commonjs' },
+        dependencies: [],
+        asynchronous: false,
+        state: 'evaluated',
+        mocked: true,
+        module: mod,
+      };
+    };
+    const clearVirtual = () => { delete mockedRecords[specifier]; };
+    const vHandle = { clear: clearVirtual, [disposeSym]: clearVirtual };
+    const vOut = factory();
+    if (vOut !== null && (typeof vOut === 'object' || typeof vOut === 'function') && typeof vOut.then === 'function') {
+      return Promise.resolve(vOut).then((resolvedVal) => { applyVirtual(resolvedVal); return vHandle; });
+    }
+    applyVirtual(vOut);
+    return vHandle;
+  };
+
   const globalModule = new Module('');
   globalModule.filename = '';
   Home.require = makeRequire(globalModule);
@@ -439,5 +876,4 @@
     return load(specifier, null, true);
   };
   globalThis.require = Home.require;
-  delete globalThis.__home_tool_resolve_module;
 })();

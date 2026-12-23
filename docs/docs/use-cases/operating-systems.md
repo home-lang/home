@@ -41,7 +41,7 @@ Kernel.asm.outb(0x3F8, 'A');          // write to the serial port
 const data = Kernel.asm.inw(0x1F0);   // read a word from disk
 ```
 
-See [kernel features](/docs/KERNEL_FEATURES) for the full surface and
+See [kernel features](https://github.com/home-lang/home-os/blob/main/docs/KERNEL_FEATURES.md) for the full surface and
 [kernel architecture](/docs/KERNEL_ARCHITECTURE) for how the pieces fit together.
 
 ## Why the type system helps here
@@ -82,7 +82,7 @@ most experimental use case on this site, and worth treating as such. The
 
 ## Related
 
-- [Kernel features](/docs/KERNEL_FEATURES)
+- [Kernel features](https://github.com/home-lang/home-os/blob/main/docs/KERNEL_FEATURES.md)
 - [Kernel architecture](/docs/KERNEL_ARCHITECTURE)
 - [Memory model](/docs/advanced/memory)
 - [Systems programming](/docs/use-cases/systems)

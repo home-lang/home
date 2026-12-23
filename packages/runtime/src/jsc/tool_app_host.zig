@@ -347,6 +347,9 @@ const HttpConn = struct {
     last_activity_ms: i64 = 0,
     is_head: bool = false,
     keep_alive: bool = false,
+    remote_ip_buf: [64]u8 = @splat(0),
+    remote_ip_len: usize = 0,
+    remote_port: u16 = 0,
 
     fn reset(self: *HttpConn, allocator: std.mem.Allocator) void {
         if (self.fd >= 0) {
@@ -515,7 +518,11 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
                     if (pair != .array or pair.array.items.len < 2) continue;
                     const k = if (pair.array.items[0] == .string) pair.array.items[0].string else continue;
                     const v = if (pair.array.items[1] == .string) pair.array.items[1].string else continue;
-                    if (std.ascii.eqlIgnoreCase(k, "host") or std.ascii.eqlIgnoreCase(k, "content-length") or std.ascii.eqlIgnoreCase(k, "connection")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "content-length") or std.ascii.eqlIgnoreCase(k, "connection")) continue;
+                    if (std.ascii.eqlIgnoreCase(k, "host")) {
+                        std_headers.host = .{ .override = v };
+                        continue;
+                    }
                     if (std.ascii.eqlIgnoreCase(k, "user-agent")) {
                         std_headers.user_agent = .{ .override = v };
                         continue;
@@ -871,6 +878,10 @@ pub const Host = struct {
                     conn.read_buf.clearRetainingCapacity();
                     conn.header_end = null;
                     conn.content_length = 0;
+                    const ip_bytes: [4]u8 = @bitCast(addr.addr);
+                    const formatted_ip = std.fmt.bufPrint(&conn.remote_ip_buf, "{d}.{d}.{d}.{d}", .{ ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3] }) catch "";
+                    conn.remote_ip_len = formatted_ip.len;
+                    conn.remote_port = std.mem.bigToNative(u16, addr.port);
                     conn.last_activity_ms = nowMs();
                     conn.is_head = false;
                     placed = true;
@@ -1053,6 +1064,8 @@ pub const Host = struct {
             makeJsString(self.ctx, full_url),
             makeJsString(self.ctx, hdr_json.items),
             if (body_bytes.len > 0) makeJsUint8Array(self.ctx, body_bytes) else api.JSValueMakeNull(self.ctx),
+            if (conn.remote_ip_len > 0) makeJsString(self.ctx, conn.remote_ip_buf[0..conn.remote_ip_len]) else api.JSValueMakeNull(self.ctx),
+            api.JSValueMakeNumber(self.ctx, @floatFromInt(conn.remote_port)),
         };
         var exc: ?*JSValue = null;
         _ = api.JSObjectCallAsFunction(self.ctx, handler, null, args.len, &args, &exc);
@@ -2416,15 +2429,16 @@ fn fsReadIntoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     const max_len = @min(req_len, slice.len - target_off);
 
     const fd = c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
-    if (fd < 0) return api.JSValueMakeNumber(cx, -1);
+    if (fd < 0) return makeJsString(cx, errnoName(std.posix.errno(fd)));
     defer _ = c.close(fd);
 
     var total: usize = 0;
     while (total < max_len) {
         const n = c.pread(fd, slice.ptr + target_off + total, max_len - total, file_off + @as(c.off_t, @intCast(total)));
         if (n < 0) {
-            if (std.posix.errno(n) == .INTR) continue;
-            if (total == 0) return api.JSValueMakeNumber(cx, -1);
+            const err = std.posix.errno(n);
+            if (err == .INTR) continue;
+            if (total == 0) return makeJsString(cx, errnoName(err));
             break;
         }
         if (n == 0) break;
@@ -2449,12 +2463,15 @@ fn fsWriteFromNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
     else
         .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
     const fd = c.open(path_z.ptr, flags, @as(c_uint, 0o666));
-    if (fd < 0) return api.JSValueMakeNumber(cx, -1);
+    if (fd < 0) return makeJsString(cx, errnoName(std.posix.errno(fd)));
     defer _ = c.close(fd);
 
     if (src_off >= slice.len or req_len == 0) return api.JSValueMakeNumber(cx, 0);
     const to_write = @min(req_len, slice.len - src_off);
-    if (!writeAllFd(fd, slice[src_off .. src_off + to_write])) return api.JSValueMakeNumber(cx, -1);
+    if (!writeAllFd(fd, slice[src_off .. src_off + to_write])) {
+        const err = std.posix.errno(-1);
+        return makeJsString(cx, errnoName(err));
+    }
     return api.JSValueMakeNumber(cx, @floatFromInt(to_write));
 }
 
