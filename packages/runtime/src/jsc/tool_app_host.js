@@ -948,7 +948,7 @@
           this._bodyBytes = input._bodyBytes;
           this._bodyStream = input._bodyStream || null;
         }
-        this.signal = (init && init.signal) || input.signal || null;
+        this.signal = (init && init.signal) || input.signal || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       } else {
         this.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
         this.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
@@ -968,7 +968,7 @@
         } else {
           this._bodyBytes = null;
         }
-        this.signal = (init && init.signal) || null;
+        this.signal = (init && init.signal) || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       }
       this.bodyUsed = false;
     }
@@ -1645,6 +1645,7 @@
     let fetchHandler = options.fetch;
     let errorHandler = typeof options.error === 'function' ? options.error : null;
     const pendingReqs = new Map();
+    const reqIpMap = new WeakMap();
     const finishPending = (reqId) => {
       const rec = pendingReqs.get(reqId);
       if (!rec) return false;
@@ -1653,7 +1654,7 @@
       return true;
     };
 
-    const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes) {
+    const actualPort = httpServe(hostname, requestedPort, function onHttpRequest(reqId, method, url, headersJson, bodyBytes, remoteAddress, remotePort) {
       let parsedHeaders = [];
       try { parsedHeaders = JSON.parse(headersJson || '[]'); } catch {}
       const reqAbort = new globalThis.AbortController();
@@ -1669,6 +1670,13 @@
         body: bodyBytes || null,
         signal: reqAbort.signal,
       });
+      if (typeof remoteAddress === 'string' && remoteAddress.length > 0) {
+        reqIpMap.set(req, {
+          address: remoteAddress,
+          family: remoteAddress.includes(':') ? 'IPv6' : 'IPv4',
+          port: Number(remotePort) || 0,
+        });
+      }
 
       function sendResponse(resp) {
         if (!finishPending(reqId)) return;
@@ -1808,6 +1816,23 @@
         if (nextOpts && typeof nextOpts.fetch === 'function') fetchHandler = nextOpts.fetch;
         if (nextOpts && typeof nextOpts.error === 'function') errorHandler = nextOpts.error;
       },
+      requestIP(req) {
+        return req && typeof req === 'object' ? (reqIpMap.get(req) || null) : null;
+      },
+      fetch(reqOrUrl, init) {
+        const req = (reqOrUrl instanceof HomeRequest || (typeof globalThis.Request === 'function' && reqOrUrl instanceof globalThis.Request))
+          ? reqOrUrl
+          : new HomeRequest(reqOrUrl, init);
+        try {
+          return Promise.resolve(fetchHandler(req, server)).catch((err) => {
+            if (errorHandler) return Promise.resolve(errorHandler(err));
+            throw err;
+          });
+        } catch (err) {
+          if (errorHandler) return Promise.resolve(errorHandler(err));
+          return Promise.reject(err);
+        }
+      },
       ref() {},
       unref() {},
     };
@@ -1878,7 +1903,8 @@
               sock.on('connect', () => {
                 const pairs = f.reqHeaders ? headersToPairs(f.reqHeaders) : [];
                 const bodyBuf = f.reqBody ? BufferCtor.from(f.reqBody) : BufferCtor.alloc(0);
-                let head = `${f.method || 'GET'} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\nHost: ${tu.host}\r\nConnection: close\r\n`;
+                const hasHost = pairs.some(([k]) => String(k).toLowerCase() === 'host');
+                let head = `${f.method || 'GET'} ${(tu.pathname || '/') + (tu.search || '')} HTTP/1.1\r\n${hasHost ? '' : `Host: ${tu.host}\r\n`}Connection: close\r\n`;
                 if (bodyBuf.length > 0) head += `Content-Length: ${bodyBuf.length}\r\n`;
                 for (const [k, v] of pairs) head += `${k}: ${v}\r\n`;
                 head += '\r\n';
@@ -3047,7 +3073,13 @@
   if (typeof bunApi.CryptoHasher !== 'function' && cryptoMod && typeof cryptoMod.createHash === 'function') {
     bunApi.CryptoHasher = class CryptoHasher {
       constructor(alg) { this._h = cryptoMod.createHash(alg); }
-      update(data, enc) { this._h.update(data, enc); return this; }
+      update(data, enc) {
+        const input = (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer))
+          ? new Uint8Array(data)
+          : data;
+        this._h.update(input, enc);
+        return this;
+      }
       digest(enc) { return this._h.digest(enc); }
     };
   }
@@ -3080,9 +3112,33 @@
   }
 
   if (fullAppMode) {
+    function normalizeBunFilePath(target) {
+      if (typeof target === 'string') return target;
+      if (target && typeof target === 'object') {
+        if (typeof target.__homeFilePath === 'string') return target.__homeFilePath;
+        if ((typeof URL === 'function' && target instanceof URL) ||
+            (typeof target.href === 'string' && typeof target.protocol === 'string' && typeof target.pathname === 'string')) {
+          if (target.protocol !== 'file:') {
+            throw new TypeError('URL must be a non-empty "file:" path');
+          }
+          if (urlBuilt && typeof urlBuilt.fileURLToPath === 'function') {
+            return urlBuilt.fileURLToPath(target);
+          }
+          return decodeURIComponent(target.pathname);
+        }
+        if (ArrayBuffer.isView(target)) {
+          return decodeUtf8(new Uint8Array(target.buffer, target.byteOffset, target.byteLength));
+        }
+        if (target instanceof ArrayBuffer) {
+          return decodeUtf8(new Uint8Array(target));
+        }
+      }
+      return String(target);
+    }
+
     // Full app-runtime Bun.file(path): zero-copy, unlimited size, tagged for Bun.serve streaming
     bunApi.file = function bunFile(targetPath) {
-      const p = String(targetPath);
+      const p = normalizeBunFilePath(targetPath);
       const mime = mimeForPath(p);
       return {
         __homeFilePath: p,
@@ -3129,7 +3185,7 @@
       if (typeof dest === 'number') {
         return fdWriteFrom(dest, bytes, 0, bytes.byteLength);
       }
-      const p = typeof dest === 'string' ? dest : (dest && dest.__homeFilePath ? dest.__homeFilePath : String(dest));
+      const p = normalizeBunFilePath(dest);
       try {
         return writeFileZeroCopy(p, bytes, false);
       } catch (err) {
@@ -3400,7 +3456,9 @@
       ptr() { return 0; },
       suffix: process.platform === 'darwin' ? 'dylib' : 'so',
     };
-    builtins['bun:ffi'] = ffiStub;
+    if (!builtins['bun:ffi']) {
+      builtins['bun:ffi'] = ffiStub;
+    }
 
     if (builtins['node:http'] === undefined) {
       builtins['node:http'] = builtins.http = {

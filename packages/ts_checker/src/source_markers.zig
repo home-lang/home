@@ -32,7 +32,7 @@ pub fn Matcher(comptime needles: []const []const u8) type {
         break :blk count;
     };
     const alphabet = blk: {
-        var classes: [256]u16 = @splat(0);
+        var classes: [256]u8 = @splat(0);
         var count: usize = 1;
         for (needles) |needle| {
             for (needle) |byte| {
@@ -43,6 +43,7 @@ pub fn Matcher(comptime needles: []const []const u8) type {
         }
         break :blk .{ .classes = classes, .count = count };
     };
+    const all_mask: u64 = if (needles.len == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(needles.len)) - 1;
     return struct {
         const Self = @This();
         const absent = std.math.maxInt(usize);
@@ -124,6 +125,7 @@ pub fn Matcher(comptime needles: []const []const u8) type {
                                     result.positions[index] = i + 1 - needles[index].len;
                                     fresh &= fresh - 1;
                                 }
+                                if (seen == all_mask) return result;
                             }
                             i += 1;
                             break;
@@ -141,6 +143,7 @@ pub fn Matcher(comptime needles: []const []const u8) type {
                         result.positions[index] = i + 1 - needles[index].len;
                         fresh &= fresh - 1;
                     }
+                    if (seen == all_mask) return result;
                 }
                 i += 1;
             }

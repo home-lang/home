@@ -48,6 +48,7 @@ pub const Relation = enum(u8) {
     assignable,
     subtype,
     comparable,
+    bivariant_signature,
 };
 
 pub const Result = enum(u2) {
@@ -121,14 +122,24 @@ pub const L1Cache = struct {
     cap: u32,
 
     pub fn init(gpa: std.mem.Allocator) !L1Cache {
-        return initWithCapacity(gpa, L1_CAPACITY);
+        return initLazy(gpa, L1_CAPACITY);
     }
 
-    pub fn initWithCapacity(gpa: std.mem.Allocator, cap: u32) !L1Cache {
+    pub fn initLazy(gpa: std.mem.Allocator, cap: u32) L1Cache {
         return .{
             .gpa = gpa,
             .table = .empty,
             .ring = &.{},
+            .cap = cap,
+        };
+    }
+
+    pub fn initWithCapacity(gpa: std.mem.Allocator, cap: u32) !L1Cache {
+        const ring: []u64 = if (cap > 0) try gpa.alloc(u64, cap) else &.{};
+        return .{
+            .gpa = gpa,
+            .table = .empty,
+            .ring = ring,
             .cap = cap,
         };
     }
@@ -208,14 +219,24 @@ pub const L2Cache = struct {
     cap: u32,
 
     pub fn init(gpa: std.mem.Allocator) !L2Cache {
-        return initWithCapacity(gpa, L2_CAPACITY);
+        return initLazy(gpa, L2_CAPACITY);
     }
 
-    pub fn initWithCapacity(gpa: std.mem.Allocator, cap: u32) !L2Cache {
+    pub fn initLazy(gpa: std.mem.Allocator, cap: u32) L2Cache {
         return .{
             .gpa = gpa,
             .table = .empty,
             .ring = &.{},
+            .cap = cap,
+        };
+    }
+
+    pub fn initWithCapacity(gpa: std.mem.Allocator, cap: u32) !L2Cache {
+        const ring: []u64 = if (cap > 0) try gpa.alloc(u64, cap) else &.{};
+        return .{
+            .gpa = gpa,
+            .table = .empty,
+            .ring = ring,
             .cap = cap,
         };
     }
@@ -293,9 +314,8 @@ pub const TwoLevelCache = struct {
     /// Single-owner relation cache for per-file Engines: avoids allocating an
     /// unshared 128 KB L2 ring and spinlock while giving L1 generous headroom.
     pub fn initLocal(gpa: std.mem.Allocator) !TwoLevelCache {
-        var first = try L1Cache.initWithCapacity(gpa, L2_CAPACITY);
-        errdefer first.deinit();
-        const second = try L2Cache.initWithCapacity(gpa, 0);
+        const first = L1Cache.initLazy(gpa, L2_CAPACITY);
+        const second = L2Cache.initLazy(gpa, 0);
         return .{ .l1 = first, .l2 = second, .enable_l2 = false };
     }
 
@@ -401,6 +421,13 @@ pub const Engine = struct {
         context: *anyopaque,
         resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
     } = null,
+    /// The union of an enum's member literal types for its nominal type.
+    /// tsc's enum type is that union, so a `kind: MyEnum` discriminant
+    /// splits into one combination per member.
+    enum_member_union: ?struct {
+        context: *anyopaque,
+        resolve: *const fn (*anyopaque, TypeId) anyerror!?TypeId,
+    } = null,
     /// When true, function-type parameters are checked
     /// contravariantly (sound — matches `strictFunctionTypes`).
     /// When false (TS default for method declarations), parameters
@@ -423,6 +450,8 @@ pub const Engine = struct {
     /// handling (e.g. resolving numeric "0", "1", … keys via the
     /// source's number-key indexer for tuple-vs-array comparisons).
     string_interner: ?*const string_interner.Interner = null,
+    cached_length_id: ?types.StringId = null,
+    cached_length_interner: ?*const string_interner.Interner = null,
     /// Optional rest-signatures set. When a signature TypeId is in
     /// this set, the relation engine treats its last parameter as a
     /// rest param. When that rest param's type is a tuple (or a
@@ -457,6 +486,10 @@ pub const Engine = struct {
     relation_stack_depth_overflowed: bool = false,
     source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
     target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
+    /// Recursion identity of the generic reference a relation surface was
+    /// resolved from, so `isDeeplyNestedType` still sees `Option<...>`
+    /// after `resolveRelationSurface` replaced it with an object.
+    surface_origins: std.AutoHashMapUnmanaged(TypeId, u64) = .empty,
     identity_depth: u32 = 0,
     identity_source_stack: std.ArrayListUnmanaged(TypeId) = .empty,
     identity_target_stack: std.ArrayListUnmanaged(TypeId) = .empty,
@@ -654,6 +687,7 @@ pub const Engine = struct {
         self.identity_active.deinit(self.gpa);
         self.upper_object_targets.deinit(self.gpa);
         self.source_stack.deinit(self.gpa);
+        self.surface_origins.deinit(self.gpa);
         self.target_stack.deinit(self.gpa);
         self.identity_source_stack.deinit(self.gpa);
         self.identity_target_stack.deinit(self.gpa);
@@ -799,11 +833,19 @@ pub const Engine = struct {
         // stored in source declaration order (not sorted), so we
         // compare order-independently via name lookup.
         if (fa.is_object_type) {
-            const am = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(a));
-            defer self.gpa.free(am);
-            const bm = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(b));
-            defer self.gpa.free(bm);
-            if (am.len != bm.len) return false;
+            const raw_am = self.interner.objectMembers(a);
+            const raw_bm = self.interner.objectMembers(b);
+            if (raw_am.len != raw_bm.len) return false;
+            var am_local: [16]types.ObjectMember = undefined;
+            const am_alloc = if (raw_am.len > am_local.len) try self.gpa.alloc(types.ObjectMember, raw_am.len) else null;
+            defer if (am_alloc) |owned| self.gpa.free(owned);
+            const am = am_alloc orelse am_local[0..raw_am.len];
+            @memcpy(am, raw_am);
+            var bm_local: [16]types.ObjectMember = undefined;
+            const bm_alloc = if (raw_bm.len > bm_local.len) try self.gpa.alloc(types.ObjectMember, raw_bm.len) else null;
+            defer if (bm_alloc) |owned| self.gpa.free(owned);
+            const bm = bm_alloc orelse bm_local[0..raw_bm.len];
+            @memcpy(bm, raw_bm);
             for (am) |x| {
                 var matched = false;
                 for (bm) |y| {
@@ -869,6 +911,8 @@ pub const Engine = struct {
         }
         const left = if (source < Primitive.first_dynamic) source else try self.resolveRelationSurface(source);
         const right = if (target < Primitive.first_dynamic) target else try self.resolveRelationSurface(target);
+        if (left != source) try self.recordSurfaceOrigin(source, left);
+        if (right != target) try self.recordSurfaceOrigin(target, right);
         if (left != source or right != target) {
             self.relate_depth += 1;
             defer self.relate_depth -= 1;
@@ -895,6 +939,32 @@ pub const Engine = struct {
         if (target == Primitive.void_t) {
             if (!self.strict_null_checks and (source == Primitive.null_t or source == Primitive.undefined_t)) return true;
             return source == Primitive.void_t or source == Primitive.undefined_t;
+        }
+
+        // Fast scalar primitive/non-enum-literal relation path BEFORE L1Cache:
+        // avoids polluting the 16K ring buffer and running `isDeeplyNestedPair`
+        // for trivial leaf checks (`"a" <: string`, `"a" <: "b"`, `number <: string`).
+        const sf_fast = self.pool().flagsOf(source);
+        const tf_fast = self.pool().flagsOf(target);
+        const s_simple = (source < Primitive.first_dynamic) or (sf_fast.is_literal and !sf_fast.is_enum_literal and !sf_fast.is_union and !sf_fast.is_intersection);
+        const t_simple = (target < Primitive.first_dynamic) or (tf_fast.is_literal and !tf_fast.is_enum_literal and !tf_fast.is_union and !tf_fast.is_intersection);
+        if (s_simple and t_simple) {
+            if (source == Primitive.null_t or source == Primitive.undefined_t) {
+                return !self.strict_null_checks;
+            }
+            if (source == Primitive.unknown or source == Primitive.void_t) return false;
+            if (sf_fast.is_literal) {
+                if (target == Primitive.string_t) return sf_fast.is_string;
+                if (target == Primitive.number_t) return sf_fast.is_number;
+                if (target == Primitive.bigint_t) return sf_fast.is_bigint;
+                if (target == Primitive.boolean_t) return sf_fast.is_boolean;
+                if (target == Primitive.symbol_t) return sf_fast.is_unique_symbol;
+                if (sf_fast.is_number and tf_fast.is_literal and tf_fast.is_number) {
+                    return self.literalValuesEqual(source, target);
+                }
+                return false;
+            }
+            return false;
         }
 
         switch (self.cache.lookup(.assignable, source, target)) {
@@ -1184,12 +1254,29 @@ pub const Engine = struct {
 
     const RecursionIdentity = u64;
 
+    fn recordSurfaceOrigin(self: *Engine, reference: TypeId, surface: TypeId) !void {
+        if (reference >= self.pool().typeCount() or surface < Primitive.first_dynamic) return;
+        const flags = self.pool().flagsOf(reference);
+        if (!flags.is_instantiation or flags.is_union or flags.is_intersection) return;
+        const identity = self.recursionIdentity(reference) orelse return;
+        try self.surface_origins.put(self.gpa, surface, identity);
+    }
+
     fn recursionIdentity(self: *Engine, t: TypeId) ?RecursionIdentity {
         if (t < Primitive.first_dynamic or t >= self.pool().typeCount()) return null;
+        if (self.surface_origins.get(t)) |identity| return identity;
         if (self.generic_instance_origins) |origins| {
             if (origins.get(t)) |origin| return (@as(u64, origin) << 1) | 1;
         }
         const flags = self.pool().flagsOf(t);
+        // An unresolved reference such as `Option<[T, ...U]>` recurses
+        // through its generic definition, exactly like a resolved instance
+        // recorded in `generic_instance_origins`.
+        if (flags.is_instantiation and !flags.is_union and !flags.is_intersection) {
+            const payload = self.pool().payloadOf(t);
+            if (payload < self.pool().instantiation_payloads.items.len)
+                return (@as(u64, self.pool().instantiation_payloads.items[payload].origin) << 1) | 1;
+        }
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
                 if (self.recursionIdentity(member)) |identity| return identity;
@@ -1280,6 +1367,15 @@ pub const Engine = struct {
                     continue;
                 }
                 if (try self.isAssignableTo(source, m)) return true;
+            }
+            // A type parameter relates to the whole union through its
+            // constraint (`T extends "a" | "b"` to `"a" | "b"`), which no
+            // single member accepts on its own.
+            if (sf.is_type_parameter) {
+                if (self.typeParameterConstraint(source)) |constraint| {
+                    if (constraint == target) return true;
+                    if (constraint != source and try self.isAssignableTo(constraint, target)) return true;
+                }
             }
             // Discriminated-union fallback: if S is an object (or
             // intersection of objects) and T is a union with a common
@@ -1393,8 +1489,11 @@ pub const Engine = struct {
         // member.
         if (tf.is_intersection) {
             const members = self.interner.intersectionMembers(target);
-            const snapshot = try self.interner.gpa.dupe(TypeId, members);
-            defer self.interner.gpa.free(snapshot);
+            var local_snap: [8]TypeId = undefined;
+            const alloc_snap = if (members.len > local_snap.len) try self.interner.gpa.alloc(TypeId, members.len) else null;
+            defer if (alloc_snap) |owned| self.interner.gpa.free(owned);
+            const snapshot = alloc_snap orelse local_snap[0..members.len];
+            @memcpy(snapshot, members);
             for (snapshot) |m| {
                 // An empty `ThisType<T>` marker carries the contextual `this`
                 // and never constrains the value itself.
@@ -1414,8 +1513,11 @@ pub const Engine = struct {
         // any constituent member does.
         if (sf.is_intersection) {
             const members = self.interner.intersectionMembers(source);
-            const snapshot = try self.interner.gpa.dupe(TypeId, members);
-            defer self.interner.gpa.free(snapshot);
+            var local_snap: [8]TypeId = undefined;
+            const alloc_snap = if (members.len > local_snap.len) try self.interner.gpa.alloc(TypeId, members.len) else null;
+            defer if (alloc_snap) |owned| self.interner.gpa.free(owned);
+            const snapshot = alloc_snap orelse local_snap[0..members.len];
+            @memcpy(snapshot, members);
             for (snapshot) |m| {
                 if (try self.isAssignableTo(m, target)) return true;
             }
@@ -2074,6 +2176,8 @@ pub const Engine = struct {
 
     fn substituteTpDeep(self: *Engine, t: TypeId, map: []const TpPair) anyerror!TypeId {
         if (map.len == 0) return t;
+        if (mappedTp(t, map)) |replacement| return replacement;
+        if (t < Primitive.first_dynamic) return t;
         if (self.type_substitution) |owner| return owner.substitute(owner.context, t, map);
         var walk: TpWalk = .{ .engine = self };
         defer walk.deinit();
@@ -2491,6 +2595,12 @@ pub const Engine = struct {
         map: []TpPair,
         map_len: *usize,
     ) !bool {
+        if (source_binders.len == 1 and target_binders.len == 1) {
+            std.debug.assert(map_len.* < map.len);
+            map[map_len.*] = .{ .from = target_binders[0], .to = source_binders[0] };
+            map_len.* += 1;
+            return true;
+        }
         const Pair = struct { source: TypeId, target: TypeId };
         var work: std.ArrayListUnmanaged(Pair) = .empty;
         defer work.deinit(self.gpa);
@@ -2640,10 +2750,19 @@ pub const Engine = struct {
             (mode.strict_params or self.strict_function_types);
         const source_payload = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(source)];
         const target_payload = self.interner.pool.signature_payloads.items[self.interner.pool.payloadOf(target)];
-        const source_binders = try self.gpa.dupe(TypeId, self.signatureTypeParameters(source));
-        defer self.gpa.free(source_binders);
-        const target_binders = try self.gpa.dupe(TypeId, self.signatureTypeParameters(target));
-        defer self.gpa.free(target_binders);
+        const raw_source_binders = self.signatureTypeParameters(source);
+        var sb_local: [8]TypeId = undefined;
+        const sb_alloc = if (raw_source_binders.len > sb_local.len) try self.gpa.alloc(TypeId, raw_source_binders.len) else null;
+        defer if (sb_alloc) |owned| self.gpa.free(owned);
+        const source_binders = sb_alloc orelse sb_local[0..raw_source_binders.len];
+        @memcpy(source_binders, raw_source_binders);
+
+        const raw_target_binders = self.signatureTypeParameters(target);
+        var tb_local: [8]TypeId = undefined;
+        const tb_alloc = if (raw_target_binders.len > tb_local.len) try self.gpa.alloc(TypeId, raw_target_binders.len) else null;
+        defer if (tb_alloc) |owned| self.gpa.free(owned);
+        const target_binders = tb_alloc orelse tb_local[0..raw_target_binders.len];
+        @memcpy(target_binders, raw_target_binders);
         const has_binder_provider = self.signature_metadata != null and self.signature_metadata.?.type_parameters != null;
         const source_binders_known = has_binder_provider or source_payload.type_params_len != 0;
         const target_binders_known = has_binder_provider or target_payload.type_params_len != 0;
@@ -2661,10 +2780,19 @@ pub const Engine = struct {
                 !try self.isAssignableTo(target_payload.this_type, source_payload.this_type)) return false;
         }
 
-        const sp_raw = try self.gpa.dupe(TypeId, self.interner.signatureParams(source));
-        defer self.gpa.free(sp_raw);
-        const tp_raw = try self.gpa.dupe(TypeId, self.interner.signatureParams(target));
-        defer self.gpa.free(tp_raw);
+        const raw_sp = self.interner.signatureParams(source);
+        var sp_local: [16]TypeId = undefined;
+        const sp_alloc = if (raw_sp.len > sp_local.len) try self.gpa.alloc(TypeId, raw_sp.len) else null;
+        defer if (sp_alloc) |owned| self.gpa.free(owned);
+        const sp_raw = sp_alloc orelse sp_local[0..raw_sp.len];
+        @memcpy(sp_raw, raw_sp);
+
+        const raw_tp = self.interner.signatureParams(target);
+        var tp_local: [16]TypeId = undefined;
+        const tp_alloc = if (raw_tp.len > tp_local.len) try self.gpa.alloc(TypeId, raw_tp.len) else null;
+        defer if (tp_alloc) |owned| self.gpa.free(owned);
+        const tp_raw = tp_alloc orelse tp_local[0..raw_tp.len];
+        @memcpy(tp_raw, raw_tp);
         // §4.A.X TS 4.0 — when either signature is a rest signature
         // whose rest type is a known tuple, expand the tuple into
         // positional params so a variadic `(...args: [number, string]) => R`
@@ -2931,6 +3059,85 @@ pub const Engine = struct {
     /// `null`/`undefined`/`true`/`false`/`void` unit primitives).
     /// Mirrors tsc's `isDiscriminantProperty` /
     /// `CheckFlagsNonUniformAndLiteral` gate (relater.go:1085).
+    fn isPlainFlattenableObject(self: *Engine, t: TypeId) bool {
+        if (t >= self.pool().typeCount()) return false;
+        const flags = self.pool().flagsOf(t);
+        if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_signature or flags.is_mapped) return false;
+        return self.interner.objectStringIndex(t) == Primitive.none and
+            self.interner.objectNumberIndex(t) == Primitive.none and
+            self.interner.objectSymbolIndex(t) == Primitive.none;
+    }
+
+    /// tsc's getIntersectionType distributes `A & (B | C)` into
+    /// `(A & B) | (A & C)`, so a discriminated target such as
+    /// `{ kind: E.A } | ({ kind: E.B } & ({ id?: undefined } | { id: number }))`
+    /// exposes `kind` and `id` on every constituent. Flatten such
+    /// constituents into single object types; give up (null) on anything
+    /// that is not a plain property bag.
+    fn distributeDiscriminatedTargetIntersections(self: *Engine, target: TypeId) anyerror!?TypeId {
+        if (target >= self.pool().typeCount() or !self.pool().flagsOf(target).is_union) return null;
+        const target_members = try self.gpa.dupe(TypeId, self.interner.unionMembers(target));
+        defer self.gpa.free(target_members);
+        var saw_intersection = false;
+        for (target_members) |member| {
+            if (member < self.pool().typeCount() and self.pool().flagsOf(member).is_intersection) saw_intersection = true;
+        }
+        if (!saw_intersection) return null;
+
+        var out: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer out.deinit(self.gpa);
+        for (target_members) |member| {
+            if (member >= self.pool().typeCount()) return null;
+            if (!self.pool().flagsOf(member).is_intersection) {
+                try out.append(self.gpa, member);
+                continue;
+            }
+            const parts = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(member));
+            defer self.gpa.free(parts);
+            // Each part contributes a list of alternatives.
+            var alternatives = try self.gpa.alloc([]const TypeId, parts.len);
+            defer self.gpa.free(alternatives);
+            var product: usize = 1;
+            for (parts, 0..) |part, i| {
+                if (part >= self.pool().typeCount()) return null;
+                if (self.pool().flagsOf(part).is_union) {
+                    const options = self.interner.unionMembers(part);
+                    for (options) |option| if (!self.isPlainFlattenableObject(option)) return null;
+                    alternatives[i] = options;
+                } else {
+                    if (!self.isPlainFlattenableObject(part)) return null;
+                    alternatives[i] = parts[i .. i + 1];
+                }
+                product *= alternatives[i].len;
+                if (product > 25) return null;
+            }
+            var combination: usize = 0;
+            while (combination < product) : (combination += 1) {
+                var merged: std.ArrayListUnmanaged(types.ObjectMember) = .empty;
+                defer merged.deinit(self.gpa);
+                var rest = combination;
+                for (alternatives) |options| {
+                    const chosen = options[rest % options.len];
+                    rest /= options.len;
+                    for (self.interner.objectMembers(chosen)) |property| {
+                        var found = false;
+                        for (merged.items) |*existing| {
+                            if (existing.name != property.name) continue;
+                            found = true;
+                            existing.type = self.interner.internIntersection(&.{ existing.type, property.type }) catch return error.OutOfMemory;
+                            existing.is_optional = existing.is_optional and property.is_optional;
+                            existing.is_readonly = existing.is_readonly or property.is_readonly;
+                            break;
+                        }
+                        if (!found) try merged.append(self.gpa, property);
+                    }
+                }
+                try out.append(self.gpa, self.interner.internObjectType(merged.items) catch return error.OutOfMemory);
+            }
+        }
+        return self.interner.internUnion(out.items) catch return error.OutOfMemory;
+    }
+
     fn isDiscriminantProperty(self: *Engine, target_union: TypeId, name: types.StringId) bool {
         const members = self.interner.unionMembers(target_union);
         var first_type: TypeId = Primitive.none;
@@ -3004,6 +3211,12 @@ pub const Engine = struct {
         if (t < self.pool().typeCount() and self.pool().flagsOf(t).is_union) {
             return self.gpa.dupe(TypeId, self.interner.unionMembers(t));
         }
+        if (self.enum_member_union) |hook| {
+            if (try hook.resolve(hook.context, t)) |members| {
+                if (members < self.pool().typeCount() and self.pool().flagsOf(members).is_union)
+                    return self.gpa.dupe(TypeId, self.interner.unionMembers(members));
+            }
+        }
         const one = try self.gpa.alloc(TypeId, 1);
         one[0] = t;
         return one;
@@ -3016,6 +3229,10 @@ pub const Engine = struct {
     /// non-discriminant properties of every matched constituent are
     /// satisfied by source.
     fn typeRelatedToDiscriminatedType(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
+        if (try self.distributeDiscriminatedTargetIntersections(target)) |normalized| {
+            if (normalized != target and normalized < self.pool().typeCount() and self.pool().flagsOf(normalized).is_union)
+                return self.typeRelatedToDiscriminatedType(source, normalized);
+        }
         const source_props = try self.collectSourceProps(source);
         defer self.gpa.free(source_props);
         if (source_props.len == 0) return false;
@@ -3172,14 +3389,14 @@ pub const Engine = struct {
         // type pool. Own both member lists before that can invalidate the
         // interner-backed slices used throughout this function.
         const raw_target_members = self.interner.objectMembers(target);
-        var target_local: [16]types.ObjectMember = undefined;
+        var target_local: [48]types.ObjectMember = undefined;
         const target_alloc = if (raw_target_members.len > target_local.len) try self.gpa.alloc(types.ObjectMember, raw_target_members.len) else null;
         defer if (target_alloc) |owned| self.gpa.free(owned);
         const target_members = target_alloc orelse target_local[0..raw_target_members.len];
         @memcpy(target_members, raw_target_members);
 
         const raw_source_members = self.interner.objectMembers(source);
-        var source_local: [16]types.ObjectMember = undefined;
+        var source_local: [48]types.ObjectMember = undefined;
         const source_alloc = if (raw_source_members.len > source_local.len) try self.gpa.alloc(types.ObjectMember, raw_source_members.len) else null;
         defer if (source_alloc) |owned| self.gpa.free(owned);
         const source_members = source_alloc orelse source_local[0..raw_source_members.len];
@@ -3344,10 +3561,11 @@ pub const Engine = struct {
             return false;
         }
         for (target_members) |tm| {
-            if (try self.someSourceMemberAssignableToTargetFromMembers(source_members, tm)) {
-                continue;
+            switch (try self.matchSourceMemberToTargetFromMembers(source_members, tm)) {
+                .matched_ok => continue,
+                .matched_incompatible => return false,
+                .not_found => {},
             }
-            if (sourceObjectMembersHaveName(source_members, tm.name)) return false;
             // No same-named member on source. For purely numeric
             // property names ("0", "1", …) fall back to source's
             // number-key indexer when wired. This is what makes
@@ -3376,13 +3594,23 @@ pub const Engine = struct {
         return false;
     }
 
+    fn lengthStringId(self: *Engine) ?types.StringId {
+        const si = self.string_interner orelse return null;
+        if (self.cached_length_interner != si) {
+            self.cached_length_interner = si;
+            self.cached_length_id = si.lookup("length");
+        } else if (self.cached_length_id == null) {
+            self.cached_length_id = si.lookup("length");
+        }
+        return self.cached_length_id;
+    }
+
     fn fixedTupleLength(self: *Engine, t: TypeId) ?u64 {
         if (t >= self.pool().typeCount()) return null;
         if (!self.pool().flagsOf(t).is_object_type) return null;
-        const si = self.string_interner orelse return null;
+        const length_id = self.lengthStringId() orelse return null;
         for (self.interner.objectMembers(t)) |m| {
-            const name = si.getOptional(m.name) orelse continue;
-            if (!std.mem.eql(u8, name, "length")) continue;
+            if (m.name != length_id) continue;
             if (m.type >= self.pool().typeCount()) return null;
             const flags = self.pool().flagsOf(m.type);
             if (!flags.is_literal or !flags.is_number) return null;
@@ -3409,10 +3637,19 @@ pub const Engine = struct {
     }
 
     fn computeIntersectionObjectAssignable(self: *Engine, source: TypeId, target: TypeId) anyerror!bool {
-        const source_members = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(source));
-        defer self.gpa.free(source_members);
-        const target_members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(target));
-        defer self.gpa.free(target_members);
+        const raw_source_members = self.interner.intersectionMembers(source);
+        var source_local: [8]TypeId = undefined;
+        const source_alloc = if (raw_source_members.len > source_local.len) try self.gpa.alloc(TypeId, raw_source_members.len) else null;
+        defer if (source_alloc) |owned| self.gpa.free(owned);
+        const source_members = source_alloc orelse source_local[0..raw_source_members.len];
+        @memcpy(source_members, raw_source_members);
+
+        const raw_target_members = self.interner.objectMembers(target);
+        var target_local: [16]types.ObjectMember = undefined;
+        const target_alloc = if (raw_target_members.len > target_local.len) try self.gpa.alloc(types.ObjectMember, raw_target_members.len) else null;
+        defer if (target_alloc) |owned| self.gpa.free(owned);
+        const target_members = target_alloc orelse target_local[0..raw_target_members.len];
+        @memcpy(target_members, raw_target_members);
         if (self.strict_null_checks) {
             const target_str_idx = self.interner.objectStringIndex(target);
             const target_has_any_string_index = Primitive.isAnyLike(target_str_idx);
@@ -3456,11 +3693,62 @@ pub const Engine = struct {
                 }
             }
             if (!found) {
+                // Each constituent alone may fail where their combined
+                // property (`string & number`, i.e. `never`) relates.
+                if (try self.intersectionCombinedMemberAssignable(source_members, tm)) continue;
                 if (try self.intersectionObjectHasMemberNamed(source, tm.name)) return false;
                 if (!tm.is_optional) return false;
             }
         }
         return true;
+    }
+
+    fn intersectionCombinedMemberAssignable(self: *Engine, source_members: []const TypeId, tm: types.ObjectMember) anyerror!bool {
+        if (self.interner.isSignature(tm.type)) return false;
+        var parts: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer parts.deinit(self.gpa);
+        for (source_members) |raw_member_t| {
+            const member_t = try self.resolveRelationSurface(raw_member_t);
+            if (member_t >= self.interner.pool.typeCount()) continue;
+            const mf = self.pool().flagsOf(member_t);
+            if (!mf.is_object_type or mf.is_union or mf.is_intersection) continue;
+            const info = self.interner.objectMemberInfo(member_t, tm.name) orelse continue;
+            if (info.is_optional and !tm.is_optional) return false;
+            try parts.append(self.gpa, info.type);
+        }
+        if (parts.items.len < 2) return false;
+        // Disjoint primitive property types intersect to `never`.
+        var base: ?u8 = null;
+        for (parts.items) |part| {
+            const part_base = self.primitiveIntersectionBase(part) orelse {
+                base = null;
+                break;
+            };
+            if (base) |known| {
+                if (known != part_base) return true;
+            } else base = part_base;
+        }
+        const combined = self.interner.internIntersection(parts.items) catch return error.OutOfMemory;
+        return self.isAssignableTo(combined, tm.type);
+    }
+
+    fn primitiveIntersectionBase(self: *Engine, t: TypeId) ?u8 {
+        switch (t) {
+            Primitive.string_t => return 1,
+            Primitive.number_t => return 2,
+            Primitive.boolean_t, Primitive.true_lit, Primitive.false_lit => return 3,
+            Primitive.bigint_t => return 4,
+            Primitive.symbol_t => return 5,
+            else => {},
+        }
+        if (t >= self.pool().typeCount()) return null;
+        const flags = self.pool().flagsOf(t);
+        if (!flags.is_literal or flags.is_union or flags.is_intersection or flags.is_enum_literal) return null;
+        if (flags.is_string) return 1;
+        if (flags.is_number) return 2;
+        if (flags.is_boolean) return 3;
+        if (flags.is_bigint) return 4;
+        return null;
     }
 
     fn resolveRelationSurface(self: *Engine, t: TypeId) anyerror!TypeId {
@@ -3671,7 +3959,11 @@ pub const Engine = struct {
                 }
                 saw_signature_member = true;
                 const ok = if (signature_member_count > 1)
-                    try self.computeSignatureAssignableWithMode(source, tm.type, .{ .strict_params = true })
+                    try self.computeSignatureAssignableWithMode(
+                        try self.eraseSignatureTypeParameters(source),
+                        try self.eraseSignatureTypeParameters(tm.type),
+                        .{ .strict_params = true },
+                    )
                 else
                     try self.isAssignableTo(source, tm.type);
                 if (!ok) return false;
@@ -3706,16 +3998,38 @@ pub const Engine = struct {
         if (target_payload_idx >= self.interner.pool.signature_payloads.items.len) return false;
         const target_is_construct = self.interner.pool.signature_payloads.items[target_payload_idx].is_construct;
         const expected_name = if (target_is_construct) "__construct" else "__call";
+        const si = self.string_interner orelse return false;
+        var overload_count: usize = 0;
         for (source_members) |sm| {
-            const si = self.string_interner orelse return false;
+            const member_name = si.getOptional(sm.name) orelse continue;
+            if (!std.mem.eql(u8, member_name, expected_name)) continue;
+            if (sm.type < self.interner.pool.typeCount() and self.pool().flagsOf(sm.type).is_signature) overload_count += 1;
+        }
+        // tsc's signaturesRelatedTo compares overload sets with generics
+        // erased (`signatureRelatedTo(s, t, /*erase*/ true)`): only a
+        // one-to-one pair keeps its type parameters.
+        const erased_target = if (overload_count > 1) try self.eraseSignatureTypeParameters(target) else target;
+        for (source_members) |sm| {
             const member_name = si.getOptional(sm.name) orelse continue;
             if (!std.mem.eql(u8, member_name, expected_name)) continue;
             if (sm.type >= self.interner.pool.typeCount()) continue;
             const sf = self.pool().flagsOf(sm.type);
             if (!sf.is_signature) continue;
-            if (try self.isAssignableTo(sm.type, target)) return true;
+            if (overload_count > 1) {
+                if (try self.isAssignableTo(try self.eraseSignatureTypeParameters(sm.type), erased_target)) return true;
+            } else if (try self.isAssignableTo(sm.type, target)) return true;
         }
         return false;
+    }
+
+    /// tsc's getErasedSignature: every type parameter of the signature
+    /// becomes `any`.
+    fn eraseSignatureTypeParameters(self: *Engine, signature: TypeId) anyerror!TypeId {
+        const binders = self.signatureTypeParameters(signature);
+        if (binders.len == 0 or binders.len > 16) return signature;
+        var pairs: [16]TpPair = undefined;
+        for (binders, 0..) |binder, i| pairs[i] = .{ .from = binder, .to = Primitive.any };
+        return self.substituteTpDeep(signature, pairs[0..binders.len]);
     }
 
     fn typeIncludesUndefined(self: *Engine, t: TypeId) bool {
@@ -3754,40 +4068,72 @@ pub const Engine = struct {
         return false;
     }
 
+    const MemberMatchResult = enum {
+        matched_ok,
+        matched_incompatible,
+        not_found,
+    };
+
     fn someSourceMemberAssignableToTargetFromMembers(
         self: *Engine,
         source_members: []const types.ObjectMember,
         target_member: types.ObjectMember,
     ) anyerror!bool {
-        const effective_target = try self.effectiveOptionalMemberType(target_member);
+        return (try self.matchSourceMemberToTargetFromMembers(source_members, target_member)) == .matched_ok;
+    }
+
+    fn matchSourceMemberToTargetFromMembers(
+        self: *Engine,
+        source_members: []const types.ObjectMember,
+        target_member: types.ObjectMember,
+    ) anyerror!MemberMatchResult {
+        var effective_target: ?TypeId = null;
+        var saw_name = false;
         for (source_members) |sm| {
             if (sm.name != target_member.name) continue;
-            if (!memberOriginsCompatible(sm, target_member)) return false;
-            if (!target_member.is_optional and sm.is_optional) return false;
+            saw_name = true;
+            if (!memberOriginsCompatible(sm, target_member)) return .matched_incompatible;
+            if (!target_member.is_optional and sm.is_optional) return .matched_incompatible;
             // readonly on target is fine even if source is mutable
             // (covariant). Mutable on target with readonly source is
             // allowed in default TS mode, and rejected with HM9003 in sound mode (#784).
             if (self.sound_mode and sm.is_readonly and !target_member.is_readonly and !target_member.is_method) {
                 self.sound_violation = .readonly_to_mutable;
-                return false;
+                return .matched_incompatible;
             }
+            if (sm.type == target_member.type) return .matched_ok;
             if (target_member.is_method and
                 self.interner.isSignature(sm.type) and
                 self.interner.isSignature(target_member.type))
             {
                 if (self.sound_mode) {
-                    if (try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .strict_params = true })) return true;
+                    if (try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .strict_params = true })) return .matched_ok;
                     if (try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .bivariant_params = true })) {
                         self.sound_violation = .unsound_variance;
                     }
                     continue;
                 }
-                if (try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .bivariant_params = true })) return true;
+                const bivariant_ok = switch (self.cache.lookup(.bivariant_signature, sm.type, target_member.type)) {
+                    .yes, .pending => true,
+                    .no => false,
+                    .miss => blk_biv: {
+                        try self.cache.put(.bivariant_signature, sm.type, target_member.type, .pending);
+                        const ok = try self.computeSignatureAssignableWithMode(sm.type, target_member.type, .{ .bivariant_params = true });
+                        try self.cache.put(.bivariant_signature, sm.type, target_member.type, if (ok) .yes else .no);
+                        break :blk_biv ok;
+                    },
+                };
+                if (bivariant_ok) return .matched_ok;
                 continue;
             }
-            if (try self.isAssignableTo(sm.type, effective_target)) return true;
+            const eff = effective_target orelse blk: {
+                const computed = try self.effectiveOptionalMemberType(target_member);
+                effective_target = computed;
+                break :blk computed;
+            };
+            if (try self.isAssignableTo(sm.type, eff)) return .matched_ok;
         }
-        return false;
+        return if (saw_name) .matched_incompatible else .not_found;
     }
 
     fn memberOriginsCompatible(left: types.ObjectMember, right: types.ObjectMember) bool {

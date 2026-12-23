@@ -38,5 +38,20 @@
       return result.source;
     }
   }
+  const kTransformEx = Symbol.for('home.internal.transpileEsm');
+  Object.defineProperty(Transpiler, kTransformEx, {
+    value: function(source, isTsx) {
+      const result = transform(source, !!isTsx);
+      if (result && typeof result.syntax === 'string') throw new SyntaxError(result.syntax);
+      if (!result || typeof result.source !== 'string') {
+        const error = new Error(`Home TypeScript transform failed: ${result && result.error || 'native result unavailable'}`);
+        error.code = 'ERR_HOME_TRANSPILE';
+        throw error;
+      }
+      return result.source;
+    },
+    enumerable: false,
+    configurable: true,
+  });
   globalThis.Bun.Transpiler = Transpiler;
 })();

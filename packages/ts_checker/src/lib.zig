@@ -449,17 +449,10 @@ pub fn stringProto(
         .{ .name = try sint.intern("ignorePunctuation"), .type = optional_boolean, .is_optional = true, .is_readonly = false, .is_method = false },
     });
     const locales = try ti.internUnion(&.{ string_t, string_arr, types.Primitive.undefined_t });
-    const readonly_string_arr = try ti.internObjectTypeWithIndex(
-        &[_]types.ObjectMember{
-            .{ .name = try sint.intern("length"), .type = number_t, .is_optional = false, .is_readonly = true, .is_method = false },
-        },
-        types.Primitive.none,
-        string_t,
-    );
-    const locales_intl = try ti.internUnion(&.{ string_t, readonly_string_arr, types.Primitive.undefined_t });
     const optional_collator = try ti.internUnion(&.{ collator_options, types.Primitive.undefined_t });
     const sig_locale_compare = try ti.internSignature(&.{ string_t, locales, optional_collator }, number_t, false);
-    const sig_locale_compare_intl = try ti.internSignature(&.{ string_t, locales_intl, optional_collator }, number_t, false);
+    // lib.es2020.string's Intl.LocalesArgument overload is library-gated:
+    // Checker.stringPrototype adds it only when es2020.string is selected.
     const sig_locale_compare_simple = try ti.internSignature(&.{string_t}, number_t, false);
     // `lastIndexOf(searchString: string, position?: number): number`.
     const sig_last_index_of = try ti.internSignature(&[_]TypeId{ string_t, number_or_undefined_t }, number_t, false);
@@ -530,7 +523,6 @@ pub fn stringProto(
         .{ .name = try sint.intern("normalize"), .type = sig_normalize, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("localeCompare"), .type = sig_locale_compare_simple, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("localeCompare"), .type = sig_locale_compare, .is_optional = false, .is_readonly = false, .is_method = true },
-        .{ .name = try sint.intern("localeCompare"), .type = sig_locale_compare_intl, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("lastIndexOf"), .type = sig_last_index_of, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("substr"), .type = sig_substr, .is_optional = false, .is_readonly = false, .is_method = true },
         .{ .name = try sint.intern("valueOf"), .type = sig_to_string, .is_optional = false, .is_readonly = false, .is_method = true },

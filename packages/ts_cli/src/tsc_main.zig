@@ -16,7 +16,6 @@ const ts_cli = @import("ts_cli");
 const ts_program = @import("ts_program");
 const ts_resolver = @import("ts_resolver");
 const ts_driver = @import("ts_driver");
-const perf_prof = ts_driver.perf_prof;
 const ts_diagnostics = @import("ts_diagnostics");
 const ts_emit = @import("ts_emit");
 const tsconfig_mod = @import("tsconfig");
@@ -308,7 +307,7 @@ const RealFs = struct {
         return readWithIo(gpa, threaded.io(), path);
     }
 
-    fn readWithIo(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    fn readWithIo(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
         const cwd = std.Io.Dir.cwd();
         var file = try cwd.openFile(io, path, .{});
         defer file.close(io);
@@ -3389,6 +3388,7 @@ const CheckerResolverAdapter = struct {
     module_export_cache: ModuleExportCache = .empty,
     module_compilation_cache: std.StringHashMapUnmanaged(*ts_driver.Compilation) = .empty,
     module_export_names_cache: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+    commonjs_private_name_cache: std.StringHashMapUnmanaged(?ts_driver.ExternalResolver.CommonJsExportPrivateName) = .empty,
     // Immutable source views for declaration-origin queries. Guarded by
     // resolver_mutex; shared across names so wide barrels are parsed once.
     export_origin_query: ts_program.export_origins.Query,
@@ -3409,7 +3409,10 @@ const CheckerResolverAdapter = struct {
         self.deinit();
         self.* = CheckerResolverAdapter.init(gpa, resolver);
         self.admitted_program = program;
-        self.export_origin_query.source_filter = .{ .context = program, .allows = programSourceAllowed };
+        self.export_origin_query.source_filter = if (program.no_resolve)
+            .{ .context = program, .allows = programSourceAllowed }
+        else
+            null;
         self.export_origin_query.compilation_lookup = .{ .context = program, .lookup = programCompilationLookup };
         self.js_sources_enabled = options.allow_js or options.check_js;
     }
@@ -3459,6 +3462,7 @@ const CheckerResolverAdapter = struct {
             self.resolver.gpa.free(names.*);
         }
         self.module_export_names_cache.deinit(self.resolver.gpa);
+        self.commonjs_private_name_cache.deinit(self.resolver.gpa);
         self.module_export_cache.deinit(self.resolver.gpa);
         self.cache_arena.deinit();
     }
@@ -3913,16 +3917,29 @@ const CheckerResolverAdapter = struct {
         defer self.resolver_mutex.unlock();
         const resolved = self.resolver.resolve(specifier, containing_file) catch return null;
         if (!self.sourceAllowed(resolved.path)) return null;
-        const source = self.resolver.fs.readFile(self.resolver.gpa, resolved.path) catch return null;
-        defer self.resolver.gpa.free(source);
-        const is_tsx = std.mem.endsWith(u8, resolved.path, ".tsx") or std.mem.endsWith(u8, resolved.path, ".jsx");
-        const private_name = ts_program.moduleExportAssignmentPrivateTypeName(self.resolver.gpa, source, is_tsx) orelse return null;
-        defer self.resolver.gpa.free(private_name);
-        const arena = self.resolver.arena.allocator();
-        return .{
-            .symbol_name = arena.dupe(u8, private_name) catch return null,
-            .module_name = ts_program.renderExternalModulePathDisplayName(arena, resolved.path) catch return null,
+        if (self.commonjs_private_name_cache.get(resolved.path)) |cached| return cached;
+        const private_name: ?[]u8 = blk_pn: {
+            if (self.moduleCompilation(resolved.path)) |compilation| {
+                break :blk_pn ts_program.moduleExportAssignmentPrivateTypeNameFromCompilation(self.resolver.gpa, compilation);
+            }
+            const source = self.resolver.fs.readFile(self.resolver.gpa, resolved.path) catch break :blk_pn null;
+            defer self.resolver.gpa.free(source);
+            const is_tsx = std.mem.endsWith(u8, resolved.path, ".tsx") or std.mem.endsWith(u8, resolved.path, ".jsx");
+            break :blk_pn ts_program.moduleExportAssignmentPrivateTypeName(self.resolver.gpa, source, is_tsx);
         };
+        const arena = self.cache_arena.allocator();
+        const key = arena.dupe(u8, resolved.path) catch return null;
+        if (private_name) |pn| {
+            defer self.resolver.gpa.free(pn);
+            const result: ts_driver.ExternalResolver.CommonJsExportPrivateName = .{
+                .symbol_name = arena.dupe(u8, pn) catch return null,
+                .module_name = ts_program.renderExternalModulePathDisplayName(arena, resolved.path) catch return null,
+            };
+            self.commonjs_private_name_cache.put(self.resolver.gpa, key, result) catch {};
+            return result;
+        }
+        self.commonjs_private_name_cache.put(self.resolver.gpa, key, null) catch {};
+        return null;
     }
 };
 
@@ -4004,8 +4021,6 @@ pub fn main(init: std.process.Init) !void {
 /// Run the compiler with `tsc`-style `args`, excluding the program name.
 /// Shared by the standalone binary and the `home tsc` subcommand.
 pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) !void {
-    if (environ.get("HOME_TSC_PROFILE") != null) perf_prof.enabled = true;
-    const t_cli_start = perf_prof.nowNs();
     const debug_mode = comptime if (@hasField(std.builtin.OptimizeMode, "debug")) std.builtin.OptimizeMode.debug else std.builtin.OptimizeMode.Debug;
     var gpa_state: std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }) = .init;
     defer {
@@ -4586,9 +4601,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         .files_list
     else
         .none;
-    var source_io_threaded = std.Io.Threaded.init(gpa, .{});
-    defer source_io_threaded.deinit();
-    const source_io = source_io_threaded.io();
+    const source_io = resolver_fs.threaded.io();
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const diagnostic_cwd: []const u8 = if (root_file_reason == .files_list)
         cwd_buf[0..try std.process.currentPath(source_io, &cwd_buf)]
@@ -4603,12 +4616,10 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     );
     defer root_diagnostics.deinit(gpa);
 
-    perf_prof.addElapsed(&perf_prof.cli_setup_ns, t_cli_start);
-    const t_cli_roots = perf_prof.nowNs();
     if (root_selection.roots.len >= 16 and builtin.mode != debug_mode) {
         const ReadResult = union(enum) {
             skipped,
-            ok: []const u8,
+            ok: []u8,
             err: anyerror,
         };
         const results = try gpa.alloc(ReadResult, root_selection.roots.len);
@@ -4658,7 +4669,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
             ReadWorker.run(gpa, source_io, root_selection.roots, allow_js, results, &cursor);
             for (threads_buf[0..spawned]) |t| t.join();
         }
-        for (root_selection.roots, results) |root, res| {
+        for (root_selection.roots, results, 0..) |root, res, idx| {
             switch (res) {
                 .skipped => continue,
                 .err => |err| {
@@ -4670,10 +4681,11 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
                     std.process.exit(1);
                 },
                 .ok => |src| {
-                    _ = program.add(root.file_name, src) catch |err| {
+                    _ = program.addOwned(root.file_name, src) catch |err| {
                         std.debug.print("error adding file: {s}\n", .{@errorName(err)});
                         std.process.exit(1);
                     };
+                    results[idx] = .skipped;
                 },
             }
         }
@@ -4690,15 +4702,14 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
                 std.debug.print("error reading {s}: {s}\n", .{ path, @errorName(err) });
                 std.process.exit(1);
             };
-            defer gpa.free(src);
-            _ = program.add(root.file_name, src) catch |err| {
+            _ = program.addOwned(root.file_name, src) catch |err| {
+                gpa.free(src);
                 std.debug.print("error adding file: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
             };
         }
     }
     root_diagnostics.sort();
-    perf_prof.addElapsed(&perf_prof.cli_read_roots_ns, t_cli_roots);
 
     var compile_opts: ts_driver.CompileOptions = if (loaded_cfg) |*c|
         ts_driver.optionsFromConfig(c)
@@ -4727,9 +4738,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     // Discover and bind every source before choosing a diagnostic phase.
     // A syntax failure in any file precedes options and semantic diagnostics.
     discovery_options.bind_only = true;
-    const t_cli_closure = perf_prof.nowNs();
     _ = program.loadImportClosureParallel(discovery_options, null) catch {};
-    perf_prof.addElapsed(&perf_prof.cli_closure_ns, t_cli_closure);
     if (trace_sink) |*sink| printTraceEntries(sink, &printed_trace_entries);
 
     // Stream diagnostics as each file finishes compiling. Brings
@@ -4830,15 +4839,11 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
         // streaming, and run one-shot CLI checking across workers in parallel
         // before printing sorted diagnostics.
         if (!opts.watch) {
-            const t_cli_compile = perf_prof.nowNs();
             program.compileAllParallel(compile_opts, null) catch |err| {
                 std.debug.print("compile error: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
             };
-            perf_prof.addElapsed(&perf_prof.cli_compile_ns, t_cli_compile);
-            const t_cli_post = perf_prof.nowNs();
             try streamProgramDiagnosticsSorted(&stream_ctx);
-            perf_prof.addElapsed(&perf_prof.cli_post_ns, t_cli_post);
         } else {
             var compile_ctx = stream_ctx;
             program.compileAllStreaming(compile_opts, &compile_ctx, streamDiagsCallback) catch |err| {
@@ -5230,8 +5235,6 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
     // In non-debug one-shot CLI runs, let the OS reclaim process memory in O(1)
     // instead of running a single-threaded teardown of every Compilation.
     if (builtin.mode != debug_mode and !opts.watch) {
-        perf_prof.addElapsed(&perf_prof.cli_total_ns, t_cli_start);
-        perf_prof.dump();
         std.process.exit(0);
     }
 }
@@ -5494,7 +5497,9 @@ fn streamProgramDiagnosticsSorted(ctx: *StreamCtx) error{OutOfMemory}!void {
         order.deinit(ctx.gpa);
     }
     for (ctx.program.files.items, 0..) |file, file_id| {
-        if (!file.present or file.redirect_target != null or file.compilation == null) continue;
+        if (!file.present or file.redirect_target != null) continue;
+        const compilation = file.compilation orelse continue;
+        if (compilation.diagnostics.items.len == 0) continue;
         const path = try std.fs.path.resolve(ctx.gpa, &.{ ctx.paths.directory, file.path });
         order.append(ctx.gpa, .{ .file_id = @intCast(file_id), .absolute_path = path }) catch {
             ctx.gpa.free(path);

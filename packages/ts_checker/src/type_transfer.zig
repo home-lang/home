@@ -269,7 +269,7 @@ const Builder = struct {
     target: *interner.Interner,
     names: Names,
     relocation: Relocation,
-    signatures: []types.TypeId,
+    signatures: []const types.TypeId,
     // Borrowed results remain valid until the next operation on that buffer.
     // Interner builders copy them into destination-owned storage before reuse.
     type_scratch: std.ArrayListUnmanaged(types.TypeId) = .empty,
@@ -525,13 +525,14 @@ const Builder = struct {
 /// Arena capacity may remain, but no key or enum entry may refer to removed IDs.
 fn rollback(target: *interner.Interner, lengths: Offsets) void {
     const first = lengths.get(.headers);
-    for (&target.shards) |*shard| {
-        shard.mu.lock();
+    const shards = if (target.exclusive) target.shards[0..1] else target.shards[0..];
+    for (shards) |*shard| {
+        if (!target.exclusive) shard.mu.lock();
         var entries = shard.table.iterator();
         while (entries.next()) |entry| {
             if (entry.value_ptr.* >= first) _ = shard.table.removeContext(entry.key_ptr.*, .{});
         }
-        shard.mu.unlock();
+        if (!target.exclusive) shard.mu.unlock();
     }
     var enums = target.enum_literal_info.iterator();
     while (enums.next()) |entry| {
@@ -560,17 +561,21 @@ pub fn append(target: *interner.Interner, source: *const interner.Interner, name
 /// Prepare payloads without publishing them, allowing semantic/provenance
 /// preparation to join the same transaction. Caller must commit or deinit.
 pub fn prepare(target: *interner.Interner, source: *const interner.Interner, names: Names) Error!Pending {
-    return prepareRoots(target, source, names, null);
+    return prepareRoots(target, source, names, null, null);
 }
 
 /// Prepare only the payload graph reachable from roots. Unselected relocation
 /// slots remain unmapped. Callers must include roots referenced by the checked
 /// metadata they transfer; payload reachability alone is not semantic closure.
 pub fn prepareReachable(target: *interner.Interner, source: *const interner.Interner, names: Names, roots: []const types.TypeId) Error!Pending {
-    return prepareRoots(target, source, names, roots);
+    return prepareRoots(target, source, names, roots, null);
 }
 
-fn prepareRoots(target: *interner.Interner, source: *const interner.Interner, names: Names, roots: ?[]const types.TypeId) Error!Pending {
+pub fn prepareSelected(target: *interner.Interner, source: *const interner.Interner, names: Names, precomputed: *const Reachability) Error!Pending {
+    return prepareRoots(target, source, names, null, precomputed);
+}
+
+fn prepareRoots(target: *interner.Interner, source: *const interner.Interner, names: Names, roots: ?[]const types.TypeId, precomputed: ?*const Reachability) Error!Pending {
     if (target == source or target.pool.headers.items.ptr == source.pool.headers.items.ptr) return error.InvalidTypeGraph;
     const allocator = target.gpa;
     const count = source.pool.typeCount();
@@ -600,56 +605,113 @@ fn prepareRoots(target: *interner.Interner, source: *const interner.Interner, na
     errdefer relocation.deinit();
     @memset(relocation.ids, 0);
     for (0..types.Primitive.first_dynamic) |id| relocation.ids[id] = @intCast(id);
-    const signatures = try allocator.alloc(types.TypeId, source.pool.signature_payloads.items.len);
-    defer allocator.free(signatures);
-    @memset(signatures, 0);
+    var owned_signatures: ?[]types.TypeId = null;
+    defer if (owned_signatures) |s| allocator.free(s);
+    const signatures: []const types.TypeId = if (precomputed) |pre|
+        pre.signatures
+    else blk_sig: {
+        const s = try allocator.alloc(types.TypeId, source.pool.signature_payloads.items.len);
+        @memset(s, 0);
+        owned_signatures = s;
+        break :blk_sig s;
+    };
     var builder: Builder = .{ .source = source, .target = target, .names = names, .relocation = relocation, .signatures = signatures };
     defer builder.deinit();
     errdefer rollback(target, lengths);
-    var reachable: ?Reachability = if (roots != null) try Reachability.init(allocator, source) else null;
+    var reachable: ?Reachability = if (precomputed == null and roots != null) try Reachability.init(allocator, source) else null;
     defer if (reachable) |*closure| closure.deinit();
     if (reachable) |*closure| try closure.include(roots.?);
-    const selected: ?[]const bool = if (reachable) |closure| closure.selected else null;
+    const selected: ?[]const bool = if (precomputed) |pre|
+        pre.selected
+    else if (reachable) |closure|
+        closure.selected
+    else
+        null;
+    const selected_ids: ?[]const types.TypeId = if (precomputed) |pre|
+        pre.ids.items
+    else if (reachable) |closure|
+        closure.ids.items
+    else
+        null;
     const reused = try allocator.alloc(bool, count);
     defer allocator.free(reused);
     @memset(reused, false);
     if (names.reuse_type) |reuse| {
-        for (types.Primitive.first_dynamic..count) |index| {
-            const id: types.TypeId = @intCast(index);
-            if (selected) |included| if (!included[id]) continue;
-            if (try reuse(names.context, id)) |existing| {
-                if (existing < types.Primitive.first_dynamic or existing >= relocation.destination_start or
-                    try payloadColumn(source.pool.flagsOf(id)) != try payloadColumn(target.pool.flagsOf(existing))) return error.InvalidTypeGraph;
-                relocation.ids[id] = existing;
-                reused[id] = true;
-                if (try payloadColumn(source.pool.flagsOf(id)) == .signature_payloads) signatures[source.pool.payloadOf(id)] = id;
+        if (selected_ids) |ids| {
+            for (ids) |id| {
+                if (try reuse(names.context, id)) |existing| {
+                    if (existing < types.Primitive.first_dynamic or existing >= relocation.destination_start or
+                        try payloadColumn(source.pool.flagsOf(id)) != try payloadColumn(target.pool.flagsOf(existing))) return error.InvalidTypeGraph;
+                    relocation.ids[id] = existing;
+                    reused[id] = true;
+                    if (owned_signatures) |s| {
+                        if (try payloadColumn(source.pool.flagsOf(id)) == .signature_payloads) s[source.pool.payloadOf(id)] = id;
+                    }
+                }
+            }
+        } else {
+            for (types.Primitive.first_dynamic..count) |index| {
+                const id: types.TypeId = @intCast(index);
+                if (try reuse(names.context, id)) |existing| {
+                    if (existing < types.Primitive.first_dynamic or existing >= relocation.destination_start or
+                        try payloadColumn(source.pool.flagsOf(id)) != try payloadColumn(target.pool.flagsOf(existing))) return error.InvalidTypeGraph;
+                    relocation.ids[id] = existing;
+                    reused[id] = true;
+                    if (owned_signatures) |s| {
+                        if (try payloadColumn(source.pool.flagsOf(id)) == .signature_payloads) s[source.pool.payloadOf(id)] = id;
+                    }
+                }
             }
         }
     }
     // Allocate declaration-scoped identities before walking any structural
     // keys. Their constraints/members are filled only after all IDs resolve.
-    for (types.Primitive.first_dynamic..count) |index| {
-        const id: types.TypeId = @intCast(index);
-        if (selected) |included| if (!included[id]) continue;
-        if (reused[id]) continue;
-        switch (try payloadColumn(source.pool.flagsOf(id))) {
-            .generic_definition_payloads => {
-                _ = try builder.payload(.generic_definition_payloads, id);
-                relocation.ids[id] = try target.reserveGenericDefinition();
-            },
-            .object_type_payloads => {
-                _ = try builder.payload(.object_type_payloads, id);
-                relocation.ids[id] = try target.internObjectType(&.{});
-            },
-            .type_parameter_payloads => {
-                const p = try builder.payload(.type_parameter_payloads, id);
-                relocation.ids[id] = try target.internFreshTypeParameterWithFlags(try builder.string(p.name), types.Primitive.none, types.Primitive.none, p.variance, p.is_const);
-            },
-            .signature_payloads => {
-                _ = try builder.payload(.signature_payloads, id);
-                signatures[source.pool.payloadOf(id)] = id;
-            },
-            else => {},
+    if (selected_ids) |ids| {
+        for (ids) |id| {
+            if (reused[id]) continue;
+            switch (try payloadColumn(source.pool.flagsOf(id))) {
+                .generic_definition_payloads => {
+                    _ = try builder.payload(.generic_definition_payloads, id);
+                    relocation.ids[id] = try target.reserveGenericDefinition();
+                },
+                .object_type_payloads => {
+                    _ = try builder.payload(.object_type_payloads, id);
+                    relocation.ids[id] = try target.internObjectType(&.{});
+                },
+                .type_parameter_payloads => {
+                    const p = try builder.payload(.type_parameter_payloads, id);
+                    relocation.ids[id] = try target.internFreshTypeParameterWithFlags(try builder.string(p.name), types.Primitive.none, types.Primitive.none, p.variance, p.is_const);
+                },
+                .signature_payloads => {
+                    _ = try builder.payload(.signature_payloads, id);
+                    if (owned_signatures) |s| s[source.pool.payloadOf(id)] = id;
+                },
+                else => {},
+            }
+        }
+    } else {
+        for (types.Primitive.first_dynamic..count) |index| {
+            const id: types.TypeId = @intCast(index);
+            if (reused[id]) continue;
+            switch (try payloadColumn(source.pool.flagsOf(id))) {
+                .generic_definition_payloads => {
+                    _ = try builder.payload(.generic_definition_payloads, id);
+                    relocation.ids[id] = try target.reserveGenericDefinition();
+                },
+                .object_type_payloads => {
+                    _ = try builder.payload(.object_type_payloads, id);
+                    relocation.ids[id] = try target.internObjectType(&.{});
+                },
+                .type_parameter_payloads => {
+                    const p = try builder.payload(.type_parameter_payloads, id);
+                    relocation.ids[id] = try target.internFreshTypeParameterWithFlags(try builder.string(p.name), types.Primitive.none, types.Primitive.none, p.variance, p.is_const);
+                },
+                .signature_payloads => {
+                    _ = try builder.payload(.signature_payloads, id);
+                    if (owned_signatures) |s| s[source.pool.payloadOf(id)] = id;
+                },
+                else => {},
+            }
         }
     }
     const state = try allocator.alloc(u8, count);
@@ -660,9 +722,9 @@ fn prepareRoots(target: *interner.Interner, source: *const interner.Interner, na
     defer stack.deinit(allocator);
     var edges: std.ArrayListUnmanaged(types.TypeId) = .empty;
     defer edges.deinit(allocator);
-    for (types.Primitive.first_dynamic..count) |root_index| {
-        const root: types.TypeId = @intCast(root_index);
-        if (selected) |included| if (!included[root]) continue;
+    const walk_count: usize = if (selected_ids) |ids| ids.len else count - types.Primitive.first_dynamic;
+    for (0..walk_count) |walk_i| {
+        const root: types.TypeId = if (selected_ids) |ids| ids[walk_i] else @intCast(types.Primitive.first_dynamic + walk_i);
         if (relocation.ids[root] != 0) continue;
         try builder.dependencies(root, &edges);
         try stack.append(allocator, .{ .id = root, .start = 0, .len = edges.items.len });
@@ -688,9 +750,14 @@ fn prepareRoots(target: *interner.Interner, source: *const interner.Interner, na
             }
         }
     }
-    for (types.Primitive.first_dynamic..count) |index| {
-        if (selected) |included| if (!included[index]) continue;
-        if (!reused[index]) try builder.finalizeFresh(@intCast(index));
+    if (selected_ids) |ids| {
+        for (ids) |id| {
+            if (!reused[id]) try builder.finalizeFresh(id);
+        }
+    } else {
+        for (types.Primitive.first_dynamic..count) |index| {
+            if (!reused[index]) try builder.finalizeFresh(@intCast(index));
+        }
     }
     for (source.pool.signature_param_pool.items[1..]) |parameter| {
         if (parameter.type >= count) return error.InvalidTypeGraph;
@@ -1042,7 +1109,8 @@ fn poolLengths(pool: *const types.Pool) Offsets {
 
 fn keyCount(value: *const interner.Interner) usize {
     var count: usize = 0;
-    for (&value.shards) |*shard| count += shard.table.count();
+    const shards = if (value.exclusive) value.shards[0..1] else value.shards[0..];
+    for (shards) |*shard| count += shard.table.count();
     return count;
 }
 

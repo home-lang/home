@@ -57,7 +57,6 @@ pub const sortProgramCommonJsExports = ts_checker.Checker.sortProgramCommonJsExp
 pub const ProgramUmdGlobal = ts_checker.ProgramUmdGlobal;
 pub const ProgramAmbientInterfaceMember = ts_checker.ProgramAmbientInterfaceMember;
 pub const EsTarget = ts_emit.js_emit.EsTarget;
-pub const perf_prof = ts_checker.perf_prof;
 
 /// One nested elaboration entry under a unified diagnostic, mirroring
 /// tsc's `messageChain`. `message` and any `children` array are
@@ -447,6 +446,10 @@ pub const CompileOptions = struct {
     /// Effective `--module` value when the caller already resolved it
     /// from conformance directives or matrix baseline selection.
     module_kind: []const u8 = "",
+    /// Whole conformance fixture text whose `// @` compiler-option
+    /// directives apply to every file of a multi-file program. Empty means
+    /// the file's own source carries its directives.
+    option_directive_source: []const u8 = "",
     /// True when the nearest package.json classifies an ambiguous
     /// `.ts`/`.tsx`/`.js`/`.jsx` input as ESM via `"type": "module"`.
     package_type_module: bool = false,
@@ -609,12 +612,114 @@ fn ignoresTypeScriptSixDeprecations(source: []const u8, options: CompileOptions)
     return false;
 }
 
+const NodeModuleOption = enum { node16, node18, node20, nodenext };
+
+fn nodeModuleOption(raw: []const u8) ?NodeModuleOption {
+    if (std.ascii.eqlIgnoreCase(raw, "node16")) return .node16;
+    if (std.ascii.eqlIgnoreCase(raw, "node18")) return .node18;
+    if (std.ascii.eqlIgnoreCase(raw, "node20")) return .node20;
+    if (std.ascii.eqlIgnoreCase(raw, "nodenext")) return .nodenext;
+    return null;
+}
+
+fn nodeModuleOptionName(kind: NodeModuleOption) []const u8 {
+    return switch (kind) {
+        .node16 => "Node16",
+        .node18 => "Node18",
+        .node20 => "Node20",
+        .nodenext => "NodeNext",
+    };
+}
+
+fn appendGlobalOptionDiagnostic(
+    gpa: std.mem.Allocator,
+    c: *Compilation,
+    code: u32,
+    comptime fmt: []const u8,
+    args: anytype,
+) CompileError!void {
+    try c.diagnostics.append(gpa, .{
+        .phase = .parse,
+        .pos = 0,
+        .line = 0,
+        .code = code,
+        .is_global = true,
+        .message = std.fmt.allocPrint(gpa, fmt, args) catch return error.OutOfMemory,
+    });
+    c.has_errors = true;
+}
+
+/// tsgo `verifyCompilerOptions`: `moduleResolution` Node16/NodeNext needs a
+/// Node module kind (TS5110), a Node module kind needs Node resolution
+/// (TS5109), and `bundler` needs an ES, CommonJS or preserve module (TS5095).
+/// Both values are the effective ones, so an unset resolution follows the
+/// module kind and an unset module follows the target. Legacy AMD/UMD/System
+/// modules and classic/node10 resolution are left alone, as tsgo's harness
+/// does not run them.
+fn reportModuleResolutionCompatibility(
+    gpa: std.mem.Allocator,
+    c: *Compilation,
+    source: []const u8,
+    options: CompileOptions,
+) CompileError!void {
+    const module_directive = compilerOptionDirectiveValue(source, "module");
+    const resolution_directive = compilerOptionDirectiveValue(source, "moduleResolution");
+    if (module_directive == null and resolution_directive == null) return;
+
+    const module_raw = std.mem.trim(u8, if (module_directive) |value|
+        (if (options.module_kind.len > 0) options.module_kind else firstCsvField(value))
+    else
+        "", " \t");
+    if (std.ascii.eqlIgnoreCase(module_raw, "amd") or
+        std.ascii.eqlIgnoreCase(module_raw, "umd") or
+        std.ascii.eqlIgnoreCase(module_raw, "system")) return;
+    const node_module = nodeModuleOption(module_raw);
+
+    const resolution_raw = std.mem.trim(u8, if (resolution_directive) |value|
+        (if (options.module_resolution.len > 0) options.module_resolution else firstCsvField(value))
+    else
+        "", " \t");
+    const Resolution = enum { node16, nodenext, bundler };
+    const resolution: Resolution = if (std.ascii.eqlIgnoreCase(resolution_raw, "node16"))
+        .node16
+    else if (std.ascii.eqlIgnoreCase(resolution_raw, "nodenext"))
+        .nodenext
+    else if (std.ascii.eqlIgnoreCase(resolution_raw, "bundler"))
+        .bundler
+    else if (resolution_raw.len == 0) blk: {
+        const kind = node_module orelse break :blk .bundler;
+        break :blk if (kind == .nodenext) .nodenext else .node16;
+    } else return;
+
+    if (resolution == .bundler and node_module != null) {
+        try appendGlobalOptionDiagnostic(gpa, c, 5095, "Option '{s}' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later.", .{"bundler"});
+    }
+    if (node_module) |kind| {
+        if (resolution == .bundler) {
+            const required = if (kind == .nodenext) "NodeNext" else "Node16";
+            try appendGlobalOptionDiagnostic(gpa, c, 5109, "Option 'moduleResolution' must be set to '{s}' (or left unspecified) when option 'module' is set to '{s}'.", .{ required, nodeModuleOptionName(kind) });
+        }
+    } else if (resolution != .bundler) {
+        const name = if (resolution == .nodenext) "NodeNext" else "Node16";
+        try appendGlobalOptionDiagnostic(gpa, c, 5110, "Option 'module' must be set to '{s}' when option 'moduleResolution' is set to '{s}'.", .{ name, name });
+    }
+}
+
 fn reportDeprecatedOptionDirectives(
     gpa: std.mem.Allocator,
     c: *Compilation,
     source: []const u8,
     options: CompileOptions,
 ) CompileError!void {
+    const option_source = if (options.option_directive_source.len > 0) options.option_directive_source else source;
+    try reportModuleResolutionCompatibility(gpa, c, option_source, options);
+    // tsgo reads `allowJs` from `checkJs` only when it is unset, so this
+    // reports just an explicit `allowJs: false` beside `checkJs: true`.
+    if ((directiveBool(option_source, "checkJs") orelse false) and
+        !(directiveBool(option_source, "allowJs") orelse true))
+    {
+        try appendGlobalOptionDiagnostic(gpa, c, 5052, "Option '{s}' cannot be specified without specifying option '{s}'.", .{ "checkJs", "allowJs" });
+    }
     const emit_decorator_metadata = directiveBool(source, "emitDecoratorMetadata") orelse
         if (options.pub_tsconfig) |cfg| cfg.compiler_options.emit_decorator_metadata orelse false else false;
     const experimental_decorators = directiveBool(source, "experimentalDecorators") orelse
@@ -1584,7 +1689,31 @@ fn virtualReferencePathExists(source: []const u8, path: []const u8) bool {
     return false;
 }
 
+fn sourceMayContainAtDirective(source: []const u8, name: []const u8, case_sensitive: bool) bool {
+    if (name.len == 0) return std.mem.indexOfScalar(u8, source, '@') != null;
+    const first_lower = std.ascii.toLower(name[0]);
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, source, pos, '@')) |at| {
+        const start = at + 1;
+        if (start + name.len <= source.len) {
+            const c0 = source[start];
+            const first_ok = if (case_sensitive) c0 == name[0] else std.ascii.toLower(c0) == first_lower;
+            if (first_ok) {
+                const slice = source[start .. start + name.len];
+                const match = if (case_sensitive)
+                    std.mem.eql(u8, slice, name)
+                else
+                    std.ascii.eqlIgnoreCase(slice, name);
+                if (match) return true;
+            }
+        }
+        pos = start;
+    }
+    return false;
+}
+
 fn directiveValue(source: []const u8, name: []const u8) ?[]const u8 {
+    if (!sourceMayContainAtDirective(source, name, true)) return null;
     var lines: DirectiveLines = .{ .source = source };
     while (lines.next()) |line_raw| {
         const line = std.mem.trim(u8, line_raw, " \t\r/*");
@@ -1599,6 +1728,7 @@ fn directiveValue(source: []const u8, name: []const u8) ?[]const u8 {
 }
 
 fn compilerOptionDirectiveValue(source: []const u8, name: []const u8) ?[]const u8 {
+    if (!sourceMayContainAtDirective(source, name, false)) return null;
     var lines: DirectiveLines = .{ .source = source };
     while (lines.next()) |line_raw| {
         const marker = directiveValueStart(line_raw, name) orelse continue;
@@ -1614,6 +1744,7 @@ fn compilerOptionDirectiveValue(source: []const u8, name: []const u8) ?[]const u
 }
 
 fn sourceHasJsxCompilerOptionDirective(source: []const u8) bool {
+    if (!sourceMayContainAtDirective(source, "jsx", false)) return false;
     var lines: DirectiveLines = .{ .source = source };
     while (lines.next()) |line_raw| {
         const marker = directiveValueStart(line_raw, "jsx") orelse continue;
@@ -2239,7 +2370,6 @@ pub fn prepareSource(
     const c = gpa.create(Compilation) catch return error.OutOfMemory;
     errdefer gpa.destroy(c);
 
-    const t_markers = perf_prof.nowNs();
     c.* = .{
         .gpa = gpa,
         .source = source,
@@ -2256,7 +2386,6 @@ pub fn prepareSource(
         .references = .empty,
         .has_errors = false,
     };
-    perf_prof.addElapsed(&perf_prof.drv_markers_ns, t_markers);
 
     c.interner = if (options.shared_strings) |shared|
         shared.share()
@@ -2291,9 +2420,8 @@ pub fn prepareSource(
     try appendJsonModuleValidationDiagnostics(gpa, c, source, options.importer_path);
 
     // ------ Lex ------
-    const t_lex = perf_prof.nowNs();
     var tsx_lex_source: ?[]u8 = null;
-    if (options.is_tsx) {
+    if (options.is_tsx and std.mem.indexOfScalar(u8, source, '\\') != null) {
         tsx_lex_source = try sanitizeTsxLexSource(gpa, source);
     }
     defer if (tsx_lex_source) |buf| gpa.free(buf);
@@ -2312,7 +2440,6 @@ pub fn prepareSource(
             c.has_errors = true;
             c.tokens = .empty;
             errdefer c.tokens.deinit(gpa);
-    perf_prof.addElapsed(&perf_prof.drv_lex_ns, t_lex);
             for (scanner.diagnostics.items) |d| {
                 if (options.is_tsx and scannerDiagnosticIsSuppressedInJsxText(d.message) and
                     isDiagnosticInsideJsxText(source, d.pos))
@@ -2351,7 +2478,6 @@ pub fn prepareSource(
         },
     };
     errdefer c.tokens.deinit(gpa);
-    perf_prof.addElapsed(&perf_prof.drv_lex_ns, t_lex);
 
     // Tokenization gives parsing a source-proportional upper estimate for
     // hot HIR storage. Reserve once so the parallel node columns and child
@@ -2383,11 +2509,15 @@ pub fn prepareSource(
     }
 
     // ------ Parse ------
-    const t_parse = perf_prof.nowNs();
-    var parser = ts_parser.Parser.init(gpa, &c.hir, &c.interner, source, c.tokens.items);
-    parser.setTsx(options.is_tsx);
     const source_has_virtual_filename = c.source_markers.contains("@filename:") or
         c.source_markers.contains("@Filename:");
+    var parser = ts_parser.Parser.initWithMarkers(gpa, &c.hir, &c.interner, source, c.tokens.items, .{
+        .has_virtual_sections = source_has_virtual_filename,
+        .has_jsdoc = c.source_markers.contains("/**"),
+        .has_at = c.source_markers.contains("@"),
+        .has_import_or_export = c.source_markers.contains("import") or c.source_markers.contains("export"),
+    });
+    parser.setTsx(options.is_tsx);
     const is_declaration_file = options.is_declaration_file or
         (pathIsDeclarationLike(options.importer_path) and
             (!source_has_virtual_filename or
@@ -2521,8 +2651,6 @@ pub fn prepareSource(
     errdefer c.jsx_comma_recovery_spans.deinit(gpa);
 
     // ------ Bind ------
-    perf_prof.addElapsed(&perf_prof.drv_parse_ns, t_parse);
-    const t_bind = perf_prof.nowNs();
     var bind = binder.Binder.init(gpa, &c.hir, &c.interner, options.file_id) catch return error.OutOfMemory;
     defer bind.deinit();
     errdefer {
@@ -2553,7 +2681,6 @@ pub fn prepareSource(
     c.type_engine = ts_checker.Engine.init(gpa, &c.type_interner) catch return error.OutOfMemory;
     errdefer c.type_engine.deinit();
     c.check_state = .bound;
-    perf_prof.addElapsed(&perf_prof.drv_bind_ns, t_bind);
     sortDiagnosticsBySourceOrder(c.diagnostics.items);
     deduplicateSortedDiagnostics(gpa, &c.diagnostics);
     return c;
@@ -2590,13 +2717,8 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
         return;
     }
     // ------ Type check ------
-    const t_chk_init = perf_prof.nowNs();
     var checker = ts_checker.Checker.init(gpa, &c.hir, &c.type_interner, &c.interner, &c.type_engine);
-    defer {
-        const t_deinit = perf_prof.nowNs();
-        checker.deinit();
-        perf_prof.addElapsed(&perf_prof.drv_chk_deinit_ns, t_deinit);
-    }
+    defer checker.deinit();
     checker.setModule(c.module);
     checker.setSourceWithMarkers(source, c.source_markers);
     checker.setTsx(options.is_tsx);
@@ -2727,13 +2849,10 @@ pub fn checkPreparedSource(c: *Compilation, options: CompileOptions) CompileErro
     }
     checker.strict_flags.resolve_json_module = tsconfig_mod.effectiveResolveJsonModule(jsonCompilerOptions(options, source));
     checker.setStrictFlags(effectiveStrictFlags(options));
-    perf_prof.addElapsed(&perf_prof.drv_chk_init_ns, t_chk_init);
     if (c.root != hir_mod.none_node_id) {
-        const t_chk_run = perf_prof.nowNs();
         checker.checkSourceFile(c.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
-        perf_prof.addElapsed(&perf_prof.drv_chk_run_ns, t_chk_run);
     }
     var has_invalid_character_diagnostic = false;
     for (c.diagnostics.items) |existing| {
@@ -4534,6 +4653,7 @@ fn jsonStringEnd(source: []const u8, quote: usize, quote_char: u8) ?usize {
 }
 
 fn directiveBool(source: []const u8, name: []const u8) ?bool {
+    if (!sourceMayContainAtDirective(source, name, false)) return null;
     var lines: DirectiveLines = .{ .source = source };
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
@@ -9558,4 +9678,57 @@ test "driver: runtime Unicode property literals retain string keys" {
     try T.expect(std.mem.indexOf(u8, js, "\"😀\": 17") != null);
     try T.expect(std.mem.indexOf(u8, js, "Ω: 23") != null);
     try T.expect(std.mem.indexOf(u8, js, "\"€\" = 42") != null);
+}
+
+test "driver: module and moduleResolution compatibility mirrors tsgo" {
+    const Case = struct { source: []const u8, code: u32, message: []const u8 };
+    const cases = [_]Case{
+        .{
+            .source = "// @moduleResolution: node16\nexport {};\n",
+            .code = 5110,
+            .message = "Option 'module' must be set to 'Node16' when option 'moduleResolution' is set to 'Node16'.",
+        },
+        .{
+            .source = "// @module: esnext\n// @moduleResolution: nodenext\nexport {};\n",
+            .code = 5110,
+            .message = "Option 'module' must be set to 'NodeNext' when option 'moduleResolution' is set to 'NodeNext'.",
+        },
+        .{
+            .source = "// @module: node20\n// @moduleResolution: bundler\nexport {};\n",
+            .code = 5109,
+            .message = "Option 'moduleResolution' must be set to 'Node16' (or left unspecified) when option 'module' is set to 'Node20'.",
+        },
+    };
+    for (cases) |case| {
+        var c = try compileSource(T.allocator, case.source, .{ .no_emit = true });
+        defer {
+            c.deinit();
+            T.allocator.destroy(c);
+        }
+        var found = false;
+        for (c.diagnostics.items) |d| {
+            if (d.code == case.code and d.is_global and std.mem.eql(u8, d.message, case.message)) found = true;
+        }
+        try T.expect(found);
+    }
+
+    // Matching pairs, an unset resolution that follows the module, and
+    // legacy module kinds stay quiet.
+    const quiet = [_][]const u8{
+        "// @module: node16\n// @moduleResolution: node16\nexport {};\n",
+        "// @module: nodenext\nexport {};\n",
+        "// @module: esnext\n// @moduleResolution: bundler\nexport {};\n",
+        "// @module: commonjs\n// @moduleResolution: bundler\nexport {};\n",
+        "// @module: amd\n// @moduleResolution: node16\nexport {};\n",
+    };
+    for (quiet) |source| {
+        var c = try compileSource(T.allocator, source, .{ .no_emit = true });
+        defer {
+            c.deinit();
+            T.allocator.destroy(c);
+        }
+        for (c.diagnostics.items) |d| {
+            try T.expect(d.code != 5095 and d.code != 5109 and d.code != 5110);
+        }
+    }
 }

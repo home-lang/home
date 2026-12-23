@@ -28,7 +28,6 @@ pub const check = @import("check.zig");
 pub const render = @import("render.zig");
 pub const type_transfer = @import("type_transfer.zig");
 pub const checked_transfer = @import("checked_transfer.zig");
-pub const perf_prof = @import("perf_prof.zig");
 
 pub const TypeId = types.TypeId;
 pub const CheckedTypes = check.CheckedTypes;
