@@ -281,6 +281,34 @@
       const cs = new CompressionStream('gzip');
       const compressed = await new Response(new Response('stream-gz').body.pipeThrough(cs)).arrayBuffer();
       assert(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(compressed))) === 'stream-gz', 'CompressionStream gzip');
+      const iterStream = new ReadableStream({
+        start(c) {
+          c.enqueue('a');
+          c.enqueue('b');
+          c.enqueue('c');
+          c.close();
+        },
+      });
+      const collected = [];
+      for await (const part of iterStream) collected.push(part);
+      assert(collected.join('') === 'abc', `ReadableStream asyncIterator got ${JSON.stringify(collected)}`);
+      const partialStream = new ReadableStream({
+        start(c) {
+          c.enqueue('x');
+          c.enqueue('y');
+          c.close();
+        },
+      });
+      let firstOnly = '';
+      for await (const part of partialStream.values({ preventCancel: true })) {
+        firstOnly = part;
+        break;
+      }
+      assert(firstOnly === 'x' && !partialStream.locked, 'ReadableStream.values preventCancel releases lock');
+      const restReader = partialStream.getReader();
+      const restStep = await restReader.read();
+      assert(!restStep.done && restStep.value === 'y', 'ReadableStream.values preventCancel preserves unread chunk');
+      restReader.releaseLock();
       const { AsyncLocalStorage } = globalThis.__home_require('node:async_hooks');
       assert(typeof AsyncLocalStorage.snapshot === 'function', 'AsyncLocalStorage.snapshot');
       assert(URL.parse('https://example.com/a')?.pathname === '/a' && URL.parse('not a url') === null, 'URL.parse');

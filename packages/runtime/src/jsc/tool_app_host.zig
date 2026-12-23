@@ -569,7 +569,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         var body_stream = try req.sendBodyUnflushed(&.{});
         try body_stream.writer.writeAll(payload);
         try body_stream.end();
-        try req.connection.?.flush();
+        if (req.connection) |conn| try conn.flush();
     } else {
         try req.sendBodiless();
     }

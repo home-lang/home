@@ -199,6 +199,11 @@ pub fn diagnosticIsSyntacticParseError(diagnostic: Diagnostic) bool {
         1451,
         1473,
         1474,
+        // Annex B allows decimal escapes exceeding capturing group count in
+        // non-unicode regex literals (e.g. highlight.js perl.js). Keep TS1533/
+        // TS1534 as TypeScript grammar checks without blocking JS emission.
+        1533,
+        1534,
         17012,
         18006,
         18013,

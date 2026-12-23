@@ -239,6 +239,51 @@
     metadata.env = process.env;
     metadata.main = !!asMain;
     metadata.require = localRequire;
+    metadata.resolve = function resolve(specifier, parent) {
+      let request = moduleId(specifier);
+      if (isBuiltin(request)) {
+        if (request.startsWith('node:') || request.startsWith('bun:')) return request;
+        return isBuiltin(`node:${request}`) ? `node:${request}` : request;
+      }
+      let basePath = payload.path;
+      if (parent !== undefined) {
+        const parentStr = `${parent}`;
+        if (parentStr.slice(0, 5).toLowerCase() === 'file:') {
+          const urlApi = builtins['node:url'];
+          if (urlApi && typeof urlApi.fileURLToPath === 'function') {
+            basePath = urlApi.fileURLToPath(parentStr);
+          } else {
+            basePath = decodeURIComponent(parentStr.slice(7));
+          }
+        } else if (parentStr.length > 0) {
+          basePath = parentStr;
+        }
+      }
+      let urlSuffix = '';
+      if (request.slice(0, 5).toLowerCase() === 'file:') {
+        const urlApi = builtins['node:url'];
+        if (urlApi && typeof urlApi.URL === 'function' && typeof urlApi.fileURLToPath === 'function') {
+          const parsed = new urlApi.URL(request);
+          urlSuffix = `${parsed.search || ''}${parsed.hash || ''}`;
+          parsed.search = '';
+          parsed.hash = '';
+          request = urlApi.fileURLToPath(parsed.href);
+        } else {
+          request = decodeURIComponent(request.slice(7));
+        }
+      } else if ((request.startsWith('/') || request.startsWith('./') || request.startsWith('../')) && (request.includes('?') || request.includes('#'))) {
+        const qIdx = request.indexOf('?');
+        const hIdx = request.indexOf('#');
+        const cut = qIdx === -1 ? hIdx : (hIdx === -1 ? qIdx : Math.min(qIdx, hIdx));
+        urlSuffix = request.slice(cut);
+        request = request.slice(0, cut);
+      }
+      const resolved = resolveNative(request, basePath, true, true);
+      if (resolved === null) {
+        throw moduleError('ERR_MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${basePath}`);
+      }
+      return fileURL(resolved.path) + urlSuffix;
+    };
     function staticImport(request) {
       const edge = record.dependencies.find(function(candidate) {
         return candidate.request === request;
