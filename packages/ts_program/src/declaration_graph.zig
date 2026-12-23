@@ -39,6 +39,7 @@ pub const Graph = struct {
     types: []const driver.ProgramExportedType = &.{},
     global_type_declarations: []const driver.ProgramGlobalTypeDeclaration = &.{},
     ambient_modules: []const driver.ProgramAmbientModule = &.{},
+    checked_values_by_path: ?std.StringHashMapUnmanaged([]usize) = null,
 
     pub fn init(gpa: std.mem.Allocator) Graph {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa) };

@@ -2416,6 +2416,10 @@ pub const ContractClause = struct {
     condition: *Expr,
     /// Optional error message when contract fails
     message: ?[]const u8 = null,
+    /// Optional return-value binder for `ensures |name| condition`
+    result_binding: ?[]const u8 = null,
+    /// Source location of the `requires` or `ensures` keyword
+    loc: SourceLocation = .{ .line = 0, .column = 0 },
 };
 
 pub const FnDecl = struct {
@@ -2538,6 +2542,18 @@ pub const Program = struct {
                     }
                 }
                 allocator.free(decl.params);
+                for (decl.requires_clauses) |clause| {
+                    deinitExpr(clause.condition, allocator);
+                }
+                if (decl.requires_clauses.len > 0) {
+                    allocator.free(decl.requires_clauses);
+                }
+                for (decl.ensures_clauses) |clause| {
+                    deinitExpr(clause.condition, allocator);
+                }
+                if (decl.ensures_clauses.len > 0) {
+                    allocator.free(decl.ensures_clauses);
+                }
                 deinitAttributes(decl.attributes, allocator);
                 deinitBlockStmt(decl.body, allocator);
                 allocator.destroy(decl);

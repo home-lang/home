@@ -12,6 +12,15 @@
 - [`conformance-gate.yml`](./conformance-gate.yml) — per-PR delta gate against the local TypeScript conformance corpus; blocks merges that regress the ratchet.
 - [`fuzz-nightly.yml`](./fuzz-nightly.yml) — nightly extended-budget fuzzing for lexer + parser (issue #10). PR-level fuzzing lives in `ci.yml`.
 
+### Detecting a silent Actions outage
+
+A repository- or organization-level Actions switch (or exhausted hosted-runner
+minutes) stops every workflow without producing a single failing run, so nothing
+turns red. `bun run check:ci-liveness` reports the latest workflow run on `main`
+and how many commits have landed since; it exits 1 when the newest run is older
+than 7 days while commits keep arriving. The tracked `pre-push` hook runs it in
+warn-only mode (`HOME_SKIP_CI_LIVENESS=1` skips it). See #753.
+
 ### Dependency management
 
 - [`buddy-bot.yml`](./buddy-bot.yml) — Home's renovate equivalent. Opens PRs for dependency updates.

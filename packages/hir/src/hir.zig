@@ -373,6 +373,11 @@ pub const CallPayload = struct {
     /// (`tag`…``): arg 0 is the cooked-strings array, args 1.. are the
     /// substitutions. The emitter re-renders it natively as `` tag`…` ``.
     is_tagged_template: bool = false,
+    /// True when this node represents a TS 4.7+ instantiation expression
+    /// (`fn<T>`, `Mixin(Base)<T>`, `typeof fn<T>`) with no runtime call
+    /// argument list. Type-checking sees the type arguments; JS emit erases
+    /// `<T>` and emits `callee` directly without `()`.
+    is_instantiation: bool = false,
 };
 
 pub const MemberPayload = struct {
@@ -812,6 +817,10 @@ pub const ObjectPropertyPayload = struct {
     /// Class field modifiers retained for source-owned type metadata.
     is_optional: bool = false,
     is_readonly: bool = false,
+    /// TS 3.7+ `declare` class field modifier — type-only, erased at emit.
+    is_declare: bool = false,
+    /// TS `abstract` class field modifier — type-only, erased at emit.
+    is_abstract: bool = false,
 };
 
 // ============================================================================
@@ -1628,12 +1637,26 @@ pub const Builder = struct {
 
     /// Allocate a new node and return its NodeId.
     fn newNode(self: *Builder, kind: NodeKind, span: Span, payload: u32) !NodeId {
-        const id: NodeId = @intCast(self.hir.kinds.items.len);
-        try self.hir.kinds.append(self.hir.gpa, kind);
-        try self.hir.spans.append(self.hir.gpa, span);
-        try self.hir.parents.append(self.hir.gpa, self.currentParent());
-        try self.hir.types.append(self.hir.gpa, reserved_type_ids.none);
-        try self.hir.payloads.append(self.hir.gpa, payload);
+        const len = self.hir.kinds.items.len;
+        if (len == self.hir.kinds.capacity or
+            len == self.hir.spans.capacity or
+            len == self.hir.parents.capacity or
+            len == self.hir.types.capacity or
+            len == self.hir.payloads.capacity)
+        {
+            const gpa = self.hir.gpa;
+            try self.hir.kinds.ensureUnusedCapacity(gpa, 1);
+            try self.hir.spans.ensureUnusedCapacity(gpa, 1);
+            try self.hir.parents.ensureUnusedCapacity(gpa, 1);
+            try self.hir.types.ensureUnusedCapacity(gpa, 1);
+            try self.hir.payloads.ensureUnusedCapacity(gpa, 1);
+        }
+        const id: NodeId = @intCast(len);
+        self.hir.kinds.appendAssumeCapacity(kind);
+        self.hir.spans.appendAssumeCapacity(span);
+        self.hir.parents.appendAssumeCapacity(self.currentParent());
+        self.hir.types.appendAssumeCapacity(reserved_type_ids.none);
+        self.hir.payloads.appendAssumeCapacity(payload);
         return id;
     }
 
@@ -1752,6 +1775,13 @@ pub const Builder = struct {
     /// to the checker so they override call-site inference.
     pub fn addCallWithTypeArgs(self: *Builder, span: Span, callee: NodeId, args: []const NodeId, type_args: []const NodeId) !NodeId {
         return self.addCallWithTypeArgsAndOptional(span, callee, args, type_args, false);
+    }
+
+    /// `callee<T1, T2>` — TS 4.7+ instantiation expression (no runtime call).
+    pub fn addInstantiationExpression(self: *Builder, span: Span, callee: NodeId, type_args: []const NodeId) !NodeId {
+        const id = try self.addCallWithTypeArgsAndOptional(span, callee, &.{}, type_args, false);
+        self.hir.call_payloads.items[self.hir.payloads.items[id]].is_instantiation = true;
+        return id;
     }
 
     fn addCallWithTypeArgsAndOptional(self: *Builder, span: Span, callee: NodeId, args: []const NodeId, type_args: []const NodeId, optional: bool) !NodeId {
@@ -2529,6 +2559,13 @@ pub const Builder = struct {
         const property = &self.hir.object_property_payloads.items[self.hir.payloads.items[node]];
         property.is_optional = optional;
         property.is_readonly = readonly;
+    }
+
+    pub fn setClassFieldAmbientModifiers(self: *Builder, node: NodeId, is_declare: bool, is_abstract: bool) void {
+        std.debug.assert(self.hir.kindOf(node) == .object_property);
+        const property = &self.hir.object_property_payloads.items[self.hir.payloads.items[node]];
+        property.is_declare = is_declare;
+        property.is_abstract = is_abstract;
     }
 
     /// Add a variable declaration. `kind` must be one of

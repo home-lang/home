@@ -14,6 +14,10 @@ pub const FunctionValue = struct {
     params: []const ast.Parameter,
     /// Function body as a block statement
     body: *ast.BlockStmt,
+    /// Precondition clauses (`requires`) enforced on entry
+    requires_clauses: []const ast.ContractClause = &.{},
+    /// Postcondition clauses (`ensures`) enforced on normal return
+    ensures_clauses: []const ast.ContractClause = &.{},
 };
 
 /// Reference value (for mutable borrows)

@@ -12,7 +12,10 @@ const NativeCodegen = codegen_mod.NativeCodegen;
 const Aarch64NativeCodegen = codegen_mod.Aarch64NativeCodegen;
 const TypeRegistry = codegen_mod.TypeRegistry;
 const HomeKernelCodegen = codegen_mod.HomeKernelCodegen;
-const TypeChecker = @import("types").TypeChecker;
+const types_mod = @import("types");
+const TypeChecker = types_mod.TypeChecker;
+const axioms_mod = types_mod.axioms;
+const contract_verifier_mod = types_mod.contract_verifier;
 const comptime_mod = @import("comptime");
 const ComptimeValueStore = comptime_mod.integration.ComptimeValueStore;
 const Formatter = @import("formatter").Formatter;
@@ -378,8 +381,10 @@ fn printUsage() void {
         \\  init [name]        Initialize a new Home project with complete structure
         \\  parse <file>       Tokenize an Home file and display tokens
         \\  ast <file>         Parse an Home file and display the AST
-        \\  check [--kernel] <path>
-        \\                     Type check an Home file or directory (--kernel for freestanding intrinsics)
+        \\  check [--kernel] [--emit-axioms[=<path>]] <path>
+        \\                     Type check an Home file or directory (--kernel for freestanding intrinsics, --emit-axioms for *.verdict.axioms)
+        \\  verify [--only <prefix>] [--kernel] [--format=text|json] [--emit-axioms[=<path>]] <path>
+        \\                     Statically verify Home contracts, report open goals (HM91xx), and identify check elisions
         \\  tsc [tsc options]  Type-check and build TypeScript, a drop-in for `tsc`
         \\  explain <code>     Explain a diagnostic code
         \\  lint <file>        Lint and show diagnostics
@@ -754,7 +759,172 @@ fn astCommand(allocator: std.mem.Allocator, file_path: []const u8) !void {
     std.debug.print("\n{s}Success:{s} Parsed {d} statements\n", .{ Color.Green.code(), Color.Reset.code(), program.statements.len });
 }
 
-fn checkFile(allocator: std.mem.Allocator, file_path: []const u8, kernel_mode: bool) !bool {
+fn emitAxiomsManifestWithVerification(
+    allocator: std.mem.Allocator,
+    source_path: []const u8,
+    program: *const ast.Program,
+    custom_path: ?[]const u8,
+    verification: ?*const contract_verifier_mod.VerificationReport,
+) !void {
+    var report = try axioms_mod.collectProgramAxiomsWithVerification(allocator, source_path, program, verification);
+    defer report.deinit(allocator);
+
+    const rendered = try report.formatAlloc(allocator);
+    defer allocator.free(rendered);
+
+    const summary = report.summary();
+    if (custom_path) |p| {
+        if (std.mem.eql(u8, p, "-")) {
+            try writeStdout(rendered);
+            return;
+        }
+        try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = p, .data = rendered });
+        std.debug.print("{s}Axioms:{s} wrote {d} axiom(s) to {s}\n", .{
+            Color.Cyan.code(),
+            Color.Reset.code(),
+            summary.total,
+            p,
+        });
+        return;
+    }
+
+    const default_path = try axioms_mod.defaultOutputPath(allocator, source_path);
+    defer allocator.free(default_path);
+    try Io.Dir.cwd().writeFile(g_io, .{ .sub_path = default_path, .data = rendered });
+    std.debug.print("{s}Axioms:{s} wrote {d} axiom(s) to {s}\n", .{
+        Color.Cyan.code(),
+        Color.Reset.code(),
+        summary.total,
+        default_path,
+    });
+}
+
+fn emitAxiomsManifest(
+    allocator: std.mem.Allocator,
+    source_path: []const u8,
+    program: *const ast.Program,
+    custom_path: ?[]const u8,
+) !void {
+    return emitAxiomsManifestWithVerification(allocator, source_path, program, custom_path, null);
+}
+
+fn verifyFile(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    opts: build_cli_options.VerifyOptions,
+) !bool {
+    const source = Io.Dir.cwd().readFileAlloc(g_io, file_path, allocator, std.Io.Limit.unlimited) catch |err| {
+        std.debug.print("{s}Error:{s} Failed to read file '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), file_path, err });
+        return err;
+    };
+    defer allocator.free(source);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    var lexer = Lexer.init(arena_allocator, source);
+    const tokens = try lexer.tokenize();
+
+    var parser = try Parser.init(arena_allocator, tokens.items);
+    parser.source_text = source;
+    parser.source_file = file_path;
+    try parser.module_resolver.setSourceRoot(file_path);
+
+    const program = try parser.parse();
+    const had_parse_errors = parser.errors.items.len > 0;
+
+    var comptime_store = ComptimeValueStore.init(allocator);
+    defer comptime_store.deinit();
+
+    var type_checker = TypeChecker.initWithSourcePath(allocator, program, file_path);
+    type_checker.comptime_store = &comptime_store;
+    type_checker.io = g_io;
+    type_checker.kernel_mode = opts.kernel_mode;
+    defer type_checker.deinit();
+
+    const passed = try type_checker.check();
+    if (!build_cli_options.checkPassed(had_parse_errors, passed)) {
+        for (type_checker.errors.items) |err_info| {
+            try printEnhancedError(file_path, source, err_info);
+        }
+        return false;
+    }
+
+    var report = try contract_verifier_mod.verifyProgram(allocator, file_path, program, .{
+        .only_prefix = opts.only_prefix,
+    });
+    defer report.deinit(allocator);
+
+    const rendered = switch (opts.format) {
+        .text => try report.formatTextAlloc(allocator),
+        .json => try report.formatJsonAlloc(allocator),
+    };
+    defer allocator.free(rendered);
+    try writeStdout(rendered);
+
+    if (opts.emit_axioms) {
+        try emitAxiomsManifestWithVerification(allocator, file_path, program, opts.axioms_path, &report);
+    }
+
+    return report.allDischarged();
+}
+
+fn verifyPathCommand(allocator: std.mem.Allocator, opts: build_cli_options.VerifyOptions) !void {
+    const stat = Io.Dir.cwd().statFile(g_io, opts.target, .{}) catch |err| {
+        std.debug.print("{s}Error:{s} Cannot read '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), opts.target, err });
+        return err;
+    };
+
+    if (stat.kind == .file) {
+        if (!try verifyFile(allocator, opts.target, opts)) {
+            std.process.exit(1);
+        }
+        return;
+    }
+
+    if (opts.emit_axioms) {
+        if (opts.axioms_path) |p| {
+            if (!std.mem.eql(u8, p, "-")) {
+                std.debug.print("{s}Error:{s} '--emit-axioms=<file>' requires a single file path (use '--emit-axioms' or '--emit-axioms=-' for directories)\n", .{
+                    Color.Red.code(),
+                    Color.Reset.code(),
+                });
+                std.process.exit(1);
+            }
+        }
+    }
+
+    var files = std.ArrayList([]const u8).empty;
+    defer {
+        for (files.items) |file| allocator.free(file);
+        files.deinit(allocator);
+    }
+
+    try collectHomeSourceFiles(allocator, opts.target, &files);
+    if (files.items.len == 0) {
+        std.debug.print("{s}No Home source files found in {s}.{s}\n", .{ Color.Yellow.code(), opts.target, Color.Reset.code() });
+        return;
+    }
+
+    var failed: usize = 0;
+    for (files.items) |file| {
+        if (!try verifyFile(allocator, file, opts)) {
+            failed += 1;
+        }
+    }
+    if (failed > 0) {
+        std.process.exit(1);
+    }
+}
+
+fn checkFile(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    kernel_mode: bool,
+    emit_axioms: bool,
+    axioms_path: ?[]const u8,
+) !bool {
     // Read the file
     const source = Io.Dir.cwd().readFileAlloc(g_io, file_path, allocator, std.Io.Limit.unlimited) catch |err| {
         std.debug.print("{s}Error:{s} Failed to read file '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), file_path, err });
@@ -814,25 +984,52 @@ fn checkFile(allocator: std.mem.Allocator, file_path: []const u8, kernel_mode: b
         return false;
     } else {
         std.debug.print("{s}Success:{s} Type checking passed ✓\n", .{ Color.Green.code(), Color.Reset.code() });
+        if (emit_axioms) {
+            try emitAxiomsManifest(allocator, file_path, program, axioms_path);
+        }
         return true;
     }
 }
 
-fn checkCommand(allocator: std.mem.Allocator, file_path: []const u8, kernel_mode: bool) !void {
-    if (!try checkFile(allocator, file_path, kernel_mode)) {
+fn checkCommand(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    kernel_mode: bool,
+    emit_axioms: bool,
+    axioms_path: ?[]const u8,
+) !void {
+    if (!try checkFile(allocator, file_path, kernel_mode, emit_axioms, axioms_path)) {
         std.process.exit(1);
     }
 }
 
-fn checkPathCommand(allocator: std.mem.Allocator, path: []const u8, kernel_mode: bool) !void {
+fn checkPathCommand(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    kernel_mode: bool,
+    emit_axioms: bool,
+    axioms_path: ?[]const u8,
+) !void {
     const stat = Io.Dir.cwd().statFile(g_io, path, .{}) catch |err| {
         std.debug.print("{s}Error:{s} Cannot read '{s}': {}\n", .{ Color.Red.code(), Color.Reset.code(), path, err });
         return err;
     };
 
     if (stat.kind == .file) {
-        try checkCommand(allocator, path, kernel_mode);
+        try checkCommand(allocator, path, kernel_mode, emit_axioms, axioms_path);
         return;
+    }
+
+    if (emit_axioms) {
+        if (axioms_path) |p| {
+            if (!std.mem.eql(u8, p, "-")) {
+                std.debug.print("{s}Error:{s} '--emit-axioms=<file>' requires a single file path (use '--emit-axioms' or '--emit-axioms=-' for directories)\n", .{
+                    Color.Red.code(),
+                    Color.Reset.code(),
+                });
+                std.process.exit(1);
+            }
+        }
     }
 
     var files = std.ArrayList([]const u8).empty;
@@ -850,7 +1047,7 @@ fn checkPathCommand(allocator: std.mem.Allocator, path: []const u8, kernel_mode:
     std.debug.print("{s}Checking {d} Home file(s)...{s}\n\n", .{ Color.Blue.code(), files.items.len, Color.Reset.code() });
     var failed: usize = 0;
     for (files.items) |file| {
-        if (!try checkFile(allocator, file, kernel_mode)) {
+        if (!try checkFile(allocator, file, kernel_mode, emit_axioms, axioms_path)) {
             failed += 1;
         }
     }
@@ -1648,7 +1845,7 @@ fn ciCommand(allocator: std.mem.Allocator, target: []const u8) !void {
 
     try doctorCommand(allocator);
     std.debug.print("\n{s}Checking sources{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
-    try checkPathCommand(allocator, target, false);
+    try checkPathCommand(allocator, target, false, false, null);
 
     std.debug.print("\n{s}Generating declarations{s}\n", .{ Color.Blue.code(), Color.Reset.code() });
     try pkgDeclarations(allocator, &.{});
@@ -3572,10 +3769,11 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         std.debug.print("{s}Building:{s} {s}\n", .{ Color.Blue.code(), Color.Reset.code(), file_path });
     }
 
-    // Initialize incremental compilation cache (skip for kernel mode)
+    // Initialize incremental compilation cache (skip for kernel mode or when
+    // emitting a fresh verification axiom manifest per RFC 0002 §4.2).
     var inc_compiler: ?IncrementalCompiler = null;
 
-    if (build_options.enable_ir_cache and !options.kernel_mode) {
+    if (build_options.enable_ir_cache and !options.kernel_mode and !options.emit_axioms) {
         inc_compiler = try IncrementalCompiler.init(allocator, ".home-cache", true, g_io);
         std.debug.print("{s}Incremental compilation:{s} enabled\n", .{ Color.Cyan.code(), Color.Reset.code() });
     }
@@ -3678,6 +3876,10 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         if (type_check_outcome == .fail) return error.TypeCheckFailed;
     } else {
         std.debug.print("{s}Type check passed ✓{s}\n", .{ Color.Green.code(), Color.Reset.code() });
+    }
+
+    if (options.emit_axioms) {
+        try emitAxiomsManifest(allocator, file_path, program, options.axioms_path);
     }
 
     if (!options.kernel_mode) {
@@ -3904,9 +4106,15 @@ fn buildCommand(allocator: std.mem.Allocator, options: BuildCliOptions) !void {
         var type_registry = TypeRegistry.init(allocator);
         defer type_registry.deinit();
 
+        // Run static contract verification to enable proof-driven check
+        // elimination (div-by-zero & checked-overflow guards) in NativeCodegen.
+        var verify_report = try contract_verifier_mod.verifyProgram(allocator, file_path, program, .{});
+        defer verify_report.deinit(allocator);
+
         var codegen = NativeCodegen.init(allocator, program, &comptime_store, &type_registry);
         defer codegen.deinit();
         codegen.target = native_target;
+        codegen.verified_checks = &verify_report.checks;
 
         // Propagate I/O so the back end's MachOWriter / ElfWriter can open
         // the output file. Without this they default to no-io and return
@@ -6224,6 +6432,7 @@ pub fn main(init: std.process.Init) !void {
     // completely replacing the retired `home-tool` and `home-app` binaries.
     if (comptime build_options.has_tool_runner) {
         const is_js_ts_file = std.mem.endsWith(u8, command, ".js") or
+            std.mem.endsWith(u8, command, ".jsx") or
             std.mem.endsWith(u8, command, ".mjs") or
             std.mem.endsWith(u8, command, ".cjs") or
             std.mem.endsWith(u8, command, ".ts") or
@@ -6246,6 +6455,10 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "-F") or
             std.mem.startsWith(u8, command, "--filter=") or
             std.mem.eql(u8, command, "--workspaces") or
+            std.mem.eql(u8, command, "-c") or
+            std.mem.eql(u8, command, "--config") or
+            std.mem.startsWith(u8, command, "--config=") or
+            std.mem.eql(u8, command, "--no-config") or
             std.mem.startsWith(u8, command, "--max-old-space-size");
 
         if (is_js_ts_file or is_runtime_flag) {
@@ -6265,8 +6478,13 @@ pub fn main(init: std.process.Init) !void {
                 return;
             }
         }
-        if ((std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) and args.len >= 3) {
-            if (!isHomeSourceFile(args[2]) and !std.mem.startsWith(u8, args[2], "--bun-corpus") and !std.mem.eql(u8, args[2], "--help") and !std.mem.eql(u8, args[2], "-h")) {
+        if (std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) {
+            if (args.len >= 3) {
+                if (!isHomeSourceFile(args[2]) and !argsForceHomeTestRunner(args[2..]) and !std.mem.startsWith(u8, args[2], "--bun-corpus") and !std.mem.eql(u8, args[2], "--help") and !std.mem.eql(u8, args[2], "-h")) {
+                    try tool_runner.runUnifiedCli(init);
+                    return;
+                }
+            } else if (isJsLikeTestProject(args[2..]) and !argsForceHomeTestRunner(args[2..])) {
                 try tool_runner.runUnifiedCli(init);
                 return;
             }
@@ -6450,6 +6668,14 @@ pub fn main(init: std.process.Init) !void {
                         Color.Red.code(),
                         Color.Reset.code(),
                     }),
+                    .empty_axioms_path => std.debug.print("{s}Error:{s} '--emit-axioms=' requires a non-empty output path\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                    .emit_axioms_conflicts_with_aot => std.debug.print("{s}Error:{s} '--emit-axioms' cannot be combined with '--aot' in 'check'\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
                 }
                 std.process.exit(1);
             },
@@ -6460,7 +6686,62 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        try checkPathCommand(allocator, check_opts.target, check_opts.kernel_mode);
+        try checkPathCommand(
+            allocator,
+            check_opts.target,
+            check_opts.kernel_mode,
+            check_opts.emit_axioms,
+            check_opts.axioms_path,
+        );
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "verify")) {
+        const verify_opts = switch (build_cli_options.parseVerify(args[2..])) {
+            .ok => |opts| opts,
+            .err => |parse_err| {
+                switch (parse_err.kind) {
+                    .missing_path => {
+                        std.debug.print("{s}Error:{s} 'verify' command requires a path\n\n", .{ Color.Red.code(), Color.Reset.code() });
+                        printUsage();
+                    },
+                    .duplicate_path => std.debug.print("{s}Error:{s} 'verify' command accepts a single path, got extra argument '{s}'\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                        parse_err.argument orelse "",
+                    }),
+                    .unknown_option => std.debug.print("{s}Error:{s} Unknown option for 'verify': '{s}'\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                        parse_err.argument orelse "",
+                    }),
+                    .missing_only_value => std.debug.print("{s}Error:{s} '--only' requires a function name prefix\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                    .empty_only_value => std.debug.print("{s}Error:{s} '--only=' requires a non-empty prefix\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                    .missing_format_value => std.debug.print("{s}Error:{s} '--format' requires a value (text or json)\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                    .unsupported_format => std.debug.print("{s}Error:{s} Unsupported --format value for 'verify': '{s}' (expected text or json)\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                        parse_err.argument orelse "",
+                    }),
+                    .empty_axioms_path => std.debug.print("{s}Error:{s} '--emit-axioms=' requires a non-empty output path\n", .{
+                        Color.Red.code(),
+                        Color.Reset.code(),
+                    }),
+                }
+                std.process.exit(1);
+            },
+        };
+
+        try verifyPathCommand(allocator, verify_opts);
         return;
     }
 
