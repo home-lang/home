@@ -212,6 +212,14 @@ pub const Options = struct {
     /// export getters for exported top-level function declarations are emitted
     /// before `<binding>();`, followed by import initialization and body code.
     commonjs_eval_deps_binding: ?[]const u8 = null,
+    /// When true alongside `module_kind == .commonjs`, emit static ESM default
+    /// and named imports as live property reads on the imported module namespace
+    /// binding instead of snapshotting them into local `const` destructurings.
+    /// Direct calls to named imports use `(0, ns.fn)(...)` to preserve strict
+    /// `undefined` receiver semantics, and lexically/hoisted shadowed names are
+    /// never rewritten. Default false keeps standard `tsc --module commonjs`
+    /// emit unchanged.
+    live_cjs_imports: bool = false,
     /// `esModuleInterop` — when true and module_kind is commonjs,
     /// inject `__importDefault` / `__importStar` helper calls so
     /// `import x from "y"` works against CJS modules without
@@ -372,6 +380,16 @@ fn isNumericPropertyKey(name: []const u8) bool {
     return std.mem.eql(u8, name, canonical);
 }
 
+/// One live-bound CommonJS import entry when `Options.live_cjs_imports` is enabled.
+/// `imported == null` represents a default import (`import d from "m"`),
+/// which reads `ns && ns.__esModule ? ns.default : ns` under `es_module_interop`.
+/// `imported != null` represents a named import (`import { a as b } from "m"`),
+/// which reads `ns.a` / `ns["a"]`.
+const LiveImportBinding = struct {
+    ns_temp: []const u8,
+    imported: ?[]const u8,
+};
+
 pub const Printer = struct {
     gpa: std.mem.Allocator,
     hir: *const Hir,
@@ -508,6 +526,14 @@ pub const Printer = struct {
     src_line_starts: std.ArrayListUnmanaged(u32) = .empty,
     src_line_starts_built: bool = false,
     last_src_line: u32 = 0,
+    /// Live CJS import bindings keyed by local identifier `StringId`.
+    live_imports: std.AutoHashMapUnmanaged(StringId, LiveImportBinding) = .empty,
+    /// Owned temporary binding names allocated for `live_imports` (freed in `deinit`).
+    live_import_temps: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Active shadow reference counts for local `StringId`s that collide with `live_imports`.
+    shadow_counts: std.AutoHashMapUnmanaged(StringId, u32) = .empty,
+    /// Flat undo stack of shadowed `StringId`s pushed by enclosing scopes.
+    shadow_stack: std.ArrayListUnmanaged(StringId) = .empty,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -551,6 +577,307 @@ pub const Printer = struct {
         self.out.deinit(self.gpa);
         self.temp_scopes.deinit(self.gpa);
         self.src_line_starts.deinit(self.gpa);
+        for (self.live_import_temps.items) |t| self.gpa.free(t);
+        self.live_import_temps.deinit(self.gpa);
+        self.live_imports.deinit(self.gpa);
+        self.shadow_counts.deinit(self.gpa);
+        self.shadow_stack.deinit(self.gpa);
+    }
+
+    fn printRawIdentifier(self: *Printer, node: NodeId) anyerror!void {
+        if (self.hir.kindOf(node) == .identifier) {
+            try self.write(self.interner.get(hir_mod.identifierOf(self.hir, node).name));
+            return;
+        }
+        try self.printExpression(node);
+    }
+
+    fn lookupLiveImport(self: *const Printer, name: StringId) ?LiveImportBinding {
+        if (self.live_imports.count() == 0) return null;
+        if (self.shadow_counts.get(name)) |cnt| {
+            if (cnt > 0) return null;
+        }
+        return self.live_imports.get(name);
+    }
+
+    fn writeLiveImportRef(self: *Printer, binding: LiveImportBinding) !void {
+        if (binding.imported) |prop| {
+            try self.write(binding.ns_temp);
+            if (isValidPropertyIdentifier(prop)) {
+                try self.write(".");
+                try self.write(prop);
+            } else {
+                try self.write("[");
+                try self.printQuotedString(prop, false);
+                try self.write("]");
+            }
+            return;
+        }
+        if (self.options.es_module_interop) {
+            try self.write("(");
+            try self.write(binding.ns_temp);
+            try self.write(" && ");
+            try self.write(binding.ns_temp);
+            try self.write(".__esModule ? ");
+            try self.write(binding.ns_temp);
+            try self.write(".default : ");
+            try self.write(binding.ns_temp);
+            try self.write(")");
+        } else {
+            try self.write(binding.ns_temp);
+        }
+    }
+
+    fn unwrapTypeAssertions(self: *const Printer, start: NodeId) NodeId {
+        var cur = start;
+        while (cur != hir_mod.none_node_id) {
+            switch (self.hir.kindOf(cur)) {
+                .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => {
+                    cur = hir_mod.asExpressionOf(self.hir, cur).expr;
+                },
+                else => break,
+            }
+        }
+        return cur;
+    }
+
+    fn liveNamedCallee(self: *const Printer, callee: NodeId) ?LiveImportBinding {
+        if (self.live_imports.count() == 0) return null;
+        const inner = self.unwrapTypeAssertions(callee);
+        if (inner == hir_mod.none_node_id or self.hir.kindOf(inner) != .identifier) return null;
+        const id = hir_mod.identifierOf(self.hir, inner);
+        const binding = self.lookupLiveImport(id.name) orelse return null;
+        if (binding.imported == null) return null;
+        return binding;
+    }
+
+    fn pushShadowName(self: *Printer, name: StringId) !void {
+        if (self.live_imports.count() == 0) return;
+        if (!self.live_imports.contains(name)) return;
+        const gop = try self.shadow_counts.getOrPut(self.gpa, name);
+        if (gop.found_existing) {
+            gop.value_ptr.* += 1;
+        } else {
+            gop.value_ptr.* = 1;
+        }
+        try self.shadow_stack.append(self.gpa, name);
+    }
+
+    fn popShadowScope(self: *Printer, mark: usize) void {
+        while (self.shadow_stack.items.len > mark) {
+            const name = self.shadow_stack.pop().?;
+            if (self.shadow_counts.getPtr(name)) |cnt| {
+                if (cnt.* > 1) {
+                    cnt.* -= 1;
+                } else {
+                    _ = self.shadow_counts.remove(name);
+                }
+            }
+        }
+    }
+
+    fn collectPatternBindings(self: *Printer, node: NodeId) anyerror!void {
+        if (self.live_imports.count() == 0 or node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .identifier => try self.pushShadowName(hir_mod.identifierOf(self.hir, node).name),
+            .object_pattern, .array_pattern => {
+                for (hir_mod.patternElements(self.hir, node)) |elem| {
+                    if (self.hir.kindOf(elem) != .parameter) continue;
+                    const param = hir_mod.parameterOf(self.hir, elem);
+                    if (param.flags.is_computed_binding_key or param.flags.is_rename_binding_key) continue;
+                    try self.collectPatternBindings(param.name);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn collectParamBindings(self: *Printer, params: []const NodeId) !void {
+        if (self.live_imports.count() == 0) return;
+        for (params) |pn| {
+            if (self.hir.kindOf(pn) != .parameter) continue;
+            if (self.isThisParam(pn)) continue;
+            const p = hir_mod.parameterOf(self.hir, pn);
+            try self.collectPatternBindings(p.name);
+        }
+    }
+
+    fn collectDirectBlockBindings(self: *Printer, stmts: []const NodeId) !void {
+        if (self.live_imports.count() == 0) return;
+        for (stmts) |s| {
+            if (s == hir_mod.none_node_id) continue;
+            switch (self.hir.kindOf(s)) {
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, s);
+                    if (!v.is_ambient) try self.collectPatternBindings(v.name);
+                },
+                .fn_decl => {
+                    const f = hir_mod.fnDeclOf(self.hir, s);
+                    if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id and self.hir.kindOf(f.name) == .identifier) {
+                        try self.pushShadowName(hir_mod.identifierOf(self.hir, f.name).name);
+                    }
+                },
+                .class_decl => {
+                    const c = hir_mod.classOf(self.hir, s);
+                    if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+                        try self.pushShadowName(hir_mod.identifierOf(self.hir, c.name).name);
+                    }
+                },
+                .enum_decl => {
+                    const e = hir_mod.enumOf(self.hir, s);
+                    if (e.name != hir_mod.none_node_id and self.hir.kindOf(e.name) == .identifier) {
+                        try self.pushShadowName(hir_mod.identifierOf(self.hir, e.name).name);
+                    }
+                },
+                .namespace_decl => {
+                    if (!self.erasesNamespace(s)) {
+                        const ns = hir_mod.namespaceOf(self.hir, s);
+                        if (ns.name != hir_mod.none_node_id and self.hir.kindOf(ns.name) == .identifier) {
+                            const full = self.interner.get(ns.raw_name orelse hir_mod.identifierOf(self.hir, ns.name).name);
+                            const root_name = if (std.mem.indexOfScalar(u8, full, '.')) |dot| full[0..dot] else full;
+                            if (self.interner.lookup(root_name)) |sid| {
+                                try self.pushShadowName(sid);
+                            }
+                        }
+                    }
+                },
+                .labeled_stmt => {
+                    const ls = hir_mod.labeledStmtOf(self.hir, s);
+                    if (ls.body != hir_mod.none_node_id and self.hir.kindOf(ls.body) == .fn_decl) {
+                        const f = hir_mod.fnDeclOf(self.hir, ls.body);
+                        if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id and self.hir.kindOf(f.name) == .identifier) {
+                            try self.pushShadowName(hir_mod.identifierOf(self.hir, f.name).name);
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn collectHoistedBodyBindings(self: *Printer, node: NodeId) anyerror!void {
+        if (self.live_imports.count() == 0 or node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .var_decl => {
+                const v = hir_mod.varDeclOf(self.hir, node);
+                if (!v.is_ambient) try self.collectPatternBindings(v.name);
+            },
+            .block_stmt => {
+                for (hir_mod.blockStmts(self.hir, node)) |s| {
+                    try self.collectHoistedBodyBindings(s);
+                }
+            },
+            .if_stmt => {
+                const p = hir_mod.ifOf(self.hir, node);
+                try self.collectHoistedBodyBindings(p.then_branch);
+                try self.collectHoistedBodyBindings(p.else_branch);
+            },
+            .while_stmt => {
+                const p = hir_mod.whileOf(self.hir, node);
+                try self.collectHoistedBodyBindings(p.body);
+            },
+            .do_while_stmt => {
+                const p = hir_mod.doWhileOf(self.hir, node);
+                try self.collectHoistedBodyBindings(p.body);
+            },
+            .for_stmt => {
+                const p = hir_mod.forStmtOf(self.hir, node);
+                if (p.init != hir_mod.none_node_id) {
+                    const ik = self.hir.kindOf(p.init);
+                    if (ik == .var_decl or ik == .block_stmt) {
+                        try self.collectHoistedBodyBindings(p.init);
+                    }
+                }
+                try self.collectHoistedBodyBindings(p.body);
+            },
+            .for_in_stmt, .for_of_stmt => {
+                const p = hir_mod.forInOf(self.hir, node);
+                if (p.target != hir_mod.none_node_id and self.hir.kindOf(p.target) == .var_decl) {
+                    try self.collectHoistedBodyBindings(p.target);
+                }
+                try self.collectHoistedBodyBindings(p.body);
+            },
+            .try_stmt => {
+                const p = hir_mod.tryOf(self.hir, node);
+                try self.collectHoistedBodyBindings(p.block);
+                try self.collectHoistedBodyBindings(p.catch_block);
+                try self.collectHoistedBodyBindings(p.finally_block);
+            },
+            .switch_stmt => {
+                for (hir_mod.switchCases(self.hir, node)) |c| {
+                    for (hir_mod.switchCaseStmts(self.hir, c)) |s| {
+                        try self.collectHoistedBodyBindings(s);
+                    }
+                }
+            },
+            .labeled_stmt => {
+                try self.collectHoistedBodyBindings(hir_mod.labeledStmtOf(self.hir, node).body);
+            },
+            else => {},
+        }
+    }
+
+    fn emitCjsExportGettersForPattern(self: *Printer, node: NodeId) anyerror!void {
+        if (node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .identifier => {
+                const name = self.interner.get(hir_mod.identifierOf(self.hir, node).name);
+                if (name.len > 0) {
+                    try self.printCjsExportGetterStart(name);
+                    try self.write(name);
+                    try self.printCjsExportGetterEnd();
+                }
+            },
+            .object_pattern, .array_pattern => {
+                for (hir_mod.patternElements(self.hir, node)) |elem| {
+                    if (self.hir.kindOf(elem) != .parameter) continue;
+                    const param = hir_mod.parameterOf(self.hir, elem);
+                    if (param.flags.is_computed_binding_key or param.flags.is_rename_binding_key) continue;
+                    try self.emitCjsExportGettersForPattern(param.name);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn emitCjsExportGettersForDecl(self: *Printer, decl: NodeId) anyerror!void {
+        if (decl == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(decl)) {
+            .var_decl, .let_decl, .const_decl => {
+                const v = hir_mod.varDeclOf(self.hir, decl);
+                if (!v.is_ambient) try self.emitCjsExportGettersForPattern(v.name);
+            },
+            .block_stmt => {
+                for (hir_mod.blockStmts(self.hir, decl)) |s| {
+                    try self.emitCjsExportGettersForDecl(s);
+                }
+            },
+            .namespace_decl => {
+                if (!self.erasesNamespace(decl)) {
+                    const ns = hir_mod.namespaceOf(self.hir, decl);
+                    if (ns.name != hir_mod.none_node_id and self.hir.kindOf(ns.name) == .identifier) {
+                        const full = self.interner.get(ns.raw_name orelse hir_mod.identifierOf(self.hir, ns.name).name);
+                        const root_name = if (std.mem.indexOfScalar(u8, full, '.')) |dot| full[0..dot] else full;
+                        if (root_name.len > 0) {
+                            try self.printCjsExportGetterStart(root_name);
+                            try self.write(root_name);
+                            try self.printCjsExportGetterEnd();
+                        }
+                    }
+                }
+            },
+            else => {
+                const decl_name = decoratorBoundName(self.hir, decl);
+                if (decl_name) |n| {
+                    const name_str = self.interner.get(n);
+                    if (name_str.len > 0) {
+                        try self.printCjsExportGetterStart(name_str);
+                        try self.write(name_str);
+                        try self.printCjsExportGetterEnd();
+                    }
+                }
+            },
+        }
     }
 
     // ── Expression-context temp-hoist (§4.A.31) ───────────────────────────
@@ -861,7 +1188,7 @@ pub const Printer = struct {
         // This host has already evaluated the static dependencies. Ordinary
         // CommonJS emission and explicit require/import-equals keep their timing.
         const initialize_host_imports = self.options.module_kind == .commonjs and
-            self.options.commonjs_import_binding != null;
+            (self.options.commonjs_import_binding != null or self.options.live_cjs_imports);
         var first_statement: usize = 0;
         if (initialize_host_imports) {
             // Preserve a source directive prologue ahead of the binding prelude.
@@ -1422,7 +1749,7 @@ pub const Printer = struct {
             },
             .labeled_stmt => {
                 const ls = hir_mod.labeledStmtOf(self.hir, node);
-                try self.printExpression(ls.label);
+                try self.printRawIdentifier(ls.label);
                 try self.write(":");
                 try self.printClauseBody(ls.body);
             },
@@ -1640,6 +1967,7 @@ pub const Printer = struct {
         switch (self.hir.kindOf(node)) {
             .object_pattern => try self.printObjectBindingPattern(node),
             .array_pattern => try self.printArrayBindingPattern(node),
+            .identifier => try self.printRawIdentifier(node),
             else => try self.printExpression(node),
         }
     }
@@ -1674,7 +2002,7 @@ pub const Printer = struct {
                     try self.write("]: ");
                 } else {
                     // Renamed binding `key: name`.
-                    try self.printExpression(pp.default_value);
+                    try self.printRawIdentifier(pp.default_value);
                     try self.write(": ");
                 }
             }
@@ -1749,6 +2077,9 @@ pub const Printer = struct {
             try self.write("}");
             return;
         }
+        const shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(shadow_mark);
+        try self.collectDirectBlockBindings(stmts);
         self.depth += 1;
         if (fn_body_scope) try self.pushTempScope();
         for (stmts) |stmt| {
@@ -1908,6 +2239,13 @@ pub const Printer = struct {
             // in the `else` branch below.
             .fn_decl, .fn_expr => try self.printFnDecl(node),
             .class_decl, .class_expr => try self.printClassDecl(node),
+            .interface_decl, .type_alias_decl, .decorator => return,
+            .labeled_stmt => {
+                const ls = hir_mod.labeledStmtOf(self.hir, node);
+                try self.printExpression(ls.label);
+                try self.write(":");
+                try self.printClauseBody(ls.body);
+            },
             .enum_decl => try self.printEnum(node),
             .namespace_decl => try self.printNamespace(node),
             else => {
@@ -1993,6 +2331,18 @@ pub const Printer = struct {
             self.gen_continue_label = prev_continue;
         }
         const p = hir_mod.forStmtOf(self.hir, node);
+        const shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(shadow_mark);
+        if (p.init != hir_mod.none_node_id) {
+            switch (self.hir.kindOf(p.init)) {
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, p.init);
+                    if (!v.is_ambient) try self.collectPatternBindings(v.name);
+                },
+                .block_stmt => try self.collectDirectBlockBindings(hir_mod.blockStmts(self.hir, p.init)),
+                else => {},
+            }
+        }
         try self.write("for (");
         if (p.init != hir_mod.none_node_id) {
             switch (self.hir.kindOf(p.init)) {
@@ -2060,6 +2410,17 @@ pub const Printer = struct {
             self.gen_continue_label = prev_continue;
         }
         const p = hir_mod.forInOf(self.hir, node);
+        const shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(shadow_mark);
+        if (p.target != hir_mod.none_node_id) {
+            switch (self.hir.kindOf(p.target)) {
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, p.target);
+                    if (!v.is_ambient) try self.collectPatternBindings(v.name);
+                },
+                else => {},
+            }
+        }
         // §4.A.3 — `for-of` lowers at ES5. Two shapes:
         //   * default: assume array-shape, lower to indexed `for`
         //     (cheap, but breaks for `Map`/`Set`/custom iterables).
@@ -2306,7 +2667,7 @@ pub const Printer = struct {
         try self.write(kw);
         if (lab.label != hir_mod.none_node_id) {
             try self.write(" ");
-            try self.printExpression(lab.label);
+            try self.printRawIdentifier(lab.label);
         }
         try self.writeSemi();
     }
@@ -2325,6 +2686,9 @@ pub const Printer = struct {
         if (p.catch_block != hir_mod.none_node_id) {
             try self.write(" catch");
             if (p.catch_param != hir_mod.none_node_id) {
+                const catch_shadow_mark = self.shadow_stack.items.len;
+                defer self.popShadowScope(catch_shadow_mark);
+                try self.collectPatternBindings(p.catch_param);
                 const pk = self.hir.kindOf(p.catch_param);
                 const is_pattern = pk == .object_pattern or pk == .array_pattern;
                 // §4.A destructuring v10 — catch param destructuring.
@@ -2376,8 +2740,13 @@ pub const Printer = struct {
         try self.write("switch (");
         try self.printExpression(p.discriminant);
         try self.write(") {");
+        const shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(shadow_mark);
         self.depth += 1;
         const cases = hir_mod.switchCases(self.hir, node);
+        for (cases) |c| {
+            try self.collectDirectBlockBindings(hir_mod.switchCaseStmts(self.hir, c));
+        }
         for (cases) |c| {
             try self.write(self.options.newline);
             try self.indent();
@@ -2419,7 +2788,11 @@ pub const Printer = struct {
         // (depth 0) can be distinguished from `await` inside a function.
         self.fn_depth += 1;
         defer self.fn_depth -= 1;
+        const fn_shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(fn_shadow_mark);
         if (f.flags.is_arrow) {
+            const params = hir_mod.fnParams(self.hir, node);
+            try self.collectParamBindings(params);
             // §4.A.1 — at ES5, arrows downlevel to plain `function`
             // expressions. The lexical-`this` capture is approximated
             // by `(this)`-binding via `.bind(this)` at the call site —
@@ -2435,9 +2808,9 @@ pub const Printer = struct {
                 // `this` for arrows, so the `__awaiter` this-arg is `this`.
                 const async_downlevel = f.flags.is_async and !self.options.es_target.supportsNativeAsync();
                 try self.write("function (");
-                const params = hir_mod.fnParams(self.hir, node);
                 try self.printRuntimeParams(params);
                 try self.write(") { ");
+                try self.collectHoistedBodyBindings(f.body);
                 // §4.A.31 — inline-style temp scope for the lowered arrow body
                 // (`{ var _a; … }`); popped before the branch returns below.
                 try self.pushTempScope();
@@ -2461,6 +2834,7 @@ pub const Printer = struct {
                 if (f.body != hir_mod.none_node_id) {
                     if (self.hir.kindOf(f.body) == .block_stmt) {
                         const stmts = hir_mod.blockStmts(self.hir, f.body);
+                        try self.collectDirectBlockBindings(stmts);
                         for (stmts, 0..) |s, i| {
                             if (i > 0) try self.write(" ");
                             try self.printNonIndentStatement(s);
@@ -2482,9 +2856,9 @@ pub const Printer = struct {
             }
             if (f.flags.is_async) try self.write("async ");
             try self.write("(");
-            const params = hir_mod.fnParams(self.hir, node);
             try self.printRuntimeParams(params);
             try self.write(") => ");
+            try self.collectHoistedBodyBindings(f.body);
             if (f.body != hir_mod.none_node_id) {
                 if (self.hir.kindOf(f.body) == .block_stmt) {
                     self.next_block_is_fn_body = true;
@@ -2568,7 +2942,7 @@ pub const Printer = struct {
                 try self.write(override_name);
             } else if (f.name != hir_mod.none_node_id) {
                 if (!native_gen) try self.write(" ");
-                try self.printExpression(f.name);
+                try self.printRawIdentifier(f.name);
             }
         } else if (f.flags.is_constructor) {
             try self.write("constructor");
@@ -2609,11 +2983,16 @@ pub const Printer = struct {
                 }
             }
         }
+        if (!f.flags.is_method and !f.flags.is_constructor and f.name != hir_mod.none_node_id and self.hir.kindOf(f.name) == .identifier) {
+            try self.pushShadowName(hir_mod.identifierOf(self.hir, f.name).name);
+        }
         try self.write("(");
         const params = hir_mod.fnParams(self.hir, node);
+        try self.collectParamBindings(params);
         try self.printRuntimeParams(params);
         try self.write(")");
         if (f.body != hir_mod.none_node_id) {
+            try self.collectHoistedBodyBindings(f.body);
             try self.write(" ");
             if (downlevel_async_gen) {
                 try self.printAsyncGeneratorDownlevelBody(f.body, params);
@@ -6573,11 +6952,16 @@ pub const Printer = struct {
         try self.write("class");
         if (c.name != hir_mod.none_node_id) {
             try self.write(" ");
-            try self.printExpression(c.name);
+            try self.printRawIdentifier(c.name);
         }
         if (c.extends != hir_mod.none_node_id) {
             try self.write(" extends ");
             try self.printHeritageExpression(c.extends);
+        }
+        const cls_shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(cls_shadow_mark);
+        if (c.name != hir_mod.none_node_id and self.hir.kindOf(c.name) == .identifier) {
+            try self.pushShadowName(hir_mod.identifierOf(self.hir, c.name).name);
         }
         try self.write(" {");
         // §4.A.9 v13 — IIFE wrap: when `stage3_iife_class_decorators`
@@ -6685,6 +7069,19 @@ pub const Printer = struct {
                 if ((op.value != hir_mod.none_node_id or (sound_preinit_fields and !op.is_static)) and
                     self.privateFieldName(op.key) == null and
                     !op.is_accessor)
+                {
+                    continue;
+                }
+            }
+            // Legacy `useDefineForClassFields: false` erases uninitialized
+            // public fields (`x: number;`) rather than emitting `x;` (which
+            // would [[Define]] `x: undefined` on every instance).
+            if (!self.options.use_define_for_class_fields and self.hir.kindOf(m) == .object_property) {
+                const op = hir_mod.objectPropertyOf(self.hir, m);
+                if (op.value == hir_mod.none_node_id and
+                    !op.is_method and
+                    !op.is_accessor and
+                    self.privateFieldName(op.key) == null)
                 {
                     continue;
                 }
@@ -6832,6 +7229,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static) continue;
             if (op.value == hir_mod.none_node_id) continue;
             if (self.privateFieldName(op.key) != null) continue;
@@ -6877,6 +7275,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static) continue;
             if (op.value == hir_mod.none_node_id) continue;
             if (self.privateFieldName(op.key) == null) continue;
@@ -6905,6 +7304,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static) continue;
             if (op.value == hir_mod.none_node_id) {
                 if (self.options.sound_jit_preinit_class_fields and
@@ -6989,16 +7389,21 @@ pub const Printer = struct {
     /// classes we emit initializers first, before user statements.
     fn printCtorWithHoistedFields(self: *Printer, class_node: NodeId, ctor: NodeId) !void {
         const fd = hir_mod.fnDeclOf(self.hir, ctor);
+        const shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(shadow_mark);
         try self.write("constructor(");
         const params = hir_mod.fnParams(self.hir, ctor);
+        try self.collectParamBindings(params);
         try self.printRuntimeParams(params);
         try self.write(") {");
+        try self.collectHoistedBodyBindings(fd.body);
         const c = hir_mod.classOf(self.hir, class_node);
         const has_extends = c.extends != hir_mod.none_node_id;
         try self.write(" ");
         if (!has_extends) try self.writeHoistedFieldInits(class_node);
         if (fd.body != hir_mod.none_node_id and self.hir.kindOf(fd.body) == .block_stmt) {
             const stmts = hir_mod.blockStmts(self.hir, fd.body);
+            try self.collectDirectBlockBindings(stmts);
             for (stmts) |s| {
                 try self.printNonIndentStatement(s);
                 try self.write(" ");
@@ -7885,6 +8290,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static) continue;
             if (op.value == hir_mod.none_node_id) {
                 if (self.options.sound_jit_preinit_class_fields and
@@ -8041,6 +8447,7 @@ pub const Printer = struct {
         for (members) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (!op.is_static or op.value == hir_mod.none_node_id) continue;
             if (self.privateFieldName(op.key)) |spf| {
                 // Static private field init: assign the bare var.
@@ -8077,9 +8484,16 @@ pub const Printer = struct {
         if (self.hir.kindOf(node) == .type_ref) {
             const r = hir_mod.typeRefOf(self.hir, node);
             const qual = hir_mod.typeRefQualifier(self.hir, node);
-            for (qual) |q| {
-                try self.printExpression(q);
-                try self.write(".");
+            if (qual.len == 0) {
+                if (self.lookupLiveImport(r.name)) |binding| {
+                    try self.writeLiveImportRef(binding);
+                    return;
+                }
+            } else {
+                for (qual) |q| {
+                    try self.printExpression(q);
+                    try self.write(".");
+                }
             }
             try self.write(self.interner.get(r.name));
             return;
@@ -8116,12 +8530,17 @@ pub const Printer = struct {
         // preserveConstEnums.)
         const e = hir_mod.enumOf(self.hir, node);
         try self.write("var ");
-        try self.printExpression(e.name);
+        try self.printRawIdentifier(e.name);
         try self.write(";");
         try self.writeNewlineIndent();
         try self.write("(function (");
-        try self.printExpression(e.name);
+        try self.printRawIdentifier(e.name);
         try self.write(") {");
+        const enum_shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(enum_shadow_mark);
+        if (e.name != hir_mod.none_node_id and self.hir.kindOf(e.name) == .identifier) {
+            try self.pushShadowName(hir_mod.identifierOf(self.hir, e.name).name);
+        }
         self.depth += 1;
         const members = hir_mod.enumMembers(self.hir, node);
         var auto: i64 = 0;
@@ -8134,7 +8553,7 @@ pub const Printer = struct {
             try self.indent();
             if (string_member) {
                 // E["A"] = "x";  (no reverse mapping for string members)
-                try self.printExpression(e.name);
+                try self.printRawIdentifier(e.name);
                 try self.write("[");
                 try self.writeEnumMemberName(op.key);
                 try self.write("] = ");
@@ -8142,9 +8561,9 @@ pub const Printer = struct {
                 try self.writeSemi();
             } else {
                 // E[E["A"] = <value>] = "A";
-                try self.printExpression(e.name);
+                try self.printRawIdentifier(e.name);
                 try self.write("[");
-                try self.printExpression(e.name);
+                try self.printRawIdentifier(e.name);
                 try self.write("[");
                 try self.writeEnumMemberName(op.key);
                 try self.write("] = ");
@@ -8166,9 +8585,9 @@ pub const Printer = struct {
         self.depth -= 1;
         try self.writeNewlineIndent();
         try self.write("})(");
-        try self.printExpression(e.name);
+        try self.printRawIdentifier(e.name);
         try self.write(" || (");
-        try self.printExpression(e.name);
+        try self.printRawIdentifier(e.name);
         try self.write(" = {}));");
     }
 
@@ -8204,12 +8623,17 @@ pub const Printer = struct {
         try self.writeSemi();
     }
 
-    /// True when a class method has no runtime body — abstract methods,
-    /// overload signatures, and `declare`-class methods. Emitting their
-    /// bodyless signature `f();` would be invalid JS, so they're omitted.
+    /// True when a class member has no runtime representation — abstract
+    /// methods, overload signatures, `declare`-class methods, and `declare` /
+    /// `abstract` property declarations. Emitting them would either be
+    /// invalid JS (`f();`) or define spurious `undefined` own properties.
     fn memberIsAbstract(self: *const Printer, m: NodeId) bool {
         return switch (self.hir.kindOf(m)) {
             .fn_decl, .fn_expr, .arrow_fn => hir_mod.fnDeclOf(self.hir, m).body == hir_mod.none_node_id,
+            .object_property => blk: {
+                const op = hir_mod.objectPropertyOf(self.hir, m);
+                break :blk op.is_abstract or op.is_declare;
+            },
             else => false,
         };
     }
@@ -8288,8 +8712,25 @@ pub const Printer = struct {
         try self.write("(function (");
         try self.write(name);
         try self.write(") {");
+        const ns_shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(ns_shadow_mark);
+        if (self.interner.lookup(name)) |sid| {
+            try self.pushShadowName(sid);
+        }
         self.depth += 1;
         if (idx + 1 == parts.len) {
+            try self.collectDirectBlockBindings(body);
+            for (body) |s| {
+                if (self.hir.kindOf(s) == .export_decl) {
+                    const ex = hir_mod.exportOf(self.hir, s);
+                    if (ex.decl != hir_mod.none_node_id) {
+                        try self.collectDirectBlockBindings(&.{ex.decl});
+                        try self.collectHoistedBodyBindings(ex.decl);
+                    }
+                } else {
+                    try self.collectHoistedBodyBindings(s);
+                }
+            }
             for (body) |s| {
                 try self.write(self.options.newline);
                 if (self.hir.kindOf(s) == .export_decl) {
@@ -8410,6 +8851,53 @@ pub const Printer = struct {
         if (!has_default and !has_namespace and !has_named) {
             try self.printStaticImport(module_str);
             try self.writeSemi();
+            return;
+        }
+        // Live ESM-over-CJS bindings (`options.live_cjs_imports`):
+        // Retain the imported module namespace object in a collision-free temp
+        // and rewrite unshadowed references to imported default/named bindings
+        // into live property reads so `export let` mutations and `mock.module`
+        // updates remain observable without snapshotting or proxy wrappers.
+        if (self.options.live_cjs_imports and (has_default or has_named)) {
+            var temp_buffer: [80]u8 = undefined;
+            var suffix: usize = 0;
+            const temp = while (true) : (suffix += 1) {
+                const candidate = try std.fmt.bufPrint(&temp_buffer, "__home_cjs_import_{d}_{d}", .{ node, suffix });
+                if (self.interner.lookup(candidate) == null) break candidate;
+            };
+            const owned_temp = try self.gpa.dupe(u8, temp);
+            try self.live_import_temps.append(self.gpa, owned_temp);
+            try self.write("const ");
+            try self.write(owned_temp);
+            try self.write(" = ");
+            try self.printStaticImport(module_str);
+            try self.writeSemi();
+            if (has_default and self.hir.kindOf(imp.default_binding) == .identifier) {
+                const local_id = hir_mod.identifierOf(self.hir, imp.default_binding).name;
+                try self.live_imports.put(self.gpa, local_id, .{
+                    .ns_temp = owned_temp,
+                    .imported = null,
+                });
+            }
+            if (has_named) {
+                for (named) |spec| {
+                    if (self.hir.kindOf(spec) != .import_specifier) continue;
+                    const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                    try self.live_imports.put(self.gpa, sp.local, .{
+                        .ns_temp = owned_temp,
+                        .imported = self.interner.get(sp.imported),
+                    });
+                }
+            }
+            if (has_namespace) {
+                try self.write("const ");
+                try self.printRawIdentifier(imp.namespace_binding);
+                try self.write(" = ");
+                if (self.options.es_module_interop) try self.write("__importStar(");
+                try self.write(owned_temp);
+                if (self.options.es_module_interop) try self.write(")");
+                try self.writeSemi();
+            }
             return;
         }
         // Default import: `import x from "y"` →
@@ -8986,6 +9474,7 @@ pub const Printer = struct {
         for (hir_mod.classMembers(self.hir, class_node)) |m| {
             if (self.hir.kindOf(m) != .object_property) continue;
             const op = hir_mod.objectPropertyOf(self.hir, m);
+            if (op.is_abstract or op.is_declare) continue;
             if (op.is_static or op.is_accessor) continue;
             if (self.privateFieldName(op.key) != null) continue;
             return true;
@@ -9187,37 +9676,42 @@ pub const Printer = struct {
         if (ex.is_default) {
             if (ex.decl != hir_mod.none_node_id) {
                 const dk = self.hir.kindOf(ex.decl);
-                if (dk == .fn_decl or dk == .class_decl) {
-                    // Emit decl, then assign by name (unless already hoisted as a live getter).
-                    try self.printNonIndentStatement(ex.decl);
-                    if (self.options.commonjs_eval_deps_binding != null and self.isHoistedCjsFnDecl(ex.decl)) return;
-                    // Find the inner name to re-export.
-                    const decl_name = decoratorBoundName(self.hir, ex.decl);
-                    if (decl_name) |n| {
-                        try self.write(self.options.commonjs_module_binding orelse "module");
-                        try self.write(".exports.default = ");
-                        try self.write(self.interner.get(n));
-                        try self.writeSemi();
+                const decl_name = if (dk == .fn_decl or dk == .class_decl) decoratorBoundName(self.hir, ex.decl) else null;
+                if (decl_name) |n| {
+                    const name_str = self.interner.get(n);
+                    if (name_str.len > 0) {
+                        // Named `export default function f() {}` / `export default class C {}`:
+                        // emit declaration, then export its binding (unless already hoisted as a live getter).
+                        try self.printNonIndentStatement(ex.decl);
+                        if (self.options.commonjs_eval_deps_binding != null and self.isHoistedCjsFnDecl(ex.decl)) return;
+                        if (self.options.live_cjs_imports) {
+                            try self.printCjsExportGetterStart("default");
+                            try self.write(name_str);
+                            try self.printCjsExportGetterEnd();
+                        } else {
+                            try self.write(self.options.commonjs_module_binding orelse "module");
+                            try self.write(".exports.default = ");
+                            try self.write(name_str);
+                            try self.writeSemi();
+                        }
+                        return;
                     }
-                } else {
-                    try self.write(self.options.commonjs_module_binding orelse "module");
-                    try self.write(".exports.default = ");
-                    try self.printExpression(ex.decl);
-                    try self.writeSemi();
                 }
+                // Anonymous `export default function() {}` / `export default class {}`
+                // and arbitrary expressions must emit in expression position; emitting
+                // an unnamed function declaration as a statement is a JS SyntaxError.
+                try self.write(self.options.commonjs_module_binding orelse "module");
+                try self.write(".exports.default = ");
+                try self.printExpr(ex.decl, .comma);
+                try self.writeSemi();
             }
             return;
         }
-        // Exported declarations expose the local binding through a getter.
+        // Exported declarations expose the local binding(s) through getters.
         if (ex.decl != hir_mod.none_node_id) {
             try self.printNonIndentStatement(ex.decl);
             if (self.options.commonjs_eval_deps_binding != null and self.isHoistedCjsFnDecl(ex.decl)) return;
-            const decl_name = decoratorBoundName(self.hir, ex.decl);
-            if (decl_name) |n| {
-                try self.printCjsExportGetterStart(self.interner.get(n));
-                try self.write(self.interner.get(n));
-                try self.printCjsExportGetterEnd();
-            }
+            try self.emitCjsExportGettersForDecl(ex.decl);
             return;
         }
         // `export * [as ns] from "m"` — namespace re-export.
@@ -9268,7 +9762,11 @@ pub const Printer = struct {
             if (self.hir.kindOf(spec) != .import_specifier) continue;
             const sp = hir_mod.importSpecifierOf(self.hir, spec);
             try self.printCjsExportGetterStart(self.interner.get(sp.local));
-            try self.write(self.interner.get(sp.imported));
+            if (self.lookupLiveImport(sp.imported)) |binding| {
+                try self.writeLiveImportRef(binding);
+            } else {
+                try self.write(self.interner.get(sp.imported));
+            }
             try self.printCjsExportGetterEnd();
         }
     }
@@ -9298,7 +9796,11 @@ pub const Printer = struct {
         switch (kind) {
             .identifier => {
                 const id = hir_mod.identifierOf(self.hir, node);
-                try self.write(self.interner.get(id.name));
+                if (self.lookupLiveImport(id.name)) |binding| {
+                    try self.writeLiveImportRef(binding);
+                } else {
+                    try self.write(self.interner.get(id.name));
+                }
             },
             .literal_string => {
                 const s = hir_mod.literalStringOf(self.hir, node);
@@ -9336,7 +9838,14 @@ pub const Printer = struct {
             .logical_op => try self.printLogical(node, level),
             .conditional => try self.printConditional(node, level),
             .assignment => try self.printAssignment(node, level),
-            .call_expr => try self.printCall(node),
+            .call_expr => {
+                const c = hir_mod.callOf(self.hir, node);
+                if (c.is_instantiation) {
+                    try self.printExpr(c.callee, level);
+                } else {
+                    try self.printCall(node);
+                }
+            },
             .new_expr => try self.printNew(node),
             // Spread element in a call-arg / new-arg position (array and
             // object literals handle their own spread). Native `...expr`.
@@ -10425,7 +10934,15 @@ pub const Printer = struct {
     fn printTaggedTemplate(self: *Printer, node: NodeId, p: hir_mod.CallPayload) !void {
         // A tag is a call target. Preserve the grouping of loose expressions
         // such as `((parts) => parts[0])` before appending the template.
-        try self.printExpr(p.callee, .postfix);
+        // For live named CJS imports, indirect-call via `(0, ns.tag)` so strict
+        // `this` stays `undefined` instead of binding to the namespace object.
+        if (self.liveNamedCallee(p.callee)) |binding| {
+            try self.write("(0, ");
+            try self.writeLiveImportRef(binding);
+            try self.write(")");
+        } else {
+            try self.printExpr(p.callee, .postfix);
+        }
         try self.write("`");
         const args = hir_mod.callArgs(self.hir, node);
         if (args.len > 0 and self.hir.kindOf(args[0]) == .array_literal) {
@@ -10452,6 +10969,11 @@ pub const Printer = struct {
         // contexts) don't inherit it.
         const wrap_call = self.forbid_call;
         self.forbid_call = false;
+        // Instantiation expression `fn<T>` — type-only, no runtime call.
+        if (p.is_instantiation) {
+            try self.printExpression(p.callee);
+            return;
+        }
         // Tagged template `tag`…`` — re-render natively.
         if (p.is_tagged_template) {
             try self.printTaggedTemplate(node, p);
@@ -10567,7 +11089,13 @@ pub const Printer = struct {
                 try self.write("))");
                 return;
             }
-            try self.printExpr(p.callee, .postfix);
+            if (self.liveNamedCallee(p.callee)) |binding| {
+                try self.write("(0, ");
+                try self.writeLiveImportRef(binding);
+                try self.write(")");
+            } else {
+                try self.printExpr(p.callee, .postfix);
+            }
             try self.write("?.(");
             for (args, 0..) |a, i| {
                 if (i > 0) try self.write(", ");
@@ -10588,7 +11116,13 @@ pub const Printer = struct {
         // parenthesized (`(a || b)()`, `(a, b)()`). Arguments are printed at
         // `.comma` so only a top-level sequence argument wraps.
         if (wrap_call) try self.write("(");
-        try self.printExpr(p.callee, .postfix);
+        if (self.liveNamedCallee(p.callee)) |binding| {
+            try self.write("(0, ");
+            try self.writeLiveImportRef(binding);
+            try self.write(")");
+        } else {
+            try self.printExpr(p.callee, .postfix);
+        }
         try self.write("(");
         const args = hir_mod.callArgs(self.hir, node);
         for (args, 0..) |a, i| {
@@ -10959,6 +11493,12 @@ pub const Printer = struct {
                 try self.printExpr(e, .comma);
             }
         }
+        // A trailing hole needs an explicit `,` so JS doesn't treat the
+        // preceding separator as a mere trailing comma (e.g. `[,]` has
+        // length 1, `[a,,]` has length 2, `[,,,,,]` has length 5).
+        if (elements.len > 0 and elements[elements.len - 1] == hir_mod.none_node_id) {
+            try self.write(",");
+        }
         try self.write("]");
     }
 
@@ -11134,6 +11674,15 @@ pub const Printer = struct {
         }
         const op = hir_mod.objectPropertyOf(self.hir, p);
         if (op.is_shorthand) {
+            if (self.hir.kindOf(op.key) == .identifier) {
+                const id_name = hir_mod.identifierOf(self.hir, op.key).name;
+                if (self.lookupLiveImport(id_name)) |binding| {
+                    try self.write(self.interner.get(id_name));
+                    try self.write(": ");
+                    try self.writeLiveImportRef(binding);
+                    return;
+                }
+            }
             // `{ foo }` shorthand is ES2015; below that tsc expands it to
             // the full `{ foo: foo }` form.
             try self.printExpression(op.key);
@@ -11279,12 +11828,16 @@ pub const Printer = struct {
 
     fn printObjectMethodBody(self: *Printer, fn_node: NodeId) anyerror!void {
         const f = hir_mod.fnDeclOf(self.hir, fn_node);
+        const shadow_mark = self.shadow_stack.items.len;
+        defer self.popShadowScope(shadow_mark);
         const downlevel_async = f.flags.is_async and !self.options.es_target.supportsNativeAsync();
         try self.write("(");
         const params = hir_mod.fnParams(self.hir, fn_node);
+        try self.collectParamBindings(params);
         try self.printRuntimeParams(params);
         try self.write(")");
         if (f.body != hir_mod.none_node_id) {
+            try self.collectHoistedBodyBindings(f.body);
             try self.write(" ");
             if (downlevel_async) {
                 try self.printAsyncDownlevelBody(f.body, params);
@@ -17967,4 +18520,203 @@ test "emit: cjs eval_deps hook hoists exported function getters ahead of depende
     });
     defer T.allocator.free(plain);
     try T.expect(std.mem.indexOf(u8, plain, "__deps") == null);
+}
+
+test "emit: sparse array literals preserve trailing holes" {
+    const cases = [_]struct { src: []const u8, expected: []const u8 }{
+        .{ .src = "const a = [,];", .expected = "const a = [,];" },
+        .{ .src = "const b = [,,];", .expected = "const b = [, ,];" },
+        .{ .src = "const c = [five,,];", .expected = "const c = [five, ,];" },
+        .{ .src = "const d = [a, b,,,];", .expected = "const d = [a, b, , ,];" },
+        .{ .src = "const e = [,,,,,];", .expected = "const e = [, , , , ,];" },
+        .{ .src = "const f = [1,];", .expected = "const f = [1];" },
+        .{ .src = "const g = [1, , 2];", .expected = "const g = [1, , 2];" },
+    };
+    for (cases) |tc| {
+        const out = try emit(tc.src);
+        defer T.allocator.free(out);
+        try T.expect(std.mem.indexOf(u8, out, tc.expected) != null);
+    }
+}
+
+test "emit: TypeScript instantiation expressions erase type args without emitting calls" {
+    const src =
+        \\function discover<T>(load: () => T = loadConfig<T>) {
+        \\  const f = identity<string>;
+        \\  const m = obj.make<number, boolean>;
+        \\  const call = loadConfig<T>();
+        \\  return [load, f, m, call];
+        \\}
+        \\class Sub<T> extends Mixin(Base)<T> {}
+    ;
+    const out = try emit(src);
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "load = loadConfig)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "load = loadConfig()") == null);
+    try T.expect(std.mem.indexOf(u8, out, "const f = identity;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "const m = obj.make;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "const call = loadConfig();") != null);
+    try T.expect(std.mem.indexOf(u8, out, "class Sub extends Mixin(Base)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Mixin(Base)()") == null);
+}
+
+test "emit: erase declare and abstract class fields and uninitialized fields under useDefineForClassFields=false" {
+    const src =
+        \\abstract class Node<T> {
+        \\  data: T;
+        \\  declare children: Node<T>[] | undefined;
+        \\  declare static tag: string;
+        \\  declare [sym]: number;
+        \\  abstract label: string;
+        \\  constructor(data: T) { this.data = data; }
+        \\}
+    ;
+    const out_def = try emitWithOpts(src, .{ .es_target = .es2022, .use_define_for_class_fields = true });
+    defer T.allocator.free(out_def);
+    try T.expect(std.mem.indexOf(u8, out_def, "data;") != null);
+    try T.expect(std.mem.indexOf(u8, out_def, "children") == null);
+    try T.expect(std.mem.indexOf(u8, out_def, "tag") == null);
+    try T.expect(std.mem.indexOf(u8, out_def, "sym") == null);
+    try T.expect(std.mem.indexOf(u8, out_def, "label") == null);
+
+    const out_legacy = try emitWithOpts(src, .{ .es_target = .es2022, .use_define_for_class_fields = false });
+    defer T.allocator.free(out_legacy);
+    try T.expect(std.mem.indexOf(u8, out_legacy, "\n  data;") == null);
+    try T.expect(std.mem.indexOf(u8, out_legacy, "children") == null);
+    try T.expect(std.mem.indexOf(u8, out_legacy, "label") == null);
+
+    const out_jit = try emitWithOpts(src, .{ .sound_jit_preinit_class_fields = true });
+    defer T.allocator.free(out_jit);
+    try T.expect(std.mem.indexOf(u8, out_jit, "this.data = undefined;") != null);
+    try T.expect(std.mem.indexOf(u8, out_jit, "this.children = undefined;") == null);
+    try T.expect(std.mem.indexOf(u8, out_jit, "this.label = undefined;") == null);
+}
+
+test "emit: labeled statements in unbraced if/else, loop, and nested label bodies" {
+    const source =
+        \\function check(a: boolean, xs: number[], ys: number[]): number {
+        \\  if (a) Y: for (const x of xs) { if (x > 0) break Y; }
+        \\  else Z: for (const x of xs) {
+        \\    for (const y of ys) {
+        \\      if (x === y) continue Z;
+        \\    }
+        \\    return 0;
+        \\  }
+        \\  Outer: Inner: for (const x of xs) {
+        \\    if (x < 0) break Outer;
+        \\  }
+        \\  return 1;
+        \\}
+    ;
+    const out = try emitWithOpts(source, .{});
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "Y:") != null);
+    try T.expect(std.mem.indexOf(u8, out, "break Y;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Z:") != null);
+    try T.expect(std.mem.indexOf(u8, out, "continue Z;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Outer:") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Inner:") != null);
+    try T.expect(std.mem.indexOf(u8, out, "break Outer;") != null);
+}
+
+test "emit: anonymous export default function and class in commonjs emit valid expressions" {
+    const fn_out = try emitWithOpts("export default function (x: number) { return x + 1; }", .{ .module_kind = .commonjs });
+    defer T.allocator.free(fn_out);
+    try T.expect(std.mem.indexOf(u8, fn_out, "module.exports.default = function(x)") != null or
+        std.mem.indexOf(u8, fn_out, "module.exports.default = function (x)") != null);
+    try T.expect(!std.mem.startsWith(u8, fn_out, "function"));
+
+    const async_fn_out = try emitWithOpts("export default async function (x: number) { return x; }", .{ .module_kind = .commonjs });
+    defer T.allocator.free(async_fn_out);
+    try T.expect(std.mem.indexOf(u8, async_fn_out, "module.exports.default = async function") != null);
+
+    const gen_fn_out = try emitWithOpts("export default function* (x: number) { yield x; }", .{ .module_kind = .commonjs });
+    defer T.allocator.free(gen_fn_out);
+    try T.expect(std.mem.indexOf(u8, gen_fn_out, "module.exports.default = function*") != null);
+
+    const cls_out = try emitWithOpts("export default class { x = 1; }", .{ .module_kind = .commonjs });
+    defer T.allocator.free(cls_out);
+    try T.expect(std.mem.indexOf(u8, cls_out, "module.exports.default = class {") != null);
+}
+
+test "emit: destructured exports emit commonjs getters for every bound identifier" {
+    const out = try emitWithOpts(
+        "export const { a, b: renamed } = source; export const [first, second] = pair;",
+        .{ .module_kind = .commonjs },
+    );
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "Object.defineProperty(module.exports, \"a\"") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Object.defineProperty(module.exports, \"renamed\"") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Object.defineProperty(module.exports, \"first\"") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Object.defineProperty(module.exports, \"second\"") != null);
+}
+
+test "emit: live_cjs_imports keeps ESM bindings live, preserves indirect call receiver, and respects shadowing" {
+    const source =
+        \\import defFn, { fmt, prefixExponent, Base, tag } from "./mod";
+        \\export const val = prefixExponent;
+        \\export const called = fmt("a");
+        \\export const assertedCalled = (fmt as any)("a2") + fmt!("a3");
+        \\export const optCalled = fmt?.("b");
+        \\export const tagged = tag`hi ${prefixExponent}`;
+        \\export const defCalled = defFn(1);
+        \\export const obj = { fmt, prefixExponent, fmtMethod() { return prefixExponent; }, prefixExponent() { return prefixExponent; } };
+        \\export { prefixExponent as liveExp, defFn as liveDef };
+        \\export class Sub extends Base<string> { fmt = fmt; m() { return fmt; } }
+        \\export function shadowParam(fmt: number, y = prefixExponent) { return fmt + y; }
+        \\export function shadowVar() { if (true) { var prefixExponent = 9; } return prefixExponent; }
+        \\export function shadowBlock() { { let prefixExponent = 7; console.log(prefixExponent); } return prefixExponent; }
+        \\export function shadowCatch() { try { return fmt; } catch (fmt) { return fmt; } }
+        \\export function shadowFor(items: number[]) { for (const fmt of items) { console.log(fmt); } return fmt; }
+        \\export function shadowSwitch() { switch (prefixExponent) { case 1: { let prefixExponent = 2; return prefixExponent; } default: return prefixExponent; } }
+        \\export function shadowNamedFnExpr() { const g = function fmt() { return fmt; }; return [g, fmt]; }
+        \\export function renameDestruct(o: { fmt: number }) { const { fmt: local } = o; return [local, fmt]; }
+        \\export default function (this: { n: number }, a: number) { return this.n + prefixExponent + a; }
+    ;
+    const out = try emitWithOpts(source, .{
+        .module_kind = .commonjs,
+        .commonjs_import_binding = "__host_import",
+        .live_cjs_imports = true,
+    });
+    defer T.allocator.free(out);
+    // Must not snapshot via `const { fmt,` or `const defFn =`.
+    try T.expect(std.mem.indexOf(u8, out, "const { fmt,") == null);
+    try T.expect(std.mem.indexOf(u8, out, "const defFn") == null);
+    // Direct / asserted / optional / tagged calls use `(0, __ns.fn)` so strict `this` is undefined.
+    try T.expect(std.mem.indexOf(u8, out, "(0, __home_cjs_import_") != null);
+    try T.expect(std.mem.indexOf(u8, out, ".fmt)(\"a\")") != null);
+    try T.expect(std.mem.indexOf(u8, out, ".fmt)(\"a2\")") != null);
+    try T.expect(std.mem.indexOf(u8, out, ".fmt)(\"a3\")") != null);
+    try T.expect(std.mem.indexOf(u8, out, ".fmt)?.(\"b\")") != null);
+    try T.expect(std.mem.indexOf(u8, out, ".tag)`hi ") != null);
+    // Default import reads live through __esModule guard.
+    try T.expect(std.mem.indexOf(u8, out, ".__esModule ? ") != null);
+    // Shorthand object properties expand to `key: <live_ref>`; object method keys stay raw and don't shadow.
+    try T.expect(std.mem.indexOf(u8, out, "fmt: __home_cjs_import_") != null);
+    try T.expect(std.mem.indexOf(u8, out, "prefixExponent: __home_cjs_import_") != null);
+    try T.expect(std.mem.indexOf(u8, out, "prefixExponent() {") != null);
+    // Class extends generic TypeRef rewrites imported Base; class field key stays raw while init rewrites.
+    try T.expect(std.mem.indexOf(u8, out, "class Sub extends __home_cjs_import_") != null);
+    try T.expect(std.mem.indexOf(u8, out, "fmt = __home_cjs_import_") != null);
+    // Local re-export of live imports reads through live ref.
+    try T.expect(std.mem.indexOf(u8, out, "\"liveExp\", { enumerable: true, configurable: true, get: function () { return __home_cjs_import_") != null);
+    // Shadowed identifiers remain bare local names.
+    try T.expect(std.mem.indexOf(u8, out, "function shadowParam(fmt, y = __home_cjs_import_") != null);
+    try T.expect(std.mem.indexOf(u8, out, "return fmt + y;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "var prefixExponent = 9;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "let prefixExponent = 7;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "catch (fmt)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "for (const fmt of items)") != null);
+    try T.expect(std.mem.indexOf(u8, out, "switch (__home_cjs_import_") != null);
+    try T.expect(std.mem.indexOf(u8, out, "const g = function fmt()") != null);
+    try T.expect(std.mem.indexOf(u8, out, "const { fmt: local } = o;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "return [local, __home_cjs_import_") != null);
+    // Anonymous default export function with `this` param emits valid assignment expression.
+    try T.expect(std.mem.indexOf(u8, out, "module.exports.default = function(a)") != null or
+        std.mem.indexOf(u8, out, "module.exports.default = function (a)") != null);
+
+    // Default CommonJS emit without live_cjs_imports keeps standard `const { ... }` destructuring.
+    const plain = try emitWithOpts("import { fmt, prefixExponent } from \"./mod\"; export const x = fmt(prefixExponent);", .{ .module_kind = .commonjs });
+    defer T.allocator.free(plain);
+    try T.expect(std.mem.indexOf(u8, plain, "const { fmt, prefixExponent } = require(\"./mod\");") != null);
 }

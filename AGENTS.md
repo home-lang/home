@@ -4,6 +4,16 @@
 
 Home is a modern programming language for systems, apps, and games that combines the speed of Zig, the safety of Rust, and the joy of TypeScript. The compiler is built with Zig and produces native x64 code, with features including pattern matching, generics, async/await, comptime evaluation, null safety operators, and error handling via Result types. Source files use `.home` or `.hm` extensions, and the project includes a lexer, parser, type system with inference, and a standard library with HTTP server and database modules.
 
+## Contracts, soundness & proof verification
+
+- Read `docs/docs/rfcs/0002-contracts-and-proof-verification.md` (capturing lessons from Anthropic's Rattle), `docs/docs/SOUND_MODE.md`, and `docs/docs/rfcs/0001-sound-machine-types.md` before designing or modifying contracts, static verification, soundness rules, borrow checking, or check-eliminating optimizations.
+- **Current state**: `.home` `requires`/`ensures` clauses are already lexed and parsed into `FnDecl.requires_clauses` / `FnDecl.ensures_clauses` (`packages/ast/src/ast.zig`, `packages/parser/src/parser.zig`), and unsafe/extern boundaries are checked in `packages/types/src/type_system.zig`, but downstream passes do not yet enforce or statically discharge contracts.
+- **Design rules**:
+  - Keep specifications/contracts cleanly separated from implementation bodies; treat function contracts as opaque interfaces so callers rely on signatures/contracts rather than bodies.
+  - Keep the Trusted Computing Base (TCB) small and explicit: prefer untrusted analysis/proof generators checked by a small verifier, and surface every unproved assumption (`unsafe`, `extern`/FFI, `home.sound` escape hatches, `--unproved` builds) in an explicit axiom ledger rather than silently passing.
+  - Never game verification: never earn a pass by weakening `ensures`, strengthening `requires`, adding `unsafe`/FFI axioms, disabling `home.sound`, or skipping checks unless explicitly requested — report open obligations and their blockers directly.
+  - Treat incremental/cached runs and `--unproved` builds as fast dev loops, never as authoritative verification verdicts.
+
 ## Linting
 
 - Use **pickier** for linting — never use eslint directly

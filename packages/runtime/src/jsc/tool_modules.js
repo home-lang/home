@@ -137,7 +137,14 @@
     error.code = code;
     return error;
   }
+  const mockedRecords = Object.create(null);
+  function isCompatMode() {
+    return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
+  }
   function link(specifier, parentPath, importMode) {
+    if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
+      return mockedRecords[specifier];
+    }
     if (isBuiltin(specifier)) {
       const key = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
       if (!builtinRecords[key]) builtinRecords[key] = { builtin: true, exports: builtins[specifier] };
@@ -145,7 +152,15 @@
     }
     const resolved = resolveNative(specifier, parentPath || '', true, importMode);
     if (resolved === null) throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
-    if (Object.prototype.hasOwnProperty.call(records, resolved.path)) return records[resolved.path];
+    if (Object.prototype.hasOwnProperty.call(records, resolved.path)) {
+      if (isCompatMode()) {
+        const existing = records[resolved.path];
+        if ((existing.state === 'evaluated' && !existing.mocked && !Object.prototype.hasOwnProperty.call(Module._cache, resolved.path)) || existing.state === 'failed') {
+          delete records[resolved.path];
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(records, resolved.path)) return records[resolved.path];
+    }
     const payload = resolveNative(resolved.path, '');
     if (payload === null) throw new Error(`cannot emit module ${resolved.path}`);
     const record = { payload: payload, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
@@ -224,11 +239,30 @@
     }
     function dynamicImport(specifier, options) {
       let request;
+      const compatMode = isCompatMode();
       try {
         // EvaluateImportCall performs ToString now (string hint, rejecting
         // Symbols), but reports conversion/loading failures through a promise.
         request = `${specifier}`;
-        if (options !== undefined) throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+        if (options !== undefined) {
+          if (!compatMode || options === null || typeof options !== 'object') {
+            throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+          }
+          const attr = options.with !== undefined ? options.with : options.assert;
+          if (attr !== undefined) {
+            if (attr === null || typeof attr !== 'object') {
+              throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+            }
+            const keys = Object.keys(attr);
+            for (let i = 0; i < keys.length; i++) {
+              if (keys[i] !== 'type' || attr.type !== 'json') {
+                throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+              }
+            }
+          } else if (Object.keys(options).length > 0) {
+            throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+          }
+        }
         if (request.slice(0, 5).toLowerCase() === 'file:') {
           if (request.includes('?') || request.includes('#')) throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import URL queries and fragments are not implemented');
           request = builtins['node:url'].fileURLToPath(request);
@@ -244,7 +278,7 @@
       // The static graph and explicit source require() remain independent.
       return Promise.resolve().then(function() {
         const root = graph(request, payload.path, true);
-        if (!root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
+        if (!compatMode && !root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
         return evaluateAsync(root, false, []);
       }).then(namespaceFor);
     }
@@ -474,7 +508,7 @@
     return root;
   }
   function evaluateSync(record, asMain, parent) {
-    if (record.builtin) return record;
+    if (record.builtin || (record.mocked && record.state === 'evaluated' && record.module)) return record;
     if (record.asynchronous) throw moduleError('ERR_REQUIRE_ASYNC_MODULE', `require() cannot evaluate an async module graph: ${record.payload.path}`);
     if (record.state === 'failed') {
       if (record.payload.esModule || !record.module) throw record.error;
@@ -587,6 +621,9 @@
     return namespace;
   }
   function load(specifier, parent, asMain) {
+    if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
+      return mockedRecords[specifier].module.exports;
+    }
     // Resolve through the live hook before inspecting the actual shared cache.
     // A cached module's exports may be replaced without executing its source.
     const filename = Module._resolveFilename(specifier, parent, asMain);
@@ -644,6 +681,169 @@
     module.filename = parentPath;
     return makeRequire(module);
   };
+  function applyMockExportsInPlace(target, replacement, isEsmTarget) {
+    const src = (replacement !== null && (typeof replacement === 'object' || typeof replacement === 'function'))
+      ? replacement
+      : { default: replacement };
+    if (isEsmTarget) {
+      for (const k of Object.keys(target)) {
+        if (k === '__esModule') continue;
+        if (!(k in src)) {
+          try { delete target[k]; } catch {}
+        }
+      }
+    }
+    const keys = Object.keys(src);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const rawVal = src[k];
+      try {
+        Object.defineProperty(target, k, {
+          value: rawVal,
+          writable: true,
+          enumerable: k !== '__esModule',
+          configurable: true,
+        });
+      } catch {
+        try { target[k] = rawVal; } catch {}
+      }
+    }
+    if ('default' in src && !Object.prototype.hasOwnProperty.call(target, 'default')) {
+      try {
+        Object.defineProperty(target, 'default', {
+          value: src.default,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {}
+    }
+    if (isEsmTarget && !Object.prototype.hasOwnProperty.call(target, '__esModule')) {
+      try {
+        Object.defineProperty(target, '__esModule', { value: true, configurable: true });
+      } catch {}
+    }
+  }
+
+  function restoreMockDescriptors(target, origDescs) {
+    for (const k of Object.keys(target)) {
+      if (!Object.prototype.hasOwnProperty.call(origDescs, k)) {
+        try { delete target[k]; } catch {}
+      }
+    }
+    for (const k of Object.keys(origDescs)) {
+      try { Object.defineProperty(target, k, origDescs[k]); } catch {}
+    }
+  }
+
+  Home.mockModule = function(specifier, parentPath, factory) {
+    specifier = String(specifier);
+    if (typeof factory !== 'function') throw new TypeError('mock.module() requires a factory function');
+    const disposeSym = typeof Symbol === 'function' && Symbol.dispose ? Symbol.dispose : Symbol.for('nodejs.dispose');
+
+    if (isBuiltin(specifier)) {
+      const bare = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
+      const target = builtins[specifier];
+      const origDescs = Object.getOwnPropertyDescriptors(target);
+      const applyVal = (val) => {
+        applyMockExportsInPlace(target, val, false);
+        if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
+      };
+      const clear = () => {
+        restoreMockDescriptors(target, origDescs);
+        if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
+      };
+      const handle = { clear, [disposeSym]: clear };
+      const out = factory();
+      if (out !== null && (typeof out === 'object' || typeof out === 'function') && typeof out.then === 'function') {
+        return Promise.resolve(out).then((resolvedVal) => { applyVal(resolvedVal); return handle; });
+      }
+      applyVal(out);
+      return handle;
+    }
+
+    const resolved = resolveNative(specifier, String(parentPath || ''), true, true) ||
+      resolveNative(specifier, String(parentPath || ''), true, false);
+
+    if (resolved && resolved.path) {
+      const modPath = resolved.path;
+      const hadCache = Object.prototype.hasOwnProperty.call(Module._cache, modPath);
+      const hadRecord = Object.prototype.hasOwnProperty.call(records, modPath);
+      const prevRecord = hadRecord ? records[modPath] : null;
+      const existingMod = hadCache ? Module._cache[modPath] : (prevRecord && prevRecord.module ? prevRecord.module : null);
+      const origDescs = existingMod ? Object.getOwnPropertyDescriptors(existingMod.exports) : null;
+
+      const applyVal = (val) => {
+        if (existingMod) {
+          applyMockExportsInPlace(existingMod.exports, val, true);
+          Module._cache[modPath] = existingMod;
+          if (records[modPath]) {
+            records[modPath].mocked = true;
+            delete records[modPath].namespace;
+          }
+        } else {
+          const mod = new Module(modPath, null);
+          mod.filename = modPath;
+          mod.loaded = true;
+          applyMockExportsInPlace(mod.exports, val, true);
+          Module._cache[modPath] = mod;
+          records[modPath] = {
+            payload: { path: modPath, esModule: true, topLevelAwait: false, format: 'commonjs' },
+            dependencies: [],
+            asynchronous: false,
+            state: 'evaluated',
+            mocked: true,
+            module: mod,
+          };
+        }
+      };
+      const clear = () => {
+        if (existingMod && origDescs) {
+          restoreMockDescriptors(existingMod.exports, origDescs);
+          if (records[modPath]) {
+            delete records[modPath].mocked;
+            delete records[modPath].namespace;
+          }
+        } else {
+          delete Module._cache[modPath];
+          if (hadRecord && prevRecord) records[modPath] = prevRecord;
+          else delete records[modPath];
+        }
+      };
+      const handle = { clear, [disposeSym]: clear };
+      const out = factory();
+      if (out !== null && (typeof out === 'object' || typeof out === 'function') && typeof out.then === 'function') {
+        return Promise.resolve(out).then((resolvedVal) => { applyVal(resolvedVal); return handle; });
+      }
+      applyVal(out);
+      return handle;
+    }
+
+    // Virtual / unresolved bare module mock
+    const applyVirtual = (val) => {
+      const mod = mockedRecords[specifier] ? mockedRecords[specifier].module : new Module(specifier, null);
+      mod.filename = specifier;
+      mod.loaded = true;
+      applyMockExportsInPlace(mod.exports, val, true);
+      mockedRecords[specifier] = {
+        payload: { path: specifier, esModule: true, topLevelAwait: false, format: 'commonjs' },
+        dependencies: [],
+        asynchronous: false,
+        state: 'evaluated',
+        mocked: true,
+        module: mod,
+      };
+    };
+    const clearVirtual = () => { delete mockedRecords[specifier]; };
+    const vHandle = { clear: clearVirtual, [disposeSym]: clearVirtual };
+    const vOut = factory();
+    if (vOut !== null && (typeof vOut === 'object' || typeof vOut === 'function') && typeof vOut.then === 'function') {
+      return Promise.resolve(vOut).then((resolvedVal) => { applyVirtual(resolvedVal); return vHandle; });
+    }
+    applyVirtual(vOut);
+    return vHandle;
+  };
+
   const globalModule = new Module('');
   globalModule.filename = '';
   Home.require = makeRequire(globalModule);
@@ -651,5 +851,4 @@
     return load(specifier, null, true);
   };
   globalThis.require = Home.require;
-  delete globalThis.__home_tool_resolve_module;
 })();
