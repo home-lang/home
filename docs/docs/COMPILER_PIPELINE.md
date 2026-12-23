@@ -93,3 +93,5 @@ paths.
 - [Capability matrix](/docs/CAPABILITY_MATRIX)
 - [Error messages](/docs/ERROR_MESSAGES)
 - [Type inference](/docs/TYPE_INFERENCE)
+- [Sound TypeScript mode](/docs/SOUND_MODE)
+- [RFC 0002: Contracts and proof verification](/docs/rfcs/0002-contracts-and-proof-verification)

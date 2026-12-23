@@ -8155,6 +8155,7 @@ pub const Checker = struct {
         self.engine.setRestSignatures(&self.rest_signatures);
         self.engine.indexed_access_constraint = .{ .context = self, .resolve = indexedAccessConstraintForEngine };
         self.engine.indexed_access_write_constraint = .{ .context = self, .resolve = indexedAccessWriteConstraintForEngine };
+        self.engine.enum_member_union = .{ .context = self, .resolve = enumMemberUnionForEngine };
         self.engine.setThisTypeMarkers(&self.this_type_markers);
         if (self.source) |src| try self.scanDirectives(src);
         try self.checkReferenceLibDirectives(root);
@@ -14867,6 +14868,8 @@ pub const Checker = struct {
     fn checkUnusedNamespaceLocals(self: *Checker, node: NodeId) CheckError!void {
         if (!self.strict_flags.no_unused_locals) return;
         if (node == hir_mod.none_node_id or self.hir.kindOf(node) != .namespace_decl) return;
+        // tsgo skips the unused-identifier pass for declaration files.
+        if (self.virtualSectionIsDeclarationFile(node)) return;
         var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
         defer refs.deinit(self.gpa);
         for (hir_mod.namespaceBody(self.hir, node)) |s| {
@@ -14908,6 +14911,27 @@ pub const Checker = struct {
                 .code = if (is_class) TsCodes.declared_but_never_used else TsCodes.declared_but_not_read,
                 .message = msg,
             });
+        }
+        try self.checkUnusedNamespaceImportAliases(node);
+    }
+
+    /// `import a = A;` inside a namespace body is a local alias like any
+    /// other: unread, it reports TS6133 (`unusedImports10`). Its own
+    /// declaration is not a read, so each alias counts references from the
+    /// other statements, which keeps `import b = a.X` a read of `a`.
+    fn checkUnusedNamespaceImportAliases(self: *Checker, node: NodeId) CheckError!void {
+        const body = hir_mod.namespaceBody(self.hir, node);
+        for (body) |raw| {
+            if (self.importEqualsAliasName(raw) == null) continue;
+            const imp = hir_mod.importOf(self.hir, raw);
+            if (imp.is_type_only or self.importDeclHasExportKeyword(raw)) continue;
+            var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+            defer refs.deinit(self.gpa);
+            for (body) |other| {
+                if (other == raw) continue;
+                try self.collectIdentifierRefsAcrossNamespaceValueBodies(other, &refs);
+            }
+            try self.reportUnusedImportBindingIfNeeded(raw, imp.default_binding, &refs);
         }
     }
 
@@ -16948,6 +16972,45 @@ pub const Checker = struct {
                 if (candidate_name != ext_name) continue;
                 if (self.interfaceHeritageReachesName(candidate, target_name, stmts, depth + 1)) return true;
             }
+        }
+        return false;
+    }
+
+    /// `this` as a type argument inside `interface Bar extends Foo` is the
+    /// polymorphic `this` of Bar, whose constraint is Bar itself. A plain
+    /// constraint naming Bar or an interface Bar's heritage reaches is
+    /// satisfied even while Bar's own type is still being lowered.
+    fn thisTypeArgumentOwnerReachesConstraint(self: *Checker, arg_node: NodeId, constraint_param: TypeId, param_t: TypeId) bool {
+        if (arg_node == hir_mod.none_node_id or !self.typeNodeIsThisType(arg_node)) return false;
+        const declaration = self.type_parameter_decl_nodes.get(constraint_param) orelse
+            self.type_parameter_decl_nodes.get(param_t) orelse return false;
+        if (!self.nodeBelongsToCurrentHir(declaration) or self.hir.kindOf(declaration) != .type_parameter) return false;
+        const constraint_node = hir_mod.typeParameterOf(self.hir, declaration).constraint;
+        const target = self.unqualifiedTypeRefName(constraint_node) orelse return false;
+        if (hir_mod.typeRefOf(self.hir, constraint_node).args_len != 0) return false;
+        var current = self.hir.parentOf(arg_node);
+        while (current != hir_mod.none_node_id) : (current = self.hir.parentOf(current)) {
+            switch (self.hir.kindOf(current)) {
+                .interface_decl => {},
+                .class_decl, .class_expr, .object_literal, .fn_decl, .fn_expr, .arrow_fn => return false,
+                else => continue,
+            }
+            if (self.declarationName(current) == target) return true;
+            const container = self.hir.parentOf(current);
+            const stmts: []const NodeId = switch (self.hir.kindOf(container)) {
+                .block_stmt => hir_mod.blockStmts(self.hir, container),
+                .namespace_decl => hir_mod.namespaceBody(self.hir, container),
+                .export_decl => blk: {
+                    const outer = self.hir.parentOf(container);
+                    break :blk switch (self.hir.kindOf(outer)) {
+                        .block_stmt => hir_mod.blockStmts(self.hir, outer),
+                        .namespace_decl => hir_mod.namespaceBody(self.hir, outer),
+                        else => return false,
+                    };
+                },
+                else => return false,
+            };
+            return self.interfaceHeritageReachesName(current, target, stmts, 0);
         }
         return false;
     }
@@ -53691,6 +53754,10 @@ pub const Checker = struct {
         obj_t: TypeId,
         prop_name: hir_mod.StringId,
     ) CheckError!void {
+        // A constructor declaration is not a property: `c.constructor`
+        // reads the inherited `Object.prototype.constructor`, whatever the
+        // declaration's accessibility.
+        if (std.mem.eql(u8, self.string_interner.get(prop_name), "constructor")) return;
         if (self.source != null and
             !self.source_may_have_protected_member and
             self.interface_extends_visibility_class.count() == 0 and
@@ -53827,6 +53894,10 @@ pub const Checker = struct {
             try self.reportReadonlyMemberAssignment(target, m.name);
             return true;
         }
+        if (try self.namespaceImportMemberIsReadonly(m.object, m.name)) {
+            try self.reportReadonlyMemberAssignment(target, m.name);
+            return true;
+        }
         if (try self.memberAccessReceiverIsWritableModuleAlias(m.object)) return false;
         if (try self.importedDefaultMemberIsReadonly(m.object, m.name)) {
             try self.reportReadonlyMemberAssignment(target, m.name);
@@ -53859,6 +53930,29 @@ pub const Checker = struct {
         }
         try self.reportReadonlyMemberAssignment(target, m.name);
         return true;
+    }
+
+    /// tsc treats every export read through an `import * as ns` binding as
+    /// readonly (`isAssignmentToReadonlyEntity`'s NamespaceImport rule).
+    /// An alias copied into a variable (`const a3 = ns`) keeps the
+    /// exports' own flags, so only the import binding itself counts.
+    fn namespaceImportMemberIsReadonly(self: *Checker, object: NodeId, member_name: hir_mod.StringId) CheckError!bool {
+        if (object == hir_mod.none_node_id or self.hir.kindOf(object) != .identifier) return false;
+        const local_name = hir_mod.identifierOf(self.hir, object).name;
+        const spec = self.namespaceImportSpecifierForLocal(local_name, object) orelse return false;
+        if (self.valueNameShadowsImport(local_name, object)) return false;
+        // Only an export that exists is a readonly property; a missing one
+        // is TS2339 and an unresolved module is `any`.
+        if (self.external_resolver) |resolver| {
+            if (resolver.moduleExport(spec, self.importer_path, self.string_interner.get(member_name)) != null) return true;
+        }
+        const object_t = blk: {
+            const declared = self.hir.typeOf(object);
+            if (declared < self.interner.pool.typeCount() and self.interner.pool.flagsOf(declared).is_object_type) break :blk declared;
+            break :blk (try self.moduleNamespaceTypeForLocalImport(local_name, object)) orelse return false;
+        };
+        if (object_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(object_t).is_object_type) return false;
+        return self.interner.objectMemberInfo(object_t, member_name) != null;
     }
 
     fn importedRequireMemberIsReadonly(
@@ -54072,6 +54166,30 @@ pub const Checker = struct {
         const is_symbol = self.isWellKnownSymbolComputedKey(e.index);
         if (index_kind != .literal_string and index_kind != .literal_number and !is_symbol) return false;
         const name = (try self.classMemberNameFromPropertyKey(e.index, true)) orelse return false;
+        const module_member_readonly = !is_symbol and
+            (try self.namespaceImportMemberIsReadonly(e.object, name) or
+                try self.importedRequireMemberIsReadonly(e.object, name));
+        if (!module_member_readonly and !try self.elementAccessTargetIsReadonly(target, e, name)) return false;
+        const prop_str = self.string_interner.get(name);
+        const display_name = if (is_symbol)
+            try std.fmt.allocPrint(self.diag_arena.allocator(), "[{s}]", .{prop_str})
+        else
+            prop_str;
+        const msg = try std.fmt.allocPrint(
+            self.diag_arena.allocator(),
+            "Cannot assign to '{s}' because it is a read-only property.",
+            .{display_name},
+        );
+        try self.diagnostics.append(self.gpa, .{
+            .node = target,
+            .pos = self.hir.spanOf(e.index).start,
+            .code = TsCodes.readonly_property,
+            .message = msg,
+        });
+        return true;
+    }
+
+    fn elementAccessTargetIsReadonly(self: *Checker, target: NodeId, e: hir_mod.ElementPayload, name: hir_mod.StringId) CheckError!bool {
         var obj_t = self.hir.typeOf(e.object);
         if (obj_t == types.Primitive.none) return false;
         if (obj_t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(obj_t).is_type_parameter) {
@@ -54092,26 +54210,7 @@ pub const Checker = struct {
         } else {
             return false;
         }
-        if (self.nodeIsThisReference(e.object) and self.enclosingConstructorDeclaresReadonlyMember(target, name)) {
-            return false;
-        }
-        const prop_str = self.string_interner.get(name);
-        const display_name = if (is_symbol)
-            try std.fmt.allocPrint(self.diag_arena.allocator(), "[{s}]", .{prop_str})
-        else
-            prop_str;
-        const msg = try std.fmt.allocPrint(
-            self.diag_arena.allocator(),
-            "Cannot assign to '{s}' because it is a read-only property.",
-            .{display_name},
-        );
-        try self.diagnostics.append(self.gpa, .{
-            .node = target,
-            .pos = self.hir.spanOf(e.index).start,
-            .code = TsCodes.readonly_property,
-            .message = msg,
-        });
-        return true;
+        return !(self.nodeIsThisReference(e.object) and self.enclosingConstructorDeclaresReadonlyMember(target, name));
     }
 
     /// Helper for the union/intersection-aware leg of
@@ -63640,6 +63739,16 @@ pub const Checker = struct {
     fn declarationFileSpecifierResolvesToSourceImplementation(self: *Checker, node: NodeId, spec: []const u8) CheckError!bool {
         const impl_spec = try self.declarationFileSourceImplementationSpecifier(spec) orelse return false;
         defer self.gpa.free(impl_spec);
+        if (try self.declarationImplementationSpecifierResolves(node, impl_spec)) return true;
+        // tsgo strips `.d.ts` and tries `.ts`, then `.tsx`, before the
+        // declaration file itself.
+        if (!std.mem.endsWith(u8, spec, ".d.ts")) return false;
+        const tsx_spec = try std.fmt.allocPrint(self.gpa, "{s}x", .{impl_spec});
+        defer self.gpa.free(tsx_spec);
+        return try self.declarationImplementationSpecifierResolves(node, tsx_spec);
+    }
+
+    fn declarationImplementationSpecifierResolves(self: *Checker, node: NodeId, impl_spec: []const u8) CheckError!bool {
         if (self.sourceHasVirtualFilenameSections()) {
             const from = self.virtualSectionFilenameForNode(node) orelse return false;
             const resolved = try self.resolveVirtualRelativePath(from, impl_spec);
@@ -71166,6 +71275,17 @@ pub const Checker = struct {
                 }
             }
         }
+        // A module in another program file: `export = Point` names a type
+        // when its target has a type-space symbol there.
+        if (self.external_resolver) |resolver| {
+            const containing = if (self.importer_path.len > 0)
+                self.importer_path
+            else
+                self.virtualSectionFilenameForNode(anchor) orelse "/__root__.ts";
+            if (resolver.moduleExport(spec, containing, "")) |info| {
+                if (info.exported_type) return true;
+            }
+        }
         return false;
     }
 
@@ -75804,7 +75924,14 @@ pub const Checker = struct {
             if (child_iface_name) |child_name| {
                 if (self.interfaceExtendsDependsOnAliasReferencingChild(ext_node, child_name)) continue;
             }
-            const parent_t = self.lowererLowerWithTypeParams(ext_node) catch continue;
+            const lowered_parent = self.lowererLowerWithTypeParams(ext_node) catch continue;
+            // A forward check can lower a not-yet-checked generic base to a
+            // deferred instantiation. Expand it so its members are inherited.
+            const parent_t = if (lowered_parent < self.interner.pool.typeCount() and
+                self.interner.pool.flagsOf(lowered_parent).is_instantiation)
+                try self.resolveGenericType(lowered_parent)
+            else
+                lowered_parent;
             if (ext_idx < extends_type_cache.len) extends_type_cache[ext_idx] = parent_t;
             const member_parent = if (self.compactReadonlyArrayElement(parent_t)) |element|
                 try self.readonlyArrayStructuralType(element)
@@ -78609,13 +78736,24 @@ pub const Checker = struct {
 
     fn genericAliasHasContainerBody(self: *Checker, body: NodeId) bool {
         if (body == hir_mod.none_node_id) return false;
-        const kind = self.hir.kindOf(body);
-        if (kind == .object_type or kind == .tuple_type or kind == .array_type or kind == .fn_type) return true;
-        if (kind == .union_type) for (hir_mod.unionTypeMembers(self.hir, body)) |member| {
-            const member_kind = self.hir.kindOf(member);
-            if (member_kind == .object_type or member_kind == .tuple_type or member_kind == .array_type or member_kind == .fn_type) return true;
+        if (self.typeNodeIsContainer(body)) return true;
+        if (self.hir.kindOf(body) == .union_type) for (hir_mod.unionTypeMembers(self.hir, body)) |member| {
+            if (self.typeNodeIsContainer(member)) return true;
         };
         return false;
+    }
+
+    /// Object, tuple, array and function type syntax. `Array<X>` and
+    /// `ReadonlyArray<X>` are array syntax spelled as a reference.
+    fn typeNodeIsContainer(self: *Checker, node: NodeId) bool {
+        const kind = self.hir.kindOf(node);
+        if (kind == .object_type or kind == .tuple_type or kind == .array_type or kind == .fn_type) return true;
+        if (kind != .type_ref) return false;
+        const reference = hir_mod.typeRefOf(self.hir, node);
+        if (reference.qualifier_len != 0 or reference.args_len != 1) return false;
+        const name = self.string_interner.get(reference.name);
+        if (!std.mem.eql(u8, name, "Array") and !std.mem.eql(u8, name, "ReadonlyArray")) return false;
+        return self.findVisibleNamedTypeDecl(node, reference.name) == null;
     }
 
     /// Whether an alias's result is a type TypeScript shares instead of
@@ -80616,13 +80754,59 @@ pub const Checker = struct {
         if (self.resolving_value_types.contains(name)) return types.Primitive.any;
         try self.resolving_value_types.put(self.gpa, name, {});
         defer _ = self.resolving_value_types.remove(name);
-        return try self.lowererLowerWithTypeParams(type_annotation);
+        return try self.lowerValueAnnotationAtDeclaration(type_annotation);
     }
 
     fn lowerActiveValueTypeAnnotation(self: *Checker, name: hir_mod.StringId, type_annotation: NodeId) CheckError!?TypeId {
         if (type_annotation == hir_mod.none_node_id) return null;
         if (self.varDeclTypeAnnotationContainsTypeofSelf(type_annotation, name)) return null;
         if (try self.uniqueSymbolVariableAnnotationType(type_annotation)) |unique_t| return unique_t;
+        return try self.lowerValueAnnotationAtDeclaration(type_annotation);
+    }
+
+    fn narrowScopesBindForeignTypeParameter(self: *Checker, annotation: NodeId) bool {
+        for (self.narrow_scopes.items) |scope| {
+            var it = scope.valueIterator();
+            while (it.next()) |value| {
+                const t = value.*;
+                if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_type_parameter) continue;
+                const decl = self.type_parameter_decl_nodes.get(t) orelse continue;
+                const owner = self.hir.parentOf(decl);
+                if (owner == hir_mod.none_node_id or !self.nodeIsAncestorOf(owner, annotation)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// A value's annotation resolves names where it is declared, not where
+    /// the value is read. A use inside a generic function body must not let
+    /// that function's type parameters (`<T>(x: T) => ...`) capture a
+    /// top-level `declare var t: T`. Annotations outside any function or
+    /// class are lowered with the narrow scopes cleared, as top-level
+    /// function signatures already are (#765).
+    fn lowerValueAnnotationAtDeclaration(self: *Checker, type_annotation: NodeId) CheckError!TypeId {
+        if (self.narrow_scopes.items.len <= 1 or self.fnDeclHasEnclosingFunctionOrClass(type_annotation) or
+            !self.narrowScopesBindForeignTypeParameter(type_annotation))
+            return try self.lowererLowerWithTypeParams(type_annotation);
+        const saved_narrow = self.narrow_scopes;
+        const saved_member_narrow = self.member_narrow_scopes;
+        const saved_special = self.perf_caches.narrow_scope_has_special;
+        const saved_floor = self.narrow_lookup_floor;
+        self.narrow_scopes = .empty;
+        self.member_narrow_scopes = .empty;
+        self.perf_caches.narrow_scope_has_special = .empty;
+        self.narrow_lookup_floor = 0;
+        defer {
+            for (self.narrow_scopes.items) |*scope| scope.deinit(self.gpa);
+            self.narrow_scopes.deinit(self.gpa);
+            for (self.member_narrow_scopes.items) |*scope| scope.deinit(self.gpa);
+            self.member_narrow_scopes.deinit(self.gpa);
+            self.perf_caches.narrow_scope_has_special.deinit(self.gpa);
+            self.narrow_scopes = saved_narrow;
+            self.member_narrow_scopes = saved_member_narrow;
+            self.perf_caches.narrow_scope_has_special = saved_special;
+            self.narrow_lookup_floor = saved_floor;
+        }
         return try self.lowererLowerWithTypeParams(type_annotation);
     }
 
@@ -83965,11 +84149,16 @@ pub const Checker = struct {
         const target_t = self.interner.internIndexedAccess(obj_t, idx_t) catch return error.OutOfMemory;
         if (try self.checkerAssignableTo(source_t, target_t)) return false;
         // A fixed object's generic key is checked against the values of
-        // every possible key. TypeScript widens a fresh return literal in
-        // that relation, while a generic object's indexed value retains the
-        // literal: a subtype of its constraint may narrow the property.
+        // every possible key. TypeScript's reportRelationError widens a fresh
+        // return literal unless that constraint could hold a singleton
+        // (`Type[keyof Type]` = `123 | "some string"` keeps `'123'`), while a
+        // generic object's indexed value retains the literal: a subtype of
+        // its constraint may narrow the property.
         const generic_object = self.typeIsGenericObjectType(obj_t, 0);
-        const report_source = if (generic_object) source_t else self.widenLiteralType(source_t);
+        const report_source = if (generic_object or self.typeCouldHaveTopLevelSingletonTypes(target_t, 0))
+            source_t
+        else
+            self.widenLiteralType(source_t);
         const source_name = (try self.literalExpressionAssignmentName(value_node, report_source)) orelse
             (try self.allocAssignmentDiagnosticTypeName(report_source)) orelse
             (try self.allocObjectTypeShape(report_source)) orelse
@@ -88492,6 +88681,11 @@ pub const Checker = struct {
                 continue;
             };
             if (self.nodeHasAncestor(type_node, decl)) return null;
+            // An enum's HIR type is its value-side type (`number`, or none
+            // before the enum is checked). Its type meaning, the nominal
+            // enum type, comes from the lowerer's enum resolution, which
+            // already walks enclosing namespaces.
+            if (self.hir.kindOf(decl) == .enum_decl) return null;
             if (try self.crossFileProgramDeclarationReference(type_node, decl)) |merged| return merged;
             // Local generic declarations use the normal arity, constraint,
             // default and substitution pipeline. Their cached HIR type is a
@@ -88529,7 +88723,6 @@ pub const Checker = struct {
                     }
                     break :blk null;
                 },
-                .enum_decl => self.hir.typeOf(decl),
                 else => null,
             };
         }
@@ -91379,19 +91572,70 @@ pub const Checker = struct {
         return false;
     }
 
-    const ContextualParameterWalkFrame = struct { type_id: TypeId, bound_len: usize };
+    /// One escaping-parameter query. The walk is a reachability search over
+    /// (type, binder environment) pairs: a type parameter is reachable and
+    /// free unless an enclosing signature on the path binds it. Interned type
+    /// graphs share most of their structure (every `lib.dom` interface reaches
+    /// the same members through many paths), so each pair is expanded at most
+    /// once. Environments are exact: environment 0 is the caller's initial
+    /// bound prefix and every appended parameter names a child environment.
+    const ContextualParameterWalk = struct {
+        bound: [64]TypeId = undefined,
+        /// Active path, consulted only once pruning is disabled. Along one
+        /// path the bound prefix is append-only, so equal lengths identify
+        /// the same binder environment.
+        active: [64]ActiveFrame = undefined,
+        env_children: std.AutoHashMapUnmanaged(EnvEdge, u32) = .empty,
+        env_count: u32 = 1,
+        visited: std.AutoHashMapUnmanaged(VisitKey, void) = .empty,
+        /// Allocation failure only disables pruning; the walk stays exact.
+        memo_enabled: bool = true,
+
+        const EnvEdge = struct { parent: u32, parameter: TypeId };
+        const VisitKey = struct { type_id: TypeId, env: u32 };
+        const ActiveFrame = struct { type_id: TypeId, bound_len: usize };
+
+        fn deinit(walk: *ContextualParameterWalk, gpa: std.mem.Allocator) void {
+            walk.env_children.deinit(gpa);
+            walk.visited.deinit(gpa);
+        }
+
+        /// Returns true the first time `(t, env)` is seen.
+        fn enter(walk: *ContextualParameterWalk, gpa: std.mem.Allocator, t: TypeId, env: u32) bool {
+            if (!walk.memo_enabled) return true;
+            const entry = walk.visited.getOrPut(gpa, .{ .type_id = t, .env = env }) catch {
+                walk.memo_enabled = false;
+                return true;
+            };
+            return !entry.found_existing;
+        }
+
+        fn childEnv(walk: *ContextualParameterWalk, gpa: std.mem.Allocator, parent: u32, parameter: TypeId) u32 {
+            if (!walk.memo_enabled) return parent;
+            const entry = walk.env_children.getOrPut(gpa, .{ .parent = parent, .parameter = parameter }) catch {
+                walk.memo_enabled = false;
+                return parent;
+            };
+            if (!entry.found_existing) {
+                entry.value_ptr.* = walk.env_count;
+                walk.env_count += 1;
+            }
+            return entry.value_ptr.*;
+        }
+    };
 
     fn containsEscapingContextualTypeParameter(self: *Checker, t: TypeId) bool {
-        var bound: [64]TypeId = undefined;
-        var active: [64]ContextualParameterWalkFrame = undefined;
-        return self.containsEscapingContextualTypeParameterInner(t, &bound, 0, &active, 0);
+        var walk: ContextualParameterWalk = .{};
+        defer walk.deinit(self.gpa);
+        return self.containsEscapingContextualTypeParameterInner(t, &walk, 0, 0, 0);
     }
 
     /// Enclosing declaration parameters already have a known identity at an
     /// explicitly instantiated callback site. They remain valid contextual
     /// types even though they are free relative to the callback signature.
     fn containsEscapingContextualTypeParameterAtNode(self: *Checker, t: TypeId, node: NodeId) bool {
-        var bound: [64]TypeId = undefined;
+        var walk: ContextualParameterWalk = .{};
+        defer walk.deinit(self.gpa);
         var bound_len: usize = 0;
         var owner = self.hir.parentOf(node);
         while (owner != hir_mod.none_node_id) : (owner = self.hir.parentOf(owner)) {
@@ -91400,111 +91644,116 @@ pub const Checker = struct {
                 if (parameter == types.Primitive.none) continue;
                 const resolved = self.resolvedTypeParameterPlaceholder(parameter);
                 for ([_]TypeId{ parameter, resolved }) |identity| {
-                    if (std.mem.indexOfScalar(TypeId, bound[0..bound_len], identity) != null) continue;
-                    if (bound_len == bound.len) return true;
-                    bound[bound_len] = identity;
+                    if (std.mem.indexOfScalar(TypeId, walk.bound[0..bound_len], identity) != null) continue;
+                    if (bound_len == walk.bound.len) return true;
+                    walk.bound[bound_len] = identity;
                     bound_len += 1;
                 }
             }
         }
-        var active: [64]ContextualParameterWalkFrame = undefined;
-        return self.containsEscapingContextualTypeParameterInner(t, &bound, bound_len, &active, 0);
+        return self.containsEscapingContextualTypeParameterInner(t, &walk, bound_len, 0, 0);
     }
 
     fn containsEscapingContextualTypeParameterInner(
         self: *Checker,
         t: TypeId,
-        bound: *[64]TypeId,
+        walk: *ContextualParameterWalk,
         bound_len: usize,
-        active: *[64]ContextualParameterWalkFrame,
+        env: u32,
         depth: u8,
     ) bool {
         if (t >= self.interner.pool.typeCount()) return false;
-        // Along the active path the bound prefix is append-only. Equal
-        // lengths therefore identify the same binder environment exactly.
-        for (active[0..depth]) |frame| {
-            if (frame.type_id == t and frame.bound_len == bound_len) return false;
+        // A pair already expanded in this query either reached an escaping
+        // parameter (which ended the whole search) or did not; revisiting it
+        // through another path cannot change the answer.
+        if (!walk.enter(self.gpa, t, env)) return false;
+        if (!walk.memo_enabled) {
+            for (walk.active[0..depth]) |frame| {
+                if (frame.type_id == t and frame.bound_len == bound_len) return false;
+            }
         }
-        if (depth == active.len) return true;
-        active[depth] = .{ .type_id = t, .bound_len = bound_len };
+        if (depth == walk.active.len) return true;
+        walk.active[depth] = .{ .type_id = t, .bound_len = bound_len };
         const flags = self.interner.pool.flagsOf(t);
         if (self.interner.isDirectTypeParameter(t)) {
             // `this` is supplied by its declaration/receiver, rather than
             // inferred as a free generic parameter of this callback.
             if (self.isThisTypeParameter(t)) return false;
-            for (bound[0..bound_len]) |owned| {
+            for (walk.bound[0..bound_len]) |owned| {
                 if (owned == t) return false;
             }
             return true;
         }
         if (flags.is_union) {
             for (self.interner.unionMembers(t)) |member| {
-                if (self.containsEscapingContextualTypeParameterInner(member, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(member, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_intersection) {
             for (self.interner.intersectionMembers(t)) |member| {
-                if (self.containsEscapingContextualTypeParameterInner(member, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(member, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_instantiation) {
             const instance = self.interner.pool.instantiation_payloads.items[self.interner.pool.payloadOf(t)];
             for (self.interner.pool.type_arg_pool.items[instance.args_start..][0..instance.args_len]) |argument| {
-                if (self.containsEscapingContextualTypeParameterInner(argument, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(argument, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_tuple) {
             const tuple = self.interner.pool.tuple_payloads.items[self.interner.pool.payloadOf(t)];
             for (self.interner.pool.tuple_element_pool.items[tuple.elements_start..][0..tuple.elements_len]) |element| {
-                if (self.containsEscapingContextualTypeParameterInner(element.type, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(element.type, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_signature) {
             var next_bound_len = bound_len;
+            var next_env = env;
             if (self.generic_signature_params.get(t)) |owned_params| {
                 for (owned_params) |owned| {
-                    if (std.mem.indexOfScalar(TypeId, bound[0..next_bound_len], owned) != null) continue;
-                    if (next_bound_len == bound.len) return true;
-                    bound[next_bound_len] = owned;
+                    if (std.mem.indexOfScalar(TypeId, walk.bound[0..next_bound_len], owned) != null) continue;
+                    if (next_bound_len == walk.bound.len) return true;
+                    walk.bound[next_bound_len] = owned;
                     next_bound_len += 1;
+                    next_env = walk.childEnv(self.gpa, next_env, owned);
                 }
             }
             for (self.interner.signatureParams(t)) |param| {
-                if (self.containsEscapingContextualTypeParameterInner(param, bound, next_bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(param, walk, next_bound_len, next_env, depth + 1)) return true;
             }
             if (self.interner.signatureReturn(t)) |ret| {
-                if (self.containsEscapingContextualTypeParameterInner(ret, bound, next_bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(ret, walk, next_bound_len, next_env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_object_type) {
             if (self.alias_type_args.get(t) orelse self.substituted_interface_display_args.get(t)) |arguments| {
                 for (arguments) |argument| {
-                    if (self.containsEscapingContextualTypeParameterInner(argument, bound, bound_len, active, depth + 1)) return true;
+                    if (self.containsEscapingContextualTypeParameterInner(argument, walk, bound_len, env, depth + 1)) return true;
                 }
             }
             for (self.interner.objectMembers(t)) |member| {
-                if (self.containsEscapingContextualTypeParameterInner(member.type, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(member.type, walk, bound_len, env, depth + 1)) return true;
             }
             const string_index = self.interner.objectStringIndex(t);
             if (string_index != types.Primitive.none and
-                self.containsEscapingContextualTypeParameterInner(string_index, bound, bound_len, active, depth + 1)) return true;
+                self.containsEscapingContextualTypeParameterInner(string_index, walk, bound_len, env, depth + 1)) return true;
             const number_index = self.interner.objectNumberIndex(t);
             return number_index != types.Primitive.none and
-                self.containsEscapingContextualTypeParameterInner(number_index, bound, bound_len, active, depth + 1);
+                self.containsEscapingContextualTypeParameterInner(number_index, walk, bound_len, env, depth + 1);
         }
         if (flags.is_keyof) {
             const payload_idx = self.interner.pool.payloadOf(t);
             if (payload_idx >= self.interner.pool.keyof_payloads.items.len) return false;
             return self.containsEscapingContextualTypeParameterInner(
                 self.interner.pool.keyof_payloads.items[payload_idx].operand,
-                bound,
+                walk,
                 bound_len,
-                active,
+                env,
                 depth + 1,
             );
         }
@@ -91512,28 +91761,28 @@ pub const Checker = struct {
             const payload_idx = self.interner.pool.payloadOf(t);
             if (payload_idx >= self.interner.pool.indexed_access_payloads.items.len) return false;
             const indexed = self.interner.pool.indexed_access_payloads.items[payload_idx];
-            return self.containsEscapingContextualTypeParameterInner(indexed.object, bound, bound_len, active, depth + 1) or
-                self.containsEscapingContextualTypeParameterInner(indexed.index, bound, bound_len, active, depth + 1);
+            return self.containsEscapingContextualTypeParameterInner(indexed.object, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(indexed.index, walk, bound_len, env, depth + 1);
         }
         if (flags.is_conditional) {
             const conditional = self.interner.conditionalPayload(t);
-            return self.containsEscapingContextualTypeParameterInner(conditional.check_type, bound, bound_len, active, depth + 1) or
-                self.containsEscapingContextualTypeParameterInner(conditional.extends_type, bound, bound_len, active, depth + 1) or
-                self.containsEscapingContextualTypeParameterInner(conditional.true_branch, bound, bound_len, active, depth + 1) or
-                self.containsEscapingContextualTypeParameterInner(conditional.false_branch, bound, bound_len, active, depth + 1);
+            return self.containsEscapingContextualTypeParameterInner(conditional.check_type, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(conditional.extends_type, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(conditional.true_branch, walk, bound_len, env, depth + 1) or
+                self.containsEscapingContextualTypeParameterInner(conditional.false_branch, walk, bound_len, env, depth + 1);
         }
         if (flags.is_template_literal) {
             for (self.interner.templateLiteralTypes(t)) |part| {
-                if (self.containsEscapingContextualTypeParameterInner(part, bound, bound_len, active, depth + 1)) return true;
+                if (self.containsEscapingContextualTypeParameterInner(part, walk, bound_len, env, depth + 1)) return true;
             }
             return false;
         }
         if (flags.is_string_mapping) {
             return self.containsEscapingContextualTypeParameterInner(
                 self.interner.stringMappingPayload(t).inner,
-                bound,
+                walk,
                 bound_len,
-                active,
+                env,
                 depth + 1,
             );
         }
@@ -112182,8 +112431,10 @@ pub const Checker = struct {
         // A complete Program compares actual declarations in its shared late
         // pass. The standalone checker retains its selected-library fallback.
         if (self.resolved_library_selection != null) return false;
+        // isGlobalSymbolConstructorVarDecl requires es2015.symbol in the
+        // effective selection, including libraries that reach it through
+        // `/// <reference lib>` (es2015.iterable, es2015.symbol.wellknown).
         if (!self.isGlobalSymbolConstructorVarDecl(node)) return false;
-        if (!self.effectiveLibraryProvidesConstructor("es2015.symbol")) return false;
         const v = hir_mod.varDeclOf(self.hir, node);
         if (v.type_annotation == hir_mod.none_node_id) return false;
         if (self.hir.kindOf(v.type_annotation) == .type_ref) {
@@ -118291,6 +118542,12 @@ pub const Checker = struct {
         if (current_flags.is_union) {
             var kept: std.ArrayListUnmanaged(TypeId) = .empty;
             defer kept.deinit(self.gpa);
+            // tsc narrows `instanceof` by derivation first. Anonymous object
+            // members that only match the class structurally are dropped
+            // when another member is related through the class hierarchy.
+            var derived_count: usize = 0;
+            var structural_only: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer structural_only.deinit(self.gpa);
             for (self.interner.unionMembers(current)) |member| {
                 if (target_class) |target_name| {
                     const member_class = self.classNameForInstanceType(member) orelse
@@ -118298,10 +118555,23 @@ pub const Checker = struct {
                     if (member_class) |member_name| {
                         if (member_name == target_name or self.classExtendsClass(member_name, target_name)) {
                             try self.appendUniqueTypeId(&kept, member);
+                            derived_count += 1;
                         } else if (self.classExtendsClass(target_name, member_name)) {
                             try self.appendUniqueTypeId(&kept, target);
+                            derived_count += 1;
                         }
                         continue;
+                    }
+                    if (member < self.interner.pool.typeCount() and
+                        self.interner.pool.flagsOf(member).is_object_type and
+                        !self.interner.pool.flagsOf(member).is_type_parameter and
+                        !self.interner.isSignature(member) and
+                        member != target and
+                        !self.instanceofGenericDisplayFamilyMatches(member, target) and
+                        !self.instanceofGenericObjectTargetMatches(member, target) and
+                        (self.engine.isAssignableTo(member, target) catch false))
+                    {
+                        try structural_only.append(self.gpa, member);
                     }
                 }
                 // Primitive constituents cannot be instances of a class,
@@ -118319,6 +118589,14 @@ pub const Checker = struct {
                 }
                 if (self.directInstanceofTargetExtendsMember(member, target_class)) {
                     try kept.append(self.gpa, target);
+                }
+            }
+            if (derived_count > 0 and structural_only.items.len > 0) {
+                var index: usize = 0;
+                while (index < kept.items.len) {
+                    if (std.mem.indexOfScalar(TypeId, structural_only.items, kept.items[index]) != null) {
+                        _ = kept.orderedRemove(index);
+                    } else index += 1;
                 }
             }
             if (kept.items.len == 0) return target;
@@ -120190,7 +120468,18 @@ pub const Checker = struct {
         {
             return;
         }
-        const type_param = self.firstFreeTypeParameter(signature) orelse return;
+        // The method's own `U` is the result (`reduce`) or the result's
+        // element (`map`/`flatMap` return `U[]`). The first free type
+        // parameter in the signature is the receiver's element when that
+        // element is itself generic (`<T>(a: T[]) => a.map(...)`).
+        const result = self.interner.signatureReturn(signature) orelse return;
+        const type_param = if (self.interner.isDirectTypeParameter(result))
+            result
+        else if (self.objectTypeIsArrayLikeContainer(result))
+            self.interner.objectNumberIndex(result)
+        else
+            (self.firstFreeTypeParameter(signature) orelse return);
+        if (!self.interner.isDirectTypeParameter(type_param)) return;
         const type_param_name = self.typeParameterName(type_param) orelse return;
         if (!std.mem.eql(u8, self.string_interner.get(type_param_name), "U")) return;
         const owned = try self.gpa.alloc(TypeId, 1);
@@ -120610,7 +120899,11 @@ pub const Checker = struct {
         if (!self.diagnosticExists(node, TsCodes.namespace_no_exported_member)) {
             var namespace: std.ArrayListUnmanaged(u8) = .empty;
             defer namespace.deinit(self.gpa);
-            try namespace.appendSlice(self.gpa, spec);
+            if (self.programImportTypeModuleSymbolName(spec)) |module_name| {
+                try namespace.append(self.gpa, '"');
+                try namespace.appendSlice(self.gpa, module_name);
+                try namespace.append(self.gpa, '"');
+            } else try namespace.appendSlice(self.gpa, spec);
             for (qualifiers) |qualifier| {
                 try namespace.append(self.gpa, '.');
                 try namespace.appendSlice(self.gpa, self.string_interner.get(hir_mod.identifierOf(self.hir, qualifier).name));
@@ -120620,6 +120913,22 @@ pub const Checker = struct {
         }
         for (hir_mod.typeRefArgs(self.hir, node)) |argument| _ = try self.lowererLowerWithTypeParams(argument);
         return self.diagnosedAnyRecovery(node, TsCodes.namespace_no_exported_member);
+    }
+
+    /// tsc names a source-file module symbol by its root-relative file name
+    /// without extension (`"foo2"` for `import("./foo2")`). Only a module in
+    /// the importer's own directory is rendered here; other layouts keep the
+    /// written specifier.
+    fn programImportTypeModuleSymbolName(self: *Checker, spec: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, spec, "./")) return null;
+        if (self.importer_path.len == 0) return null;
+        const resolver = self.external_resolver orelse return null;
+        const resolved = resolver.resolve(spec, self.importer_path) orelse return null;
+        const importer_dir = std.fs.path.dirname(self.importer_path) orelse return null;
+        const resolved_dir = std.fs.path.dirname(resolved.path) orelse return null;
+        if (!std.mem.eql(u8, importer_dir, resolved_dir)) return null;
+        const stem = std.fs.path.basename(stripProgramModuleExtension(resolved.path));
+        return if (stem.len == 0) null else stem;
     }
 
     fn programImportTypeMember(self: *Checker, node: NodeId, spec: []const u8) CheckError!?TypeId {
@@ -122833,6 +123142,25 @@ pub const Checker = struct {
     /// excluded from that lookup (`AccessFlags.NoIndexSignatures`) so a
     /// dictionary constraint cannot make writes to an arbitrarily narrower
     /// instantiation sound. Number index signatures remain valid.
+    fn enumMemberUnionForEngine(context: *anyopaque, t: TypeId) anyerror!?TypeId {
+        const self: *Checker = @ptrCast(@alignCast(context));
+        const enum_name = self.enumNameFromNominal(t) orelse return null;
+        var members: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer members.deinit(self.gpa);
+        var numeric = self.enum_member_values.iterator();
+        while (numeric.next()) |entry| {
+            if (entry.key_ptr.obj_name != enum_name) continue;
+            try members.append(self.gpa, try self.interner.internEnumNumberLiteral(entry.value_ptr.*, enum_name, entry.key_ptr.prop_name));
+        }
+        var strings = self.enum_member_string_values.iterator();
+        while (strings.next()) |entry| {
+            if (entry.key_ptr.obj_name != enum_name) continue;
+            try members.append(self.gpa, try self.interner.internEnumStringLiteral(entry.value_ptr.*, enum_name, entry.key_ptr.prop_name));
+        }
+        if (members.items.len < 2) return null;
+        return try self.interner.internUnion(members.items);
+    }
+
     fn indexedAccessWriteConstraintForEngine(context: *anyopaque, t: TypeId) anyerror!?TypeId {
         const self: *Checker = @ptrCast(@alignCast(context));
         const indexed = self.indexedAccessPayloadOrNull(t) orelse return null;
@@ -127915,6 +128243,13 @@ pub const Checker = struct {
                     try self.ensureForwardOverloadSet(c.callee, callee_name);
                     if (self.overloads.get(callee_name)) |overload_list| {
                         if (overload_list.items.len > 1) {
+                            // The overload table is keyed by name, so a
+                            // shadowing local (`const assert = ...`) can land
+                            // here. Every return below skips the shared
+                            // assertion-target check, so run it first; for an
+                            // identifier it only reports an unannotated
+                            // variable or parameter binding.
+                            try self.checkAssertionCallTarget(node, c.callee, callee_t, callee_t);
                             if (deferred_arg_mask != 0) {
                                 for (args, 0..) |arg, ai| {
                                     if (ai < 64 and (deferred_arg_mask & (@as(u64, 1) << @intCast(ai))) != 0) {
@@ -132928,6 +133263,11 @@ pub const Checker = struct {
     fn jsxClassicScopeName(self: *Checker, anchor: NodeId) []const u8 {
         if (self.sourceJsxFactoryPragmaValueAt(anchor)) |name| {
             if (self.jsxFactoryRootName(name)) |root| return root;
+        }
+        // tsgo `getJsxNamespace`: a configured `jsxFactory` wins over
+        // `reactNamespace`.
+        if (self.jsx_factory_compiler_option_present) {
+            if (self.jsxFactoryRootName(self.jsx_factory_name)) |root| return root;
         }
         if (self.sourceDirectiveValue("reactNamespace")) |name| return name;
         if (self.jsx_namespace_name) |name| return name;
@@ -138638,6 +138978,12 @@ pub const Checker = struct {
         if (self.jsxFactoryRootName(factory)) |root| {
             if (std.mem.eql(u8, root, name_text)) return true;
         }
+        // tsgo `markJsxAliasReferenced` resolves the JSX namespace for every
+        // element and marks it referenced, under `preserve` as well as
+        // `react`. Only the automatic runtimes, which import their factory
+        // implicitly, skip it.
+        if (!self.jsxUsesImplicitFactoryImport() and
+            std.mem.eql(u8, self.jsxClassicScopeName(anchor), name_text)) return true;
         if (std.mem.indexOf(u8, self.sourceSectionForNode(anchor), "<>") == null) return false;
         const fragment_factory = self.sourceJsxFragPragmaValueAt(anchor) orelse
             if (self.jsx_fragment_factory_scope_required) self.jsx_fragment_factory_name else "";
@@ -138646,6 +138992,16 @@ pub const Checker = struct {
             return std.mem.eql(u8, root, name_text);
         }
         return false;
+    }
+
+    /// tsgo `getJsxNamespaceContainerForImplicitImport`: the automatic
+    /// runtimes (`react-jsx`, `react-jsxdev`) import their factory, so no
+    /// local JSX namespace is referenced.
+    fn jsxUsesImplicitFactoryImport(self: *Checker) bool {
+        if (self.sourceDirectiveValue("jsx")) |mode| {
+            return std.ascii.eqlIgnoreCase(mode, "react-jsx") or std.ascii.eqlIgnoreCase(mode, "react-jsxdev");
+        }
+        return self.jsx_option_present and !self.jsx_classic_runtime and !self.jsx_preserve_option;
     }
 
     fn sourceJsxFactoryPragmaValueAt(self: *Checker, anchor: NodeId) ?[]const u8 {
@@ -138813,6 +139169,22 @@ pub const Checker = struct {
         // `namespace M` declaration as the classic JSX factory.
         if (self.visibleValueOnlyDeclarationExistsAt(anchor, name) or self.declareGlobalBlockHasValue(name)) {
             return types.Primitive.any;
+        }
+        // An enclosing function's parameter is in scope too, e.g.
+        // `render(createElement) { return <div />; }` under
+        // `jsxFactory: createElement`.
+        var enclosing = self.hir.parentOf(anchor);
+        while (enclosing != hir_mod.none_node_id) : (enclosing = self.hir.parentOf(enclosing)) {
+            switch (self.hir.kindOf(enclosing)) {
+                .fn_decl, .fn_expr, .arrow_fn => {},
+                else => continue,
+            }
+            for (hir_mod.fnParams(self.hir, enclosing)) |parameter| {
+                if (self.hir.kindOf(parameter) != .parameter) continue;
+                const parameter_name = hir_mod.parameterOf(self.hir, parameter).name;
+                if (parameter_name == hir_mod.none_node_id or self.hir.kindOf(parameter_name) != .identifier) continue;
+                if (hir_mod.identifierOf(self.hir, parameter_name).name == name) return types.Primitive.any;
+            }
         }
         var lexical = self.hir.parentOf(anchor);
         while (lexical != hir_mod.none_node_id) : (lexical = self.hir.parentOf(lexical)) {
@@ -148410,7 +148782,9 @@ pub const Checker = struct {
         var iterator = names.keyIterator();
         while (iterator.next()) |name_ptr| {
             const name = name_ptr.*;
+            var declared_t: TypeId = types.Primitive.none;
             if (self.enclosingVariableDeclaration(node, name)) |decl| {
+                declared_t = self.hir.typeOf(decl);
                 const decl_kind = self.hir.kindOf(decl);
                 const variable = if (decl_kind == .var_decl or decl_kind == .let_decl) hir_mod.varDeclOf(self.hir, decl) else null;
                 if (variable) |v| {
@@ -148425,7 +148799,12 @@ pub const Checker = struct {
             }
             const value = self.lookupNarrow(name) orelse (try self.typeOfVisibleNameNoDiag(node, name)) orelse continue;
             if (value == types.Primitive.none or value == types.Primitive.unknown) continue;
+            // A variable declared as a bare primitive keeps that type through
+            // any assignment, so there is nothing to join. One declared wider
+            // (`string | undefined`) and narrowed to the primitive can still
+            // widen in the loop (#1027).
             if (self.enum_nominal_names.count() == 0 and
+                value == declared_t and
                 (value == types.Primitive.string_t or
                     value == types.Primitive.number_t or
                     value == types.Primitive.symbol_t or
@@ -162578,10 +162957,41 @@ pub const Checker = struct {
         var elements: std.ArrayListUnmanaged(TypeId) = .empty;
         defer elements.deinit(self.gpa);
         var is_tuple = true;
+        // A trailing spread of an array (or `any`) makes the inferred
+        // tuple variadic: `[a, ...xs]` infers `[A, ...X[]]`.
+        var rest_element: ?TypeId = null;
         const literal_arg = self.unwrapIsolatedDeclarationsConstAssertion(args[0]).expr;
         if (self.hir.kindOf(literal_arg) == .array_literal) {
-            for (hir_mod.arrayLiteralElements(self.hir, literal_arg)) |element| {
-                if (element == hir_mod.none_node_id or self.hir.kindOf(element) == .spread) return null;
+            const literal_elements = hir_mod.arrayLiteralElements(self.hir, literal_arg);
+            for (literal_elements, 0..) |element, element_index| {
+                if (element == hir_mod.none_node_id) return null;
+                if (self.hir.kindOf(element) == .spread) {
+                    if (rest_element != null) return null;
+                    const spread_t = self.hir.typeOf(hir_mod.spreadOf(self.hir, element).expression);
+                    if (spread_t == types.Primitive.none) return null;
+                    if (spread_t == types.Primitive.any) {
+                        if (element_index + 1 != literal_elements.len) return null;
+                        rest_element = types.Primitive.any;
+                        continue;
+                    }
+                    if (self.isActualTupleType(spread_t) and !self.tuple_trailing_rest_types.contains(spread_t)) {
+                        const len = self.fixedTupleLength(spread_t) orelse return null;
+                        for (0..@intCast(len)) |i| {
+                            const spread_element_t = self.tupleElementType(spread_t, i);
+                            if (spread_element_t == types.Primitive.none) return null;
+                            try elements.append(self.gpa, spread_element_t);
+                        }
+                        continue;
+                    }
+                    if (element_index + 1 != literal_elements.len) return null;
+                    if (spread_t < types.Primitive.first_dynamic or spread_t >= self.interner.pool.typeCount()) return null;
+                    const spread_flags = self.interner.pool.flagsOf(spread_t);
+                    if (spread_flags.is_union or spread_flags.is_intersection or spread_flags.is_type_parameter or !spread_flags.is_object_type) return null;
+                    const spread_element_t = self.interner.objectNumberIndex(spread_t);
+                    if (spread_element_t == types.Primitive.none) return null;
+                    rest_element = spread_element_t;
+                    continue;
+                }
                 const element_t = self.hir.typeOf(element);
                 if (element_t == types.Primitive.none) return null;
                 try elements.append(self.gpa, element_t);
@@ -162609,7 +163019,9 @@ pub const Checker = struct {
         for (elements.items) |*element_t| {
             element_t.* = self.evalAwaited(self.widenLiteralType(element_t.*));
         }
+        if (rest_element) |*rest| rest.* = self.evalAwaited(self.widenLiteralType(rest.*));
         if (is_race) {
+            if (rest_element) |rest| try elements.append(self.gpa, rest);
             if (elements.items.len == 0) return try self.buildStructuralPromise(types.Primitive.never);
             const payload_t = self.interner.internUnion(elements.items) catch return error.OutOfMemory;
             return try self.buildStructuralPromise(payload_t);
@@ -162617,6 +163029,10 @@ pub const Checker = struct {
         if (!is_tuple) {
             const array_t = self.interner.internArrayType(self.string_interner, elements.items[0]) catch return error.OutOfMemory;
             return try self.buildStructuralPromise(array_t);
+        }
+        if (rest_element) |rest| {
+            const tuple_t = try self.internTupleFromTypesWithTrailingRest(elements.items, elements.items.len, rest);
+            return try self.buildStructuralPromise(tuple_t);
         }
         return try self.buildStructuralPromise(try self.internTupleFromTypes(elements.items, false));
     }
@@ -165630,6 +166046,7 @@ pub const Checker = struct {
         }
         if (constraint == types.Primitive.any or constraint == types.Primitive.unknown) return;
         if (constraint == arg_t) return;
+        if (self.thisTypeArgumentOwnerReachesConstraint(arg_node, constraint_param, param_t)) return;
         if (try self.typeArgSatisfiesKeyofConstrainedOperand(arg_t, constraint)) return;
         if (try self.typeArgResolvedIndexedAccessSatisfiesConstraint(arg_t, constraint)) return;
         if (try self.typeArgNodeResolvedIndexedAccessSatisfiesConstraint(arg_node, constraint)) return;
@@ -179124,6 +179541,7 @@ pub const Checker = struct {
         if (p_flags.is_mapped and (a_flags.is_object_type or a_flags.is_intersection)) {
             if (try self.inferFromReverseMappedObjectLiteral(param_t, arg_t, subs)) return;
             if (try self.inferFromHomomorphicMappedTarget(param_t, arg_t, subs)) return;
+            if (try self.inferFromTypeParameterKeyedMappedTarget(param_t, arg_t, subs)) return;
         }
         if (p_flags.is_indexed_access) {
             if (try self.inferFromIndexedAccessTarget(param_t, arg_t, subs)) return;
@@ -179199,6 +179617,10 @@ pub const Checker = struct {
                 // `(...args: T) => R`), where a tuple binding must not be
                 // clobbered by a structurally-wider array candidate from a
                 // sibling argument. Keep first-wins for those.
+                if (try self.mergeNullableInferenceCandidates(existing, inferred)) |merged| {
+                    try subs.put(self.gpa, param_t, merged);
+                    return;
+                }
                 const existing_is_arraylike = existing < pool.typeCount() and
                     (pool.flagsOf(existing).is_tuple or self.interner.objectNumberIndex(existing) != types.Primitive.none);
                 const inferred_is_arraylike = inferred < pool.typeCount() and
@@ -179241,6 +179663,14 @@ pub const Checker = struct {
                 const arg_element_t = try self.iterableElementType(arg_t);
                 try self.inferFromPair(iterable.yield_type, arg_element_t, subs);
             }
+        }
+        // An intersection source exposes each property as the intersection
+        // of its members' property types: `{ prop: string } & { prop:
+        // number }` gives `prop: never` (tsc's getPropertiesOfType).
+        if (p_flags.is_object_type and a_flags.is_intersection and
+            !p_flags.is_union and !p_flags.is_intersection and !p_flags.is_mapped and !p_flags.is_signature)
+        {
+            if (try self.inferFromIntersectionSourceMembers(param_t, arg_t, subs)) return;
         }
         // Both sides object-typed: match each named member, plus the
         // number indexer (`T[]` parameter / array argument).
@@ -179576,6 +180006,149 @@ pub const Checker = struct {
             (self.limitedReverseMappedSourceTypeParameter(param_t) orelse
                 (self.builtinMappedSourceType(param_t) orelse return false));
         try self.inferFromPair(source_tp, arg_t, subs);
+        return true;
+    }
+
+    const InferenceNullishSplit = struct { core: TypeId, has_null: bool, has_undefined: bool };
+
+    fn splitInferenceNullish(self: *Checker, t: TypeId) CheckError!InferenceNullishSplit {
+        if (t == types.Primitive.null_t) return .{ .core = types.Primitive.never, .has_null = true, .has_undefined = false };
+        if (t == types.Primitive.undefined_t) return .{ .core = types.Primitive.never, .has_null = false, .has_undefined = true };
+        if (t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(t).is_union)
+            return .{ .core = t, .has_null = false, .has_undefined = false };
+        var result: InferenceNullishSplit = .{ .core = t, .has_null = false, .has_undefined = false };
+        var core: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer core.deinit(self.gpa);
+        for (self.interner.unionMembers(t)) |member| {
+            if (member == types.Primitive.null_t) {
+                result.has_null = true;
+            } else if (member == types.Primitive.undefined_t) {
+                result.has_undefined = true;
+            } else try core.append(self.gpa, member);
+        }
+        if (!result.has_null and !result.has_undefined) return result;
+        result.core = switch (core.items.len) {
+            0 => types.Primitive.never,
+            1 => core.items[0],
+            else => self.interner.internUnion(core.items) catch return error.OutOfMemory,
+        };
+        return result;
+    }
+
+    /// tsc's getCommonSupertype under strictNullChecks: pick the supertype
+    /// among the candidates with `null` and `undefined` removed, then add
+    /// back whichever of them any candidate carried. `f<T>(a: T, b: T)`
+    /// called as `f(1, null)` infers `number | null`, and arrays of
+    /// `string | number`, `null`, `undefined` and `{}` give
+    /// `{} | null | undefined`. Without a nullish candidate the ordinary
+    /// merge rules apply.
+    fn mergeNullableInferenceCandidates(self: *Checker, existing: TypeId, inferred: TypeId) CheckError!?TypeId {
+        if (!self.strict_flags.strict_null_checks) return null;
+        const e = try self.splitInferenceNullish(existing);
+        const i = try self.splitInferenceNullish(inferred);
+        if (!e.has_null and !e.has_undefined and !i.has_null and !i.has_undefined) return null;
+        const pool = &self.interner.pool;
+        const core: TypeId = if (e.core == types.Primitive.never)
+            i.core
+        else if (i.core == types.Primitive.never or e.core == i.core)
+            e.core
+        else blk: {
+            const arraylike = (e.core < pool.typeCount() and (pool.flagsOf(e.core).is_tuple or self.interner.objectNumberIndex(e.core) != types.Primitive.none)) or
+                (i.core < pool.typeCount() and (pool.flagsOf(i.core).is_tuple or self.interner.objectNumberIndex(i.core) != types.Primitive.none));
+            if (arraylike) break :blk e.core;
+            if ((self.engine.isAssignableTo(e.core, i.core) catch false) and
+                !(self.engine.isAssignableTo(i.core, e.core) catch false)) break :blk i.core;
+            break :blk e.core;
+        };
+        var parts: [3]TypeId = undefined;
+        var len: usize = 0;
+        if (core != types.Primitive.never) {
+            parts[len] = core;
+            len += 1;
+        }
+        if (e.has_null or i.has_null) {
+            parts[len] = types.Primitive.null_t;
+            len += 1;
+        }
+        if (e.has_undefined or i.has_undefined) {
+            parts[len] = types.Primitive.undefined_t;
+            len += 1;
+        }
+        if (len == 1) return parts[0];
+        return self.interner.internUnion(parts[0..len]) catch return error.OutOfMemory;
+    }
+
+    fn inferFromIntersectionSourceMembers(
+        self: *Checker,
+        param_t: TypeId,
+        arg_t: TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        if (self.interner.pool.payloadOf(param_t) >= self.interner.pool.object_type_payloads.items.len) return false;
+        const sources = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(arg_t));
+        defer self.gpa.free(sources);
+        for (sources) |source| {
+            if (source >= self.interner.pool.typeCount()) return false;
+            const flags = self.interner.pool.flagsOf(source);
+            if (!flags.is_object_type or flags.is_union or flags.is_intersection or flags.is_type_parameter or flags.is_mapped) return false;
+        }
+        const params = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(param_t));
+        defer self.gpa.free(params);
+        var inferred_any = false;
+        var parts: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer parts.deinit(self.gpa);
+        for (params) |pm| {
+            if (self.syntheticSignatureMemberName(pm.name)) continue;
+            parts.clearRetainingCapacity();
+            for (sources) |source| {
+                if (self.interner.objectMember(source, pm.name)) |member_t| try parts.append(self.gpa, member_t);
+            }
+            if (parts.items.len == 0) continue;
+            const combined = if (parts.items.len == 1)
+                parts.items[0]
+            else
+                self.interner.internIntersection(parts.items) catch return error.OutOfMemory;
+            try self.inferFromPair(pm.type, combined, subs);
+            inferred_any = true;
+        }
+        return inferred_any;
+    }
+
+    /// `{ [P in K]: X }` with `K` a bare type parameter (`Record<K, T>`):
+    /// infer `keyof S` into `K`, then the union of `S`'s property and index
+    /// types into the template `X`. Mirrors tsc's `inferToMappedType`.
+    fn inferFromTypeParameterKeyedMappedTarget(
+        self: *Checker,
+        param_t: TypeId,
+        arg_t: TypeId,
+        subs: *std.AutoHashMapUnmanaged(TypeId, TypeId),
+    ) CheckError!bool {
+        const mapped = self.interner.mappedPayloadOrNull(param_t) orelse return false;
+        const constraint = mapped.constraint;
+        if (constraint >= self.interner.pool.typeCount()) return false;
+        const constraint_flags = self.interner.pool.flagsOf(constraint);
+        if (!constraint_flags.is_type_parameter or constraint_flags.is_union or constraint_flags.is_intersection) return false;
+        if (!self.interner.pool.flagsOf(arg_t).is_object_type) return false;
+        const keys_t = try self.keyofTypeFromOperand(arg_t);
+        if (keys_t != types.Primitive.never) try self.inferFromPair(constraint, keys_t, subs);
+        var value_types: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer value_types.deinit(self.gpa);
+        const members = try self.gpa.dupe(types.ObjectMember, self.interner.objectMembers(arg_t));
+        defer self.gpa.free(members);
+        for (members) |member| try value_types.append(self.gpa, member.type);
+        for ([_]TypeId{
+            self.interner.objectStringIndex(arg_t),
+            self.interner.objectNumberIndex(arg_t),
+            self.interner.objectSymbolIndex(arg_t),
+        }) |index_t| {
+            if (index_t != types.Primitive.none) try value_types.append(self.gpa, index_t);
+        }
+        if (value_types.items.len == 0) return true;
+        const values_t = if (value_types.items.len == 1)
+            value_types.items[0]
+        else
+            self.interner.internUnion(value_types.items) catch return error.OutOfMemory;
+        try self.inferFromPair(mapped.template, values_t, subs);
         return true;
     }
 
@@ -184889,7 +185462,13 @@ pub const Checker = struct {
             {
                 return t;
             }
-            const new_obj = if (new_str == types.Primitive.none and new_num == types.Primitive.none and new_sym == types.Primitive.none)
+            // An array shape keeps the interner's array origin, so `Array<T>`
+            // instantiates to `number[]`, not a bare indexer object.
+            const array_shape = self.interner.objectIsArrayType(t) and new_members.len == 1 and
+                new_str == types.Primitive.none and new_sym == types.Primitive.none and new_num != types.Primitive.none;
+            const new_obj = if (array_shape)
+                self.interner.internArrayType(self.string_interner, new_num) catch return error.OutOfMemory
+            else if (new_str == types.Primitive.none and new_num == types.Primitive.none and new_sym == types.Primitive.none)
                 self.interner.internObjectType(new_members) catch return error.OutOfMemory
             else
                 self.interner.internObjectTypeWithIndexAndSymbol(new_members, new_str, new_num, new_sym) catch return error.OutOfMemory;
@@ -191141,7 +191720,14 @@ pub const Checker = struct {
         if (fixed_len == null and number_index != types.Primitive.none) {
             if (i > 0) try buf.appendSlice(arena, ", ");
             try buf.appendSlice(arena, "...");
-            try buf.appendSlice(arena, (try self.allocSimpleTypeName(number_index)) orelse "any");
+            // The number index unions the fixed prefix with the rest. A
+            // recorded trailing rest element is the variadic part alone.
+            const rest_t = self.tuple_trailing_rest_types.get(tuple_t) orelse number_index;
+            const rest_name = (try self.allocSimpleTypeName(rest_t)) orelse "any";
+            const rest_needs_parens = arrayElementDisplayNeedsParens(rest_name);
+            if (rest_needs_parens) try buf.append(arena, '(');
+            try buf.appendSlice(arena, rest_name);
+            if (rest_needs_parens) try buf.append(arena, ')');
             try buf.appendSlice(arena, "[]");
         }
         try buf.append(arena, ']');
@@ -205260,6 +205846,13 @@ pub const Checker = struct {
             const constraint = self.typeParameterConstraint(t) orelse return false;
             return self.typeCouldHaveTopLevelSingletonTypes(constraint, depth + 1);
         }
+        if (flags.is_indexed_access) {
+            // tsc follows the constraint of every instantiable type:
+            // `Type[K]` with `K extends keyof Type` reads `Type[keyof Type]`.
+            const constraint = (self.indexedAccessBaseConstraint(t, 0) catch null) orelse return false;
+            if (constraint == t) return false;
+            return self.typeCouldHaveTopLevelSingletonTypes(constraint, depth + 1);
+        }
         return flags.is_literal or flags.is_enum_literal or flags.is_unique_symbol or
             flags.is_template_literal or flags.is_string_mapping;
     }
@@ -208786,10 +209379,24 @@ pub const Checker = struct {
             const flags = self.interner.pool.flagsOf(side);
             if (flags.is_union or flags.is_intersection or flags.is_signature) return null;
         }
-        const source_args = self.alias_type_args.get(source) orelse return null;
-        const target_args = self.alias_type_args.get(target) orelse return null;
-        if (source_args.len == 0 or source_args.len != target_args.len) return null;
-        if (!((try self.genericInstancesShareBase(source, target)) orelse return null)) return null;
+        // The built-in Promise carries its argument in an internal field, not
+        // in `alias_type_args`; its payload is the single argument pair.
+        var promise_source_arg: [1]TypeId = undefined;
+        var promise_target_arg: [1]TypeId = undefined;
+        const source_args: []const TypeId, const target_args: []const TypeId = promise: {
+            if (self.promisePayloadType(source)) |source_payload| {
+                if (self.promisePayloadType(target)) |target_payload| {
+                    promise_source_arg = .{source_payload};
+                    promise_target_arg = .{target_payload};
+                    break :promise .{ &promise_source_arg, &promise_target_arg };
+                }
+            }
+            const source_args = self.alias_type_args.get(source) orelse return null;
+            const target_args = self.alias_type_args.get(target) orelse return null;
+            if (source_args.len == 0 or source_args.len != target_args.len) return null;
+            if (!((try self.genericInstancesShareBase(source, target)) orelse return null)) return null;
+            break :promise .{ source_args, target_args };
+        };
         for (source_args, target_args) |source_arg, target_arg| {
             if (source_arg == target_arg) continue;
             if (source_arg == types.Primitive.any or target_arg == types.Primitive.any) continue;
@@ -214838,7 +215445,10 @@ pub const Checker = struct {
                                 }
                             }
                             try vbuf.appendSlice(arena_v, ", ...");
-                            if (try self.allocSimpleTypeName(num_idx)) |rest_name| {
+                            // The number index unions the prefix with the
+                            // rest; a recorded trailing rest is the rest alone.
+                            const rest_t = self.tuple_trailing_rest_types.get(t) orelse num_idx;
+                            if (try self.allocSimpleTypeName(rest_t)) |rest_name| {
                                 const wrap_r = arrayElementDisplayNeedsParens(rest_name);
                                 if (wrap_r) {
                                     try vbuf.append(arena_v, '(');
@@ -214972,6 +215582,7 @@ pub const Checker = struct {
                             continue;
                         }
                         const work_before_member = self.type_name_work;
+                        const bytes_before_member = self.type_name_bytes;
                         const member_name = (try self.allocSimpleTypeName(member)) orelse break :blk null;
                         const member_flags = self.interner.pool.flagsOf(member);
                         // A literal is a leaf, so naming one costs a single
@@ -214979,9 +215590,12 @@ pub const Checker = struct {
                         // budget for nested shapes: a spread template
                         // literal (#1011) has thousands of literals, and
                         // charging each one turned the 2,049th onwards
-                        // into `...`.
+                        // into `...`. The byte budget is refunded the same
+                        // way: the assembled union text is charged once,
+                        // and a large literal union prints only 22 names.
                         if (member_flags.is_literal and !member_flags.is_union and !member_flags.is_intersection) {
                             self.type_name_work = work_before_member;
+                            self.type_name_bytes = bytes_before_member;
                         }
                         all_template_display_members = all_template_display_members and self.typeIsTemplateUnionDisplayMember(member);
                         const is_string_literal = member_flags.is_literal and member_flags.is_string and
@@ -237691,6 +238305,9 @@ test "checker: parameter annotation index resets with source facts" {
     try T.expect(annotation != hir_mod.none_node_id);
     try T.expect(s.checker.parameter_annotation_index_built);
     try T.expectEqual(@as(usize, 1), s.checker.parameter_annotation_index.items.len);
+    // Annotated function parameters need source recovery only when the file
+    // has parse diagnostics; model that state so the recovery index is built.
+    s.checker.setHasParseDiagnostics(true);
     _ = s.checker.recoveredParameterSyntaxForName(value_name);
     try T.expect(s.checker.recovered_parameter_use_spans.items.len > 0);
 
@@ -237712,6 +238329,9 @@ test "checker: recovered parameter syntax indexes parameter nodes only" {
     );
     defer destroySetup(s);
 
+    // Annotated function parameters are indexed for source recovery only in
+    // a file with parse diagnostics; a clean parse retains every annotation.
+    s.checker.setHasParseDiagnostics(true);
     const value_name = try s.checker.string_interner.intern("value");
     const count_name = try s.checker.string_interner.intern("count");
     const unrelated_name = try s.checker.string_interner.intern("unrelated");
@@ -238825,6 +239445,9 @@ test "checker: named shape member facts do not accept combined or obsolete facts
     };
     const original = try s.ti.internObjectType(&members);
     try s.checker.putTypeName(name, original);
+    // Facts populate lazily on the first query; populate them now so the
+    // re-registration below leaves the original shape's facts behind.
+    try T.expect(s.checker.namedShapeMemberFactsAllow(original));
     members[0].type = types.Primitive.string_t;
     members[1].type = types.Primitive.number_t;
     try s.checker.putTypeName(name, try s.ti.internObjectType(&members));
@@ -310067,10 +310690,32 @@ fn testGenericConstraintInterningAllocationFailures(allocator: std.mem.Allocator
     const parameter = try s.ti.internTypeParameter(
         try s.sint.intern("U"), types.Primitive.none, types.Primitive.none,
     );
-    const raw_union = try s.ti.internUnion(&.{ parameter, types.Primitive.number_t });
-    const raw_intersection = try s.ti.internIntersection(&.{ parameter, types.Primitive.number_t });
-    const expected_union = try s.ti.internUnion(&.{ types.Primitive.string_t, types.Primitive.number_t });
-    const expected_intersection = try s.ti.internIntersection(&.{ types.Primitive.string_t, types.Primitive.number_t });
+    // The interner normalizes up to 32 members in stack scratch. Use more
+    // members than that so the substituted union and intersection must take
+    // the heap scratch path whose allocation failure is under test.
+    const member_count = 40;
+    var raw_union_members: [member_count]TypeId = undefined;
+    var expected_union_members: [member_count]TypeId = undefined;
+    var raw_intersection_members: [member_count]TypeId = undefined;
+    var expected_intersection_members: [member_count]TypeId = undefined;
+    raw_union_members[0] = parameter;
+    expected_union_members[0] = types.Primitive.string_t;
+    raw_intersection_members[0] = parameter;
+    expected_intersection_members[0] = types.Primitive.string_t;
+    for (1..member_count) |index| {
+        const literal = try s.ti.internNumberLiteral(@floatFromInt(index));
+        raw_union_members[index] = literal;
+        expected_union_members[index] = literal;
+        var name_buffer: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "p{d}", .{index});
+        const object = try s.ti.internObjectType(&.{.{ .name = try s.sint.intern(name), .type = types.Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false }});
+        raw_intersection_members[index] = object;
+        expected_intersection_members[index] = object;
+    }
+    const raw_union = try s.ti.internUnion(&raw_union_members);
+    const raw_intersection = try s.ti.internIntersection(&raw_intersection_members);
+    const expected_union = try s.ti.internUnion(&expected_union_members);
+    const expected_intersection = try s.ti.internIntersection(&expected_intersection_members);
     var substitutions: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty;
     defer substitutions.deinit(T.allocator);
     try substitutions.put(T.allocator, parameter, types.Primitive.string_t);
@@ -315519,6 +316164,43 @@ test "checker: contextual parameter queries retain free variables in recursive g
     try T.expect(!s.checker.containsEscapingContextualTypeParameter(closed));
 }
 
+test "checker: contextual parameter queries expand shared type graphs once per binder environment" {
+    const s = try newSetup("const unused = 1;");
+    defer destroySetup(s);
+    const parameter = try s.ti.internFreshTypeParameterWithFlags(try s.sint.intern("T"), types.Primitive.unknown, types.Primitive.none, .bivariant, false);
+    const a_name = try s.sint.intern("a");
+    const b_name = try s.sint.intern("b");
+    const leaf_name = try s.sint.intern("leaf");
+    // Every level reaches the next one through two members, so the graph has
+    // 2^48 paths but only 49 distinct types. Each must be expanded once.
+    var closed_level = try s.ti.internObjectType(&.{.{ .name = leaf_name, .type = types.Primitive.number_t, .is_optional = false, .is_readonly = false, .is_method = false }});
+    var open_level = try s.ti.internObjectType(&.{.{ .name = leaf_name, .type = parameter, .is_optional = false, .is_readonly = false, .is_method = false }});
+    for (0..48) |_| {
+        closed_level = try s.ti.internObjectType(&.{
+            .{ .name = a_name, .type = closed_level, .is_optional = false, .is_readonly = false, .is_method = false },
+            .{ .name = b_name, .type = closed_level, .is_optional = false, .is_readonly = false, .is_method = false },
+        });
+        open_level = try s.ti.internObjectType(&.{
+            .{ .name = a_name, .type = open_level, .is_optional = false, .is_readonly = false, .is_method = false },
+            .{ .name = b_name, .type = open_level, .is_optional = false, .is_readonly = false, .is_method = false },
+        });
+    }
+    try T.expect(!s.checker.containsEscapingContextualTypeParameter(closed_level));
+    try T.expect(s.checker.containsEscapingContextualTypeParameter(open_level));
+
+    // A parameter bound by a generic signature is not escaping there, but the
+    // same parameter beside that signature still is: pruning is keyed by the
+    // exact binder environment, never by the type alone.
+    const generic = try s.ti.internSignature(&.{parameter}, parameter, false);
+    try s.checker.generic_signature_params.put(s.checker.gpa, generic, try s.checker.gpa.dupe(TypeId, &.{parameter}));
+    try T.expect(!s.checker.containsEscapingContextualTypeParameter(generic));
+    const mixed = try s.ti.internObjectType(&.{
+        .{ .name = a_name, .type = generic, .is_optional = false, .is_readonly = false, .is_method = false },
+        .{ .name = b_name, .type = parameter, .is_optional = false, .is_readonly = false, .is_method = false },
+    });
+    try T.expect(s.checker.containsEscapingContextualTypeParameter(mixed));
+}
+
 test "checker: recursive references omit identity substitution environments" {
     const s = try newSetup("type Value<T>=T extends {value:unknown}?T[\"value\"]:never;interface Node{value:number;get():Value<this>;again():Node}");
     defer destroySetup(s);
@@ -318539,4 +319221,437 @@ test "checker: substitution graph uses concrete arguments instead of declaration
     defer phantom_map.deinit(T.allocator);
     try phantom_map.put(T.allocator, phantom_info.params[0], types.Primitive.number_t);
     try T.expect(!try phantom.checker.substitutionGraphUnchanged(phantom_info.body, &phantom_map));
+}
+
+test "checker: forward-checked interfaces inherit members of deferred generic bases" {
+    const s = try newSetup(
+        \\// @lib: dom,es2015
+        \\declare namespace __R {
+        \\    function createFactory<P extends DOMAttributes<T>, T extends Element>(type: string): void;
+        \\    interface SyntheticEvent<T> { currentTarget: EventTarget & T; nativeEvent: Event; }
+        \\    interface ClipboardEvent<T> extends SyntheticEvent<T> { clipboardData: DataTransfer; }
+        \\    interface DragEvent<T> extends MouseEvent<T> { dataTransfer: DataTransfer; }
+        \\    interface MouseEvent<T> extends SyntheticEvent<T> { button: number; }
+        \\    interface AnimationEvent extends SyntheticEvent<{}> { animationName: string; }
+        \\    interface EventHandler<E extends SyntheticEvent<any>> { (event: E): void; }
+        \\    type ClipboardEventHandler<T> = EventHandler<ClipboardEvent<T>>;
+        \\    type DragEventHandler<T> = EventHandler<DragEvent<T>>;
+        \\    type AnimationEventHandler = EventHandler<AnimationEvent>;
+        \\    interface DOMAttributes<T> {
+        \\        onCopy?: ClipboardEventHandler<T>;
+        \\        onDrag?: DragEventHandler<T>;
+        \\        onAnimationStart?: AnimationEventHandler;
+        \\    }
+        \\}
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_does_not_satisfy_constraint));
+}
+
+test "checker: reading constructor off a protected-constructor instance is not a protected access" {
+    const s = try newSetup(
+        \\class C {
+        \\    protected constructor() { }
+        \\    static make() { return new C(); }
+        \\}
+        \\declare const c: C;
+        \\var r: Function = c.constructor;
+        \\var s: Function = C.constructor;
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.protected_member_access));
+}
+
+test "checker: polymorphic this in a derived interface satisfies a base constraint" {
+    const s = try newSetup(
+        \\interface BoxOfFoo<T extends Foo> {
+        \\    item: T
+        \\}
+        \\interface Foo {
+        \\    self: this;
+        \\}
+        \\interface Bar extends Foo {
+        \\    other: BoxOfFoo<this>;
+        \\}
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_does_not_satisfy_constraint));
+}
+
+test "checker: polymorphic this in an unrelated interface still fails a base constraint" {
+    const s = try newSetup(
+        \\interface BoxOfFoo<T extends Foo> {
+        \\    item: T
+        \\}
+        \\interface Foo {
+        \\    self: this;
+        \\}
+        \\interface Baz {
+        \\    other: BoxOfFoo<this>;
+        \\}
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_does_not_satisfy_constraint));
+}
+
+test "checker: Promise.all over a tuple with an any spread keeps then contextual" {
+    const s = try newSetup(
+        \\// @target: es2015
+        \\// @lib: esnext
+        \\declare function getT<T>(): T;
+        \\Promise.all([getT<string>(), ...getT<any>()]).then((result) => {
+        \\  const head = result[0];
+        \\});
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{
+        .no_implicit_any = true,
+        .no_implicit_this = true,
+        .strict_function_types = true,
+        .strict_bind_call_apply = true,
+        .strict_builtin_iterator_return = true,
+        .strict_null_checks = true,
+        .strict_property_initialization = true,
+    });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.parameter_implicitly_any));
+}
+
+test "checker: Promise.all infers a variadic tuple from a trailing array spread" {
+    const s = try newSetup(
+        \\// @target: es2015
+        \\// @lib: esnext
+        \\declare function getT<T>(): T;
+        \\const p = Promise.all([getT<string>(), ...getT<number[]>()]);
+        \\const z: number = p;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true, .strict_null_checks = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    var found = false;
+    for (s.checker.diagnostics.items) |d| {
+        if (d.code != TsCodes.type_not_assignable) continue;
+        try T.expectEqualStrings("Type 'Promise<[string, ...number[]]>' is not assignable to type 'number'.", d.message);
+        found = true;
+    }
+    try T.expect(found);
+}
+
+test "checker: Record<K, T> parameters infer K from keys and T from property types" {
+    const s = try newSetup(
+        \\declare function mapObject<K extends string, T, U>(obj: Record<K, T>, f: (x: T) => U): Record<K, U>;
+        \\const rec = { foo: "hello", bar: "world", baz: "bye" };
+        \\const lengths = mapObject(rec, s => s.length);
+        \\const n: number = lengths.foo;
+        \\const missing = lengths.qux;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+}
+
+test "checker: instanceof drops structural-only members when a constituent derives from the class" {
+    const s = try newSetup(
+        \\class E { x: string | undefined }
+        \\function f3<T extends E>(v: T | { x: string }) {
+        \\    if (v instanceof E) {
+        \\        const x: T = v;
+        \\    }
+        \\    else {
+        \\        const y: { x: string } = v;
+        \\    }
+        \\}
+        \\function f4(v: { x: string }) {
+        \\    if (v instanceof E) {
+        \\        const y: { x: string } = v;
+        \\    }
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_property_initialization = false });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: intersection sources relate and infer through combined property types" {
+    const s = try newSetup(
+        \\declare function f<T>(x: { prop: T }): T;
+        \\declare const a: { prop: string } & { prop: number };
+        \\const ra = f(a);
+        \\const za: { q: 1 } = ra;
+        \\const t1: { prop: never } = a;
+        \\declare const c: { prop: string } & { other: number };
+        \\const t2: { prop: number } = c;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: namespace import exports are readonly and require-alias consts reject element writes" {
+    const s = try newSetup(
+        \\// @module: commonjs
+        \\// @filename: a.ts
+        \\export var x = 1;
+        \\export const k = 1;
+        \\// @filename: b.ts
+        \\import * as a1 from "./a";
+        \\import a2 = require("./a");
+        \\const a3 = a1;
+        \\a1.x = 1;
+        \\a1["x"] = 1;
+        \\a2.x = 1;
+        \\a3.x = 1;
+        \\a2["k"] = 1;
+        \\function f(a1: { x: number }) { a1.x = 1; }
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 3), checkerCountCode(s, TsCodes.readonly_property));
+}
+
+test "checker: a generic function body does not capture a top-level annotation's type name" {
+    const s = try newSetup(
+        \\interface T {
+        \\    f(x: number): void;
+        \\}
+        \\declare var t: T;
+        \\t = { f: <T>(x: T) => 1 };
+        \\t = { f: function g() { return 1 } };
+        \\t = { f: function f() { return 1 } };
+        \\t = { f: (x: string) => 1 };
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: a type parameter relates to a union target through its constraint" {
+    const s = try newSetup(
+        \\interface TypeMap {
+        \\  a: "A";
+        \\  b: "B";
+        \\}
+        \\declare const p: <T0 extends "a" | "b">(x: T0) => T0;
+        \\const p1: <T1 extends "a" | "b">(x: T1) => T1 = p;
+        \\declare const h: <T0 extends "a" | "b">(x: `${T0}`) => TypeMap[T0];
+        \\const h1: <T1 extends "a" | "b">(x: `${T1}`) => TypeMap[T1] = h;
+        \\function f<T extends "a" | "b", U extends "a" | "c">(t: T, u: U) {
+        \\    const ok: "a" | "b" | "c" = t;
+        \\    const bad: "a" | "b" = u;
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.type_not_assignable));
+}
+
+test "checker: inference keeps nullish candidates beside the common supertype" {
+    const s = try newSetup(
+        \\declare function f<T>(a: T, b: T): T;
+        \\const r1 = f(1, null);
+        \\const z1: { q: 1 } = r1;
+        \\const r2 = f(undefined, "a");
+        \\const z2: { q: 1 } = r2;
+        \\const r3 = f({ a: 1 }, null);
+        \\const ok: { a: number } | null = r3;
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.type_not_assignable) + checkerCountCode(s, TsCodes.property_missing_required));
+    for (s.checker.diagnostics.items) |d| {
+        if (d.code != TsCodes.type_not_assignable) continue;
+        try T.expect(std.mem.indexOf(u8, d.message, "null") != null or std.mem.indexOf(u8, d.message, "undefined") != null);
+    }
+}
+
+test "checker: overload sets relate with generics erased" {
+    const s = try newSetup(
+        \\class Base { foo!: string; }
+        \\class Derived extends Base { bar!: string; }
+        \\interface A {
+        \\    a18: {
+        \\        (x: { <T extends Derived>(a: T): T; <T extends Base>(a: T): T }): any[];
+        \\        (x: { <T extends Derived>(a: T): T; <T extends Base>(a: T): T }): any[];
+        \\    };
+        \\}
+        \\interface I extends A {
+        \\    a18: (x: <T>(a: T) => T) => any[];
+        \\}
+        \\interface B {
+        \\    b: (x: { (a: string): string; (a: number): number }) => void;
+        \\}
+        \\interface J extends B {
+        \\    b: (x: (a: boolean) => boolean) => void;
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.interface_incorrectly_extends));
+}
+
+test "checker: discriminated targets distribute intersections over unions" {
+    const s = try newSetup(
+        \\enum MyEnum { A = 1, B = 2 }
+        \\type TypeA = { kind: MyEnum.A, id?: number };
+        \\type TypeB = { kind: MyEnum.B } & ({ id?: undefined } | { id: number });
+        \\type MyType = TypeA | TypeB;
+        \\function something(a: MyType): void {}
+        \\function indirect(kind: MyEnum, id?: number): void {
+        \\    something({ kind, id });
+        \\}
+        \\type TypeC = { kind: MyEnum.B } & ({ id: string } | { id: number });
+        \\function other(a: TypeA | TypeC): void {}
+        \\function indirect2(kind: MyEnum, id: boolean): void {
+        \\    other({ kind, id });
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.argument_type_mismatch));
+}
+
+test "checker: a namespace-local enum annotation is the nominal enum type" {
+    const s = try newSetup(
+        \\namespace N {
+        \\    enum E { A = 1, B = 2 }
+        \\    declare const v: E;
+        \\    const q0: { z: 0 } = v;
+        \\    function f(k: E) { const q1: { z: 1 } = k; }
+        \\    const h = (k: E) => { const q3: { z: 3 } = k; };
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    var count: usize = 0;
+    for (s.checker.diagnostics.items) |d| {
+        if (d.code != TsCodes.type_not_assignable) continue;
+        count += 1;
+        try T.expect(std.mem.startsWith(u8, d.message, "Type 'E' is not assignable"));
+    }
+    try T.expectEqual(@as(usize, 3), count);
+}
+
+test "checker: namespaced discriminated targets distribute enum and intersection members" {
+    const s = try newSetup(
+        \\namespace GH58603 {
+        \\    enum MyEnum { A = 1, B = 2 }
+        \\    type TypeA = { kind: MyEnum.A, id?: number };
+        \\    type TypeB = { kind: MyEnum.B } & ({ id?: undefined } | { id: number });
+        \\    type MyType = TypeA | TypeB;
+        \\    function something(a: MyType): void {}
+        \\    function indirect(kind: MyEnum, id?: number): void {
+        \\        something({ kind, id });
+        \\    }
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.argument_type_mismatch));
+}
+
+test "checker: a recursive alias through Array<...> instantiates its element" {
+    const s = try newSetup(
+        \\type ValueOrArray<T> = T | Array<ValueOrArray<T>>;
+        \\const a1: ValueOrArray<number> = [1, [2, 3], [4, [5, [6, 7]]]];
+        \\const a2: ValueOrArray<number> = [1, ["x"]];
+        \\type ReadonlyNest<T> = T | ReadonlyArray<ReadonlyNest<T>>;
+        \\const r1: ReadonlyNest<string> = ["a", ["b"]];
+        \\type OneOrMany<T> = T | Array<T>;
+        \\declare const x: OneOrMany<number>;
+        \\if (typeof x !== "number") { const m: number[] = x.map(n => n + 1); }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqual(TsCodes.type_not_assignable, s.checker.diagnostics.items[0].code);
+}
+
+test "checker: a literal returned to a generic indexed access keeps its literal type" {
+    const s = try newSetup(
+        \\interface Type { a: 123; b: "some string"; }
+        \\function get123<K extends keyof Type>(): Type[K] {
+        \\    return 123;
+        \\}
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    try T.expectEqualStrings("Type '123' is not assignable to type 'Type[K]'.", s.checker.diagnostics.items[0].message);
+}
+
+test "checker: array map registers its own U when the element is a type parameter" {
+    const s = try newSetup("");
+    defer destroySetup(s);
+    const element = try s.ti.internTypeParameter(try s.sint.intern("T"), types.Primitive.none, types.Primitive.none);
+    const result = try s.ti.internTypeParameter(try s.sint.intern("U"), types.Primitive.none, types.Primitive.none);
+    const element_array = try s.ti.internArrayType(&s.sint, element);
+    const callback = try s.ti.internSignature(&.{ element, types.Primitive.number_t, element_array }, result, false);
+    const result_array = try s.ti.internArrayType(&s.sint, result);
+    const map_signature = try s.ti.internSignature(&.{ callback, types.Primitive.any }, result_array, false);
+    try s.checker.registerSyntheticArrayMethodTypeParameters(try s.sint.intern("map"), map_signature);
+    const params = s.checker.generic_signature_params.get(map_signature) orelse return error.TestUnexpectedResult;
+    try T.expectEqual(@as(usize, 1), params.len);
+    try T.expectEqual(result, params[0]);
+}
+
+test "checker: relating expanding generic references stops at deep nesting" {
+    // Each zip compares Option<[T, ...]> references whose tuple grows at
+    // every level. Without a recursion identity for the resolved surfaces
+    // the relation never reached tsc's isDeeplyNestedType cut-off (#1122).
+    const s = try newSetup(
+        \\interface Option<T> {
+        \\    zip1<O extends Array<Option<any>>>(...others: O): Option<[T, ...UnzipOptionArray1<O>]>;
+        \\    zip2<O extends Array<Option<any>>>(...others: O): Option<[T, ...UnzipOptionArray2<O>]>;
+        \\    zip3<O extends Array<Option<any>>>(...others: O): Option<[T, ...UnzipOptionArray3<O>]>;
+        \\}
+        \\type UnzipOption<T> = T extends Option<infer V> ? V : never;
+        \\type UnzipOptionArray1<T> = { [k in keyof T]: T[k] extends Option<any> ? UnzipOption<T[k]> : never };
+        \\type UnzipOptionArray2<T> = { [k in keyof T]: UnzipOption<T[k]> };
+        \\type UnzipOptionArray3<T> = { [k in keyof T]: T[k] extends Option<infer V> ? V : never };
+        \\declare const opt1: Option<number>;
+        \\declare const opt2: Option<string>;
+        \\declare const opt3: Option<boolean>;
+        \\const zipped1 = opt1.zip1(opt2, opt3);
+        \\const zipped2 = opt1.zip2(opt2, opt3);
+        \\const zipped3 = opt1.zip3(opt2, opt3);
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 0), s.checker.diagnostics.items.len);
+}
+
+test "checker: a .d.ts specifier resolves to a .tsx source" {
+    const s = try newSetup(
+        \\// @allowImportingTsExtensions: true
+        \\// @noEmit: true
+        \\// @filename: /tsx.tsx
+        \\export {};
+        \\// @filename: /b.ts
+        \\import type {} from "./tsx.d.ts";
+        \\import type {} from "./missing.d.ts";
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    // Only the specifier with no source behind it is unresolved.
+    try T.expectEqual(@as(usize, 1), checkerCountCode(s, TsCodes.cannot_find_module));
 }
