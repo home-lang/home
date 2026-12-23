@@ -16897,16 +16897,24 @@ pub const Parser = struct {
         var paren_depth: u32 = 0;
         var bracket_depth: u32 = 0;
         var brace_depth: u32 = 0;
+        var angle_depth: u32 = 0;
+        var in_type_ann = false;
         var at_parameter_start = true;
         var i = open_idx + 1;
         while (i < close_idx) : (i += 1) {
             const kind = self.tokens[i].kind;
-            const at_top = paren_depth == 0 and bracket_depth == 0 and brace_depth == 0;
+            const at_top = paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and angle_depth == 0;
             if (at_top) {
                 if (at_parameter_start and kind == .open_paren) return true;
                 if (kind == .comma) {
                     at_parameter_start = true;
+                    in_type_ann = false;
                     continue;
+                }
+                if (kind == .colon) {
+                    in_type_ann = true;
+                } else if (kind == .equal) {
+                    in_type_ann = false;
                 }
                 if (at_parameter_start) at_parameter_start = false;
             }
@@ -16922,6 +16930,21 @@ pub const Parser = struct {
                 .open_brace => brace_depth += 1,
                 .close_brace => if (brace_depth > 0) {
                     brace_depth -= 1;
+                },
+                .less_than => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    angle_depth += 1;
+                },
+                .less_less => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    angle_depth += 2;
+                },
+                .greater_than => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and angle_depth > 0) {
+                    angle_depth -= 1;
+                },
+                .greater_greater => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    angle_depth -|= 2;
+                },
+                .greater_greater_greater => if (in_type_ann and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    angle_depth -|= 3;
                 },
                 else => {},
             }
@@ -19012,12 +19035,15 @@ pub const Parser = struct {
     /// return true if we eventually hit `=>` at the top level. Don't cross
     /// ASI into a later statement and attach its arrow to a ternary arm.
     fn scanForArrowAfterColon(self: *Parser, idx: u32) bool {
-        var depth: i32 = 0;
+        var paren_depth: i32 = 0;
+        var brace_depth: i32 = 0;
+        var bracket_depth: i32 = 0;
+        var angle_depth: i32 = 0;
         var i: u32 = idx;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
-            if (self.typeCloserEndsInArrow(i, depth)) return true;
-            if (depth == 0) {
+            if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0 and self.typeCloserEndsInArrow(i, angle_depth)) return true;
+            if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0 and angle_depth == 0) {
                 if (tk == .arrow) return true;
                 if (self.arrowReturnTypeHasStatementBoundary(i) or tk == .semicolon or tk == .comma or tk == .close_paren or
                     tk == .close_brace or tk == .close_bracket or tk == .eof)
@@ -19026,15 +19052,35 @@ pub const Parser = struct {
                 }
             }
             switch (tk) {
-                .less_than, .open_paren, .open_brace, .open_bracket => depth += 1,
-                .greater_than, .close_paren, .close_brace, .close_bracket => {
-                    if (depth > 0) depth -= 1;
+                .open_paren => paren_depth += 1,
+                .close_paren => if (paren_depth > 0) {
+                    paren_depth -= 1;
+                },
+                .open_brace => brace_depth += 1,
+                .close_brace => if (brace_depth > 0) {
+                    brace_depth -= 1;
+                },
+                .open_bracket => bracket_depth += 1,
+                .close_bracket => if (bracket_depth > 0) {
+                    bracket_depth -= 1;
+                },
+                .less_than => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
+                    angle_depth += 1;
+                },
+                .greater_than => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0 and angle_depth > 0) {
+                    angle_depth -= 1;
                 },
                 // The lexer packs nested generic closers into shift tokens.
-                // Count every closer here without changing expression tokens.
-                .greater_than_equal => depth = @max(0, depth - 1),
-                .greater_greater, .greater_greater_equal => depth = @max(0, depth - 2),
-                .greater_greater_greater, .greater_greater_greater_equal => depth = @max(0, depth - 3),
+                // Count every closer here without collapsing unrelated parens/braces.
+                .greater_than_equal => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 1);
+                },
+                .greater_greater, .greater_greater_equal => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 2);
+                },
+                .greater_greater_greater, .greater_greater_greater_equal => if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 3);
+                },
                 else => {},
             }
         }
@@ -19054,13 +19100,15 @@ pub const Parser = struct {
     }
 
     fn scanForMissingArrowBlockAfterColon(self: *Parser, idx: u32) bool {
-        var depth: i32 = 0;
+        var paren_depth: i32 = 0;
+        var bracket_depth: i32 = 0;
+        var angle_depth: i32 = 0;
         var saw_type_token = false;
         var i: u32 = idx;
         while (i < self.tokens.len) : (i += 1) {
             const tk = self.tokens[i].kind;
-            if (self.typeCloserEndsInArrow(i, depth)) return false;
-            if (depth == 0) {
+            if (paren_depth == 0 and bracket_depth == 0 and self.typeCloserEndsInArrow(i, angle_depth)) return false;
+            if (paren_depth == 0 and bracket_depth == 0 and angle_depth == 0) {
                 if (tk == .open_brace) return saw_type_token;
                 if (self.arrowReturnTypeHasStatementBoundary(i) or tk == .semicolon or tk == .comma or tk == .close_paren or
                     tk == .close_brace or tk == .close_bracket or tk == .eof)
@@ -19070,13 +19118,29 @@ pub const Parser = struct {
                 saw_type_token = true;
             }
             switch (tk) {
-                .less_than, .open_paren, .open_bracket => depth += 1,
-                .greater_than, .close_paren, .close_bracket => {
-                    if (depth > 0) depth -= 1;
+                .open_paren => paren_depth += 1,
+                .close_paren => if (paren_depth > 0) {
+                    paren_depth -= 1;
                 },
-                .greater_than_equal => depth = @max(0, depth - 1),
-                .greater_greater, .greater_greater_equal => depth = @max(0, depth - 2),
-                .greater_greater_greater, .greater_greater_greater_equal => depth = @max(0, depth - 3),
+                .open_bracket => bracket_depth += 1,
+                .close_bracket => if (bracket_depth > 0) {
+                    bracket_depth -= 1;
+                },
+                .less_than => if (paren_depth == 0 and bracket_depth == 0) {
+                    angle_depth += 1;
+                },
+                .greater_than => if (paren_depth == 0 and bracket_depth == 0 and angle_depth > 0) {
+                    angle_depth -= 1;
+                },
+                .greater_than_equal => if (paren_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 1);
+                },
+                .greater_greater, .greater_greater_equal => if (paren_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 2);
+                },
+                .greater_greater_greater, .greater_greater_greater_equal => if (paren_depth == 0 and bracket_depth == 0) {
+                    angle_depth = @max(0, angle_depth - 3);
+                },
                 else => {},
             }
         }
@@ -20617,7 +20681,7 @@ pub const Parser = struct {
                 const id = try self.internStringLiteral(t);
                 return try self.builder.addLiteralString(tokenSpan(t), id);
             },
-            .regex_literal, .slash => {
+            .regex_literal, .slash, .slash_equal => {
                 return try self.parseRegexLiteralExpression();
             },
             .no_substitution_template => {
@@ -38442,3 +38506,17 @@ test "parser: nested async function and arrow bodies inside parameter initialize
     try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
 }
 
+test "parser: postfix bang before slash, arrow generic fn type param, and ternary comparison arrows" {
+    const cases = [_][]const u8{
+        "const pct = Math.round((finite(x)! / budget) * 1000) / 10;",
+        "setInterval(fn, this.options.windowSize! / 2) // cleanup",
+        "const liveBox = (instance = live(), extra: Record<string, (...args: any[]) => unknown> = {}) => extra;",
+        "const executeFunc = stmt ? (isSelect ? (params.length > 0 ? () => stmt.all(...params) : () => stmt.all()) : (params.length > 0 ? () => stmt.run(...params) : () => stmt.run())) : null;",
+    };
+    for (cases) |src| {
+        var s = try newTestSetup(src);
+        defer destroyTestSetup(s);
+        _ = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
+}
