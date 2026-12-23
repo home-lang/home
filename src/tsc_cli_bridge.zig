@@ -198,11 +198,52 @@ pub const TranspileModuleOut = extern struct {
     import_len: usize = 0,
     dynamic_ptr: ?[*]u8 = null,
     dynamic_len: usize = 0,
+    eval_deps_ptr: ?[*]u8 = null,
+    eval_deps_len: usize = 0,
     static_imports_ptr: ?[*]u8 = null,
     static_imports_len: usize = 0,
     is_esm: u8 = 0,
     top_await: u8 = 0,
 };
+
+fn hasHoistedExportOrReExport(hir: *const hir_mod.Hir, interner: anytype, root: hir_mod.NodeId) bool {
+    if (root == hir_mod.none_node_id) return false;
+    const stmts = hir_mod.blockStmts(hir, root);
+    var has_top_fn = false;
+    for (stmts) |stmt| {
+        if (hir.kindOf(stmt) == .fn_decl) {
+            const f = hir_mod.fnDeclOf(hir, stmt);
+            if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id) has_top_fn = true;
+        }
+    }
+    for (stmts) |stmt| {
+        if (hir.kindOf(stmt) != .export_decl) continue;
+        const ex = hir_mod.exportOf(hir, stmt);
+        if (ex.is_type_only or ex.is_export_equals) continue;
+        if (ex.decl != hir_mod.none_node_id) {
+            if (hir.kindOf(ex.decl) == .fn_decl) {
+                const f = hir_mod.fnDeclOf(hir, ex.decl);
+                if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id) return true;
+            }
+            continue;
+        }
+        const re_export_module = interner.get(ex.raw_module orelse ex.module);
+        if (re_export_module.len > 0) return true;
+        if (has_top_fn and !ex.is_namespace) {
+            for (hir_mod.exportNamed(hir, stmt)) |spec| {
+                if (hir.kindOf(spec) != .import_specifier) continue;
+                const sp = hir_mod.importSpecifierOf(hir, spec);
+                for (stmts) |cand| {
+                    if (hir.kindOf(cand) != .fn_decl) continue;
+                    const f = hir_mod.fnDeclOf(hir, cand);
+                    if (f.body == hir_mod.none_node_id or f.name == hir_mod.none_node_id) continue;
+                    if (hir.kindOf(f.name) == .identifier and hir_mod.identifierOf(hir, f.name).name == sp.imported) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 export fn home_tsc_transpile_module(
     src_ptr: [*]const u8,
@@ -291,6 +332,8 @@ export fn home_tsc_transpile_module(
     errdefer if (module_binding) |b| c_alloc.free(b);
     var import_binding: ?[]u8 = null;
     errdefer if (import_binding) |b| c_alloc.free(b);
+    var eval_deps_binding: ?[]u8 = null;
+    errdefer if (eval_deps_binding) |b| c_alloc.free(b);
 
     if (is_esm) {
         suffix = 0;
@@ -312,6 +355,17 @@ export fn home_tsc_transpile_module(
         }
         options.emit.commonjs_import_binding = import_binding;
         options.emit.live_cjs_imports = true;
+        if (!top_await and hasHoistedExportOrReExport(&compilation.hir, &compilation.interner, compilation.root)) {
+            suffix = 0;
+            while (true) : (suffix += 1) {
+                const name = std.fmt.bufPrint(&buffer, "__home_eval_deps_{d}", .{suffix}) catch return 1;
+                if (compilation.interner.lookup(name) == null) {
+                    eval_deps_binding = c_alloc.dupe(u8, name) catch return 1;
+                    break;
+                }
+            }
+            options.emit.commonjs_eval_deps_binding = eval_deps_binding;
+        }
     }
 
     const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch return 1;
@@ -326,6 +380,8 @@ export fn home_tsc_transpile_module(
         .import_len = if (import_binding) |b| b.len else 0,
         .dynamic_ptr = dynamic_binding.ptr,
         .dynamic_len = dynamic_binding.len,
+        .eval_deps_ptr = if (eval_deps_binding) |b| b.ptr else null,
+        .eval_deps_len = if (eval_deps_binding) |b| b.len else 0,
         .static_imports_ptr = static_json.ptr,
         .static_imports_len = static_json.len,
         .is_esm = if (is_esm) 1 else 0,

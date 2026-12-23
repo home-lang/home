@@ -207,6 +207,11 @@ pub const Options = struct {
     /// Host-only dynamic loader, separate from synchronous source require and
     /// prelinked static imports. The host returns the actual loading promise.
     commonjs_dynamic_import_binding: ?[]const u8 = null,
+    /// Host-only dependency-evaluation hook for ECMA-262 ESM function hoisting
+    /// across module cycles. When set alongside `commonjs_import_binding`, live
+    /// export getters for exported top-level function declarations are emitted
+    /// before `<binding>();`, followed by import initialization and body code.
+    commonjs_eval_deps_binding: ?[]const u8 = null,
     /// When true alongside `module_kind == .commonjs`, emit static ESM default
     /// and named imports as live property reads on the imported module namespace
     /// binding instead of snapshotting them into local `const` destructurings.
@@ -1191,6 +1196,13 @@ pub const Printer = struct {
                 try self.emitLeadingJsDoc(stmts[first_statement]);
                 try self.printStatement(stmts[first_statement]);
                 try self.write(self.options.newline);
+            }
+            // ECMA-262 Source Text Module InitializeEnvironment instantiates
+            // exported top-level FunctionDeclarations and re-export bindings
+            // before any dependency body executes so cyclic importers observe
+            // live function exports (including through `export *` / named re-exports).
+            if (self.options.commonjs_eval_deps_binding) |eval_deps_binding| {
+                try self.emitHoistedCjsPrelude(stmts[first_statement..], eval_deps_binding);
             }
             for (stmts[first_statement..]) |stmt| {
                 if (self.hir.kindOf(stmt) != .import_decl) continue;
@@ -9555,6 +9567,110 @@ pub const Printer = struct {
         try self.write(") | 0)");
     }
 
+    fn isHoistedCjsFnDecl(self: *const Printer, decl: NodeId) bool {
+        if (decl == hir_mod.none_node_id or self.hir.kindOf(decl) != .fn_decl) return false;
+        const f = hir_mod.fnDeclOf(self.hir, decl);
+        return f.body != hir_mod.none_node_id and decoratorBoundName(self.hir, decl) != null;
+    }
+
+    fn emitHoistedCjsReExport(self: *Printer, stmt: NodeId, ex: hir_mod.ExportPayload) !void {
+        const re_export_module = self.interner.get(ex.raw_module orelse ex.module);
+        if (re_export_module.len == 0) return;
+        if (ex.is_namespace) {
+            const alias = self.interner.get(ex.namespace_alias);
+            if (alias.len > 0) {
+                try self.printCjsExportGetterStart(alias);
+                try self.printStaticImport(re_export_module);
+                try self.printCjsExportGetterEnd();
+            } else {
+                try self.write("Object.keys(");
+                try self.printStaticImport(re_export_module);
+                try self.write(").forEach(function (k) { if (k !== \"default\" && !Object.prototype.hasOwnProperty.call(");
+                try self.write(self.options.commonjs_module_binding orelse "module");
+                try self.write(".exports, k)) Object.defineProperty(");
+                try self.write(self.options.commonjs_module_binding orelse "module");
+                try self.write(".exports, k, { enumerable: true, configurable: true, get: function () { return ");
+                try self.printStaticImport(re_export_module);
+                try self.write("[k]; } }); })");
+                try self.writeSemi();
+            }
+            return;
+        }
+        for (hir_mod.exportNamed(self.hir, stmt)) |spec| {
+            if (self.hir.kindOf(spec) != .import_specifier) continue;
+            const sp = hir_mod.importSpecifierOf(self.hir, spec);
+            try self.printCjsExportGetterStart(self.interner.get(sp.local));
+            try self.printStaticImport(re_export_module);
+            try self.write("[");
+            try self.printQuotedString(self.interner.get(sp.imported), false);
+            try self.write("]");
+            try self.printCjsExportGetterEnd();
+        }
+    }
+
+    fn emitHoistedCjsPrelude(self: *Printer, stmts: []const NodeId, eval_deps_binding: []const u8) !void {
+        var top_fn_names: std.AutoHashMapUnmanaged(StringId, void) = .empty;
+        defer top_fn_names.deinit(self.gpa);
+        for (stmts) |stmt| {
+            if (self.isHoistedCjsFnDecl(stmt)) {
+                if (decoratorBoundName(self.hir, stmt)) |n| {
+                    try top_fn_names.put(self.gpa, n, {});
+                }
+            }
+        }
+        var has_hoisted_fn = false;
+        var has_re_export = false;
+        for (stmts) |stmt| {
+            if (self.hir.kindOf(stmt) != .export_decl) continue;
+            const ex = hir_mod.exportOf(self.hir, stmt);
+            if (ex.is_type_only or ex.is_export_equals) continue;
+            if (ex.decl != hir_mod.none_node_id) {
+                if (self.isHoistedCjsFnDecl(ex.decl)) {
+                    has_hoisted_fn = true;
+                    const n = decoratorBoundName(self.hir, ex.decl).?;
+                    const local_name = self.interner.get(n);
+                    const export_name = if (ex.is_default) "default" else local_name;
+                    try self.printCjsExportGetterStart(export_name);
+                    try self.write(local_name);
+                    try self.printCjsExportGetterEnd();
+                    try self.write(self.options.newline);
+                }
+                continue;
+            }
+            const re_export_module = self.interner.get(ex.raw_module orelse ex.module);
+            if (ex.is_namespace or re_export_module.len > 0) {
+                if (re_export_module.len > 0) has_re_export = true;
+                continue;
+            }
+            for (hir_mod.exportNamed(self.hir, stmt)) |spec| {
+                if (self.hir.kindOf(spec) != .import_specifier) continue;
+                const sp = hir_mod.importSpecifierOf(self.hir, spec);
+                if (!top_fn_names.contains(sp.imported)) continue;
+                has_hoisted_fn = true;
+                try self.printCjsExportGetterStart(self.interner.get(sp.local));
+                try self.write(self.interner.get(sp.imported));
+                try self.printCjsExportGetterEnd();
+                try self.write(self.options.newline);
+            }
+        }
+        if (!has_hoisted_fn and !has_re_export) return;
+        try self.write(eval_deps_binding);
+        if (has_re_export) {
+            try self.write("(function () { ");
+            for (stmts) |stmt| {
+                if (self.hir.kindOf(stmt) != .export_decl) continue;
+                const ex = hir_mod.exportOf(self.hir, stmt);
+                if (ex.is_type_only or ex.is_export_equals or ex.decl != hir_mod.none_node_id) continue;
+                try self.emitHoistedCjsReExport(stmt, ex);
+            }
+            try self.write(" })");
+        } else {
+            try self.write("()");
+        }
+        try self.writeSemi();
+        try self.write(self.options.newline);
+    }
+
     fn printExportCjs(self: *Printer, node: NodeId, ex: hir_mod.ExportPayload) !void {
         // `export default <decl>` → `module.exports.default = <expr>`.
         if (ex.is_default) {
@@ -9565,8 +9681,9 @@ pub const Printer = struct {
                     const name_str = self.interner.get(n);
                     if (name_str.len > 0) {
                         // Named `export default function f() {}` / `export default class C {}`:
-                        // emit declaration, then export its binding.
+                        // emit declaration, then export its binding (unless already hoisted as a live getter).
                         try self.printNonIndentStatement(ex.decl);
+                        if (self.options.commonjs_eval_deps_binding != null and self.isHoistedCjsFnDecl(ex.decl)) return;
                         if (self.options.live_cjs_imports) {
                             try self.printCjsExportGetterStart("default");
                             try self.write(name_str);
@@ -9593,6 +9710,7 @@ pub const Printer = struct {
         // Exported declarations expose the local binding(s) through getters.
         if (ex.decl != hir_mod.none_node_id) {
             try self.printNonIndentStatement(ex.decl);
+            if (self.options.commonjs_eval_deps_binding != null and self.isHoistedCjsFnDecl(ex.decl)) return;
             try self.emitCjsExportGettersForDecl(ex.decl);
             return;
         }
@@ -18362,6 +18480,46 @@ test "emit: sound JIT lowers readonly numeric arrays to Float64Array (#819)" {
     try T.expect(std.mem.indexOf(u8, jit_out, "const vec = new Float64Array([0, 1, 2]);") != null);
     // Plain mutable `number[]` stays an Array so `.push()` etc. preserve semantics.
     try T.expect(std.mem.indexOf(u8, jit_out, "const dynamic = [1, 2, 3];") != null);
+}
+
+test "emit: cjs eval_deps hook hoists exported function getters ahead of dependency evaluation" {
+    const source =
+        \\export * from "./dep";
+        \\export function fillString(c: string, n: number) { return c.repeat(n); }
+        \\export default function mainFn() { return 1; }
+        \\function helper() { return 2; }
+        \\export { helper as aliasedHelper };
+    ;
+    const out = try emitWithOpts(source, .{
+        .module_kind = .commonjs,
+        .commonjs_module_binding = "__m",
+        .commonjs_import_binding = "__imp",
+        .commonjs_eval_deps_binding = "__deps",
+    });
+    defer T.allocator.free(out);
+
+    const fill_pos = std.mem.indexOf(u8, out, "Object.defineProperty(__m.exports, \"fillString\",") orelse return error.TestUnexpectedResult;
+    const def_pos = std.mem.indexOf(u8, out, "Object.defineProperty(__m.exports, \"default\",") orelse return error.TestUnexpectedResult;
+    const alias_pos = std.mem.indexOf(u8, out, "Object.defineProperty(__m.exports, \"aliasedHelper\",") orelse return error.TestUnexpectedResult;
+    const deps_pos = std.mem.indexOf(u8, out, "__deps(function () { ") orelse return error.TestUnexpectedResult;
+    const star_pos = std.mem.indexOf(u8, out, "Object.keys(__imp(\"./dep\"))") orelse return error.TestUnexpectedResult;
+
+    try T.expect(fill_pos < deps_pos);
+    try T.expect(def_pos < deps_pos);
+    try T.expect(alias_pos < deps_pos);
+    try T.expect(deps_pos < star_pos);
+    // Must not overwrite hoisted getter-only `default` with assignment in strict mode.
+    try T.expect(std.mem.indexOf(u8, out, "__m.exports.default = mainFn") == null);
+
+    // Module with no hoisted function exports and no re-exports omits the hook.
+    const plain = try emitWithOpts("export const x = 1;\n", .{
+        .module_kind = .commonjs,
+        .commonjs_module_binding = "__m",
+        .commonjs_import_binding = "__imp",
+        .commonjs_eval_deps_binding = "__deps",
+    });
+    defer T.allocator.free(plain);
+    try T.expect(std.mem.indexOf(u8, plain, "__deps") == null);
 }
 
 test "emit: sparse array literals preserve trailing holes" {

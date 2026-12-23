@@ -198,6 +198,7 @@
     }
     return root;
   }
+  let instantiatingGraph = false;
   function prepare(record, asMain, parent) {
     const payload = record.payload;
     const module = new Module(payload.path, parent);
@@ -230,7 +231,10 @@
       if (dependency.state === 'failed') throw dependency.error;
       if (dependency.asynchronous && dependency.state !== 'evaluated') throw moduleError('ERR_HOME_MODULE_LINK', `Async dependency not evaluated: ${request}`);
       const mod = dependency.module || Module._cache[dependency.payload.path];
-      if (!mod) throw moduleError('ERR_HOME_MODULE_LINK', `Dependency module not initialized: ${request}`);
+      if (!mod) {
+        if (instantiatingGraph) return {};
+        throw moduleError('ERR_HOME_MODULE_LINK', `Dependency module not initialized: ${request}`);
+      }
       return mod.exports;
     }
     function dynamicImport(specifier, options) {
@@ -278,7 +282,7 @@
         return evaluateAsync(root, false, []);
       }).then(namespaceFor);
     }
-    record.execute = function() {
+    record.execute = function(evalDepsFn) {
       if (payload.format === 'json') {
         module.exports = JSON.parse(payload.source);
         return;
@@ -298,13 +302,210 @@
       // Attribute retained function/async frames to this emitted module. The
       // encoded file URL keeps path line breaks out of the directive; the
       // suffix distinguishes generated positions from original TS locations.
-      const factorySource = `(function(${payload.metaBinding}, module, ${payload.importBinding || '__home_unused_import'}, ${payload.dynamicImportBinding || '__home_unused_dynamic_import'}) { return ${!payload.esModule && record.asynchronous ? 'async ' : ''}function(exports, require, ${payload.moduleBinding || 'module'}, __filename, __dirname) {\n${strict}${source}\n}; })\n//# sourceURL=${metadata.url}?home-emitted`;
+      const factorySource = `(function(${payload.metaBinding}, module, ${payload.importBinding || '__home_unused_import'}, ${payload.dynamicImportBinding || '__home_unused_dynamic_import'}, ${payload.evalDepsBinding || '__home_unused_eval_deps'}) { return ${!payload.esModule && record.asynchronous ? 'async ' : ''}function(exports, require, ${payload.moduleBinding || 'module'}, __filename, __dirname) {\n${strict}${source}\n}; })\n//# sourceURL=${metadata.url}?home-emitted`;
       // Zig-js retains the directive without a new evaluation boundary, so
       // its enclosing evaluation budget remains shared across module loads.
       const factory = rawEvaluate ? rawEvaluate(factorySource, `${metadata.url}?home-emitted`) : (0, eval)(factorySource);
-      const wrapper = factory(metadata, module, staticImport, dynamicImport);
+      const wrapper = factory(metadata, module, staticImport, dynamicImport, evalDepsFn || function() {});
       return wrapper.call(payload.esModule ? undefined : module.exports, module.exports, localRequire, module, payload.path, directory);
     };
+  }
+  function hasHoistHook(record) {
+    return !!(
+      record &&
+      !record.builtin &&
+      record.payload &&
+      record.payload.esModule &&
+      record.payload.evalDepsBinding &&
+      record.payload.source.indexOf(record.payload.evalDepsBinding) !== -1
+    );
+  }
+  function graphHasCycle(root) {
+    const visiting = new Set();
+    const visited = new Set();
+    function dfs(rec) {
+      if (!rec || rec.builtin || rec.asynchronous || rec.state === 'evaluated' || rec.state === 'evaluating') return false;
+      if (visiting.has(rec)) return true;
+      if (visited.has(rec)) return false;
+      visiting.add(rec);
+      for (let i = 0; i < rec.dependencies.length; i++) {
+        if (dfs(rec.dependencies[i].record)) return true;
+      }
+      visiting.delete(rec);
+      visited.add(rec);
+      return false;
+    }
+    return dfs(root);
+  }
+  function recordDependsOn(start, target) {
+    if (start === target) return true;
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur || seen.has(cur)) continue;
+      seen.add(cur);
+      if (cur === target) return true;
+      if (cur.dependencies) {
+        for (let i = 0; i < cur.dependencies.length; i++) {
+          stack.push(cur.dependencies[i].record);
+        }
+      }
+    }
+    return false;
+  }
+  function evaluateSyncCyclicGraph(root, asMain, parent) {
+    const postOrder = [];
+    const seen = new Set();
+    function collect(rec) {
+      if (!rec || rec.builtin || seen.has(rec)) return;
+      if (rec.asynchronous) throw moduleError('ERR_REQUIRE_ASYNC_MODULE', `require() cannot evaluate an async module graph: ${rec.payload.path}`);
+      if (rec.state === 'failed') {
+        if (rec.payload.esModule || !rec.module) throw rec.error;
+        rec.state = 'linked';
+      }
+      const cachedModule = Module._cache[rec.payload.path];
+      if (cachedModule) {
+        if (!rec.module) rec.module = cachedModule;
+        return;
+      }
+      seen.add(rec);
+      for (let i = 0; i < rec.dependencies.length; i++) {
+        collect(rec.dependencies[i].record);
+      }
+      postOrder.push(rec);
+    }
+    collect(root);
+    if (postOrder.length === 0) return root;
+
+    // Pre-instantiate every ESM record in the cyclic graph before any body runs
+    // so non-hoisting ESM members (e.g. `export const md5 = ...`) already have
+    // a live `module.exports` container when cyclic barrels run `export * from`.
+    for (let i = 0; i < postOrder.length; i++) {
+      const rec = postOrder[i];
+      if (rec.payload.esModule && !rec.module) {
+        prepare(rec, rec === root ? asMain : false, rec === root ? parent : undefined);
+        rec.state = 'instantiating';
+      }
+    }
+
+    const reExportWirers = [];
+    const enteredRecords = [];
+    let failedRecord = null;
+
+    function evaluateSingleDirect(rec, isMainRec, parentRec) {
+      if (rec.state === 'evaluated' || rec.state === 'evaluating') return rec;
+      if (rec.state !== 'instantiating') {
+        const cachedModule = Module._cache[rec.payload.path];
+        if (cachedModule) {
+          if (!rec.module) rec.module = cachedModule;
+          return rec;
+        }
+        prepare(rec, isMainRec, parentRec);
+      }
+      rec.state = 'evaluating';
+      try {
+        rec.execute();
+        rec.module.loaded = true;
+        rec.state = 'evaluated';
+        return rec;
+      } catch (error) {
+        if (!failedRecord) failedRecord = rec;
+        rec.error = error;
+        rec.state = 'failed';
+        if (!rec.payload.esModule) {
+          delete Module._cache[rec.payload.path];
+          if (parentRec && parentRec.children) {
+            const index = parentRec.children.indexOf(rec.module);
+            if (index !== -1) parentRec.children.splice(index, 1);
+          }
+        }
+        throw error;
+      }
+    }
+
+    function runStep(idx) {
+      let cur = idx;
+      while (cur >= 0 && !hasHoistHook(postOrder[cur])) {
+        cur -= 1;
+      }
+      if (cur < 0) {
+        instantiatingGraph = true;
+        try {
+          for (let pass = 0; pass < 8 && reExportWirers.length > 0; pass++) {
+            let before = 0;
+            for (let i = 0; i < enteredRecords.length; i++) {
+              before += Object.keys(enteredRecords[i].module.exports).length;
+            }
+            for (let i = 0; i < reExportWirers.length; i++) {
+              reExportWirers[i]();
+            }
+            let after = 0;
+            for (let i = 0; i < enteredRecords.length; i++) {
+              after += Object.keys(enteredRecords[i].module.exports).length;
+            }
+            if (after === before) break;
+          }
+        } finally {
+          instantiatingGraph = false;
+        }
+        for (let j = 0; j <= idx; j++) {
+          evaluateSingleDirect(postOrder[j], postOrder[j] === root ? asMain : false, postOrder[j] === root ? parent : undefined);
+        }
+        return;
+      }
+
+      const rec = postOrder[cur];
+      const isRoot = rec === root;
+      if (rec.state !== 'instantiating') {
+        prepare(rec, isRoot ? asMain : false, isRoot ? parent : undefined);
+      }
+      rec.state = 'evaluating';
+      enteredRecords.push(rec);
+      let bodyStarted = false;
+      try {
+        rec.execute(function(wireReExports) {
+          if (typeof wireReExports === 'function') reExportWirers.push(wireReExports);
+          runStep(cur - 1);
+          bodyStarted = true;
+        });
+        rec.module.loaded = true;
+        rec.state = 'evaluated';
+      } catch (error) {
+        if (!failedRecord) failedRecord = rec;
+        if (!bodyStarted && failedRecord !== rec && !recordDependsOn(rec, failedRecord)) {
+          rec.state = 'linked';
+          delete rec.module;
+          delete Module._cache[rec.payload.path];
+        } else {
+          rec.error = error;
+          rec.state = 'failed';
+        }
+        throw error;
+      }
+      for (let j = cur + 1; j <= idx; j++) {
+        evaluateSingleDirect(postOrder[j], postOrder[j] === root ? asMain : false, postOrder[j] === root ? parent : undefined);
+      }
+    }
+
+    try {
+      runStep(postOrder.length - 1);
+    } catch (error) {
+      for (let i = 0; i < postOrder.length; i++) {
+        const rec = postOrder[i];
+        if (rec.state !== 'instantiating') continue;
+        if (failedRecord && !recordDependsOn(rec, failedRecord)) {
+          rec.state = 'linked';
+          delete rec.module;
+          delete Module._cache[rec.payload.path];
+        } else {
+          rec.error = error;
+          rec.state = 'failed';
+        }
+      }
+      throw error;
+    }
+    return root;
   }
   function evaluateSync(record, asMain, parent) {
     if (record.builtin || (record.mocked && record.state === 'evaluated' && record.module)) return record;
@@ -318,13 +519,24 @@
       if (!record.module) record.module = cachedModule;
       return record;
     }
+    if (record.payload.esModule && graphHasCycle(record)) {
+      return evaluateSyncCyclicGraph(record, asMain, parent);
+    }
     record.state = 'evaluating';
     prepare(record, asMain, parent);
     try {
-      record.dependencies.forEach(function(edge) {
-        evaluateSync(edge.record, false);
-      });
-      record.execute();
+      if (hasHoistHook(record)) {
+        record.execute(function() {
+          record.dependencies.forEach(function(edge) {
+            evaluateSync(edge.record, false);
+          });
+        });
+      } else {
+        record.dependencies.forEach(function(edge) {
+          evaluateSync(edge.record, false);
+        });
+        record.execute();
+      }
       record.module.loaded = true;
       record.state = 'evaluated';
       return record;
