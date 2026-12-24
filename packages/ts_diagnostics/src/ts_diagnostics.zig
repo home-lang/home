@@ -416,18 +416,23 @@ fn extractLine(source: []const u8, line_no: u32) ?[]const u8 {
 }
 
 /// Convert a byte position (0-based) into a (line, col) pair (1-based,
-/// matching tsc).
+/// matching tsc, with `col` measured in UTF-16 code units).
 pub fn positionToLineCol(source: []const u8, pos: u32) struct { line: u32, col: u32 } {
     var line: u32 = 1;
     var col: u32 = 1;
-    var i: u32 = 0;
-    while (i < pos and i < source.len) : (i += 1) {
+    const limit: usize = @min(@as(usize, pos), source.len);
+    var i: usize = 0;
+    while (i < limit) {
         if (source[i] == '\n') {
             line += 1;
             col = 1;
-        } else {
-            col += 1;
+            i += 1;
+            continue;
         }
+        const seq_len = std.unicode.utf8ByteSequenceLength(source[i]) catch 1;
+        const step: usize = if (i + seq_len <= source.len) seq_len else 1;
+        col += if (step == 4) 2 else 1;
+        i += step;
     }
     return .{ .line = line, .col = col };
 }
