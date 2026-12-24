@@ -29,7 +29,9 @@ const d_hm = @import("d_hm");
 const StringInterner = ts_driver.StringInterner;
 const source_owners = ts_driver.source_owners;
 
-fn noResolveEnabled(options: ts_driver.CompileOptions) bool {
+/// Effective `noResolve` for a set of compile options. `Program.no_resolve`
+/// only mirrors this once a load/compile entry point has run.
+pub fn noResolveEnabled(options: ts_driver.CompileOptions) bool {
     return if (options.pub_tsconfig) |cfg| cfg.compiler_options.no_resolve orelse options.no_resolve else options.no_resolve;
 }
 
