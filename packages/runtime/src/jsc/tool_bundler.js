@@ -651,8 +651,11 @@
     const strict = mod.esModule ? '"use strict";\n' : '';
     const fnPrefix = isAsyncMod ? 'async function' : 'function';
     const depObj = `{${staticDepEntries.join(',')}}`;
+    // Give bundled ESM modules their own inner arrow scope so top-level
+    // `const require = createRequire(import.meta.url)` (or local `exports` /
+    // `__filename` / `__dirname`) does not collide with the factory parameters.
     const body = mod.esModule
-      ? `${strict}${mod.code}`
+      ? `${strict}return (${isAsyncMod ? 'async ' : ''}() => {\n${mod.code}\n})();`
       : mod.code;
 
     return `${mod.id}:[${depObj},${mod.esModule ? 1 : 0},${isAsyncMod ? 1 : 0},${fnPrefix}(exports,require,${modName},__filename,__dirname,${metaName},${importName},${dynName}){\n${body}\n}]`;
@@ -684,7 +687,7 @@
       'function __makeReq(deps) {',
       '  return function __req(s) {',
       '    var d = deps[s];',
-      `    if (d) { if ("i" in d) return __load(d.i); return ${extCjs}; }`,
+      `    if (d) { if ("i" in d) { var ex = __load(d.i); return (__m[d.i] && __m[d.i][1] && ex && typeof ex === "object" && __hasOwn.call(ex, "module.exports")) ? ex["module.exports"] : ex; } return ${extCjs}; }`,
       `    ${fallbackReq}`,
       '  };',
       '}',

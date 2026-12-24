@@ -111,6 +111,11 @@ pub fn resolveWithOverride(
     }
 }
 
+fn isInsideNodeModules(path: []const u8) bool {
+    return std.mem.indexOf(u8, path, "/node_modules/") != null or
+        std.mem.indexOf(u8, path, "\\node_modules\\") != null;
+}
+
 fn resolveFromConfigPath(
     allocator: std.mem.Allocator,
     temporary: std.mem.Allocator,
@@ -123,6 +128,11 @@ fn resolveFromConfigPath(
     const result = try config_graph.resolve(allocator, temporary, disk.fs(), path);
     if (result.failure) |failure| {
         if (disk.invalid_source) return error.InvalidRuntimeConfig;
+        // Published packages inside node_modules often ship a tsconfig.json
+        // extending a dev-only shared config (e.g. "@ljharb/tsconfig") that is
+        // not installed in consumers. Fall through to normal package lookup
+        // instead of aborting runtime module resolution.
+        if (failure.kind == .missing and isInsideNodeModules(path)) return null;
         const message = try config_graph.formatFailure(temporary, failure);
         std.debug.print("home-tool tsconfig: {s}\n", .{message});
         return error.InvalidRuntimeConfig;

@@ -972,6 +972,14 @@
     // resolution procedure may call it, as native dynamic import does.
     return namespace;
   }
+  function unwrapCjsModuleExports(record, exports) {
+    if (record && !record.builtin && record.payload && record.payload.esModule &&
+        exports !== null && (typeof exports === 'object' || typeof exports === 'function') &&
+        Object.prototype.hasOwnProperty.call(exports, 'module.exports')) {
+      return exports['module.exports'];
+    }
+    return exports;
+  }
   function load(specifier, parent, asMain) {
     if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
       return mockedRecords[specifier].module.exports;
@@ -987,14 +995,14 @@
     const cached = Module._cache[filename];
     if (cached) {
       attachChild(parent, cached);
-      return cached.exports;
+      return unwrapCjsModuleExports(known, cached.exports);
     }
     // CommonJS cache eviction means the next load reads and compiles the
     // current file, including a retry after a throwing or rewritten module.
     // ESM linkage/error identity remains owned by its separate module record.
     if (known && !known.payload.esModule) delete records[filename];
     const record = evaluateSync(graph(filename, parentPath(parent)), asMain, parent);
-    return record.builtin ? record.exports : record.module.exports;
+    return record.builtin ? record.exports : unwrapCjsModuleExports(record, record.module.exports);
   }
   Home.startModule = function(specifier) {
     let state = 'pending';
