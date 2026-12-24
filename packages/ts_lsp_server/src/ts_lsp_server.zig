@@ -500,8 +500,8 @@ pub fn renderHoverResult(gpa: std.mem.Allocator, hover: ts_lsp.HoverResult) ![]u
 pub fn renderDefinitionResult(gpa: std.mem.Allocator, def: ts_lsp.Definition) ![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(gpa);
-    try buf.appendSlice(gpa, "[{\"uri\":\"file://");
-    try writeJsonStringContents(&buf, gpa, def.file);
+    try buf.appendSlice(gpa, "[{\"uri\":\"");
+    try writeFileUri(&buf, gpa, def.file);
     try buf.appendSlice(gpa, "\",\"range\":");
     try writeRange(&buf, gpa, def.span);
     try buf.appendSlice(gpa, "}]");
@@ -515,8 +515,8 @@ pub fn renderReferencesResult(gpa: std.mem.Allocator, refs: []const ts_lsp.Span)
     try buf.append(gpa, '[');
     for (refs, 0..) |s, i| {
         if (i > 0) try buf.append(gpa, ',');
-        try buf.appendSlice(gpa, "{\"uri\":\"file://");
-        try writeJsonStringContents(&buf, gpa, s.file);
+        try buf.appendSlice(gpa, "{\"uri\":\"");
+        try writeFileUri(&buf, gpa, s.file);
         try buf.appendSlice(gpa, "\",\"range\":");
         try writeRange(&buf, gpa, s);
         try buf.append(gpa, '}');
@@ -572,6 +572,30 @@ fn lspCompletionItemKind(k: ts_lsp.CompletionItem.ItemKind) u8 {
         .keyword => 14,
         .member => 5,
     };
+}
+
+/// Write a filesystem path as a percent-encoded `file://` URI suitable for
+/// embedding inside a JSON string value. Encodes spaces, `#`, `?`, `%`, and
+/// non-ASCII/control bytes per RFC 8089 and normalizes Windows `C:\...` paths
+/// to `file:///C:/...`.
+pub fn writeFileUri(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, path: []const u8) !void {
+    const hex = "0123456789ABCDEF";
+    try buf.appendSlice(gpa, "file://");
+    if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') {
+        try buf.append(gpa, '/');
+    }
+    for (path) |raw_c| {
+        const c: u8 = if (raw_c == '\\') '/' else raw_c;
+        const safe = (c >= 'A' and c <= 'Z') or
+            (c >= 'a' and c <= 'z') or
+            (c >= '0' and c <= '9') or
+            c == '/' or c == '-' or c == '.' or c == '_' or c == '~' or c == ':' or c == '@';
+        if (safe) {
+            try buf.append(gpa, c);
+        } else {
+            try buf.appendSlice(gpa, &[_]u8{ '%', hex[c >> 4], hex[c & 0x0f] });
+        }
+    }
 }
 
 /// Strip a `file://` prefix from a URI, returning the bare filesystem
@@ -758,11 +782,29 @@ pub fn decodeJsonString(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
             'f' => try out.append(gpa, 0x0c),
             'u' => {
                 if (i + 5 >= raw.len) return error.InvalidEscape;
-                const cp = try std.fmt.parseInt(u21, raw[i + 2 .. i + 6], 16);
+                const unit = try std.fmt.parseInt(u16, raw[i + 2 .. i + 6], 16);
+                i += 4;
+                var cp: u21 = unit;
+                if (unit >= 0xD800 and unit <= 0xDBFF) {
+                    // High surrogate: combine with following `\uXXXX` low surrogate when present.
+                    if (i + 7 < raw.len and raw[i + 2] == '\\' and raw[i + 3] == 'u') {
+                        const lo = std.fmt.parseInt(u16, raw[i + 4 .. i + 8], 16) catch 0;
+                        if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                            cp = 0x10000 + (@as(u21, unit - 0xD800) << 10) + @as(u21, lo - 0xDC00);
+                            i += 6;
+                        } else {
+                            cp = 0xFFFD;
+                        }
+                    } else {
+                        cp = 0xFFFD;
+                    }
+                } else if (unit >= 0xDC00 and unit <= 0xDFFF) {
+                    // Unpaired low surrogate: emit U+FFFD rather than failing UTF-8 encoding.
+                    cp = 0xFFFD;
+                }
                 var ubuf: [4]u8 = undefined;
                 const n = try std.unicode.utf8Encode(cp, &ubuf);
                 try out.appendSlice(gpa, ubuf[0..n]);
-                i += 4;
             },
             else => return error.InvalidEscape,
         }
@@ -1051,7 +1093,8 @@ pub fn handleDefinition(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -1064,8 +1107,8 @@ pub fn handleDefinition(
     if (service.gotoDefinition(path, byte_pos)) |def| {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(gpa);
-        try buf.appendSlice(gpa, "{\"uri\":\"file://");
-        try writeJsonStringContents(&buf, gpa, def.file);
+        try buf.appendSlice(gpa, "{\"uri\":\"");
+        try writeFileUri(&buf, gpa, def.file);
         try buf.appendSlice(gpa, "\",\"range\":");
         try writeRange(&buf, gpa, def.span);
         try buf.append(gpa, '}');
@@ -1104,7 +1147,8 @@ pub fn handleTypeDefinition(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -1117,8 +1161,8 @@ pub fn handleTypeDefinition(
     if (service.typeDefinition(path, byte_pos)) |def| {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(gpa);
-        try buf.appendSlice(gpa, "{\"uri\":\"file://");
-        try writeJsonStringContents(&buf, gpa, def.file);
+        try buf.appendSlice(gpa, "{\"uri\":\"");
+        try writeFileUri(&buf, gpa, def.file);
         try buf.appendSlice(gpa, "\",\"range\":");
         try writeRange(&buf, gpa, def.span);
         try buf.append(gpa, '}');
@@ -1140,8 +1184,8 @@ fn writeCallHierarchyItem(
     try buf.appendSlice(gpa, "\",\"kind\":");
     var nbuf: [4]u8 = undefined;
     try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{lspSymbolKind(item.kind)}));
-    try buf.appendSlice(gpa, ",\"uri\":\"file://");
-    try writeJsonStringContents(buf, gpa, item.span.file);
+    try buf.appendSlice(gpa, ",\"uri\":\"");
+    try writeFileUri(buf, gpa, item.span.file);
     try buf.appendSlice(gpa, "\",\"range\":");
     try writeRange(buf, gpa, item.span);
     try buf.appendSlice(gpa, ",\"selectionRange\":");
@@ -1289,8 +1333,8 @@ fn writeTypeHierarchyItem(
     try buf.appendSlice(gpa, "\",\"kind\":");
     var nbuf: [4]u8 = undefined;
     try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{lspSymbolKind(item.kind)}));
-    try buf.appendSlice(gpa, ",\"uri\":\"file://");
-    try writeJsonStringContents(buf, gpa, item.span.file);
+    try buf.appendSlice(gpa, ",\"uri\":\"");
+    try writeFileUri(buf, gpa, item.span.file);
     try buf.appendSlice(gpa, "\",\"range\":");
     try writeRange(buf, gpa, item.span);
     try buf.appendSlice(gpa, ",\"selectionRange\":");
@@ -1426,7 +1470,8 @@ pub fn handleReferences(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "[]");
@@ -1477,8 +1522,8 @@ pub fn handleImplementation(
     try buf.append(gpa, '[');
     for (defs, 0..) |d, i| {
         if (i > 0) try buf.append(gpa, ',');
-        try buf.appendSlice(gpa, "{\"uri\":\"file://");
-        try writeJsonStringContents(&buf, gpa, d.file);
+        try buf.appendSlice(gpa, "{\"uri\":\"");
+        try writeFileUri(&buf, gpa, d.file);
         try buf.appendSlice(gpa, "\",\"range\":");
         try writeRange(&buf, gpa, d.span);
         try buf.append(gpa, '}');
@@ -1499,7 +1544,8 @@ pub fn handleDocumentLink(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const links = try service.documentLinks(gpa, path);
     defer ts_lsp.freeDocumentLinks(gpa, links);
@@ -1511,8 +1557,8 @@ pub fn handleDocumentLink(
         if (i > 0) try buf.append(gpa, ',');
         try buf.appendSlice(gpa, "{\"range\":");
         try writeRange(&buf, gpa, l.span);
-        try buf.appendSlice(gpa, ",\"target\":\"file://");
-        try writeJsonStringContents(&buf, gpa, l.target);
+        try buf.appendSlice(gpa, ",\"target\":\"");
+        try writeFileUri(&buf, gpa, l.target);
         try buf.appendSlice(gpa, "\",\"tooltip\":\"");
         try writeJsonStringContents(&buf, gpa, l.tooltip);
         try buf.appendSlice(gpa, "\"}");
@@ -1775,7 +1821,8 @@ pub fn handleRename(
     const new_name_raw = findJsonStringField(params_json, "newName") orelse return error.MissingNewName;
     const new_name = try decodeJsonString(gpa, new_name_raw);
     defer gpa.free(new_name);
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -1810,8 +1857,7 @@ pub fn handleRename(
         if (!first) try buf.append(gpa, ',');
         first = false;
         try buf.append(gpa, '"');
-        try buf.appendSlice(gpa, "file://");
-        try writeJsonStringContents(&buf, gpa, entry.key_ptr.*);
+        try writeFileUri(&buf, gpa, entry.key_ptr.*);
         try buf.appendSlice(gpa, "\":[");
         for (entry.value_ptr.*.items, 0..) |edit_idx, i| {
             if (i > 0) try buf.append(gpa, ',');
@@ -1839,7 +1885,8 @@ pub fn handlePrepareRename(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -2023,8 +2070,8 @@ pub fn handleWorkspaceSymbol(
         try buf.appendSlice(gpa, "\",\"kind\":");
         var nbuf: [4]u8 = undefined;
         try buf.appendSlice(gpa, try std.fmt.bufPrint(&nbuf, "{d}", .{lspSymbolKind(sym.kind)}));
-        try buf.appendSlice(gpa, ",\"location\":{\"uri\":\"file://");
-        try writeJsonStringContents(&buf, gpa, sym.span.file);
+        try buf.appendSlice(gpa, ",\"location\":{\"uri\":\"");
+        try writeFileUri(&buf, gpa, sym.span.file);
         try buf.appendSlice(gpa, "\",\"range\":");
         try writeRange(&buf, gpa, sym.span);
         try buf.appendSlice(gpa, "}}");
@@ -2034,9 +2081,9 @@ pub fn handleWorkspaceSymbol(
 }
 
 /// Handle a `textDocument/codeAction` JSON-RPC request: extract the
-/// URI, route to `Service.codeActions`, and emit an LSP
-/// `CodeAction[]` array (each item has `title`, `kind`, and an `edit`
-/// `WorkspaceEdit`). Caller owns the returned slice.
+/// URI, route to `Service.codeActions`, filter by optional `params.range`,
+/// and emit an LSP `CodeAction[]` array (each item has `title`, `kind`,
+/// and an `edit` `WorkspaceEdit`). Caller owns the returned slice.
 pub fn handleCodeAction(
     service: *ts_lsp.Service,
     gpa: std.mem.Allocator,
@@ -2044,7 +2091,23 @@ pub fn handleCodeAction(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
+
+    var has_range = false;
+    var range_start_line: i64 = 0;
+    var range_end_line: i64 = std.math.maxInt(i64);
+    if (findJsonRawField(params_json, "range")) |range_raw| {
+        has_range = true;
+        if (std.mem.indexOf(u8, range_raw, "\"start\":")) |sp| {
+            const sub = range_raw[sp..];
+            range_start_line = findJsonIntField(sub, "line") orelse 0;
+        }
+        if (std.mem.indexOf(u8, range_raw, "\"end\":")) |ep| {
+            const sub = range_raw[ep..];
+            range_end_line = findJsonIntField(sub, "line") orelse std.math.maxInt(i64);
+        }
+    }
 
     const actions = try service.codeActions(gpa, path);
     defer {
@@ -2062,8 +2125,24 @@ pub fn handleCodeAction(
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(gpa);
     try buf.append(gpa, '[');
-    for (actions, 0..) |action, i| {
-        if (i > 0) try buf.append(gpa, ',');
+    var emitted: usize = 0;
+    for (actions) |action| {
+        if (has_range and action.kind != .organize_imports and action.edits.len > 0) {
+            var intersects = false;
+            for (action.edits) |e| {
+                // Match by line intersection: a cursor at col 0 on `let x = 42;` should still
+                // offer quickfixes whose text edit inserts `: number` later on the same line.
+                const e_end_line: i64 = @intCast(e.end_line);
+                const e_start_line: i64 = @intCast(e.start_line);
+                if (e_end_line >= range_start_line and e_start_line <= range_end_line) {
+                    intersects = true;
+                    break;
+                }
+            }
+            if (!intersects) continue;
+        }
+        if (emitted > 0) try buf.append(gpa, ',');
+        emitted += 1;
         try buf.appendSlice(gpa, "{\"title\":\"");
         try writeJsonStringContents(&buf, gpa, action.title);
         try buf.appendSlice(gpa, "\",\"kind\":\"");
@@ -2095,8 +2174,7 @@ pub fn handleCodeAction(
             if (!first) try buf.append(gpa, ',');
             first = false;
             try buf.append(gpa, '"');
-            try buf.appendSlice(gpa, "file://");
-            try writeJsonStringContents(&buf, gpa, entry.key_ptr.*);
+            try writeFileUri(&buf, gpa, entry.key_ptr.*);
             try buf.appendSlice(gpa, "\":[");
             for (entry.value_ptr.*.items, 0..) |edit_idx, j| {
                 if (j > 0) try buf.append(gpa, ',');
@@ -2197,8 +2275,7 @@ pub fn handleExecuteCommand(
                 if (!first) try buf.append(gpa, ',');
                 first = false;
                 try buf.append(gpa, '"');
-                try buf.appendSlice(gpa, "file://");
-                try writeJsonStringContents(&buf, gpa, entry.key_ptr.*);
+                try writeFileUri(&buf, gpa, entry.key_ptr.*);
                 try buf.appendSlice(gpa, "\":[");
                 for (entry.value_ptr.*.items, 0..) |edit_idx, j| {
                     if (j > 0) try buf.append(gpa, ',');
@@ -2966,8 +3043,7 @@ pub fn handleWillRenameFiles(
         if (!first) try buf.append(gpa, ',');
         first = false;
         try buf.append(gpa, '"');
-        try buf.appendSlice(gpa, "file://");
-        try writeJsonStringContents(&buf, gpa, entry.key_ptr.*);
+        try writeFileUri(&buf, gpa, entry.key_ptr.*);
         try buf.appendSlice(gpa, "\":[");
         for (entry.value_ptr.*.items, 0..) |edit_idx, k| {
             if (k > 0) try buf.append(gpa, ',');
@@ -3242,27 +3318,34 @@ pub fn handleDidChangeWatchedFiles(
 }
 
 /// Convert a 0-based byte offset into a 0-based `(line, character)`
-/// LSP position. Walks `source` once. Used by `handleInlayHint` to
-/// project `Service.inlayHints` byte positions back into LSP space.
+/// LSP position, where `character` is measured in UTF-16 code units.
+/// Walks `source` once. Used by `handleInlayHint` to project
+/// `Service.inlayHints` byte positions back into LSP space.
 fn byteToLineCol(source: []const u8, byte_pos: u32) struct { line: u32, character: u32 } {
     var line: u32 = 0;
     var col: u32 = 0;
-    var i: u32 = 0;
-    while (i < byte_pos and i < source.len) : (i += 1) {
+    const limit: usize = @min(@as(usize, byte_pos), source.len);
+    var i: usize = 0;
+    while (i < limit) {
         if (source[i] == '\n') {
             line += 1;
             col = 0;
-        } else {
-            col += 1;
+            i += 1;
+            continue;
         }
+        const seq_len = std.unicode.utf8ByteSequenceLength(source[i]) catch 1;
+        const step: usize = if (i + seq_len <= source.len) seq_len else 1;
+        col += if (step == 4) 2 else 1;
+        i += step;
     }
     return .{ .line = line, .character = col };
 }
 
 /// Handle a `textDocument/inlayHint` JSON-RPC request: extract the
-/// URI, route to `Service.inlayHints`, and emit an LSP `InlayHint[]`
-/// array. Each hint carries a `position` (line/character), a `label`,
-/// and a numeric `kind`. Caller owns the returned slice.
+/// URI, route to `Service.inlayHints`, filter by optional `params.range`,
+/// and emit an LSP `InlayHint[]` array. Each hint carries a `position`
+/// (line/character), a `label`, and a numeric `kind`. Caller owns the
+/// returned slice.
 pub fn handleInlayHint(
     service: *ts_lsp.Service,
     gpa: std.mem.Allocator,
@@ -3270,12 +3353,32 @@ pub fn handleInlayHint(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "[]");
     };
     const f = service.program.fileById(file_id);
+
+    var has_range = false;
+    var range_start_line: i64 = 0;
+    var range_start_char: i64 = 0;
+    var range_end_line: i64 = std.math.maxInt(i64);
+    var range_end_char: i64 = std.math.maxInt(i64);
+    if (findJsonRawField(params_json, "range")) |range_raw| {
+        has_range = true;
+        if (std.mem.indexOf(u8, range_raw, "\"start\":")) |sp| {
+            const sub = range_raw[sp..];
+            range_start_line = findJsonIntField(sub, "line") orelse 0;
+            range_start_char = findJsonIntField(sub, "character") orelse 0;
+        }
+        if (std.mem.indexOf(u8, range_raw, "\"end\":")) |ep| {
+            const sub = range_raw[ep..];
+            range_end_line = findJsonIntField(sub, "line") orelse std.math.maxInt(i64);
+            range_end_char = findJsonIntField(sub, "character") orelse std.math.maxInt(i64);
+        }
+    }
 
     const hints = try service.inlayHints(gpa, path);
     defer {
@@ -3289,9 +3392,18 @@ pub fn handleInlayHint(
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(gpa);
     try buf.append(gpa, '[');
-    for (hints, 0..) |h, i| {
-        if (i > 0) try buf.append(gpa, ',');
+    var emitted: usize = 0;
+    for (hints) |h| {
         const pos = byteToLineCol(f.source, h.pos);
+        if (has_range) {
+            const pl: i64 = @intCast(pos.line);
+            const pc: i64 = @intCast(pos.character);
+            const before = pl < range_start_line or (pl == range_start_line and pc < range_start_char);
+            const after = pl > range_end_line or (pl == range_end_line and pc > range_end_char);
+            if (before or after) continue;
+        }
+        if (emitted > 0) try buf.append(gpa, ',');
+        emitted += 1;
         var nbuf: [64]u8 = undefined;
         const fmt = try std.fmt.bufPrint(
             &nbuf,
@@ -4009,8 +4121,8 @@ pub fn handleWorkspaceDiagnostic(
         if (!first_file) try buf.append(gpa, ',');
         first_file = false;
 
-        try buf.appendSlice(gpa, "{\"kind\":\"full\",\"uri\":\"file://");
-        try writeJsonStringContents(&buf, gpa, f.path);
+        try buf.appendSlice(gpa, "{\"kind\":\"full\",\"uri\":\"");
+        try writeFileUri(&buf, gpa, f.path);
         try buf.appendSlice(gpa, "\",\"version\":null,\"items\":[");
         for (diags, 0..) |d, i| {
             if (i != 0) try buf.append(gpa, ',');
@@ -4071,7 +4183,7 @@ pub fn renderInitializeCapabilitiesWithCompletionTriggers(
         try buf.append(gpa, '"');
     }
     try buf.appendSlice(gpa,
-        \\]},"diagnosticProvider":{"interFileDependencies":true,"workspaceDiagnostics":false},"documentSymbolProvider":true,"workspaceSymbolProvider":true,"renameProvider":{"prepareProvider":true},"codeActionProvider":true,"executeCommandProvider":{"commands":["home.organizeImports","home.applyCodeAction"]},"semanticTokensProvider":{"legend":{"tokenTypes":["variable","parameter","function","method","class","interface","type","enum","property","keyword","string","number","operator","comment"],"tokenModifiers":[]},"full":true,"range":true},"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentHighlightProvider":false,"documentFormattingProvider":true,"documentOnTypeFormattingProvider":{"firstTriggerCharacter":"}","moreTriggerCharacters":[";","\n"]},"foldingRangeProvider":true,"selectionRangeProvider":true,"monikerProvider":true,"typeHierarchyProvider":true,"inlineValueProvider":true,"inlineCompletionProvider":true,"colorProvider":true,"inlayHintProvider":{"resolveProvider":false}},"serverInfo":{"name":"home-lsp","version":"0.1.0","supportedMethods":[
+        \\]},"diagnosticProvider":{"interFileDependencies":true,"workspaceDiagnostics":false},"documentSymbolProvider":true,"workspaceSymbolProvider":true,"renameProvider":{"prepareProvider":true},"codeActionProvider":true,"executeCommandProvider":{"commands":["home.organizeImports","home.applyCodeAction"]},"semanticTokensProvider":{"legend":{"tokenTypes":["variable","parameter","function","method","class","interface","type","enum","property","keyword","string","number","operator","comment"],"tokenModifiers":[]},"full":true,"range":true},"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentHighlightProvider":false,"documentFormattingProvider":false,"documentOnTypeFormattingProvider":{"firstTriggerCharacter":"}","moreTriggerCharacters":[";","\n"]},"foldingRangeProvider":true,"selectionRangeProvider":true,"monikerProvider":true,"typeHierarchyProvider":true,"inlineValueProvider":true,"inlineCompletionProvider":true,"colorProvider":true,"inlayHintProvider":{"resolveProvider":false}},"serverInfo":{"name":"home-lsp","version":"0.1.0","supportedMethods":[
     );
     for (SUPPORTED_METHODS, 0..) |m, i| {
         if (i != 0) try buf.append(gpa, ',');
@@ -4624,7 +4736,7 @@ test "handleInitialize: response advertises full capability set" {
     try T.expect(std.mem.indexOf(u8, r, "\"workspaceSymbolProvider\":true") != null);
     try T.expect(std.mem.indexOf(u8, r, "\"renameProvider\":{\"prepareProvider\":true}") != null);
     try T.expect(std.mem.indexOf(u8, r, "\"codeActionProvider\":true") != null);
-    try T.expect(std.mem.indexOf(u8, r, "\"documentFormattingProvider\":true") != null);
+    try T.expect(std.mem.indexOf(u8, r, "\"documentFormattingProvider\":false") != null);
     try T.expect(std.mem.indexOf(u8, r, "\"foldingRangeProvider\":true") != null);
     try T.expect(std.mem.indexOf(u8, r, "\"documentHighlightProvider\":false") != null);
     // Provider sub-objects.
@@ -6980,4 +7092,35 @@ test "renderInitializeCapabilitiesWithCompletionTriggers: advertises diagnosticP
     const caps = try renderInitializeCapabilitiesWithCompletionTriggers(T.allocator, &.{":", "@"});
     defer T.allocator.free(caps);
     try T.expect(std.mem.indexOf(u8, caps, "\"diagnosticProvider\":{\"interFileDependencies\":true,\"workspaceDiagnostics\":false}") != null);
+}
+
+test "writeFileUri: percent-encodes spaces, hash, and Windows drive paths" {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(T.allocator);
+    try writeFileUri(&buf, T.allocator, "/Users/my app/file#1?.ts");
+    try T.expectEqualStrings("file:///Users/my%20app/file%231%3F.ts", buf.items);
+
+    buf.clearRetainingCapacity();
+    try writeFileUri(&buf, T.allocator, "C:\\Users\\my app\\main.ts");
+    try T.expectEqualStrings("file:///C:/Users/my%20app/main.ts", buf.items);
+}
+
+test "decodeJsonString: decodes UTF-16 surrogate pairs and handles lone surrogates" {
+    const emoji = try decodeJsonString(T.allocator, "hi \\uD83D\\uDE00!");
+    defer T.allocator.free(emoji);
+    try T.expectEqualStrings("hi \xf0\x9f\x98\x80!", emoji);
+
+    const lone = try decodeJsonString(T.allocator, "x\\uD800y");
+    defer T.allocator.free(lone);
+    try T.expectEqualStrings("x\xef\xbf\xbdy", lone);
+}
+
+test "byteToLineCol: counts UTF-16 code units across multi-byte UTF-8" {
+    const src = "const s = \"\xf0\x9f\x98\x80\";\nlet x = 1;";
+    const after_emoji = byteToLineCol(src, 15);
+    try T.expectEqual(@as(u32, 0), after_emoji.line);
+    try T.expectEqual(@as(u32, 13), after_emoji.character);
+    const on_next = byteToLineCol(src, 22);
+    try T.expectEqual(@as(u32, 1), on_next.line);
+    try T.expectEqual(@as(u32, 4), on_next.character);
 }

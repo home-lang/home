@@ -656,8 +656,26 @@
   }
 
   // -------------------------------------------------------------------------
-  // Web Primitives: AbortSignal / AbortController / Headers / ReadableStream / Blob / Request / Response
+  // Web Primitives: DOMException / AbortSignal / AbortController / Headers / ReadableStream / Blob / Request / Response
   // -------------------------------------------------------------------------
+  if (typeof globalThis.DOMException !== 'function') {
+    const DOM_EXCEPTION_CODES = {
+      IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
+      InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8,
+      NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12,
+      InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15,
+      SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21,
+      QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25,
+    };
+    class DOMException extends Error {
+      constructor(message = '', name = 'Error') {
+        super(String(message));
+        this.name = String(name);
+        this.code = DOM_EXCEPTION_CODES[this.name] || 0;
+      }
+    }
+    globalThis.DOMException = DOMException;
+  }
   if (typeof globalThis.AbortSignal !== 'function') {
     class AbortSignal extends EventEmitter {
       constructor() {
@@ -673,7 +691,7 @@
         if (this.aborted) return;
         this.aborted = true;
         if (reason !== undefined) this.reason = reason;
-        else { const e = new Error('The operation was aborted.'); e.name = 'AbortError'; this.reason = e; }
+        else this.reason = new globalThis.DOMException('The operation was aborted.', 'AbortError');
         const ev = { type: 'abort', target: this };
         if (typeof this.onabort === 'function') { try { this.onabort(ev); } catch {} }
         this.emit('abort', ev);
@@ -682,15 +700,78 @@
       static timeout(ms) {
         const s = new AbortSignal();
         const t = setTimeout(() => {
-          const e = new Error(`The operation timed out after ${ms}ms`);
-          e.name = 'TimeoutError';
-          s._abort(e);
+          s._abort(new globalThis.DOMException(`The operation timed out after ${ms}ms`, 'TimeoutError'));
         }, Math.max(1, Number(ms) || 1));
         if (t && typeof t.unref === 'function') t.unref();
         return s;
       }
+      static any(signals) {
+        const list = Array.from(signals || []);
+        const combined = new AbortSignal();
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] && list[i].aborted) {
+            combined._abort(list[i].reason);
+            return combined;
+          }
+        }
+        const cleanups = [];
+        const onAbort = (src) => () => {
+          for (let i = 0; i < cleanups.length; i++) cleanups[i]();
+          cleanups.length = 0;
+          combined._abort(src.reason);
+        };
+        for (let i = 0; i < list.length; i++) {
+          const src = list[i];
+          if (!src || typeof src.addEventListener !== 'function') continue;
+          const fn = onAbort(src);
+          src.addEventListener('abort', fn, { once: true });
+          cleanups.push(() => {
+            if (typeof src.removeEventListener === 'function') src.removeEventListener('abort', fn);
+          });
+        }
+        return combined;
+      }
     }
     globalThis.AbortSignal = AbortSignal;
+  } else {
+    if (typeof globalThis.AbortSignal.timeout !== 'function') {
+      globalThis.AbortSignal.timeout = function (ms) {
+        const c = new AbortController();
+        const t = setTimeout(() => {
+          c.abort(new globalThis.DOMException(`The operation timed out after ${ms}ms`, 'TimeoutError'));
+        }, Math.max(1, Number(ms) || 1));
+        if (t && typeof t.unref === 'function') t.unref();
+        return c.signal;
+      };
+    }
+    if (typeof globalThis.AbortSignal.any !== 'function') {
+      globalThis.AbortSignal.any = function (signals) {
+        const list = Array.from(signals || []);
+        const c = new AbortController();
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] && list[i].aborted) {
+            c.abort(list[i].reason);
+            return c.signal;
+          }
+        }
+        const cleanups = [];
+        const onAbort = (src) => () => {
+          for (let i = 0; i < cleanups.length; i++) cleanups[i]();
+          cleanups.length = 0;
+          c.abort(src.reason);
+        };
+        for (let i = 0; i < list.length; i++) {
+          const src = list[i];
+          if (!src || typeof src.addEventListener !== 'function') continue;
+          const fn = onAbort(src);
+          src.addEventListener('abort', fn, { once: true });
+          cleanups.push(() => {
+            if (typeof src.removeEventListener === 'function') src.removeEventListener('abort', fn);
+          });
+        }
+        return c.signal;
+      };
+    }
   }
   if (typeof globalThis.AbortController !== 'function') {
     globalThis.AbortController = class AbortController {
