@@ -389,17 +389,21 @@ pub fn parseFrame(buffer: []const u8) ?struct { body: []const u8, consumed: usiz
     const header_end_marker = "\r\n\r\n";
     const header_end = std.mem.indexOf(u8, buffer, header_end_marker) orelse return null;
     const header = buffer[0..header_end];
-    const cl_prefix = "Content-Length: ";
-    const cl_pos = std.mem.indexOf(u8, header, cl_prefix) orelse return null;
-    const cl_start = cl_pos + cl_prefix.len;
-    const cl_end_rel = std.mem.indexOf(u8, header[cl_start..], "\r\n") orelse header.len - cl_start;
-    const cl_str = header[cl_start .. cl_start + cl_end_rel];
-    const content_length = std.fmt.parseInt(usize, cl_str, 10) catch return null;
+    var content_length: ?usize = null;
+    var lines = std.mem.splitSequence(u8, header, "\r\n");
+    while (lines.next()) |line| {
+        if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+            const cl_str = std.mem.trim(u8, line["Content-Length:".len..], " \t");
+            content_length = std.fmt.parseInt(usize, cl_str, 10) catch return null;
+            break;
+        }
+    }
+    const cl = content_length orelse return null;
     const body_start = header_end + header_end_marker.len;
-    if (buffer.len < body_start + content_length) return null;
+    if (buffer.len < body_start + cl) return null;
     return .{
-        .body = buffer[body_start .. body_start + content_length],
-        .consumed = body_start + content_length,
+        .body = buffer[body_start .. body_start + cl],
+        .consumed = body_start + cl,
     };
 }
 
@@ -459,6 +463,7 @@ fn writeRequestId(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, id: 
 }
 
 fn writeJsonStringContents(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Allocator, s: []const u8) !void {
+    const hex = "0123456789abcdef";
     for (s) |c| {
         switch (c) {
             '"' => try buf.appendSlice(gpa, "\\\""),
@@ -466,6 +471,12 @@ fn writeJsonStringContents(buf: *std.ArrayListUnmanaged(u8), gpa: std.mem.Alloca
             '\n' => try buf.appendSlice(gpa, "\\n"),
             '\r' => try buf.appendSlice(gpa, "\\r"),
             '\t' => try buf.appendSlice(gpa, "\\t"),
+            0x08 => try buf.appendSlice(gpa, "\\b"),
+            0x0c => try buf.appendSlice(gpa, "\\f"),
+            0x00...0x07, 0x0b, 0x0e...0x1f => {
+                const esc = [_]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0f] };
+                try buf.appendSlice(gpa, &esc);
+            },
             else => try buf.append(gpa, c),
         }
     }
@@ -571,36 +582,122 @@ pub fn uriToPath(uri: []const u8) []const u8 {
     return uri;
 }
 
-/// Locate the JSON value associated with `key` inside `body`. Walks the
-/// raw bytes looking for `"key":` and then returns the slice between
-/// the opening and matching closing string quote (for string values),
-/// taking JSON `\"` and `\\` escapes into account. Returns null when
-/// the key isn't found or the value isn't a string. Caller does NOT
-/// own the returned slice — it's a borrow into `body`.
-fn findJsonStringField(body: []const u8, key: []const u8) ?[]const u8 {
-    // Build a transient `"<key>":` needle on the stack.
-    var needle_buf: [64]u8 = undefined;
-    if (key.len + 3 > needle_buf.len) return null;
-    needle_buf[0] = '"';
-    @memcpy(needle_buf[1 .. 1 + key.len], key);
-    needle_buf[1 + key.len] = '"';
-    needle_buf[2 + key.len] = ':';
-    const needle = needle_buf[0 .. 3 + key.len];
+fn hexDigitValue(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
 
-    var search_from: usize = 0;
-    while (std.mem.indexOfPos(u8, body, search_from, needle)) |pos| {
-        // Skip whitespace after the colon.
-        var i = pos + needle.len;
-        while (i < body.len and (body[i] == ' ' or body[i] == '\t' or body[i] == '\n' or body[i] == '\r')) : (i += 1) {}
-        if (i >= body.len or body[i] != '"') {
-            // Not a string value at this site — keep looking; another
-            // occurrence of the same key might be a string.
-            search_from = pos + needle.len;
-            continue;
+/// Convert a `file://` URI into a decoded filesystem path. Percent-decodes
+/// `%XX` escapes (such as `%20` for spaces or `%23` for `#`) and normalizes
+/// Windows drive URIs (`file:///C:/foo` -> `C:/foo`). Caller owns the result.
+pub fn uriToPathAlloc(gpa: std.mem.Allocator, uri: []const u8) ![]u8 {
+    var raw = uri;
+    if (std.mem.startsWith(u8, raw, "file://localhost/")) {
+        raw = raw["file://localhost".len..];
+    } else if (std.mem.startsWith(u8, raw, "file://")) {
+        raw = raw["file://".len..];
+    }
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, raw.len);
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%' and i + 2 < raw.len) {
+            if (hexDigitValue(raw[i + 1])) |hi| {
+                if (hexDigitValue(raw[i + 2])) |lo| {
+                    try out.append(gpa, (hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
         }
-        // i points at the opening quote. Walk forward looking for the
-        // matching closing quote, honoring `\"` and `\\` escapes.
-        const start = i + 1;
+        try out.append(gpa, raw[i]);
+        i += 1;
+    }
+
+    // Normalize `/C:/...` Windows file URI paths to `C:/...`.
+    if (out.items.len >= 3 and out.items[0] == '/' and std.ascii.isAlphabetic(out.items[1]) and out.items[2] == ':') {
+        std.mem.copyForwards(u8, out.items[0 .. out.items.len - 1], out.items[1..]);
+        out.items.len -= 1;
+    }
+
+    return out.toOwnedSlice(gpa);
+}
+
+/// JSON-string-aware object field scanner. Walks `body` while skipping over
+/// quoted string contents (honoring `\"` and `\\`) and tracking container
+/// nesting depth, so key-like substrings inside TypeScript source code
+/// strings (`"uri":`, `"id":`, `"text":`, `"line":`) are never mistaken
+/// for JSON-RPC envelope or parameter fields.
+const JsonFieldScanner = struct {
+    body: []const u8,
+    key: []const u8,
+    top_level_only: bool,
+    pos: usize = 0,
+    depth: usize = 0,
+
+    fn nextValueStart(self: *JsonFieldScanner) ?usize {
+        while (self.pos < self.body.len) {
+            const c = self.body[self.pos];
+            switch (c) {
+                '{', '[' => {
+                    self.depth += 1;
+                    self.pos += 1;
+                },
+                '}', ']' => {
+                    if (self.depth > 0) self.depth -= 1;
+                    self.pos += 1;
+                },
+                '"' => {
+                    const str_start = self.pos + 1;
+                    var j = str_start;
+                    while (j < self.body.len) : (j += 1) {
+                        if (self.body[j] == '\\') {
+                            j += 1;
+                            continue;
+                        }
+                        if (self.body[j] == '"') break;
+                    }
+                    if (j >= self.body.len) {
+                        self.pos = self.body.len;
+                        return null;
+                    }
+                    const key_slice = self.body[str_start..j];
+                    self.pos = j + 1;
+                    var k = self.pos;
+                    while (k < self.body.len and (self.body[k] == ' ' or self.body[k] == '\t' or self.body[k] == '\n' or self.body[k] == '\r')) : (k += 1) {}
+                    if (k < self.body.len and self.body[k] == ':') {
+                        self.pos = k + 1;
+                        var v = self.pos;
+                        while (v < self.body.len and (self.body[v] == ' ' or self.body[v] == '\t' or self.body[v] == '\n' or self.body[v] == '\r')) : (v += 1) {}
+                        self.pos = v;
+                        if (std.mem.eql(u8, key_slice, self.key) and (!self.top_level_only or self.depth == 1)) {
+                            return v;
+                        }
+                    }
+                },
+                else => self.pos += 1,
+            }
+        }
+        return null;
+    }
+};
+
+fn findJsonStringFieldWithScope(body: []const u8, key: []const u8, top_level_only: bool) ?[]const u8 {
+    var scanner = JsonFieldScanner{
+        .body = body,
+        .key = key,
+        .top_level_only = top_level_only,
+    };
+    while (scanner.nextValueStart()) |val_pos| {
+        if (val_pos >= body.len or body[val_pos] != '"') continue;
+        const start = val_pos + 1;
         var j = start;
         while (j < body.len) : (j += 1) {
             const c = body[j];
@@ -613,6 +710,13 @@ fn findJsonStringField(body: []const u8, key: []const u8) ?[]const u8 {
         return null;
     }
     return null;
+}
+
+/// Locate the JSON string value associated with `key` inside `body`
+/// using a string-aware scanner so substrings inside user code strings
+/// cannot shadow real JSON keys. Caller does NOT own the returned slice.
+fn findJsonStringField(body: []const u8, key: []const u8) ?[]const u8 {
+    return findJsonStringFieldWithScope(body, key, false);
 }
 
 /// Decode a JSON-encoded string slice (no surrounding quotes) into a
@@ -630,7 +734,7 @@ pub fn documentUri(frame_bytes: []const u8) ?[]const u8 {
 
 /// The JSON-RPC method name used by the project host to track open documents.
 pub fn requestMethod(frame_bytes: []const u8) ?[]const u8 {
-    return findJsonStringField(frame_bytes, "method");
+    return findJsonStringFieldWithScope(frame_bytes, "method", true);
 }
 
 pub fn decodeJsonString(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -692,15 +796,15 @@ pub fn handleDidChange(
 
     const new_source = try decodeJsonString(gpa, text_raw);
     defer gpa.free(new_source);
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
-    // Drive the recompile + source update; the rendered text return
-    // value is discarded — we re-pull diagnostics in structured form
-    // below so the wire layer can emit per-LSP `Diagnostic` shape
-    // (range/severity/code/source/message) instead of stuffing the
-    // tsc-style line into `message` with a bogus (0,0)..(0,0) range.
-    const rendered = try service.didChangeFile(gpa, path, new_source);
-    gpa.free(rendered);
+    // Update source and recompile incrementally once, then pull
+    // structured diagnostics directly without formatting a discarded
+    // tsc-style text summary first.
+    if (try service.program.updateSource(path, new_source) != null) {
+        _ = try service.program.recompileChanged(&.{path}, service.compile_options);
+    }
 
     const diags = try service.diagnosticsStructured(gpa, path);
     defer ts_lsp.freeLspDiagnostics(gpa, diags);
@@ -724,7 +828,8 @@ pub fn handleDidOpen(
 
     const source = try decodeJsonString(gpa, text_raw);
     defer gpa.free(source);
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     if (service.program.lookupPath(path) != null) {
         _ = try service.program.updateSource(path, source);
@@ -749,8 +854,9 @@ pub fn handleDidClose(
     params_json: []const u8,
 ) !void {
     _ = service;
-    _ = gpa;
-    _ = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
+    const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
+    const path = try uriToPathAlloc(gpa, uri);
+    gpa.free(path);
 }
 
 /// Handle a `textDocument/willSave` notification: parse `uri` (required)
@@ -785,7 +891,8 @@ pub fn handleDidSave(
     params_json: []const u8,
 ) !void {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
     if (findJsonStringField(params_json, "text")) |text_raw| {
         const source = try decodeJsonString(gpa, text_raw);
         defer gpa.free(source);
@@ -798,49 +905,39 @@ pub fn handleDidSave(
     }
 }
 
-/// Locate an integer JSON field by `key` inside `body`. Walks the
-/// raw bytes looking for `"key":` and parses a base-10 integer that
-/// follows (skipping whitespace). Returns null when the key isn't
-/// found or the value isn't a number.
-fn findJsonIntField(body: []const u8, key: []const u8) ?i64 {
-    var needle_buf: [64]u8 = undefined;
-    if (key.len + 3 > needle_buf.len) return null;
-    needle_buf[0] = '"';
-    @memcpy(needle_buf[1 .. 1 + key.len], key);
-    needle_buf[1 + key.len] = '"';
-    needle_buf[2 + key.len] = ':';
-    const needle = needle_buf[0 .. 3 + key.len];
-
-    var search_from: usize = 0;
-    while (std.mem.indexOfPos(u8, body, search_from, needle)) |pos| {
-        var i = pos + needle.len;
-        while (i < body.len and (body[i] == ' ' or body[i] == '\t' or body[i] == '\n' or body[i] == '\r')) : (i += 1) {}
-        if (i >= body.len) return null;
-        if (body[i] == '-' or (body[i] >= '0' and body[i] <= '9')) {
-            const start = i;
+fn findJsonIntFieldWithScope(body: []const u8, key: []const u8, top_level_only: bool) ?i64 {
+    var scanner = JsonFieldScanner{
+        .body = body,
+        .key = key,
+        .top_level_only = top_level_only,
+    };
+    while (scanner.nextValueStart()) |val_pos| {
+        if (val_pos >= body.len) return null;
+        if (body[val_pos] == '-' or (body[val_pos] >= '0' and body[val_pos] <= '9')) {
+            var i = val_pos;
             if (body[i] == '-') i += 1;
+            const digits_start = i;
             while (i < body.len and body[i] >= '0' and body[i] <= '9') : (i += 1) {}
-            if (i == start) {
-                search_from = pos + needle.len;
-                continue;
-            }
-            return std.fmt.parseInt(i64, body[start..i], 10) catch {
-                search_from = pos + needle.len;
-                continue;
-            };
+            if (i == digits_start) continue;
+            return std.fmt.parseInt(i64, body[val_pos..i], 10) catch continue;
         }
-        search_from = pos + needle.len;
     }
     return null;
 }
 
-/// Convert a 0-based `(line, character)` LSP position into a byte
-/// offset within `source`. `character` is interpreted as a UTF-8
-/// byte count (LSP technically uses UTF-16 code units, but ASCII
-/// inputs match either way and this matches the rest of the
-/// pipeline). When the position falls past the end of a line, the
-/// offset clamps to the line's terminating newline. When `line` is
-/// past EOF, the offset clamps to `source.len`.
+/// Locate an integer JSON field by `key` inside `body` using the
+/// string-aware scanner so numbers inside user code strings are ignored.
+fn findJsonIntField(body: []const u8, key: []const u8) ?i64 {
+    return findJsonIntFieldWithScope(body, key, false);
+}
+
+/// Convert a 0-based `(line, character)` LSP position into a UTF-8 byte
+/// offset within `source`. `character` is measured in UTF-16 code units
+/// per the LSP specification (BMP characters count as 1 unit; 4-byte
+/// UTF-8 astral characters count as 2 surrogate units). When the position
+/// falls past the end of a line, the offset clamps to the line's
+/// terminating `\r` or `\n`. When `line` is past EOF, the offset clamps
+/// to `source.len`.
 pub fn lineColToByte(source: []const u8, line: u32, character: u32) u32 {
     var current_line: u32 = 0;
     var line_start: usize = 0;
@@ -852,10 +949,15 @@ pub fn lineColToByte(source: []const u8, line: u32, character: u32) u32 {
         }
     }
     if (current_line < line) return @intCast(source.len);
-    var col: u32 = 0;
+    var utf16_col: u32 = 0;
     var j: usize = line_start;
-    while (j < source.len and col < character and source[j] != '\n') : (j += 1) {
-        col += 1;
+    while (j < source.len and utf16_col < character and source[j] != '\n' and source[j] != '\r') {
+        const seq_len = std.unicode.utf8ByteSequenceLength(source[j]) catch 1;
+        const step: usize = if (j + seq_len <= source.len) seq_len else 1;
+        const units: u32 = if (step == 4) 2 else 1;
+        if (utf16_col + units > character) break;
+        utf16_col += units;
+        j += step;
     }
     return @intCast(j);
 }
@@ -874,7 +976,8 @@ pub fn handleHover(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -1448,7 +1551,8 @@ pub fn handleCompletion(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "{\"isIncomplete\":false,\"items\":[]}");
@@ -1508,7 +1612,8 @@ pub fn handleSignatureHelp(
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
     const line = findJsonIntField(params_json, "line") orelse return error.MissingLine;
     const character = findJsonIntField(params_json, "character") orelse return error.MissingCharacter;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const file_id = service.program.lookupPath(path) orelse {
         return encodeResponse(gpa, request_id, "null");
@@ -3837,7 +3942,8 @@ pub fn handleDiagnostic(
     params_json: []const u8,
 ) ![]u8 {
     const uri = findJsonStringField(params_json, "uri") orelse return error.MissingUri;
-    const path = uriToPath(uri);
+    const path = try uriToPathAlloc(gpa, uri);
+    defer gpa.free(path);
 
     const diags = try service.diagnosticsStructured(gpa, path);
     defer ts_lsp.freeLspDiagnostics(gpa, diags);
@@ -3965,7 +4071,7 @@ pub fn renderInitializeCapabilitiesWithCompletionTriggers(
         try buf.append(gpa, '"');
     }
     try buf.appendSlice(gpa,
-        \\]},"documentSymbolProvider":true,"workspaceSymbolProvider":true,"renameProvider":{"prepareProvider":true},"codeActionProvider":true,"executeCommandProvider":{"commands":["home.organizeImports","home.applyCodeAction"]},"semanticTokensProvider":{"legend":{"tokenTypes":["variable","parameter","function","method","class","interface","type","enum","property","keyword","string","number","operator","comment"],"tokenModifiers":[]},"full":true,"range":true},"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentHighlightProvider":false,"documentFormattingProvider":true,"documentOnTypeFormattingProvider":{"firstTriggerCharacter":"}","moreTriggerCharacters":[";","\n"]},"foldingRangeProvider":true,"selectionRangeProvider":true,"monikerProvider":true,"typeHierarchyProvider":true,"inlineValueProvider":true,"inlineCompletionProvider":true,"colorProvider":true,"inlayHintProvider":{"resolveProvider":false}},"serverInfo":{"name":"home-lsp","version":"0.1.0","supportedMethods":[
+        \\]},"diagnosticProvider":{"interFileDependencies":true,"workspaceDiagnostics":false},"documentSymbolProvider":true,"workspaceSymbolProvider":true,"renameProvider":{"prepareProvider":true},"codeActionProvider":true,"executeCommandProvider":{"commands":["home.organizeImports","home.applyCodeAction"]},"semanticTokensProvider":{"legend":{"tokenTypes":["variable","parameter","function","method","class","interface","type","enum","property","keyword","string","number","operator","comment"],"tokenModifiers":[]},"full":true,"range":true},"signatureHelpProvider":{"triggerCharacters":["(",","]},"documentHighlightProvider":false,"documentFormattingProvider":true,"documentOnTypeFormattingProvider":{"firstTriggerCharacter":"}","moreTriggerCharacters":[";","\n"]},"foldingRangeProvider":true,"selectionRangeProvider":true,"monikerProvider":true,"typeHierarchyProvider":true,"inlineValueProvider":true,"inlineCompletionProvider":true,"colorProvider":true,"inlayHintProvider":{"resolveProvider":false}},"serverInfo":{"name":"home-lsp","version":"0.1.0","supportedMethods":[
     );
     for (SUPPORTED_METHODS, 0..) |m, i| {
         if (i != 0) try buf.append(gpa, ',');
@@ -4029,59 +4135,55 @@ pub fn lspMethodFromString(s: []const u8) Method {
     return Method.fromString(s);
 }
 
-/// Locate the JSON-RPC `id` field inside `body` and return a
+/// Locate the top-level JSON-RPC `id` field inside `body` and return a
 /// `RequestId` representation. Returns `null` when the field is
 /// absent (i.e. a JSON-RPC notification).
 fn findJsonRequestId(body: []const u8) ?RequestId {
-    if (findJsonStringField(body, "id")) |s| return .{ .string = s };
-    if (findJsonIntField(body, "id")) |n| return .{ .integer = n };
+    if (findJsonStringFieldWithScope(body, "id", true)) |s| return .{ .string = s };
+    if (findJsonIntFieldWithScope(body, "id", true)) |n| return .{ .integer = n };
     return null;
 }
 
-/// Locate the raw JSON value associated with `key` inside `body`.
-/// Returns the slice covering the value (object / array / scalar).
-/// Caller does NOT own the returned slice — it borrows from `body`.
+/// Locate the raw JSON value associated with `key` inside `body` using
+/// the string-aware scanner. Returns the slice covering the value
+/// (object or array). Caller does NOT own the returned slice.
 fn findJsonRawField(body: []const u8, key: []const u8) ?[]const u8 {
-    var needle_buf: [64]u8 = undefined;
-    if (key.len + 3 > needle_buf.len) return null;
-    needle_buf[0] = '"';
-    @memcpy(needle_buf[1 .. 1 + key.len], key);
-    needle_buf[1 + key.len] = '"';
-    needle_buf[2 + key.len] = ':';
-    const needle = needle_buf[0 .. 3 + key.len];
-
-    const pos = std.mem.indexOf(u8, body, needle) orelse return null;
-    var i = pos + needle.len;
-    while (i < body.len and (body[i] == ' ' or body[i] == '\t' or body[i] == '\n' or body[i] == '\r')) : (i += 1) {}
-    if (i >= body.len) return null;
-    const start = i;
-    const c = body[i];
-    if (c == '{' or c == '[') {
-        const open = c;
-        const close: u8 = if (open == '{') '}' else ']';
-        var depth: usize = 0;
-        var in_str = false;
-        while (i < body.len) : (i += 1) {
-            const ch = body[i];
-            if (in_str) {
-                if (ch == '\\') {
-                    i += 1;
+    var scanner = JsonFieldScanner{
+        .body = body,
+        .key = key,
+        .top_level_only = false,
+    };
+    while (scanner.nextValueStart()) |start| {
+        if (start >= body.len) return null;
+        var i = start;
+        const c = body[i];
+        if (c == '{' or c == '[') {
+            const open = c;
+            const close: u8 = if (open == '{') '}' else ']';
+            var depth: usize = 0;
+            var in_str = false;
+            while (i < body.len) : (i += 1) {
+                const ch = body[i];
+                if (in_str) {
+                    if (ch == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (ch == '"') in_str = false;
                     continue;
                 }
-                if (ch == '"') in_str = false;
-                continue;
+                if (ch == '"') {
+                    in_str = true;
+                    continue;
+                }
+                if (ch == open) depth += 1;
+                if (ch == close) {
+                    depth -= 1;
+                    if (depth == 0) return body[start .. i + 1];
+                }
             }
-            if (ch == '"') {
-                in_str = true;
-                continue;
-            }
-            if (ch == open) depth += 1;
-            if (ch == close) {
-                depth -= 1;
-                if (depth == 0) return body[start .. i + 1];
-            }
+            return null;
         }
-        return null;
     }
     return null;
 }
@@ -4098,7 +4200,7 @@ pub fn dispatchRequest(
 ) ![]u8 {
     // Minimal envelope extraction: id (optional), method, params.
     const maybe_id = findJsonRequestId(frame_bytes);
-    const method_name = findJsonStringField(frame_bytes, "method") orelse "";
+    const method_name = findJsonStringFieldWithScope(frame_bytes, "method", true) orelse "";
     const method = lspMethodFromString(method_name);
     const params = findJsonRawField(frame_bytes, "params") orelse frame_bytes;
 
@@ -4135,7 +4237,9 @@ pub fn dispatchRequest(
             // didChange does, so errors show before the first edit.
             try handleDidOpen(service, gpa, params);
             const uri = findJsonStringField(params, "uri") orelse return error.MissingUri;
-            const diags = try service.diagnosticsStructured(gpa, uriToPath(uri));
+            const path = try uriToPathAlloc(gpa, uri);
+            defer gpa.free(path);
+            const diags = try service.diagnosticsStructured(gpa, path);
             defer ts_lsp.freeLspDiagnostics(gpa, diags);
             return encodePublishDiagnosticsStructured(gpa, uri, diags);
         },
@@ -6814,4 +6918,66 @@ test "handleWillSaveWaitUntil: returns [] for unknown file" {
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "\"id\":831") != null);
     try T.expect(std.mem.indexOf(u8, out, "\"result\":[]") != null);
+}
+
+test "parseFrame: case-insensitive Content-Length header and extra headers" {
+    const frame = "content-length:   15\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{\"jsonrpc\":2.0}";
+    const parsed = parseFrame(frame) orelse return error.TestUnexpectedResult;
+    try T.expectEqualStrings("{\"jsonrpc\":2.0}", parsed.body);
+    try T.expectEqual(frame.len, parsed.consumed);
+}
+
+test "writeJsonStringContents: escapes ASCII control characters" {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(T.allocator);
+    try writeJsonStringContents(&buf, T.allocator, "a\x00\x07\x08\x0c\x1fb");
+    try T.expectEqualStrings("a\\u0000\\u0007\\b\\f\\u001fb", buf.items);
+}
+
+test "uriToPathAlloc: percent-decodes spaces, hashes, and Windows drives" {
+    const p1 = try uriToPathAlloc(T.allocator, "file:///Users/my%20app/file%231.ts");
+    defer T.allocator.free(p1);
+    try T.expectEqualStrings("/Users/my app/file#1.ts", p1);
+
+    const p2 = try uriToPathAlloc(T.allocator, "file:///C:/Users/me/app.ts");
+    defer T.allocator.free(p2);
+    try T.expectEqualStrings("C:/Users/me/app.ts", p2);
+}
+
+test "JSON field scanner: ignores key-like patterns inside TS source string literals" {
+    // contentChanges appears BEFORE textDocument and contains escaped
+    // `"uri":"file:///evil.ts"` and `"id":999` inside the TS source string.
+    const msg =
+        \\{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"contentChanges":[{"text":"const payload = {\"uri\":\"file:///evil.ts\",\"id\":999,\"line\":42};"}],"textDocument":{"uri":"file:///real%20app/main.ts"}}}
+    ;
+    try T.expect(findJsonRequestId(msg) == null);
+    try T.expectEqualStrings("textDocument/didChange", requestMethod(msg).?);
+    try T.expectEqualStrings("file:///real%20app/main.ts", documentUri(msg).?);
+
+    // Top-level `id` must ignore nested `id` in params.
+    const req =
+        \\{"jsonrpc":"2.0","params":{"item":{"id":999}},"id":7,"method":"textDocument/hover"}
+    ;
+    const req_id = findJsonRequestId(req) orelse return error.TestUnexpectedResult;
+    try T.expectEqual(@as(i64, 7), req_id.integer);
+}
+
+test "lineColToByte: handles UTF-16 surrogate pairs and CRLF" {
+    // "const s = \"😀\";\r\nconst x = 1;"
+    // 😀 is 4 UTF-8 bytes and 2 UTF-16 code units.
+    const src = "const s = \"\xf0\x9f\x98\x80\";\r\nconst x = 1;";
+    // Before emoji: 11 ASCII chars -> byte 11
+    try T.expectEqual(@as(u32, 11), lineColToByte(src, 0, 11));
+    // After emoji (+2 UTF-16 units = col 13) -> byte 15 (the closing quote)
+    try T.expectEqual(@as(u32, 15), lineColToByte(src, 0, 13));
+    // Past end of CRLF line clamps before '\r' (byte 17)
+    try T.expectEqual(@as(u32, 17), lineColToByte(src, 0, 99));
+    // Line 1 col 6 ('x') -> byte 19 + 6 = 25
+    try T.expectEqual(@as(u32, 25), lineColToByte(src, 1, 6));
+}
+
+test "renderInitializeCapabilitiesWithCompletionTriggers: advertises diagnosticProvider" {
+    const caps = try renderInitializeCapabilitiesWithCompletionTriggers(T.allocator, &.{":", "@"});
+    defer T.allocator.free(caps);
+    try T.expect(std.mem.indexOf(u8, caps, "\"diagnosticProvider\":{\"interFileDependencies\":true,\"workspaceDiagnostics\":false}") != null);
 }

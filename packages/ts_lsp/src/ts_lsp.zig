@@ -796,7 +796,9 @@ pub const Service = struct {
         };
 
         // Declaration-shape rendering for identifiers bound to
-        // top-level value symbols (functions / classes / variables).
+        // top-level value symbols (functions / classes / variables),
+        // falling back to ambient declaration files (`.d.ts`) when the
+        // identifier refers to a project global.
         if (c.hir.kindOf(node) == .identifier) {
             const id = hir_mod.identifierOf(&c.hir, node);
             if (c.module.root.lookup(id.name)) |sym| {
@@ -806,6 +808,33 @@ pub const Service = struct {
                         .span = span_info,
                         .kind = c.hir.kindOf(node),
                     };
+                }
+            } else {
+                const name_bytes = c.interner.get(id.name);
+                for (self.program.files.items) |other| {
+                    if (!other.is_declaration or std.mem.eql(u8, other.path, file_path)) continue;
+                    const oc = other.compilation orelse continue;
+                    const other_name_id = oc.interner.lookup(name_bytes) orelse continue;
+                    const sym = oc.module.root.lookup(other_name_id) orelse oc.module.root.types.get(other_name_id) orelse continue;
+                    const sym_t = if (sym.decls.items.len > 0) oc.hir.typeOf(sym.decls.items[0]) else ts_checker.Primitive.none;
+                    if (sym.flags.is_class or sym_t != ts_checker.Primitive.none) {
+                        if (renderDeclShape(self.gpa, &oc.type_interner, &oc.interner, &oc.hir, sym, sym_t)) |decl_repr| {
+                            return .{
+                                .type_repr = decl_repr,
+                                .span = span_info,
+                                .kind = c.hir.kindOf(node),
+                            };
+                        }
+                        if (sym_t != ts_checker.Primitive.none) {
+                            if (renderType(self.gpa, &oc.type_interner, &oc.interner, sym_t) catch null) |type_repr| {
+                                return .{
+                                    .type_repr = type_repr,
+                                    .span = span_info,
+                                    .kind = c.hir.kindOf(node),
+                                };
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1240,12 +1269,18 @@ pub const Service = struct {
         return hls.toOwnedSlice(gpa);
     }
 
-    /// Completions at `byte_pos`. Phase 8 v0: top-level
-    /// module-scope symbols + the standard primitive type names.
-    /// Member-access completion (`p.|` → properties of `p`'s type)
-    /// is a Phase 8 follow-up.
+    /// Completions at `byte_pos`.
+    ///
+    /// Context-aware:
+    /// - After `.` or `?.` (member access, e.g. `user.|` or `user?.na|`):
+    ///   resolves the receiver expression's type, unwraps `null`/`undefined`
+    ///   from union types, collects public properties and methods (filtering
+    ///   by the typed prefix), and returns only member items.
+    /// - Otherwise (identifier context): collects enclosing local bindings,
+    ///   module-level value/type symbols, ambient `.d.ts` globals (without
+    ///   `"Auto import"`), auto-import candidates from other non-declaration
+    ///   files, and TypeScript keywords.
     pub fn completions(self: *Service, gpa: std.mem.Allocator, file_path: []const u8, byte_pos: u32) ![]CompletionItem {
-        _ = byte_pos;
         var items: std.ArrayListUnmanaged(CompletionItem) = .empty;
         errdefer {
             for (items.items) |it| {
@@ -1261,14 +1296,113 @@ pub const Service = struct {
         const f = self.program.fileById(file_id);
         const c = f.compilation orelse return items.toOwnedSlice(gpa);
 
-        // Module-level value symbols. For each symbol we reuse the
-        // hover-side `renderDeclShape` helper to fill `detail` with
-        // the declaration shape (`function foo(x: number): string`
-        // / `const x: number`) — matches what TS-style LSPs surface
-        // alongside the completion label. JSDoc is not yet stored
-        // on HIR declarations, so `documentation` stays empty for v1.
+        const clamp_pos: u32 = @intCast(@min(@as(usize, byte_pos), f.source.len));
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(gpa);
+
+        // 1. Member-access context (`receiver.|`, `receiver?.|`, `receiver.pre|`).
+        if (detectMemberCompletionContext(f.source, clamp_pos)) |ctx| {
+            if (findMemberReceiverNode(&c.hir, ctx.dot_start, ctx.dot_end, clamp_pos)) |recv_node| {
+                const recv_t = c.hir.typeOf(recv_node);
+                try collectTypeMembers(
+                    gpa,
+                    &c.type_interner,
+                    &c.interner,
+                    recv_t,
+                    ctx.prefix,
+                    &seen,
+                    &items,
+                    0,
+                );
+                // If the local expression node was not yet typed (or is an
+                // ambient global identifier declared in a `.d.ts` file),
+                // resolve its symbol declaration type directly.
+                if (items.items.len == 0 and c.hir.kindOf(recv_node) == .identifier) {
+                    const id = hir_mod.identifierOf(&c.hir, recv_node);
+                    const name_bytes = c.interner.get(id.name);
+                    if (c.module.root.lookup(id.name)) |sym| {
+                        if (sym.decls.items.len > 0) {
+                            const dt = c.hir.typeOf(sym.decls.items[0]);
+                            try collectTypeMembers(gpa, &c.type_interner, &c.interner, dt, ctx.prefix, &seen, &items, 0);
+                        }
+                    } else {
+                        for (self.program.files.items) |other| {
+                            if (!other.is_declaration or std.mem.eql(u8, other.path, file_path)) continue;
+                            const oc = other.compilation orelse continue;
+                            const other_id = oc.interner.lookup(name_bytes) orelse continue;
+                            const sym = oc.module.root.lookup(other_id) orelse continue;
+                            if (sym.decls.items.len > 0) {
+                                const dt = oc.hir.typeOf(sym.decls.items[0]);
+                                try collectTypeMembers(gpa, &oc.type_interner, &oc.interner, dt, ctx.prefix, &seen, &items, 0);
+                                if (items.items.len > 0) break;
+                            }
+                        }
+                    }
+                }
+            }
+            return items.toOwnedSlice(gpa);
+        }
+
+        // 2. Enclosing local-scope parameters and block variable bindings.
+        if (findInnermostNodeInclusive(&c.hir, c.root, clamp_pos)) |cursor_node| {
+            var cur = cursor_node;
+            while (cur != hir_mod.none_node_id) {
+                const k = c.hir.kindOf(cur);
+                if (k == .fn_decl or k == .fn_expr or k == .arrow_fn) {
+                    for (hir_mod.fnParams(&c.hir, cur)) |param_node| {
+                        const param = hir_mod.parameterOf(&c.hir, param_node);
+                        if (param.name == hir_mod.none_node_id or c.hir.kindOf(param.name) != .identifier) continue;
+                        const label = c.interner.get(hir_mod.identifierOf(&c.hir, param.name).name);
+                        if (seen.contains(label)) continue;
+                        try seen.put(gpa, label, {});
+                        const pt = c.hir.typeOf(param_node);
+                        const detail: []const u8 = if (pt != ts_checker.Primitive.none)
+                            (renderType(gpa, &c.type_interner, &c.interner, pt) catch "")
+                        else
+                            "";
+                        try items.append(gpa, .{
+                            .label = label,
+                            .kind = .variable,
+                            .detail = detail,
+                            .detail_owned = detail.len > 0,
+                        });
+                    }
+                } else if (k == .block_stmt and cur != c.root) {
+                    for (hir_mod.blockStmts(&c.hir, cur)) |stmt| {
+                        if (c.hir.spanOf(stmt).start > clamp_pos) continue;
+                        const sk = c.hir.kindOf(stmt);
+                        if (sk == .let_decl or sk == .const_decl or sk == .var_decl) {
+                            const vd = hir_mod.varDeclOf(&c.hir, stmt);
+                            if (vd.name == hir_mod.none_node_id or c.hir.kindOf(vd.name) != .identifier) continue;
+                            const label = c.interner.get(hir_mod.identifierOf(&c.hir, vd.name).name);
+                            if (seen.contains(label)) continue;
+                            try seen.put(gpa, label, {});
+                            const vt = c.hir.typeOf(stmt);
+                            const detail: []const u8 = if (vt != ts_checker.Primitive.none)
+                                (renderType(gpa, &c.type_interner, &c.interner, vt) catch "")
+                            else
+                                "";
+                            try items.append(gpa, .{
+                                .label = label,
+                                .kind = .variable,
+                                .detail = detail,
+                                .detail_owned = detail.len > 0,
+                            });
+                        }
+                    }
+                }
+                const parent = c.hir.parentOf(cur);
+                if (parent == cur) break;
+                cur = parent;
+            }
+        }
+
+        // 3. Module-level value symbols.
         var it = c.module.root.values.iterator();
         while (it.next()) |entry| {
+            const label = c.interner.get(entry.key_ptr.*);
+            if (seen.contains(label)) continue;
+            try seen.put(gpa, label, {});
             const sym = entry.value_ptr.*;
             const kind: CompletionItem.ItemKind = if (sym.flags.is_function)
                 .function
@@ -1287,15 +1421,18 @@ pub const Service = struct {
                 break :blk renderType(gpa, &c.type_interner, &c.interner, t) catch "";
             };
             try items.append(gpa, .{
-                .label = c.interner.get(entry.key_ptr.*),
+                .label = label,
                 .kind = kind,
                 .detail = shape,
                 .detail_owned = shape.len > 0,
             });
         }
-        // Module-level type symbols.
+        // 4. Module-level type symbols.
         var tit = c.module.root.types.iterator();
         while (tit.next()) |entry| {
+            const label = c.interner.get(entry.key_ptr.*);
+            if (seen.contains(label)) continue;
+            try seen.put(gpa, label, {});
             const sym = entry.value_ptr.*;
             const kind: CompletionItem.ItemKind = if (sym.flags.is_class)
                 .class
@@ -1314,31 +1451,92 @@ pub const Service = struct {
                 break :blk renderType(gpa, &c.type_interner, &c.interner, t) catch "";
             };
             try items.append(gpa, .{
-                .label = c.interner.get(entry.key_ptr.*),
+                .label = label,
                 .kind = kind,
                 .detail = shape,
                 .detail_owned = shape.len > 0,
             });
         }
-        // §8.A.1 — auto-import candidates from other files in the
-        // program. We surface every top-level declaration in any
-        // *other* file, tagged with `auto_import_from = <path>`.
-        // The editor renders these as secondary completions and
-        // adds the matching `import { name } from "<path>"` when
-        // the user accepts. Names already present in the local
-        // file are not duplicated as auto-import candidates.
+        // 5. Ambient declaration globals (`.d.ts`) and auto-import candidates
+        //    from other files in the program. Ambient `.d.ts` files expose
+        //    globals directly (no `"Auto import"` tag); ordinary modules
+        //    surface auto-import candidates without mutating `c.interner`.
         for (self.program.files.items) |other| {
             if (std.mem.eql(u8, other.path, file_path)) continue;
             const oc = other.compilation orelse continue;
+            if (other.is_declaration) {
+                var oit = oc.module.root.values.iterator();
+                while (oit.next()) |entry| {
+                    const label = oc.interner.get(entry.key_ptr.*);
+                    if (seen.contains(label)) continue;
+                    try seen.put(gpa, label, {});
+                    const sym = entry.value_ptr.*;
+                    const kind: CompletionItem.ItemKind = if (sym.flags.is_function)
+                        .function
+                    else if (sym.flags.is_class)
+                        .class
+                    else
+                        .variable;
+                    const shape: []const u8 = blk: {
+                        if (sym.decls.items.len == 0) break :blk "";
+                        const decl = sym.decls.items[0];
+                        const t = oc.hir.typeOf(decl);
+                        if (renderDeclShape(gpa, &oc.type_interner, &oc.interner, &oc.hir, sym, t)) |s| {
+                            break :blk s;
+                        }
+                        if (t == ts_checker.Primitive.none) break :blk "";
+                        break :blk renderType(gpa, &oc.type_interner, &oc.interner, t) catch "";
+                    };
+                    try items.append(gpa, .{
+                        .label = label,
+                        .kind = kind,
+                        .detail = shape,
+                        .detail_owned = shape.len > 0,
+                    });
+                }
+                var otit = oc.module.root.types.iterator();
+                while (otit.next()) |entry| {
+                    const label = oc.interner.get(entry.key_ptr.*);
+                    if (seen.contains(label)) continue;
+                    try seen.put(gpa, label, {});
+                    const sym = entry.value_ptr.*;
+                    const kind: CompletionItem.ItemKind = if (sym.flags.is_class)
+                        .class
+                    else if (sym.flags.is_interface)
+                        .interface
+                    else
+                        .type_alias;
+                    const shape: []const u8 = blk: {
+                        if (sym.decls.items.len == 0) break :blk "";
+                        const decl = sym.decls.items[0];
+                        const t = oc.hir.typeOf(decl);
+                        if (renderDeclShape(gpa, &oc.type_interner, &oc.interner, &oc.hir, sym, t)) |s| {
+                            break :blk s;
+                        }
+                        if (t == ts_checker.Primitive.none) break :blk "";
+                        break :blk renderType(gpa, &oc.type_interner, &oc.interner, t) catch "";
+                    };
+                    try items.append(gpa, .{
+                        .label = label,
+                        .kind = kind,
+                        .detail = shape,
+                        .detail_owned = shape.len > 0,
+                    });
+                }
+                continue;
+            }
             // Skip files whose parse left a non-block root (malformed).
             if (oc.hir.kindOf(oc.root) != .block_stmt) continue;
             const ostmts = hir_mod.blockStmts(&oc.hir, oc.root);
             for (ostmts) |s| {
                 const info = describeTopLevelSymbol(&oc.hir, &oc.interner, s, oc.source, other.path) orelse continue;
-                // Skip if already in local scope.
-                const local_name_id = c.interner.intern(info.name) catch continue;
-                if (c.module.root.values.contains(local_name_id)) continue;
-                if (c.module.root.types.contains(local_name_id)) continue;
+                if (seen.contains(info.name)) continue;
+                // Skip if already in local scope (read-only interner lookup).
+                if (c.interner.lookup(info.name)) |local_name_id| {
+                    if (c.module.root.values.contains(local_name_id)) continue;
+                    if (c.module.root.types.contains(local_name_id)) continue;
+                }
+                try seen.put(gpa, info.name, {});
                 const item_kind: CompletionItem.ItemKind = switch (info.kind) {
                     .function => .function,
                     .class => .class,
@@ -1442,40 +1640,61 @@ pub const Service = struct {
         const file_id = self.program.lookupPath(file_path) orelse return null;
         const f = self.program.fileById(file_id);
         const c = f.compilation orelse return null;
-        // Walk up from the innermost node looking for a call_expr.
-        const start = findInnermostNode(&c.hir, c.root, byte_pos) orelse return null;
-        const call_node = walkUpToCallExpr(&c.hir, start) orelse return null;
+        const clamp_pos: u32 = @intCast(@min(@as(usize, byte_pos), f.source.len));
+
+        // Walk up from the innermost node looking for a call/new expression.
+        // Use inclusive span matching and probe backward across spaces/commas
+        // so cursor positions right after `(` or `, ` (including unclosed
+        // calls like `greet("Ada", |`) resolve cleanly.
+        const call_node = findEnclosingCallNode(&c.hir, c.root, f.source, clamp_pos) orelse return null;
         const call = hir_mod.callOf(&c.hir, call_node);
         const callee_t = c.hir.typeOf(call.callee);
         if (callee_t >= c.type_interner.pool.typeCount()) return null;
         const callee_flags = c.type_interner.pool.flagsOf(callee_t);
         if (!callee_flags.is_signature and !callee_flags.is_object_type) return null;
 
-        // Determine active parameter — count comma-separated args
-        // before byte_pos by walking the call's argument spans.
-        var active_index: u32 = 0;
+        // Determine active parameter by counting top-level commas between
+        // the call's opening `(` and `clamp_pos` (falling back to AST args).
         const args = hir_mod.callArgs(&c.hir, call_node);
-        for (args, 0..) |arg, i| {
-            const sp = c.hir.spanOf(arg);
-            if (byte_pos > sp.end) {
-                active_index = @intCast(i + 1);
-            } else if (byte_pos >= sp.start) {
-                active_index = @intCast(i);
-                break;
+        const callee_end = c.hir.spanOf(call.callee).end;
+        const active_index: u32 = countCallCommasBefore(f.source, callee_end, clamp_pos) orelse blk: {
+            var idx: u32 = 0;
+            for (args, 0..) |arg, i| {
+                const sp = c.hir.spanOf(arg);
+                if (clamp_pos > sp.end) {
+                    idx = @intCast(i + 1);
+                } else if (clamp_pos >= sp.start) {
+                    idx = @intCast(i);
+                    break;
+                }
             }
-        }
+            break :blk idx;
+        };
+
+        const callee_label: []const u8 = switch (c.hir.kindOf(call.callee)) {
+            .identifier => c.interner.get(hir_mod.identifierOf(&c.hir, call.callee).name),
+            .member_access => c.interner.get(hir_mod.memberOf(&c.hir, call.callee).name),
+            else => "",
+        };
+
+        const SigEntry = struct {
+            sig: ts_checker.TypeId,
+            decl: hir_mod.NodeId = hir_mod.none_node_id,
+            decl_hir: *const hir_mod.Hir,
+            decl_interner: *const string_interner.Interner,
+        };
 
         // Collect overload signatures: when the callee is a bare
         // identifier referencing a top-level function, gather every
         // sibling fn_decl that shares the name. Multiple decls + a
         // final decl with body = TS-style overload group; only the
         // leading body-less decls are visible to call sites.
-        var sig_types = std.ArrayListUnmanaged(ts_checker.TypeId).empty;
-        defer sig_types.deinit(gpa);
+        var sig_entries = std.ArrayListUnmanaged(SigEntry).empty;
+        defer sig_entries.deinit(gpa);
         if (c.hir.kindOf(call.callee) == .identifier) {
             const callee_name = hir_mod.identifierOf(&c.hir, call.callee).name;
             const top_stmts = hir_mod.blockStmts(&c.hir, c.root);
-            var matches = std.ArrayListUnmanaged(ts_checker.TypeId).empty;
+            var matches = std.ArrayListUnmanaged(SigEntry).empty;
             defer matches.deinit(gpa);
             for (top_stmts) |s_in| {
                 var s = s_in;
@@ -1491,46 +1710,103 @@ pub const Service = struct {
                 if (nm != callee_name) continue;
                 const fn_t = c.hir.typeOf(fnp.name);
                 if (!c.type_interner.pool.flagsOf(fn_t).is_signature) continue;
-                try matches.append(gpa, fn_t);
+                try matches.append(gpa, .{
+                    .sig = fn_t,
+                    .decl = s,
+                    .decl_hir = &c.hir,
+                    .decl_interner = &c.interner,
+                });
             }
             if (matches.items.len >= 2) {
                 // Drop the trailing implementation signature.
-                try sig_types.appendSlice(gpa, matches.items[0 .. matches.items.len - 1]);
+                try sig_entries.appendSlice(gpa, matches.items[0 .. matches.items.len - 1]);
             } else if (matches.items.len == 1) {
-                try sig_types.append(gpa, matches.items[0]);
+                try sig_entries.append(gpa, matches.items[0]);
             }
         }
-        if (sig_types.items.len == 0) {
+        if (sig_entries.items.len == 0) {
+            // Try to locate a declaration node (local symbol or ambient `.d.ts`)
+            // so parameter names are preserved for variables/methods/globals too.
+            var fallback_decl: hir_mod.NodeId = hir_mod.none_node_id;
+            var fallback_hir: *const hir_mod.Hir = &c.hir;
+            var fallback_interner: *const string_interner.Interner = &c.interner;
+            if (c.hir.kindOf(call.callee) == .identifier) {
+                const callee_name = hir_mod.identifierOf(&c.hir, call.callee).name;
+                if (c.module.root.lookup(callee_name)) |sym| {
+                    if (sym.decls.items.len > 0) {
+                        const d = sym.decls.items[0];
+                        const dk = c.hir.kindOf(d);
+                        if (dk == .fn_decl or dk == .fn_expr or dk == .arrow_fn) {
+                            fallback_decl = d;
+                        }
+                    }
+                } else {
+                    const name_bytes = c.interner.get(callee_name);
+                    for (self.program.files.items) |other| {
+                        if (!other.is_declaration or std.mem.eql(u8, other.path, file_path)) continue;
+                        const oc = other.compilation orelse continue;
+                        const other_id = oc.interner.lookup(name_bytes) orelse continue;
+                        const sym = oc.module.root.lookup(other_id) orelse continue;
+                        if (sym.decls.items.len > 0) {
+                            const d = sym.decls.items[0];
+                            const dk = oc.hir.kindOf(d);
+                            if (dk == .fn_decl or dk == .fn_expr or dk == .arrow_fn) {
+                                fallback_decl = d;
+                                fallback_hir = &oc.hir;
+                                fallback_interner = &oc.interner;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if (c.type_interner.isSignature(callee_t)) {
-                try sig_types.append(gpa, callee_t);
+                try sig_entries.append(gpa, .{
+                    .sig = callee_t,
+                    .decl = fallback_decl,
+                    .decl_hir = fallback_hir,
+                    .decl_interner = fallback_interner,
+                });
             } else {
+                const want_ctor = c.hir.kindOf(call_node) == .new_expr;
                 for (c.type_interner.objectMembers(callee_t)) |member| {
-                    if (!std.mem.eql(u8, c.interner.get(member.name), "__call")) continue;
+                    const mname = c.interner.get(member.name);
+                    const matched = if (want_ctor)
+                        std.mem.eql(u8, mname, "__construct") or std.mem.eql(u8, mname, "constructor")
+                    else
+                        std.mem.eql(u8, mname, "__call");
+                    if (!matched) continue;
                     if (!c.type_interner.isSignature(member.type)) continue;
-                    try sig_types.append(gpa, member.type);
+                    try sig_entries.append(gpa, .{
+                        .sig = member.type,
+                        .decl = member.decl_node,
+                        .decl_hir = &c.hir,
+                        .decl_interner = &c.interner,
+                    });
                 }
             }
         }
-        if (sig_types.items.len == 0) {
+        if (sig_entries.items.len == 0) {
             return null;
         }
 
         // Pick the active signature: first overload whose params
         // accept the supplied arg types. Falls back to 0.
         var active_sig: u32 = 0;
-        if (sig_types.items.len > 1) {
+        if (sig_entries.items.len > 1) {
             var arg_types = std.ArrayListUnmanaged(ts_checker.TypeId).empty;
             defer arg_types.deinit(gpa);
             for (args) |arg| try arg_types.append(gpa, c.hir.typeOf(arg));
-            for (sig_types.items, 0..) |sig, i| {
-                if (signatureAcceptsArgTypes(c, sig, arg_types.items)) {
+            for (sig_entries.items, 0..) |entry, i| {
+                if (signatureAcceptsArgTypes(c, entry.sig, arg_types.items)) {
                     active_sig = @intCast(i);
                     break;
                 }
             }
         }
 
-        // Render every overload (label + per-parameter labels).
+        // Render every overload (label + per-parameter labels, including
+        // callee name and parameter names when a declaration node is known).
         var sigs = std.ArrayListUnmanaged(SignatureInfo.SingleSignature).empty;
         errdefer {
             for (sigs.items) |s| {
@@ -1540,19 +1816,62 @@ pub const Service = struct {
             }
             sigs.deinit(gpa);
         }
-        for (sig_types.items) |sig| {
-            const lbl = renderType(gpa, &c.type_interner, &c.interner, sig) catch return null;
-            errdefer gpa.free(lbl);
+        for (sig_entries.items) |entry| {
+            const sig = entry.sig;
             const sig_params = c.type_interner.signatureParams(sig);
+            var fn_params: ?[]const hir_mod.NodeId = null;
+            if (entry.decl != hir_mod.none_node_id) {
+                const dk = entry.decl_hir.kindOf(entry.decl);
+                if (dk == .fn_decl or dk == .fn_expr or dk == .arrow_fn) {
+                    fn_params = hir_mod.fnParams(entry.decl_hir, entry.decl);
+                }
+            }
+
             var plabels = std.ArrayListUnmanaged([]const u8).empty;
             errdefer {
                 for (plabels.items) |p| gpa.free(p);
                 plabels.deinit(gpa);
             }
-            for (sig_params) |p| {
-                const pl = renderType(gpa, &c.type_interner, &c.interner, p) catch try gpa.dupe(u8, "");
-                try plabels.append(gpa, pl);
+            for (sig_params, 0..) |p, pi| {
+                var pbuf: std.ArrayListUnmanaged(u8) = .empty;
+                errdefer pbuf.deinit(gpa);
+                var has_name = false;
+                if (fn_params) |fps| {
+                    if (pi < fps.len) {
+                        const param = hir_mod.parameterOf(entry.decl_hir, fps[pi]);
+                        if (param.flags.is_rest) try pbuf.appendSlice(gpa, "...");
+                        if (param.name != hir_mod.none_node_id and entry.decl_hir.kindOf(param.name) == .identifier) {
+                            const pid = hir_mod.identifierOf(entry.decl_hir, param.name);
+                            try pbuf.appendSlice(gpa, entry.decl_interner.get(pid.name));
+                            has_name = true;
+                        }
+                        if (param.flags.is_optional) try pbuf.append(gpa, '?');
+                    }
+                }
+                if (has_name) try pbuf.appendSlice(gpa, ": ");
+                renderTypeInto(&pbuf, gpa, &c.type_interner, &c.interner, p, 0) catch {};
+                try plabels.append(gpa, try pbuf.toOwnedSlice(gpa));
             }
+
+            var lbuf: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer lbuf.deinit(gpa);
+            if (callee_label.len > 0) try lbuf.appendSlice(gpa, callee_label);
+            try lbuf.append(gpa, '(');
+            for (plabels.items, 0..) |pl, pi| {
+                if (pi > 0) try lbuf.appendSlice(gpa, ", ");
+                try lbuf.appendSlice(gpa, pl);
+            }
+            try lbuf.appendSlice(gpa, "): ");
+            if (c.type_interner.signatureReturn(sig)) |ret| {
+                renderTypeInto(&lbuf, gpa, &c.type_interner, &c.interner, ret, 0) catch {
+                    try lbuf.appendSlice(gpa, "unknown");
+                };
+            } else {
+                try lbuf.appendSlice(gpa, "void");
+            }
+            const lbl = try lbuf.toOwnedSlice(gpa);
+            errdefer gpa.free(lbl);
+
             try sigs.append(gpa, .{
                 .label = lbl,
                 .parameters = try plabels.toOwnedSlice(gpa),
@@ -4498,11 +4817,7 @@ pub const Service = struct {
         const c = f.compilation orelse return out.toOwnedSlice(gpa);
         for (c.diagnostics.items) |d| {
             const start_pos = ts_diagnostics.positionToLineCol(f.source, d.pos);
-            // The driver `Diagnostic` doesn't track an explicit
-            // `span_len`; we render a single-char range starting at
-            // the diagnostic position. (When the upstream Diagnostic
-            // grows a span field, swap this for `pos + span_len`.)
-            const end_byte: u32 = d.pos + 1;
+            const end_byte: u32 = diagnosticEndByte(f.source, d.pos);
             const end_pos = ts_diagnostics.positionToLineCol(f.source, end_byte);
             const code: u32 = if (d.code != 0) d.code else 2300 + @as(u32, @backingInt(d.phase));
             const message = try gpa.dupe(u8, d.message);
@@ -5496,17 +5811,386 @@ fn classifyLexerToken(kind: ts_lexer.TokenKind) ?SemanticToken.TokenType {
     return null;
 }
 
-/// Walk up the parent chain from `start` until we find a call_expr,
-/// or return null if we reach the root without one.
+/// Walk up the parent chain from `start` until we find a call_expr or
+/// new_expr, or return null if we reach the root without one.
 fn walkUpToCallExpr(hir: *const hir_mod.Hir, start: hir_mod.NodeId) ?hir_mod.NodeId {
     var cur = start;
     while (cur != hir_mod.none_node_id) {
-        if (hir.kindOf(cur) == .call_expr) return cur;
+        const k = hir.kindOf(cur);
+        if (k == .call_expr or k == .new_expr) return cur;
         const p = hir.parentOf(cur);
         if (p == cur) return null;
         cur = p;
     }
     return null;
+}
+
+fn isIdentStartByte(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$';
+}
+
+fn isIdentPartByte(c: u8) bool {
+    return isIdentStartByte(c) or (c >= '0' and c <= '9');
+}
+
+/// Compute a token-width end byte offset for a diagnostic starting at
+/// `start`, so squiggles cover the offending identifier, number, or string
+/// literal instead of a single character.
+fn diagnosticEndByte(source: []const u8, start: u32) u32 {
+    if (start >= source.len) return @intCast(source.len);
+    const s: usize = start;
+    const c = source[s];
+    if (isIdentStartByte(c) or c == '#') {
+        var i = s + 1;
+        while (i < source.len and isIdentPartByte(source[i])) : (i += 1) {}
+        return @intCast(i);
+    }
+    if (c >= '0' and c <= '9') {
+        var i = s + 1;
+        while (i < source.len and (isIdentPartByte(source[i]) or source[i] == '.')) : (i += 1) {}
+        return @intCast(i);
+    }
+    if (c == '"' or c == '\'' or c == '`') {
+        var i = s + 1;
+        while (i < source.len and source[i] != '\n' and source[i] != '\r') : (i += 1) {
+            if (source[i] == '\\' and i + 1 < source.len) {
+                i += 1;
+                continue;
+            }
+            if (source[i] == c) return @intCast(i + 1);
+        }
+        return @intCast(i);
+    }
+    const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+    const end = @min(source.len, s + seq_len);
+    return @intCast(end);
+}
+
+const MemberCompletionContext = struct {
+    dot_start: u32,
+    dot_end: u32,
+    prefix: []const u8,
+};
+
+/// Detect whether `byte_pos` sits right after `.` or `?.` (plus an
+/// optional identifier prefix). Rejects spread `...` and numeric
+/// decimals like `3.14`.
+fn detectMemberCompletionContext(source: []const u8, byte_pos: u32) ?MemberCompletionContext {
+    var ident_start: usize = @min(@as(usize, byte_pos), source.len);
+    while (ident_start > 0 and isIdentPartByte(source[ident_start - 1])) {
+        ident_start -= 1;
+    }
+    const prefix = source[ident_start..@min(@as(usize, byte_pos), source.len)];
+
+    var p = ident_start;
+    while (p > 0 and (source[p - 1] == ' ' or source[p - 1] == '\t')) {
+        p -= 1;
+    }
+    if (p == 0 or source[p - 1] != '.') return null;
+    const dot_end: usize = p;
+    var dot_start: usize = p - 1;
+    // Reject `..` / `...`
+    if (dot_start > 0 and source[dot_start - 1] == '.') return null;
+    // Handle optional chaining `?.`
+    if (dot_start > 0 and source[dot_start - 1] == '?') {
+        dot_start -= 1;
+    } else if (dot_start > 0 and source[dot_start - 1] >= '0' and source[dot_start - 1] <= '9') {
+        // Reject numeric literal decimals like `3.14` (only when preceded solely by digits).
+        var q = dot_start;
+        while (q > 0 and ((source[q - 1] >= '0' and source[q - 1] <= '9') or source[q - 1] == '_')) {
+            q -= 1;
+        }
+        if (q == 0 or !isIdentPartByte(source[q - 1])) return null;
+    }
+    return .{
+        .dot_start = @intCast(dot_start),
+        .dot_end = @intCast(dot_end),
+        .prefix = prefix,
+    };
+}
+
+fn isMemberReceiverExprKind(k: hir_mod.NodeKind) bool {
+    return switch (k) {
+        .block_stmt,
+        .let_decl,
+        .const_decl,
+        .var_decl,
+        .fn_decl,
+        .class_decl,
+        .interface_decl,
+        .type_alias_decl,
+        .enum_decl,
+        .namespace_decl,
+        .import_decl,
+        .export_decl,
+        .return_stmt,
+        .if_stmt,
+        .for_stmt,
+        .while_stmt,
+        => false,
+        else => true,
+    };
+}
+
+/// Find the HIR expression node representing the receiver immediately
+/// before `.` or `?.` at `[dot_start, dot_end)`.
+fn findMemberReceiverNode(
+    hir: *const hir_mod.Hir,
+    dot_start: u32,
+    dot_end: u32,
+    byte_pos: u32,
+) ?hir_mod.NodeId {
+    // Prefer an existing `member_access` node covering the dot/cursor.
+    var best_member: ?hir_mod.NodeId = null;
+    var best_member_size: u32 = std.math.maxInt(u32);
+    var i: hir_mod.NodeId = 1;
+    while (i < hir.nodeCount()) : (i += 1) {
+        if (hir.kindOf(i) != .member_access) continue;
+        const m = hir_mod.memberOf(hir, i);
+        const obj_span = hir.spanOf(m.object);
+        const sp = hir.spanOf(i);
+        if (obj_span.end <= dot_start and sp.start <= dot_start and sp.end >= dot_end and sp.end <= @max(byte_pos, dot_end)) {
+            const size = sp.end - sp.start;
+            if (size < best_member_size) {
+                best_member = m.object;
+                best_member_size = size;
+            }
+        }
+    }
+    if (best_member) |obj| return obj;
+
+    // Fallback: largest expression node ending at or immediately before `dot_start`.
+    var best_expr: ?hir_mod.NodeId = null;
+    var best_end: u32 = 0;
+    var best_span_len: u32 = 0;
+    i = 1;
+    while (i < hir.nodeCount()) : (i += 1) {
+        if (!isMemberReceiverExprKind(hir.kindOf(i))) continue;
+        const sp = hir.spanOf(i);
+        if (sp.end == 0 or sp.end > dot_start or sp.end <= sp.start) continue;
+        const len = sp.end - sp.start;
+        if (sp.end > best_end or (sp.end == best_end and len > best_span_len)) {
+            best_expr = i;
+            best_end = sp.end;
+            best_span_len = len;
+        }
+    }
+    return best_expr;
+}
+
+/// Recursively collect public properties and methods of `type_id`
+/// (unwrapping `null`/`undefined` from unions and descending into
+/// union/intersection branches).
+fn collectTypeMembers(
+    gpa: std.mem.Allocator,
+    ti: anytype,
+    sint: *const string_interner.Interner,
+    type_id: ts_checker.TypeId,
+    prefix: []const u8,
+    seen: *std.StringHashMapUnmanaged(void),
+    items: *std.ArrayListUnmanaged(CompletionItem),
+    depth: u8,
+) !void {
+    if (depth > 8 or type_id >= ti.pool.typeCount()) return;
+    const flags = ti.pool.flagsOf(type_id);
+    // Compound headers (union / intersection) carry the bitwise OR of their
+    // constituents' flags, so check union/intersection BEFORE leaf flags like
+    // `is_null` / `is_undefined`!
+    if (flags.is_union) {
+        for (ti.unionMembers(type_id)) |branch| {
+            try collectTypeMembers(gpa, ti, sint, branch, prefix, seen, items, depth + 1);
+        }
+        return;
+    }
+    if (flags.is_intersection) {
+        for (ti.intersectionMembers(type_id)) |branch| {
+            try collectTypeMembers(gpa, ti, sint, branch, prefix, seen, items, depth + 1);
+        }
+        return;
+    }
+    if (flags.is_instantiation) {
+        const payload_idx = ti.pool.payloadOf(type_id);
+        if (payload_idx < ti.pool.instantiation_payloads.items.len) {
+            const payload = ti.pool.instantiation_payloads.items[payload_idx];
+            try collectTypeMembers(gpa, ti, sint, payload.origin, prefix, seen, items, depth + 1);
+        }
+        return;
+    }
+    if (flags.is_null or flags.is_undefined) return;
+    if (!flags.is_object_type) return;
+    for (ti.objectMembers(type_id)) |member| {
+        if (member.visibility != .public) continue;
+        const name = sint.get(member.name);
+        if (name.len == 0 or std.mem.startsWith(u8, name, "__")) continue;
+        if (prefix.len > 0 and !std.ascii.startsWithIgnoreCase(name, prefix)) continue;
+        if (seen.contains(name)) continue;
+        try seen.put(gpa, name, {});
+        const kind: CompletionItem.ItemKind = if (member.is_method or ti.isSignature(member.type))
+            .function
+        else
+            .member;
+        const detail: []const u8 = if (member.type != ts_checker.Primitive.none)
+            (renderType(gpa, ti, sint, member.type) catch "")
+        else
+            "";
+        try items.append(gpa, .{
+            .label = name,
+            .kind = kind,
+            .detail = detail,
+            .detail_owned = detail.len > 0,
+        });
+    }
+}
+
+/// Find the innermost HIR node whose inclusive span `[start, end]`
+/// contains `byte_pos`.
+fn findInnermostNodeInclusive(hir: *const hir_mod.Hir, root: hir_mod.NodeId, byte_pos: u32) ?hir_mod.NodeId {
+    if (root == hir_mod.none_node_id) return null;
+    var best: ?hir_mod.NodeId = null;
+    var best_size: u32 = std.math.maxInt(u32);
+    var i: hir_mod.NodeId = 1;
+    while (i < hir.nodeCount()) : (i += 1) {
+        const span = hir.spanOf(i);
+        if (span.end <= span.start) continue;
+        if (byte_pos < span.start or byte_pos > span.end) continue;
+        const size = span.end - span.start;
+        if (size < best_size) {
+            best = i;
+            best_size = size;
+        }
+    }
+    return best;
+}
+
+/// Locate the innermost enclosing `call_expr` or `new_expr` around
+/// `byte_pos`, probing across trailing whitespace/comma when the call
+/// is still being typed (e.g. `greet("Ada", |`).
+fn findEnclosingCallNode(
+    hir: *const hir_mod.Hir,
+    root: hir_mod.NodeId,
+    source: []const u8,
+    byte_pos: u32,
+) ?hir_mod.NodeId {
+    if (findInnermostNodeInclusive(hir, root, byte_pos)) |node| {
+        if (walkUpToCallExpr(hir, node)) |call_node| {
+            const callee_end = hir.spanOf(hir_mod.callOf(hir, call_node).callee).end;
+            if (byte_pos >= callee_end) return call_node;
+        }
+    }
+    // Probe backward past spaces/tabs/comma for unclosed calls like `greet("Ada", |`.
+    var probe: usize = @min(@as(usize, byte_pos), source.len);
+    while (probe > 0 and (source[probe - 1] == ' ' or source[probe - 1] == '\t' or source[probe - 1] == ',' or source[probe - 1] == '(')) {
+        probe -= 1;
+        if (findInnermostNodeInclusive(hir, root, @intCast(probe))) |node| {
+            if (walkUpToCallExpr(hir, node)) |call_node| {
+                const call_span = hir.spanOf(call_node);
+                const callee_end = hir.spanOf(hir_mod.callOf(hir, call_node).callee).end;
+                if (byte_pos >= callee_end and !callClosedBefore(source, callee_end, byte_pos, call_span.end)) {
+                    return call_node;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn callClosedBefore(source: []const u8, callee_end: u32, byte_pos: u32, call_end: u32) bool {
+    // If the call already has a matching `)` strictly before `byte_pos`,
+    // the cursor is outside the call.
+    const start: usize = @min(@as(usize, callee_end), source.len);
+    const limit: usize = @min(@as(usize, byte_pos), source.len);
+    var i = start;
+    var opened = false;
+    var depth: usize = 0;
+    var in_str: u8 = 0;
+    while (i < limit) : (i += 1) {
+        const ch = source[i];
+        if (in_str != 0) {
+            if (ch == '\\') {
+                i += 1;
+                continue;
+            }
+            if (ch == in_str) in_str = 0;
+            continue;
+        }
+        if (ch == '"' or ch == '\'' or ch == '`') {
+            in_str = ch;
+            continue;
+        }
+        if (ch == '(') {
+            opened = true;
+            depth += 1;
+        } else if (ch == ')' and depth > 0) {
+            depth -= 1;
+            if (opened and depth == 0) return true;
+        }
+    }
+    _ = call_end;
+    return false;
+}
+
+/// Count top-level commas between the call's opening `(` (at or after
+/// `callee_end`) and `byte_pos`. Returns null if no `(` is found before
+/// `byte_pos`.
+fn countCallCommasBefore(source: []const u8, callee_end: u32, byte_pos: u32) ?u32 {
+    const start: usize = @min(@as(usize, callee_end), source.len);
+    const limit: usize = @min(@as(usize, byte_pos), source.len);
+    var i = start;
+    // Advance to the opening `(` of the call's argument list (skipping
+    // optional `?.` or `<T>` type arguments).
+    var angle_depth: usize = 0;
+    while (i < limit) : (i += 1) {
+        const ch = source[i];
+        if (ch == '<') {
+            angle_depth += 1;
+        } else if (ch == '>' and angle_depth > 0) {
+            angle_depth -= 1;
+        } else if (ch == '(' and angle_depth == 0) {
+            i += 1;
+            break;
+        }
+    } else return null;
+
+    var commas: u32 = 0;
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    var brace_depth: usize = 0;
+    var in_str: u8 = 0;
+    while (i < limit) : (i += 1) {
+        const ch = source[i];
+        if (in_str != 0) {
+            if (ch == '\\') {
+                i += 1;
+                continue;
+            }
+            if (ch == in_str) in_str = 0;
+            continue;
+        }
+        if (ch == '"' or ch == '\'' or ch == '`') {
+            in_str = ch;
+            continue;
+        }
+        switch (ch) {
+            '(' => paren_depth += 1,
+            ')' => {
+                if (paren_depth == 0) break;
+                paren_depth -= 1;
+            },
+            '[' => bracket_depth += 1,
+            ']' => if (bracket_depth > 0) {
+                bracket_depth -= 1;
+            },
+            '{' => brace_depth += 1,
+            '}' => if (brace_depth > 0) {
+                brace_depth -= 1;
+            },
+            ',' => if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                commas += 1;
+            },
+            else => {},
+        }
+    }
+    return commas;
 }
 
 /// Lightweight overload-applicability check used by `signatureHelp`
@@ -12309,4 +12993,128 @@ test "Service: codeActions add-return-type renders string return correctly" {
     const a = found.?;
     try T.expectEqualStrings("Add return type to greet", a.title);
     try T.expectEqualStrings(": string", a.edits[0].new_text);
+}
+
+test "Service: member completions unwrap nullable unions and filter by prefix" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = ts_program.Program.init(T.allocator, &resolver);
+    defer program.deinit();
+
+    const src =
+        \\interface User { id: number; name: string; greet(msg: string): void; }
+        \\declare const user: User | null | undefined;
+        \\user?.
+        \\export {};
+    ;
+    _ = try program.add("/main.ts", src);
+    try program.compileAll(.{});
+
+    var svc = Service.init(T.allocator, &program);
+    const pos = std.mem.indexOf(u8, src, "user?.").? + "user?.".len;
+    const items = try svc.completions(T.allocator, "/main.ts", @intCast(pos));
+    defer deinitCompletionItems(T.allocator, items);
+
+    var saw_id = false;
+    var saw_name = false;
+    var saw_greet = false;
+    for (items) |it| {
+        // Must not leak keywords or auto-imports into member completion.
+        try T.expect(it.kind != .keyword);
+        try T.expectEqualStrings("", it.auto_import_from);
+        if (std.mem.eql(u8, it.label, "id")) {
+            saw_id = true;
+            try T.expectEqual(CompletionItem.ItemKind.member, it.kind);
+        }
+        if (std.mem.eql(u8, it.label, "name")) saw_name = true;
+        if (std.mem.eql(u8, it.label, "greet")) {
+            saw_greet = true;
+            try T.expectEqual(CompletionItem.ItemKind.function, it.kind);
+        }
+    }
+    try T.expect(saw_id);
+    try T.expect(saw_name);
+    try T.expect(saw_greet);
+}
+
+test "Service: ambient .d.ts globals appear in completions without Auto import and support hover" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = ts_program.Program.init(T.allocator, &resolver);
+    defer program.deinit();
+
+    _ = try program.add("/globals.d.ts", "declare const GlobalUser: { id: number; email: string };\n");
+    const main_src = "const x = GlobalUser;\n";
+    _ = try program.add("/main.ts", main_src);
+    try program.compileAll(.{});
+
+    var svc = Service.init(T.allocator, &program);
+    const items = try svc.completions(T.allocator, "/main.ts", 0);
+    defer deinitCompletionItems(T.allocator, items);
+
+    var saw_global = false;
+    for (items) |it| {
+        if (std.mem.eql(u8, it.label, "GlobalUser")) {
+            saw_global = true;
+            try T.expectEqualStrings("", it.auto_import_from);
+            try T.expect(!std.mem.eql(u8, it.detail, "Auto import"));
+        }
+    }
+    try T.expect(saw_global);
+
+    const hover_pos = std.mem.indexOf(u8, main_src, "GlobalUser").? + 2;
+    const h = svc.hover("/main.ts", @intCast(hover_pos)) orelse return error.NoHover;
+    defer T.allocator.free(h.type_repr);
+    try T.expect(std.mem.indexOf(u8, h.type_repr, "GlobalUser") != null);
+}
+
+test "Service: signatureHelp includes callee/parameter names and handles unclosed call after comma" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = ts_program.Program.init(T.allocator, &resolver);
+    defer program.deinit();
+
+    const src =
+        \\function greet(name: string, times: number): void {}
+        \\greet("Ada", 
+    ;
+    _ = try program.add("/main.ts", src);
+    try program.compileAll(.{});
+
+    var svc = Service.init(T.allocator, &program);
+    const sig = (try svc.signatureHelp(T.allocator, "/main.ts", @intCast(src.len))) orelse return error.NoSignature;
+    defer deinitSignatureInfo(T.allocator, sig);
+
+    try T.expectEqual(@as(u32, 1), sig.active_parameter);
+    try T.expectEqual(@as(usize, 2), sig.parameters.len);
+    try T.expectEqualStrings("name: string", sig.parameters[0]);
+    try T.expectEqualStrings("times: number", sig.parameters[1]);
+    try T.expect(std.mem.indexOf(u8, sig.label, "greet(name: string, times: number)") != null);
+}
+
+test "Service: diagnosticsStructured spans full offending identifier token" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = ts_program.Program.init(T.allocator, &resolver);
+    defer program.deinit();
+
+    const src = "const value = missingIdentifier;\n";
+    _ = try program.add("/main.ts", src);
+    try program.compileAll(.{});
+
+    var svc = Service.init(T.allocator, &program);
+    const diags = try svc.diagnosticsStructured(T.allocator, "/main.ts");
+    defer freeLspDiagnostics(T.allocator, diags);
+
+    try T.expect(diags.len > 0);
+    const d = diags[0];
+    try T.expect(d.range.end_col - d.range.start_col >= "missingIdentifier".len);
 }
