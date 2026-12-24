@@ -7,6 +7,7 @@
 pub const Engine = @import("engine.zig").Engine;
 pub const console = @import("console.zig");
 pub const process = @import("process.zig");
+pub const dotenv = @import("tool_dotenv.zig");
 pub const tty = @import("tool_tty.zig");
 pub const crypto = @import("tool_crypto.zig");
 pub const buffer_native = @import("tool_buffer_native.zig");

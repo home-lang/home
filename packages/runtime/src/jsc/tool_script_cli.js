@@ -236,5 +236,10 @@
 
   if (mode === 'x') execute();
   else if (mode === 'self') runSelf([target, ...args]);
+  else if (mode === 'node') {
+    const entry = resolveEntry(target);
+    if (!entry) return fail(`Cannot find module '${path.resolve(cwd, target)}'`);
+    runSelf([...options.forward, 'run', entry, ...args]);
+  }
   else run();
 })();

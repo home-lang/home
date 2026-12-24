@@ -32,6 +32,7 @@ extern fn home_tsc_free_bytes(ptr: ?[*]u8, len: usize) callconv(.c) void;
 const g_io = std.Io.Threaded.global_single_threaded.io();
 
 const standalone = tool_runtime.standalone;
+const dotenv = tool_runtime.dotenv;
 
 const HOMEAPP_TRAILER_SIZE: usize = 20; // payload_len(u64) + crc32(u32) + magic(8)
 const HOMEAPP_MAGIC_RAW = "HOMEAPP1";
@@ -456,6 +457,249 @@ fn hasEvalModuleSyntax(input: []const u8) bool {
 var g_tsconfig_override: ?[]const u8 = null;
 var g_test_default_utc: bool = false;
 
+/// `--env-file` operands and `--no-env-file`, wherever they were given.
+var g_env_files: std.ArrayListUnmanaged([]const u8) = .empty;
+var g_no_env_file = false;
+/// The name this process was started with, for `process.argv0`.
+var g_argv0: ?[]const u8 = null;
+
+extern "c" fn chdir(path: [*:0]const u8) c_int;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+const EnvScope = enum { program, tests, scripts };
+
+/// Publish `.env` values before the engine reads the environment. Package
+/// scripts only get explicitly named files: the program the script starts
+/// loads the default ones for the NODE_ENV the script chose.
+fn loadEnvironment(allocator: std.mem.Allocator, scope: EnvScope) !void {
+    try dotenv.load(allocator, .{
+        .files = g_env_files.items,
+        .skip_default = g_no_env_file or scope == .scripts,
+        .is_test = scope == .tests,
+    });
+}
+
+/// `argv[0]` as programs see it: the absolute path of this executable.
+fn programPath(allocator: std.mem.Allocator) ![]const u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = std.process.executablePath(g_io, &buffer) catch return allocator.dupe(u8, "home");
+    return allocator.dupe(u8, buffer[0..len]);
+}
+
+/// Run a program file with the complete host, as `home <file>` does.
+fn runEntry(
+    allocator: std.mem.Allocator,
+    init: std.process.Init,
+    path: []const u8,
+    args: []const []const u8,
+    conditions: []const []const u8,
+    check_cli: RunCheckCliOverrides,
+) !void {
+    const cwd = try std.process.currentPathAlloc(g_io, allocator);
+    defer allocator.free(cwd);
+    // Node/Bun expose a lexical absolute entry path, even when invoked
+    // relatively. Entry guards compare argv[1] with the module filename.
+    const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
+    defer allocator.free(entry_path);
+    try maybeTypeCheckEntry(allocator, entry_path, check_cli, &init.minimal.environ, init.environ_map);
+    try loadEnvironment(allocator, .program);
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    const program = try programPath(allocator);
+    defer allocator.free(program);
+    try argv.append(allocator, program);
+    try argv.append(allocator, entry_path);
+    try argv.appendSlice(allocator, args);
+    const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions, true);
+    if (code != 0) std.process.exit(code);
+}
+
+/// Mirrored by `tool_runner.ScriptMode` in `src/main.zig`.
+const ScriptMode = enum(u8) { run, auto, x, self, node };
+
+const script_driver = @embedFile("tool_script_env.js") ++ @embedFile("tool_script_cli.js");
+
+fn cliError(comptime format: []const u8, args: anytype) noreturn {
+    std.debug.print("error: " ++ format ++ "\n", args);
+    std.process.exit(1);
+}
+
+fn isRegularFile(path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(g_io, path, .{}) catch return false;
+    return stat.kind == .file;
+}
+
+fn hasProgramExtension(path: []const u8) bool {
+    const extensions = [_][]const u8{ ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts" };
+    for (extensions) |extension| if (std.mem.endsWith(u8, path, extension)) return true;
+    return false;
+}
+
+/// Whether the enclosing package.json could define a script called `name`.
+/// Most programs are not scripts, and then need no second process.
+fn packageMentions(allocator: std.mem.Allocator, name: []const u8) !bool {
+    const cwd = try std.process.currentPathAlloc(g_io, allocator);
+    defer allocator.free(cwd);
+    const key = try std.fmt.allocPrint(allocator, "\"{s}\"", .{name});
+    defer allocator.free(key);
+    var directory: ?[]const u8 = cwd;
+    while (directory) |parent| : (directory = std.fs.path.dirname(parent)) {
+        const path = try std.fs.path.join(allocator, &.{ parent, "package.json" });
+        defer allocator.free(path);
+        const text = std.Io.Dir.cwd().readFileAlloc(g_io, path, allocator, .limited(16 * 1024 * 1024)) catch continue;
+        defer allocator.free(text);
+        return std.mem.indexOf(u8, text, key) != null;
+    }
+    return false;
+}
+
+/// Bun subcommands. After `--bun` they are not script names.
+fn isRuntimeSubcommand(name: []const u8) bool {
+    const names = [_][]const u8{
+        "test",    "build",   "install", "i",    "add",  "remove", "rm",   "uninstall", "update",
+        "upgrade", "link",    "unlink",  "pm",   "init", "create", "c",    "repl",      "exec",
+        "audit",   "publish", "patch",   "info", "why",  "tsc",    "eval",
+    };
+    for (names) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
+    return false;
+}
+
+/// `home run`, `home x`, and names that are neither a command nor a flag.
+/// Flags end at the target; everything after it belongs to the target.
+fn runScriptCommand(
+    allocator: std.mem.Allocator,
+    init: std.process.Init,
+    initial_mode: ScriptMode,
+    args: []const []const u8,
+    outer_conditions: []const []const u8,
+    outer_check: RunCheckCliOverrides,
+) !void {
+    var mode = initial_mode;
+    var check_cli = outer_check;
+    var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer conditions.deinit(allocator);
+    try conditions.appendSlice(allocator, outer_conditions);
+    var package: ?[]const u8 = null;
+    var bun = false;
+    var silent = false;
+    var verbose = false;
+    var no_install = false;
+    var if_present = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (arg.len < 2 or arg[0] != '-') {
+            // `home --bun run dev`, `home --bun x vite`
+            if (mode == .auto and i > 0) {
+                if (std.mem.eql(u8, arg, "run")) {
+                    mode = .run;
+                    continue;
+                }
+                if (std.mem.eql(u8, arg, "x")) {
+                    mode = .x;
+                    continue;
+                }
+                if (isRuntimeSubcommand(arg)) mode = .self;
+            }
+            break;
+        }
+        const eq = std.mem.indexOfScalar(u8, arg, '=');
+        const flag = arg[0 .. eq orelse arg.len];
+        const is = struct {
+            fn is(actual: []const u8, comptime names: []const []const u8) bool {
+                inline for (names) |name| if (std.mem.eql(u8, actual, name)) return true;
+                return false;
+            }
+        }.is;
+        const takes_value = is(flag, &.{ "--conditions", "--env-file", "--cwd", "--shell", "--tsconfig-override", "--config" }) or
+            (mode == .x and is(flag, &.{ "--package", "-p" })) or (mode != .x and is(flag, &.{"-c"}));
+        const value: []const u8 = if (!takes_value) "" else if (eq) |at| arg[at + 1 ..] else blk: {
+            i += 1;
+            if (i >= args.len) cliError("{s} requires a value", .{flag});
+            break :blk args[i];
+        };
+        if (std.mem.eql(u8, arg, "--")) {
+            i += 1;
+            break;
+        } else if (is(flag, &.{"--conditions"})) {
+            try conditions.append(allocator, value);
+        } else if (is(flag, &.{"--env-file"})) {
+            try g_env_files.append(allocator, value);
+        } else if (is(flag, &.{"--cwd"})) {
+            const directory = try allocator.dupeZ(u8, value);
+            defer allocator.free(directory);
+            if (chdir(directory) != 0) cliError("could not change directory to \"{s}\"", .{value});
+        } else if (is(flag, &.{"--shell"})) {
+            if (!std.mem.eql(u8, value, "system")) cliError("--shell={s} is not supported; package scripts use the system shell", .{value});
+        } else if (is(flag, &.{"--tsconfig-override"})) {
+            g_tsconfig_override = value;
+        } else if (is(flag, &.{ "--package", "-p" }) and mode == .x) {
+            if (value.len == 0) cliError("--package requires a non-empty package name", .{});
+            package = value;
+        } else if (is(flag, &.{ "--config", "-c" })) {
+            // Read by the program itself.
+        } else if (is(flag, &.{ "--bun", "-b" })) {
+            bun = true;
+        } else if (is(flag, &.{"--silent"})) {
+            silent = true;
+        } else if (is(flag, &.{"--verbose"})) {
+            verbose = true;
+        } else if (is(flag, &.{"--no-install"})) {
+            no_install = true;
+        } else if (is(flag, &.{"--if-present"})) {
+            if_present = true;
+        } else if (is(flag, &.{"--no-env-file"})) {
+            g_no_env_file = true;
+        } else if (parseCheckFlag(arg, &check_cli) or is(flag, &.{ "--smol", "--no-warnings", "--expose-gc", "--no-deprecation", "--experimental-vm-modules", "--max-old-space-size" })) {
+            // Accepted; nothing to configure.
+        } else if (mode != .x) {
+            cliError("unsupported flag \"{s}\"", .{arg});
+        }
+    }
+    const rest = args[@min(i, args.len)..];
+
+    // A path, or a name with a program extension, runs in this process.
+    if ((mode == .run or mode == .auto or mode == .node) and rest.len > 0) {
+        const target = rest[0];
+        const is_path = mode == .node or target.len > 0 and (target[0] == '.' or std.fs.path.isAbsolute(target));
+        // `run` prefers a script of that name; a bare name prefers the file.
+        const is_file = is_path or (hasProgramExtension(target) and
+            (mode == .auto or !try packageMentions(allocator, target)));
+        if (is_file and isRegularFile(target) and
+            (hasProgramExtension(target) or std.fs.path.extension(target).len == 0))
+        {
+            return runEntry(allocator, init, target, rest[1..], conditions.items, check_cli);
+        }
+    }
+
+    try loadEnvironment(allocator, .scripts);
+    var forward: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer forward.deinit(allocator);
+    for (conditions.items) |condition| try forward.appendSlice(allocator, &.{ "--conditions", condition });
+    for (g_env_files.items) |file| try forward.appendSlice(allocator, &.{ "--env-file", file });
+    if (g_no_env_file) try forward.append(allocator, "--no-env-file");
+    if (g_tsconfig_override) |file| try forward.appendSlice(allocator, &.{ "--tsconfig-override", file });
+    const options = try std.json.Stringify.valueAlloc(allocator, .{
+        .bun = bun,
+        .silent = silent,
+        .verbose = verbose,
+        .noInstall = no_install,
+        .ifPresent = if_present,
+        .package = package,
+        .forward = forward.items,
+    }, .{ .emit_null_optional_fields = false });
+    defer allocator.free(options);
+    const program = try programPath(allocator);
+    defer allocator.free(program);
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ program, "home:script-cli", @tagName(mode), options });
+    try argv.appendSlice(allocator, rest);
+    const code = try runSource(allocator, script_driver, "home:script-cli", argv.items, false, false, &.{}, true);
+    if (code != 0) std.process.exit(code);
+}
+
 fn runSourceImpl(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -519,6 +763,14 @@ fn runSourceImpl(
         tool_runtime.sockets.install(ctx, global);
         const enable_test = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "globalThis.__home_tool_test_mode = true;", "home:tool-test-mode", 1);
         enable_test.deinit(allocator);
+        if (g_argv0) |argv0| {
+            const text = try std.json.Stringify.valueAlloc(allocator, argv0, .{});
+            defer allocator.free(text);
+            const define = try std.fmt.allocPrint(allocator, "process.argv0 = {s};", .{text});
+            defer allocator.free(define);
+            const defined = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, define, "home:process-argv0", 1);
+            defined.deinit(allocator);
+        }
     } else if (is_app) {
         const enable_app = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "globalThis.__home_tool_app_mode = true;", "home:tool-app-mode", 1);
         enable_app.deinit(allocator);
@@ -617,7 +869,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
     if (try tryRunEmbeddedStandalone(allocator, init)) return;
     var iterator = std.process.Args.Iterator.init(init.minimal.args);
-    _ = iterator.next();
+    g_argv0 = iterator.next();
     var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
     defer conditions.deinit(allocator);
     var check_cli: RunCheckCliOverrides = .{};
@@ -641,8 +893,13 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             g_tsconfig_override = iterator.next() orelse usage();
         } else if (std.mem.startsWith(u8, command, "--tsconfig-override=")) {
             g_tsconfig_override = command["--tsconfig-override=".len..];
+        } else if (std.mem.eql(u8, command, "--env-file")) {
+            try g_env_files.append(allocator, iterator.next() orelse usage());
+        } else if (std.mem.startsWith(u8, command, "--env-file=")) {
+            try g_env_files.append(allocator, command["--env-file=".len..]);
+        } else if (std.mem.eql(u8, command, "--no-env-file")) {
+            g_no_env_file = true;
         } else if (std.mem.eql(u8, command, "--smol") or
-            std.mem.eql(u8, command, "--no-env-file") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
             std.mem.eql(u8, command, "--no-deprecation") or
@@ -666,6 +923,21 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         const input = iterator.next() orelse usage();
         const flag = iterator.next();
         if (is_explicit_eval and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
+        // Programs given on the command line see their own arguments from
+        // argv[1] on; there is no entry file to name.
+        const program = try programPath(allocator);
+        defer allocator.free(program);
+        var eval_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer eval_argv.deinit(allocator);
+        if (is_explicit_eval) {
+            try eval_argv.appendSlice(allocator, &.{ "home", "eval" });
+        } else {
+            try eval_argv.append(allocator, program);
+            if (flag) |first| if (!std.mem.eql(u8, first, "--print")) try eval_argv.append(allocator, first);
+            while (iterator.next()) |arg| try eval_argv.append(allocator, arg);
+            if (eval_argv.items.len > 1 and std.mem.eql(u8, eval_argv.items[1], "--")) _ = eval_argv.orderedRemove(1);
+        }
+        if (!is_explicit_eval) try loadEnvironment(allocator, .program);
         const should_print = print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print"));
         const uses_module_eval = !should_print and hasEvalModuleSyntax(input);
         if (uses_module_eval) {
@@ -679,8 +951,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             defer allocator.free(path_json);
             const driver = try std.fmt.allocPrint(allocator, "Home.evalModule({s}, {s});\n", .{ src_json, path_json });
             defer allocator.free(driver);
-            const argv = [_][]const u8{ "home", "eval" };
-            const code = try runSource(allocator, driver, "home:tool-eval", &argv, false, true, conditions.items, !is_explicit_eval);
+            const code = try runSource(allocator, driver, "home:tool-eval", eval_argv.items, false, true, conditions.items, !is_explicit_eval);
             if (code != 0) std.process.exit(code);
             return;
         }
@@ -700,14 +971,14 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             );
             break :blk wrapped_eval.?;
         } else emitted;
-        const argv = [_][]const u8{ "home", "eval" };
         // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
-        const code = try runSource(allocator, eval_source, "home:tool-eval", &argv, should_print, false, conditions.items, !is_explicit_eval);
+        const code = try runSource(allocator, eval_source, "home:tool-eval", eval_argv.items, should_print, false, conditions.items, !is_explicit_eval);
         if (code != 0) std.process.exit(code);
         return;
     }
 
     if (std.mem.eql(u8, command, "build")) {
+        try loadEnvironment(allocator, .program);
         try runBuildCommand(allocator, &iterator);
         return;
     }
@@ -1051,9 +1322,6 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 \\    ordered.push(pkg);
                 \\  };
                 \\  for (const pkg of selected) visit(pkg);
-                \\  const shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
-                \\  const argSuffix = extraArgs.length > 0 ? ' ' + extraArgs.map(shQuote).join(' ') : '';
-                \\  const rootBin = path.join(rootCwd, 'node_modules', '.bin');
                 \\  for (const pkg of ordered) {
                 \\    if (!Object.prototype.hasOwnProperty.call(pkg.scripts, scriptName)) {
                 \\      if (ifPresent) continue;
@@ -1061,24 +1329,23 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 \\      process.exitCode = 1;
                 \\      return;
                 \\    }
-                \\    const env = Object.assign({}, process.env);
-                \\    env.PATH = `${path.join(pkg.dir, 'node_modules', '.bin')}:${rootBin}:${env.PATH || ''}`;
-                \\    const phases = [`pre${scriptName}`, scriptName, `post${scriptName}`];
-                \\    for (const ph of phases) {
-                \\      if (!Object.prototype.hasOwnProperty.call(pkg.scripts, ph)) continue;
-                \\      const cmd = pkg.scripts[ph] + (ph === scriptName ? argSuffix : '');
-                \\      const r = cp.spawnSync('/bin/sh', ['-c', cmd], { cwd: pkg.dir, env, stdio: 'inherit' });
-                \\      if (r.status !== 0) {
-                \\        process.exitCode = r.status === null ? 1 : r.status;
-                \\        return;
-                \\      }
+                \\    const manifest = path.join(pkg.dir, 'package.json');
+                \\    const { env } = __homeScripts.environment({ cwd: pkg.dir, pkg: { directory: pkg.dir, file: manifest, data: __homeScripts.readPackage(manifest) }, forceSelf: false });
+                \\    env.npm_command = 'run-script';
+                \\    for (const name of [`pre${scriptName}`, scriptName, `post${scriptName}`]) {
+                \\      if (!Object.prototype.hasOwnProperty.call(pkg.scripts, name)) continue;
+                \\      __homeScripts.runScript({ name, script: pkg.scripts[name], args: name === scriptName ? extraArgs : [], cwd: pkg.dir, env, silent: false });
                 \\    }
                 \\  }
                 \\})();
             ;
-            const code = try runSource(allocator, workspace_filter_driver_js, "home:workspace-filter", wf_argv.items, false, false, conditions.items, true);
+            const code = try runSource(allocator, @embedFile("tool_script_env.js") ++ workspace_filter_driver_js, "home:workspace-filter", wf_argv.items, false, false, conditions.items, true);
             if (code != 0) std.process.exit(code);
             return;
+        }
+
+        if (!reduced_profile) {
+            return runScriptCommand(allocator, init, .run, raw_run_args.items, conditions.items, check_cli);
         }
 
         var arg_idx: usize = 0;
@@ -1126,7 +1393,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try argv.append(allocator, raw_run_args.items[arg_idx]);
         }
 
-        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, !reduced_profile);
+        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, false);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -1450,13 +1717,20 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         ;
         try opts_buf.appendSlice(allocator, test_driver_body);
 
+        // `bun test` defaults NODE_ENV before it reads the environment files.
+        const node_env = std.c.getenv("NODE_ENV");
+        if (node_env == null or std.mem.span(node_env.?).len == 0) _ = setenv("NODE_ENV", "test", 1);
+        try loadEnvironment(allocator, .tests);
+        const program = try programPath(allocator);
+        defer allocator.free(program);
+
         const tz_env = std.c.getenv("TZ");
         g_test_default_utc = tz_env == null or std.mem.span(tz_env.?).len == 0;
         defer g_test_default_utc = false;
 
         var any_failed = false;
         for (discovered.items) |entry_path| {
-            const argv = [_][]const u8{ "home", entry_path };
+            const argv = [_][]const u8{ program, entry_path };
             const code = try runSource(allocator, opts_buf.items, entry_path, &argv, false, true, conditions.items, true);
             if (code != 0) {
                 any_failed = true;
@@ -1470,22 +1744,40 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     // Direct script invocation: `home-tool <script.js|ts|mjs|cjs> [args...]`
     // Used when Node/Bun test suites spawn `process.execPath` directly.
     if (!std.mem.startsWith(u8, command, "-")) {
-        const cwd = try std.process.currentPathAlloc(g_io, allocator);
-        defer allocator.free(cwd);
-        const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, command });
-        defer allocator.free(entry_path);
-        try maybeTypeCheckEntry(allocator, entry_path, check_cli, &init.minimal.environ, init.environ_map);
-        var argv: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer argv.deinit(allocator);
-        try argv.append(allocator, "home");
-        try argv.append(allocator, entry_path);
-        while (iterator.next()) |arg| try argv.append(allocator, arg);
-        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, true);
-        if (code != 0) std.process.exit(code);
-        return;
+        var args: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer args.deinit(allocator);
+        while (iterator.next()) |arg| try args.append(allocator, arg);
+        return runEntry(allocator, init, command, args.items, conditions.items, check_cli);
     }
 
     usage();
+}
+
+/// How the `home` executable enters `runScriptCommand`, after it has decided
+/// that no command of its own applies.
+export fn home_tool_run_script_cli(
+    init_ptr: *const anyopaque,
+    mode: u8,
+    args_ptr: *const anyopaque,
+    args_len: usize,
+) callconv(.c) c_int {
+    const init: *const std.process.Init = @ptrCast(@alignCast(init_ptr));
+    const args: [*]const [:0]const u8 = @ptrCast(@alignCast(args_ptr));
+    const allocator = std.heap.smp_allocator;
+    runScriptCli(allocator, init.*, @fromBackingInt(@intCast(mode)), args[0..args_len]) catch |err| {
+        std.debug.print("home: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    return 0;
+}
+
+fn runScriptCli(allocator: std.mem.Allocator, init: std.process.Init, mode: ScriptMode, args: []const [:0]const u8) !void {
+    var iterator = std.process.Args.Iterator.init(init.minimal.args);
+    g_argv0 = iterator.next();
+    var list: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer list.deinit(allocator);
+    for (args) |arg| try list.append(allocator, arg);
+    try runScriptCommand(allocator, init, mode, list.items, &.{}, .{});
 }
 
 /// C-ABI bridge exported by `libhome-tool-runner.a` so the unified `home`
