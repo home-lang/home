@@ -23361,13 +23361,12 @@ pub const Checker = struct {
                         false
                 else
                     false;
+                const valueless_return_t = self.valuelessBlockBodyReturnType(f.body);
                 const inferred_raw: TypeId = if (ret_types.items.len == 0)
-                    (if (contextual_implicit_undefined)
+                    (if (contextual_implicit_undefined and valueless_return_t != types.Primitive.never)
                         types.Primitive.undefined_t
-                    else if (self.statementDefinitelyExits(f.body))
-                        types.Primitive.never
                     else
-                        types.Primitive.void_t)
+                        valueless_return_t)
                 else if (ret_types.items.len == 1)
                     (if (contextual_implicit_undefined and ret_types.items[0] == types.Primitive.void_t)
                         types.Primitive.undefined_t
@@ -35565,7 +35564,7 @@ pub const Checker = struct {
             defer ret_types.deinit(self.gpa);
             try self.collectReturnTypes(f.body, &ret_types);
             break :blk if (ret_types.items.len == 0)
-                types.Primitive.void_t
+                self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
                 ret_types.items[0]
             else
@@ -37420,6 +37419,16 @@ pub const Checker = struct {
             },
             else => false,
         };
+    }
+
+    /// Return type of a block body that returns no value. Mirrors tsgo's
+    /// `checkAndAggregateReturnExpressionTypes`: `never` when the end is
+    /// unreachable and there is no bare `return;`, otherwise `void`.
+    fn valuelessBlockBodyReturnType(self: *Checker, body: NodeId) TypeId {
+        return if (self.statementDefinitelyExits(body) and !self.fnBodyHasBareReturn(body))
+            types.Primitive.never
+        else
+            types.Primitive.void_t;
     }
 
     fn collectReturnTypes(
@@ -137638,7 +137647,7 @@ pub const Checker = struct {
                     try self.appendUniqueTypeId(&return_types, expression_t);
                 }
                 const return_t = switch (return_types.items.len) {
-                    0 => types.Primitive.void_t,
+                    0 => self.valuelessBlockBodyReturnType(f.body),
                     1 => return_types.items[0],
                     else => self.interner.internUnion(return_types.items) catch return error.OutOfMemory,
                 };
@@ -172672,8 +172681,7 @@ pub const Checker = struct {
                 defer return_expressions.deinit(self.gpa);
                 try self.collectReturnExpressions(function.body, &return_expressions);
                 if (return_expressions.items.len == 0) {
-                    if (self.statementDefinitelyExits(function.body)) return true;
-                    return try self.checkerAssignableTo(types.Primitive.void_t, target_return);
+                    return try self.checkerAssignableTo(self.valuelessBlockBodyReturnType(function.body), target_return);
                 }
                 for (return_expressions.items) |return_expression| {
                     var return_t = self.hir.typeOf(return_expression);
@@ -199674,7 +199682,7 @@ pub const Checker = struct {
             defer ret_types.deinit(self.gpa);
             try self.collectReturnTypes(f.body, &ret_types);
             ret_t = if (ret_types.items.len == 0)
-                types.Primitive.void_t
+                self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
                 ret_types.items[0]
             else
@@ -199843,7 +199851,7 @@ pub const Checker = struct {
                 defer ret_types.deinit(self.gpa);
                 try self.collectReturnTypes(f.body, &ret_types);
                 break :blk if (ret_types.items.len == 0)
-                    types.Primitive.void_t
+                    self.valuelessBlockBodyReturnType(f.body)
                 else if (ret_types.items.len == 1)
                     ret_types.items[0]
                 else
@@ -199901,7 +199909,7 @@ pub const Checker = struct {
             defer ret_types.deinit(self.gpa);
             try self.collectReturnTypes(f.body, &ret_types);
             ret_t = if (ret_types.items.len == 0)
-                types.Primitive.void_t
+                self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
                 ret_types.items[0]
             else
@@ -250279,6 +250287,32 @@ test "checker: throw-only block-bodied arrow infers never" {
     for (s.checker.diagnostics.items) |d| {
         try T.expect(d.code != TsCodes.argument_type_mismatch);
     }
+}
+
+test "checker: callback bodies without return values infer never only when the end is unreachable" {
+    const s = try newSetup(
+        \\declare function plain(cb: () => string): void;
+        \\declare function contextual(cb: (e: any) => string): void;
+        \\declare function infer<R = never>(cb?: ((e: any) => R | { v: R }) | undefined | null): R;
+        \\plain(() => { throw 1; });
+        \\contextual((e) => { throw e; });
+        \\contextual(function (e) { throw e; });
+        \\contextual((e) => { if (e) { throw e; } else { throw 1; } });
+        \\const inferred: string = infer((e) => { throw e; });
+        \\plain(() => { return; });
+        \\contextual((e) => { if (e) return; throw e; });
+        \\contextual((e) => { if (e) throw e; });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    var mismatches: usize = 0;
+    for (s.checker.diagnostics.items) |d| {
+        try T.expectEqual(TsCodes.argument_type_mismatch, d.code);
+        try T.expect(std.mem.indexOf(u8, d.message, "=> void' is not assignable") != null);
+        mismatches += 1;
+    }
+    try T.expectEqual(@as(usize, 3), mismatches);
 }
 
 test "checker: noUncheckedIndexedAccess widens arr[i] with undefined" {
