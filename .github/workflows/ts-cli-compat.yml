@@ -3,12 +3,50 @@ name: TypeScript CLI compatibility
 on:
   push:
     branches: [main]
+    paths:
+      - 'packages/ts_*/**'
+      - 'packages/binder/**'
+      - 'packages/d_hm/**'
+      - 'packages/hir/**'
+      - 'packages/string_interner/**'
+      - 'packages/tsconfig/**'
+      - 'packages/lsp/**'
+      - 'packages/runtime/src/js_parser/lexer/**'
+      - 'build.zig'
+      - 'build-support/**'
+      - 'package.json'
+      - 'bun.lock'
+      - 'pantry.json'
+      - 'pantry.lock'
+      - 'scripts/run-bounded.pl'
+      - 'scripts/run-ts-cli-compat.py'
+      - 'scripts/tests/**'
+      - '.github/workflows/ts-cli-compat.yml'
   pull_request:
     branches: [main]
+    paths:
+      - 'packages/ts_*/**'
+      - 'packages/binder/**'
+      - 'packages/d_hm/**'
+      - 'packages/hir/**'
+      - 'packages/string_interner/**'
+      - 'packages/tsconfig/**'
+      - 'packages/lsp/**'
+      - 'packages/runtime/src/js_parser/lexer/**'
+      - 'build.zig'
+      - 'build-support/**'
+      - 'package.json'
+      - 'bun.lock'
+      - 'pantry.json'
+      - 'pantry.lock'
+      - 'scripts/run-bounded.pl'
+      - 'scripts/run-ts-cli-compat.py'
+      - 'scripts/tests/**'
+      - '.github/workflows/ts-cli-compat.yml'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:

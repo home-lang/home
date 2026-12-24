@@ -5,18 +5,21 @@ name: Zig master compatibility
 # compatibility seam that is expected to compile on both the Pantry pin and the
 # latest nightly. Broader migrations can move into this gate as they qualify.
 on:
-  push:
-    branches:
-      - main
   pull_request:
-    branches:
-      - main
+    branches: [main]
+    paths:
+      - 'packages/basics/**'
+      - 'packages/build/**'
+      - 'packages/io/**'
+      - 'scripts/verify-zig-018.sh'
+      - '.github/workflows/zig-master.yml'
+  # The nightly run covers every other change.
   schedule:
     - cron: '17 2 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:

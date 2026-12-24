@@ -2,12 +2,13 @@ name: Buddy Bot
 
 on:
   schedule:
-    # Check for rebase requests every 20 minutes
-    - cron: '*/20 * * * *'
-    # Update dependencies every 2 hours
-    - cron: '0 */2 * * *'
-    # Update dashboard 15 minutes after dependency updates (ensures updates are reflected)
-    - cron: '15 */2 * * *'
+    # The job selection below matches these strings exactly; change both together.
+    # Check for rebase requests every 6 hours
+    - cron: '45 */6 * * *'
+    # Update dependencies daily
+    - cron: '0 3 * * *'
+    # Update dashboard 30 minutes after dependency updates (ensures updates are reflected)
+    - cron: '30 3 * * *'
 
   workflow_dispatch: # Manual trigger
     inputs:
@@ -103,11 +104,11 @@ jobs:
             fi
           elif [ "${{ github.event_name }}" = "schedule" ]; then
             # Determine based on cron schedule
-            if [ "${{ github.event.schedule }}" = "5,25,45 * * * *" ]; then
+            if [ "${{ github.event.schedule }}" = "45 */6 * * *" ]; then
               echo "run_check=true" >> $GITHUB_OUTPUT
-            elif [ "${{ github.event.schedule }}" = "0 */2 * * *" ]; then
+            elif [ "${{ github.event.schedule }}" = "0 3 * * *" ]; then
               echo "run_update=true" >> $GITHUB_OUTPUT
-            elif [ "${{ github.event.schedule }}" = "15 */2 * * *" ]; then
+            elif [ "${{ github.event.schedule }}" = "30 3 * * *" ]; then
               echo "run_dashboard=true" >> $GITHUB_OUTPUT
             fi
           fi

@@ -16,7 +16,7 @@ name: TS Conformance Delta Gate
 #     106-file Zod 4.5.2 production graph. The ratchet verifies the archive
 #     SHA-512 and fails if checker-synthesized `any` recoveries grow.
 #
-# Together these complement the umbrella `test-count-gate` in ci.yml
+# Together these complement the umbrella `test-count-gate` in native.yml
 # (which only watches the global pass count) by catching swaps where a
 # row grows while another shrinks.
 #
@@ -29,16 +29,56 @@ name: TS Conformance Delta Gate
 # reviewable.
 
 on:
-  pull_request:
-    branches:
-      - main
   push:
-    branches:
-      - main
+    branches: [main]
+    paths:
+      - 'packages/ts_*/**'
+      - 'packages/binder/**'
+      - 'packages/d_hm/**'
+      - 'packages/hir/**'
+      - 'packages/string_interner/**'
+      - 'packages/tsconfig/**'
+      - 'packages/lsp/**'
+      - 'packages/runtime/src/js_parser/lexer/**'
+      - 'tests/conformance/**'
+      - '_submodules/**'
+      - 'build.zig'
+      - 'build-support/**'
+      - '.github/conformance-baseline.json'
+      - '.github/ts-unmodeled-any-baseline.json'
+      - 'scripts/gen-ts-diagnostic-status.mjs'
+      - 'scripts/home-bin.sh'
+      - 'scripts/tests/test-ts-corpus-survey-controls.py'
+      - 'scripts/ts-unmodeled-any-ratchet.py'
+      - 'tools/ts_parity_snapshot.py'
+      - '.github/workflows/conformance-gate.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'packages/ts_*/**'
+      - 'packages/binder/**'
+      - 'packages/d_hm/**'
+      - 'packages/hir/**'
+      - 'packages/string_interner/**'
+      - 'packages/tsconfig/**'
+      - 'packages/lsp/**'
+      - 'packages/runtime/src/js_parser/lexer/**'
+      - 'tests/conformance/**'
+      - '_submodules/**'
+      - 'build.zig'
+      - 'build-support/**'
+      - '.github/conformance-baseline.json'
+      - '.github/ts-unmodeled-any-baseline.json'
+      - 'scripts/gen-ts-diagnostic-status.mjs'
+      - 'scripts/home-bin.sh'
+      - 'scripts/tests/test-ts-corpus-survey-controls.py'
+      - 'scripts/ts-unmodeled-any-ratchet.py'
+      - 'tools/ts_parity_snapshot.py'
+      - '.github/workflows/conformance-gate.yml'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:

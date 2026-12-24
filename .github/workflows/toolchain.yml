@@ -3,7 +3,7 @@ name: Toolchain
 # Proves the toolchain the repo actually pins can be installed the way a
 # contributor installs it: pantry, from pantry.json, via scripts/setup-toolchain.sh.
 #
-# The build/test jobs in ci.yml deliberately use mlugg/setup-zig instead, which
+# The build/test jobs in native.yml deliberately use mlugg/setup-zig instead, which
 # carries its own mirror. That keeps the main pipeline insulated from an
 # upstream outage, but it also means nothing exercises the pantry path, so a
 # pruned pin or an unreachable registry stays invisible until someone clones the
@@ -11,18 +11,26 @@ name: Toolchain
 
 on:
   push:
-    branches:
-      - main
-      - 'claude/**'
-
+    branches: [main]
+    paths:
+      - 'pantry.json'
+      - 'pantry.lock'
+      - 'scripts/setup-toolchain.sh'
+      - '.github/workflows/toolchain.yml'
   pull_request:
-    branches:
-      - main
-
+    branches: [main]
+    paths:
+      - 'pantry.json'
+      - 'pantry.lock'
+      - 'scripts/setup-toolchain.sh'
+      - '.github/workflows/toolchain.yml'
+  # An upstream outage or pruned pin shows up without any change here.
+  schedule:
+    - cron: '37 5 * * 1'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:

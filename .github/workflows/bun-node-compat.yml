@@ -3,12 +3,54 @@ name: Bun & Node.js runtime compatibility
 on:
   push:
     branches: [main]
+    paths:
+      - 'packages/runtime/**'
+      - 'packages/ts_*/**'
+      - 'packages/binder/**'
+      - 'packages/d_hm/**'
+      - 'packages/hir/**'
+      - 'packages/string_interner/**'
+      - 'packages/tsconfig/**'
+      - 'packages/lsp/**'
+      - 'src/**'
+      - 'tests/compat/**'
+      - 'tests/runtime/**'
+      - 'build.zig'
+      - 'build-support/**'
+      - 'pantry.json'
+      - 'pantry.lock'
+      - 'scripts/build-zig-js.sh'
+      - 'scripts/run-bounded.pl'
+      - 'scripts/run-bun-node-compat.py'
+      - 'scripts/setup-toolchain.sh'
+      - '.github/workflows/bun-node-compat.yml'
   pull_request:
     branches: [main]
+    paths:
+      - 'packages/runtime/**'
+      - 'packages/ts_*/**'
+      - 'packages/binder/**'
+      - 'packages/d_hm/**'
+      - 'packages/hir/**'
+      - 'packages/string_interner/**'
+      - 'packages/tsconfig/**'
+      - 'packages/lsp/**'
+      - 'src/**'
+      - 'tests/compat/**'
+      - 'tests/runtime/**'
+      - 'build.zig'
+      - 'build-support/**'
+      - 'pantry.json'
+      - 'pantry.lock'
+      - 'scripts/build-zig-js.sh'
+      - 'scripts/run-bounded.pl'
+      - 'scripts/run-bun-node-compat.py'
+      - 'scripts/setup-toolchain.sh'
+      - '.github/workflows/bun-node-compat.yml'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:

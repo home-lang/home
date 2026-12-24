@@ -6,11 +6,16 @@
 
 ### Core CI / release
 
-- [`ci.yml`](./ci.yml) — lint (pickier), typecheck, test, package smoke, fuzz, filesystem + network tests. Runs on `ubuntu-latest`.
+- [`ci.yml`](./ci.yml) — lint (pickier), typecheck, unit tests and dependency checks on every push. Runs on `ubuntu-latest`.
+- [`native.yml`](./native.yml) — compiler build and test matrix, pass-count gate, PR fuzzing, filesystem + network tests. Skips changes that cannot affect the compiler.
 - [`release.yml`](./release.yml) — builds release artifacts and runs native tests in the same `ReleaseFast` mode used by the shipped binaries.
-- [`zig-master.yml`](./zig-master.yml) — daily and change-triggered compatibility gate for qualified Zig-master migration seams while the release toolchain remains Pantry-pinned.
-- [`conformance-gate.yml`](./conformance-gate.yml) — per-PR delta gate against the local TypeScript conformance corpus; blocks merges that regress the ratchet.
-- [`fuzz-nightly.yml`](./fuzz-nightly.yml) — nightly extended-budget fuzzing for lexer + parser (issue #10). PR-level fuzzing lives in `ci.yml`.
+- [`zig-master.yml`](./zig-master.yml) — nightly compatibility gate, also run on PRs that touch the migrated packages, for qualified Zig-master migration seams while the release toolchain remains Pantry-pinned.
+- [`conformance-gate.yml`](./conformance-gate.yml) — delta gate, run when TypeScript frontend files change, against the local TypeScript conformance corpus; blocks merges that regress the ratchet.
+- [`fuzz-nightly.yml`](./fuzz-nightly.yml) — nightly extended-budget fuzzing for lexer + parser (issue #10). PR-level fuzzing lives in `native.yml`.
+
+Heavy workflows filter by path, cancel superseded runs on the same branch, and can
+be started by hand. When a package gains a new dependency, add its path to every
+workflow that builds it.
 
 ### Detecting a silent Actions outage
 
