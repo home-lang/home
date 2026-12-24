@@ -324,6 +324,7 @@ fn writeAllFd(fd: c_int, data: []const u8) bool {
 // Concurrent HTTP/1.1 Server
 // ---------------------------------------------------------------------------
 
+const MAX_HTTP_SERVERS = 16;
 const MAX_HTTP_CONNS = 64;
 const MAX_PIPE_FDS = 128;
 const MAX_HEADER_BYTES = 64 * 1024;
@@ -337,9 +338,17 @@ const HttpConnState = enum {
     streaming,
 };
 
+const HttpServer = struct {
+    fd: c_int = -1,
+    port: u16 = 0,
+    handler: ?*JSObject = null,
+    handler_raw: ?*JSObject = null,
+};
+
 const HttpConn = struct {
     state: HttpConnState = .free,
     fd: c_int = -1,
+    server_idx: usize = 0,
     req_id: u64 = 0,
     read_buf: std.ArrayListUnmanaged(u8) = .empty,
     header_end: ?usize = null,
@@ -564,10 +573,11 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     });
     defer req.deinit();
 
-    if (slot.req_body) |payload| {
+    if (method.requestHasBody()) {
+        const payload = slot.req_body orelse &[_]u8{};
         req.transfer_encoding = .{ .content_length = payload.len };
         var body_stream = try req.sendBodyUnflushed(&.{});
-        try body_stream.writer.writeAll(payload);
+        if (payload.len > 0) try body_stream.writer.writeAll(payload);
         try body_stream.end();
         if (req.connection) |conn| try conn.flush();
     } else {
@@ -689,11 +699,8 @@ pub const Host = struct {
     allocator: std.mem.Allocator,
     ctx: *JSContextRef,
     previous: ?*Host = null,
-    // HTTP server
-    listen_fd: c_int = -1,
-    listen_port: u16 = 0,
-    http_handler: ?*JSObject = null,
-    http_handler_raw: ?*JSObject = null,
+    // HTTP servers (supports concurrent Bun.serve / node:http.createServer listeners)
+    servers: [MAX_HTTP_SERVERS]HttpServer = @splat(.{}),
     conns: [MAX_HTTP_CONNS]HttpConn = @splat(.{}),
     next_req_id: u64 = 1,
     // Event-loop tick hook registered by tool_app_host.js
@@ -825,25 +832,48 @@ pub const Host = struct {
         if (active == self) active = self.previous;
     }
 
+    fn stopServerSlot(self: *Host, idx: usize) void {
+        const srv = &self.servers[idx];
+        if (srv.fd >= 0) {
+            _ = c.close(srv.fd);
+            srv.fd = -1;
+            srv.port = 0;
+        }
+        if (srv.handler) |h| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(h));
+            srv.handler = null;
+        }
+        if (srv.handler_raw) |h| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(h));
+            srv.handler_raw = null;
+        }
+        for (&self.conns) |*conn| {
+            if (conn.state != .free and conn.server_idx == idx) conn.reset(self.allocator);
+        }
+    }
+
+    pub fn stopServerPort(self: *Host, port: u16) void {
+        for (self.servers, 0..) |srv, idx| {
+            if (srv.fd >= 0 and srv.port == port) {
+                self.stopServerSlot(idx);
+                return;
+            }
+        }
+    }
+
     pub fn stopServer(self: *Host) void {
-        if (self.listen_fd >= 0) {
-            _ = c.close(self.listen_fd);
-            self.listen_fd = -1;
-            self.listen_port = 0;
-        }
-        if (self.http_handler) |h| {
-            api.JSValueUnprotect(self.ctx, @ptrCast(h));
-            self.http_handler = null;
-        }
-        if (self.http_handler_raw) |h| {
-            api.JSValueUnprotect(self.ctx, @ptrCast(h));
-            self.http_handler_raw = null;
+        for (0..self.servers.len) |idx| {
+            if (self.servers[idx].fd >= 0 or self.servers[idx].handler != null or self.servers[idx].handler_raw != null) {
+                self.stopServerSlot(idx);
+            }
         }
         for (&self.conns) |*conn| conn.reset(self.allocator);
     }
 
     pub fn hasActiveServer(self: *const Host) bool {
-        if (self.listen_fd >= 0) return true;
+        for (self.servers) |srv| {
+            if (srv.fd >= 0) return true;
+        }
         for (&self.conns) |*conn| {
             if (conn.state != .free) return true;
         }
@@ -858,40 +888,43 @@ pub const Host = struct {
     }
 
     fn acceptConnections(self: *Host) bool {
-        if (self.listen_fd < 0) return false;
         var accepted_any = false;
-        while (true) {
-            var addr: c.sockaddr.in = undefined;
-            var addr_len: c.socklen_t = @sizeOf(c.sockaddr.in);
-            const fd = c.accept(self.listen_fd, @ptrCast(&addr), &addr_len);
-            if (fd < 0) break;
-            setNonBlocking(fd);
-            const nodelay_one: c_int = 1;
-            _ = c.setsockopt(fd, 6, 1, &nodelay_one, @sizeOf(c_int)); // IPPROTO_TCP, TCP_NODELAY
-            var placed = false;
-            for (&self.conns) |*conn| {
-                if (conn.state == .free) {
-                    conn.state = .reading;
-                    conn.fd = fd;
-                    conn.req_id = self.next_req_id;
-                    self.next_req_id += 1;
-                    conn.read_buf.clearRetainingCapacity();
-                    conn.header_end = null;
-                    conn.content_length = 0;
-                    const ip_bytes: [4]u8 = @bitCast(addr.addr);
-                    const formatted_ip = std.fmt.bufPrint(&conn.remote_ip_buf, "{d}.{d}.{d}.{d}", .{ ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3] }) catch "";
-                    conn.remote_ip_len = formatted_ip.len;
-                    conn.remote_port = std.mem.bigToNative(u16, addr.port);
-                    conn.last_activity_ms = nowMs();
-                    conn.is_head = false;
-                    placed = true;
-                    accepted_any = true;
-                    break;
+        for (self.servers, 0..) |srv, srv_idx| {
+            if (srv.fd < 0) continue;
+            while (true) {
+                var addr: c.sockaddr.in = undefined;
+                var addr_len: c.socklen_t = @sizeOf(c.sockaddr.in);
+                const fd = c.accept(srv.fd, @ptrCast(&addr), &addr_len);
+                if (fd < 0) break;
+                setNonBlocking(fd);
+                const nodelay_one: c_int = 1;
+                _ = c.setsockopt(fd, 6, 1, &nodelay_one, @sizeOf(c_int)); // IPPROTO_TCP, TCP_NODELAY
+                var placed = false;
+                for (&self.conns) |*conn| {
+                    if (conn.state == .free) {
+                        conn.state = .reading;
+                        conn.fd = fd;
+                        conn.server_idx = srv_idx;
+                        conn.req_id = self.next_req_id;
+                        self.next_req_id += 1;
+                        conn.read_buf.clearRetainingCapacity();
+                        conn.header_end = null;
+                        conn.content_length = 0;
+                        const ip_bytes: [4]u8 = @bitCast(addr.addr);
+                        const formatted_ip = std.fmt.bufPrint(&conn.remote_ip_buf, "{d}.{d}.{d}.{d}", .{ ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3] }) catch "";
+                        conn.remote_ip_len = formatted_ip.len;
+                        conn.remote_port = std.mem.bigToNative(u16, addr.port);
+                        conn.last_activity_ms = nowMs();
+                        conn.is_head = false;
+                        placed = true;
+                        accepted_any = true;
+                        break;
+                    }
                 }
-            }
-            if (!placed) {
-                _ = writeAllFd(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                _ = c.close(fd);
+                if (!placed) {
+                    _ = writeAllFd(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    _ = c.close(fd);
+                }
             }
         }
         return accepted_any;
@@ -976,9 +1009,15 @@ pub const Host = struct {
         const body_end = @min(conn.read_buf.items.len, hend + conn.content_length);
         const body_bytes = conn.read_buf.items[hend..body_end];
 
+        const srv = if (conn.server_idx < self.servers.len) &self.servers[conn.server_idx] else {
+            _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            conn.reset(self.allocator);
+            return;
+        };
+
         // Fast raw HTTP dispatch path for node:http.createServer: skips JSON header
         // serialization, full_url allocation, and Web Request/Response wrapper overhead.
-        if (self.http_handler_raw) |raw_handler| {
+        if (srv.handler_raw) |raw_handler| {
             const first_crlf = std.mem.indexOf(u8, header_block, "\r\n");
             const req_line = if (first_crlf) |idx| header_block[0..idx] else header_block;
             const raw_headers = if (first_crlf) |idx| header_block[idx + 2 ..] else "";
@@ -1013,7 +1052,7 @@ pub const Host = struct {
             return;
         }
 
-        const handler = self.http_handler orelse {
+        const handler = srv.handler orelse {
             _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             conn.reset(self.allocator);
             return;
@@ -1186,15 +1225,17 @@ pub const Host = struct {
             //    HTTP sockets, active child pipe read FDs, and the signal/fetch
             //    wake self-pipe are all kernel-monitored so wakeups are instant
             //    with ~0% idle CPU.
-            var pfds: [2 + MAX_HTTP_CONNS + MAX_PIPE_FDS + tool_sockets.MAX_TRACKED_POLL_FDS]c.pollfd = undefined;
+            var pfds: [1 + MAX_HTTP_SERVERS + MAX_HTTP_CONNS + MAX_PIPE_FDS + tool_sockets.MAX_TRACKED_POLL_FDS]c.pollfd = undefined;
             var nfds: usize = 0;
             if (g_wake_pipe[0] >= 0) {
                 pfds[nfds] = .{ .fd = g_wake_pipe[0], .events = c.POLL.IN, .revents = 0 };
                 nfds += 1;
             }
-            if (self.listen_fd >= 0) {
-                pfds[nfds] = .{ .fd = self.listen_fd, .events = c.POLL.IN, .revents = 0 };
-                nfds += 1;
+            for (self.servers) |srv| {
+                if (srv.fd >= 0) {
+                    pfds[nfds] = .{ .fd = srv.fd, .events = c.POLL.IN, .revents = 0 };
+                    nfds += 1;
+                }
             }
             for (&self.conns) |*conn| {
                 if ((conn.state == .reading or conn.state == .streaming) and conn.fd >= 0) {
@@ -1269,8 +1310,14 @@ fn httpServeImpl(ctx: ?*JSContextRef, argc: usize, argv: [*c]const ?*JSValue, is
     const handler_obj = api.JSValueToObject(cx, argv[2], null) orelse return api.JSValueMakeNull(cx);
     if (!api.JSObjectIsFunction(cx, handler_obj)) return api.JSValueMakeNull(cx);
 
-    // Close any previous server on this host
-    host.stopServer();
+    var free_slot: ?usize = null;
+    for (host.servers, 0..) |srv, idx| {
+        if (srv.fd < 0) {
+            free_slot = idx;
+            break;
+        }
+    }
+    const slot_idx = free_slot orelse return api.JSValueMakeNull(cx);
 
     const fd = socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return api.JSValueMakeNull(cx);
@@ -1299,13 +1346,12 @@ fn httpServeImpl(ctx: ?*JSContextRef, argc: usize, argv: [*c]const ?*JSValue, is
     }
 
     api.JSValueProtect(cx, @ptrCast(handler_obj));
-    host.listen_fd = fd;
-    host.listen_port = actual_port;
-    if (is_raw) {
-        host.http_handler_raw = handler_obj;
-    } else {
-        host.http_handler = handler_obj;
-    }
+    host.servers[slot_idx] = .{
+        .fd = fd,
+        .port = actual_port,
+        .handler = if (is_raw) null else handler_obj,
+        .handler_raw = if (is_raw) handler_obj else null,
+    };
 
     return api.JSValueMakeNumber(cx, @floatFromInt(actual_port));
 }
@@ -1879,9 +1925,18 @@ fn tcpListenCloseNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc:
     return api.JSValueMakeUndefined(cx);
 }
 
-fn httpStopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+fn httpStopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    if (currentHost(cx)) |host| host.stopServer();
+    if (currentHost(cx)) |host| {
+        if (argc >= 1 and argv[0] != null and !api.JSValueIsUndefined(cx, argv[0].?) and !api.JSValueIsNull(cx, argv[0].?)) {
+            const p = api.JSValueToNumber(cx, argv[0].?, null);
+            if (std.math.isFinite(p) and p >= 1 and p <= 65535) {
+                host.stopServerPort(@intFromFloat(p));
+                return api.JSValueMakeUndefined(cx);
+            }
+        }
+        host.stopServer();
+    }
     return api.JSValueMakeUndefined(cx);
 }
 

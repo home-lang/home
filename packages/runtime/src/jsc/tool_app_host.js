@@ -1945,6 +1945,7 @@
     }
 
     const displayHost = hostname === '0.0.0.0' ? 'localhost' : hostname;
+    let serverStopped = false;
     const server = {
       port: actualPort,
       hostname,
@@ -1959,8 +1960,10 @@
         }
       },
       stop() {
+        if (serverStopped) return;
+        serverStopped = true;
         server.abortPendingRequests();
-        httpStop();
+        httpStop(actualPort);
       },
       reload(nextOpts) {
         if (nextOpts && typeof nextOpts.fetch === 'function') fetchHandler = nextOpts.fetch;
