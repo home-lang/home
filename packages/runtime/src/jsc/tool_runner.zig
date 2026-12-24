@@ -38,6 +38,161 @@ const STANDALONE_FLAG_PREEMITTED: u64 = 2;
 const BYTECODE_SECTION_MAGIC = "HOMEBC01";
 const BYTECODE_SECTION_HEADER_SIZE: usize = 8 + 4 + 32 + 8; // 52 bytes
 
+const HOMEAPP_TRAILER_SIZE: usize = 20; // payload_len(u64) + crc32(u32) + magic(8)
+const HOMEAPP_MAGIC_RAW = "HOMEAPP1";
+const HOMEAPP_MAGIC_GZ = "HOMEAPP2";
+const HOMEAPP_MAGIC_ZSTD = "HOMEAPP3";
+const MAX_STANDALONE_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
+
+fn decompressZstdBundle(allocator: std.mem.Allocator, compressed: []const u8) ![]u8 {
+    var src_reader: std.Io.Reader = .fixed(compressed);
+    const window_buf = try allocator.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+    defer allocator.free(window_buf);
+    var decoder = std.compress.zstd.Decompress.init(&src_reader, window_buf, .{
+        .window_len = std.compress.zstd.default_window_len,
+    });
+    return decoder.reader.allocRemaining(allocator, .limited(MAX_STANDALONE_BUNDLE_BYTES)) catch |err| {
+        if (decoder.err) |reason| return reason;
+        return err;
+    };
+}
+
+fn decompressGzipBundle(allocator: std.mem.Allocator, compressed: []const u8) ![]u8 {
+    var src_reader: std.Io.Reader = .fixed(compressed);
+    const history = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(history);
+    var decoder: std.compress.flate.Decompress = .init(&src_reader, .gzip, history);
+    return decoder.reader.allocRemaining(allocator, .limited(MAX_STANDALONE_BUNDLE_BYTES)) catch |err| {
+        if (decoder.err) |reason| return reason;
+        return err;
+    };
+}
+
+/// On macOS `.app` bundles (`Contents/MacOS/<AppName>`), the Mach-O binary
+/// stays unmodified so strict codesign & notarization pass, and the bundled
+/// app script lives at `../Resources/launcher.bundle.js.zst` (or raw `.js`).
+fn tryLoadMacosSidecarBundle(allocator: std.mem.Allocator, exe_path: []const u8) !?[]u8 {
+    const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
+    const zst_path = try std.fs.path.resolve(allocator, &.{ exe_dir, "..", "Resources", "launcher.bundle.js.zst" });
+    defer allocator.free(zst_path);
+    if (std.Io.Dir.openFileAbsolute(g_io, zst_path, .{})) |sidecar| {
+        defer sidecar.close(g_io);
+        const len = sidecar.length(g_io) catch return error.InvalidSidecarBundle;
+        if (len == 0 or len > MAX_STANDALONE_BUNDLE_BYTES) return error.InvalidSidecarBundle;
+        const compressed = try allocator.alloc(u8, @intCast(len));
+        defer allocator.free(compressed);
+        const n = try sidecar.readPositionalAll(g_io, compressed, 0);
+        if (n != compressed.len) return error.InvalidSidecarBundle;
+        return try decompressZstdBundle(allocator, compressed);
+    } else |_| {}
+
+    const raw_path = try std.fs.path.resolve(allocator, &.{ exe_dir, "..", "Resources", "launcher.bundle.js" });
+    defer allocator.free(raw_path);
+    if (std.Io.Dir.openFileAbsolute(g_io, raw_path, .{})) |sidecar| {
+        defer sidecar.close(g_io);
+        const len = sidecar.length(g_io) catch return error.InvalidSidecarBundle;
+        if (len == 0 or len > MAX_STANDALONE_BUNDLE_BYTES) return error.InvalidSidecarBundle;
+        const raw = try allocator.alloc(u8, @intCast(len));
+        errdefer allocator.free(raw);
+        const n = try sidecar.readPositionalAll(g_io, raw, 0);
+        if (n != raw.len) return error.InvalidSidecarBundle;
+        return raw;
+    } else |_| {}
+
+    return null;
+}
+
+/// Parse a 20-byte `HOMEAPP1` (raw) / `HOMEAPP2` (gzip) / `HOMEAPP3` (zstd)
+/// trailer (`u64 payload_len LE + u32 crc32 LE + 8-byte magic`) appended to
+/// a standalone `home` binary.
+fn tryLoadHomeAppTrailer(allocator: std.mem.Allocator, file: *std.Io.File, file_len: u64) !?[]u8 {
+    if (file_len < HOMEAPP_TRAILER_SIZE) return null;
+    var trailer: [HOMEAPP_TRAILER_SIZE]u8 = undefined;
+    const trailer_read = file.readPositionalAll(g_io, &trailer, file_len - HOMEAPP_TRAILER_SIZE) catch return null;
+    if (trailer_read != HOMEAPP_TRAILER_SIZE) return null;
+
+    const magic = trailer[12..20];
+    const mode: enum { raw, gzip, zstd } = if (std.mem.eql(u8, magic, HOMEAPP_MAGIC_ZSTD))
+        .zstd
+    else if (std.mem.eql(u8, magic, HOMEAPP_MAGIC_GZ))
+        .gzip
+    else if (std.mem.eql(u8, magic, HOMEAPP_MAGIC_RAW))
+        .raw
+    else
+        return null;
+
+    const payload_len: u64 = std.mem.readInt(u64, trailer[0..8], .little);
+    const expected_crc: u32 = std.mem.readInt(u32, trailer[8..12], .little);
+    if (payload_len == 0 or payload_len > MAX_STANDALONE_BUNDLE_BYTES or payload_len + HOMEAPP_TRAILER_SIZE > file_len) {
+        std.debug.print("home-standalone: invalid {s} payload length\n", .{magic});
+        std.process.exit(1);
+    }
+
+    const payload = try allocator.alloc(u8, @intCast(payload_len));
+    errdefer allocator.free(payload);
+    const payload_off = file_len - HOMEAPP_TRAILER_SIZE - payload_len;
+    const payload_read = file.readPositionalAll(g_io, payload, payload_off) catch {
+        std.debug.print("home-standalone: failed to read {s} payload\n", .{magic});
+        std.process.exit(1);
+    };
+    if (payload_read != payload.len) {
+        std.debug.print("home-standalone: truncated {s} payload\n", .{magic});
+        std.process.exit(1);
+    }
+
+    const actual_crc = std.hash.Crc32.hash(payload);
+    if (actual_crc != expected_crc) {
+        std.debug.print("home-standalone: {s} CRC32 mismatch\n", .{magic});
+        std.process.exit(1);
+    }
+
+    switch (mode) {
+        .raw => return payload,
+        .gzip => {
+            defer allocator.free(payload);
+            return try decompressGzipBundle(allocator, payload);
+        },
+        .zstd => {
+            defer allocator.free(payload);
+            return try decompressZstdBundle(allocator, payload);
+        },
+    }
+}
+
+fn executeStandaloneJs(
+    allocator: std.mem.Allocator,
+    init: std.process.Init,
+    exe_path: []const u8,
+    js_source: []const u8,
+    wrap_top_level_await: bool,
+) !bool {
+    // Wrap top-level await when requested (HOMESTA1), matching standalone module semantics.
+    var wrapped_source: ?[]u8 = null;
+    defer if (wrapped_source) |w| allocator.free(w);
+    const exec_source: []const u8 = if (wrap_top_level_await and
+        (std.mem.indexOf(u8, js_source, "await ") != null or
+            std.mem.indexOf(u8, js_source, "await(") != null)) blk: {
+        wrapped_source = try std.fmt.allocPrint(
+            allocator,
+            "(async () => {{\n{s}\n}})().catch((e) => {{ console.error(e); if (typeof process !== 'undefined') process.exitCode = 1; }});\n",
+            .{js_source},
+        );
+        break :blk wrapped_source.?;
+    } else js_source;
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    var arg_it = std.process.Args.Iterator.init(init.minimal.args);
+    const prog0 = arg_it.next() orelse exe_path;
+    try argv.append(allocator, prog0);
+    try argv.append(allocator, "home:standalone");
+    while (arg_it.next()) |a| try argv.append(allocator, a);
+
+    const code = try runSourceImpl(allocator, exec_source, "home:standalone", argv.items, false, false, &.{}, true, true);
+    if (code != 0) std.process.exit(code);
+    return true;
+}
+
 pub fn tryRunEmbeddedStandalone(
     allocator: std.mem.Allocator,
     init: std.process.Init,
@@ -50,10 +205,24 @@ pub fn tryRunEmbeddedStandalone(
     const exe_len = std.process.executablePath(g_io, &exe_buf) catch return false;
     const exe_path = exe_buf[0..exe_len];
 
+    // 1. macOS `.app` bundle sidecar (`../Resources/launcher.bundle.js.zst` or `.js`)
+    if (try tryLoadMacosSidecarBundle(allocator, exe_path)) |sidecar_js| {
+        defer allocator.free(sidecar_js);
+        return try executeStandaloneJs(allocator, init, exe_path, sidecar_js, false);
+    }
+
     var file = std.Io.Dir.openFileAbsolute(g_io, exe_path, .{}) catch return false;
     defer file.close(g_io);
 
     const file_len = file.length(g_io) catch return false;
+
+    // 2. 20-byte `HOMEAPP3` (zstd) / `HOMEAPP2` (gzip) / `HOMEAPP1` (raw) trailer
+    if (try tryLoadHomeAppTrailer(allocator, &file, file_len)) |homeapp_js| {
+        defer allocator.free(homeapp_js);
+        return try executeStandaloneJs(allocator, init, exe_path, homeapp_js, false);
+    }
+
+    // 3. 24-byte `HOMESTA1` trailer (`home build --compile`)
     if (file_len < STANDALONE_TRAILER_SIZE) return false;
 
     var trailer: [STANDALONE_TRAILER_SIZE]u8 = undefined;
@@ -109,30 +278,7 @@ pub fn tryRunEmbeddedStandalone(
         break :blk owned_emitted.?;
     };
 
-    // Wrap top-level await when present, matching standalone module semantics.
-    var wrapped_source: ?[]u8 = null;
-    defer if (wrapped_source) |w| allocator.free(w);
-    const exec_source: []const u8 = if (std.mem.indexOf(u8, js_source, "await ") != null or
-        std.mem.indexOf(u8, js_source, "await(") != null) blk: {
-        wrapped_source = try std.fmt.allocPrint(
-            allocator,
-            "(async () => {{\n{s}\n}})().catch((e) => {{ console.error(e); if (typeof process !== 'undefined') process.exitCode = 1; }});\n",
-            .{js_source},
-        );
-        break :blk wrapped_source.?;
-    } else js_source;
-
-    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer argv.deinit(allocator);
-    var arg_it = std.process.Args.Iterator.init(init.minimal.args);
-    const prog0 = arg_it.next() orelse exe_path;
-    try argv.append(allocator, prog0);
-    try argv.append(allocator, "home:standalone");
-    while (arg_it.next()) |a| try argv.append(allocator, a);
-
-    const code = try runSourceImpl(allocator, exec_source, "home:standalone", argv.items, false, false, &.{}, true, true);
-    if (code != 0) std.process.exit(code);
-    return true;
+    return try executeStandaloneJs(allocator, init, exe_path, js_source, true);
 }
 
 fn isHostCompileTargetSupported(target_str: []const u8) bool {
