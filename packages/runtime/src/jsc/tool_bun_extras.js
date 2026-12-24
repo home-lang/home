@@ -2212,6 +2212,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     async stat() {
       return this._client.stat(this.name, this._opts);
     }
+    async size() {
+      return this._client.size(this.name, this._opts);
+    }
     async delete() {
       return this._client.delete(this.name, this._opts);
     }
@@ -2287,13 +2290,36 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     file(key, opts) { return new S3File(this, key, opts); }
     async write(key, data, opts = {}) {
-      const bodyBuf = typeof data === 'string' ? Buffer.from(data, 'utf8') : (Buffer.isBuffer(data) ? data : Buffer.from(data));
+      let bodyBuf;
+      let inferredType = null;
+      if (typeof data === 'string') {
+        bodyBuf = Buffer.from(data, 'utf8');
+      } else if (Buffer.isBuffer(data)) {
+        bodyBuf = data;
+      } else if (data && typeof data === 'object' && typeof data.bytes === 'function') {
+        if (typeof data.type === 'string' && data.type.length > 0) inferredType = data.type;
+        const raw = await data.bytes();
+        bodyBuf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+      } else if (data && typeof data === 'object' && typeof data.arrayBuffer === 'function') {
+        if (typeof data.type === 'string' && data.type.length > 0) inferredType = data.type;
+        bodyBuf = Buffer.from(await data.arrayBuffer());
+      } else if (ArrayBuffer.isView(data)) {
+        bodyBuf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      } else if (data instanceof ArrayBuffer) {
+        bodyBuf = Buffer.from(data);
+      } else {
+        bodyBuf = Buffer.from(data);
+      }
       const headers = {};
-      if (opts.type) headers['content-type'] = opts.type;
+      if (opts.type || inferredType) headers['content-type'] = opts.type || inferredType;
       if (opts.acl) headers['x-amz-acl'] = opts.acl;
       const resp = await this._request('PUT', key, { body: bodyBuf, headers, opts });
       if (!resp.ok) throw new S3Error(`S3 PUT ${key} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', key, resp.status);
       return bodyBuf.byteLength;
+    }
+    async size(key, opts = {}) {
+      const info = await this.stat(key, opts);
+      return info.size;
     }
     async exists(key, opts = {}) {
       const resp = await this._request('HEAD', key, { opts });

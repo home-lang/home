@@ -579,20 +579,95 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return opts && opts.info ? { buffer: buf, engine: {} } : buf;
     }
 
-    function wrapSync(origFn) {
+    function encodeDeflateRawStored(buf) {
+      const len = buf.byteLength;
+      if (len === 0) return Buffer.from([0x01, 0x00, 0x00, 0xff, 0xff]);
+      const blockCount = Math.ceil(len / 65535);
+      const out = Buffer.allocUnsafe(len + blockCount * 5);
+      let srcOff = 0;
+      let dstOff = 0;
+      while (srcOff < len) {
+        const chunkLen = Math.min(65535, len - srcOff);
+        const isLast = srcOff + chunkLen >= len;
+        out[dstOff++] = isLast ? 0x01 : 0x00;
+        out[dstOff++] = chunkLen & 0xff;
+        out[dstOff++] = (chunkLen >>> 8) & 0xff;
+        const nlen = (~chunkLen) & 0xffff;
+        out[dstOff++] = nlen & 0xff;
+        out[dstOff++] = (nlen >>> 8) & 0xff;
+        buf.copy(out, dstOff, srcOff, srcOff + chunkLen);
+        dstOff += chunkLen;
+        srcOff += chunkLen;
+      }
+      return out;
+    }
+
+    function adler32(buf) {
+      let s1 = 1;
+      let s2 = 0;
+      for (let i = 0; i < buf.byteLength; i++) {
+        s1 = (s1 + buf[i]) % 65521;
+        s2 = (s2 + s1) % 65521;
+      }
+      return ((s2 << 16) | s1) >>> 0;
+    }
+
+    function encodeZlibStored(buf) {
+      const raw = encodeDeflateRawStored(buf);
+      const out = Buffer.allocUnsafe(2 + raw.byteLength + 4);
+      out[0] = 0x78;
+      out[1] = 0x01;
+      raw.copy(out, 2);
+      const chk = adler32(buf);
+      out[2 + raw.byteLength] = (chk >>> 24) & 0xff;
+      out[3 + raw.byteLength] = (chk >>> 16) & 0xff;
+      out[4 + raw.byteLength] = (chk >>> 8) & 0xff;
+      out[5 + raw.byteLength] = chk & 0xff;
+      return out;
+    }
+
+    function encodeGzipStored(buf) {
+      const raw = encodeDeflateRawStored(buf);
+      const out = Buffer.allocUnsafe(10 + raw.byteLength + 8);
+      out[0] = 0x1f;
+      out[1] = 0x8b;
+      out[2] = 0x08;
+      out[3] = 0x00;
+      out[4] = 0x00;
+      out[5] = 0x00;
+      out[6] = 0x00;
+      out[7] = 0x00;
+      out[8] = 0x00;
+      out[9] = 0xff;
+      raw.copy(out, 10);
+      const crc = typeof zlib.crc32 === 'function' ? (zlib.crc32(buf) >>> 0) : 0;
+      const tail = 10 + raw.byteLength;
+      out[tail] = crc & 0xff;
+      out[tail + 1] = (crc >>> 8) & 0xff;
+      out[tail + 2] = (crc >>> 16) & 0xff;
+      out[tail + 3] = (crc >>> 24) & 0xff;
+      const isize = buf.byteLength >>> 0;
+      out[tail + 4] = isize & 0xff;
+      out[tail + 5] = (isize >>> 8) & 0xff;
+      out[tail + 6] = (isize >>> 16) & 0xff;
+      out[tail + 7] = (isize >>> 24) & 0xff;
+      return out;
+    }
+
+    function wrapSync(origFn, storedFn) {
       return function(input, opts) {
         const o = validateZlibOpts(opts);
         const buf = toZlibInput(input);
-        const res = origFn(buf);
+        const res = (o.level === 0 && typeof storedFn === 'function') ? storedFn(buf) : origFn(buf);
         return applyMaxOutput(res, o);
       };
     }
 
-    zlib.gzipSync = wrapSync(origGzipSync);
+    zlib.gzipSync = wrapSync(origGzipSync, encodeGzipStored);
     zlib.gunzipSync = wrapSync(origGunzipSync);
-    zlib.deflateSync = wrapSync(origDeflateSync);
+    zlib.deflateSync = wrapSync(origDeflateSync, encodeZlibStored);
     zlib.inflateSync = wrapSync(origInflateSync);
-    zlib.deflateRawSync = wrapSync(origDeflateRawSync);
+    zlib.deflateRawSync = wrapSync(origDeflateRawSync, encodeDeflateRawStored);
     zlib.inflateRawSync = wrapSync(origInflateRawSync);
     zlib.unzipSync = function unzipSync(input, opts) {
       const o = validateZlibOpts(opts);
@@ -8787,6 +8862,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         osMod.constants.priority = priorityConsts;
       } catch {
         osMod.constants = Object.assign({}, osMod.constants, { priority: priorityConsts });
+      }
+    }
+    if (!osMod.constants.signals) {
+      const plat = typeof osMod.platform === 'function'
+        ? osMod.platform()
+        : (globalThis.process ? globalThis.process.platform : 'linux');
+      const signalConsts = Object.freeze(
+        plat === 'win32'
+          ? {
+              SIGHUP: 1, SIGINT: 2, SIGILL: 4, SIGABRT: 22, SIGFPE: 8,
+              SIGKILL: 9, SIGSEGV: 11, SIGTERM: 15, SIGBREAK: 21, SIGWINCH: 28,
+            }
+          : plat === 'darwin'
+            ? {
+                SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5,
+                SIGABRT: 6, SIGIOT: 6, SIGBUS: 10, SIGFPE: 8, SIGKILL: 9,
+                SIGUSR1: 30, SIGSEGV: 11, SIGUSR2: 31, SIGPIPE: 13, SIGALRM: 14,
+                SIGTERM: 15, SIGCHLD: 20, SIGCONT: 19, SIGSTOP: 17, SIGTSTP: 18,
+                SIGTTIN: 21, SIGTTOU: 22, SIGURG: 16, SIGXCPU: 24, SIGXFSZ: 25,
+                SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 23, SIGINFO: 29,
+                SIGSYS: 12,
+              }
+            : {
+                SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5,
+                SIGABRT: 6, SIGIOT: 6, SIGBUS: 7, SIGFPE: 8, SIGKILL: 9,
+                SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14,
+                SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19,
+                SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24,
+                SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29,
+                SIGPOLL: 29, SIGPWR: 30, SIGSYS: 31, SIGUNUSED: 31,
+              }
+      );
+      try {
+        osMod.constants.signals = signalConsts;
+      } catch {
+        osMod.constants = Object.assign({}, osMod.constants, { signals: signalConsts });
       }
     }
     const processPriorities = new Map();
