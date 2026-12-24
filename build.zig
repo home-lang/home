@@ -955,6 +955,9 @@ pub fn build(b: *std.Build) void {
             "packages/runtime/src/jsc/tool_spawn.js",
             "packages/runtime/src/jsc/tool_exec.js",
             "packages/runtime/src/jsc/tool_sqlite.js",
+            "packages/runtime/src/jsc/tool_inspect.js",
+            "packages/runtime/src/jsc/tool_inspect_node.js",
+            "packages/runtime/src/jsc/tool_inspect_bun.js",
             "packages/runtime/src/jsc/tool_v8.js",
             "packages/runtime/src/jsc/tool_memory.js",
             "packages/runtime/src/jsc/tool_net.js",
@@ -1039,7 +1042,7 @@ pub fn build(b: *std.Build) void {
         const run_warning_tests = b.addRunArtifact(warning_tests);
         b.step("home-runtime-warning-test", "Verify actual queued warning events at the public C host boundary").dependOn(&run_warning_tests.step);
         const run_home_app_compat_smoke = b.addRunArtifact(exe);
-        run_home_app_compat_smoke.addArgs(&.{ "packages/runtime/test/home_app_smoke.js" });
+        run_home_app_compat_smoke.addArgs(&.{"packages/runtime/test/home_app_smoke.js"});
         run_home_app_compat_smoke.expectStdOutEqual("HOME APP RUNTIME SMOKE OK\n");
         const run_home_tool_smoke = b.addRunArtifact(exe);
         run_home_tool_smoke.setCwd(b.path(""));

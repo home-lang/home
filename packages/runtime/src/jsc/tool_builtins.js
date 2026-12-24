@@ -1603,7 +1603,7 @@
   const swapAsyncContext = globalThis.__home_tool_swap_async_context;
   delete globalThis.__home_tool_get_async_context;
   delete globalThis.__home_tool_swap_async_context;
-  const timers = timerFactory(timerSchedule, timerControl, immediateSchedule, getAsyncContext, swapAsyncContext);
+  const { timerInfo, ...timers } = timerFactory(timerSchedule, timerControl, immediateSchedule, getAsyncContext, swapAsyncContext);
   const zlibApi = zlibFactory(nativeGzip, bufferApi.Buffer, streamsApi.Transform, timers.setImmediate);
   const scheduleFilesystemTask = timers.setTimeout;
   globalThis.setTimeout = timers.setTimeout;
@@ -1628,27 +1628,25 @@
   builtins['node:stream'] = streamsApi;
   builtins['stream/promises'] = streamsApi.promises;
   builtins['node:stream/promises'] = streamsApi.promises;
-  // The Node 26 recognizer covers CSI and terminated OSC sequences, including
-  // colon-delimited SGR and Unicode/newline OSC payloads. Keep it private.
-  const vtControls = /(?:\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c))|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g;
-  const stripControls = RegExp.prototype[Symbol.replace].bind(vtControls);
-  const nativeIsPromise = globalThis.__home_tool_is_promise;
-  const nativeIsProxy = globalThis.__home_tool_is_proxy;
-  delete globalThis.__home_tool_is_promise;
-  delete globalThis.__home_tool_is_proxy;
-  const utilTypes = {
-    isPromise: function(value) {
-      if (typeof nativeIsPromise !== 'function') unsupported('Home util.types.isPromise requires native engine brand inspection');
-      return nativeIsPromise(value);
-    },
-    isProxy: function(value) {
-      if (typeof nativeIsProxy !== 'function') unsupported('Home util.types.isProxy requires native engine brand inspection');
-      return nativeIsProxy(value);
-    },
-  };
+  const inspectFactory = globalThis.__home_tool_inspect_factory;
+  delete globalThis.__home_tool_inspect_factory;
+  const inspection = inspectFactory(globalThis.__home_tool_inspect_node_port, globalThis.__home_tool_inspect_bun_port);
+  delete globalThis.__home_tool_inspect_node_port;
+  delete globalThis.__home_tool_inspect_bun_port;
+  const utilTypes = inspection.types;
+  const formatters = inspection.create({
+    isatty: ttyApi.isatty,
+    env: process.env,
+    cwd: () => process.cwd(),
+    timerInfo,
+    buffer: bufferApi,
+    builtins,
+  });
+  // Bun's console, on the object the host created before any script ran.
+  if (inspection.available) formatters.bun.createConsole(globalThis.console);
   const v8Factory = globalThis.__home_tool_v8_factory;
   delete globalThis.__home_tool_v8_factory;
-  const v8Api = v8Factory(bufferApi.Buffer, nativeIsProxy, nativeIsPromise);
+  const v8Api = v8Factory(bufferApi.Buffer, utilTypes.isProxy, utilTypes.isPromise);
   builtins.v8 = v8Api;
   builtins['node:v8'] = v8Api;
   const memoryFactory = globalThis.__home_tool_memory_factory;
@@ -1775,11 +1773,13 @@
     promisify,
     inherits,
     types: utilTypes,
-    stripVTControlCharacters: function(text) {
-      if (typeof text !== 'string') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'stripVTControlCharacters requires a string');
-      return stripControls(text, '');
-    },
+    inspect: formatters.node.inspect,
+    format: formatters.node.format,
+    formatWithOptions: formatters.node.formatWithOptions,
+    stripVTControlCharacters: formatters.node.stripVTControlCharacters,
   };
+  // Shared with the scripts that build ERR_* messages before node:util exists.
+  globalThis.__home_util_inspect = utilApi.inspect;
   const assertSameValue = Object.is;
   const assertBaseError = Error;
   class AssertionError extends assertBaseError {
@@ -1994,7 +1994,8 @@
     timers,
     isDeepStrictEqual: nodeExtras.isDeepStrictEqual,
     isDeepEqual: nodeExtras.isDeepEqual,
-    inspectValue: nodeExtras.inspectValue,
+    bunInspect: formatters.bun,
+    promiseState: formatters.promiseState,
     fs,
     sqliteApi: builtins['bun:sqlite'],
     nativePasswordHash: nativeCryptoPasswordHash,
@@ -3135,6 +3136,16 @@
     if (globalThis.__home_tool_sockets) {
       installNetDgram(builtins);
     }
+  }
+  // Put Bun's custom inspectors on the web classes, again once the app host has
+  // replaced some of them. Both run before user code.
+  formatters.bun.installCustomInspectors();
+  const postAppHost = globalThis.__home_tool_test_post_app_host;
+  if (postAppHost) {
+    globalThis.__home_tool_test_post_app_host = function() {
+      postAppHost();
+      formatters.bun.installCustomInspectors();
+    };
   }
   globalThis.__home_tool_builtins = builtins;
 })();

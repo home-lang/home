@@ -13263,12 +13263,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     CustomEvent.prototype = Object.create(BaseEvent.prototype);
     CustomEvent.prototype.constructor = CustomEvent;
     Object.defineProperty(CustomEvent.prototype, Symbol.toStringTag, { value: 'CustomEvent', configurable: true });
-    CustomEvent.prototype[Symbol.for('nodejs.util.inspect.custom')] = function customEventInspect(depth, opts, inspectFn) {
-      const ctorName = (this && this.constructor && this.constructor.name) || 'CustomEvent';
-      if (depth < 0) return ctorName;
-      const fmt = typeof inspectFn === 'function' ? inspectFn : (v => String(v));
-      return `${ctorName} { type: ${fmt(this.type)}, defaultPrevented: ${Boolean(this.defaultPrevented)}, cancelable: ${Boolean(this.cancelable)}, timeStamp: ${this.timeStamp}, detail: ${fmt(this.detail)} }`;
-    };
     Object.setPrototypeOf(CustomEvent, BaseEvent);
     Object.defineProperties(CustomEvent, {
       NONE: { value: 0, enumerable: true, configurable: true },
