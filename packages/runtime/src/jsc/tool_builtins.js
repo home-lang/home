@@ -1651,6 +1651,20 @@
   const v8Api = v8Factory(bufferApi.Buffer, nativeIsProxy, nativeIsPromise);
   builtins.v8 = v8Api;
   builtins['node:v8'] = v8Api;
+  const memoryFactory = globalThis.__home_tool_memory_factory;
+  delete globalThis.__home_tool_memory_factory;
+  const memoryApi = memoryFactory();
+  globalThis.process.memoryUsage = memoryApi.memoryUsage;
+  globalThis.process.resourceUsage = memoryApi.resourceUsage;
+  v8Api.getHeapStatistics = function getHeapStatistics() { return memoryApi.getHeapStatistics(builtins.os.totalmem); };
+  v8Api.getHeapSpaceStatistics = memoryApi.getHeapSpaceStatistics;
+  v8Api.getHeapCodeStatistics = memoryApi.getHeapCodeStatistics;
+  v8Api.getHeapSnapshot = function getHeapSnapshot() { return builtins.stream.Readable.from([bufferApi.Buffer.from(memoryApi.heapSnapshotText(), 'utf8')]); };
+  v8Api.writeHeapSnapshot = function writeHeapSnapshot(filename) {
+    const target = filename === undefined ? `Heap-${Date.now()}-${globalThis.process.pid}.heapsnapshot` : filename;
+    builtins.fs.writeFileSync(target, memoryApi.heapSnapshotText(), 'utf8');
+    return target;
+  };
   const vmFactory = globalThis.__home_tool_vm_factory;
   const nativeScript = globalThis.__home_tool_run_script;
   delete globalThis.__home_tool_vm_factory;
@@ -2052,7 +2066,7 @@
       builtins.net.setDefaultAutoSelectFamilyAttemptTimeout = v => { autoSelectTimeout = Number(v); };
     }
     bunApi.jest = function jest(_path) { return fullBunTest; };
-    bunApi.gc = function gc(_sync) {};
+    bunApi.gc = function gc(_sync) { return memoryApi.gc(); };
     bunApi.unsafe = {
       arrayBufferToString(buf) { return bufferApi.Buffer.from(buf).toString('utf8'); },
     };
@@ -2400,26 +2414,13 @@
     }
     // bun:jsc test-runner compatibility surface (active only in `home-tool test`).
     const bunJsc = {
-      heapStats() {
-        return {
-          heapSize: 1024 * 1024,
-          heapCapacity: 4 * 1024 * 1024,
-          extraMemorySize: 0,
-          objectCount: 1000,
-          protectedObjectCount: 0,
-          globalObjectCount: 1,
-          protectedGlobalObjectCount: 0,
-          objectTypeCounts: {},
-          protectedObjectTypeCounts: {},
-        };
-      },
-      memoryUsage() {
-        return { current: 1024 * 1024, peak: 2 * 1024 * 1024, currentCommit: 2 * 1024 * 1024, peakCommit: 4 * 1024 * 1024, pageFaults: 0 };
-      },
-      gcAndSweep() { return 0; },
-      fullGC() { return 0; },
-      edenGC() { return 0; },
-      gcTick() {},
+      heapStats: memoryApi.heapStats,
+      heapSize: memoryApi.heapSize,
+      memoryUsage: memoryApi.footprint,
+      gcAndSweep: memoryApi.gc,
+      fullGC: memoryApi.gc,
+      edenGC: memoryApi.gc,
+      gcTick: memoryApi.gc,
       drainMicrotasks() {},
       estimateShallowMemoryUsageOf(val) {
         if (val === null || val === undefined) return 8;
@@ -2428,15 +2429,14 @@
         if (val instanceof ArrayBuffer) return 32 + val.byteLength;
         return 64;
       },
-      serialize(val) {
-        const encoded = JSON.stringify(val);
-        return bufferApi.Buffer.from(encoded === undefined ? 'undefined' : encoded, 'utf8');
+      serialize(value, options) {
+        const bytes = v8Api.serialize(value);
+        if (options && options.binaryType === 'nodebuffer') return bytes;
+        const shared = new SharedArrayBuffer(bytes.byteLength);
+        new Uint8Array(shared).set(bytes);
+        return shared;
       },
-      deserialize(buf) {
-        const str = bufferApi.Buffer.from(buf).toString('utf8');
-        if (str === 'undefined') return undefined;
-        return JSON.parse(str);
-      },
+      deserialize(value) { return v8Api.deserialize(ArrayBuffer.isView(value) ? value : new Uint8Array(value)); },
       callerSourceOrigin() { return ''; },
       jscDescribe(val) { return String(val); },
       totalCompileTime() { return 0; },

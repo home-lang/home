@@ -956,6 +956,7 @@ pub fn build(b: *std.Build) void {
             "packages/runtime/src/jsc/tool_exec.js",
             "packages/runtime/src/jsc/tool_sqlite.js",
             "packages/runtime/src/jsc/tool_v8.js",
+            "packages/runtime/src/jsc/tool_memory.js",
             "packages/runtime/src/jsc/tool_net.js",
             "packages/runtime/src/jsc/tool_dns.js",
             "packages/runtime/src/jsc/tool_path_win32.js",

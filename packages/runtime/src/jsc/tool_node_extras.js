@@ -3997,21 +3997,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       },
     };
   }
-  if (globalThis.process && typeof globalThis.process.memoryUsage !== 'function') {
-    const memoryUsage = function memoryUsage() {
-      return { rss: 32 * 1024 * 1024, heapTotal: 8 * 1024 * 1024, heapUsed: 4 * 1024 * 1024, external: 1024 * 1024, arrayBuffers: 512 * 1024 };
-    };
-    memoryUsage.rss = function rss() { return 32 * 1024 * 1024; };
-    globalThis.process.memoryUsage = memoryUsage;
-  } else if (globalThis.process && typeof globalThis.process.memoryUsage === 'function' && typeof globalThis.process.memoryUsage.rss !== 'function') {
-    globalThis.process.memoryUsage.rss = function rss() { return globalThis.process.memoryUsage().rss || 32 * 1024 * 1024; };
-  }
-  if (globalThis.process && typeof globalThis.process.cpuUsage !== 'function') {
-    globalThis.process.cpuUsage = function cpuUsage(prev) {
-      const u = 1000, s = 500;
-      return prev ? { user: Math.max(0, u - (prev.user || 0)), system: Math.max(0, s - (prev.system || 0)) } : { user: u, system: s };
-    };
-  }
 
   // ---- Web Streams (WritableStream, TransformStream, TextEncoderStream, TextDecoderStream) ----
   if (typeof globalThis.WritableStream !== 'function') {

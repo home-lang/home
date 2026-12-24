@@ -32,6 +32,7 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_exec ++ "\n;\n" ++
         minified_js.tool_sqlite ++ "\n;\n" ++
         minified_js.tool_v8 ++ "\n;\n" ++
+        minified_js.tool_memory ++ "\n;\n" ++
         minified_js.tool_net ++ "\n;\n" ++
         minified_js.tool_dns ++ "\n;\n" ++
         minified_js.tool_path_win32 ++ "\n;\n" ++

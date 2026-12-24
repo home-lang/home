@@ -13,6 +13,7 @@ pub const crypto = @import("tool_crypto.zig");
 pub const buffer_native = @import("tool_buffer_native.zig");
 pub const gzip = @import("tool_gzip.zig");
 pub const performance = @import("tool_performance.zig");
+pub const memory = @import("tool_memory.zig");
 pub const timers = @import("tool_timers.zig");
 pub const async_context = @import("tool_async_context.zig");
 pub const os = @import("tool_os.zig");

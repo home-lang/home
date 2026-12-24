@@ -3146,7 +3146,7 @@
   if (typeof bunApi.sleep !== 'function') {
     bunApi.sleep = function sleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, Number(ms) || 0))); };
   }
-  if (typeof gcRequestNative === 'function') {
+  if (typeof bunApi.gc !== 'function' && typeof gcRequestNative === 'function') {
     bunApi.gc = function gc(_sync) { gcRequestNative(); };
   }
   if (!bunApi.version) bunApi.version = '1.2.0-home';

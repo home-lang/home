@@ -301,23 +301,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return BigInt(s) * 1000000000n + BigInt(ns);
       };
     }
-    if (typeof p.cpuUsage !== 'function') {
-      p.cpuUsage = function cpuUsage(prev) {
-        const us = Math.floor((typeof performance !== 'undefined' ? performance.now() : 0) * 1000);
-        return { user: Math.max(0, us - (prev ? prev.user : 0)), system: 0 };
-      };
-    }
-    if (typeof p.resourceUsage !== 'function') {
-      p.resourceUsage = () => ({
-        userCPUTime: 0, systemCPUTime: 0, maxRSS: 32768, sharedMemorySize: 0,
-        unsharedDataSize: 0, unsharedStackSize: 0, minorPageFault: 0, majorPageFault: 0,
-        swappedOut: 0, fsRead: 0, fsWrite: 0, ipcSent: 0, ipcReceived: 0, signalsCount: 0,
-        voluntaryContextSwitches: 0, involuntaryContextSwitches: 0,
-      });
-    }
-    if (p.memoryUsage && typeof p.memoryUsage.rss !== 'function') {
-      p.memoryUsage.rss = () => p.memoryUsage().rss;
-    }
     if (!p.features) {
       p.features = { inspector: false, debug: false, uv: true, ipv6: true, tls_alpn: false, tls_sni: false, tls_ocsp: false, tls: false, cached_builtins: true };
     }
@@ -10320,59 +10303,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // 25c. v8.getHeapSnapshot & v8.writeHeapSnapshot
-  if (builtins.v8) {
-    const v8Mod = builtins.v8;
-    const minimalHeapSnapshot = () => JSON.stringify({
-      snapshot: {
-        meta: {
-          node_fields: ['type', 'name', 'id', 'self_size', 'edge_count', 'trace_node_id', 'detachedness'],
-          node_types: [['hidden', 'array', 'string', 'object', 'code', 'closure', 'regexp', 'number', 'native', 'synthetic', 'concatenated string', 'sliced string', 'symbol', 'bigint'], 'string', 'number', 'number', 'number', 'number', 'number'],
-          edge_fields: ['type', 'name_or_index', 'to_node'],
-          edge_types: [['context', 'element', 'property', 'internal', 'hidden', 'shortcut', 'weak'], 'string_or_number', 'node'],
-          trace_function_info_fields: ['function_id', 'name', 'script_name', 'script_id', 'line', 'column'],
-          trace_node_fields: ['id', 'function_info_index', 'count', 'size', 'children'],
-          sample_fields: ['timestamp_us', 'last_assigned_id'],
-          location_fields: ['object_index', 'script_id', 'line', 'column'],
-        },
-        node_count: 1,
-        edge_count: 0,
-        trace_function_count: 0,
-      },
-      nodes: [9, 0, 1, 0, 0, 0, 0],
-      edges: [],
-      trace_function_infos: [],
-      trace_tree: [],
-      samples: [],
-      locations: [],
-      strings: [''],
-    });
-    if (typeof v8Mod.getHeapSnapshot !== 'function') {
-      v8Mod.getHeapSnapshot = function getHeapSnapshot(_options) {
-        const data = Buffer.from(minimalHeapSnapshot(), 'utf8');
-        let sent = false;
-        return new Readable({
-          read() {
-            if (!sent) {
-              sent = true;
-              this.push(data);
-            }
-            this.push(null);
-          },
-        });
-      };
-    }
-    if (typeof v8Mod.writeHeapSnapshot !== 'function') {
-      v8Mod.writeHeapSnapshot = function writeHeapSnapshot(filename) {
-        const target = filename || `Heap.${Date.now()}.${globalThis.process ? globalThis.process.pid : 0}.heapsnapshot`;
-        if (builtins.fs && typeof builtins.fs.writeFileSync === 'function') {
-          builtins.fs.writeFileSync(target, minimalHeapSnapshot(), 'utf8');
-        }
-        return target;
-      };
-    }
-  }
-
   // 25d. Timers [Symbol.dispose] on setTimeout / setInterval / setImmediate handles
   if (typeof Symbol.dispose === 'symbol' && typeof globalThis.setTimeout === 'function') {
     const attachDispose = (handle, clearFn) => {
@@ -11817,37 +11747,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // ---- 29. Batch 29: v8.getHeapStatistics / startupSnapshot, process.getBuiltinModule / chdir / dlopen, internal stream/http/tls stubs ----
   if (builtins.v8) {
     const v8_29 = builtins.v8;
-    if (typeof v8_29.getHeapStatistics !== 'function') {
-      v8_29.getHeapStatistics = function getHeapStatistics() {
-        const mem = (globalThis.process && typeof globalThis.process.memoryUsage === 'function') ? globalThis.process.memoryUsage() : {};
-        const total = Math.max(mem.heapTotal || 8 * 1024 * 1024, 1024 * 1024);
-        const used = Math.max(mem.heapUsed || 4 * 1024 * 1024, 512 * 1024);
-        return {
-          total_heap_size: total,
-          total_heap_size_executable: 512 * 1024,
-          total_physical_size: total,
-          total_available_size: 256 * 1024 * 1024,
-          used_heap_size: used,
-          heap_size_limit: 512 * 1024 * 1024,
-          malloced_memory: 256 * 1024,
-          peak_malloced_memory: 512 * 1024,
-          does_zap_garbage: 0,
-          number_of_native_contexts: 1,
-          number_of_detached_contexts: 0,
-          total_global_handles_size: 8192,
-          used_global_handles_size: 4096,
-          external_memory: Math.max(mem.external || 1024 * 1024, 1024),
-        };
-      };
-    }
-    if (typeof v8_29.getHeapSpaceStatistics !== 'function') {
-      v8_29.getHeapSpaceStatistics = function getHeapSpaceStatistics() {
-        return [
-          { space_name: 'new_space', space_size: 1024 * 1024, space_used_size: 512 * 1024, space_available_size: 512 * 1024, physical_space_size: 1024 * 1024 },
-          { space_name: 'old_space', space_size: 4 * 1024 * 1024, space_used_size: 2 * 1024 * 1024, space_available_size: 2 * 1024 * 1024, physical_space_size: 4 * 1024 * 1024 },
-        ];
-      };
-    }
     if (!v8_29.startupSnapshot) {
       v8_29.startupSnapshot = {
         isBuildingSnapshot() { return false; },

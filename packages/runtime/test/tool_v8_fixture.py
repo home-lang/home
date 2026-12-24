@@ -1,4 +1,4 @@
-"""Require real clone values, malformed input failures and explicit provider limits."""
+"""Require real clone values and malformed input failures."""
 from pathlib import Path
 import json
 import subprocess

@@ -739,6 +739,7 @@ fn runSourceImpl(
     tool_runtime.markdown.install(ctx, global);
     tool_runtime.async_context.install(ctx, global);
     tool_runtime.performance.install(ctx, global);
+    tool_runtime.memory.install(ctx, global);
     tool_runtime.os.install(ctx, global);
     tool_runtime.dns.install(ctx, global);
     var vm_host = tool_runtime.vm.Host.init(allocator, ctx);
