@@ -142,10 +142,10 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
   }
   Object.setPrototypeOf(Stream.prototype, EventEmitter.prototype);
   Object.setPrototypeOf(Stream, EventEmitter);
-  function property(prototype, name, get) {
-    Object.defineProperty(prototype, name, {
-      configurable: true, get
-    });
+  function property(prototype, name, get, set) {
+    const desc = { configurable: true, get };
+    if (typeof set === 'function') desc.set = set;
+    Object.defineProperty(prototype, name, desc);
   }
   property(Stream.prototype, 'destroyed', function() {
     return life(this).destroyed;
@@ -614,7 +614,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
   }
   property(Readable.prototype, 'readable', function() {
-    return !life(this).destroyed && !readers.get(this).endEmitted;
+    const state = readers.get(this);
+    return !life(this).destroyed && !state.endEmitted && state.readableEnabled !== false;
+  }, function(value) {
+    const state = readers.get(this);
+    if (state) state.readableEnabled = Boolean(value);
   });
   property(Readable.prototype, 'readableEnded', function() {
     return readers.get(this).endEmitted;
@@ -1054,7 +1058,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
   }
   property(Writable.prototype, 'writable', function() {
-    return !life(this).destroyed && life(this).error === null && !writers.get(this).ending;
+    const state = writers.get(this);
+    return !life(this).destroyed && life(this).error === null && !state.ending && state.writableEnabled !== false;
+  }, function(value) {
+    const state = writers.get(this);
+    if (state) state.writableEnabled = Boolean(value);
   });
   property(Writable.prototype, 'writableEnded', function() {
     return writers.get(this).ending;
