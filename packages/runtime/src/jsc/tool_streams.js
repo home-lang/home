@@ -1378,7 +1378,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         const complete = terminal(stream, readable, writable);
         if (state.closed && !complete)
           settle(error('ERR_STREAM_PREMATURE_CLOSE', 'Premature stream close'));
-        else if (complete && (state.closed || (readable && !writable && writer) || (writable && !readable && reader)))
+        else if (complete && (state.closed || !state.autoDestroy || !state.emitClose || (readable && !writable && writer) || (writable && !readable && reader)))
           settle();
       }
       stream.on('error', onerror);
