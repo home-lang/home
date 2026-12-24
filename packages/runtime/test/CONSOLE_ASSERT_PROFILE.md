@@ -1,37 +1,22 @@
-# Console assertion profile
+# Console assertions
 
-`home-tool-console-assert-smoke` compares actual child-process stdout/stderr bytes
-with the checked-in Node v26.10.0 oracle. A false `console.assert` writes a real
-stderr warning and returns `undefined`, as Node does; a truthy condition stays
-silent without formatting its messages. This is a console logging API, not an
-assertion library or a test scheduler.
+`home-tool-console-assert-smoke` compares the stdout and stderr bytes of real
+child processes with a checked-in oracle recorded from Bun 1.4.4.
 
-Primitive messages and `%s`, `%d`, `%i`, `%f`, `%j`, `%c`, `%%` formatting are
-implemented, including missing arguments, extra primitive arguments, BigInt,
-Symbol, negative zero and JSON hooks. A replaced `warn` receives the original
-prefixed arguments and bound console receiver. Exceptions from warning getters
-and JSON hooks propagate unchanged. Conversion functions are captured before
-user code can replace globals. The method is nonconstructible and returns
-`undefined` regardless of a custom warning handler's result.
+Home follows Bun, which differs from Node in ways the oracle records:
 
-Default object/function inspection and `%o`/`%O` remain explicit
-`ERR_HOME_UNSUPPORTED` errors. Circular JSON formatting remains unavailable and
-propagates the JSON encoder's TypeError. These refusals are tested separately;
-they are not included as implemented Node-format cases. No full `util.inspect`
-or `util.format` implementation is claimed.
+- A message replaces the `Assertion failed` text instead of being appended to it.
+- The assertion is written directly; `console.warn` is neither read nor called.
+- `%s` with a Symbol, and `%d` or `%i` with a BigInt or Symbol, throw a `TypeError`.
 
-The shared native writer reads the complete UTF-16 value, replaces unpaired
-surrogates with U+FFFD, and preserves embedded NUL bytes and all following text.
-This avoids the system JSC C-string conversion truncating at an invalid unit.
-The same physical tests cover ordinary console `log` and `error` output.
+Objects, collections, functions, `%o` and `%O` go through the same formatter as
+`console.log`. Text is written as UTF-8 with unpaired surrogates replaced by
+U+FFFD, and embedded NUL bytes are kept.
 
-To regenerate the oracle after an intentional Node-reference update:
+A thrown `TypeError` is recorded by name only, because its message comes from the
+engine. To record the oracle again after a Bun update:
 
 ```sh
-python3 packages/runtime/test/tool_console_assert_fixture.py /path/to/node \
-  packages/runtime/test/tool_modules/console_assert.cjs --node --generate
+python3 packages/runtime/test/tool_console_assert_fixture.py "$(command -v bun)" \
+  packages/runtime/test/tool_modules/console_assert.cjs --bun --generate
 ```
-
-The unmodified `@napi-rs/cli` 2.18.4 `--help` entry is a separate real consumer
-probe. Native addon loading, HTTP, the Bun/Node test scheduler and complete
-package build/test results remain independently reported.

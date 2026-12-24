@@ -1767,6 +1767,10 @@
   })();
   const parseArgsFactory = globalThis.__home_tool_parse_args_factory;
   delete globalThis.__home_tool_parse_args_factory;
+  // The Node 26 recognizer covers CSI and terminated OSC sequences, including
+  // colon-delimited SGR and Unicode/newline OSC payloads. Keep it private.
+  const vtControls = /(?:\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c))|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g;
+  const stripControls = RegExp.prototype[Symbol.replace].bind(vtControls);
   const utilApi = {
     parseArgs: parseArgsFactory(process),
     deprecate,
@@ -1776,7 +1780,10 @@
     inspect: formatters.node.inspect,
     format: formatters.node.format,
     formatWithOptions: formatters.node.formatWithOptions,
-    stripVTControlCharacters: formatters.node.stripVTControlCharacters,
+    stripVTControlCharacters: function(text) {
+      if (typeof text !== 'string') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'stripVTControlCharacters requires a string');
+      return stripControls(text, '');
+    },
   };
   // Shared with the scripts that build ERR_* messages before node:util exists.
   globalThis.__home_util_inspect = utilApi.inspect;

@@ -14,7 +14,10 @@ check('unknown builtin is refused', !isBuiltin('node:__home_not_a_builtin__') &&
 check('non-string values are not builtin names', [null, undefined, 1, {}, []].every(value => !isBuiltin(value)));
 check('names are reusable iterable data', [...builtinModules].join() === builtinModules.join());
 console.log('ESM BUILTIN MODULES ' + completed + ' CHECKS OK');
-if (process.argv.includes('--home-profile')) {
+// The full host behind `home run` provides the network modules; the internal
+// reduced profile must neither advertise nor load them.
+const fullHost = process.argv.includes('--full-host');
+if (fullHost || process.argv.includes('--home-profile')) {
   let loaded = 0;
   const cacheBefore = Object.keys(requireHere.cache).sort().join();
   for (const name of builtinModules) {
@@ -27,10 +30,13 @@ if (process.argv.includes('--home-profile')) {
   if (Object.keys(requireHere.cache).sort().join() !== cacheBefore) throw new Error('builtin loads forged file cache entries');
   // `worker_threads` is now unconditionally available in the tool profile (#1040).
   check('worker_threads advertised in builtinModules', builtinModules.includes('worker_threads') && isBuiltin('node:worker_threads'));
+  if (fullHost) {
+    for (const name of ['http', 'https', 'tls', 'inspector']) check(name + ' advertised and loaded', builtinModules.includes(name) && isBuiltin('node:' + name));
+  }
   // These unavailable modules must remain absent from both discovery and the
   // actual loader. This is a registered namespace inventory, not full Node API
   // compatibility within each namespace.
-  for (const name of ['http', 'https', 'tls', 'inspector', 'bun:sqlite', 'bun:test']) {
+  else for (const name of ['http', 'https', 'tls', 'inspector', 'bun:sqlite', 'bun:test']) {
     if (builtinModules.includes(name) || builtinModules.includes('node:' + name) || isBuiltin(name)) throw new Error('unavailable Node builtin advertised ' + name);
     if (!name.startsWith('bun:')) {
       let refused = false;
@@ -40,5 +46,5 @@ if (process.argv.includes('--home-profile')) {
     }
   }
   if (loaded !== builtinModules.length || loaded === 0) throw new Error('incomplete actual namespace loads');
-  console.log('HOME BUILTIN INVENTORY ALL REAL NAMES LOADED; REFUSALS OK');
+  console.log('HOME BUILTIN INVENTORY ALL REAL NAMES LOADED; ' + (fullHost ? 'NETWORK MODULES OK' : 'REFUSALS OK'));
 }

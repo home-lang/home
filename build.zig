@@ -2065,9 +2065,8 @@ pub fn build(b: *std.Build) void {
         console_assert_fixture.addFileArg(b.path("packages/runtime/test/tool_console_assert_fixture.py"));
         console_assert_fixture.addArtifactArg(exe);
         console_assert_fixture.addFileArg(b.path("packages/runtime/test/tool_modules/console_assert.cjs"));
-        console_assert_fixture.addArg("--home-profile");
         home_runtime_smoke_step.dependOn(&console_assert_fixture.step);
-        b.step("home-tool-console-assert-smoke", "Verify real console assertion stderr bytes and conditional dispatch against Node").dependOn(&console_assert_fixture.step);
+        b.step("home-tool-console-assert-smoke", "Verify real console assertion stderr bytes against Bun").dependOn(&console_assert_fixture.step);
         const native_constants_fixture = b.addSystemCommand(&.{"python3"});
         native_constants_fixture.addFileArg(b.path("packages/runtime/test/tool_native_constants_fixture.py"));
         native_constants_fixture.addArtifactArg(exe);
