@@ -2653,6 +2653,7 @@ pub fn build(b: *std.Build) void {
     tsc_cli_bridge_mod.addImport("ts_lsp_server", ts_lsp_server_pkg);
     tsc_cli_bridge_mod.addImport("ts_driver", ts_driver_pkg);
     tsc_cli_bridge_mod.addImport("hir", hir_pkg);
+    tsc_cli_bridge_mod.addImport("ts_emit", ts_emit_pkg);
     const tsc_cli_lib = b.addLibrary(.{
         .linkage = .static,
         .name = "home-tsc-cli",

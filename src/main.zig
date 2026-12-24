@@ -6505,7 +6505,10 @@ pub fn main(init: std.process.Init) !void {
                 if (isHomeSourceFile(a)) has_home = true;
                 if (std.mem.endsWith(u8, a, ".js") or std.mem.endsWith(u8, a, ".jsx") or
                     std.mem.endsWith(u8, a, ".ts") or std.mem.endsWith(u8, a, ".tsx") or
-                    std.mem.endsWith(u8, a, ".mjs") or std.mem.endsWith(u8, a, ".cjs"))
+                    std.mem.endsWith(u8, a, ".mjs") or std.mem.endsWith(u8, a, ".cjs") or
+                    std.mem.endsWith(u8, a, ".mts") or std.mem.endsWith(u8, a, ".cts") or
+                    std.mem.endsWith(u8, a, ".html") or std.mem.endsWith(u8, a, ".css") or
+                    std.mem.eql(u8, a, "--no-bundle") or std.mem.startsWith(u8, a, "--outdir"))
                 {
                     has_js_ts = true;
                 }

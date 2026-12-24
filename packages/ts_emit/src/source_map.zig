@@ -163,6 +163,15 @@ pub const SourceMap = struct {
         return try buf.toOwnedSlice(self.gpa);
     }
 
+    /// Render only the `"mappings"` field, for hosts that combine several
+    /// modules into one generated file. Caller owns the result.
+    pub fn toMappings(self: *SourceMap) ![]u8 {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(self.gpa);
+        try self.encodeMappings(&buf);
+        return try buf.toOwnedSlice(self.gpa);
+    }
+
     fn encodeMappings(self: *SourceMap, buf: *std.ArrayListUnmanaged(u8)) !void {
         // Sort mappings by (gen_line, gen_col).
         std.sort.pdq(Mapping, self.mappings.items, {}, mappingLessThan);
@@ -343,6 +352,19 @@ test "SourceMap: empty produces minimal JSON" {
     try T.expect(std.mem.indexOf(u8, json, "\"version\":3") != null);
     try T.expect(std.mem.indexOf(u8, json, "\"file\":\"out.js\"") != null);
     try T.expect(std.mem.indexOf(u8, json, "\"mappings\":\"\"") != null);
+}
+
+test "SourceMap: toMappings matches the mappings field of toJson" {
+    var sm = SourceMap.init(T.allocator, "out.js");
+    defer sm.deinit();
+    const src = try sm.addSource("a.ts", null);
+    try sm.addMapping(.{ .gen_line = 2, .gen_col = 4, .src_idx = src, .src_line = 1, .src_col = 3, .name_idx = null });
+    const mappings = try sm.toMappings();
+    defer T.allocator.free(mappings);
+    const json = try sm.toJson();
+    defer T.allocator.free(json);
+    try T.expectEqualStrings(";;IACG", mappings);
+    try T.expect(std.mem.endsWith(u8, json, ",\"mappings\":\";;IACG\"}"));
 }
 
 test "SourceMap: single mapping" {

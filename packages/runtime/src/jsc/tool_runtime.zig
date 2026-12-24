@@ -31,6 +31,7 @@ pub const builtins = @import("tool_builtins.zig");
 pub const ffi = @import("tool_ffi.zig");
 pub const yaml = @import("tool_yaml.zig");
 pub const modules = @import("tool_modules.zig");
+pub const standalone = @import("tool_standalone.zig");
 pub const rejections = @import("tool_rejections.zig");
 pub const evaluate = @import("evaluate.zig");
 pub const extern_fns = @import("extern_fns.zig");
