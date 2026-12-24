@@ -2823,7 +2823,16 @@
                 err.code = 'EADDRINUSE';
                 throw err;
               }
-              this._srv = { port: actualPort, hostname, stop() { rawHttpApi.stop(); } };
+              let rawStopped = false;
+              this._srv = {
+                port: actualPort,
+                hostname,
+                stop() {
+                  if (rawStopped) return;
+                  rawStopped = true;
+                  rawHttpApi.stop(actualPort);
+                },
+              };
             } else {
               this._srv = bunApi.serve({
                 port,
