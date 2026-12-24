@@ -86,6 +86,15 @@ export fn home_tsc_lsp_create_default() callconv(.c) ?*anyopaque {
     return @ptrCast(proj);
 }
 
+export fn home_tsc_lsp_create_for_root(root_ptr: [*]const u8, root_len: usize) callconv(.c) ?*anyopaque {
+    if (root_len == 0) return home_tsc_lsp_create_default();
+    const root = root_ptr[0..root_len];
+    const cfg_path = std.fs.path.join(c_alloc, &.{ root, "tsconfig.json" }) catch return null;
+    defer c_alloc.free(cfg_path);
+    const proj = tsc_main.LspProject.create(c_alloc, cfg_path) catch return null;
+    return @ptrCast(proj);
+}
+
 export fn home_tsc_lsp_destroy(handle: ?*anyopaque) callconv(.c) void {
     const h = handle orelse return;
     const proj: *tsc_main.LspProject = @ptrCast(@alignCast(h));

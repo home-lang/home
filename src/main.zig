@@ -65,6 +65,7 @@ const tsc_cli = struct {
     extern fn home_tsc_lsp_init_caps(out_ptr: *?[*]u8, out_len: *usize) callconv(.c) c_int;
     extern fn home_tsc_lsp_document_uri_is_home(msg_ptr: [*]const u8, msg_len: usize) callconv(.c) c_int;
     extern fn home_tsc_lsp_create_default() callconv(.c) ?*anyopaque;
+    extern fn home_tsc_lsp_create_for_root(root_ptr: [*]const u8, root_len: usize) callconv(.c) ?*anyopaque;
     extern fn home_tsc_lsp_destroy(handle: ?*anyopaque) callconv(.c) void;
     extern fn home_tsc_lsp_handle(
         handle: *anyopaque,
@@ -124,6 +125,14 @@ const tsc_cli = struct {
         pub fn create() !LspHandle {
             const h = home_tsc_lsp_create_default() orelse return error.OutOfMemory;
             return .{ .raw = h };
+        }
+
+        pub fn createForRoot(root: ?[]const u8) !LspHandle {
+            const h = if (root) |r|
+                home_tsc_lsp_create_for_root(r.ptr, r.len)
+            else
+                home_tsc_lsp_create_default();
+            return .{ .raw = h orelse return error.OutOfMemory };
         }
 
         pub fn destroy(self: LspHandle) void {
@@ -1422,29 +1431,35 @@ const LspRequest = struct {
 };
 
 fn readLspMessage(allocator: std.mem.Allocator, reader: *std.Io.Reader) !?[]u8 {
-    var content_length: usize = 0;
-
     while (true) {
-        const line = reader.takeDelimiter('\n') catch |err| switch (err) {
-            error.ReadFailed => return null,
-            error.StreamTooLong => return error.StreamTooLong,
-        } orelse return null;
+        var content_length: usize = 0;
+        var saw_header = false;
 
-        const trimmed = std.mem.trimEnd(u8, line, "\r");
-        if (trimmed.len == 0) break;
+        while (true) {
+            const line = reader.takeDelimiter('\n') catch |err| switch (err) {
+                error.ReadFailed => return null,
+                error.StreamTooLong => return error.StreamTooLong,
+            } orelse return null;
 
-        if (std.ascii.startsWithIgnoreCase(trimmed, "Content-Length:")) {
-            const value = std.mem.trim(u8, trimmed["Content-Length:".len..], " \t");
-            content_length = try std.fmt.parseInt(usize, value, 10);
+            const trimmed = std.mem.trimEnd(u8, line, "\r");
+            if (trimmed.len == 0) break;
+            saw_header = true;
+
+            if (std.ascii.startsWithIgnoreCase(trimmed, "Content-Length:")) {
+                const value = std.mem.trim(u8, trimmed["Content-Length:".len..], " \t");
+                content_length = try std.fmt.parseInt(usize, value, 10);
+            }
         }
+
+        // Skip leading blank lines or valid empty frames (`Content-Length: 0`)
+        // instead of killing the stdio loop.
+        if (!saw_header or content_length == 0) continue;
+
+        const body = try allocator.alloc(u8, content_length);
+        errdefer allocator.free(body);
+        try reader.readSliceAll(body);
+        return body;
     }
-
-    if (content_length == 0) return error.InvalidLspMessage;
-
-    const body = try allocator.alloc(u8, content_length);
-    errdefer allocator.free(body);
-    try reader.readSliceAll(body);
-    return body;
 }
 
 fn jsonValueToOwnedText(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
@@ -1454,7 +1469,15 @@ fn jsonValueToOwnedText(allocator: std.mem.Allocator, value: std.json.Value) ![]
     return try out.toOwnedSlice();
 }
 
-fn parseLspRequest(allocator: std.mem.Allocator, message: []const u8) !LspRequest {
+const ParsedLspMessage = union(enum) {
+    request: LspRequest,
+    /// Client-to-server JSON-RPC response (has `id` and `result`/`error`,
+    /// no `method`), e.g. reply to `workspace/configuration`. Must be
+    /// ignored silently rather than answered with `-32700`.
+    response: void,
+};
+
+fn parseLspRequest(allocator: std.mem.Allocator, message: []const u8) !ParsedLspMessage {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, message, .{});
     defer parsed.deinit();
 
@@ -1463,7 +1486,12 @@ fn parseLspRequest(allocator: std.mem.Allocator, message: []const u8) !LspReques
         else => return error.InvalidLspMessage,
     };
 
-    const method_value = obj.get("method") orelse return error.InvalidLspMessage;
+    const method_value = obj.get("method") orelse {
+        if (obj.get("id") != null and (obj.get("result") != null or obj.get("error") != null)) {
+            return .response;
+        }
+        return error.InvalidLspMessage;
+    };
     const method = switch (method_value) {
         .string => |value| value,
         else => return error.InvalidLspMessage,
@@ -1475,10 +1503,10 @@ fn parseLspRequest(allocator: std.mem.Allocator, message: []const u8) !LspReques
     }
     errdefer if (id_json) |value| allocator.free(value);
 
-    return .{
+    return .{ .request = .{
         .id_json = id_json,
         .method = try allocator.dupe(u8, method),
-    };
+    } };
 }
 
 fn deinitLspRequest(allocator: std.mem.Allocator, request: *LspRequest) void {
@@ -1573,16 +1601,22 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
     // touch `.home` files never load a TypeScript project.
     var ts_project: ?tsc_cli.LspHandle = null;
     defer if (ts_project) |project| project.destroy();
+    var workspace_root: ?[]u8 = null;
+    defer if (workspace_root) |root| allocator.free(root);
 
     while (true) {
         const message = try readLspMessage(allocator, reader) orelse break;
         defer allocator.free(message);
 
-        var request = parseLspRequest(allocator, message) catch |err| {
+        const parsed_msg = parseLspRequest(allocator, message) catch |err| {
             const response = try lspErrorResponse(allocator, "null", -32700, @errorName(err));
             defer allocator.free(response);
             try writeLspMessage(writer, response);
             continue;
+        };
+        var request = switch (parsed_msg) {
+            .response => continue,
+            .request => |req| req,
         };
         defer deinitLspRequest(allocator, &request);
 
@@ -1590,7 +1624,7 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
             break;
         }
 
-        if (try routeLspMessage(allocator, &ts_project, request, message)) |response| {
+        if (try routeLspMessage(allocator, &ts_project, &workspace_root, request, message)) |response| {
             defer allocator.free(response);
             try writeLspMessage(writer, response);
         }
@@ -1603,6 +1637,73 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
     }
 }
 
+fn decodeLspFileUri(allocator: std.mem.Allocator, uri: []const u8) ![]u8 {
+    var raw = uri;
+    if (std.mem.startsWith(u8, raw, "file://localhost/")) {
+        raw = raw["file://localhost".len..];
+    } else if (std.mem.startsWith(u8, raw, "file://")) {
+        raw = raw["file://".len..];
+    }
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%' and i + 2 < raw.len) {
+            const hi = std.fmt.charToDigit(raw[i + 1], 16) catch null;
+            const lo = std.fmt.charToDigit(raw[i + 2], 16) catch null;
+            if (hi != null and lo != null) {
+                try out.append(allocator, (hi.? << 4) | lo.?);
+                i += 3;
+                continue;
+            }
+        }
+        try out.append(allocator, raw[i]);
+        i += 1;
+    }
+    if (out.items.len >= 3 and out.items[0] == '/' and std.ascii.isAlphabetic(out.items[1]) and out.items[2] == ':') {
+        std.mem.copyForwards(u8, out.items[0 .. out.items.len - 1], out.items[1..]);
+        out.items.len -= 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn extractInitializeWorkspaceRoot(allocator: std.mem.Allocator, message: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, message, .{}) catch return null;
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const params_val = obj.get("params") orelse return null;
+    const params = switch (params_val) {
+        .object => |o| o,
+        else => return null,
+    };
+    if (params.get("rootUri")) |v| {
+        if (v == .string and v.string.len > 0) {
+            return decodeLspFileUri(allocator, v.string) catch null;
+        }
+    }
+    if (params.get("workspaceFolders")) |v| {
+        if (v == .array and v.array.items.len > 0) {
+            if (v.array.items[0] == .object) {
+                if (v.array.items[0].object.get("uri")) |u| {
+                    if (u == .string and u.string.len > 0) {
+                        return decodeLspFileUri(allocator, u.string) catch null;
+                    }
+                }
+            }
+        }
+    }
+    if (params.get("rootPath")) |v| {
+        if (v == .string and v.string.len > 0) {
+            return allocator.dupe(u8, v.string) catch null;
+        }
+    }
+    return null;
+}
+
 /// One server for both languages: messages about `.home` / `.hm` documents
 /// go to Home's handler; TypeScript and JavaScript documents, and requests
 /// with no document (such as `workspace/symbol`), go to the TypeScript
@@ -1610,10 +1711,15 @@ fn runLspStdio(allocator: std.mem.Allocator) !void {
 fn routeLspMessage(
     allocator: std.mem.Allocator,
     ts_project: *?tsc_cli.LspHandle,
+    workspace_root: *?[]u8,
     request: LspRequest,
     message: []const u8,
 ) !?[]u8 {
     if (std.mem.eql(u8, request.method, "initialize")) {
+        if (extractInitializeWorkspaceRoot(allocator, message)) |root| {
+            if (workspace_root.*) |old| allocator.free(old);
+            workspace_root.* = root;
+        }
         const id_json = request.id_json orelse return null;
         // TypeScript's capabilities are a superset of Home's; add Home's
         // extra completion triggers.
@@ -1629,7 +1735,7 @@ fn routeLspMessage(
     }
 
     const project = ts_project.* orelse blk: {
-        const created = try tsc_cli.LspHandle.create();
+        const created = try tsc_cli.LspHandle.createForRoot(workspace_root.*);
         ts_project.* = created;
         break :blk created;
     };
@@ -1650,6 +1756,27 @@ test "isHomeDocumentUri" {
     try std.testing.expect(isHomeDocumentUri("file:///src/main.hm"));
     try std.testing.expect(!isHomeDocumentUri("file:///src/main.ts"));
     try std.testing.expect(!isHomeDocumentUri("file:///src/home.tsx"));
+}
+
+test "parseLspRequest ignores client-to-server responses" {
+    const parsed = try parseLspRequest(std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{}]}");
+    try std.testing.expect(parsed == .response);
+}
+
+test "extractInitializeWorkspaceRoot decodes rootUri and workspaceFolders" {
+    const r1 = extractInitializeWorkspaceRoot(
+        std.testing.allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///Users/my%20app/proj\"}}",
+    ) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(r1);
+    try std.testing.expectEqualStrings("/Users/my app/proj", r1);
+
+    const r2 = extractInitializeWorkspaceRoot(
+        std.testing.allocator,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"workspaceFolders\":[{\"uri\":\"file:///C:/Users/me/app\"}]}}",
+    ) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(r2);
+    try std.testing.expectEqualStrings("C:/Users/me/app", r2);
 }
 
 fn commandAvailable(command: []const u8, arg: []const u8) bool {

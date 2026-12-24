@@ -755,7 +755,7 @@ fn buildOneProject(
     };
     cfg.file_path = config_path;
     if (cfg.extends.len != 0) {
-        cfg = resolveConfigExtends(gpa, arena, cfg, config_path) catch return .errors_outputs_skipped;
+        cfg = resolveConfigExtends(gpa, arena, cfg, config_path, false) catch return .errors_outputs_skipped;
     }
     const config_validation_diags = cfg.validate(gpa) catch return .errors_outputs_skipped;
     defer tsconfig_mod.freeValidationDiagnostics(gpa, config_validation_diags);
@@ -2741,7 +2741,8 @@ pub const LspProject = struct {
     /// Backs `config`'s strings, which alias it.
     config_source: []const u8,
     config_source_owned: bool,
-    /// Borrowed from the caller for the lifetime of the project.
+    /// Owned copy of `config_path` when provided.
+    config_path_owned: ?[]u8,
     config_path: ?[]const u8,
     config: ?tsconfig_mod.TsConfig,
     fs: *ResolverRealFs,
@@ -2779,9 +2780,11 @@ pub const LspProject = struct {
         self.config_source = &.{};
         self.config_source_owned = false;
         errdefer if (self.config_source_owned) gpa.free(self.config_source);
-        self.config_path = config_path;
+        self.config_path_owned = if (config_path) |p| try gpa.dupe(u8, p) else null;
+        errdefer if (self.config_path_owned) |p| gpa.free(p);
+        self.config_path = self.config_path_owned;
         self.config = null;
-        if (config_path) |path| {
+        if (self.config_path) |path| {
             if (RealFs.read(gpa, path)) |source| {
                 self.config_source = source;
                 self.config_source_owned = true;
@@ -2792,7 +2795,7 @@ pub const LspProject = struct {
                 if (self.config) |*c| {
                     c.file_path = path;
                     if (c.extends.len != 0) {
-                        self.config = resolveConfigExtends(gpa, self.config_arena.allocator(), c.*, path) catch |err| switch (err) {
+                        self.config = resolveConfigExtends(gpa, self.config_arena.allocator(), c.*, path, true) catch |err| switch (err) {
                             error.ConfigExtendsFailed => null,
                             else => return err,
                         };
@@ -2844,6 +2847,49 @@ pub const LspProject = struct {
             return;
         };
         const roots = config.files orelse {
+            // No explicit `files` list — expand `include`/`exclude` and eagerly
+            // load ambient `.d.ts`/`.d.mts`/`.d.cts` declaration files so
+            // project globals are immediately available for completion/hover.
+            var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer paths.deinit(self.gpa);
+            var owned_paths: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (owned_paths.items) |p| self.gpa.free(p);
+                owned_paths.deinit(self.gpa);
+            }
+            var include_indices: std.ArrayListUnmanaged(usize) = .empty;
+            defer include_indices.deinit(self.gpa);
+            _ = appendConfigInputFiles(self.gpa, config, &paths, &owned_paths, &include_indices) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    self.config_root_diagnostics.deinit(self.gpa);
+                    self.config_root_diagnostics = diagnostics;
+                    return;
+                },
+            };
+            var selection = selectRootInputFiles(self.gpa, self.fs, &paths) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    self.config_root_diagnostics.deinit(self.gpa);
+                    self.config_root_diagnostics = diagnostics;
+                    return;
+                },
+            };
+            defer selection.deinit();
+            for (selection.roots) |root| {
+                const is_dts = std.mem.endsWith(u8, root.file_name, ".d.ts") or
+                    std.mem.endsWith(u8, root.file_name, ".d.mts") or
+                    std.mem.endsWith(u8, root.file_name, ".d.cts");
+                if (!is_dts) continue;
+                const source = RealFs.read(self.gpa, root.file_name) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => continue,
+                };
+                defer self.gpa.free(source);
+                if (self.program.lookupPath(root.file_name) == null) {
+                    _ = try self.program.add(root.file_name, source);
+                }
+            }
             self.config_root_diagnostics.deinit(self.gpa);
             self.config_root_diagnostics = diagnostics;
             return;
@@ -2942,7 +2988,7 @@ pub const LspProject = struct {
             if (next_config) |*config| {
                 config.file_path = path;
                 if (config.extends.len != 0) {
-                    next_config = resolveConfigExtends(self.gpa, next_arena.allocator(), config.*, path) catch |err| switch (err) {
+                    next_config = resolveConfigExtends(self.gpa, next_arena.allocator(), config.*, path, true) catch |err| switch (err) {
                         error.ConfigExtendsFailed => null,
                         else => return err,
                     };
@@ -2953,21 +2999,32 @@ pub const LspProject = struct {
             else => return err,
         }
 
-        const OpenSnapshot = struct { path: []const u8, source: []u8 };
+        const OpenSnapshot = struct { path: []u8, source: []u8 };
         var open_sources: std.ArrayListUnmanaged(OpenSnapshot) = .empty;
         defer {
-            for (open_sources.items) |item| self.gpa.free(item.source);
+            for (open_sources.items) |item| {
+                self.gpa.free(item.path);
+                self.gpa.free(item.source);
+            }
             open_sources.deinit(self.gpa);
         }
         var open_it = self.open_documents.iterator();
         while (open_it.next()) |entry| {
-            const open_path = ts_lsp_server.uriToPath(entry.key_ptr.*);
-            const id = self.program.lookupPath(open_path) orelse continue;
+            const open_path = try ts_lsp_server.uriToPathAlloc(self.gpa, entry.key_ptr.*);
+            errdefer self.gpa.free(open_path);
+            const id = self.program.lookupPath(open_path) orelse {
+                self.gpa.free(open_path);
+                continue;
+            };
             const file = self.program.fileById(id);
-            if (!file.present) continue;
+            if (!file.present) {
+                self.gpa.free(open_path);
+                continue;
+            }
             const source = try self.gpa.dupe(u8, file.source);
             open_sources.append(self.gpa, .{ .path = open_path, .source = source }) catch |err| {
                 self.gpa.free(source);
+                self.gpa.free(open_path);
                 return err;
             };
         }
@@ -3034,6 +3091,7 @@ pub const LspProject = struct {
         self.program.deinit();
         self.resolver.deinit();
         self.fs.deinit();
+        if (self.config_path_owned) |p| gpa.free(p);
         if (self.config_source_owned) gpa.free(self.config_source);
         self.config_arena.deinit();
         gpa.destroy(self);
@@ -3138,7 +3196,8 @@ pub const LspProject = struct {
             var it = self.open_documents.iterator();
             while (it.next()) |entry| {
                 const open_uri = entry.key_ptr.*;
-                const open_path = ts_lsp_server.uriToPath(open_uri);
+                const open_path = try ts_lsp_server.uriToPathAlloc(self.gpa, open_uri);
+                defer self.gpa.free(open_path);
                 const id = self.program.lookupPath(open_path) orelse continue;
                 const revision = self.program.fileById(id).watch_revision;
                 if (revision == entry.value_ptr.*) continue;
@@ -3159,7 +3218,9 @@ pub const LspProject = struct {
                 entry.value_ptr.* = revision;
             }
             if (opening and uri != null) {
-                const id = self.program.lookupPath(ts_lsp_server.uriToPath(uri.?));
+                const open_path = try ts_lsp_server.uriToPathAlloc(self.gpa, uri.?);
+                defer self.gpa.free(open_path);
+                const id = self.program.lookupPath(open_path);
                 const revision = if (id) |file_id| self.program.fileById(file_id).watch_revision else 0;
                 if (self.open_documents.getPtr(uri.?)) |known| {
                     known.* = revision;
@@ -3189,6 +3250,7 @@ fn resolveConfigExtends(
     arena: std.mem.Allocator,
     cfg: tsconfig_mod.TsConfig,
     path: []const u8,
+    silent_stdout: bool,
 ) (error{ OutOfMemory, ConfigExtendsFailed } || ts_resolver.native_file_names.Error)!tsconfig_mod.TsConfig {
     const fs_impl = try ResolverRealFs.init(gpa);
     defer fs_impl.deinit();
@@ -3204,10 +3266,13 @@ fn resolveConfigExtends(
     const resolution = try ts_program.config_graph.resolve(gpa, arena, fs_impl.fs(), absolute);
     if (resolution.failure) |failure| {
         // tsc: TS6053 for an unresolvable base, TS18000 for a cycle.
-        switch (failure.kind) {
-            .missing => printStdout("{s}: error TS6053: File '{s}' not found.\n", .{ path, failure.path }),
-            .circular => printStdout("error TS18000: Circularity detected while resolving configuration: {s}\n", .{failure.path}),
-            .invalid => printStdout("{s}: error TS5083: Cannot read file '{s}'.\n", .{ path, failure.path }),
+        // Silent in LSP mode so stdout never gets corrupted with non-JSON-RPC bytes.
+        if (!silent_stdout) {
+            switch (failure.kind) {
+                .missing => printStdout("{s}: error TS6053: File '{s}' not found.\n", .{ path, failure.path }),
+                .circular => printStdout("error TS18000: Circularity detected while resolving configuration: {s}\n", .{failure.path}),
+                .invalid => printStdout("{s}: error TS5083: Cannot read file '{s}'.\n", .{ path, failure.path }),
+            }
         }
         return error.ConfigExtendsFailed;
     }
@@ -4439,7 +4504,7 @@ pub fn run(environ: *const std.process.Environ.Map, args: []const [:0]const u8) 
             if (loaded_cfg) |*c| {
                 c.file_path = path;
                 if (c.extends.len != 0) {
-                    loaded_cfg = resolveConfigExtends(gpa, cfg_arena.allocator(), c.*, path) catch |err| switch (err) {
+                    loaded_cfg = resolveConfigExtends(gpa, cfg_arena.allocator(), c.*, path, false) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.ConfigExtendsFailed => std.process.exit(@backingInt(ts_cli.ExitCode.type_errors)),
                         else => return err,
@@ -6421,7 +6486,7 @@ pub fn checkEntryGraph(
                 loaded_cfg = parsed;
                 loaded_cfg.?.file_path = cfg_path;
                 if (loaded_cfg.?.extends.len != 0) {
-                    if (resolveConfigExtends(gpa, cfg_arena.allocator(), loaded_cfg.?, cfg_path)) |resolved| {
+                    if (resolveConfigExtends(gpa, cfg_arena.allocator(), loaded_cfg.?, cfg_path, false)) |resolved| {
                         loaded_cfg = resolved;
                     } else |_| {}
                 }
@@ -8623,7 +8688,7 @@ test "tsc_main: project configs inherit compiler options through extends" {
     const source = try RealFs.read(arena.allocator(), config_path);
     var child = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), source);
     child.file_path = config_path;
-    const resolved = try resolveConfigExtends(std.testing.allocator, arena.allocator(), child, config_path);
+    const resolved = try resolveConfigExtends(std.testing.allocator, arena.allocator(), child, config_path, false);
     try std.testing.expectEqual(@as(?bool, true), resolved.compiler_options.skip_lib_check);
     try std.testing.expectEqual(@as(?bool, true), resolved.compiler_options.strict);
     try std.testing.expectEqual(@as(?bool, true), resolved.compiler_options.no_implicit_any);
