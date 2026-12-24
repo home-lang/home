@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory(prefix='home-append-', dir='/tmp') as directory
     for name in ['existing', 'override', 'readonly-flag', 'descriptor', 'descriptor-append']:
         (root / name).write_bytes(b'seed')
         (root / name).chmod(0o640)
-    command = [host] + ([] if len(sys.argv) > 3 and sys.argv[3] == 'reference' else ['run']) + [fixture, directory]
+    command = [host] + ([] if len(sys.argv) > 3 and sys.argv[3] == 'reference' else ['run-profile']) + [fixture, directory]
     result = subprocess.run(command, capture_output=True, text=True, timeout=30)
     sys.stdout.write(result.stdout)
     sys.stderr.write(result.stderr)

@@ -22,7 +22,7 @@ def main():
         denied.mkdir()
         denied.chmod(0)
         try:
-            result = subprocess.run([binary, 'run', contract, str(root)], capture_output=True, text=True, timeout=60)
+            result = subprocess.run([binary, 'run-profile', contract, str(root)], capture_output=True, text=True, timeout=60)
             assert result.returncode == 0, result.stdout + result.stderr
         finally:
             denied.chmod(0o700)
@@ -33,7 +33,7 @@ def main():
         assert (nested / 'written.txt').read_text() == 'real relative write'
         assert Path((nested / 'child-cwd.txt').read_text().strip()) == nested.resolve()
         assert not (root / 'written.txt').exists()
-        guarded = subprocess.run([binary, 'run', profile], capture_output=True, text=True, timeout=30)
+        guarded = subprocess.run([binary, 'run-profile', profile], capture_output=True, text=True, timeout=30)
         assert guarded.returncode == 0 and guarded.stdout == 'HOME PROCESS CHDIR 2 PATH GUARDS OK\n', guarded.stdout + guarded.stderr
         print(result.stdout, end='')
         print('HOST CHDIR RELATIVE FILE AND CHILD VERIFIED')

@@ -10,7 +10,7 @@ import tempfile
 
 binary, scripts = [str(Path(p).resolve()) for p in sys.argv[1:3]]
 reference = '--reference' in sys.argv[3:]
-prefix = [binary] + ([] if reference else ['run'])
+prefix = [binary] + ([] if reference else ['run-profile'])
 hosts = Path('/etc/hosts').read_bytes()
 names = ['localhost', socket.gethostname()]
 for line in hosts.decode(errors='replace').splitlines():

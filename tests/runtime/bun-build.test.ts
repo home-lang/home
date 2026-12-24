@@ -563,6 +563,23 @@ describe('Bun.build()', () => {
     }
   })
 
+  test('links function exports before evaluation and keeps user names apart from interop helpers', async () => {
+    const dir = makeTempDir('home-bun-build-link-')
+    try {
+      fs.writeFileSync(path.join(dir, 'a.ts'), 'import { b } from "./b";\nexport function early(): string { return "hoisted"; }\nexport let count = 0;\nexport function bump(): void { count++; }\nexport const fromB = b;\n')
+      fs.writeFileSync(path.join(dir, 'b.ts'), 'import { early } from "./a";\nexport const b = early();\n')
+      fs.writeFileSync(
+        path.join(dir, 'index.ts'),
+        'import * as os from "node:os";\nimport { bump, count, fromB } from "./a";\nfunction __importStar(): string { return "mine"; }\nconst __defProp = "also mine";\nbump();\nexport const out = [fromB, count, typeof os.EOL, __importStar(), __defProp].join();\n',
+      )
+      const res = await Bun.build({ entrypoints: [path.join(dir, 'index.ts')], outdir: path.join(dir, 'dist'), target: 'bun' })
+      expect(res.success).toBe(true)
+      expect((await import(res.outputs[0].path)).out).toBe('hoisted,1,string,mine,also mine')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test('builds from in-memory files and reports a metafile', async () => {
     const res = await Bun.build({
       entrypoints: ['/virtual/main.ts'],

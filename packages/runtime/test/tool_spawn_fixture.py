@@ -10,14 +10,14 @@ host = str(Path(sys.argv[1]).resolve())
 fixtures = Path(__file__).resolve().parent / 'tool_modules'
 with tempfile.TemporaryDirectory(prefix='home-spawn-') as directory:
     root = Path(directory)
-    positive = subprocess.run([host, 'run', str(fixtures / 'spawn_lifecycle.mjs'), directory], input='actual inherited input\n', capture_output=True, text=True, timeout=30, env={**os.environ, 'REMOVED': 'must not inherit'})
+    positive = subprocess.run([host, 'run-profile', str(fixtures / 'spawn_lifecycle.mjs'), directory], input='actual inherited input\n', capture_output=True, text=True, timeout=30, env={**os.environ, 'REMOVED': 'must not inherit'})
     assert positive.returncode == 0, positive.stdout + positive.stderr
     assert positive.stdout == 'native child stdout 🐿\nOK real asynchronous child lifecycle\n', positive.stdout
     assert positive.stderr == 'native child stderr\n', positive.stderr
     assert (root / 'cwd.txt').read_text() == str(root.resolve())
     for mode in ['orphan', 'callback', 'no-await', 'refusals']:
         path = root / mode
-        result = subprocess.run([host, 'run', str(fixtures / 'spawn_exit.cjs'), mode, str(path)], capture_output=True, text=True, timeout=15)
+        result = subprocess.run([host, 'run-profile', str(fixtures / 'spawn_exit.cjs'), mode, str(path)], capture_output=True, text=True, timeout=15)
         if mode in ['orphan', 'callback']:
             assert result.returncode == 1 and ('owned child cleanup witness' if mode == 'orphan' else 'native child exit witness') in result.stderr, result.stdout + result.stderr
         else:

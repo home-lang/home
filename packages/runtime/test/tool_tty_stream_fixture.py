@@ -21,7 +21,7 @@ for columns, rows in [(93,27),(47,11)]:
         env = dict(os.environ)
         for name in ['FORCE_COLOR','NO_COLOR','NODE_DISABLE_COLORS']:
             env.pop(name,None)
-        args = [binary] + ([] if '--node' in sys.argv[3:] else ['run']) + [script]
+        args = [binary] + ([] if '--node' in sys.argv[3:] else ['run-profile']) + [script]
         if '--home-profile' in sys.argv[3:]:
             args.append('--home-profile')
         process = subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=slave,stderr=subprocess.PIPE,env=env)

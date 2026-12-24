@@ -331,6 +331,8 @@ export fn home_tsc_transpile_module(
 
     var module_binding: ?[]u8 = null;
     errdefer if (module_binding) |b| c_alloc.free(b);
+    var default_helper_buffer: [96]u8 = undefined;
+    var star_helper_buffer: [96]u8 = undefined;
     var import_binding: ?[]u8 = null;
     errdefer if (import_binding) |b| c_alloc.free(b);
     var eval_deps_binding: ?[]u8 = null;
@@ -356,6 +358,9 @@ export fn home_tsc_transpile_module(
         }
         options.emit.commonjs_import_binding = import_binding;
         options.emit.live_cjs_imports = true;
+        // Reached through the import binding, which no source name can capture.
+        options.emit.interop_default_helper = std.fmt.bufPrint(&default_helper_buffer, "{s}.toDefault", .{import_binding.?}) catch return 1;
+        options.emit.interop_star_helper = std.fmt.bufPrint(&star_helper_buffer, "{s}.toStar", .{import_binding.?}) catch return 1;
         if (!top_await and hasHoistedExportOrReExport(&compilation.hir, &compilation.interner, compilation.root)) {
             suffix = 0;
             while (true) : (suffix += 1) {
@@ -745,6 +750,8 @@ export fn home_tsc_transpile_bundle_module(
 
     var module_binding: ?[]u8 = null;
     errdefer if (module_binding) |b| c_alloc.free(b);
+    var default_helper_buffer: [96]u8 = undefined;
+    var star_helper_buffer: [96]u8 = undefined;
     var import_binding: ?[]u8 = null;
     errdefer if (import_binding) |b| c_alloc.free(b);
 
@@ -767,6 +774,11 @@ export fn home_tsc_transpile_bundle_module(
             }
         }
         options.emit.commonjs_import_binding = import_binding;
+        options.emit.live_cjs_imports = true;
+        options.emit.hoist_cjs_function_exports = true;
+        // Reached through the import binding, which no source name can capture.
+        options.emit.interop_default_helper = std.fmt.bufPrint(&default_helper_buffer, "{s}.toDefault", .{import_binding.?}) catch return 1;
+        options.emit.interop_star_helper = std.fmt.bufPrint(&star_helper_buffer, "{s}.toStar", .{import_binding.?}) catch return 1;
     }
 
     var source_map = ts_emit.SourceMap.init(c_alloc, "");

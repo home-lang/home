@@ -6468,6 +6468,11 @@ pub fn main(init: std.process.Init) !void {
             try tool_runner.runUnifiedCli(init);
             return;
         }
+        // Internal: the reduced host used by the runtime's boundary fixtures.
+        if (std.mem.eql(u8, command, "run-profile")) {
+            try tool_runner.runUnifiedCli(init);
+            return;
+        }
         if (std.mem.eql(u8, command, "run") and args.len >= 3) {
             var target_is_home = false;
             for (args[2..]) |a| {

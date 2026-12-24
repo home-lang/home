@@ -22,7 +22,7 @@ def main():
                 sync_code = errno.errorcode[error.errno]
             else:
                 raise AssertionError("pipe unexpectedly supports fsync")
-            result = subprocess.run([sys.argv[1], "run", sys.argv[2], directory, str(borrowed), str(broken), sync_code], pass_fds=(borrowed, broken), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            result = subprocess.run([sys.argv[1], "run-profile", sys.argv[2], directory, str(borrowed), str(broken), sync_code], pass_fds=(borrowed, broken), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if result.returncode:
                 print(result.stdout, end="")
                 return result.returncode

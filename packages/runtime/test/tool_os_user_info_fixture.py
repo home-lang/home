@@ -2,7 +2,7 @@
 from pathlib import Path
 import json, os, pwd, subprocess, sys
 binary, script = [str(Path(p).resolve()) for p in sys.argv[1:3]]
-base = [binary] + ([] if '--node' in sys.argv[3:] else ['run'])
+base = [binary] + ([] if '--node' in sys.argv[3:] else ['run-profile'])
 def snapshot():
     account = pwd.getpwuid(os.geteuid())
     raw = {key: os.fsencode(value) for key, value in [('username', account.pw_name), ('homedir', account.pw_dir), ('shell', account.pw_shell)]}

@@ -824,7 +824,7 @@
           continue;
         }
         if (name === 'import' && isStatement && importsAllowed) {
-          let at = skipBlank(i + 7);
+          const at = skipBlank(i + 7);
           let target = null;
           if (source[at] === '"' || source[at] === "'") target = readString(at);
           else if (isUrlToken(at)) target = readUrl(at);
@@ -1006,11 +1006,14 @@
       '  };',
       '}',
       'function __makeImp(deps, env) {',
-      '  return function(s) {',
+      '  function imp(s) {',
       '    var d = deps[s];',
       '    if (!d) return env.r(s);',
       `    return "i" in d ? __load(d.i) : ${external.replace('__EXT__', '__ext')};`,
-      '  };',
+      '  }',
+      '  imp.toDefault = __importDefault;',
+      '  imp.toStar = __importStar;',
+      '  return imp;',
       '}',
       'function __makeDyn(deps, env) {',
       '  return function(s) {',
@@ -1065,7 +1068,7 @@
   }
 
   function runtimeExportNames(hasAsync) {
-    const names = ['__e', '__ext', '__extReq', '__importDefault', '__importStar', '__load', '__reg'];
+    const names = ['__e', '__ext', '__extReq', '__load', '__reg'];
     if (hasAsync) names.push('__loadAsync');
     return names.join(', ');
   }

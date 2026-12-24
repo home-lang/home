@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='home-fs-mutations-') as directory:
     (root/'unlink-target').write_bytes(b'KEEP')
     os.symlink(root/'unlink-target',root/'unlink-link')
     (root/'exclusive-old').write_bytes(b'UNCHANGED')
-    args=[binary]+([] if '--node' in sys.argv[3:] else ['run'])+[script,'--root',str(root)]
+    args=[binary]+([] if '--node' in sys.argv[3:] else ['run-profile'])+[script,'--root',str(root)]
     home='--home-profile' in sys.argv[3:]
     if home:args.append('--home-profile')
     # A controlled native umask makes directory permission expectations portable.
@@ -53,7 +53,7 @@ for operation in ['writeFile', 'mkdir', 'unlink', 'copyFile']:
         with tempfile.TemporaryDirectory(prefix='home-fs-child-') as directory:
             root = Path(directory)
             (root/'child-source').write_bytes(b'ACTUAL\0BYTES')
-            args = [binary] + ([] if '--node' in sys.argv[3:] else ['run']) + [child, operation, mode, str(root)]
+            args = [binary] + ([] if '--node' in sys.argv[3:] else ['run-profile']) + [child, operation, mode, str(root)]
             process = subprocess.run(args, capture_output=True, timeout=15)
             if mode in ['handled', 'error']:
                 assert process.returncode == 91 and process.stderr == b'', (operation, mode, process)

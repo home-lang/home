@@ -7,7 +7,7 @@ import sys
 binary, script = [str(Path(p).resolve()) for p in sys.argv[1:3]]
 root=Path(script).parent
 oracle=root/'console_assert_oracle.json'
-base=[binary]+([] if '--node' in sys.argv[3:] else ['run'])+[script]
+base=[binary]+([] if '--node' in sys.argv[3:] else ['run-profile'])+[script]
 if '--generate' in sys.argv[3:]:
     listing=subprocess.run(base+['--list'],capture_output=True,check=True,timeout=15)
     assert listing.stderr==b''

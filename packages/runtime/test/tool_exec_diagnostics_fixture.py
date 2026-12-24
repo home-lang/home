@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 binary,script=[str(Path(p).resolve()) for p in sys.argv[1:3]]
-base=[binary]+([] if '--node' in sys.argv[3:] else ['run'])+[script]
+base=[binary]+([] if '--node' in sys.argv[3:] else ['run-profile'])+[script]
 oracle=Path(script).with_name('exec_diagnostics_oracle.json')
 if '--generate' in sys.argv[3:]:
     child=subprocess.run(base+['--list'],capture_output=True,check=True,timeout=15)

@@ -8,7 +8,7 @@ import tempfile
 
 binary, scripts = [str(Path(p).resolve()) for p in sys.argv[1:3]]
 reference = '--reference' in sys.argv[3:]
-prefix = [binary] + ([] if reference else ['run'])
+prefix = [binary] + ([] if reference else ['run-profile'])
 with tempfile.TemporaryDirectory(prefix='home-fs-callback-') as temporary:
     root = Path(temporary) / 'fixture'
     root.mkdir()

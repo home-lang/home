@@ -13,7 +13,7 @@ cases += [('v8_node_wire.mjs', 'V8 NODE WIRE', 23)]
 if target:
     cases += [('v8_profile.mjs', 'HOME V8 PROFILE', 9)]
 for name, label, groups in cases:
-    result = subprocess.run([binary, 'run', str(root / name)], capture_output=True, timeout=90)
+    result = subprocess.run([binary, 'run-profile', str(root / name)], capture_output=True, timeout=90)
     print(result.stdout.decode(), end='')
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stderr == b'', result.stderr

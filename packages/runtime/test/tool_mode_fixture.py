@@ -18,7 +18,7 @@ def main():
             (root / "link").symlink_to("existing.txt")
             previous = os.umask(mask)
             try:
-                result = subprocess.run([sys.argv[1], "run", sys.argv[2], directory], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                result = subprocess.run([sys.argv[1], "run-profile", sys.argv[2], directory], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             finally:
                 os.umask(previous)
             if result.returncode:
