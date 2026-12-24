@@ -2253,11 +2253,26 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       throw e;
     }
     const authTagLength = options && options.authTagLength !== undefined ? Number(options.authTagLength) : 16;
+    const keyU8 = new Uint8Array(keyBuf.buffer, keyBuf.byteOffset, keyBuf.byteLength);
+    const ivU8 = new Uint8Array(ivBuf.buffer, ivBuf.byteOffset, ivBuf.byteLength);
     const chunks = [];
+    let pending = Buffer.alloc(0);
+    let cbcIv = spec.kind === 'cbc' ? new Uint8Array(ivU8) : null;
+    const ctrIv = spec.kind === 'ctr' ? new Uint8Array(ivU8) : null;
+    let ctrOffset = 0;
     let aadBuf = new Uint8Array(0);
     let authTag = null;
     let autoPadding = true;
     let finalized = false;
+
+    function advanceCtr128(ctr, blocks) {
+      let carry = blocks;
+      for (let i = 15; i >= 0 && carry > 0; i--) {
+        const sum = ctr[i] + (carry & 0xff);
+        ctr[i] = sum & 0xff;
+        carry = Math.floor(carry / 256) + (sum >> 8);
+      }
+    }
 
     const TransformCtor = builtins && builtins.stream && typeof builtins.stream.Transform === 'function'
       ? builtins.stream.Transform
@@ -2312,17 +2327,60 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         const buf = typeof data === 'string'
           ? Buffer.from(data, inputEncoding || 'utf8')
           : (data instanceof ArrayBuffer ? Buffer.from(data) : Buffer.from(toBytes(data)));
+        if (spec.kind === 'cbc') {
+          if (typeof nativeCipher !== 'function') throw new Error('Native AES-CBC unavailable');
+          if (buf.byteLength > 0) {
+            pending = pending.byteLength === 0 ? buf : Buffer.concat([pending, buf]);
+          }
+          const emitLen = !isDecipher
+            ? (pending.byteLength - (pending.byteLength % 16))
+            : (!autoPadding
+                ? (pending.byteLength - (pending.byteLength % 16))
+                : (pending.byteLength > 16 ? Math.floor((pending.byteLength - 1) / 16) * 16 : 0));
+          if (emitLen === 0) {
+            return outputEncoding ? '' : Buffer.alloc(0);
+          }
+          const blockSlice = pending.subarray(0, emitLen);
+          pending = pending.subarray(emitLen);
+          const blockU8 = new Uint8Array(blockSlice.buffer, blockSlice.byteOffset, blockSlice.byteLength);
+          const nextIv = isDecipher ? new Uint8Array(blockU8.subarray(blockU8.byteLength - 16)) : null;
+          const res = nativeCipher(1, !isDecipher, keyU8, cbcIv, aadBuf, blockU8);
+          if (!(res instanceof Uint8Array)) throw new Error(isDecipher ? 'bad decrypt' : `${alg} encryption failed`);
+          cbcIv = isDecipher ? nextIv : new Uint8Array(res.subarray(res.byteLength - 16));
+          const outBuf = Buffer.from(res);
+          return outputEncoding ? outBuf.toString(outputEncoding) : outBuf;
+        }
+        if (spec.kind === 'ctr') {
+          if (typeof nativeCipher !== 'function') throw new Error('Native AES-CTR unavailable');
+          if (buf.byteLength === 0) {
+            return outputEncoding ? '' : Buffer.alloc(0);
+          }
+          let inU8;
+          if (ctrOffset > 0) {
+            inU8 = new Uint8Array(ctrOffset + buf.byteLength);
+            inU8.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), ctrOffset);
+          } else {
+            inU8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+          }
+          const res = nativeCipher(2, !isDecipher, keyU8, ctrIv, aadBuf, inU8);
+          if (!(res instanceof Uint8Array)) throw new Error(`${alg} failed`);
+          const outSlice = ctrOffset > 0 ? res.subarray(ctrOffset) : res;
+          const total = ctrOffset + buf.byteLength;
+          const blocksAdvanced = Math.floor(total / 16);
+          if (blocksAdvanced > 0) advanceCtr128(ctrIv, blocksAdvanced);
+          ctrOffset = total % 16;
+          const outBuf = Buffer.from(outSlice);
+          return outputEncoding ? outBuf.toString(outputEncoding) : outBuf;
+        }
         if (buf.byteLength > 0) chunks.push(buf);
         return outputEncoding ? '' : Buffer.alloc(0);
       },
       final(outputEncoding) {
         if (finalized) throw new Error('Cipher/Decipher already finalized');
         finalized = true;
-        const input = chunks.length === 0 ? Buffer.alloc(0) : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks));
-        const keyU8 = new Uint8Array(keyBuf.buffer, keyBuf.byteOffset, keyBuf.byteLength);
-        const ivU8 = new Uint8Array(ivBuf.buffer, ivBuf.byteOffset, ivBuf.byteLength);
         let outBuf;
         if (spec.kind === 'gcm' || spec.kind === 'chacha') {
+          const input = chunks.length === 0 ? Buffer.alloc(0) : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks));
           if (!isDecipher) {
             const res = spec.kind === 'gcm'
               ? (typeof nativeAesGcm === 'function' ? nativeAesGcm(true, keyU8, ivU8, aadBuf, new Uint8Array(input.buffer, input.byteOffset, input.byteLength)) : null)
@@ -2347,41 +2405,48 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         } else if (spec.kind === 'cbc') {
           if (typeof nativeCipher !== 'function') throw new Error('Native AES-CBC unavailable');
           if (!isDecipher) {
-            let dataU8;
             if (autoPadding) {
-              const pad = 16 - (input.byteLength % 16);
-              dataU8 = new Uint8Array(input.byteLength + pad);
-              dataU8.set(input, 0);
-              dataU8.fill(pad, input.byteLength);
+              const pad = 16 - (pending.byteLength % 16);
+              const dataU8 = new Uint8Array(pending.byteLength + pad);
+              dataU8.set(pending, 0);
+              dataU8.fill(pad, pending.byteLength);
+              const res = nativeCipher(1, true, keyU8, cbcIv, aadBuf, dataU8);
+              if (!(res instanceof Uint8Array)) throw new Error(`${alg} encryption failed`);
+              outBuf = Buffer.from(res);
             } else {
-              if ((input.byteLength % 16) !== 0) throw new Error('wrong final block length');
-              dataU8 = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+              if ((pending.byteLength % 16) !== 0) throw new Error('wrong final block length');
+              if (pending.byteLength === 0) {
+                outBuf = Buffer.alloc(0);
+              } else {
+                const res = nativeCipher(1, true, keyU8, cbcIv, aadBuf, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength));
+                if (!(res instanceof Uint8Array)) throw new Error(`${alg} encryption failed`);
+                outBuf = Buffer.from(res);
+              }
             }
-            const res = nativeCipher(1, true, keyU8, ivU8, aadBuf, dataU8);
-            if (!(res instanceof Uint8Array)) throw new Error(`${alg} encryption failed`);
-            outBuf = Buffer.from(res);
           } else {
-            if ((input.byteLength % 16) !== 0 || (autoPadding && input.byteLength === 0)) {
+            if ((pending.byteLength % 16) !== 0 || (autoPadding && pending.byteLength === 0)) {
               throw new Error('wrong final block length');
             }
-            const res = nativeCipher(1, false, keyU8, ivU8, aadBuf, new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
-            if (!(res instanceof Uint8Array)) throw new Error('bad decrypt');
-            if (autoPadding) {
-              const pad = res[res.byteLength - 1];
-              if (pad < 1 || pad > 16 || pad > res.byteLength) throw new Error('bad decrypt');
-              for (let i = res.byteLength - pad; i < res.byteLength; i++) {
-                if (res[i] !== pad) throw new Error('bad decrypt');
-              }
-              outBuf = Buffer.from(res.subarray(0, res.byteLength - pad));
+            if (pending.byteLength === 0) {
+              outBuf = Buffer.alloc(0);
             } else {
-              outBuf = Buffer.from(res);
+              const res = nativeCipher(1, false, keyU8, cbcIv, aadBuf, new Uint8Array(pending.buffer, pending.byteOffset, pending.byteLength));
+              if (!(res instanceof Uint8Array)) throw new Error('bad decrypt');
+              if (autoPadding) {
+                const pad = res[res.byteLength - 1];
+                if (pad < 1 || pad > 16 || pad > res.byteLength) throw new Error('bad decrypt');
+                for (let i = res.byteLength - pad; i < res.byteLength; i++) {
+                  if (res[i] !== pad) throw new Error('bad decrypt');
+                }
+                outBuf = Buffer.from(res.subarray(0, res.byteLength - pad));
+              } else {
+                outBuf = Buffer.from(res);
+              }
             }
           }
+          pending = Buffer.alloc(0);
         } else {
-          if (typeof nativeCipher !== 'function') throw new Error('Native AES-CTR unavailable');
-          const res = nativeCipher(2, !isDecipher, keyU8, ivU8, aadBuf, new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
-          if (!(res instanceof Uint8Array)) throw new Error(`${alg} failed`);
-          outBuf = Buffer.from(res);
+          outBuf = Buffer.alloc(0);
         }
         return outputEncoding ? outBuf.toString(outputEncoding) : outBuf;
       },

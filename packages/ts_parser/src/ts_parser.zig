@@ -16721,6 +16721,62 @@ pub const Parser = struct {
         return null;
     }
 
+    const SpeculativeArrowCheckpoint = struct {
+        cursor: u32,
+        pending_type_angle: u8,
+        pending_type_angle_kind: TokenKind,
+        pending_type_angle_pos: u32,
+        pending_type_angle_line: u32,
+        pending_type_angle_flags: TokenFlags,
+        pending_type_eq: bool,
+        pending_type_eq_pos: u32,
+        pending_type_eq_line: u32,
+        pending_type_eq_flags: TokenFlags,
+        diag_len: usize,
+        ts2463_len: usize,
+        ts2842_len: usize,
+        brand_len: usize,
+        var_let_len: usize,
+
+        fn capture(p: *const Parser) @This() {
+            return .{
+                .cursor = p.cursor,
+                .pending_type_angle = p.pending_type_angle,
+                .pending_type_angle_kind = p.pending_type_angle_kind,
+                .pending_type_angle_pos = p.pending_type_angle_pos,
+                .pending_type_angle_line = p.pending_type_angle_line,
+                .pending_type_angle_flags = p.pending_type_angle_flags,
+                .pending_type_eq = p.pending_type_eq,
+                .pending_type_eq_pos = p.pending_type_eq_pos,
+                .pending_type_eq_line = p.pending_type_eq_line,
+                .pending_type_eq_flags = p.pending_type_eq_flags,
+                .diag_len = p.diagnostics.items.len,
+                .ts2463_len = p.pending_ts2463_indices.items.len,
+                .ts2842_len = p.pending_ts2842_indices.items.len,
+                .brand_len = p.pending_outside_private_brand_diag_indices.items.len,
+                .var_let_len = p.pending_var_let_strict_positions.items.len,
+            };
+        }
+
+        fn restore(cp: @This(), p: *Parser) void {
+            p.cursor = cp.cursor;
+            p.pending_type_angle = cp.pending_type_angle;
+            p.pending_type_angle_kind = cp.pending_type_angle_kind;
+            p.pending_type_angle_pos = cp.pending_type_angle_pos;
+            p.pending_type_angle_line = cp.pending_type_angle_line;
+            p.pending_type_angle_flags = cp.pending_type_angle_flags;
+            p.pending_type_eq = cp.pending_type_eq;
+            p.pending_type_eq_pos = cp.pending_type_eq_pos;
+            p.pending_type_eq_line = cp.pending_type_eq_line;
+            p.pending_type_eq_flags = cp.pending_type_eq_flags;
+            p.diagnostics.items.len = cp.diag_len;
+            p.pending_ts2463_indices.items.len = cp.ts2463_len;
+            p.pending_ts2842_indices.items.len = cp.ts2842_len;
+            p.pending_outside_private_brand_diag_indices.items.len = cp.brand_len;
+            p.pending_var_let_strict_positions.items.len = cp.var_let_len;
+        }
+    };
+
     /// Speculatively parse `(…)` as arrow params. If it doesn't look
     /// like an arrow (no `=>` after the close-paren / typed return),
     /// rewinds and returns null.
@@ -16730,8 +16786,7 @@ pub const Parser = struct {
         is_async: bool,
         type_params: []const NodeId,
     ) ParseError!?NodeId {
-        const before_paren = self.cursor;
-        const diag_checkpoint_at_paren = self.diagnostics.items.len;
+        const paren_checkpoint = SpeculativeArrowCheckpoint.capture(self);
         // Find the matching `)`.
         const after_paren_idx = self.findMatchingParenEnd(self.cursor) orelse return null;
         // After `)`, we expect either `=>` (untyped return), `:` then
@@ -16739,6 +16794,7 @@ pub const Parser = struct {
         // `(...a: T[]) {}` where the arrow is missing.
         if (after_paren_idx >= self.tokens.len) return null;
         const after_kind = self.tokens[after_paren_idx].kind;
+        const speculative_conditional_colon = self.disallow_arrow_return_type and after_kind == .colon;
         // A compound assignment cannot be the first formal parameter. In a
         // ternary arm, a comparison after the colon may resemble an unclosed
         // type argument and make recovery scan ahead to a later loop body.
@@ -16816,17 +16872,35 @@ pub const Parser = struct {
         if (is_async) self.async_function_depth += 1;
         const params = self.parseParameterList() catch |err| {
             if (is_async) self.async_function_depth -= 1;
+            if (speculative_conditional_colon and err != error.OutOfMemory) {
+                paren_checkpoint.restore(self);
+                return null;
+            }
             return err;
         };
         if (is_async) self.async_function_depth -= 1;
         defer self.gpa.free(params);
+        if (speculative_conditional_colon and (self.diagnostics.items.len > paren_checkpoint.diag_len or self.peek().kind != .colon)) {
+            paren_checkpoint.restore(self);
+            return null;
+        }
 
         // Optional return-type annotation. Use the predicate-aware
         // parser so `(x): x is T => ...` works.
         var return_type: NodeId = hir_mod.none_node_id;
         const has_return_colon = self.peek().kind == .colon;
         if (self.match(.colon)) {
-            return_type = try self.parseReturnTypeAnnotation(params);
+            return_type = self.parseReturnTypeAnnotation(params) catch |err| {
+                if (speculative_conditional_colon and err != error.OutOfMemory) {
+                    paren_checkpoint.restore(self);
+                    return null;
+                }
+                return err;
+            };
+            if (speculative_conditional_colon and (self.diagnostics.items.len > paren_checkpoint.diag_len or self.peek().kind != .arrow)) {
+                paren_checkpoint.restore(self);
+                return null;
+            }
         }
         if (self.peek().kind == .arrow and self.peek().flags.preceded_by_newline) {
             const arrow_tok = self.peek();
@@ -16860,7 +16934,15 @@ pub const Parser = struct {
             if (is_async) self.async_function_depth -= 1;
         }
         const body_start = if (body == hir_mod.none_node_id) self.peek().span.start else self.hir.spanOf(body).start;
-        if (body == hir_mod.none_node_id) body = try self.parseArrowBody();
+        if (body == hir_mod.none_node_id) {
+            body = self.parseArrowBody() catch |err| {
+                if (speculative_conditional_colon and err != error.OutOfMemory) {
+                    paren_checkpoint.restore(self);
+                    return null;
+                }
+                return err;
+            };
+        }
         if (recover_numeric_param) try self.reportNumericArrowRecoveryBodyDiagnostics(body);
         // TS parity (parserArrowFunctionExpression8/9/10/11/12): when
         // we're inside the `true` branch of a conditional expression
@@ -16870,8 +16952,7 @@ pub const Parser = struct {
         // surrounding parse treat `(...)` as a parenthesized
         // expression so the ternary's own `:` is matched.
         if (self.disallow_arrow_return_type and has_return_colon and self.peek().kind != .colon) {
-            self.cursor = before_paren;
-            self.diagnostics.items.len = diag_checkpoint_at_paren;
+            paren_checkpoint.restore(self);
             return null;
         }
         const sp: Span = .{ .start = start_tok.span.start, .end = self.hir.spanOf(body).end };
@@ -25355,6 +25436,25 @@ test "parser: ternary then-branch doesn't gobble outer ':' into typed arrow" {
     // No parser diagnostics should be emitted: TS only flags the
     // unresolved `x` at the checker layer.
     try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+}
+
+test "parser: ternary parenthesized expr followed by ': () => ...' rewinds cleanly" {
+    const cases = [_][]const u8{
+        "const f = cond ? (1) : () => 2;",
+        "const f = cond ? (a) : () => 2;",
+        "const f = cond ? (a, b) : (x) => x + 1;",
+        "const f = cond ? ((a = new Set(x)), (id) => a.has(id)) : () => x;",
+        "const f = cond ? (a) : (b) => b ? 1 : 2;",
+        "const f = cond ? (y): () => number => () => y : z;",
+    };
+    for (cases) |src| {
+        var s = try newTestSetup(src);
+        defer destroyTestSetup(s);
+        const root = try s.parser.parseSourceFile();
+        const stmts = hir_mod.blockStmts(&s.hir, root);
+        try T.expectEqual(@as(usize, 1), stmts.len);
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
 }
 
 test "parser: switch case parenthesized conditional is not missing-arrow recovery" {
