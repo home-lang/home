@@ -403,6 +403,11 @@ pub const Parser = struct {
     disallow_arrow_return_type: bool,
     enum_recovered_missing_close_at_eof: bool,
     top_level_external_module_indicator: bool,
+    /// Parse with the module goal even when no import or export is present.
+    /// The checker leaves this off, because TypeScript reads `await (x)` in a
+    /// script as a call. Runtimes evaluate entry files as modules, where
+    /// `await` is always the operator.
+    module_goal: bool,
     top_level_module_syntax_indicator: bool,
     top_level_export_indicator: bool,
     in_top_level_module_binding_decl: bool,
@@ -591,6 +596,7 @@ pub const Parser = struct {
             .disallow_arrow_return_type = false,
             .enum_recovered_missing_close_at_eof = false,
             .top_level_external_module_indicator = false,
+            .module_goal = false,
             .top_level_module_syntax_indicator = false,
             .top_level_export_indicator = false,
             .in_top_level_module_binding_decl = false,
@@ -10802,7 +10808,7 @@ pub const Parser = struct {
 
     fn awaitIsExpressionKeyword(self: *const Parser) bool {
         if (self.async_function_depth > 0) return true;
-        return self.top_level_external_module_indicator and
+        return (self.top_level_external_module_indicator or self.module_goal) and
             !self.is_declaration_file and
             self.ambient_depth == 0 and
             self.function_depth == 0 and

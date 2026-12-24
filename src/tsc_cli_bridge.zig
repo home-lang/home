@@ -147,6 +147,7 @@ export fn home_tsc_transpile_cjs(
     const tsx = is_tsx != 0;
     var compilation = ts_driver.prepareSource(c_alloc, src_ptr[0..src_len], .{
         .continue_on_error = false,
+        .module_goal = true,
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .emit = .{ .module_kind = .commonjs },
@@ -246,6 +247,11 @@ fn hasHoistedExportOrReExport(hir: *const hir_mod.Hir, interner: anytype, root: 
     return false;
 }
 
+/// `.cjs` and `.cts` name CommonJS explicitly; `await` is an ordinary name there.
+fn isCommonJsPath(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".cjs") or std.mem.endsWith(u8, path, ".cts");
+}
+
 export fn home_tsc_transpile_module(
     src_ptr: [*]const u8,
     src_len: usize,
@@ -260,6 +266,7 @@ export fn home_tsc_transpile_module(
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .module_goal = !isCommonJsPath(path),
         .is_tsx = is_tsx,
         .jsx_option_present = is_tsx,
         .importer_path = path,
@@ -420,6 +427,7 @@ export fn home_tsc_transpile_esm_source_ex(
     const options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .module_goal = true,
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .bind_only = true,
@@ -567,6 +575,7 @@ export fn home_tsc_transpile_bundle_module(
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .module_goal = !isCommonJsPath(path),
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .importer_path = path,
