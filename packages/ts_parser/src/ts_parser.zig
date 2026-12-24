@@ -20154,6 +20154,32 @@ pub const Parser = struct {
         }
     }
 
+    fn isIncompleteMemberTerminator(tok: Token) bool {
+        return switch (tok.kind) {
+            .eof, .semicolon, .close_paren, .close_bracket => true,
+            .kw_export,
+            .kw_import,
+            .kw_const,
+            .kw_let,
+            .kw_var,
+            .kw_function,
+            .kw_class,
+            .kw_interface,
+            .kw_type,
+            .kw_enum,
+            .kw_declare,
+            .kw_return,
+            .kw_if,
+            .kw_for,
+            .kw_while,
+            .kw_try,
+            .kw_switch,
+            .kw_throw,
+            => tok.flags.preceded_by_newline,
+            else => false,
+        };
+    }
+
     /// Parse member accesses and tagged templates off a primary expression,
     /// but stop at `(`. Used as the callee of
     /// a `new` expression so the parenthesized argument list belongs
@@ -20165,7 +20191,7 @@ pub const Parser = struct {
             switch (t.kind) {
                 .dot => {
                     if (self.hir.kindOf(node) == .assignment and self.parenthesizedNodeStart(node) == null) break;
-                    _ = self.advance();
+                    const dot_tok = self.advance();
                     if (self.hir.kindOf(node) == .literal_number and
                         self.peek().kind == .dot and
                         (self.peekAt(1).kind == .identifier or self.peekAt(1).kind.isContextualKeyword()))
@@ -20175,6 +20201,14 @@ pub const Parser = struct {
                     if (self.peek().kind == .invalid) {
                         const bad = self.advance();
                         try self.reportCodeAt(bad.span.start, bad.line, 1127, "Invalid character.");
+                        break;
+                    }
+                    if (isIncompleteMemberTerminator(self.peek())) {
+                        const next_tok = self.peek();
+                        try self.reportCodeAt(next_tok.span.start, next_tok.line, 1003, "Identifier expected.");
+                        const empty_id = self.interner.intern("") catch return error.OutOfMemory;
+                        const sp: Span = .{ .start = self.hir.spanOf(node).start, .end = dot_tok.span.end };
+                        node = try self.builder.addMemberAccess(sp, node, empty_id, false);
                         break;
                     }
                     const name_tok = try self.expectIdentifierLike();
@@ -20217,7 +20251,7 @@ pub const Parser = struct {
             switch (t.kind) {
                 .dot => {
                     if (self.hir.kindOf(node) == .assignment and self.parenthesizedNodeStart(node) == null) break;
-                    _ = self.advance();
+                    const dot_tok = self.advance();
                     if (self.hir.kindOf(node) == .literal_number and
                         self.peek().kind == .dot and
                         (self.peekAt(1).kind == .identifier or self.peekAt(1).kind.isContextualKeyword()))
@@ -20229,6 +20263,14 @@ pub const Parser = struct {
                         try self.reportCodeAt(bad.span.start, bad.line, 1127, "Invalid character.");
                         break;
                     }
+                    if (isIncompleteMemberTerminator(self.peek())) {
+                        const next_tok = self.peek();
+                        try self.reportCodeAt(next_tok.span.start, next_tok.line, 1003, "Identifier expected.");
+                        const empty_id = self.interner.intern("") catch return error.OutOfMemory;
+                        const sp: Span = .{ .start = self.hir.spanOf(node).start, .end = dot_tok.span.end };
+                        node = try self.builder.addMemberAccess(sp, node, empty_id, false);
+                        break;
+                    }
                     const name_tok = try self.expectIdentifierLike();
                     if (name_tok.kind == .private_identifier and self.nodeIsOptionalChain(node)) {
                         try self.reportCodeAt(name_tok.span.start, name_tok.line, 18030, "An optional chain cannot contain private identifiers.");
@@ -20238,7 +20280,7 @@ pub const Parser = struct {
                     node = try self.builder.addMemberAccess(sp, node, name_id, false);
                 },
                 .question_dot => {
-                    _ = self.advance();
+                    const qdot_tok = self.advance();
                     if (self.peek().kind == .open_paren) {
                         // `a?.()` — optional call.
                         const args = try self.parseArgumentList();
@@ -20277,6 +20319,13 @@ pub const Parser = struct {
                     } else if (self.peek().kind == .no_substitution_template or self.peek().kind == .template_head) {
                         try self.reportCodeAt(self.peek().span.start, self.peek().line, 1358, "Tagged template expressions are not permitted in an optional chain.");
                         node = try self.parseTaggedTemplateWithTypeArgs(node, &.{});
+                    } else if (isIncompleteMemberTerminator(self.peek())) {
+                        const next_tok = self.peek();
+                        try self.reportCodeAt(next_tok.span.start, next_tok.line, 1003, "Identifier expected.");
+                        const empty_id = self.interner.intern("") catch return error.OutOfMemory;
+                        const sp: Span = .{ .start = self.hir.spanOf(node).start, .end = qdot_tok.span.end };
+                        node = try self.builder.addMemberAccess(sp, node, empty_id, true);
+                        break;
                     } else {
                         const name_tok = try self.expectIdentifierLike();
                         if (name_tok.kind == .private_identifier) {
@@ -38577,5 +38626,29 @@ test "parser: new callee retains postfix non-null assertions before member and c
         const new_call = hir_mod.callOf(&s.hir, stmts[0]);
         try T.expectEqual(hir_mod.NodeKind.element_access, s.hir.kindOf(new_call.callee));
         try T.expectEqual(hir_mod.NodeKind.non_null_expr, s.hir.kindOf(hir_mod.elementOf(&s.hir, new_call.callee).object));
+    }
+}
+
+test "parser: incomplete member access before newline statement keyword preserves next statement" {
+    {
+        var s = try newTestSetup("const user = x;\nuser?.\nexport {};\n");
+        defer destroyTestSetup(s);
+        const root = try s.parser.parseSourceFile();
+        const stmts = hir_mod.blockStmts(&s.hir, root);
+        try T.expectEqual(@as(usize, 3), stmts.len);
+        try T.expectEqual(hir_mod.NodeKind.member_access, s.hir.kindOf(stmts[1]));
+        const mem = hir_mod.memberOf(&s.hir, stmts[1]);
+        try T.expect(mem.optional);
+        try T.expectEqualStrings("", s.interner.get(mem.name));
+        try T.expectEqual(hir_mod.NodeKind.identifier, s.hir.kindOf(mem.object));
+        try T.expectEqualStrings("user", s.interner.get(hir_mod.identifierOf(&s.hir, mem.object).name));
+        try T.expectEqual(hir_mod.NodeKind.export_decl, s.hir.kindOf(stmts[2]));
+    }
+    {
+        // Same-line keyword property access must remain valid.
+        var s = try newTestSetup("const y = obj.export;");
+        defer destroyTestSetup(s);
+        _ = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
     }
 }
