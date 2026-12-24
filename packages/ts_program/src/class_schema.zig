@@ -2018,6 +2018,8 @@ pub const Builder = struct {
                 for (hir.typeRefArgs(&c.hir, node), args) |arg, *out| out.* = try self.lower(context, arg);
                 switch (if (ref.import_module != null or ref.qualifier_len != 0) try self.resolveQualified(context.source, node, ref) else try self.resolve(context.source, node, ref.name)) {
                     .declaration => |key| {
+                        if (ref.import_module == null and ref.qualifier_len == 0 and args.len == 1 and self.isGlobalArrayInterface(key, name))
+                            return self.expression(if (std.mem.eql(u8, name, "Array")) .{ .array = args[0] } else .{ .readonly_array = args[0] });
                         const target = try self.declaration(key);
                         const whole_graph_supported = ref.qualifier_len == 0 or try self.qualifiedDeclarationGraphSupported(target);
                         const projection_only = ref.qualifier_len != 0 and
@@ -2239,6 +2241,15 @@ pub const Builder = struct {
                 }
                 try collectInferNodes(c, function.return_type, result, arena);
             },
+            .object_type => for (hir.objectTypeMembers(&c.hir, node)) |member| switch (c.hir.kindOf(member)) {
+                .interface_member => try collectInferNodes(c, hir.interfaceMemberOf(&c.hir, member).type_node, result, arena),
+                .index_signature => {
+                    const index = hir.indexSignatureOf(&c.hir, member);
+                    try collectInferNodes(c, index.key_type, result, arena);
+                    try collectInferNodes(c, index.value_type, result, arena);
+                },
+                else => {},
+            },
             else => {},
         }
     }
@@ -2316,6 +2327,20 @@ pub const Builder = struct {
         }
         const imported = importForSymbol(c, bound) orelse return .unsupported;
         return self.resolveImported(source, c.interner.get(hir.importOf(&c.hir, imported.node).module), imported.name);
+    }
+
+    /// Whether `key` is the global `Array` or `ReadonlyArray` interface, which
+    /// is the type `T[]` or `readonly T[]` denotes. Transferring it as a
+    /// reference would copy the whole library interface, and one member that
+    /// cannot cross the Program boundary would drop every declaration naming
+    /// it. A module's own `Array` is not in the global group and stays itself.
+    fn isGlobalArrayInterface(self: *const Builder, key: Key, name: []const u8) bool {
+        if (!std.mem.eql(u8, name, "Array") and !std.mem.eql(u8, name, "ReadonlyArray")) return false;
+        const group = self.global_types.get(name) orelse return false;
+        const hir_ref = &self.sources[key.source].compilation.hir;
+        if (hir_ref.kindOf(key.node) != .interface_decl or hir.interfaceOf(hir_ref, key.node).type_params_len != 1) return false;
+        for (group.items) |member| if (member.source == key.source and member.node == key.node) return true;
+        return false;
     }
 
     fn mergedGlobalNamespaceType(self: *Builder, source: usize, node: hir.NodeId, name: hir.StringId) !?Resolution {

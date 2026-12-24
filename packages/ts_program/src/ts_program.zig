@@ -29213,3 +29213,95 @@ test "Program interop #786: .ts importing .home and .d.hm type-checks calls and 
     try T.expectEqual(@as(usize, 2), ts2345_count);
     try T.expectEqual(@as(usize, 2), hm1001_count);
 }
+
+test "Program: imported generic declarations keep arrays, modifiers, infer and callback context" {
+    // The library interface carries a member that cannot cross the Program
+    // boundary, as the real one does. Naming it must not drop the declaration.
+    const globals = "interface ReadonlyArray<T> { readonly length: number; readonly [n: number]: T; tag: `a${string}`; }";
+    const Expected = struct { code: u32, count: usize };
+    const Case = struct { name: []const u8, dep: []const u8, main: []const u8, expected: []const Expected };
+    const cases = [_]Case{
+        .{
+            .name = "array constraint",
+            .dep = "export declare function q<K extends ReadonlyArray<unknown>>(k: K): K;",
+            .main = "import { q } from './dep';\nconst n: boolean = q(['a']);",
+            .expected = &.{.{ .code = 2322, .count = 1 }},
+        },
+        .{
+            .name = "a module's own ReadonlyArray",
+            .dep = "interface ReadonlyArray<T> { own: T }\nexport declare function q<K extends ReadonlyArray<string>>(k: K): K;",
+            .main = "import { q } from './dep';\nconst own: string = q({ own: 'a' }).own;\nconst n: boolean = q({ own: 'a' }).own;",
+            .expected = &.{.{ .code = 2322, .count = 1 }},
+        },
+        .{
+            .name = "mapped modifiers",
+            .dep =
+            \\interface Base<F> { fn?: F; readonly init?: F; req: F }
+            \\interface Options<F> extends Base<F> { sel?: F }
+            \\export type Mapped<F> = { [X in keyof Options<F>]: Options<F>[X] };
+            \\interface Flat<F> { fn?: F; init?: F; req: F }
+            \\type MappedFlat<F> = { [X in keyof Flat<F>]: Flat<F>[X] };
+            \\export declare function q<F>(o: MappedFlat<F>): F;
+            \\export declare function r<F>(o: Mapped<F>): F;
+            ,
+            .main = "import { Mapped, q, r } from './dep';\nconst a: string = q({ req: 'a' });\nconst b: string = r({ req: 'a' });\nconst good: Mapped<string> = { req: 'a' };\ngood.init = 'x';\nconst bad: Mapped<string> = {};",
+            .expected = &.{ .{ .code = 2540, .count = 1 }, .{ .code = 2741, .count = 1 } },
+        },
+        .{
+            .name = "infer inside an object type",
+            .dep = "export type Error1<T> = T extends { e: infer X } ? X : boolean;",
+            .main = "import { Error1 } from './dep';\ndeclare const hit: Error1<{ e: string }>;\nconst good: string = hit;\nconst bad: number = hit;\ndeclare const miss: Error1<{ f: string }>;\nconst other: boolean = miss;",
+            .expected = &.{.{ .code = 2322, .count = 1 }},
+        },
+        .{
+            .name = "callback context through an inherited option",
+            .dep =
+            \\interface Base<F, K> { fn?: () => F; key?: K }
+            \\interface Options<F, D, Q, K> extends Base<F, K> { select?: (data: Q) => D }
+            \\export declare function q<F, D, K extends ReadonlyArray<unknown>>(o: Options<F, D, F, K>): [F, D, K];
+            ,
+            .main = "import { q } from './dep';\ndeclare const get: () => string[];\nconst n: number = q({ key: ['a'], fn: get, select: (data) => data });",
+            .expected = &.{.{ .code = 2322, .count = 1 }},
+        },
+    };
+    for (cases) |case| {
+        var vfs = ts_resolver.VirtualFs.init(T.allocator);
+        defer vfs.deinit();
+        try vfs.addFile("/globals.d.ts", globals);
+        try vfs.addFile("/dep.ts", case.dep);
+        try vfs.addFile("/main.ts", case.main);
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        var exports = SourceExportResolver{
+            .resolver = &resolver,
+            .program = &program,
+            .arena = std.heap.ArenaAllocator.init(T.allocator),
+        };
+        defer exports.arena.deinit();
+        _ = try program.add("/globals.d.ts", globals);
+        _ = try program.add("/dep.ts", case.dep);
+        const main_id = try program.add("/main.ts", case.main);
+        try program.compileAll(.{
+            .no_emit = true,
+            .strict = true,
+            .external_resolver = .{ .ptr = &exports, .vtable = &SourceExportResolver.vtable },
+        });
+        const diagnostics = program.fileById(main_id).compilation.?.diagnostics.items;
+        errdefer {
+            std.debug.print("case: {s}\n", .{case.name});
+            for (diagnostics) |d| std.debug.print("  TS{d}: {s}\n", .{ d.code, d.message });
+        }
+        var total: usize = 0;
+        for (case.expected) |expected| {
+            var count: usize = 0;
+            for (diagnostics) |d| {
+                if (d.code == expected.code) count += 1;
+            }
+            try T.expectEqual(expected.count, count);
+            total += expected.count;
+        }
+        try T.expectEqual(total, diagnostics.len);
+    }
+}

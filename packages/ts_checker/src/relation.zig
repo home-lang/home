@@ -1254,6 +1254,22 @@ pub const Engine = struct {
 
     const RecursionIdentity = u64;
 
+    /// tsc's `isDeeplyNestedType(type, stack, 2)` for inference: an enclosing
+    /// type on `stack` shares the recursion identity and does not have a
+    /// higher id. Higher ids mark newer instantiations made by the recursion,
+    /// and an equal id is the same type reached again while the other side
+    /// grows. A nested reference written in source was interned before its
+    /// container, so it does not count.
+    pub fn repeatsEnclosingIdentity(self: *Engine, t: TypeId, stack: []const TypeId) bool {
+        // A type without a shared identity is its own identity.
+        const identity = self.recursionIdentity(t) orelse
+            return std.mem.indexOfScalar(TypeId, stack, t) != null;
+        for (stack) |entry| {
+            if (entry <= t and self.recursionIdentitiesMatch(entry, identity)) return true;
+        }
+        return false;
+    }
+
     fn recordSurfaceOrigin(self: *Engine, reference: TypeId, surface: TypeId) !void {
         if (reference >= self.pool().typeCount() or surface < Primitive.first_dynamic) return;
         const flags = self.pool().flagsOf(reference);
