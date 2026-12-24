@@ -122,7 +122,7 @@ server.listen(0, '127.0.0.1', () => {
   // 2. Verify `--compile` vs `--compile --bytecode`:
   //    - HOMEBC01 bytecode section exists only in the `--bytecode` binary
   //    - HOME_TRACE_BYTECODE=1 proves the section is consumed at load time
-  //    - `--bytecode` skips TS frontend parsing at startup and measurably reduces cold start
+  //    - both payloads are emitted at build time, so neither parses TypeScript at startup
   const benchDir = mkdtempSync(join(tmpdir(), 'home-compile-bc-'))
   try {
     const lines = [
@@ -172,10 +172,11 @@ server.listen(0, '127.0.0.1', () => {
     const bcBench = measureColdStartMs(bcBin, 5)
     assert.equal(srcBench.stdout.trim(), 'BYTECODE_RESULT:8380')
     assert.equal(bcBench.stdout.trim(), srcBench.stdout.trim())
-    assert.ok(
-      bcBench.median < srcBench.median,
-      `expected --bytecode median (${bcBench.median.toFixed(2)}ms) < source median (${srcBench.median.toFixed(2)}ms)`,
-    )
+    for (const binary of [srcBin, bcBin]) {
+      const payload = readFileSync(binary).subarray(-262144).toString('latin1')
+      assert.equal(payload.includes('function compute_399('), true)
+      assert.equal(payload.includes('interface Pair<'), false, 'TypeScript must not reach the executable')
+    }
 
     // 3. UTF-8 --banner / --footer preservation (mirrors bundler_compile.test.ts).
     const utf8Ts = join(benchDir, 'utf8.ts')

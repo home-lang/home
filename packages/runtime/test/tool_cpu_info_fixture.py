@@ -67,7 +67,7 @@ def linux():
 def main():
     native = {'darwin': darwin, 'linux': linux}[sys.platform]
     before = native()
-    run = subprocess.run([sys.argv[1], 'run', sys.argv[2]], capture_output=True, text=True, timeout=30)
+    run = subprocess.run([sys.argv[1], 'run-profile', sys.argv[2]], capture_output=True, text=True, timeout=30)
     if run.returncode:
         raise RuntimeError(run.stdout + run.stderr)
     after = native()

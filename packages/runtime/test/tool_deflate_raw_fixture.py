@@ -8,7 +8,7 @@ import zlib
 
 binary, script = [str(Path(p).resolve()) for p in sys.argv[1:3]]
 reference = '--reference' in sys.argv[3:]
-prefix = [binary] + ([] if '--node' in sys.argv[3:] else ['run']) + [script]
+prefix = [binary] + ([] if '--node' in sys.argv[3:] else ['run-profile']) + [script]
 with tempfile.TemporaryDirectory(prefix='home-raw-deflate-') as directory:
     result = subprocess.run(prefix+['contract',directory],capture_output=True,timeout=90)
     print(result.stdout.decode(),end='')

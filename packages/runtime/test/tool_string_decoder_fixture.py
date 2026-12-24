@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix='home-string-decoder-') as directory:
     raw = ('A€😀\ufeff\0𐐀漢字\n' * 2048).encode() + b'\xe0\x80\xe2\x82'
     source, output = root / 'input.bin', root / 'decoded.txt'
     source.write_bytes(raw)
-    args = [binary] + ([] if '--node' in sys.argv[3:] else ['run']) + [script, '--physical', str(source), str(output)]
+    args = [binary] + ([] if '--node' in sys.argv[3:] else ['run-profile']) + [script, '--physical', str(source), str(output)]
     result = subprocess.run(args, capture_output=True, timeout=90)
     assert result.returncode == 0 and result.stderr == b'', result.stdout[:4000] + result.stderr
     lines = result.stdout.decode().splitlines()

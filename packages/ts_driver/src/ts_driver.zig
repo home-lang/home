@@ -336,6 +336,9 @@ pub const CompileOptions = struct {
     /// Runtime hosts erase types without checking comment annotations. The
     /// checked compiler retains JSDoc diagnostics by default.
     report_jsdoc_diagnostics: bool = true,
+    /// Parse as a module even without imports or exports, so top-level
+    /// `await` is the operator. Set by hosts that execute or bundle.
+    module_goal: bool = false,
     /// Optional program-wide name keyspace. Preparation retains its own
     /// handle; caller and compilation lifetimes may end independently.
     /// HIR nodes, binder scopes and TypeIds remain owned by each source.
@@ -2525,6 +2528,7 @@ pub fn prepareSource(
     parser.setDeclarationFile(is_declaration_file);
     parser.setJavaScriptFile(pathIsJsLike(options.importer_path));
     parser.setJSDocDiagnostics(options.report_jsdoc_diagnostics);
+    parser.module_goal = options.module_goal;
     parser.setStrictMode(effectiveStrictFlags(options).always_strict);
     parser.setTargetEs2015OrLater(options.syntax_target_es2015);
     defer parser.deinit();
@@ -9654,6 +9658,26 @@ test "driver: runtime JSDoc comments preserve compiler diagnostics and real synt
         }
         try T.expectError(error.ParseError, emitPreparedSource(prepared, .{}));
     }
+}
+
+test "driver: module goal parses nested top-level await without module syntax" {
+    const source = "console.log(await (await load(url)).text(), await [1], await (value));";
+    var runtime = try prepareSource(T.allocator, source, .{ .module_goal = true, .bind_only = true });
+    defer {
+        runtime.deinit();
+        T.allocator.destroy(runtime);
+    }
+    const js = try emitPreparedSource(runtime, .{});
+    defer T.allocator.free(js);
+    try T.expect(std.mem.indexOf(u8, js, "await (await load(url)).text()") != null);
+
+    // The checker keeps TypeScript's script reading of the same text.
+    var checked = try compileSource(T.allocator, source, .{ .no_emit = true });
+    defer {
+        checked.deinit();
+        T.allocator.destroy(checked);
+    }
+    try T.expect(checked.has_syntactic_parse_diagnostics);
 }
 
 test "driver: runtime setter defaults retain checked TS1052 and executable output" {

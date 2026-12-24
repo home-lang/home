@@ -4,7 +4,7 @@ import json
 import subprocess
 import sys
 binary,script=[str(Path(p).resolve()) for p in sys.argv[1:3]]
-args=[binary]+([] if '--node' in sys.argv[3:] else ['run'])+[script]
+args=[binary]+([] if '--node' in sys.argv[3:] else ['run-profile'])+[script]
 r=subprocess.run(args,capture_output=True,timeout=90)
 print(r.stdout.decode(),end='')
 assert r.returncode==0,r.stdout+r.stderr

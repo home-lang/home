@@ -1603,7 +1603,7 @@
   const swapAsyncContext = globalThis.__home_tool_swap_async_context;
   delete globalThis.__home_tool_get_async_context;
   delete globalThis.__home_tool_swap_async_context;
-  const timers = timerFactory(timerSchedule, timerControl, immediateSchedule, getAsyncContext, swapAsyncContext);
+  const { timerInfo, ...timers } = timerFactory(timerSchedule, timerControl, immediateSchedule, getAsyncContext, swapAsyncContext);
   const zlibApi = zlibFactory(nativeGzip, bufferApi.Buffer, streamsApi.Transform, timers.setImmediate);
   const scheduleFilesystemTask = timers.setTimeout;
   globalThis.setTimeout = timers.setTimeout;
@@ -1628,29 +1628,41 @@
   builtins['node:stream'] = streamsApi;
   builtins['stream/promises'] = streamsApi.promises;
   builtins['node:stream/promises'] = streamsApi.promises;
-  // The Node 26 recognizer covers CSI and terminated OSC sequences, including
-  // colon-delimited SGR and Unicode/newline OSC payloads. Keep it private.
-  const vtControls = /(?:\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c))|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g;
-  const stripControls = RegExp.prototype[Symbol.replace].bind(vtControls);
-  const nativeIsPromise = globalThis.__home_tool_is_promise;
-  const nativeIsProxy = globalThis.__home_tool_is_proxy;
-  delete globalThis.__home_tool_is_promise;
-  delete globalThis.__home_tool_is_proxy;
-  const utilTypes = {
-    isPromise: function(value) {
-      if (typeof nativeIsPromise !== 'function') unsupported('Home util.types.isPromise requires native engine brand inspection');
-      return nativeIsPromise(value);
-    },
-    isProxy: function(value) {
-      if (typeof nativeIsProxy !== 'function') unsupported('Home util.types.isProxy requires native engine brand inspection');
-      return nativeIsProxy(value);
-    },
-  };
+  const inspectFactory = globalThis.__home_tool_inspect_factory;
+  delete globalThis.__home_tool_inspect_factory;
+  const inspection = inspectFactory(globalThis.__home_tool_inspect_node_port, globalThis.__home_tool_inspect_bun_port);
+  delete globalThis.__home_tool_inspect_node_port;
+  delete globalThis.__home_tool_inspect_bun_port;
+  const utilTypes = inspection.types;
+  const formatters = inspection.create({
+    isatty: ttyApi.isatty,
+    env: process.env,
+    cwd: () => process.cwd(),
+    timerInfo,
+    buffer: bufferApi,
+    builtins,
+  });
+  // Bun's console, on the object the host created before any script ran.
+  if (inspection.available) formatters.bun.createConsole(globalThis.console);
   const v8Factory = globalThis.__home_tool_v8_factory;
   delete globalThis.__home_tool_v8_factory;
-  const v8Api = v8Factory(bufferApi.Buffer, nativeIsProxy, nativeIsPromise);
+  const v8Api = v8Factory(bufferApi.Buffer, utilTypes.isProxy, utilTypes.isPromise);
   builtins.v8 = v8Api;
   builtins['node:v8'] = v8Api;
+  const memoryFactory = globalThis.__home_tool_memory_factory;
+  delete globalThis.__home_tool_memory_factory;
+  const memoryApi = memoryFactory();
+  globalThis.process.memoryUsage = memoryApi.memoryUsage;
+  globalThis.process.resourceUsage = memoryApi.resourceUsage;
+  v8Api.getHeapStatistics = function getHeapStatistics() { return memoryApi.getHeapStatistics(builtins.os.totalmem); };
+  v8Api.getHeapSpaceStatistics = memoryApi.getHeapSpaceStatistics;
+  v8Api.getHeapCodeStatistics = memoryApi.getHeapCodeStatistics;
+  v8Api.getHeapSnapshot = function getHeapSnapshot() { return builtins.stream.Readable.from([bufferApi.Buffer.from(memoryApi.heapSnapshotText(), 'utf8')]); };
+  v8Api.writeHeapSnapshot = function writeHeapSnapshot(filename) {
+    const target = filename === undefined ? `Heap-${Date.now()}-${globalThis.process.pid}.heapsnapshot` : filename;
+    builtins.fs.writeFileSync(target, memoryApi.heapSnapshotText(), 'utf8');
+    return target;
+  };
   const vmFactory = globalThis.__home_tool_vm_factory;
   const nativeScript = globalThis.__home_tool_run_script;
   delete globalThis.__home_tool_vm_factory;
@@ -1755,17 +1767,26 @@
   })();
   const parseArgsFactory = globalThis.__home_tool_parse_args_factory;
   delete globalThis.__home_tool_parse_args_factory;
+  // The Node 26 recognizer covers CSI and terminated OSC sequences, including
+  // colon-delimited SGR and Unicode/newline OSC payloads. Keep it private.
+  const vtControls = /(?:\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c))|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g;
+  const stripControls = RegExp.prototype[Symbol.replace].bind(vtControls);
   const utilApi = {
     parseArgs: parseArgsFactory(process),
     deprecate,
     promisify,
     inherits,
     types: utilTypes,
+    inspect: formatters.node.inspect,
+    format: formatters.node.format,
+    formatWithOptions: formatters.node.formatWithOptions,
     stripVTControlCharacters: function(text) {
       if (typeof text !== 'string') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'stripVTControlCharacters requires a string');
       return stripControls(text, '');
     },
   };
+  // Shared with the scripts that build ERR_* messages before node:util exists.
+  globalThis.__home_util_inspect = utilApi.inspect;
   const assertSameValue = Object.is;
   const assertBaseError = Error;
   class AssertionError extends assertBaseError {
@@ -1980,7 +2001,8 @@
     timers,
     isDeepStrictEqual: nodeExtras.isDeepStrictEqual,
     isDeepEqual: nodeExtras.isDeepEqual,
-    inspectValue: nodeExtras.inspectValue,
+    bunInspect: formatters.bun,
+    promiseState: formatters.promiseState,
     fs,
     sqliteApi: builtins['bun:sqlite'],
     nativePasswordHash: nativeCryptoPasswordHash,
@@ -2052,7 +2074,7 @@
       builtins.net.setDefaultAutoSelectFamilyAttemptTimeout = v => { autoSelectTimeout = Number(v); };
     }
     bunApi.jest = function jest(_path) { return fullBunTest; };
-    bunApi.gc = function gc(_sync) {};
+    bunApi.gc = function gc(_sync) { return memoryApi.gc(); };
     bunApi.unsafe = {
       arrayBufferToString(buf) { return bufferApi.Buffer.from(buf).toString('utf8'); },
     };
@@ -2400,26 +2422,13 @@
     }
     // bun:jsc test-runner compatibility surface (active only in `home-tool test`).
     const bunJsc = {
-      heapStats() {
-        return {
-          heapSize: 1024 * 1024,
-          heapCapacity: 4 * 1024 * 1024,
-          extraMemorySize: 0,
-          objectCount: 1000,
-          protectedObjectCount: 0,
-          globalObjectCount: 1,
-          protectedGlobalObjectCount: 0,
-          objectTypeCounts: {},
-          protectedObjectTypeCounts: {},
-        };
-      },
-      memoryUsage() {
-        return { current: 1024 * 1024, peak: 2 * 1024 * 1024, currentCommit: 2 * 1024 * 1024, peakCommit: 4 * 1024 * 1024, pageFaults: 0 };
-      },
-      gcAndSweep() { return 0; },
-      fullGC() { return 0; },
-      edenGC() { return 0; },
-      gcTick() {},
+      heapStats: memoryApi.heapStats,
+      heapSize: memoryApi.heapSize,
+      memoryUsage: memoryApi.footprint,
+      gcAndSweep: memoryApi.gc,
+      fullGC: memoryApi.gc,
+      edenGC: memoryApi.gc,
+      gcTick: memoryApi.gc,
       drainMicrotasks() {},
       estimateShallowMemoryUsageOf(val) {
         if (val === null || val === undefined) return 8;
@@ -2428,15 +2437,14 @@
         if (val instanceof ArrayBuffer) return 32 + val.byteLength;
         return 64;
       },
-      serialize(val) {
-        const encoded = JSON.stringify(val);
-        return bufferApi.Buffer.from(encoded === undefined ? 'undefined' : encoded, 'utf8');
+      serialize(value, options) {
+        const bytes = v8Api.serialize(value);
+        if (options && options.binaryType === 'nodebuffer') return bytes;
+        const shared = new SharedArrayBuffer(bytes.byteLength);
+        new Uint8Array(shared).set(bytes);
+        return shared;
       },
-      deserialize(buf) {
-        const str = bufferApi.Buffer.from(buf).toString('utf8');
-        if (str === 'undefined') return undefined;
-        return JSON.parse(str);
-      },
+      deserialize(value) { return v8Api.deserialize(ArrayBuffer.isView(value) ? value : new Uint8Array(value)); },
       callerSourceOrigin() { return ''; },
       jscDescribe(val) { return String(val); },
       totalCompileTime() { return 0; },
@@ -3135,6 +3143,16 @@
     if (globalThis.__home_tool_sockets) {
       installNetDgram(builtins);
     }
+  }
+  // Put Bun's custom inspectors on the web classes, again once the app host has
+  // replaced some of them. Both run before user code.
+  formatters.bun.installCustomInspectors();
+  const postAppHost = globalThis.__home_tool_test_post_app_host;
+  if (postAppHost) {
+    globalThis.__home_tool_test_post_app_host = function() {
+      postAppHost();
+      formatters.bun.installCustomInspectors();
+    };
   }
   globalThis.__home_tool_builtins = builtins;
 })();

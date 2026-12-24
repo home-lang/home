@@ -128,8 +128,8 @@ def main() -> None:
     # 2. Core home-tool profile contract checks
     profile_checks = [
         (
-            "node_builtin_modules --home-profile",
-            [str(home_tool), "run", str(repo_root / "packages/runtime/test/tool_modules/node_builtin_modules.mjs"), "--home-profile"],
+            "node_builtin_modules --full-host",
+            [str(home_tool), "run", str(repo_root / "packages/runtime/test/tool_modules/node_builtin_modules.mjs"), "--full-host"],
         ),
         (
             "tool_win32_path_fixture",

@@ -99,7 +99,7 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       }
     }, milliseconds, true, repeat);
     if (!(id > 0)) throw new Error('Native timer registration failed');
-    states.set(handle, { id, refed: true, emitDestroyed });
+    states.set(handle, { id, repeat, refed: true, emitDestroyed });
     return handle;
   }
   function setTimeout(callback, after, ...args) {
@@ -221,5 +221,13 @@ globalThis.__home_tool_timers_factory = function(schedule, control, scheduleImme
       if (ref === false) handle.unref();
     });
   };
-  return { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate, promises: { setTimeout: promiseTimeout, setImmediate: promiseImmediate } };
+  // What Bun prints for a timer handle, or undefined for any other value.
+  function timerInfo(value) {
+    if (value === null || typeof value !== 'object') return undefined;
+    const timer = states.get(value);
+    if (timer) return { kind: 'Timeout', id: timer.id, repeat: timer.repeat };
+    const immediate = immediateStates.get(value);
+    return immediate ? { kind: 'Immediate', id: immediate.id, repeat: false } : undefined;
+  }
+  return { timerInfo, setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, clearImmediate, promises: { setTimeout: promiseTimeout, setImmediate: promiseImmediate } };
 };

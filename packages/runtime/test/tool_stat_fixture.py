@@ -48,7 +48,7 @@ def prepared_cases():
 
 def main():
     with prepared_cases() as (directory, cases):
-        return subprocess.call([sys.argv[1], "run", sys.argv[2], directory, json.dumps(cases, ensure_ascii=False)])
+        return subprocess.call([sys.argv[1], "run-profile", sys.argv[2], directory, json.dumps(cases, ensure_ascii=False)])
 
 
 if __name__ == "__main__":

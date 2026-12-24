@@ -40,5 +40,5 @@ with tempfile.TemporaryDirectory(prefix='home-realpath-', dir='/tmp') as directo
     finally:
         os.chdir(previous)
     fixture = str(Path(sys.argv[2]).resolve())
-    command = [str(Path(sys.argv[1]).resolve())] + ([] if len(sys.argv) > 3 and sys.argv[3] == 'reference' else ['run']) + [fixture, json.dumps(cases, ensure_ascii=False), directory]
+    command = [str(Path(sys.argv[1]).resolve())] + ([] if len(sys.argv) > 3 and sys.argv[3] == 'reference' else ['run-profile']) + [fixture, json.dumps(cases, ensure_ascii=False), directory]
     sys.exit(subprocess.call(command, cwd=directory))

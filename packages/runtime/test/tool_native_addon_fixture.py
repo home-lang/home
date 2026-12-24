@@ -28,7 +28,7 @@ def main():
         (root / 'static.mjs').write_text('import "./text.node";globalThis.__staticAddonBody=true;')
         (root / 'control.js').write_text('globalThis.__sourceControlExecuted++;module.exports=41;')
         (root / 'control.json').write_text('{"answer":42}')
-        prefix = [binary] + ([] if reference else ['run'])
+        prefix = [binary] + ([] if reference else ['run-profile'])
         command = prefix + [str(root / 'entry.cjs'), 'reference' if reference else 'home']
         child = subprocess.run(command, cwd=root, capture_output=True, timeout=60)
         print(child.stdout.decode(), end='')

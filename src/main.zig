@@ -271,6 +271,17 @@ const tool_runner = if (build_options.has_tool_runner) struct {
     pub fn runUnifiedCli(init: std.process.Init) !void {
         _ = home_tool_run_unified_cli(@ptrCast(&init));
     }
+
+    extern fn home_tool_run_script_cli(init_ptr: *const anyopaque, mode: u8, args_ptr: *const anyopaque, args_len: usize) callconv(.c) c_int;
+
+    /// Mirrors `ScriptMode` in `tool_runner.zig`.
+    pub const ScriptMode = enum(u8) { run, auto, x, self, node };
+
+    /// Package scripts, package binaries and `x`. `args` starts after the
+    /// command name.
+    pub fn runScriptCli(init: std.process.Init, mode: ScriptMode, args: []const [:0]const u8) !void {
+        _ = home_tool_run_script_cli(@ptrCast(&init), @backingInt(mode), @ptrCast(args.ptr), args.len);
+    }
 } else struct {};
 const home_rt = if (build_options.enable_jsc) @import("home_rt") else @import("home_rt_no_jsc.zig");
 
@@ -6472,6 +6483,29 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
     }
+    // Package scripts and package binaries find this executable under the
+    // names of the programs it stands in for (see `tool_script_env.js`).
+    const runs_as_bun = std.mem.eql(u8, program_name, "bun");
+    if (comptime build_options.has_tool_runner) {
+        if (std.mem.eql(u8, program_name, "bunx") or std.mem.eql(u8, program_name, "homex")) {
+            return tool_runner.runScriptCli(init, .x, args[1..]);
+        }
+        if (std.mem.eql(u8, program_name, "node") and args.len > 1) {
+            const first = args[1];
+            if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-v")) {
+                std.Io.File.stdout().writeStreamingAll(g_io, "v" ++ build_options.reported_nodejs_version ++ "\n") catch {};
+                return;
+            }
+            // Node never looks for package scripts or package binaries.
+            if (first.len > 0 and first[0] != '-') return tool_runner.runScriptCli(init, .node, args[1..]);
+            return tool_runner.runUnifiedCli(init);
+        }
+        // Names that only the Home toolchain gives a meaning, such as `lint`
+        // or `docs`, are package scripts to a program that asked for `bun`.
+        if (runs_as_bun and args.len > 1 and !isBunSubcommand(args[1]) and args[1].len > 0 and args[1][0] != '-') {
+            return tool_runner.runScriptCli(init, .auto, args[1..]);
+        }
+    }
     if (std.mem.eql(u8, program_name, "homecheck")) {
         // Rebuild args to inject 'test' command
         var test_args: std.ArrayList([:0]const u8) = .empty;
@@ -6576,6 +6610,8 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--tsconfig-override") or
             std.mem.startsWith(u8, command, "--tsconfig-override=") or
             std.mem.eql(u8, command, "--no-env-file") or
+            std.mem.eql(u8, command, "--env-file") or
+            std.mem.startsWith(u8, command, "--env-file=") or
             std.mem.eql(u8, command, "--smol") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
@@ -6592,6 +6628,17 @@ pub fn main(init: std.process.Init) !void {
             std.mem.startsWith(u8, command, "--max-old-space-size");
 
         if (is_js_ts_file or is_runtime_flag) {
+            try tool_runner.runUnifiedCli(init);
+            return;
+        }
+        const is_script_flag = std.mem.eql(u8, command, "--bun") or std.mem.eql(u8, command, "-b") or
+            std.mem.eql(u8, command, "--silent") or std.mem.eql(u8, command, "--if-present") or
+            std.mem.eql(u8, command, "--cwd") or std.mem.startsWith(u8, command, "--cwd=");
+        if (is_script_flag) return tool_runner.runScriptCli(init, .auto, args[1..]);
+        if (std.mem.eql(u8, command, "x")) return tool_runner.runScriptCli(init, .x, args[2..]);
+        if (std.mem.eql(u8, command, "run") and args.len == 2) return tool_runner.runScriptCli(init, .run, &.{});
+        // Internal: the reduced host used by the runtime's boundary fixtures.
+        if (std.mem.eql(u8, command, "run-profile")) {
             try tool_runner.runUnifiedCli(init);
             return;
         }
@@ -6632,7 +6679,10 @@ pub fn main(init: std.process.Init) !void {
                 if (isHomeSourceFile(a)) has_home = true;
                 if (std.mem.endsWith(u8, a, ".js") or std.mem.endsWith(u8, a, ".jsx") or
                     std.mem.endsWith(u8, a, ".ts") or std.mem.endsWith(u8, a, ".tsx") or
-                    std.mem.endsWith(u8, a, ".mjs") or std.mem.endsWith(u8, a, ".cjs"))
+                    std.mem.endsWith(u8, a, ".mjs") or std.mem.endsWith(u8, a, ".cjs") or
+                    std.mem.endsWith(u8, a, ".mts") or std.mem.endsWith(u8, a, ".cts") or
+                    std.mem.endsWith(u8, a, ".html") or std.mem.endsWith(u8, a, ".css") or
+                    std.mem.eql(u8, a, "--no-bundle") or std.mem.startsWith(u8, a, "--outdir"))
                 {
                     has_js_ts = true;
                 }
@@ -7114,8 +7164,16 @@ pub fn main(init: std.process.Init) !void {
     // Strict native add/install use the owned package manager. The pragmatic
     // command surface still routes to Pantry (Home's package manager).
     if (try tryNativeDependencyCommand(args)) return;
-    if (std.mem.eql(u8, command, "add") or std.mem.eql(u8, command, "i")) {
+    if (std.mem.eql(u8, command, "add") or std.mem.eql(u8, command, "a")) {
         try execPantryCommand(allocator, "add", args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, command, "i")) {
+        // `i` is `install`; naming packages adds them.
+        const names_packages = for (args[2..]) |arg| {
+            if (arg.len > 0 and arg[0] != '-') break true;
+        } else false;
+        try execPantryCommand(allocator, if (names_packages) "add" else "install", args[2..]);
         return;
     }
     if (std.mem.eql(u8, command, "install")) {
@@ -7404,6 +7462,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    // Not a command: a package script or a package binary.
+    if (comptime build_options.has_tool_runner) {
+        if (command.len > 0 and command[0] != '-') return tool_runner.runScriptCli(init, .auto, args[1..]);
+    }
+
     std.debug.print("{s}Error:{s} Unknown command '{s}'\n\n", .{ Color.Red.code(), Color.Reset.code(), command });
     printUsage();
     std.process.exit(1);
@@ -7413,6 +7476,24 @@ pub fn main(init: std.process.Init) !void {
 /// implicit `home <file>` invocation).
 fn looksLikeRunnableFile(s: []const u8) bool {
     return fileExtIsRuntimeLike(s);
+}
+
+/// The subcommands `bun` itself defines.
+fn isBunSubcommand(name: []const u8) bool {
+    const names = [_][]const u8{
+        "run",     "test",        "x",    "repl",   "exec",    "build",  "init",         "create",    "c",
+        "upgrade", "install",     "i",    "add",    "a",       "remove", "rm",           "uninstall", "update",
+        "audit",   "outdated",    "link", "unlink", "publish", "patch",  "patch-commit", "pm",        "info",
+        "why",     "completions",
+    };
+    for (names) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
+    return false;
+}
+
+test "bun subcommands exclude Home toolchain names" {
+    try std.testing.expect(isBunSubcommand("install"));
+    try std.testing.expect(!isBunSubcommand("lint"));
+    try std.testing.expect(!isBunSubcommand("tsc"));
 }
 
 fn isNativeReplCommand(command: []const u8) bool {

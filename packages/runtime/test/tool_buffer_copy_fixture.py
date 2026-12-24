@@ -7,7 +7,7 @@ import tempfile
 
 binary, script = [str(Path(p).resolve()) for p in sys.argv[1:3]]
 flags = sys.argv[3:]
-prefix = [binary] + ([] if '--node' in flags else ['run']) + [script]
+prefix = [binary] + ([] if '--node' in flags else ['run-profile']) + [script]
 if '--shared' in flags:
     result = subprocess.run(prefix+['shared'],capture_output=True,timeout=30)
     assert result.returncode == 0 and result.stdout == b'NATIVE BUFFER COPY SHARED 2 CHECKS OK\n' and result.stderr == b'', result.stdout+result.stderr

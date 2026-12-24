@@ -4,6 +4,7 @@ const tsc_main = @import("tsc_main");
 const ts_lsp_server = @import("ts_lsp_server");
 const ts_driver = @import("ts_driver");
 const hir_mod = @import("hir");
+const ts_emit = @import("ts_emit");
 
 const c_alloc = std.heap.c_allocator;
 
@@ -155,6 +156,7 @@ export fn home_tsc_transpile_cjs(
     const tsx = is_tsx != 0;
     var compilation = ts_driver.prepareSource(c_alloc, src_ptr[0..src_len], .{
         .continue_on_error = false,
+        .module_goal = true,
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .emit = .{ .module_kind = .commonjs },
@@ -254,6 +256,11 @@ fn hasHoistedExportOrReExport(hir: *const hir_mod.Hir, interner: anytype, root: 
     return false;
 }
 
+/// `.cjs` and `.cts` name CommonJS explicitly; `await` is an ordinary name there.
+fn isCommonJsPath(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".cjs") or std.mem.endsWith(u8, path, ".cts");
+}
+
 export fn home_tsc_transpile_module(
     src_ptr: [*]const u8,
     src_len: usize,
@@ -268,6 +275,7 @@ export fn home_tsc_transpile_module(
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .module_goal = !isCommonJsPath(path),
         .is_tsx = is_tsx,
         .jsx_option_present = is_tsx,
         .importer_path = path,
@@ -339,6 +347,8 @@ export fn home_tsc_transpile_module(
 
     var module_binding: ?[]u8 = null;
     errdefer if (module_binding) |b| c_alloc.free(b);
+    var default_helper_buffer: [96]u8 = undefined;
+    var star_helper_buffer: [96]u8 = undefined;
     var import_binding: ?[]u8 = null;
     errdefer if (import_binding) |b| c_alloc.free(b);
     var eval_deps_binding: ?[]u8 = null;
@@ -364,6 +374,9 @@ export fn home_tsc_transpile_module(
         }
         options.emit.commonjs_import_binding = import_binding;
         options.emit.live_cjs_imports = true;
+        // Reached through the import binding, which no source name can capture.
+        options.emit.interop_default_helper = std.fmt.bufPrint(&default_helper_buffer, "{s}.toDefault", .{import_binding.?}) catch return 1;
+        options.emit.interop_star_helper = std.fmt.bufPrint(&star_helper_buffer, "{s}.toStar", .{import_binding.?}) catch return 1;
         if (!top_await and hasHoistedExportOrReExport(&compilation.hir, &compilation.interner, compilation.root)) {
             suffix = 0;
             while (true) : (suffix += 1) {
@@ -423,6 +436,7 @@ export fn home_tsc_transpile_esm_source_ex(
     const options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .module_goal = true,
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .bind_only = true,
@@ -475,6 +489,12 @@ pub const TranspileBundleModuleOut = extern struct {
     export_names_len: usize = 0,
     star_exports_ptr: ?[*]u8 = null,
     star_exports_len: usize = 0,
+    dynamic_imports_ptr: ?[*]u8 = null,
+    dynamic_imports_len: usize = 0,
+    requires_ptr: ?[*]u8 = null,
+    requires_len: usize = 0,
+    mappings_ptr: ?[*]u8 = null,
+    mappings_len: usize = 0,
     error_ptr: ?[*]u8 = null,
     error_len: usize = 0,
     is_esm: u8 = 0,
@@ -489,6 +509,62 @@ fn appendUniqueString(list: *std.ArrayListUnmanaged([]const u8), item: []const u
     try list.append(c_alloc, item);
 }
 
+/// A `require()`/`import()` request with a literal specifier. `handled` is
+/// true when the source catches a failure of every such request, in which case
+/// an unresolvable target is left for run time instead of failing the build.
+const BundleRequest = struct {
+    specifier: []const u8,
+    handled: bool,
+};
+
+fn appendBundleRequest(list: *std.ArrayListUnmanaged(BundleRequest), item: BundleRequest) !void {
+    if (item.specifier.len == 0) return;
+    for (list.items) |*existing| {
+        if (!std.mem.eql(u8, existing.specifier, item.specifier)) continue;
+        existing.handled = existing.handled and item.handled;
+        return;
+    }
+    try list.append(c_alloc, item);
+}
+
+/// Mirrors Bun's `handles_import_errors`: `require()` inside a `try` block,
+/// `await import()` inside a `try` block, `import().catch(...)` and
+/// `import().then(ok, failed)`. A function boundary leaves the `try` scope.
+fn importErrorsHandled(
+    hir: *const hir_mod.Hir,
+    interner: anytype,
+    request: hir_mod.NodeId,
+    is_import: bool,
+) bool {
+    var parent = hir.parentOf(request);
+    if (is_import) {
+        if (parent == hir_mod.none_node_id) return false;
+        if (hir.kindOf(parent) == .member_access) {
+            const member = hir_mod.memberOf(hir, parent);
+            if (member.object != request) return false;
+            const name = interner.get(member.name);
+            if (std.mem.eql(u8, name, "catch")) return true;
+            const call = hir.parentOf(parent);
+            return std.mem.eql(u8, name, "then") and call != hir_mod.none_node_id and
+                hir.kindOf(call) == .call_expr and hir_mod.callOf(hir, call).callee == parent and
+                hir_mod.callArgs(hir, call).len > 1;
+        }
+        if (hir.kindOf(parent) != .await_expr) return false;
+    }
+    var child = request;
+    while (parent != hir_mod.none_node_id) : ({
+        child = parent;
+        parent = hir.parentOf(parent);
+    }) {
+        switch (hir.kindOf(parent)) {
+            .try_stmt => if (hir_mod.tryOf(hir, parent).block == child) return true,
+            .fn_decl, .fn_expr, .arrow_fn => return false,
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// Transpiles one source module for `Bun.build()`, returning CommonJS-lowered
 /// code, exact static imports, exact runtime export names, star re-exports,
 /// and any syntactic diagnostic message.
@@ -498,6 +574,7 @@ export fn home_tsc_transpile_bundle_module(
     path_ptr: [*]const u8,
     path_len: usize,
     is_tsx: u8,
+    want_mappings: u8,
     out: *TranspileBundleModuleOut,
 ) callconv(.c) c_int {
     out.* = .{};
@@ -507,6 +584,7 @@ export fn home_tsc_transpile_bundle_module(
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .module_goal = !isCommonJsPath(path),
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .importer_path = path,
@@ -629,8 +707,35 @@ export fn home_tsc_transpile_bundle_module(
         }
     }
 
+    // `import("literal")` and `require("literal")` targets belong to the
+    // bundle graph too. Computed requests stay runtime lookups, as in Bun.
+    var dynamic_imports: std.ArrayListUnmanaged(BundleRequest) = .empty;
+    defer dynamic_imports.deinit(c_alloc);
+    var requires: std.ArrayListUnmanaged(BundleRequest) = .empty;
+    defer requires.deinit(c_alloc);
+    for (compilation.hir.kinds.items, 0..) |kind, index| {
+        if (kind != .call_expr) continue;
+        const node: hir_mod.NodeId = @intCast(index);
+        const callee = hir_mod.callOf(&compilation.hir, node).callee;
+        if (callee == hir_mod.none_node_id or compilation.hir.kindOf(callee) != .identifier) continue;
+        const callee_name = compilation.interner.get(hir_mod.identifierOf(&compilation.hir, callee).name);
+        const is_import = std.mem.eql(u8, callee_name, "import");
+        if (!is_import and !std.mem.eql(u8, callee_name, "require")) continue;
+        const args = hir_mod.callArgs(&compilation.hir, node);
+        if (args.len == 0 or compilation.hir.kindOf(args[0]) != .literal_string) continue;
+        const literal = hir_mod.literalStringOf(&compilation.hir, args[0]);
+        appendBundleRequest(if (is_import) &dynamic_imports else &requires, .{
+            .specifier = compilation.interner.get(literal.value),
+            .handled = importErrorsHandled(&compilation.hir, &compilation.interner, node, is_import),
+        }) catch return 1;
+    }
+
     const static_json = std.json.Stringify.valueAlloc(c_alloc, imports.items, .{}) catch return 1;
     errdefer c_alloc.free(static_json);
+    const dynamic_json = std.json.Stringify.valueAlloc(c_alloc, dynamic_imports.items, .{}) catch return 1;
+    errdefer c_alloc.free(dynamic_json);
+    const requires_json = std.json.Stringify.valueAlloc(c_alloc, requires.items, .{}) catch return 1;
+    errdefer c_alloc.free(requires_json);
     const exports_json = std.json.Stringify.valueAlloc(c_alloc, export_names.items, .{}) catch return 1;
     errdefer c_alloc.free(exports_json);
     const stars_json = std.json.Stringify.valueAlloc(c_alloc, star_exports.items, .{}) catch return 1;
@@ -663,6 +768,8 @@ export fn home_tsc_transpile_bundle_module(
 
     var module_binding: ?[]u8 = null;
     errdefer if (module_binding) |b| c_alloc.free(b);
+    var default_helper_buffer: [96]u8 = undefined;
+    var star_helper_buffer: [96]u8 = undefined;
     var import_binding: ?[]u8 = null;
     errdefer if (import_binding) |b| c_alloc.free(b);
 
@@ -685,6 +792,18 @@ export fn home_tsc_transpile_bundle_module(
             }
         }
         options.emit.commonjs_import_binding = import_binding;
+        options.emit.live_cjs_imports = true;
+        options.emit.hoist_cjs_function_exports = true;
+        // Reached through the import binding, which no source name can capture.
+        options.emit.interop_default_helper = std.fmt.bufPrint(&default_helper_buffer, "{s}.toDefault", .{import_binding.?}) catch return 1;
+        options.emit.interop_star_helper = std.fmt.bufPrint(&star_helper_buffer, "{s}.toStar", .{import_binding.?}) catch return 1;
+    }
+
+    var source_map = ts_emit.SourceMap.init(c_alloc, "");
+    defer source_map.deinit();
+    if (want_mappings != 0) {
+        options.emit.source_map = &source_map;
+        options.emit.source_map_src_idx = source_map.addSource("", null) catch return 1;
     }
 
     const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch |err| {
@@ -694,6 +813,9 @@ export fn home_tsc_transpile_bundle_module(
         } else |_| {}
         return 1;
     };
+
+    var mappings: ?[]u8 = null;
+    if (want_mappings != 0) mappings = source_map.toMappings() catch return 1;
 
     out.* = .{
         .emitted_ptr = emitted.ptr,
@@ -712,6 +834,12 @@ export fn home_tsc_transpile_bundle_module(
         .export_names_len = exports_json.len,
         .star_exports_ptr = stars_json.ptr,
         .star_exports_len = stars_json.len,
+        .dynamic_imports_ptr = dynamic_json.ptr,
+        .dynamic_imports_len = dynamic_json.len,
+        .requires_ptr = requires_json.ptr,
+        .requires_len = requires_json.len,
+        .mappings_ptr = if (mappings) |m| m.ptr else null,
+        .mappings_len = if (mappings) |m| m.len else 0,
         .is_esm = if (is_esm) 1 else 0,
         .top_await = if (top_await) 1 else 0,
     };

@@ -25,7 +25,7 @@ def executable_abi(path):
 
 def main():
     expected = executable_abi(sys.argv[1])
-    run = subprocess.run([sys.argv[1], 'run', sys.argv[2]], capture_output=True, text=True, timeout=30)
+    run = subprocess.run([sys.argv[1], 'run-profile', sys.argv[2]], capture_output=True, text=True, timeout=30)
     assert run.returncode == 0, run.stdout + run.stderr
     lines = run.stdout.splitlines()
     assert len(lines) == 2 and lines[1] == 'NODE OS ABI 5 CHECKS OK', run.stdout

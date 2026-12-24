@@ -8,7 +8,7 @@ import sys
 def main():
     binary, scripts = [str(Path(p).resolve()) for p in sys.argv[1:3]]
     reference = '--reference' in sys.argv[3:]
-    prefix = [binary] + ([] if reference else ['run'])
+    prefix = [binary] + ([] if reference else ['run-profile'])
     for script, marker, count in [
         ('deprecations.mjs', 'DEPRECATION RESULTS ', 20),
         ('process_warnings.mjs', 'WARNING RESULTS ', 13),

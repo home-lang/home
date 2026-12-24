@@ -8,7 +8,7 @@ import tempfile
 
 binary, script = [str(Path(p).resolve()) for p in sys.argv[1:3]]
 flags = sys.argv[3:]
-prefix = [binary] + ([] if '--node' in flags else ['run']) + [script]
+prefix = [binary] + ([] if '--node' in flags else ['run-profile']) + [script]
 with tempfile.TemporaryDirectory(prefix='home-buffer-writes-') as directory:
     path = Path(directory) / 'actual.bin'
     result = subprocess.run(prefix + ['contract', str(path)], capture_output=True, timeout=30)

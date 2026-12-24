@@ -53,22 +53,24 @@ const cases = {
   missing_format_args() { assertion(false,'%s %d %%','x'); },
   detached() { const fn=console.assert;check(fn.call({warn(){throw new Error('Wrong receiver');}},false,'detached')===undefined); },
   nonconstructible() { let error;try{Reflect.construct(console.assert,[true]);}catch(e){error=e;}check(error instanceof TypeError); },
-  warn_override() { const original=console.warn;const value={identity:true};let calls=0;console.warn=function(...args){++calls;check(this===console);check(args[0]==='Assertion failed: raw %s' && args[1]===value);return 123;};try{assertion(false,'raw %s',value);check(calls===1);}finally{console.warn=original;} },
-  warn_getter_throw() { const d=Object.getOwnPropertyDescriptor(console,'warn');const reason={identity:true};Object.defineProperty(console,'warn',{get(){throw reason;},configurable:true});try{assertion(true,'silent');try{assertion(false,'x');throw new Error('Did not throw');}catch(error){check(error===reason);}}finally{Object.defineProperty(console,'warn',d);} },
+  // Bun writes the assertion itself instead of dispatching through console.warn.
+  warn_override() { const original=console.warn;let calls=0;console.warn=()=>{++calls;};try{assertion(false,'raw %s','value');}finally{console.warn=original;}output('WARN CALLS '+calls); },
+  warn_getter_throw() { const d=Object.getOwnPropertyDescriptor(console,'warn');let reads=0;Object.defineProperty(console,'warn',{get(){++reads;throw new Error('warn getter');},configurable:true});try{assertion(true,'silent');assertion(false,'x');}finally{Object.defineProperty(console,'warn',d);}output('WARN READS '+reads); },
+  inspected_values() { assertion(false,{a:1,b:[1,'two']},new Map([['k',{v:1}]]),new Set([1]),function named(){}); },
+  object_formats() { assertion(false,'%o|%O',{a:1},{b:{c:2}}); },
+  circular_object() { const value={name:'loop'};value.self=value;assertion(false,value); },
+  circular_json() { const value={};value.self=value;assertion(false,'%j',value); },
   poisoned_conversions() { const saved=[globalThis.String,globalThis.Number,globalThis.parseInt,globalThis.parseFloat,Array.prototype.slice,Array.prototype.unshift];const poison=()=>{throw new Error('Mutable conversion called');};globalThis.String=globalThis.Number=globalThis.parseInt=globalThis.parseFloat=Array.prototype.slice=Array.prototype.unshift=poison;try{assertion(false,'%s|%d|%i|%f',7n,'2.5','2.5','2.5');}finally{[globalThis.String,globalThis.Number,globalThis.parseInt,globalThis.parseFloat,Array.prototype.slice,Array.prototype.unshift]=saved;} },
   replaced_global() { const original=console;const fn=original.assert;globalThis.console={warn(){throw new Error('Wrong console');}};try{check(fn(false,'original console')===undefined);}finally{globalThis.console=original;} },
 };
-if(process.argv.includes('--list')) { process.stdout.write(JSON.stringify({node:process.version,cases:Object.keys(cases)})); }
-else if(process.argv.includes('--home-profile')) {
-  check(typeof console.assert==='function');
-  for(const args of [[false,{}],[false,()=>{}],[false,'%o',1],[false,'%O',{}],[false,'%s',{}],[false,'%d',{}]]) {
-    let error;try{console.assert(...args);}catch(e){error=e;}check(error && error.code==='ERR_HOME_UNSUPPORTED');
-  }
-  const value={};value.self=value;let error;try{console.assert(false,'%j',value);}catch(e){error=e;}check(error instanceof TypeError);
-  check(!Object.hasOwn(globalThis,'__home_console_assert_factory'));
-  output('HOME CONSOLE ASSERT PROFILE 6 INSPECTION REFUSALS; CIRCULAR JSON UNAVAILABLE');
-} else {
+if(process.argv.includes('--list')) { process.stdout.write(JSON.stringify({bun:process.versions.bun,cases:Object.keys(cases)})); }
+else {
   const name=process.argv[process.argv.indexOf('--case')+1];
   if(!Object.hasOwn(cases,name))throw new Error('Unknown console assertion case');
-  cases[name]();output('OK');
+  let failure;
+  try { cases[name](); } catch(error) { failure=error; }
+  // A formatter error is part of the recorded behavior; a failed witness is not.
+  if(failure && !(failure instanceof TypeError)) throw failure;
+  check(!Object.hasOwn(globalThis,'__home_console_assert_factory'));
+  output(failure ? 'THREW '+failure.name : 'OK');
 }

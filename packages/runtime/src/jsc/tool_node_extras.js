@@ -166,112 +166,9 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     return innerDeepEqual(a, b, false, null);
   }
 
-  // ---- util.inspect & util.format ----
-  function inspectValue(val, opts, depth, seen) {
-    const maxDepth = opts && typeof opts.depth === 'number' ? Math.min(opts.depth, 32) : 2;
-    if (depth > 64) return '[Object]';
-    if (val === null) return 'null';
-    if (val === undefined) return 'undefined';
-    const t = typeof val;
-    if (t === 'boolean') return val ? 'true' : 'false';
-    if (t === 'number') return Object.is(val, -0) ? '-0' : String(val);
-    if (t === 'bigint') return val.toString() + 'n';
-    if (t === 'symbol') return val.toString();
-    if (t === 'string') {
-      if (!val.includes("'")) return "'" + JSON.stringify(val).slice(1, -1).replace(/\\"/g, '"') + "'";
-      if (!val.includes('"')) return JSON.stringify(val);
-      return "'" + JSON.stringify(val).slice(1, -1).replace(/\\"/g, '"').replace(/'/g, "\\'") + "'";
-    }
-    if (t === 'function') return val.name ? `[Function: ${val.name}]` : '[Function (anonymous)]';
-    if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
-    if (val instanceof RegExp) return val.toString();
-    if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
-    const customInspectSym = Symbol.for('nodejs.util.inspect.custom');
-    if (val && typeof val === 'object' && (!opts || opts.customInspect !== false) && typeof val[customInspectSym] === 'function') {
-      const inspectOpts = Object.assign({
-        depth: maxDepth,
-        colors: false,
-        stylize(text, styleType) {
-          if (inspectOpts.colors && utilApi.inspect.styles && utilApi.inspect.colors) {
-            const style = utilApi.inspect.styles[styleType];
-            const codes = style && utilApi.inspect.colors[style];
-            if (codes) return `\x1b[${codes[0]}m${text}\x1b[${codes[1]}m`;
-          }
-          return String(text);
-        },
-      }, opts || {});
-      const customRes = val[customInspectSym](maxDepth - depth, inspectOpts, utilApi.inspect);
-      if (typeof customRes === 'string') return customRes;
-      if (customRes !== val) return inspectValue(customRes, opts, depth + 1, seen);
-    }
-    if (Buffer && Buffer.isBuffer && Buffer.isBuffer(val)) {
-      const hex = Array.from(val.subarray(0, 50)).map(b => b.toString(16).padStart(2, '0')).join(' ');
-      return `<Buffer ${hex}${val.length > 50 ? ' ...' : ''}>`;
-    }
-    if (!seen) seen = new Set();
-    if (seen.has(val)) return '[Circular]';
-    if (depth > maxDepth) return Array.isArray(val) ? '[Array]' : '[Object]';
-    seen.add(val);
-    try {
-      if (Array.isArray(val)) {
-        if (val.length === 0) return '[]';
-        const items = val.map(x => inspectValue(x, opts, depth + 1, seen));
-        return `[ ${items.join(', ')} ]`;
-      }
-      if (val instanceof Set) {
-        const items = Array.from(val).map(x => inspectValue(x, opts, depth + 1, seen));
-        return `Set(${val.size}) { ${items.join(', ')} }`;
-      }
-      if (val instanceof Map) {
-        const items = Array.from(val.entries()).map(([k, v]) => `${inspectValue(k, opts, depth + 1, seen)} => ${inspectValue(v, opts, depth + 1, seen)}`);
-        return `Map(${val.size}) { ${items.join(', ')} }`;
-      }
-      const keys = Object.keys(val);
-      if (keys.length === 0) return '{}';
-      const pairs = keys.map(k => `${/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? k : JSON.stringify(k)}: ${inspectValue(val[k], opts, depth + 1, seen)}`);
-      return `{ ${pairs.join(', ')} }`;
-    } finally {
-      seen.delete(val);
-    }
-  }
-
-  function formatWithOptions(inspectOptions, first, ...rest) {
-    if (typeof first !== 'string') {
-      const all = arguments.length >= 2 ? [first, ...rest] : [];
-      return all.map(x => typeof x === 'string' ? x : inspectValue(x, inspectOptions, 0, null)).join(' ');
-    }
-    if (rest.length === 0) return first;
-    let idx = 0;
-    let out = '';
-    for (let i = 0; i < first.length; i++) {
-      if (first[i] === '%' && i + 1 < first.length) {
-        const next = first[i + 1];
-        if (next === '%') { out += '%'; i++; continue; }
-        if (idx < rest.length) {
-          if (next === 's') { out += String(rest[idx++]); i++; continue; }
-          if (next === 'd') { const v = rest[idx++]; out += typeof v === 'bigint' ? v.toString() + 'n' : String(Number(v)); i++; continue; }
-          if (next === 'i') { const v = rest[idx++]; out += typeof v === 'bigint' ? v.toString() + 'n' : String(parseInt(v, 10)); i++; continue; }
-          if (next === 'f') { out += String(parseFloat(rest[idx++])); i++; continue; }
-          if (next === 'j') {
-            try { out += JSON.stringify(rest[idx++]); } catch { out += '[Circular]'; }
-            i++; continue;
-          }
-          if (next === 'o' || next === 'O') { out += inspectValue(rest[idx++], inspectOptions, 0, null); i++; continue; }
-        }
-      }
-      out += first[i];
-    }
-    while (idx < rest.length) {
-      const arg = rest[idx++];
-      out += ' ' + (typeof arg === 'string' ? arg : inspectValue(arg, inspectOptions, 0, null));
-    }
-    return out;
-  }
-
-  function format(...args) {
-    if (args.length === 0) return '';
-    return formatWithOptions({}, ...args);
-  }
+  // ---- util.inspect & util.format (tool_inspect.js) ----
+  const { format, formatWithOptions } = utilApi;
+  const inspectValue = (value, options) => utilApi.inspect(value, options);
 
   function callbackify(original) {
     if (typeof original !== 'function') argError('ERR_INVALID_ARG_TYPE', 'The "original" argument must be of type function.');
@@ -298,78 +195,8 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   }
 
   utilApi.isDeepStrictEqual = isDeepStrictEqual;
-  utilApi.inspect = function(val, opts) { return inspectValue(val, opts, 0, null); };
-  utilApi.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
-  utilApi.inspect.defaultOptions = {
-    showHidden: false, depth: 2, colors: false, customInspect: true, showProxy: false,
-    maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, compact: 3, sorted: false, getters: false, numericSeparator: false,
-  };
-  utilApi.inspect.styles = {
-    special: 'cyan', number: 'yellow', bigint: 'yellow', boolean: 'yellow', undefined: 'grey',
-    null: 'bold', string: 'green', symbol: 'green', date: 'magenta', regexp: 'red', module: 'underline',
-  };
-  utilApi.inspect.colors = {
-    reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24],
-    blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
-    black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39],
-    magenta: [35, 39], cyan: [36, 39], white: [37, 39], gray: [90, 39], grey: [90, 39],
-  };
-  globalThis.__home_util_inspect = utilApi.inspect;
-  utilApi.format = format;
-  utilApi.formatWithOptions = formatWithOptions;
   utilApi.callbackify = callbackify;
 
-  // Full node:util.types brand checks (preserving any native slot-backed checks like isPromise/isProxy)
-  const objToString = Object.prototype.toString;
-  const utilTypes = utilApi.types || (utilApi.types = {});
-  const extraUtilTypes = {
-    isAnyArrayBuffer(v) { return v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer); },
-    isArrayBuffer(v) { return objToString.call(v) === '[object ArrayBuffer]'; },
-    isSharedArrayBuffer(v) { return objToString.call(v) === '[object SharedArrayBuffer]'; },
-    isArrayBufferView(v) { return ArrayBuffer.isView(v); },
-    isDataView(v) { return objToString.call(v) === '[object DataView]'; },
-    isTypedArray(v) { return ArrayBuffer.isView(v) && !(v instanceof DataView); },
-    isInt8Array(v) { return objToString.call(v) === '[object Int8Array]'; },
-    isUint8Array(v) { return objToString.call(v) === '[object Uint8Array]'; },
-    isUint8ClampedArray(v) { return objToString.call(v) === '[object Uint8ClampedArray]'; },
-    isInt16Array(v) { return objToString.call(v) === '[object Int16Array]'; },
-    isUint16Array(v) { return objToString.call(v) === '[object Uint16Array]'; },
-    isInt32Array(v) { return objToString.call(v) === '[object Int32Array]'; },
-    isUint32Array(v) { return objToString.call(v) === '[object Uint32Array]'; },
-    isFloat16Array(v) { return objToString.call(v) === '[object Float16Array]'; },
-    isFloat32Array(v) { return objToString.call(v) === '[object Float32Array]'; },
-    isFloat64Array(v) { return objToString.call(v) === '[object Float64Array]'; },
-    isBigInt64Array(v) { return objToString.call(v) === '[object BigInt64Array]'; },
-    isBigUint64Array(v) { return objToString.call(v) === '[object BigUint64Array]'; },
-    isDate(v) { try { Date.prototype.getTime.call(v); return true; } catch { return false; } },
-    isRegExp(v) { return objToString.call(v) === '[object RegExp]'; },
-    isMap(v) { try { Map.prototype.has.call(v, undefined); return true; } catch { return false; } },
-    isSet(v) { try { Set.prototype.has.call(v, undefined); return true; } catch { return false; } },
-    isWeakMap(v) { try { WeakMap.prototype.has.call(v, {}); return true; } catch { return false; } },
-    isWeakSet(v) { try { WeakSet.prototype.has.call(v, {}); return true; } catch { return false; } },
-    isPromise(v) { return objToString.call(v) === '[object Promise]'; },
-    isAsyncFunction(v) { return objToString.call(v) === '[object AsyncFunction]'; },
-    isGeneratorFunction(v) { return objToString.call(v) === '[object GeneratorFunction]'; },
-    isGeneratorObject(v) { const tag = objToString.call(v); return tag === '[object Generator]' || tag === '[object AsyncGenerator]'; },
-    isMapIterator(v) { return objToString.call(v) === '[object Map Iterator]'; },
-    isSetIterator(v) { return objToString.call(v) === '[object Set Iterator]'; },
-    isArgumentsObject(v) { return objToString.call(v) === '[object Arguments]'; },
-    isBooleanObject(v) { if (typeof v !== 'object' || v === null) return false; try { Boolean.prototype.valueOf.call(v); return true; } catch { return false; } },
-    isNumberObject(v) { if (typeof v !== 'object' || v === null) return false; try { Number.prototype.valueOf.call(v); return true; } catch { return false; } },
-    isStringObject(v) { if (typeof v !== 'object' || v === null) return false; try { String.prototype.valueOf.call(v); return true; } catch { return false; } },
-    isSymbolObject(v) { if (typeof v !== 'object' || v === null) return false; try { Symbol.prototype.valueOf.call(v); return true; } catch { return false; } },
-    isBigIntObject(v) { if (typeof v !== 'object' || v === null) return false; try { BigInt.prototype.valueOf.call(v); return true; } catch { return false; } },
-    isBoxedPrimitive(v) { return utilTypes.isBooleanObject(v) || utilTypes.isNumberObject(v) || utilTypes.isStringObject(v) || utilTypes.isSymbolObject(v) || utilTypes.isBigIntObject(v); },
-    isNativeError(v) { return v instanceof Error || objToString.call(v) === '[object Error]' || objToString.call(v) === '[object DOMException]'; },
-    isModuleNamespaceObject(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object Module]'); },
-    isProxy() { return false; },
-    isExternal() { return false; },
-    isCryptoKey(v) { return Boolean(v && typeof v === 'object' && objToString.call(v) === '[object CryptoKey]'); },
-    isKeyObject(v) { return Boolean(v && typeof v === 'object' && typeof v.asymmetricKeyType !== 'undefined'); },
-  };
-  for (const k of Object.keys(extraUtilTypes)) {
-    if (typeof utilTypes[k] !== 'function') utilTypes[k] = extraUtilTypes[k];
-  }
   if (typeof globalThis.TextEncoder === 'function') utilApi.TextEncoder = globalThis.TextEncoder;
   if (typeof globalThis.TextDecoder === 'function') utilApi.TextDecoder = globalThis.TextDecoder;
 
@@ -510,7 +337,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       throw err;
     }
     if (message instanceof Error) throw message;
-    const fmtVal = v => typeof v === 'string' ? `'${v}'` : inspectValue(v, {}, 0, null);
+    const fmtVal = v => typeof v === 'string' ? `'${v}'` : inspectValue(v);
     const op = operator !== undefined ? operator : (message !== undefined ? 'fail' : '!=');
     const msg = typeof message === 'string' ? message : `${fmtVal(actual)} ${op} ${fmtVal(expected)}`;
     const err = new AssertionError({ actual, expected, operator: op, message: msg });
@@ -859,7 +686,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
   ConsoleCtor.prototype.debug = ConsoleCtor.prototype.log;
   ConsoleCtor.prototype.warn = function(...args) { consoleWrite(this._stderr, this._ignoreErrors, ' '.repeat(this._groupIndent) + format(...args)); };
   ConsoleCtor.prototype.error = ConsoleCtor.prototype.warn;
-  ConsoleCtor.prototype.dir = function(obj, opts) { consoleWrite(this._stdout, this._ignoreErrors, inspectValue(obj, opts || {}, 0, null)); };
+  ConsoleCtor.prototype.dir = function(obj, opts) { consoleWrite(this._stdout, this._ignoreErrors, inspectValue(obj, { customInspect: false, ...opts })); };
   ConsoleCtor.prototype.assert = function(expr, ...args) {
     if (!expr) consoleWrite(this._stderr, this._ignoreErrors, args.length ? 'Assertion failed: ' + format(...args) : 'Assertion failed');
   };
@@ -1172,12 +999,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         return fn.apply(this, args);
       };
-    };
-  }
-  if (typeof utilApi.stripVTControlCharacters !== 'function') {
-    utilApi.stripVTControlCharacters = function stripVTControlCharacters(str) {
-      if (typeof str !== 'string') argError('ERR_INVALID_ARG_TYPE', 'The "str" argument must be of type string');
-      return str.replace(/\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g, '');
     };
   }
   if (typeof utilApi.styleText !== 'function') {
@@ -3995,21 +3816,6 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         v8_enable_i18n_support: 1,
         v8_enable_temporal_support: 0,
       },
-    };
-  }
-  if (globalThis.process && typeof globalThis.process.memoryUsage !== 'function') {
-    const memoryUsage = function memoryUsage() {
-      return { rss: 32 * 1024 * 1024, heapTotal: 8 * 1024 * 1024, heapUsed: 4 * 1024 * 1024, external: 1024 * 1024, arrayBuffers: 512 * 1024 };
-    };
-    memoryUsage.rss = function rss() { return 32 * 1024 * 1024; };
-    globalThis.process.memoryUsage = memoryUsage;
-  } else if (globalThis.process && typeof globalThis.process.memoryUsage === 'function' && typeof globalThis.process.memoryUsage.rss !== 'function') {
-    globalThis.process.memoryUsage.rss = function rss() { return globalThis.process.memoryUsage().rss || 32 * 1024 * 1024; };
-  }
-  if (globalThis.process && typeof globalThis.process.cpuUsage !== 'function') {
-    globalThis.process.cpuUsage = function cpuUsage(prev) {
-      const u = 1000, s = 500;
-      return prev ? { user: Math.max(0, u - (prev.user || 0)), system: Math.max(0, s - (prev.system || 0)) } : { user: u, system: s };
     };
   }
 

@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 binary, scripts = [str(Path(p).resolve()) for p in sys.argv[1:3]]
-prefix = [binary] + ([] if '--reference' in sys.argv[3:] else ['run'])
+prefix = [binary] + ([] if '--reference' in sys.argv[3:] else ['run-profile'])
 rng = random.Random(0x4E4554)
 validators = []
 for version, Address in [(4, ipaddress.IPv4Address), (6, ipaddress.IPv6Address)]:

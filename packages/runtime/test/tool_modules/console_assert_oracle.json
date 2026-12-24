@@ -1,5 +1,5 @@
 {
-  "node": "v26.10.0",
+  "bun": "1.4.4",
   "cases": [
     {
       "name": "surface",
@@ -89,22 +89,22 @@
     {
       "name": "empty_message",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a200a"
+      "stderr_hex": "0a"
     },
     {
       "name": "literal",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a206c69746572616c206661696c7572650a"
+      "stderr_hex": "6c69746572616c206661696c7572650a"
     },
     {
       "name": "unicode",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a20e282acf09f98800a"
+      "stderr_hex": "e282acf09f98800a"
     },
     {
       "name": "nul",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a206265666f72650061667465720a"
+      "stderr_hex": "6265666f72650061667465720a"
     },
     {
       "name": "native_log_unpaired",
@@ -119,102 +119,102 @@
     {
       "name": "unpaired_surrogate",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a206265666f7265efbfbd61667465720a"
+      "stderr_hex": "6265666f7265efbfbd61667465720a"
     },
     {
       "name": "multiline",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a2066697273740a7365636f6e640d0a74686972640a"
+      "stderr_hex": "66697273740a7365636f6e640d0a74686972640a"
     },
     {
       "name": "undefined_message",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c656420756e646566696e65640a"
+      "stderr_hex": "756e646566696e65640a"
     },
     {
       "name": "null_message",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c6564206e756c6c0a"
+      "stderr_hex": "6e756c6c0a"
     },
     {
       "name": "boolean_message",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65642066616c73650a"
+      "stderr_hex": "66616c73650a"
     },
     {
       "name": "number_message",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65642034320a"
+      "stderr_hex": "34320a"
     },
     {
       "name": "negative_zero_message",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c6564202d300a"
+      "stderr_hex": "2d300a"
     },
     {
       "name": "bigint_message",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c656420376e0a"
+      "stderr_hex": "376e0a"
     },
     {
       "name": "symbol_message",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65642053796d626f6c286d657373616765290a"
+      "stderr_hex": "53796d626f6c286d657373616765290a"
     },
     {
       "name": "extra_primitives",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a206d657373616765202d3020376e2053796d626f6c28782920756e646566696e6564206e756c6c20747275650a"
+      "stderr_hex": "6d657373616765202d3020376e2053796d626f6c28782920756e646566696e6564206e756c6c20747275650a"
     },
     {
       "name": "string_substitution",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a2076616c756520746578740a"
+      "stderr_hex": "76616c756520746578740a"
     },
     {
       "name": "primitive_substitution",
-      "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a20376e7c53796d626f6c2878297c2d307c6e756c6c0a"
+      "stdout_hex": "544852455720547970654572726f720a",
+      "stderr_hex": "377c"
     },
     {
       "name": "number_substitution",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a20322e357c327c322e350a"
+      "stderr_hex": "327c327c322e350a"
     },
     {
       "name": "nonfinite_substitution",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a20496e66696e6974797c4e614e7c496e66696e6974790a"
+      "stderr_hex": "4e614e7c4e614e7c496e66696e6974790a"
     },
     {
       "name": "negative_zero_substitution",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a202d307c2d307c307c300a"
+      "stderr_hex": "307c307c307c300a"
     },
     {
       "name": "bigint_substitution",
-      "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a20376e7c376e7c376e7c370a"
+      "stdout_hex": "544852455720547970654572726f720a",
+      "stderr_hex": "377c"
     },
     {
       "name": "symbol_substitution",
-      "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a2053796d626f6c2878297c4e614e7c4e614e7c4e614e0a"
+      "stdout_hex": "544852455720547970654572726f720a",
+      "stderr_hex": ""
     },
     {
       "name": "json_object",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a207b2261223a312c2262223a22e282ac227d0a"
+      "stderr_hex": "7b2261223a312c2262223a22e282ac227d0a"
     },
     {
       "name": "json_undefined",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a20756e646566696e65640a"
+      "stderr_hex": "0a"
     },
     {
       "name": "json_hook",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a207b2261637475616c223a317d0a"
+      "stderr_hex": "7b2261637475616c223a317d0a"
     },
     {
       "name": "json_throw_identity",
@@ -224,32 +224,32 @@
     {
       "name": "ignored_style",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a207374796c65640a"
+      "stderr_hex": "7374796c65640a"
     },
     {
       "name": "percent_without_args",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a2025250a"
+      "stderr_hex": "25250a"
     },
     {
       "name": "percent_with_args",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a202520370a"
+      "stderr_hex": "2520370a"
     },
     {
       "name": "unknown_format",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a20756e6b6e6f776e202571207468656e20372065787472610a"
+      "stderr_hex": "756e6b6e6f776e202571207468656e20372065787472610a"
     },
     {
       "name": "missing_format_args",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a207820256420250a"
+      "stderr_hex": "782025642025250a"
     },
     {
       "name": "detached",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a2064657461636865640a"
+      "stderr_hex": "64657461636865640a"
     },
     {
       "name": "nonconstructible",
@@ -258,23 +258,43 @@
     },
     {
       "name": "warn_override",
-      "stdout_hex": "4f4b0a",
-      "stderr_hex": ""
+      "stdout_hex": "5741524e2043414c4c5320300a4f4b0a",
+      "stderr_hex": "7261772076616c75650a"
     },
     {
       "name": "warn_getter_throw",
+      "stdout_hex": "5741524e20524541445320300a4f4b0a",
+      "stderr_hex": "780a"
+    },
+    {
+      "name": "inspected_values",
       "stdout_hex": "4f4b0a",
+      "stderr_hex": "7b0a2020613a20312c0a2020623a205b20312c202274776f22205d2c0a7d204d6170283129207b0a2020226b223a207b0a20202020763a20312c0a20207d2c0a7d20536574283129207b0a2020312c0a7d205b46756e6374696f6e3a206e616d65645d0a"
+    },
+    {
+      "name": "object_formats",
+      "stdout_hex": "4f4b0a",
+      "stderr_hex": "7b0a2020613a20312c0a7d7c7b0a2020623a207b0a20202020633a20322c0a20207d2c0a7d0a"
+    },
+    {
+      "name": "circular_object",
+      "stdout_hex": "4f4b0a",
+      "stderr_hex": "7b0a20206e616d653a20226c6f6f70222c0a202073656c663a205b43697263756c61725d2c0a7d0a"
+    },
+    {
+      "name": "circular_json",
+      "stdout_hex": "544852455720547970654572726f720a",
       "stderr_hex": ""
     },
     {
       "name": "poisoned_conversions",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a20376e7c322e357c327c322e350a"
+      "stderr_hex": "377c327c327c322e350a"
     },
     {
       "name": "replaced_global",
       "stdout_hex": "4f4b0a",
-      "stderr_hex": "417373657274696f6e206661696c65643a206f726967696e616c20636f6e736f6c650a"
+      "stderr_hex": "6f726967696e616c20636f6e736f6c650a"
     }
   ]
 }

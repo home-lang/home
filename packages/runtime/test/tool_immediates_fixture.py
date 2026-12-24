@@ -6,7 +6,7 @@ import sys
 
 binary, script = [str(Path(p).resolve()) for p in sys.argv[1:3]]
 flags = sys.argv[3:]
-prefix = [binary] + ([] if '--node' in flags else ['run']) + [script]
+prefix = [binary] + ([] if '--node' in flags else ['run-profile']) + [script]
 if '--context' in flags:
     context = subprocess.run(prefix, capture_output=True, timeout=30)
     assert context.returncode == 0, context.stdout + context.stderr

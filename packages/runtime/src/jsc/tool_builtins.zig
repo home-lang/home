@@ -31,7 +31,12 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_spawn ++ "\n;\n" ++
         minified_js.tool_exec ++ "\n;\n" ++
         minified_js.tool_sqlite ++ "\n;\n" ++
+        minified_js.tool_inspect ++ "\n;\n" ++
+        // Both ports are single factory expressions.
+        "globalThis.__home_tool_inspect_node_port = " ++ minified_js.tool_inspect_node ++ "\n;\n" ++
+        "globalThis.__home_tool_inspect_bun_port = " ++ minified_js.tool_inspect_bun ++ "\n;\n" ++
         minified_js.tool_v8 ++ "\n;\n" ++
+        minified_js.tool_memory ++ "\n;\n" ++
         minified_js.tool_net ++ "\n;\n" ++
         minified_js.tool_dns ++ "\n;\n" ++
         minified_js.tool_path_win32 ++ "\n;\n" ++

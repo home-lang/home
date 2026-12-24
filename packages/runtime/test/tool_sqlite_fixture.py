@@ -17,7 +17,7 @@ def checked(argv):
 def main():
     with tempfile.TemporaryDirectory(prefix='home-native-sqlite-') as directory:
         database = Path(directory) / 'actual.sqlite'
-        output = checked([sys.argv[1], 'run', sys.argv[2], str(database)])
+        output = checked([sys.argv[1], 'run-profile', sys.argv[2], str(database)])
         lines = output.splitlines()
         assert len(lines) == 2 and lines[0].startswith('BUN SQLITE CORE RESULTS '), output
         ledger = json.loads(lines[0].removeprefix('BUN SQLITE CORE RESULTS '))
@@ -31,7 +31,7 @@ def main():
                 (1, 'real SQLite 🌍', b'\0\1\xff'), (2, 'transaction', b'')]
             independent.execute('INSERT INTO persisted VALUES(?,?,?)', (3, 'written by independent sqlite3', b'\x10\x20'))
             independent.commit()
-        observed = checked([sys.argv[1], 'run', sys.argv[3], str(database)])
+        observed = checked([sys.argv[1], 'run-profile', sys.argv[3], str(database)])
         assert observed == 'SQLITE INDEPENDENT UPDATE OBSERVED\n', observed
         print(lines[0])
         print(lines[1])

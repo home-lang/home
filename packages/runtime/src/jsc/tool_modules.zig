@@ -8,6 +8,7 @@ const std = @import("std");
 const bun = @import("bun");
 const callback = @import("callback.zig");
 const evaluate = @import("evaluate.zig");
+const standalone = @import("tool_standalone.zig");
 const extern_fns = @import("extern_fns.zig");
 const opaques = @import("opaques.zig");
 const package_exports = @import("tool_package_exports.zig");
@@ -48,6 +49,12 @@ const TranspileBundleModuleOut = extern struct {
     export_names_len: usize = 0,
     star_exports_ptr: ?[*]u8 = null,
     star_exports_len: usize = 0,
+    dynamic_imports_ptr: ?[*]u8 = null,
+    dynamic_imports_len: usize = 0,
+    requires_ptr: ?[*]u8 = null,
+    requires_len: usize = 0,
+    mappings_ptr: ?[*]u8 = null,
+    mappings_len: usize = 0,
     error_ptr: ?[*]u8 = null,
     error_len: usize = 0,
     is_esm: u8 = 0,
@@ -67,6 +74,7 @@ extern fn home_tsc_transpile_bundle_module(
     path_ptr: [*]const u8,
     path_len: usize,
     is_tsx: u8,
+    want_mappings: u8,
     out: *TranspileBundleModuleOut,
 ) callconv(.c) c_int;
 extern fn home_tsc_transpile_esm_source_ex(
@@ -625,9 +633,10 @@ fn transpileBundleModuleNative(
     const path = valueToOwnedUtf8(c, args[1].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(path);
     const is_tsx: u8 = if (count > 2 and args[2] != null and extern_fns.JSValueToBoolean(c, args[2])) 1 else 0;
+    const want_mappings: u8 = if (count > 3 and args[3] != null and extern_fns.JSValueToBoolean(c, args[3])) 1 else 0;
     const result = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     var out: TranspileBundleModuleOut = .{};
-    const rc = home_tsc_transpile_bundle_module(source.ptr, source.len, path.ptr, path.len, is_tsx, &out);
+    const rc = home_tsc_transpile_bundle_module(source.ptr, source.len, path.ptr, path.len, is_tsx, want_mappings, &out);
     defer {
         home_tsc_free_bytes(out.emitted_ptr, out.emitted_len);
         home_tsc_free_bytes(out.meta_ptr, out.meta_len);
@@ -637,6 +646,9 @@ fn transpileBundleModuleNative(
         home_tsc_free_bytes(out.static_imports_ptr, out.static_imports_len);
         home_tsc_free_bytes(out.export_names_ptr, out.export_names_len);
         home_tsc_free_bytes(out.star_exports_ptr, out.star_exports_len);
+        home_tsc_free_bytes(out.dynamic_imports_ptr, out.dynamic_imports_len);
+        home_tsc_free_bytes(out.requires_ptr, out.requires_len);
+        home_tsc_free_bytes(out.mappings_ptr, out.mappings_len);
         home_tsc_free_bytes(out.error_ptr, out.error_len);
     }
     if (rc != 0 or out.emitted_ptr == null) {
@@ -652,9 +664,45 @@ fn transpileBundleModuleNative(
     if (out.static_imports_ptr) |p| setProperty(c, result, "staticImports", stringValue(c, p[0..out.static_imports_len]));
     if (out.export_names_ptr) |p| setProperty(c, result, "exportNames", stringValue(c, p[0..out.export_names_len]));
     if (out.star_exports_ptr) |p| setProperty(c, result, "starExports", stringValue(c, p[0..out.star_exports_len]));
+    if (out.dynamic_imports_ptr) |p| setProperty(c, result, "dynamicImports", stringValue(c, p[0..out.dynamic_imports_len]));
+    if (out.requires_ptr) |p| setProperty(c, result, "requires", stringValue(c, p[0..out.requires_len]));
+    if (out.mappings_ptr) |p| setProperty(c, result, "mappings", stringValue(c, p[0..out.mappings_len]));
     setProperty(c, result, "esModule", extern_fns.JSValueMakeBoolean(c, out.is_esm != 0));
     setProperty(c, result, "topLevelAwait", extern_fns.JSValueMakeBoolean(c, out.top_await != 0));
     return @ptrCast(result);
+}
+
+/// `(target)` reports whether this executable can serve that platform.
+/// `(outfile, payload, bytecode, executable)` writes a standalone executable
+/// and returns an error name, or undefined on success.
+fn packStandaloneNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    const c = ctx orelse return null;
+    const allocator = std.heap.smp_allocator;
+    if (count == 0 or args[0] == null) return stringValue(c, "InvalidArguments");
+    const name = valueToOwnedUtf8(c, args[0].?, allocator) orelse return stringValue(c, "OutOfMemory");
+    defer allocator.free(name);
+    if (count == 1) return extern_fns.JSValueMakeBoolean(c, standalone.isHostCompileTargetSupported(name));
+    if (count < 4 or args[1] == null or args[2] == null or args[3] == null) return stringValue(c, "InvalidArguments");
+    const source = valueToOwnedUtf8(c, args[1].?, allocator) orelse return stringValue(c, "OutOfMemory");
+    defer allocator.free(source);
+    const executable = valueToOwnedUtf8(c, args[3].?, allocator) orelse return stringValue(c, "OutOfMemory");
+    defer allocator.free(executable);
+    const from: ?[]const u8 = if (executable.len > 0) executable else null;
+    if (extern_fns.JSValueToBoolean(c, args[2])) {
+        const section = standalone.bytecodeSection(allocator, source) catch return stringValue(c, "OutOfMemory");
+        defer allocator.free(section);
+        standalone.write(name, section, standalone.FLAG_BYTECODE, from) catch |err| return stringValue(c, @errorName(err));
+    } else {
+        standalone.write(name, source, standalone.FLAG_PREEMITTED, from) catch |err| return stringValue(c, @errorName(err));
+    }
+    return extern_fns.JSValueMakeUndefined(c);
 }
 
 const install_glue = @embedFile("tool_modules.js");
@@ -682,6 +730,7 @@ pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, glob
     callback.registerCallback(ctx, global, "__home_tool_resolve_module", resolveModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_transpile_virtual_module", transpileVirtualModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_bundle_transpile", transpileBundleModuleNative);
+    callback.registerCallback(ctx, global, "__home_tool_pack_standalone", packStandaloneNative);
     if (comptime !@import("build_options").use_zig_js)
         callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-module-install", 1) catch return;

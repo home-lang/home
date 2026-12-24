@@ -227,7 +227,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   }
 
   function fmt(v) {
-    try { return inspectValue(v, { depth: 3 }, 0, null); } catch { return String(v); }
+    try { return inspectValue(v, { depth: 3 }); } catch { return String(v); }
   }
 
   // ---- Bun .snap v1 snapshot engine & bunfig.toml [test] preload loader ----

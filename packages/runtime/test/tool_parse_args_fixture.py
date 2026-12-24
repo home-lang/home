@@ -2,7 +2,7 @@
 from pathlib import Path
 import json,subprocess,sys
 binary,script=[str(Path(p).resolve()) for p in sys.argv[1:3]]
-argv=[binary]+([] if '--node' in sys.argv[3:] else ['run'])+[script]
+argv=[binary]+([] if '--node' in sys.argv[3:] else ['run-profile'])+[script]
 child=subprocess.run(argv,capture_output=True,timeout=45)
 assert child.returncode==0,(child.returncode,child.stdout,child.stderr)
 assert not child.stderr,child.stderr

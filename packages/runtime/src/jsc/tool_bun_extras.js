@@ -3,7 +3,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   'use strict';
   const {
     bunApi, Buffer, cryptoApi, zlibApi, urlApi, posixPath, childProcess,
-    timers, isDeepStrictEqual, isDeepEqual, inspectValue, fs, sqliteApi,
+    timers, isDeepStrictEqual, isDeepEqual, bunInspect, promiseState, fs, sqliteApi,
     nativePasswordHash, nativePasswordVerify,
   } = deps;
 
@@ -259,7 +259,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
 
   bunApi.pathToFileURL = urlApi.pathToFileURL;
   bunApi.fileURLToPath = urlApi.fileURLToPath;
-  bunApi.inspect = function inspect(val, opts) { return inspectValue(val, opts, 0, null); };
+  bunApi.inspect = bunInspect.inspect;
+  bunApi.inspect.table = bunInspect.inspectTable;
+  bunApi.inspect.custom = Symbol.for('nodejs.util.inspect.custom');
 
   // Bun.semver (order + satisfies)
   function parseSemver(v) {
@@ -761,29 +763,6 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   bunApi.Cookie = Cookie;
   bunApi.CookieMap = CookieMap;
 
-  // ---- Bun.inspect.table ----
-  bunApi.inspect.table = function table(tabularData, properties) {
-    if (!Array.isArray(tabularData) || tabularData.length === 0) return '';
-    const rows = tabularData.map((row, idx) => {
-      if (row && typeof row === 'object') return { '(index)': idx, ...row };
-      return { '(index)': idx, Values: row };
-    });
-    const cols = properties && Array.isArray(properties)
-      ? ['(index)', ...properties]
-      : Array.from(new Set(rows.flatMap(r => Object.keys(r))));
-    const widths = cols.map(c => Math.max(c.length, ...rows.map(r => String(r[c] ?? '').length)));
-    const sep = (l, m, r, f) => l + widths.map(w => f.repeat(w + 2)).join(m) + r;
-    const fmtRow = vals => '│ ' + vals.map((v, i) => String(v).padEnd(widths[i])).join(' │ ') + ' │';
-    const lines = [
-      sep('┌', '┬', '┐', '─'),
-      fmtRow(cols),
-      sep('├', '┼', '┤', '─'),
-      ...rows.map(r => fmtRow(cols.map(c => r[c] === undefined ? '' : String(r[c])))),
-      sep('└', '┴', '┘', '─'),
-    ];
-    return lines.join('\n') + '\n';
-  };
-
   // ---- Bun.ArrayBufferSink ----
   class ArrayBufferSink {
     constructor() {
@@ -823,11 +802,15 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   bunApi.ArrayBufferSink = ArrayBufferSink;
 
   // ---- Bun.peek ----
+  // A settled promise's value or reason, else the argument itself; neither
+  // form marks a rejection as handled.
   function peek(val) {
-    return val;
+    const details = promiseState(val);
+    return details === undefined || details.state === 'pending' ? val : details.result;
   }
   peek.status = function status(val) {
-    return (val && typeof val.then === 'function') ? 'pending' : 'fulfilled';
+    const details = promiseState(val);
+    return details === undefined ? 'fulfilled' : details.state;
   };
   bunApi.peek = peek;
 

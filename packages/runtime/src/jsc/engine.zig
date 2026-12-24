@@ -87,6 +87,24 @@ pub const Engine = struct {
         };
     }
 
+    /// Construct the realm behind `home <file>`, `home run`, `home test` and
+    /// `home eval`. A command-line process runs trusted programs of unbounded
+    /// length, exactly like Node and Bun, so it needs two things the embedding
+    /// defaults of zig-js do not give it:
+    ///   - a collected heap. The default zig-js realm is an arena that frees
+    ///     nothing until teardown, so every bundler, type checker or test
+    ///     suite grew until the process was killed.
+    ///   - no evaluation step ceiling. The default ceiling guards hosts that
+    ///     run untrusted snippets and turned long, finite programs into
+    ///     `RangeError: evaluation step budget exceeded`.
+    pub fn initProcess(allocator: std.mem.Allocator) !Engine {
+        const engine = try initGarbageCollected(allocator, true);
+        if (comptime @hasDecl(build_options, "use_zig_js") and build_options.use_zig_js) {
+            extern_fns.ZJSContextSetStepBudget(engine.context, std.math.maxInt(u64));
+        }
+        return engine;
+    }
+
     /// Tear down the engine and release the underlying VM. Currently
     /// panics; M3 fills in the body by calling `JSGlobalContextRelease`.
     pub fn deinit(self: *Engine) void {

@@ -148,7 +148,7 @@
   const records = Object.create(null);
   const builtinRecords = Object.create(null);
   // Preserve emitted ESM identity while adapting genuine CommonJS values.
-  globalThis.__importDefault = function(value) {
+  const importDefault = globalThis.__importDefault = function(value) {
     return value && value.__esModule ? value : { default: value };
   };
   const processEventMethods = new Set([
@@ -168,7 +168,7 @@
     }
     return member;
   }
-  globalThis.__importStar = function(value) {
+  const importStar = globalThis.__importStar = function(value) {
     if (value && value.__esModule) return value;
     const namespace = {};
     if (value !== null && value !== undefined) Object.keys(Object(value)).forEach(function(key) {
@@ -366,6 +366,8 @@
       }
       return mod.exports;
     }
+    staticImport.toDefault = importDefault;
+    staticImport.toStar = importStar;
     function dynamicImport(specifier, options) {
       let request;
       let urlSuffix = '';

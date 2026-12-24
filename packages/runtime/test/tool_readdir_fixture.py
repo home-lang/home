@@ -22,7 +22,7 @@ def main():
             endpoint.bind(str(root / "socket"))
         # Python only creates native fixture nodes; JS always executes on the
         # passed Home artifact. No reference runtime or emulated listing.
-        return subprocess.call([sys.argv[1], "run", sys.argv[2], directory])
+        return subprocess.call([sys.argv[1], "run-profile", sys.argv[2], directory])
 
 
 if __name__ == "__main__":

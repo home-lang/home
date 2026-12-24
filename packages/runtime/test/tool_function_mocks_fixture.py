@@ -8,7 +8,7 @@ import sys
 def main():
     binary, scripts = [str(Path(p).resolve()) for p in sys.argv[1:3]]
     reference = '--reference' in sys.argv[3:]
-    prefix = [binary] + ([] if reference else ['run'])
+    prefix = [binary] + ([] if reference else ['run-profile'])
     child = subprocess.run(prefix + [str(Path(scripts) / 'bun_function_mocks.mjs')], capture_output=True, timeout=60)
     assert child.returncode == 0 and child.stderr == b'', (child.returncode, child.stdout, child.stderr)
     lines = child.stdout.decode().splitlines()

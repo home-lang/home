@@ -220,6 +220,17 @@ pub const Options = struct {
     /// never rewritten. Default false keeps standard `tsc --module commonjs`
     /// emit unchanged.
     live_cjs_imports: bool = false,
+    /// Host-only: define the export getters of top-level function declarations
+    /// ahead of the import prelude, so a cyclic importer observes them as ES
+    /// module linking requires. Implied by `commonjs_eval_deps_binding`, which
+    /// additionally calls the host back between linking and evaluation.
+    hoist_cjs_function_exports: bool = false,
+    /// Callee expressions for the `esModuleInterop` helpers. tsc spells them as
+    /// free identifiers, which any same-named declaration in the module would
+    /// capture; a host that supplies a collision-free binding can reach them
+    /// through it instead.
+    interop_default_helper: []const u8 = "__importDefault",
+    interop_star_helper: []const u8 = "__importStar",
     /// `esModuleInterop` — when true and module_kind is commonjs,
     /// inject `__importDefault` / `__importStar` helper calls so
     /// `import x from "y"` works against CJS modules without
@@ -1201,8 +1212,8 @@ pub const Printer = struct {
             // exported top-level FunctionDeclarations and re-export bindings
             // before any dependency body executes so cyclic importers observe
             // live function exports (including through `export *` / named re-exports).
-            if (self.options.commonjs_eval_deps_binding) |eval_deps_binding| {
-                try self.emitHoistedCjsPrelude(stmts[first_statement..], eval_deps_binding);
+            if (self.hoistsCjsFunctionExports()) {
+                try self.emitHoistedCjsPrelude(stmts[first_statement..], self.options.commonjs_eval_deps_binding);
             }
             for (stmts[first_statement..]) |stmt| {
                 if (self.hir.kindOf(stmt) != .import_decl) continue;
@@ -2106,7 +2117,7 @@ pub const Printer = struct {
             try self.write(self.options.newline);
             self.depth += 1;
             try self.indent();
-            try self.printNonIndentStatement(body);
+            try self.printMappedClauseStatement(body);
             self.depth -= 1;
         }
     }
@@ -2163,7 +2174,7 @@ pub const Printer = struct {
             try self.write(self.options.newline);
             self.depth += 1;
             try self.indent();
-            try self.printNonIndentStatement(p.then_branch);
+            try self.printMappedClauseStatement(p.then_branch);
             self.depth -= 1;
             try self.write(self.options.newline);
             try self.indent();
@@ -2172,7 +2183,7 @@ pub const Printer = struct {
             try self.write(self.options.newline);
             self.depth += 1;
             try self.indent();
-            try self.printNonIndentStatement(p.then_branch);
+            try self.printMappedClauseStatement(p.then_branch);
             self.depth -= 1;
             if (has_else) {
                 try self.write(self.options.newline);
@@ -2188,15 +2199,23 @@ pub const Printer = struct {
             } else if (self.hir.kindOf(els) == .if_stmt) {
                 // `else if …` — the recursive printIf supplies the keyword.
                 try self.write(" ");
+                try self.mapAt(self.hir.spanOf(els).start);
                 try self.printIf(els);
             } else {
                 try self.write(self.options.newline);
                 self.depth += 1;
                 try self.indent();
-                try self.printNonIndentStatement(els);
+                try self.printMappedClauseStatement(els);
                 self.depth -= 1;
             }
         }
+    }
+
+    /// A brace-less clause body is a statement of its own: it needs the mapping
+    /// `printStatement` records, or an error thrown there reports the clause head.
+    fn printMappedClauseStatement(self: *Printer, node: NodeId) anyerror!void {
+        try self.mapAt(self.hir.spanOf(node).start);
+        try self.printNonIndentStatement(node);
     }
 
     /// Like `printStatement` but does NOT lead with the indent prefix —
@@ -2310,7 +2329,7 @@ pub const Printer = struct {
             try self.write(self.options.newline);
             self.depth += 1;
             try self.indent();
-            try self.printNonIndentStatement(p.body);
+            try self.printMappedClauseStatement(p.body);
             self.depth -= 1;
             try self.write(self.options.newline);
             try self.indent();
@@ -8841,6 +8860,11 @@ pub const Printer = struct {
         try self.write("\")");
     }
 
+    fn writeInteropCall(self: *Printer, helper: []const u8) !void {
+        try self.write(helper);
+        try self.write("(");
+    }
+
     fn printImportCjs(self: *Printer, node: NodeId, imp: hir_mod.ImportPayload) !void {
         const module_str = self.interner.get(imp.raw_module orelse imp.module);
         const named = hir_mod.importNamed(self.hir, node);
@@ -8893,7 +8917,7 @@ pub const Printer = struct {
                 try self.write("const ");
                 try self.printRawIdentifier(imp.namespace_binding);
                 try self.write(" = ");
-                if (self.options.es_module_interop) try self.write("__importStar(");
+                if (self.options.es_module_interop) try self.writeInteropCall(self.options.interop_star_helper);
                 try self.write(owned_temp);
                 if (self.options.es_module_interop) try self.write(")");
                 try self.writeSemi();
@@ -8909,7 +8933,7 @@ pub const Printer = struct {
             try self.printExpression(imp.default_binding);
             try self.write(" = ");
             if (self.options.es_module_interop) {
-                try self.write("__importDefault(");
+                try self.writeInteropCall(self.options.interop_default_helper);
                 try self.printStaticImport(module_str);
                 try self.write(").default");
             } else {
@@ -8925,7 +8949,7 @@ pub const Printer = struct {
             try self.printExpression(imp.namespace_binding);
             try self.write(" = ");
             if (self.options.es_module_interop) {
-                try self.write("__importStar(");
+                try self.writeInteropCall(self.options.interop_star_helper);
                 try self.printStaticImport(module_str);
                 try self.write(")");
             } else {
@@ -8974,7 +8998,7 @@ pub const Printer = struct {
             try self.printExpression(imp.default_binding);
             try self.write(" = ");
             if (self.options.es_module_interop) {
-                try self.write("__importDefault(");
+                try self.writeInteropCall(self.options.interop_default_helper);
                 try self.write(temp);
                 try self.write(").default");
             } else {
@@ -9002,7 +9026,7 @@ pub const Printer = struct {
             try self.write("const ");
             try self.printExpression(imp.namespace_binding);
             try self.write(" = ");
-            if (self.options.es_module_interop) try self.write("__importStar(");
+            if (self.options.es_module_interop) try self.writeInteropCall(self.options.interop_star_helper);
             try self.write(temp);
             if (self.options.es_module_interop) try self.write(")");
             try self.writeSemi();
@@ -9608,7 +9632,11 @@ pub const Printer = struct {
         }
     }
 
-    fn emitHoistedCjsPrelude(self: *Printer, stmts: []const NodeId, eval_deps_binding: []const u8) !void {
+    fn hoistsCjsFunctionExports(self: *const Printer) bool {
+        return self.options.hoist_cjs_function_exports or self.options.commonjs_eval_deps_binding != null;
+    }
+
+    fn emitHoistedCjsPrelude(self: *Printer, stmts: []const NodeId, eval_deps_hook: ?[]const u8) !void {
         var top_fn_names: std.AutoHashMapUnmanaged(StringId, void) = .empty;
         defer top_fn_names.deinit(self.gpa);
         for (stmts) |stmt| {
@@ -9654,6 +9682,7 @@ pub const Printer = struct {
             }
         }
         if (!has_hoisted_fn and !has_re_export) return;
+        const eval_deps_binding = eval_deps_hook orelse return;
         try self.write(eval_deps_binding);
         if (has_re_export) {
             try self.write("(function () { ");
@@ -9683,7 +9712,7 @@ pub const Printer = struct {
                         // Named `export default function f() {}` / `export default class C {}`:
                         // emit declaration, then export its binding (unless already hoisted as a live getter).
                         try self.printNonIndentStatement(ex.decl);
-                        if (self.options.commonjs_eval_deps_binding != null and self.isHoistedCjsFnDecl(ex.decl)) return;
+                        if (self.hoistsCjsFunctionExports() and self.isHoistedCjsFnDecl(ex.decl)) return;
                         if (self.options.live_cjs_imports) {
                             try self.printCjsExportGetterStart("default");
                             try self.write(name_str);
@@ -9710,7 +9739,7 @@ pub const Printer = struct {
         // Exported declarations expose the local binding(s) through getters.
         if (ex.decl != hir_mod.none_node_id) {
             try self.printNonIndentStatement(ex.decl);
-            if (self.options.commonjs_eval_deps_binding != null and self.isHoistedCjsFnDecl(ex.decl)) return;
+            if (self.hoistsCjsFunctionExports() and self.isHoistedCjsFnDecl(ex.decl)) return;
             try self.emitCjsExportGettersForDecl(ex.decl);
             return;
         }
@@ -16889,6 +16918,73 @@ test "emit: cjs default import emits full __importDefault(...).default pattern" 
     const out = try emitWithOpts("import x from \"./y\";", .{ .module_kind = .commonjs, .es_module_interop = true });
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "const x = __importDefault(require(\"./y\")).default") != null);
+}
+
+test "emit: interop helpers resolve through a host binding instead of a capturable name" {
+    const source =
+        \\import * as ns from "./a";
+        \\import d, * as both from "./b";
+        \\function __importStar(v) { return v; }
+        \\export const out = [ns, d, both];
+    ;
+    const out = try emitWithOpts(source, .{
+        .module_kind = .commonjs,
+        .commonjs_import_binding = "__imp",
+        .live_cjs_imports = true,
+        .interop_default_helper = "__imp.toDefault",
+        .interop_star_helper = "__imp.toStar",
+    });
+    defer T.allocator.free(out);
+    try T.expect(std.mem.indexOf(u8, out, "const ns = __imp.toStar(__imp(\"./a\"));") != null);
+    try T.expect(std.mem.indexOf(u8, out, "const both = __imp.toStar(__home_cjs_import_") != null);
+    try T.expect(std.mem.indexOf(u8, out, "= __importStar(") == null);
+    try T.expect(std.mem.indexOf(u8, out, "function __importStar(v)") != null);
+}
+
+test "emit: hoisted cjs function exports precede imports without an evaluation hook" {
+    const out = try emitWithOpts(
+        \\import { b } from "./b";
+        \\export function a() { return 1; }
+        \\export const c = b();
+        \\export * from "./d";
+    , .{
+        .module_kind = .commonjs,
+        .commonjs_module_binding = "__m",
+        .commonjs_import_binding = "__imp",
+        .hoist_cjs_function_exports = true,
+    });
+    defer T.allocator.free(out);
+    const getter = std.mem.indexOf(u8, out, "Object.defineProperty(__m.exports, \"a\"").?;
+    try T.expect(getter < std.mem.indexOf(u8, out, "__imp(\"./b\")").?);
+    try T.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Object.defineProperty(__m.exports, \"a\""));
+    try T.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Object.keys(__imp(\"./d\"))"));
+}
+
+test "emit: source maps cover brace-less clause bodies" {
+    const source =
+        \\if (x)
+        \\  one();
+        \\else if (y)
+        \\  two();
+        \\else
+        \\  three();
+        \\while (z)
+        \\  four();
+        \\do
+        \\  five();
+        \\while (z);
+    ;
+    var sm = @import("source_map.zig").SourceMap.init(T.allocator, "");
+    defer sm.deinit();
+    const src_idx = try sm.addSource("a.ts", source);
+    const out = try emitWithOpts(source, .{ .source_map = &sm, .source_map_src_idx = src_idx });
+    defer T.allocator.free(out);
+    for ([_]u32{ 1, 2, 3, 5, 7, 9 }) |line| {
+        var mapped = false;
+        for (sm.mappings.items) |m| mapped = mapped or m.src_line == line;
+        if (!mapped) std.debug.print("source line {d} has no mapping\n", .{line + 1});
+        try T.expect(mapped);
+    }
 }
 
 test "emit: cjs namespace import emits full __importStar(require) pattern" {

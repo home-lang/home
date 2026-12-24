@@ -972,23 +972,6 @@ globalThis.__home_tool_buffer_factory = function(decodeUtf8Hex) {
       return Buffer.prototype.compare.call(a, b);
     };
 
-    Buffer.prototype[Symbol.for('nodejs.util.inspect.custom')] = function inspect() {
-      const max = typeof api.INSPECT_MAX_BYTES === 'number' ? api.INSPECT_MAX_BYTES : 50;
-      const len = this.length;
-      const shown = Math.max(0, Math.min(len, max));
-      let str = '';
-      for (let i = 0; i < shown; i++) {
-        if (i > 0) str += ' ';
-        str += digits[this[i] >> 4] + digits[this[i] & 15];
-      }
-      const remaining = len - shown;
-      if (remaining > 0) {
-        if (str) str += ' ';
-        str += `... ${remaining} more byte${remaining === 1 ? '' : 's'}`;
-      }
-      return str ? `<Buffer ${str}>` : '<Buffer >';
-    };
-
     api.isAscii = function isAscii(input) {
       if (!ArrayBuffer.isView(input) && !isRawBuffer(input)) fail('ERR_INVALID_ARG_TYPE', 'The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.', TypeError);
       if (input.detached || (ArrayBuffer.isView(input) && input.buffer && input.buffer.detached)) fail('ERR_INVALID_STATE', 'Cannot validate on a detached buffer', TypeError);
