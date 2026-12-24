@@ -927,6 +927,9 @@
       if (isExternal(specifier)) {
         return { external: true, specifier };
       }
+      if (target === 'browser' && isBuiltinSpecifier(specifier)) {
+        return { external: false, path: specifier, namespace: 'home-browser-builtin' };
+      }
       const resolved = nativeResolvePath(specifier, importer, kind !== 'require-call');
       if (!resolved) {
         // Optional dynamic/CJS require in try/catch: leave external if require-call
@@ -1002,6 +1005,11 @@
         } else {
           rawSource = String(loaded.contents ?? '');
         }
+      } else if (namespace === 'home-browser-builtin') {
+        mod.loader = 'js';
+        mod.esModule = false;
+        mod.code = 'module.exports = {};';
+        return mod;
       } else {
         if (namespace !== 'file') {
           logs.push(makeBuildLog('error', `No onLoad plugin handled virtual module "${namespace}:${modPath}"`));

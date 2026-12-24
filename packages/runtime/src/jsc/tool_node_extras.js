@@ -2259,7 +2259,32 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     let autoPadding = true;
     let finalized = false;
 
-    const inst = {
+    const TransformCtor = builtins && builtins.stream && typeof builtins.stream.Transform === 'function'
+      ? builtins.stream.Transform
+      : null;
+    const inst = TransformCtor
+      ? new TransformCtor({
+          transform(chunk, encoding, cb) {
+            try {
+              const out = inst.update(chunk, typeof chunk === 'string' ? encoding : undefined);
+              if (out && out.length > 0) this.push(out);
+              cb();
+            } catch (err) {
+              cb(err);
+            }
+          },
+          flush(cb) {
+            try {
+              const out = inst.final();
+              if (out && out.length > 0) this.push(out);
+              cb();
+            } catch (err) {
+              cb(err);
+            }
+          },
+        })
+      : {};
+    Object.assign(inst, {
       setAAD(buf) {
         if (!spec.aead) throw new Error('setAAD is only valid for authenticated encryption modes');
         if (finalized) throw new Error('Invalid state for setAAD');
@@ -2360,7 +2385,7 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         }
         return outputEncoding ? outBuf.toString(outputEncoding) : outBuf;
       },
-    };
+    });
     return inst;
   }
   cryptoApi.createCipheriv = function createCipheriv(algorithm, key, iv, options) {

@@ -97939,9 +97939,11 @@ pub const Checker = struct {
         if (!self.interner.pool.flagsOf(target).is_object_type) return null;
         const length_id = self.string_interner.intern("length") catch return null;
         const length_t = self.interner.objectMember(target, length_id) orelse return null;
+        if (length_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(length_t);
         if (!flags.is_literal or !flags.is_number) return null;
-        return switch (self.interner.literalOf(length_t)) {
+        const lit = self.interner.literalOfOrNull(length_t) orelse return null;
+        return switch (lit) {
             .number_lit => |bits| blk: {
                 const v: f64 = @bitCast(bits);
                 if (v < 0 or v != @floor(v)) break :blk null;
