@@ -56,8 +56,10 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
     };
     errdefer layout.deinit(allocator);
 
-    // Slot 0 = state_id (i64), Slot 1 = result promise (raw_ptr), followed by live params/locals.
+    // Slot 0 = state_id (i64), Slot 1 = result promise (raw_ptr), Slot 2 = resume_fn (raw_ptr),
+    // followed by live params/locals.
     try layout.live_slot_types.append(allocator, .i64_t);
+    try layout.live_slot_types.append(allocator, .raw_ptr_t);
     try layout.live_slot_types.append(allocator, .raw_ptr_t);
     for (src.param_types.items) |pt| {
         try layout.live_slot_types.append(allocator, pt);
@@ -74,9 +76,19 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
     const state_p = try rf.emit(entry, .{ .id = 0, .op = .param, .ty = .raw_ptr_t, .imm_i64 = 1 });
     const val_p = try rf.emit(entry, .{ .id = 0, .op = .param, .ty = .nanbox_t, .imm_i64 = 2 });
     const is_throw_p = try rf.emit(entry, .{ .id = 0, .op = .param, .ty = .bool_t, .imm_i64 = 3 });
-    _ = is_throw_p;
 
-    const state_id_v = try rf.emit(entry, .{
+    const reject_bb = try rf.addBlock();
+    const dispatch_bb = try rf.addBlock();
+    _ = try rf.emit(entry, .{
+        .id = 0,
+        .op = .br_if,
+        .ty = .void_t,
+        .a = is_throw_p,
+        .target_block = reject_bb,
+        .else_block = dispatch_bb,
+    });
+
+    const state_id_v = try rf.emit(dispatch_bb, .{
         .id = 0,
         .op = .load_field,
         .ty = .i64_t,
@@ -93,8 +105,26 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
     }
     const done_bb = try rf.addBlock();
 
-    // Emit state dispatch chain starting from entry block.
-    var cur_dispatch = entry;
+    // Rejection path: mark state terminal (-1) and reject the coroutine's result promise.
+    const reject_sym = try rf.internSymbol("__home_rt_promise_reject");
+    {
+        const term_id = try rf.emit(reject_bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+        _ = try rf.emit(reject_bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
+        const prom = try rf.emit(reject_bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
+        const rargs = try rf.emitCallArgs(&.{ rt_p, prom, val_p });
+        _ = try rf.emit(reject_bb, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = .void_t,
+            .symbol = reject_sym,
+            .args_start = rargs.start,
+            .args_len = rargs.len,
+        });
+        _ = try rf.emit(reject_bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
+    }
+
+    // Emit state dispatch chain starting from dispatch_bb.
+    var cur_dispatch = dispatch_bb;
     for (0..num_states) |si| {
         const c_idx = try rf.emit(cur_dispatch, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(si) });
         const cmp = try rf.emit(cur_dispatch, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = state_id_v, .b = c_idx });
@@ -110,7 +140,7 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         cur_dispatch = next_dispatch;
     }
 
-    // Populate each state block: advance state_id & attach await or resolve promise at final state.
+    // Populate each state block: advance state_id & attach await (4-arg ABI) or resolve promise at final state.
     const attach_sym = try rf.internSymbol("__home_rt_await_attach");
     const resolve_sym = try rf.internSymbol("__home_rt_promise_resolve");
     for (0..num_states) |si| {
@@ -118,7 +148,9 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
         if (si < suspend_insts.items.len) {
             const next_id = try rf.emit(bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = @intCast(si + 1) });
             _ = try rf.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = next_id, .slot_index = 0 });
-            const args = try rf.emitCallArgs(&.{ rt_p, val_p, state_p });
+            const resume_fn_p = try rf.emit(bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 2 });
+            // Exact C ABI: __home_rt_await_attach(rt, promise, resume_fn, state_ptr)
+            const args = try rf.emitCallArgs(&.{ rt_p, val_p, resume_fn_p, state_p });
             _ = try rf.emit(bb, .{
                 .id = 0,
                 .op = .call_static,
@@ -129,6 +161,8 @@ pub fn lowerCoroutine(allocator: std.mem.Allocator, src: *const ir.FunctionIr) !
             });
             _ = try rf.emit(bb, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = done_bb });
         } else {
+            const term_id = try rf.emit(bb, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+            _ = try rf.emit(bb, .{ .id = 0, .op = .store_field, .ty = .void_t, .a = state_p, .b = term_id, .slot_index = 0 });
             const prom = try rf.emit(bb, .{ .id = 0, .op = .load_field, .ty = .raw_ptr_t, .a = state_p, .slot_index = 1 });
             const args = try rf.emitCallArgs(&.{ rt_p, prom, val_p });
             _ = try rf.emit(bb, .{
@@ -169,7 +203,26 @@ test "lowerCoroutine transforms async function with 2 await points into verified
 
     try testing.expectEqual(@as(u32, 2), res.state_layout.suspend_count);
     try testing.expectEqualStrings("fetchAndSum__resume", res.resume_fn.name);
-    // Slot 0 (i64) and Slot 1 (raw_ptr) are unboxed -> low 2 bits = 0b11; Slot 2 (nanbox) = 0 (GC-traced)!
-    try testing.expectEqual(@as(u64, 0b11), res.state_layout.unboxedBitmap());
+    // Slot 0 (i64), Slot 1 (raw_ptr promise), Slot 2 (raw_ptr resume_fn) are unboxed -> low 3 bits = 0b111;
+    // Slot 3 (nanbox param) = 0 (GC-traced)!
+    try testing.expectEqual(@as(u64, 0b111), res.state_layout.unboxedBitmap());
+
+    // Verify rejection path and 4-arg __home_rt_await_attach ABI are both emitted!
+    var saw_reject = false;
+    var attach_count: usize = 0;
+    for (res.resume_fn.insts.items) |ins| {
+        if (ins.dead or ins.op != .call_static) continue;
+        if (ins.symbol) |sym| {
+            if (std.mem.eql(u8, sym, "__home_rt_promise_reject")) {
+                saw_reject = true;
+                try testing.expectEqual(@as(u16, 3), ins.args_len);
+            } else if (std.mem.eql(u8, sym, "__home_rt_await_attach")) {
+                attach_count += 1;
+                try testing.expectEqual(@as(u16, 4), ins.args_len);
+            }
+        }
+    }
+    try testing.expect(saw_reject);
+    try testing.expectEqual(@as(usize, 2), attach_count);
     try ir.verifyFunction(&res.resume_fn);
 }
