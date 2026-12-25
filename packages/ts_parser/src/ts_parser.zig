@@ -405,6 +405,7 @@ pub const Parser = struct {
     top_level_external_module_indicator: bool,
     top_level_module_syntax_indicator: bool,
     top_level_export_indicator: bool,
+    allow_top_level_await: bool = false,
     in_top_level_module_binding_decl: bool,
     in_export_declaration: bool,
     /// When an `export` / `declare` modifier keyword precedes an
@@ -618,6 +619,13 @@ pub const Parser = struct {
     /// compilation keeps the default diagnostic scan.
     pub fn setJSDocDiagnostics(self: *Parser, enabled: bool) void {
         self.report_jsdoc_diagnostics = enabled;
+    }
+
+    /// Runtime hosts evaluate entry/module files with top-level `await`
+    /// enabled even without `import`/`export`. Checked compilation keeps
+    /// script-mode `await (` parsing by default.
+    pub fn setAllowTopLevelAwait(self: *Parser, enabled: bool) void {
+        self.allow_top_level_await = enabled;
     }
 
     pub fn setJavaScriptFile(self: *Parser, enabled: bool) void {
@@ -19906,6 +19914,12 @@ pub const Parser = struct {
                     return try self.builder.addIdentifier(tokenSpan(t), id);
                 }
                 const in_await_context = self.awaitIsExpressionKeyword();
+                const allow_tla_unary = self.allow_top_level_await and
+                    !self.is_declaration_file and
+                    self.ambient_depth == 0 and
+                    self.function_depth == 0 and
+                    self.namespace_depth == 0 and
+                    self.static_block_depth == 0;
                 const next_kind = self.peekAt(1).kind;
                 if (in_await_context and
                     next_kind == .less_than and
@@ -19946,7 +19960,7 @@ pub const Parser = struct {
                     next_kind == .comma or
                     next_kind == .colon or
                     next_kind == .eof;
-                if (!in_await_context and self.static_block_depth == 0 and next_kind == .open_paren) {
+                if (!in_await_context and !allow_tla_unary and self.static_block_depth == 0 and next_kind == .open_paren) {
                     _ = self.advance();
                     const id = try self.internToken(t);
                     const callee = try self.builder.addIdentifier(tokenSpan(t), id);
@@ -38748,6 +38762,42 @@ test "parser: incomplete member access before newline statement keyword preserve
         // Same-line keyword property access must remain valid.
         var s = try newTestSetup("const y = obj.export;");
         defer destroyTestSetup(s);
+        _ = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
+}
+
+test "parser: allow_top_level_await parses parenthesised await without import or export (#1143)" {
+    {
+        var s = try newTestSetup("console.log(await (await fetch(url)).text());");
+        defer destroyTestSetup(s);
+        s.parser.setAllowTopLevelAwait(true);
+        const root = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+        const stmts = hir_mod.blockStmts(&s.hir, root);
+        try T.expectEqual(@as(usize, 1), stmts.len);
+        try T.expectEqual(hir_mod.NodeKind.call_expr, s.hir.kindOf(stmts[0]));
+        const args = hir_mod.callArgs(&s.hir, stmts[0]);
+        try T.expectEqual(@as(usize, 1), args.len);
+        try T.expectEqual(hir_mod.NodeKind.await_expr, s.hir.kindOf(args[0]));
+        const outer_operand = hir_mod.awaitExprOf(&s.hir, args[0]).expr;
+        try T.expectEqual(hir_mod.NodeKind.call_expr, s.hir.kindOf(outer_operand));
+    }
+    {
+        // Default checked script mode keeps `await (` as a call.
+        var s = try newTestSetup("await(1);");
+        defer destroyTestSetup(s);
+        const root = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+        const stmts = hir_mod.blockStmts(&s.hir, root);
+        try T.expectEqual(@as(usize, 1), stmts.len);
+        try T.expectEqual(hir_mod.NodeKind.call_expr, s.hir.kindOf(stmts[0]));
+    }
+    {
+        // Non-async functions keep `await(` as a call even when allow_top_level_await is enabled.
+        var s = try newTestSetup("function f() { return await(1); }");
+        defer destroyTestSetup(s);
+        s.parser.setAllowTopLevelAwait(true);
         _ = try s.parser.parseSourceFile();
         try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
     }

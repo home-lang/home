@@ -157,6 +157,7 @@ export fn home_tsc_transpile_cjs(
         .continue_on_error = false,
         .is_tsx = tsx,
         .jsx_option_present = tsx,
+        .allow_top_level_await = true,
         .emit = .{ .module_kind = .commonjs },
     }) catch return 1;
     defer {
@@ -265,9 +266,12 @@ export fn home_tsc_transpile_module(
     const source = src_ptr[0..src_len];
     const path = path_ptr[0..path_len];
     const is_tsx = std.mem.endsWith(u8, path, ".tsx") or std.mem.endsWith(u8, path, ".jsx");
+    const extension = std.fs.path.extension(path);
+    const is_explicit_cjs = std.mem.eql(u8, extension, ".cjs") or std.mem.eql(u8, extension, ".cts");
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .allow_top_level_await = !is_explicit_cjs,
         .is_tsx = is_tsx,
         .jsx_option_present = is_tsx,
         .importer_path = path,
@@ -281,9 +285,8 @@ export fn home_tsc_transpile_module(
     var imports: std.ArrayListUnmanaged([]const u8) = .empty;
     defer imports.deinit(c_alloc);
     const top_await = hasTopLevelAwait(&compilation.hir);
-    const extension = std.fs.path.extension(path);
     var is_esm = std.mem.eql(u8, extension, ".mjs") or std.mem.eql(u8, extension, ".mts") or
-        (top_await and !std.mem.eql(u8, extension, ".cjs") and !std.mem.eql(u8, extension, ".cts"));
+        (top_await and !is_explicit_cjs);
     if (compilation.root != hir_mod.none_node_id) {
         for (hir_mod.blockStmts(&compilation.hir, compilation.root)) |statement| {
             if (compilation.hir.kindOf(statement) == .import_decl) {
@@ -423,6 +426,7 @@ export fn home_tsc_transpile_esm_source_ex(
     const options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .allow_top_level_await = true,
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .bind_only = true,
@@ -504,9 +508,12 @@ export fn home_tsc_transpile_bundle_module(
     const source = src_ptr[0..src_len];
     const path = path_ptr[0..path_len];
     const tsx = is_tsx != 0 or std.mem.endsWith(u8, path, ".tsx") or std.mem.endsWith(u8, path, ".jsx");
+    const extension = std.fs.path.extension(path);
+    const is_explicit_cjs = std.mem.eql(u8, extension, ".cjs") or std.mem.eql(u8, extension, ".cts");
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
+        .allow_top_level_await = !is_explicit_cjs,
         .is_tsx = tsx,
         .jsx_option_present = tsx,
         .importer_path = path,
@@ -543,9 +550,8 @@ export fn home_tsc_transpile_bundle_module(
     defer star_exports.deinit(c_alloc);
 
     const top_await = hasTopLevelAwait(&compilation.hir);
-    const extension = std.fs.path.extension(path);
     var is_esm = std.mem.eql(u8, extension, ".mjs") or std.mem.eql(u8, extension, ".mts") or
-        (top_await and !std.mem.eql(u8, extension, ".cjs") and !std.mem.eql(u8, extension, ".cts"));
+        (top_await and !is_explicit_cjs);
 
     if (compilation.root != hir_mod.none_node_id) {
         for (hir_mod.blockStmts(&compilation.hir, compilation.root)) |statement| {

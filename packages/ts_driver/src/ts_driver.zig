@@ -378,6 +378,10 @@ pub const CompileOptions = struct {
     /// Runtime hosts erase types without checking comment annotations. The
     /// checked compiler retains JSDoc diagnostics by default.
     report_jsdoc_diagnostics: bool = true,
+    /// Runtime hosts evaluate non-CJS entry and module files with top-level
+    /// `await` enabled even when there is no `import`/`export`. Checked
+    /// compilation keeps script-mode `await (` parsing by default.
+    allow_top_level_await: bool = false,
     /// Optional program-wide name keyspace. Preparation retains its own
     /// handle; caller and compilation lifetimes may end independently.
     /// HIR nodes, binder scopes and TypeIds remain owned by each source.
@@ -2662,6 +2666,7 @@ pub fn prepareSource(
         .has_import_or_export = c.source_markers.contains("import") or c.source_markers.contains("export"),
     });
     parser.setTsx(options.is_tsx);
+    parser.setAllowTopLevelAwait(options.allow_top_level_await);
     const is_declaration_file = options.is_declaration_file or
         (pathIsDeclarationLike(options.importer_path) and
             (!source_has_virtual_filename or
