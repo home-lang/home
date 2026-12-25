@@ -8398,3 +8398,30 @@ test "type: nested struct type declarations and forward-referenced unions" {
     const ok = try checker.check();
     try testing.expect(ok);
 }
+
+
+test "type: typed fn(x: T) R { ... } lambda-as-expression preserves param and return types" {
+    const testing = std.testing;
+
+    const src =
+        \\fn test_lambda(x: f32): f32 {
+        \\    const double = fn(v: f32) f32 {
+        \\        return v + v
+        \\    }
+        \\    return double(x)
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
+}

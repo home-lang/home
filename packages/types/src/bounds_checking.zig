@@ -57,7 +57,7 @@ pub const BoundsInfo = struct {
     /// Check if index is definitely in bounds
     pub fn isInBounds(self: BoundsInfo, index: IndexRange) bool {
         if (self.known_length) |len| {
-            return index.max_index < len;
+            return index.min_index >= 0 and index.max_index < @as(i64, @intCast(len));
         }
         return false;
     }
@@ -65,7 +65,7 @@ pub const BoundsInfo = struct {
     /// Check if index might be out of bounds
     pub fn mightBeOutOfBounds(self: BoundsInfo, index: IndexRange) bool {
         if (self.known_length) |len| {
-            return index.max_index >= len or index.min_index < 0;
+            return index.max_index >= @as(i64, @intCast(len)) or index.min_index < 0;
         }
         // Unknown length - might be out of bounds
         return true;
@@ -100,12 +100,12 @@ pub const IndexRange = struct {
     }
 
     pub fn isDefinitelyInvalid(self: IndexRange, bounds: BoundsInfo) bool {
-        // Definitely invalid if min is negative
-        if (self.min_index < 0) return true;
+        // Definitely invalid if EVERY value in [min_index, max_index] is negative
+        if (self.max_index < 0) return true;
 
-        // Definitely invalid if max exceeds known length
+        // Definitely invalid if EVERY value in [min_index, max_index] is >= known length
         if (bounds.known_length) |len| {
-            return self.max_index >= @as(i64, @intCast(len));
+            return self.min_index >= @as(i64, @intCast(len));
         }
 
         return false;
@@ -143,6 +143,8 @@ pub const BoundsTracker = struct {
     pub fn deinit(self: *BoundsTracker) void {
         self.array_bounds.deinit();
         self.index_ranges.deinit();
+        var it = self.checked_indices.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
         self.checked_indices.deinit();
         // Errors hold owned message strings; free before releasing the list.
         for (self.errors.items) |err| {
@@ -160,6 +162,8 @@ pub const BoundsTracker = struct {
     pub fn clearFlowFacts(self: *BoundsTracker) void {
         self.array_bounds.clearRetainingCapacity();
         self.index_ranges.clearRetainingCapacity();
+        var it = self.checked_indices.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
         self.checked_indices.clearRetainingCapacity();
     }
 
@@ -300,10 +304,14 @@ pub const BoundsTracker = struct {
             "{s}[{}-{}]",
             .{ array_name, index.min_index, index.max_index },
         );
+        if (self.checked_indices.contains(check_key)) {
+            self.allocator.free(check_key);
+            return;
+        }
         try self.checked_indices.put(check_key, true);
     }
 
-    /// Check slice operation
+    /// Check slice operation (`arr[start..end]` where `0 <= start <= end <= len`)
     pub fn checkSlice(
         self: *BoundsTracker,
         array_name: []const u8,
@@ -311,13 +319,37 @@ pub const BoundsTracker = struct {
         end: IndexRange,
         loc: ast.SourceLocation,
     ) !BoundsInfo {
-        _ = self.getBounds(array_name);
+        const bounds = self.getBounds(array_name);
 
-        // Check start index
-        try self.checkAccess(array_name, start, loc);
-
-        // Check end index
-        try self.checkAccess(array_name, end, loc);
+        // `start` and `end` in a slice may equal `len` (e.g. `arr[0..len]` or empty `arr[len..len]`).
+        if (bounds.known_length) |len| {
+            const len_i64 = @as(i64, @intCast(len));
+            if (start.max_index < 0 or start.min_index > len_i64 or end.max_index < 0 or end.min_index > len_i64) {
+                try self.addError(.{
+                    .kind = .InvalidSlice,
+                    .message = try std.fmt.allocPrint(
+                        self.allocator,
+                        "Invalid slice bounds [{}, {}]..[{}, {}] for array `{s}` of length {d}",
+                        .{ start.min_index, start.max_index, end.min_index, end.max_index, array_name, len },
+                    ),
+                    .location = loc,
+                    .array_name = array_name,
+                    .index = end,
+                });
+            }
+        } else if (start.max_index < 0 or end.max_index < 0) {
+            try self.addError(.{
+                .kind = .InvalidSlice,
+                .message = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Negative slice bound on array `{s}`",
+                    .{array_name},
+                ),
+                .location = loc,
+                .array_name = array_name,
+                .index = start,
+            });
+        }
 
         // Check that start <= end
         if (start.min_index > end.max_index) {
@@ -334,13 +366,26 @@ pub const BoundsTracker = struct {
             });
         }
 
-        // Compute resulting slice bounds
-        const slice_len = if (start.max_index >= 0 and end.min_index >= start.max_index)
+        // Only report an exact constant known_length when both endpoints are constant.
+        if (start.min_index == start.max_index and end.min_index == end.max_index and
+            start.min_index >= 0 and end.min_index >= start.min_index)
+        {
+            return BoundsInfo.constant(@as(usize, @intCast(end.min_index - start.min_index)));
+        }
+
+        const min_len: usize = if (end.min_index >= start.max_index and start.max_index >= 0)
             @as(usize, @intCast(end.min_index - start.max_index))
         else
+            0;
+        const max_len: ?usize = if (end.max_index >= start.min_index and start.min_index >= 0)
+            @as(usize, @intCast(end.max_index - start.min_index))
+        else
             null;
-
-        return BoundsInfo.init(slice_len);
+        return .{
+            .known_length = null,
+            .min_length = min_len,
+            .max_length = max_len,
+        };
     }
 
     /// Check loop with array iteration

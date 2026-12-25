@@ -8158,7 +8158,7 @@ pub const Parser = struct {
 
         // Lambda-as-expression: `fn(params) ReturnType { body }` — used
         // in kernel code as `const f = fn(...) T { ... };`. Parsed as a
-        // synthetic closure so it shares downstream code paths.
+        // synthetic closure preserving parameter and return type annotations.
         if (self.check(.Fn) and self.peekNext().type == .LeftParen) {
             const start_token = self.advance(); // consume 'fn'
             _ = try self.expect(.LeftParen, "Expected '(' after 'fn' in lambda");
@@ -8168,16 +8168,16 @@ pub const Parser = struct {
             while (!self.check(.RightParen) and !self.isAtEnd()) {
                 const param_token = try self.expect(.Identifier, "Expected parameter name");
                 const param_name = try self.allocator.dupe(u8, param_token.lexeme);
+                var param_type_expr: ?*ast.closure_nodes.TypeExpr = null;
                 if (self.match(&.{.Colon})) {
-                    // Consume the parameter type but don't bind it on the
-                    // closure node — lambda type-checking is best-effort
-                    // for now and the parsed type goes unused.
                     const ty = try self.parseTypeAnnotation();
-                    self.allocator.free(ty);
+                    const te = try self.allocator.create(ast.closure_nodes.TypeExpr);
+                    te.* = .{ .Named = ty };
+                    param_type_expr = te;
                 }
                 try params.append(self.allocator, .{
                     .name = param_name,
-                    .type_annotation = null,
+                    .type_annotation = param_type_expr,
                     .is_mut = false,
                 });
                 if (!self.match(&.{.Comma})) break;
@@ -8186,12 +8186,17 @@ pub const Parser = struct {
 
             // Optional return type. Accept `: T`, `-> T`, or Zig-style
             // bare-type before the body brace.
+            var return_type_expr: ?*ast.closure_nodes.TypeExpr = null;
             if (self.match(&.{ .Colon, .Arrow })) {
                 const rt = try self.parseTypeAnnotation();
-                self.allocator.free(rt);
+                const te = try self.allocator.create(ast.closure_nodes.TypeExpr);
+                te.* = .{ .Named = rt };
+                return_type_expr = te;
             } else if (!self.check(.LeftBrace) and !self.isAtEnd()) {
                 const rt = try self.parseTypeAnnotation();
-                self.allocator.free(rt);
+                const te = try self.allocator.create(ast.closure_nodes.TypeExpr);
+                te.* = .{ .Named = rt };
+                return_type_expr = te;
             }
 
             const block_stmt = try self.blockStatement();
@@ -8199,7 +8204,7 @@ pub const Parser = struct {
             const closure = try self.allocator.create(ast.ClosureExpr);
             closure.* = ast.ClosureExpr.init(
                 try params.toOwnedSlice(self.allocator),
-                null,
+                return_type_expr,
                 .{ .Block = block_stmt },
                 captures,
                 false,

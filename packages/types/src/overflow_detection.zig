@@ -108,30 +108,33 @@ pub const ValueRange = struct {
 
     /// Check if range can overflow when added
     pub fn canOverflowAdd(self: ValueRange, other: ValueRange, int_info: IntegerInfo) bool {
-        const min_sum = self.min + other.min;
-        const max_sum = self.max + other.max;
-        return min_sum < int_info.min_value or max_sum > int_info.max_value;
+        const min_res = @addWithOverflow(self.min, other.min);
+        const max_res = @addWithOverflow(self.max, other.max);
+        if (min_res[1] != 0 or max_res[1] != 0) return true;
+        return min_res[0] < int_info.min_value or max_res[0] > int_info.max_value;
     }
 
     /// Check if range can overflow when subtracted
     pub fn canOverflowSub(self: ValueRange, other: ValueRange, int_info: IntegerInfo) bool {
-        const min_diff = self.min - other.max;
-        const max_diff = self.max - other.min;
-        return min_diff < int_info.min_value or max_diff > int_info.max_value;
+        const min_res = @subWithOverflow(self.min, other.max);
+        const max_res = @subWithOverflow(self.max, other.min);
+        if (min_res[1] != 0 or max_res[1] != 0) return true;
+        return min_res[0] < int_info.min_value or max_res[0] > int_info.max_value;
     }
 
     /// Check if range can overflow when multiplied
     pub fn canOverflowMul(self: ValueRange, other: ValueRange, int_info: IntegerInfo) bool {
-        // Check all combinations of min/max
-        const products = [4]i128{
-            self.min * other.min,
-            self.min * other.max,
-            self.max * other.min,
-            self.max * other.max,
+        const pairs = [4][2]i128{
+            .{ self.min, other.min },
+            .{ self.min, other.max },
+            .{ self.max, other.min },
+            .{ self.max, other.max },
         };
 
-        for (products) |p| {
-            if (p < int_info.min_value or p > int_info.max_value) {
+        for (pairs) |pair| {
+            const res = @mulWithOverflow(pair[0], pair[1]);
+            if (res[1] != 0) return true;
+            if (res[0] < int_info.min_value or res[0] > int_info.max_value) {
                 return true;
             }
         }
@@ -145,41 +148,57 @@ pub const ValueRange = struct {
         return other.min <= 0 and other.max >= 0;
     }
 
-    /// Compute resulting range after addition
+    /// Check if signed division can trap on `MIN / -1` or division by zero
+    pub fn canOverflowDivForType(self: ValueRange, other: ValueRange, int_info: IntegerInfo) bool {
+        if (other.min <= 0 and other.max >= 0) return true;
+        if (int_info.is_signed and self.min <= int_info.min_value and other.min <= -1 and other.max >= -1) {
+            return true;
+        }
+        return false;
+    }
+
+    /// Compute resulting range after addition (always ordered within int_info bounds)
     pub fn add(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
-        const min_sum = @max(self.min + other.min, int_info.min_value);
-        const max_sum = @min(self.max + other.max, int_info.max_value);
-        return .{ .min = min_sum, .max = max_sum };
+        const min_res = @addWithOverflow(self.min, other.min);
+        const max_res = @addWithOverflow(self.max, other.max);
+        if (min_res[1] != 0 or max_res[1] != 0) return ValueRange.full(int_info);
+        const lo = std.math.clamp(min_res[0], int_info.min_value, int_info.max_value);
+        const hi = std.math.clamp(max_res[0], int_info.min_value, int_info.max_value);
+        return .{ .min = @min(lo, hi), .max = @max(lo, hi) };
     }
 
-    /// Compute resulting range after subtraction
+    /// Compute resulting range after subtraction (always ordered within int_info bounds)
     pub fn sub(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
-        const min_diff = @max(self.min - other.max, int_info.min_value);
-        const max_diff = @min(self.max - other.min, int_info.max_value);
-        return .{ .min = min_diff, .max = max_diff };
+        const min_res = @subWithOverflow(self.min, other.max);
+        const max_res = @subWithOverflow(self.max, other.min);
+        if (min_res[1] != 0 or max_res[1] != 0) return ValueRange.full(int_info);
+        const lo = std.math.clamp(min_res[0], int_info.min_value, int_info.max_value);
+        const hi = std.math.clamp(max_res[0], int_info.min_value, int_info.max_value);
+        return .{ .min = @min(lo, hi), .max = @max(lo, hi) };
     }
 
-    /// Compute resulting range after multiplication
+    /// Compute resulting range after multiplication (always ordered within int_info bounds)
     pub fn mul(self: ValueRange, other: ValueRange, int_info: IntegerInfo) ValueRange {
-        const products = [4]i128{
-            self.min * other.min,
-            self.min * other.max,
-            self.max * other.min,
-            self.max * other.max,
+        const pairs = [4][2]i128{
+            .{ self.min, other.min },
+            .{ self.min, other.max },
+            .{ self.max, other.min },
+            .{ self.max, other.max },
         };
 
-        var min_prod = int_info.max_value;
-        var max_prod = int_info.min_value;
+        var min_prod: i128 = std.math.maxInt(i128);
+        var max_prod: i128 = std.math.minInt(i128);
 
-        for (products) |p| {
-            min_prod = @min(min_prod, p);
-            max_prod = @max(max_prod, p);
+        for (pairs) |pair| {
+            const res = @mulWithOverflow(pair[0], pair[1]);
+            if (res[1] != 0) return ValueRange.full(int_info);
+            min_prod = @min(min_prod, res[0]);
+            max_prod = @max(max_prod, res[0]);
         }
 
-        return .{
-            .min = @max(min_prod, int_info.min_value),
-            .max = @min(max_prod, int_info.max_value),
-        };
+        const lo = std.math.clamp(min_prod, int_info.min_value, int_info.max_value);
+        const hi = std.math.clamp(max_prod, int_info.min_value, int_info.max_value);
+        return .{ .min = @min(lo, hi), .max = @max(lo, hi) };
     }
 };
 
