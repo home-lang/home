@@ -2406,10 +2406,12 @@ pub const TsCodes = struct {
     /// capturedByArrowFunction`.
     pub const arrow_captures_global_this: u32 = 7041;
     pub const unreachable_code_detected: u32 = 7027;
+    pub const unused_label: u32 = 7028;
     pub const element_implicitly_any_no_index_signature_did_you_mean_call: u32 = 7052;
     pub const element_implicitly_any: u32 = 7053;
     pub const no_index_signature_parameter: u32 = 7054;
     pub const declared_but_not_read: u32 = 6133;
+    pub const property_declared_but_not_read: u32 = 6138;
     pub const all_imports_unused: u32 = 6192;
     pub const codefix_prefix_with_underscore: u32 = 90025;
     pub const codefix_remove_type_from_import_decl: u32 = 90055;
@@ -2425,6 +2427,7 @@ pub const TsCodes = struct {
     pub const codefix_method_not_implemented_text: u32 = 95158;
     pub const codefix_add_all_missing_imports: u32 = 95064;
     pub const declared_but_never_used: u32 = 6196;
+    pub const all_destructured_elements_unused: u32 = 6198;
     pub const all_type_parameters_unused: u32 = 6205;
     pub const object_literal_excess_property: u32 = 2353;
     /// TS2561 — the "Did you mean to write '{2}'?" variant of TS2353,
@@ -3789,6 +3792,12 @@ pub const StrictFlags = struct {
     /// TS 6 defaults this option to true. Explicit config/directive values
     /// remain authoritative, including compatibility conformance inputs.
     allow_synthetic_default_imports: bool = true,
+    /// `noUncheckedSideEffectImports`. TS 7 defaults to true; explicit `false`
+    /// suppresses TS2882 for unresolved side-effect-only imports.
+    no_unchecked_side_effect_imports: bool = true,
+    /// `allowArbitraryExtensions`. When true, sibling `.d.<ext>.ts` declarations
+    /// satisfy imports of non-JS/TS extensions without emitting TS6263.
+    allow_arbitrary_extensions: bool = false,
     /// `declaration` (`--declaration` / `composite`). When true the
     /// compiler emits `.d.ts` files, which surfaces declaration-emit
     /// symbol-accessibility diagnostics ÃÂ¢ÃÂÃÂ notably the "private name in
@@ -3836,6 +3845,12 @@ pub const StrictFlags = struct {
     /// group fallthrough and are exempt, as is the final clause.
     /// Not implied by `strict`. Mirrors fixture `reachabilityChecks4`.
     no_fallthrough_cases_in_switch: bool = false,
+    /// `allowUnreachableCode`: null (unset/default) or true allows unreachable
+    /// code without CLI errors; false emits TS7027 ("Unreachable code detected.").
+    allow_unreachable_code: ?bool = null,
+    /// `allowUnusedLabels`: null (unset/default) or true allows unused labels
+    /// without CLI errors; false emits TS7028 ("Unused label.").
+    allow_unused_labels: ?bool = null,
     /// `alwaysStrict`: parse the file under strict-mode semantics.
     /// Gates grammar-only-in-strict diagnostics such as TS1102
     /// (`delete <identifier>` is illegal in strict mode). When false
@@ -6334,6 +6349,7 @@ pub const Checker = struct {
     package_type_module: bool = false,
     allow_importing_ts_extensions: bool = false,
     rewrite_relative_import_extensions: bool = false,
+    experimental_decorators_option: ?bool = null,
     /// Program-level JS namespace-object expandos such as
     /// `var Ns = {}; Ns.C = function() {}` discovered in sibling
     /// script files. Borrowed from the driver/program while checking.
@@ -6357,6 +6373,9 @@ pub const Checker = struct {
     /// namespace X { ... } }` blocks in sibling files. Borrowed from
     /// the driver/program while checking this file.
     ambient_global_namespace_roots: []const []const u8 = &.{},
+    /// True when any sibling file in the program (e.g. global `JSX` namespace
+    /// or `jsx-runtime.d.ts`) declares `JSX.IntrinsicElements`.
+    program_has_jsx_intrinsic_elements: bool = false,
     /// Program-level relative module augmentations such as
     /// `declare module "./a" { interface A { getB(): B } }`.
     /// Borrowed from the driver/program while checking this file.
@@ -7026,6 +7045,10 @@ pub const Checker = struct {
         self.rewrite_relative_import_extensions = enabled;
     }
 
+    pub fn setExperimentalDecoratorsEnabled(self: *Checker, enabled: bool) void {
+        self.experimental_decorators_option = enabled;
+    }
+
     pub fn setAllowImportingTsExtensionsEnabled(self: *Checker, enabled: bool) void {
         self.allow_importing_ts_extensions = enabled;
     }
@@ -7200,6 +7223,10 @@ pub const Checker = struct {
 
     pub fn setAmbientGlobalNamespaceRoots(self: *Checker, roots: []const []const u8) void {
         self.ambient_global_namespace_roots = roots;
+    }
+
+    pub fn setProgramHasJsxIntrinsicElements(self: *Checker, value: bool) void {
+        self.program_has_jsx_intrinsic_elements = value;
     }
 
     pub fn setModuleInterfaceAugmentations(self: *Checker, augmentations: []const ModuleInterfaceAugmentation) void {
@@ -8255,6 +8282,7 @@ pub const Checker = struct {
         try self.checkIsolatedScriptNamespaces(stmts);
         try self.checkTopLevelDecoratorDiagnostics(stmts);
         try self.checkUnreachableCode(stmts);
+        try self.checkUnusedLabels(stmts);
         try self.checkUsedBeforeAssignment(stmts);
         try self.checkScopedVariableUseBeforeDeclaration();
         try self.checkExpandoPropertyUsedBeforeAssignment(stmts);
@@ -11811,22 +11839,6 @@ pub const Checker = struct {
                 try self.checkDefaultExportExpressionPrivateName(node, ex);
                 try self.checkIsolatedDeclarationsExport(node, ex);
                 if (ex.decl != hir_mod.none_node_id) {
-                    // isolatedModules: `export const enum E { ... }`
-                    // can't be transpiled in isolation because
-                    // consumers need the inlined member values. Emit
-                    // TS1205 to match `tsc --isolatedModules`.
-                    if (self.strict_flags.isolated_modules and
-                        self.hir.kindOf(ex.decl) == .enum_decl)
-                    {
-                        const ep = hir_mod.enumOf(self.hir, ex.decl);
-                        if (ep.is_const) {
-                            try self.report(
-                                node,
-                                TsCodes.isolated_modules_reexport,
-                                "Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.",
-                            );
-                        }
-                    }
                     try self.checkStatement(ex.decl);
                     try self.checkExportDefaultExpressionJsDocType(node, ex);
                 }
@@ -13009,7 +13021,20 @@ pub const Checker = struct {
                     try self.reportIsolatedDeclarationsParameterAddsUndefined(param, p.name);
                     continue;
                 }
-                if (!self.isolatedDeclarationsParameterDefaultRequiresAnnotation(p.default_value)) continue;
+                if (self.isolatedDeclarationsParameterDefaultRequiresAnnotation(p.default_value)) {
+                    const anchor = if (p.name != hir_mod.none_node_id) p.name else param;
+                    try self.reportIsolatedDeclarationsOnce(
+                        anchor,
+                        TsCodes.isolated_declarations_parameter_missing_type,
+                        "Parameter must have an explicit type annotation with --isolatedDeclarations.",
+                    );
+                    continue;
+                }
+                if (!self.isolatedDeclarationsParameterDefaultIsInferrable(p.default_value)) {
+                    try self.reportIsolatedDeclarationsParameterMissingTypeAt(p.default_value, p.name);
+                    continue;
+                }
+                continue;
             }
             const anchor = if (p.name != hir_mod.none_node_id) p.name else param;
             try self.reportIsolatedDeclarationsOnce(
@@ -13082,6 +13107,42 @@ pub const Checker = struct {
         if (default_value == hir_mod.none_node_id) return false;
         if (self.hir.kindOf(default_value) == .literal_undefined) return true;
         return self.nodeSourceTextIs(default_value, "undefined");
+    }
+
+    fn isolatedDeclarationsParameterDefaultIsInferrable(self: *Checker, default_value: NodeId) bool {
+        if (default_value == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(default_value)) {
+            .fn_decl, .fn_expr, .arrow_fn => true,
+            else => self.isolatedDeclarationsExpressionIsTriviallyInferrable(default_value),
+        };
+    }
+
+    fn isolatedDeclarationsExpressionIsTriviallyInferrable(self: *Checker, expr: NodeId) bool {
+        if (expr == hir_mod.none_node_id) return false;
+        if (self.isolatedDeclarationsTypeAssertionProvidesInference(expr)) return true;
+        const unwrapped = self.unwrapIsolatedDeclarationsConstAssertion(expr);
+        return switch (self.hir.kindOf(unwrapped.expr)) {
+            .literal_string, .literal_number, .literal_bigint, .literal_bool, .literal_null => true,
+            .template_literal => hir_mod.templateLiteralExprs(self.hir, unwrapped.expr).len == 0,
+            .unary_op => blk: {
+                const u = hir_mod.unaryOf(self.hir, unwrapped.expr);
+                if (u.op != .neg and u.op != .plus) break :blk false;
+                const operand_kind = self.hir.kindOf(u.operand);
+                break :blk operand_kind == .literal_number or operand_kind == .literal_bigint;
+            },
+            .array_literal => unwrapped.is_const,
+            .object_literal => unwrapped.is_const,
+            else => false,
+        };
+    }
+
+    fn isolatedDeclarationsGetterHasInferrableReturn(self: *Checker, fn_node: NodeId) bool {
+        const f = hir_mod.fnDeclOf(self.hir, fn_node);
+        if (f.body == hir_mod.none_node_id or self.hir.kindOf(f.body) != .block_stmt) return false;
+        const stmts = hir_mod.blockStmts(self.hir, f.body);
+        if (stmts.len != 1 or self.hir.kindOf(stmts[0]) != .return_stmt) return false;
+        const ret = hir_mod.returnOf(self.hir, stmts[0]);
+        return self.isolatedDeclarationsExpressionIsTriviallyInferrable(ret.value);
     }
 
     fn sourceSliceMentionsIdentifier(self: *Checker, slice: []const u8, ident: []const u8) bool {
@@ -13738,7 +13799,7 @@ pub const Checker = struct {
             if (gop.value_ptr.getter_anchor == hir_mod.none_node_id) {
                 gop.value_ptr.getter_anchor = fallback_anchor;
             }
-            if (f.return_type != hir_mod.none_node_id) {
+            if (f.return_type != hir_mod.none_node_id or self.isolatedDeclarationsGetterHasInferrableReturn(fn_node)) {
                 gop.value_ptr.has_getter_type = true;
             }
         }
@@ -14740,6 +14801,15 @@ pub const Checker = struct {
         const ns_declare = self.namespaceHasAmbientContext(node) or
             self.namespaceNameIsStringLiteral(ns.name) or
             self.hasAmbientModuleDeclarationAncestor(node);
+        if (self.strict_flags.erasable_syntax_only and
+            !ns_declare and
+            !self.namespaceDeclIsAmbient(node) and
+            !self.virtualSectionIsJsLike(node) and
+            self.namespaceHasRuntimeValue(node))
+        {
+            const anchor = if (ns.name != hir_mod.none_node_id) ns.name else node;
+            try self.reportErasableSyntaxOnly(anchor);
+        }
         if (ns_declare) {
             try self.checkDeclarationSpaceDiagnosticsInAmbient(hir_mod.namespaceBody(self.hir, node));
         } else {
@@ -14959,14 +15029,13 @@ pub const Checker = struct {
         for (stmts) |s| {
             if (self.hir.kindOf(s) != .import_decl) continue;
             const imp = hir_mod.importOf(self.hir, s);
-            if (imp.is_type_only) continue;
             var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
             defer refs.deinit(self.gpa);
             const section = self.virtualSectionStartForNode(s);
             for (stmts) |candidate| {
                 if (self.hir.kindOf(candidate) == .import_decl or
                     self.virtualSectionStartForNode(candidate) != section) continue;
-                try self.collectIdentifierRefsAcrossNamespaceValueBodies(candidate, &refs);
+                try self.collectAllUnusedCheckRefs(candidate, &refs);
             }
             var binding_count: usize = 0;
             var unused_count: usize = 0;
@@ -14980,7 +15049,6 @@ pub const Checker = struct {
             }
             for (hir_mod.importNamed(self.hir, s)) |spec_node| {
                 const spec = hir_mod.importSpecifierOf(self.hir, spec_node);
-                if (spec.is_type_only) continue;
                 const name_str = self.string_interner.get(spec.local);
                 if (name_str.len > 0 and name_str[0] == '_') continue;
                 binding_count += 1;
@@ -14990,12 +15058,11 @@ pub const Checker = struct {
                 try self.report(s, TsCodes.all_imports_unused, "All imports in import declaration are unused.");
                 continue;
             }
-            try self.reportUnusedImportBindingIfNeeded(s, imp.default_binding, &refs);
-            try self.reportUnusedImportBindingIfNeeded(s, imp.namespace_binding, &refs);
+            try self.reportUnusedImportBindingIfNeeded(s, imp.default_binding, imp.is_type_only, &refs);
+            try self.reportUnusedImportBindingIfNeeded(s, imp.namespace_binding, imp.is_type_only, &refs);
             for (hir_mod.importNamed(self.hir, s)) |spec_node| {
                 const spec = hir_mod.importSpecifierOf(self.hir, spec_node);
-                if (spec.is_type_only) continue;
-                try self.reportUnusedImportNameIfNeeded(spec_node, spec.local, spec.local_pos, &refs);
+                try self.reportUnusedImportNameIfNeeded(spec_node, spec.local, spec.local_pos, imp.is_type_only, &refs);
             }
         }
     }
@@ -15013,44 +15080,179 @@ pub const Checker = struct {
         return !refs.contains(name) and !self.jsxPragmaReferencesImport(import_node, name);
     }
 
+    fn reportUnusedDeclName(self: *Checker, node: NodeId, name: hir_mod.StringId, is_type_only: bool) CheckError!void {
+        const name_str = self.string_interner.get(name);
+        const code: u32 = if (is_type_only) TsCodes.declared_but_never_used else TsCodes.declared_but_not_read;
+        const message = if (is_type_only)
+            try std.fmt.allocPrint(self.diag_arena.allocator(), "'{s}' is declared but never used.", .{name_str})
+        else
+            try std.fmt.allocPrint(self.diag_arena.allocator(), "'{s}' is declared but its value is never read.", .{name_str});
+        try self.diagnostics.append(self.gpa, .{
+            .node = node,
+            .code = code,
+            .message = message,
+        });
+    }
+
+    const DestructuredBinding = struct {
+        node: NodeId,
+        name: hir_mod.StringId,
+        exempt_underscore: bool,
+    };
+
+    fn collectDestructuredBindingsForUnused(
+        self: *Checker,
+        pattern: NodeId,
+        out: *std.ArrayListUnmanaged(DestructuredBinding),
+        refs: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
+    ) CheckError!void {
+        if (pattern == hir_mod.none_node_id) return;
+        const pk = self.hir.kindOf(pattern);
+        if (pk != .array_pattern and pk != .object_pattern) return;
+        const elems = hir_mod.patternElements(self.hir, pattern);
+        // Object rest sibling omission: `const { a, ...rest } = obj;` exempts
+        // non-rest properties whenever `rest` is read.
+        var object_rest_used = false;
+        if (pk == .object_pattern) {
+            for (elems) |elem| {
+                if (self.hir.kindOf(elem) != .parameter) continue;
+                const param = hir_mod.parameterOf(self.hir, elem);
+                if (!param.flags.is_rest) continue;
+                if (param.name != hir_mod.none_node_id and self.hir.kindOf(param.name) == .identifier) {
+                    if (refs.contains(hir_mod.identifierOf(self.hir, param.name).name)) {
+                        object_rest_used = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for (elems) |elem| {
+            if (self.hir.kindOf(elem) != .parameter) continue;
+            const param = hir_mod.parameterOf(self.hir, elem);
+            if (param.flags.is_computed_binding_key or param.flags.is_rename_binding_key) continue;
+            if (pk == .object_pattern and object_rest_used and !param.flags.is_rest) continue;
+            if (param.name == hir_mod.none_node_id) continue;
+            switch (self.hir.kindOf(param.name)) {
+                .identifier => {
+                    const id = hir_mod.identifierOf(self.hir, param.name);
+                    try out.append(self.gpa, .{
+                        .node = param.name,
+                        .name = id.name,
+                        .exempt_underscore = pk == .array_pattern,
+                    });
+                },
+                .array_pattern, .object_pattern => {
+                    try self.collectDestructuredBindingsForUnused(param.name, out, refs);
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn checkUnusedDestructuringPattern(
+        self: *Checker,
+        pattern: NodeId,
+        refs: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
+    ) CheckError!void {
+        var bindings: std.ArrayListUnmanaged(DestructuredBinding) = .empty;
+        defer bindings.deinit(self.gpa);
+        try self.collectDestructuredBindingsForUnused(pattern, &bindings, refs);
+        if (bindings.items.len == 0) return;
+        var used_count: usize = 0;
+        for (bindings.items) |b| {
+            if (refs.contains(b.name)) used_count += 1;
+        }
+        if (used_count == 0 and bindings.items.len > 1) {
+            try self.diagnostics.append(self.gpa, .{
+                .node = pattern,
+                .code = TsCodes.all_destructured_elements_unused,
+                .message = "All destructured elements are unused.",
+            });
+            return;
+        }
+        for (bindings.items) |b| {
+            if (refs.contains(b.name)) continue;
+            const name_str = self.string_interner.get(b.name);
+            if (b.exempt_underscore and name_str.len > 0 and name_str[0] == '_') continue;
+            try self.reportUnusedDeclName(b.node, b.name, false);
+        }
+    }
+
     fn checkUnusedTopLevelFunctions(self: *Checker, root: NodeId, stmts: []const NodeId) CheckError!void {
         if (!self.strict_flags.no_unused_locals) return;
+        var cached_section: ?usize = null;
+        var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
+        defer refs.deinit(self.gpa);
         for (stmts) |raw| {
             if (self.hir.kindOf(raw) == .export_decl) continue;
-            if (self.hir.kindOf(raw) != .fn_decl) continue;
             if (self.virtualSectionIsDeclarationFile(raw)) continue;
-            const function = hir_mod.fnDeclOf(self.hir, raw);
-            if (function.body == hir_mod.none_node_id or function.name == hir_mod.none_node_id or
-                self.hir.kindOf(function.name) != .identifier) continue;
+            const k = self.hir.kindOf(raw);
+            switch (k) {
+                .fn_decl, .var_decl, .let_decl, .const_decl, .class_decl, .type_alias_decl, .interface_decl, .enum_decl => {},
+                else => continue,
+            }
             const section = self.virtualSectionStartForNode(raw);
             if (!self.virtualSectionHasExternalModuleSyntax(root, section)) continue;
 
-            var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
-            defer refs.deinit(self.gpa);
-            for (stmts) |statement| {
-                if (self.virtualSectionStartForNode(statement) != section) continue;
-                try self.collectIdentifierRefsAcrossNamespaceValueBodies(statement, &refs);
-                if (self.hir.kindOf(statement) != .export_decl) continue;
-                const export_decl = hir_mod.exportOf(self.hir, statement);
-                if (self.string_interner.get(export_decl.module).len != 0) continue;
-                for (hir_mod.exportNamed(self.hir, statement)) |specifier_node| {
-                    const specifier = hir_mod.importSpecifierOf(self.hir, specifier_node);
-                    try refs.put(self.gpa, specifier.imported, {});
+            if (cached_section == null or cached_section.? != section) {
+                refs.clearRetainingCapacity();
+                for (stmts) |statement| {
+                    if (self.virtualSectionStartForNode(statement) != section) continue;
+                    try self.collectAllUnusedCheckRefs(statement, &refs);
                 }
+                cached_section = section;
             }
 
-            const name = hir_mod.identifierOf(self.hir, function.name).name;
-            if (refs.contains(name)) continue;
-            const message = try std.fmt.allocPrint(
-                self.diag_arena.allocator(),
-                "'{s}' is declared but its value is never read.",
-                .{self.string_interner.get(name)},
-            );
-            try self.diagnostics.append(self.gpa, .{
-                .node = function.name,
-                .code = TsCodes.declared_but_not_read,
-                .message = message,
-            });
+            switch (k) {
+                .fn_decl => {
+                    const function = hir_mod.fnDeclOf(self.hir, raw);
+                    if (function.body == hir_mod.none_node_id or function.name == hir_mod.none_node_id or
+                        self.hir.kindOf(function.name) != .identifier) continue;
+                    const name = hir_mod.identifierOf(self.hir, function.name).name;
+                    if (!refs.contains(name)) try self.reportUnusedDeclName(function.name, name, false);
+                },
+                .var_decl, .let_decl, .const_decl => {
+                    const v = hir_mod.varDeclOf(self.hir, raw);
+                    if (v.is_ambient or v.name == hir_mod.none_node_id) continue;
+                    switch (self.hir.kindOf(v.name)) {
+                        .identifier => {
+                            const name = hir_mod.identifierOf(self.hir, v.name).name;
+                            if (!refs.contains(name)) try self.reportUnusedDeclName(v.name, name, false);
+                        },
+                        .array_pattern, .object_pattern => try self.checkUnusedDestructuringPattern(v.name, &refs),
+                        else => {},
+                    }
+                },
+                .class_decl => {
+                    if (self.declarationLineHasDeclare(raw)) continue;
+                    const c = hir_mod.classOf(self.hir, raw);
+                    if (c.name == hir_mod.none_node_id or self.hir.kindOf(c.name) != .identifier) continue;
+                    const name = hir_mod.identifierOf(self.hir, c.name).name;
+                    if (!refs.contains(name)) try self.reportUnusedDeclName(c.name, name, true);
+                },
+                .type_alias_decl => {
+                    if (self.declarationLineHasDeclare(raw)) continue;
+                    const ta = hir_mod.typeAliasOf(self.hir, raw);
+                    if (ta.name == hir_mod.none_node_id or self.hir.kindOf(ta.name) != .identifier) continue;
+                    const name = hir_mod.identifierOf(self.hir, ta.name).name;
+                    if (!refs.contains(name)) try self.reportUnusedDeclName(ta.name, name, true);
+                },
+                .interface_decl => {
+                    if (self.declarationLineHasDeclare(raw)) continue;
+                    const iface = hir_mod.interfaceOf(self.hir, raw);
+                    if (iface.name == hir_mod.none_node_id or self.hir.kindOf(iface.name) != .identifier) continue;
+                    const name = hir_mod.identifierOf(self.hir, iface.name).name;
+                    if (!refs.contains(name)) try self.reportUnusedDeclName(iface.name, name, true);
+                },
+                .enum_decl => {
+                    if (self.declarationLineHasDeclare(raw)) continue;
+                    const en = hir_mod.enumOf(self.hir, raw);
+                    if (en.name == hir_mod.none_node_id or self.hir.kindOf(en.name) != .identifier) continue;
+                    const name = hir_mod.identifierOf(self.hir, en.name).name;
+                    if (!refs.contains(name)) try self.reportUnusedDeclName(en.name, name, true);
+                },
+                else => {},
+            }
         }
     }
 
@@ -15058,6 +15260,7 @@ pub const Checker = struct {
         self: *Checker,
         import_node: NodeId,
         binding: NodeId,
+        is_type_only: bool,
         refs: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
     ) CheckError!void {
         if (binding == hir_mod.none_node_id or self.hir.kindOf(binding) != .identifier) return;
@@ -15066,16 +15269,7 @@ pub const Checker = struct {
         if (name_str.len > 0 and name_str[0] == '_') return;
         if (refs.contains(id.name)) return;
         if (self.jsxPragmaReferencesImport(import_node, id.name)) return;
-        const msg = try std.fmt.allocPrint(
-            self.diag_arena.allocator(),
-            "'{s}' is declared but its value is never read.",
-            .{name_str},
-        );
-        try self.diagnostics.append(self.gpa, .{
-            .node = binding,
-            .code = TsCodes.declared_but_not_read,
-            .message = msg,
-        });
+        try self.reportUnusedDeclName(binding, id.name, is_type_only);
     }
 
     fn reportUnusedImportNameIfNeeded(
@@ -15083,23 +15277,302 @@ pub const Checker = struct {
         node: NodeId,
         name: hir_mod.StringId,
         pos: u32,
+        is_type_only: bool,
         refs: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
     ) CheckError!void {
         const name_str = self.string_interner.get(name);
         if (name_str.len > 0 and name_str[0] == '_') return;
         if (refs.contains(name)) return;
         if (self.jsxPragmaReferencesImport(node, name)) return;
-        const msg = try std.fmt.allocPrint(
-            self.diag_arena.allocator(),
-            "'{s}' is declared but its value is never read.",
-            .{name_str},
-        );
+        const code: u32 = if (is_type_only) TsCodes.declared_but_never_used else TsCodes.declared_but_not_read;
+        const msg = if (is_type_only)
+            try std.fmt.allocPrint(
+                self.diag_arena.allocator(),
+                "'{s}' is declared but never used.",
+                .{name_str},
+            )
+        else
+            try std.fmt.allocPrint(
+                self.diag_arena.allocator(),
+                "'{s}' is declared but its value is never read.",
+                .{name_str},
+            );
         try self.diagnostics.append(self.gpa, .{
             .node = node,
             .pos = pos,
-            .code = TsCodes.declared_but_not_read,
+            .code = code,
             .message = msg,
         });
+    }
+
+    fn collectUnusedPatternDefaultsAndComputedKeys(
+        self: *Checker,
+        node: NodeId,
+        out: *std.AutoHashMapUnmanaged(hir_mod.StringId, void),
+    ) CheckError!void {
+        if (node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .array_pattern, .object_pattern => {
+                for (hir_mod.patternElements(self.hir, node)) |elem| {
+                    if (self.hir.kindOf(elem) != .parameter) continue;
+                    const param = hir_mod.parameterOf(self.hir, elem);
+                    if (param.flags.is_computed_binding_key) {
+                        try self.collectAllUnusedCheckRefs(param.default_value, out);
+                        continue;
+                    }
+                    if (param.flags.is_rename_binding_key) continue;
+                    try self.collectUnusedPatternDefaultsAndComputedKeys(param.name, out);
+                    try self.collectAllUnusedCheckRefs(param.default_value, out);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn collectAllUnusedCheckRefs(
+        self: *Checker,
+        node: NodeId,
+        out: *std.AutoHashMapUnmanaged(hir_mod.StringId, void),
+    ) CheckError!void {
+        if (node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .identifier => {
+                const id = hir_mod.identifierOf(self.hir, node);
+                if (!self.isDeclNameSlot(node)) try out.put(self.gpa, id.name, {});
+            },
+            .import_decl => {},
+            .export_decl => {
+                const ex = hir_mod.exportOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(ex.decl, out);
+                if (self.string_interner.get(ex.module).len == 0) {
+                    for (hir_mod.exportNamed(self.hir, node)) |spec_node| {
+                        if (self.hir.kindOf(spec_node) != .import_specifier) continue;
+                        const spec = hir_mod.importSpecifierOf(self.hir, spec_node);
+                        try out.put(self.gpa, spec.imported, {});
+                    }
+                }
+            },
+            .namespace_decl, .module_decl => {
+                for (hir_mod.namespaceBody(self.hir, node)) |s| {
+                    try self.collectAllUnusedCheckRefs(s, out);
+                }
+            },
+            .block_stmt => {
+                for (hir_mod.blockStmts(self.hir, node)) |s| {
+                    try self.collectAllUnusedCheckRefs(s, out);
+                }
+            },
+            .var_decl, .let_decl, .const_decl => {
+                const v = hir_mod.varDeclOf(self.hir, node);
+                try self.collectUnusedPatternDefaultsAndComputedKeys(v.name, out);
+                try self.collectAllUnusedCheckRefs(v.init, out);
+                try self.collectTypeIdentifierRefs(v.type_annotation, out);
+            },
+            .fn_decl, .fn_expr, .arrow_fn => {
+                const f = hir_mod.fnDeclOf(self.hir, node);
+                for (hir_mod.fnTypeParams(self.hir, node)) |tp| {
+                    try self.collectTypeIdentifierRefs(tp, out);
+                }
+                for (hir_mod.fnParams(self.hir, node)) |p| {
+                    if (self.hir.kindOf(p) != .parameter) continue;
+                    const pp = hir_mod.parameterOf(self.hir, p);
+                    try self.collectUnusedPatternDefaultsAndComputedKeys(pp.name, out);
+                    try self.collectAllUnusedCheckRefs(pp.default_value, out);
+                    try self.collectTypeIdentifierRefs(pp.type_annotation, out);
+                }
+                try self.collectTypeIdentifierRefs(f.return_type, out);
+                try self.collectAllUnusedCheckRefs(f.body, out);
+            },
+            .class_decl, .class_expr => {
+                const c = hir_mod.classOf(self.hir, node);
+                for (self.hir.childSlice(c.type_params_start, c.type_params_len)) |tp| {
+                    try self.collectTypeIdentifierRefs(tp, out);
+                }
+                try self.collectAllUnusedCheckRefs(c.extends, out);
+                try self.collectTypeIdentifierRefs(c.extends, out);
+                for (self.hir.childSlice(c.implements_start, c.implements_len)) |impl| {
+                    try self.collectTypeIdentifierRefs(impl, out);
+                }
+                for (hir_mod.classMembers(self.hir, node)) |member| {
+                    try self.collectAllUnusedCheckRefs(member, out);
+                }
+            },
+            .interface_decl => {
+                const iface = hir_mod.interfaceOf(self.hir, node);
+                for (self.hir.childSlice(iface.type_params_start, iface.type_params_len)) |tp| {
+                    try self.collectTypeIdentifierRefs(tp, out);
+                }
+                for (hir_mod.interfaceExtends(self.hir, node)) |ext| {
+                    try self.collectTypeIdentifierRefs(ext, out);
+                }
+                for (hir_mod.interfaceMembers(self.hir, node)) |member| {
+                    switch (self.hir.kindOf(member)) {
+                        .interface_member => {
+                            const im = hir_mod.interfaceMemberOf(self.hir, member);
+                            try self.collectTypeIdentifierRefs(im.type_node, out);
+                            const key_expr = hir_mod.interfaceMemberKeyExpr(self.hir, member);
+                            if (key_expr != hir_mod.none_node_id) try self.collectAllUnusedCheckRefs(key_expr, out);
+                        },
+                        .object_property => try self.collectTypeIdentifierRefs(hir_mod.objectPropertyOf(self.hir, member).type_annotation, out),
+                        .index_signature => {
+                            const sig = hir_mod.indexSignatureOf(self.hir, member);
+                            try self.collectTypeIdentifierRefs(sig.key_type, out);
+                            try self.collectTypeIdentifierRefs(sig.value_type, out);
+                        },
+                        .fn_decl => try self.collectAllUnusedCheckRefs(member, out),
+                        else => {},
+                    }
+                }
+            },
+            .type_alias_decl => {
+                const ta = hir_mod.typeAliasOf(self.hir, node);
+                for (self.hir.childSlice(ta.type_params_start, ta.type_params_len)) |tp| {
+                    try self.collectTypeIdentifierRefs(tp, out);
+                }
+                try self.collectTypeIdentifierRefs(ta.aliased, out);
+            },
+            .enum_decl => {
+                for (hir_mod.enumMembers(self.hir, node)) |member| {
+                    try self.collectAllUnusedCheckRefs(member, out);
+                }
+            },
+            .if_stmt => {
+                const i = hir_mod.ifOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(i.cond, out);
+                try self.collectAllUnusedCheckRefs(i.then_branch, out);
+                try self.collectAllUnusedCheckRefs(i.else_branch, out);
+            },
+            .while_stmt => {
+                const w = hir_mod.whileOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(w.cond, out);
+                try self.collectAllUnusedCheckRefs(w.body, out);
+            },
+            .do_while_stmt => {
+                const w = hir_mod.doWhileOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(w.cond, out);
+                try self.collectAllUnusedCheckRefs(w.body, out);
+            },
+            .for_stmt => {
+                const fr = hir_mod.forStmtOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(fr.init, out);
+                try self.collectAllUnusedCheckRefs(fr.cond, out);
+                try self.collectAllUnusedCheckRefs(fr.update, out);
+                try self.collectAllUnusedCheckRefs(fr.body, out);
+            },
+            .for_in_stmt, .for_of_stmt => {
+                const fio = hir_mod.forInOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(fio.source, out);
+                try self.collectAllUnusedCheckRefs(fio.body, out);
+            },
+            .return_stmt => try self.collectAllUnusedCheckRefs(hir_mod.returnOf(self.hir, node).value, out),
+            .throw_stmt => try self.collectAllUnusedCheckRefs(hir_mod.throwOf(self.hir, node).value, out),
+            .try_stmt => {
+                const ts = hir_mod.tryOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(ts.block, out);
+                try self.collectAllUnusedCheckRefs(ts.catch_block, out);
+                try self.collectAllUnusedCheckRefs(ts.finally_block, out);
+            },
+            .switch_stmt => {
+                const sw = hir_mod.switchOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(sw.discriminant, out);
+                for (hir_mod.switchCases(self.hir, node)) |case| {
+                    try self.collectAllUnusedCheckRefs(case, out);
+                }
+            },
+            .switch_case => {
+                const sc = hir_mod.switchCaseOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(sc.value, out);
+                for (hir_mod.switchCaseStmts(self.hir, node)) |s| {
+                    try self.collectAllUnusedCheckRefs(s, out);
+                }
+            },
+            .binary_op => {
+                const b = hir_mod.binopOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(b.lhs, out);
+                try self.collectAllUnusedCheckRefs(b.rhs, out);
+            },
+            .unary_op => try self.collectAllUnusedCheckRefs(hir_mod.unaryOf(self.hir, node).operand, out),
+            .logical_op => {
+                const l = hir_mod.logicalOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(l.lhs, out);
+                try self.collectAllUnusedCheckRefs(l.rhs, out);
+            },
+            .conditional => {
+                const c = hir_mod.conditionalOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(c.cond, out);
+                try self.collectAllUnusedCheckRefs(c.then_branch, out);
+                try self.collectAllUnusedCheckRefs(c.else_branch, out);
+            },
+            .assignment => {
+                const a = hir_mod.assignmentOf(self.hir, node);
+                if (a.op == null) {
+                    try self.collectIdentifierRefsInAssignmentTarget(a.target, out);
+                } else {
+                    try self.collectAllUnusedCheckRefs(a.target, out);
+                }
+                try self.collectAllUnusedCheckRefs(a.value, out);
+            },
+            .call_expr, .new_expr => {
+                const c = hir_mod.callOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(c.callee, out);
+                for (hir_mod.callTypeArgs(self.hir, node)) |ta| try self.collectTypeIdentifierRefs(ta, out);
+                for (hir_mod.callArgs(self.hir, node)) |arg| try self.collectAllUnusedCheckRefs(arg, out);
+            },
+            .member_access => try self.collectAllUnusedCheckRefs(hir_mod.memberOf(self.hir, node).object, out),
+            .element_access => {
+                const e = hir_mod.elementOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(e.object, out);
+                try self.collectAllUnusedCheckRefs(e.index, out);
+            },
+            .as_expr, .satisfies_expr, .type_assertion => {
+                const a = hir_mod.asExpressionOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(a.expr, out);
+                try self.collectTypeIdentifierRefs(a.type_node, out);
+            },
+            .non_null_expr => try self.collectAllUnusedCheckRefs(hir_mod.asExpressionOf(self.hir, node).expr, out),
+            .await_expr => try self.collectAllUnusedCheckRefs(hir_mod.awaitExprOf(self.hir, node).expr, out),
+            .yield_expr => try self.collectAllUnusedCheckRefs(hir_mod.yieldExprOf(self.hir, node).expr, out),
+            .template_literal => {
+                for (hir_mod.templateLiteralExprs(self.hir, node)) |ex_node| {
+                    try self.collectAllUnusedCheckRefs(ex_node, out);
+                }
+            },
+            .array_literal => {
+                for (hir_mod.arrayLiteralElements(self.hir, node)) |el| try self.collectAllUnusedCheckRefs(el, out);
+            },
+            .spread => try self.collectAllUnusedCheckRefs(hir_mod.spreadOf(self.hir, node).expression, out),
+            .object_literal => {
+                for (hir_mod.objectLiteralProps(self.hir, node)) |p| try self.collectAllUnusedCheckRefs(p, out);
+            },
+            .object_property => {
+                const op = hir_mod.objectPropertyOf(self.hir, node);
+                try self.collectAllUnusedCheckRefs(op.value, out);
+                if (op.is_computed) try self.collectAllUnusedCheckRefs(op.key, out);
+                try self.collectTypeIdentifierRefs(op.type_annotation, out);
+            },
+            .decorator => try self.collectAllUnusedCheckRefs(hir_mod.decoratorOf(self.hir, node).expression, out),
+            .jsx_element, .jsx_self_closing => {
+                const element = hir_mod.jsxElementOf(self.hir, node);
+                if (!self.jsxTagIsIntrinsic(element.tag)) {
+                    try self.collectAllUnusedCheckRefs(element.tag, out);
+                }
+                for (hir_mod.jsxAttrs(self.hir, node)) |attr| {
+                    switch (self.hir.kindOf(attr)) {
+                        .jsx_attribute => try self.collectAllUnusedCheckRefs(hir_mod.jsxAttributeOf(self.hir, attr).value, out),
+                        .jsx_spread_attribute => try self.collectAllUnusedCheckRefs(hir_mod.jsxSpreadAttributeOf(self.hir, attr).expression, out),
+                        else => {},
+                    }
+                }
+                for (hir_mod.jsxChildren(self.hir, node)) |child| {
+                    try self.collectAllUnusedCheckRefs(child, out);
+                }
+            },
+            .jsx_fragment => for (hir_mod.jsxFragmentChildren(self.hir, node)) |child| {
+                try self.collectAllUnusedCheckRefs(child, out);
+            },
+            .jsx_expression => try self.collectAllUnusedCheckRefs(hir_mod.jsxExpressionOf(self.hir, node).expression, out),
+            else => {},
+        }
     }
 
     fn collectIdentifierRefsAcrossNamespaceValueBodies(
@@ -15192,12 +15665,14 @@ pub const Checker = struct {
             },
             .object_type => for (hir_mod.objectTypeMembers(self.hir, node)) |member| {
                 switch (self.hir.kindOf(member)) {
+                    .interface_member => try self.collectTypeIdentifierRefs(hir_mod.interfaceMemberOf(self.hir, member).type_node, out),
                     .object_property => try self.collectTypeIdentifierRefs(hir_mod.objectPropertyOf(self.hir, member).type_annotation, out),
                     .index_signature => {
                         const sig = hir_mod.indexSignatureOf(self.hir, member);
                         try self.collectTypeIdentifierRefs(sig.key_type, out);
                         try self.collectTypeIdentifierRefs(sig.value_type, out);
                     },
+                    .fn_decl => try self.collectAllUnusedCheckRefs(member, out),
                     else => {},
                 }
             },
@@ -18876,6 +19351,12 @@ pub const Checker = struct {
         var it = by_section.valueIterator();
         while (it.next()) |info| {
             if (info.export_assignment == hir_mod.none_node_id) continue;
+            if (self.strict_flags.erasable_syntax_only and
+                !self.nodeIsInAmbientContext(info.export_assignment) and
+                !self.virtualSectionIsJsLike(info.export_assignment))
+            {
+                try self.reportErasableSyntaxOnly(info.export_assignment);
+            }
             if (target_is_esm and !self.virtualSectionIsDeclarationFile(info.export_assignment)) {
                 try self.report(info.export_assignment, TsCodes.export_assignment_es_module, "Export assignment cannot be used when targeting ECMAScript modules. Consider using 'export default' or another module format instead.");
                 continue;
@@ -19715,7 +20196,7 @@ pub const Checker = struct {
 
     fn checkJsTypeOnlyReExports(self: *Checker, node: NodeId, ex: hir_mod.ExportPayload) CheckError!void {
         const is_js_section = self.virtualSectionIsJsLike(node);
-        const should_check_verbatim = !is_js_section and self.typeOnlyVerbatimDiagnosticsEnabled(node);
+        const should_check_isolated = !is_js_section and self.isolatedModulesLikeEnabled(node);
         const spec = self.string_interner.get(ex.module);
         if (is_js_section and ex.is_type_only and spec.len != 0) {
             try self.diagnostics.append(self.gpa, .{
@@ -19725,9 +20206,9 @@ pub const Checker = struct {
             });
             return;
         }
-        if ((!is_js_section and !should_check_verbatim) or ex.named_len == 0 or ex.is_namespace) return;
+        if ((!is_js_section and !should_check_isolated) or ex.named_len == 0 or ex.is_namespace) return;
         if (spec.len == 0) {
-            if (!should_check_verbatim) return;
+            if (!should_check_isolated) return;
             for (hir_mod.exportNamed(self.hir, node)) |spec_node| {
                 const sp = hir_mod.importSpecifierOf(self.hir, spec_node);
                 if (ex.is_type_only or sp.is_type_only) continue;
@@ -19738,18 +20219,24 @@ pub const Checker = struct {
             }
             return;
         }
-        if (!std.mem.startsWith(u8, spec, ".")) return;
+        const use_virtual_relative = std.mem.startsWith(u8, spec, ".") and
+            (self.sourceHasVirtualFilenameSections() and self.external_resolver == null);
+        if (!use_virtual_relative and self.external_resolver == null) return;
         for (hir_mod.exportNamed(self.hir, node)) |spec_node| {
             const sp = hir_mod.importSpecifierOf(self.hir, spec_node);
             if (ex.is_type_only or sp.is_type_only) continue;
-            switch (try self.virtualRelativeModuleNamedExportRuntimeStatus(node, spec, sp.imported)) {
-                .type_only_decl, .type_only_alias => |status| {
+            const status = if (use_virtual_relative)
+                try self.virtualRelativeModuleNamedExportRuntimeStatus(node, spec, sp.imported)
+            else
+                self.externalModuleNamedExportRuntimeStatus(node, spec, sp.imported);
+            switch (status) {
+                .type_only_decl, .type_only_alias => |resolved_status| {
                     if (is_js_section) {
                         try self.reportJsTypeExportInJs(spec_node, null);
-                    } else if (status == .type_only_decl) {
-                        try self.reportVerbatimTypeReExportRequired(spec_node);
-                    } else if (status == .type_only_alias) {
+                    } else if (resolved_status == .type_only_alias and self.effectiveVerbatimModuleSyntax()) {
                         try self.reportTypeOnlyReExportRequired(spec_node, sp.imported);
+                    } else {
+                        try self.reportVerbatimTypeReExportRequired(spec_node);
                     }
                 },
                 else => {},
@@ -19970,11 +20457,12 @@ pub const Checker = struct {
     }
 
     fn reportVerbatimTypeReExportRequired(self: *Checker, node: NodeId) CheckError!void {
-        try self.report(
-            node,
-            TsCodes.isolated_modules_reexport,
-            "Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'.",
+        const msg = try std.fmt.allocPrint(
+            self.diag_arena.allocator(),
+            "Re-exporting a type when '{s}' is enabled requires using 'export type'.",
+            .{self.isolatedModulesLikeFlagName()},
         );
+        try self.report(node, TsCodes.isolated_modules_reexport, msg);
     }
 
     fn checkDefaultExportIdentifierUseBeforeDeclaration(self: *Checker, node: NodeId, ex: hir_mod.ExportPayload) CheckError!void {
@@ -21428,6 +21916,17 @@ pub const Checker = struct {
                     self.statementDefinitelyTransfersControl(i.else_branch);
             },
             .switch_stmt => self.switchDefinitelyExits(node),
+            .try_stmt => blk: {
+                const ts = hir_mod.tryOf(self.hir, node);
+                if (ts.finally_block != hir_mod.none_node_id and self.statementDefinitelyTransfersControl(ts.finally_block)) {
+                    break :blk true;
+                }
+                const block_transfers = self.statementDefinitelyTransfersControl(ts.block);
+                if (!block_transfers) break :blk false;
+                if (ts.catch_block == hir_mod.none_node_id) break :blk true;
+                break :blk self.statementDefinitelyTransfersControl(ts.catch_block);
+            },
+            .labeled_stmt => self.statementDefinitelyExits(node),
             else => false,
         };
     }
@@ -22478,12 +22977,19 @@ pub const Checker = struct {
             // Mirrors `checkAllCodePathsInNonVoidFunctionReturnOrThrow`
             // (checker.go:3687-3695).
             if (self.fnBodyHasReturnValueSyntax(f.body)) {
-                if (self.strict_flags.strict_null_checks) {
+                if (self.strict_flags.strict_null_checks and !self.typeIncludesUndefinedOrVoidOrAny(unwrapped)) {
                     try self.reportAt(
                         report_node,
                         report_pos,
                         TsCodes.fn_lacks_ending_return,
                         "Function lacks ending return statement and return type does not include 'undefined'.",
+                    );
+                } else if (self.strict_flags.no_implicit_returns) {
+                    try self.reportAt(
+                        report_node,
+                        report_pos,
+                        TsCodes.not_all_code_paths_return,
+                        "Not all code paths return a value.",
                     );
                 }
                 return;
@@ -22679,6 +23185,20 @@ pub const Checker = struct {
         const slice_start = @intFromPtr(slice.ptr);
         if (slice_start < src_start or slice_start > src_end) return null;
         return @intCast(slice_start - src_start);
+    }
+
+    fn typeIncludesUndefinedOrVoidOrAny(self: *Checker, t: TypeId) bool {
+        if (t == types.Primitive.any or
+            t == types.Primitive.void_t or
+            t == types.Primitive.undefined_t) return true;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_any or flags.is_undefined or flags.is_void) return true;
+        if (flags.is_union) {
+            for (self.interner.unionMembers(t)) |m| {
+                if (self.typeIncludesUndefinedOrVoidOrAny(m)) return true;
+            }
+        }
+        return false;
     }
 
     fn typeIsOnlyImplicitReturnAllowed(self: *Checker, t: TypeId) bool {
@@ -23051,8 +23571,18 @@ pub const Checker = struct {
                     if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
                     const id = hir_mod.identifierOf(self.hir, pp.name);
                     if (this_name_id != null and id.name == this_name_id.?) continue;
-                    if (try self.jsDocParamTypeForFunctionParam(node, self.string_interner.get(id.name))) |param_t| {
-                        try self.recordNarrow(id.name, param_t);
+                    if (try self.jsDocParamInfoForFunctionParam(node, self.string_interner.get(id.name))) |param_info| {
+                        if (param_info.typ) |param_t| {
+                            const narrowed_t = if (param_info.optional and
+                                pp.default_value != hir_mod.none_node_id and
+                                self.hir.kindOf(pp.default_value) != .literal_undefined and
+                                self.typeIncludesUndefined(param_t))
+                            blk: {
+                                const without_undefined = self.subtractType(param_t, types.Primitive.undefined_t) catch param_t;
+                                break :blk if (without_undefined != types.Primitive.never and without_undefined != types.Primitive.none) without_undefined else param_t;
+                            } else param_t;
+                            try self.recordNarrow(id.name, narrowed_t);
+                        }
                     }
                 }
             }
@@ -23459,6 +23989,15 @@ pub const Checker = struct {
                 break :blk self.expressionIsLiteralTrue(w.cond) and !self.nodeContainsBreak(w.body);
             },
             .switch_stmt => self.switchDefinitelyExits(node),
+            .labeled_stmt => blk: {
+                const ls = hir_mod.labeledStmtOf(self.hir, node);
+                if (!self.statementDefinitelyExits(ls.body)) break :blk false;
+                if (ls.label != hir_mod.none_node_id and self.hir.kindOf(ls.label) == .identifier) {
+                    const label_name = hir_mod.identifierOf(self.hir, ls.label).name;
+                    if (self.nodeContainsBreakToLabel(ls.body, label_name)) break :blk false;
+                }
+                break :blk true;
+            },
             .try_stmt => blk: {
                 const statement = hir_mod.tryOf(self.hir, node);
                 if (statement.finally_block != hir_mod.none_node_id and
@@ -23469,6 +24008,49 @@ pub const Checker = struct {
                 if (!self.statementDefinitelyExits(statement.block)) break :blk false;
                 break :blk statement.catch_block == hir_mod.none_node_id or
                     self.statementDefinitelyExits(statement.catch_block);
+            },
+            else => false,
+        };
+    }
+
+    fn nodeContainsBreakToLabel(self: *Checker, node: NodeId, target_label: hir_mod.StringId) bool {
+        if (node == hir_mod.none_node_id) return false;
+        return switch (self.hir.kindOf(node)) {
+            .fn_decl, .fn_expr, .arrow_fn, .class_decl, .class_expr => false,
+            .break_stmt => blk: {
+                const lbl = hir_mod.labelOf(self.hir, node).label;
+                if (lbl == hir_mod.none_node_id or self.hir.kindOf(lbl) != .identifier) break :blk false;
+                break :blk hir_mod.identifierOf(self.hir, lbl).name == target_label;
+            },
+            .block_stmt => blk: {
+                for (hir_mod.blockStmts(self.hir, node)) |s| {
+                    if (self.nodeContainsBreakToLabel(s, target_label)) break :blk true;
+                }
+                break :blk false;
+            },
+            .if_stmt => blk: {
+                const i = hir_mod.ifOf(self.hir, node);
+                break :blk self.nodeContainsBreakToLabel(i.then_branch, target_label) or
+                    self.nodeContainsBreakToLabel(i.else_branch, target_label);
+            },
+            .while_stmt => self.nodeContainsBreakToLabel(hir_mod.whileOf(self.hir, node).body, target_label),
+            .do_while_stmt => self.nodeContainsBreakToLabel(hir_mod.doWhileOf(self.hir, node).body, target_label),
+            .for_stmt => self.nodeContainsBreakToLabel(hir_mod.forStmtOf(self.hir, node).body, target_label),
+            .for_in_stmt, .for_of_stmt => self.nodeContainsBreakToLabel(hir_mod.forInOf(self.hir, node).body, target_label),
+            .labeled_stmt => self.nodeContainsBreakToLabel(hir_mod.labeledStmtOf(self.hir, node).body, target_label),
+            .try_stmt => blk: {
+                const ts = hir_mod.tryOf(self.hir, node);
+                break :blk self.nodeContainsBreakToLabel(ts.block, target_label) or
+                    self.nodeContainsBreakToLabel(ts.catch_block, target_label) or
+                    self.nodeContainsBreakToLabel(ts.finally_block, target_label);
+            },
+            .switch_stmt => blk: {
+                for (hir_mod.switchCases(self.hir, node)) |case_node| {
+                    for (hir_mod.switchCaseStmts(self.hir, case_node)) |s| {
+                        if (self.nodeContainsBreakToLabel(s, target_label)) break :blk true;
+                    }
+                }
+                break :blk false;
             },
             else => false,
         };
@@ -23984,37 +24566,105 @@ pub const Checker = struct {
         return null;
     }
 
-    /// `noUnusedLocals` (TS6133): walk a function body's
-    /// statements, find every `let` / `const` / `var` declaration,
-    /// and report names not referenced from elsewhere in the body.
-    /// Names beginning with `_` are exempt by convention.
+    /// `noUnusedLocals` (TS6133 / TS6196 / TS6198): walk a function body's
+    /// statements (including nested control-flow blocks), and report local
+    /// declarations whose name is never read.
     fn checkUnusedLocals(self: *Checker, body: NodeId) CheckError!void {
         if (!self.strict_flags.no_unused_locals) return;
         if (body == hir_mod.none_node_id) return;
         if (self.hir.kindOf(body) != .block_stmt) return;
         var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
         defer refs.deinit(self.gpa);
-        try self.collectIdentifierRefs(body, &refs);
-        for (hir_mod.blockStmts(self.hir, body)) |s| {
-            const k = self.hir.kindOf(s);
-            if (k != .var_decl and k != .let_decl and k != .const_decl) continue;
-            const v = hir_mod.varDeclOf(self.hir, s);
-            if (v.is_ambient) continue;
-            if (v.name == hir_mod.none_node_id or self.hir.kindOf(v.name) != .identifier) continue;
-            const id = hir_mod.identifierOf(self.hir, v.name);
-            const name_str = self.string_interner.get(id.name);
-            if (name_str.len > 0 and name_str[0] == '_') continue;
-            if (refs.contains(id.name)) continue;
-            const msg = try std.fmt.allocPrint(
-                self.diag_arena.allocator(),
-                "'{s}' is declared but its value is never read.",
-                .{name_str},
-            );
-            try self.diagnostics.append(self.gpa, .{
-                .node = s,
-                .code = TsCodes.declared_but_not_read,
-                .message = msg,
-            });
+        try self.collectAllUnusedCheckRefs(body, &refs);
+        try self.checkUnusedLocalsInStmt(body, &refs);
+    }
+
+    fn checkUnusedLocalsInStmt(
+        self: *Checker,
+        stmt: NodeId,
+        refs: *const std.AutoHashMapUnmanaged(hir_mod.StringId, void),
+    ) CheckError!void {
+        if (stmt == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(stmt)) {
+            .block_stmt => {
+                for (hir_mod.blockStmts(self.hir, stmt)) |s| {
+                    try self.checkUnusedLocalsInStmt(s, refs);
+                }
+            },
+            .var_decl, .let_decl, .const_decl => {
+                const v = hir_mod.varDeclOf(self.hir, stmt);
+                if (v.is_ambient or v.name == hir_mod.none_node_id) return;
+                switch (self.hir.kindOf(v.name)) {
+                    .identifier => {
+                        const id = hir_mod.identifierOf(self.hir, v.name);
+                        if (!refs.contains(id.name)) try self.reportUnusedDeclName(v.name, id.name, false);
+                    },
+                    .array_pattern, .object_pattern => try self.checkUnusedDestructuringPattern(v.name, refs),
+                    else => {},
+                }
+            },
+            .fn_decl => {
+                const f = hir_mod.fnDeclOf(self.hir, stmt);
+                if (f.body == hir_mod.none_node_id or f.name == hir_mod.none_node_id or
+                    self.hir.kindOf(f.name) != .identifier) return;
+                const name = hir_mod.identifierOf(self.hir, f.name).name;
+                if (!refs.contains(name)) try self.reportUnusedDeclName(f.name, name, false);
+            },
+            .class_decl => {
+                const c = hir_mod.classOf(self.hir, stmt);
+                if (c.name == hir_mod.none_node_id or self.hir.kindOf(c.name) != .identifier) return;
+                const name = hir_mod.identifierOf(self.hir, c.name).name;
+                if (!refs.contains(name)) try self.reportUnusedDeclName(c.name, name, true);
+            },
+            .type_alias_decl => {
+                const ta = hir_mod.typeAliasOf(self.hir, stmt);
+                if (ta.name == hir_mod.none_node_id or self.hir.kindOf(ta.name) != .identifier) return;
+                const name = hir_mod.identifierOf(self.hir, ta.name).name;
+                if (!refs.contains(name)) try self.reportUnusedDeclName(ta.name, name, true);
+            },
+            .interface_decl => {
+                const iface = hir_mod.interfaceOf(self.hir, stmt);
+                if (iface.name == hir_mod.none_node_id or self.hir.kindOf(iface.name) != .identifier) return;
+                const name = hir_mod.identifierOf(self.hir, iface.name).name;
+                if (!refs.contains(name)) try self.reportUnusedDeclName(iface.name, name, true);
+            },
+            .enum_decl => {
+                const en = hir_mod.enumOf(self.hir, stmt);
+                if (en.name == hir_mod.none_node_id or self.hir.kindOf(en.name) != .identifier) return;
+                const name = hir_mod.identifierOf(self.hir, en.name).name;
+                if (!refs.contains(name)) try self.reportUnusedDeclName(en.name, name, true);
+            },
+            .if_stmt => {
+                const i = hir_mod.ifOf(self.hir, stmt);
+                try self.checkUnusedLocalsInStmt(i.then_branch, refs);
+                try self.checkUnusedLocalsInStmt(i.else_branch, refs);
+            },
+            .while_stmt => try self.checkUnusedLocalsInStmt(hir_mod.whileOf(self.hir, stmt).body, refs),
+            .do_while_stmt => try self.checkUnusedLocalsInStmt(hir_mod.doWhileOf(self.hir, stmt).body, refs),
+            .for_stmt => {
+                const fr = hir_mod.forStmtOf(self.hir, stmt);
+                try self.checkUnusedLocalsInStmt(fr.init, refs);
+                try self.checkUnusedLocalsInStmt(fr.body, refs);
+            },
+            .for_in_stmt, .for_of_stmt => {
+                const fio = hir_mod.forInOf(self.hir, stmt);
+                try self.checkUnusedLocalsInStmt(fio.target, refs);
+                try self.checkUnusedLocalsInStmt(fio.body, refs);
+            },
+            .try_stmt => {
+                const ts = hir_mod.tryOf(self.hir, stmt);
+                try self.checkUnusedLocalsInStmt(ts.block, refs);
+                try self.checkUnusedLocalsInStmt(ts.catch_block, refs);
+                try self.checkUnusedLocalsInStmt(ts.finally_block, refs);
+            },
+            .switch_stmt => {
+                for (hir_mod.switchCases(self.hir, stmt)) |case| {
+                    for (hir_mod.switchCaseStmts(self.hir, case)) |s| {
+                        try self.checkUnusedLocalsInStmt(s, refs);
+                    }
+                }
+            },
+            else => {},
         }
     }
 
@@ -24024,8 +24674,6 @@ pub const Checker = struct {
         name: hir_mod.StringId,
         node: NodeId,
     ) CheckError!void {
-        const name_str = self.string_interner.get(name);
-        if (name_str.len > 0 and name_str[0] == '_') return;
         const gop = try candidates.getOrPut(self.gpa, name);
         if (!gop.found_existing) gop.value_ptr.* = node;
     }
@@ -24044,17 +24692,35 @@ pub const Checker = struct {
         while (it.next()) |entry| {
             const name = entry.key_ptr.*;
             if (refs.contains(name)) continue;
+            const member_node = entry.value_ptr.*;
             const name_str = self.string_interner.get(name);
-            const msg = try std.fmt.allocPrint(
-                self.diag_arena.allocator(),
-                "'{s}' is declared but its value is never read.",
-                .{name_str},
-            );
-            try self.diagnostics.append(self.gpa, .{
-                .node = entry.value_ptr.*,
-                .code = TsCodes.declared_but_not_read,
-                .message = msg,
-            });
+            const parent = self.hir.parentOf(member_node);
+            const is_param_prop = parent != hir_mod.none_node_id and
+                self.hir.kindOf(parent) == .parameter and
+                hir_mod.parameterOf(self.hir, parent).flags.is_parameter_property;
+            if (is_param_prop) {
+                const msg = try std.fmt.allocPrint(
+                    self.diag_arena.allocator(),
+                    "Property '{s}' is declared but its value is never read.",
+                    .{name_str},
+                );
+                try self.diagnostics.append(self.gpa, .{
+                    .node = member_node,
+                    .code = TsCodes.property_declared_but_not_read,
+                    .message = msg,
+                });
+            } else {
+                const msg = try std.fmt.allocPrint(
+                    self.diag_arena.allocator(),
+                    "'{s}' is declared but its value is never read.",
+                    .{name_str},
+                );
+                try self.diagnostics.append(self.gpa, .{
+                    .node = member_node,
+                    .code = TsCodes.declared_but_not_read,
+                    .message = msg,
+                });
+            }
         }
     }
 
@@ -28221,7 +28887,7 @@ pub const Checker = struct {
         const ref_pos = std.mem.indexOf(u8, line, "<reference") orelse return null;
         var search = ref_pos + "<reference".len;
         while (std.mem.indexOfPos(u8, line, search, "lib")) |lib_pos| {
-            const before_ok = lib_pos == 0 or !isIdentifierPartByte(line[lib_pos - 1]);
+            const before_ok = lib_pos == 0 or (!isIdentifierPartByte(line[lib_pos - 1]) and line[lib_pos - 1] != '-');
             const after = lib_pos + "lib".len;
             const after_ok = after >= line.len or !isIdentifierPartByte(line[after]);
             if (!before_ok or !after_ok) {
@@ -28745,7 +29411,10 @@ pub const Checker = struct {
     }
 
     fn checkUnreachableCode(self: *Checker, stmts: []const NodeId) CheckError!void {
-        if (!self.sourceHasAllowUnreachableFalseDirective() or self.sourceHasAllowUnreachableTrueDirective()) return;
+        if (self.sourceHasAllowUnreachableTrueDirective()) return;
+        const enabled = self.sourceHasAllowUnreachableFalseDirective() or
+            (self.strict_flags.allow_unreachable_code == false);
+        if (!enabled) return;
         try self.scanUnreachableStatements(stmts);
     }
 
@@ -28758,6 +29427,10 @@ pub const Checker = struct {
             if (!reachable) {
                 if (k == .fn_decl) {
                     reported_run = false;
+                } else if (k == .type_alias_decl or k == .interface_decl or
+                    (k == .var_decl and hir_mod.varDeclOf(self.hir, stmt).init == hir_mod.none_node_id))
+                {
+                    // Hoisted/erased declarations are not flagged as unreachable runtime code.
                 } else if (!reported_run) {
                     try self.report(stmt, TsCodes.unreachable_code_detected, "Unreachable code detected.");
                     reported_run = true;
@@ -28765,7 +29438,7 @@ pub const Checker = struct {
             }
 
             try self.scanNestedUnreachableStatements(stmt);
-            if (reachable and self.statementDefinitelyExits(stmt)) {
+            if (reachable and self.statementDefinitelyTransfersControl(stmt)) {
                 reachable = false;
                 reported_run = false;
             }
@@ -28778,8 +29451,12 @@ pub const Checker = struct {
             .block_stmt => try self.scanUnreachableStatements(hir_mod.blockStmts(self.hir, node)),
             .fn_decl, .fn_expr, .arrow_fn => {
                 const f = hir_mod.fnDeclOf(self.hir, node);
-                if (f.body != hir_mod.none_node_id and self.hir.kindOf(f.body) == .block_stmt) {
-                    try self.scanUnreachableStatements(hir_mod.blockStmts(self.hir, f.body));
+                if (f.body != hir_mod.none_node_id) {
+                    if (self.hir.kindOf(f.body) == .block_stmt) {
+                        try self.scanUnreachableStatements(hir_mod.blockStmts(self.hir, f.body));
+                    } else {
+                        try self.scanNestedUnreachableStatements(f.body);
+                    }
                 }
             },
             .class_decl, .class_expr => {
@@ -28789,14 +29466,35 @@ pub const Checker = struct {
             },
             .if_stmt => {
                 const i = hir_mod.ifOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(i.cond);
                 try self.scanNestedUnreachableStatements(i.then_branch);
                 try self.scanNestedUnreachableStatements(i.else_branch);
             },
-            .while_stmt => try self.scanNestedUnreachableStatements(hir_mod.whileOf(self.hir, node).body),
-            .do_while_stmt => try self.scanNestedUnreachableStatements(hir_mod.doWhileOf(self.hir, node).body),
-            .for_stmt => try self.scanNestedUnreachableStatements(hir_mod.forStmtOf(self.hir, node).body),
-            .for_in_stmt, .for_of_stmt => try self.scanNestedUnreachableStatements(hir_mod.forInOf(self.hir, node).body),
+            .while_stmt => {
+                const w = hir_mod.whileOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(w.cond);
+                try self.scanNestedUnreachableStatements(w.body);
+            },
+            .do_while_stmt => {
+                const w = hir_mod.doWhileOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(w.body);
+                try self.scanNestedUnreachableStatements(w.cond);
+            },
+            .for_stmt => {
+                const fr = hir_mod.forStmtOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(fr.init);
+                try self.scanNestedUnreachableStatements(fr.cond);
+                try self.scanNestedUnreachableStatements(fr.update);
+                try self.scanNestedUnreachableStatements(fr.body);
+            },
+            .for_in_stmt, .for_of_stmt => {
+                const fio = hir_mod.forInOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(fio.source);
+                try self.scanNestedUnreachableStatements(fio.body);
+            },
             .switch_stmt => {
+                const sw = hir_mod.switchOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(sw.discriminant);
                 for (hir_mod.switchCases(self.hir, node)) |case_node| {
                     try self.scanUnreachableStatements(hir_mod.switchCaseStmts(self.hir, case_node));
                 }
@@ -28807,11 +29505,239 @@ pub const Checker = struct {
                 try self.scanNestedUnreachableStatements(ts.catch_block);
                 try self.scanNestedUnreachableStatements(ts.finally_block);
             },
+            .labeled_stmt => try self.scanNestedUnreachableStatements(hir_mod.labeledStmtOf(self.hir, node).body),
             .namespace_decl => try self.scanUnreachableStatements(hir_mod.namespaceBody(self.hir, node)),
             .export_decl => {
                 const ex = hir_mod.exportOf(self.hir, node);
                 try self.scanNestedUnreachableStatements(ex.decl);
             },
+            .var_decl, .let_decl, .const_decl => try self.scanNestedUnreachableStatements(hir_mod.varDeclOf(self.hir, node).init),
+            .return_stmt => try self.scanNestedUnreachableStatements(hir_mod.returnOf(self.hir, node).value),
+            .throw_stmt => try self.scanNestedUnreachableStatements(hir_mod.throwOf(self.hir, node).value),
+            .call_expr, .new_expr => {
+                const c = hir_mod.callOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(c.callee);
+                for (hir_mod.callArgs(self.hir, node)) |arg| try self.scanNestedUnreachableStatements(arg);
+            },
+            .assignment => {
+                const a = hir_mod.assignmentOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(a.target);
+                try self.scanNestedUnreachableStatements(a.value);
+            },
+            .binary_op => {
+                const b = hir_mod.binopOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(b.lhs);
+                try self.scanNestedUnreachableStatements(b.rhs);
+            },
+            .logical_op => {
+                const l = hir_mod.logicalOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(l.lhs);
+                try self.scanNestedUnreachableStatements(l.rhs);
+            },
+            .unary_op => try self.scanNestedUnreachableStatements(hir_mod.unaryOf(self.hir, node).operand),
+            .conditional => {
+                const c = hir_mod.conditionalOf(self.hir, node);
+                try self.scanNestedUnreachableStatements(c.cond);
+                try self.scanNestedUnreachableStatements(c.then_branch);
+                try self.scanNestedUnreachableStatements(c.else_branch);
+            },
+            .object_literal => {
+                for (hir_mod.objectLiteralProps(self.hir, node)) |p| try self.scanNestedUnreachableStatements(p);
+            },
+            .object_property => try self.scanNestedUnreachableStatements(hir_mod.objectPropertyOf(self.hir, node).value),
+            .array_literal => {
+                for (hir_mod.arrayLiteralElements(self.hir, node)) |el| try self.scanNestedUnreachableStatements(el);
+            },
+            .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => try self.scanNestedUnreachableStatements(hir_mod.asExpressionOf(self.hir, node).expr),
+            .await_expr => try self.scanNestedUnreachableStatements(hir_mod.awaitExprOf(self.hir, node).expr),
+            .yield_expr => try self.scanNestedUnreachableStatements(hir_mod.yieldExprOf(self.hir, node).expr),
+            .spread => try self.scanNestedUnreachableStatements(hir_mod.spreadOf(self.hir, node).expression),
+            else => {},
+        }
+    }
+
+    const ActiveLabelEntry = struct {
+        name: hir_mod.StringId,
+        label_node: NodeId,
+        used: bool,
+    };
+
+    fn sourceHasAllowUnusedLabelsTrueDirective(self: *Checker) bool {
+        const src = self.source orelse return false;
+        return std.mem.indexOf(u8, src, "@allowUnusedLabels: true") != null or
+            std.mem.indexOf(u8, src, "@allowUnusedLabels:true") != null;
+    }
+
+    fn sourceHasAllowUnusedLabelsFalseDirective(self: *Checker) bool {
+        const src = self.source orelse return false;
+        return std.mem.indexOf(u8, src, "@allowUnusedLabels: false") != null or
+            std.mem.indexOf(u8, src, "@allowUnusedLabels:false") != null;
+    }
+
+    fn checkUnusedLabels(self: *Checker, stmts: []const NodeId) CheckError!void {
+        if (self.sourceHasAllowUnusedLabelsTrueDirective()) return;
+        const enabled = self.sourceHasAllowUnusedLabelsFalseDirective() or
+            (self.strict_flags.allow_unused_labels == false);
+        if (!enabled) return;
+        var labels: std.ArrayListUnmanaged(ActiveLabelEntry) = .empty;
+        defer labels.deinit(self.gpa);
+        for (stmts) |s| try self.scanUnusedLabelsInNode(s, &labels, 0);
+    }
+
+    fn scanUnusedLabelsInNode(
+        self: *Checker,
+        node: NodeId,
+        labels: *std.ArrayListUnmanaged(ActiveLabelEntry),
+        scope_base: usize,
+    ) CheckError!void {
+        if (node == hir_mod.none_node_id) return;
+        switch (self.hir.kindOf(node)) {
+            .labeled_stmt => {
+                const ls = hir_mod.labeledStmtOf(self.hir, node);
+                if (ls.label != hir_mod.none_node_id and self.hir.kindOf(ls.label) == .identifier) {
+                    const name = hir_mod.identifierOf(self.hir, ls.label).name;
+                    try labels.append(self.gpa, .{
+                        .name = name,
+                        .label_node = ls.label,
+                        .used = false,
+                    });
+                    try self.scanUnusedLabelsInNode(ls.body, labels, scope_base);
+                    const entry = labels.pop().?;
+                    if (!entry.used) {
+                        try self.report(entry.label_node, TsCodes.unused_label, "Unused label.");
+                    }
+                } else {
+                    try self.scanUnusedLabelsInNode(ls.body, labels, scope_base);
+                }
+            },
+            .break_stmt, .continue_stmt => {
+                const lbl = hir_mod.labelOf(self.hir, node).label;
+                if (lbl != hir_mod.none_node_id and self.hir.kindOf(lbl) == .identifier) {
+                    const target = hir_mod.identifierOf(self.hir, lbl).name;
+                    var i = labels.items.len;
+                    while (i > scope_base) {
+                        i -= 1;
+                        if (labels.items[i].name == target) {
+                            labels.items[i].used = true;
+                            break;
+                        }
+                    }
+                }
+            },
+            .block_stmt => {
+                for (hir_mod.blockStmts(self.hir, node)) |s| {
+                    try self.scanUnusedLabelsInNode(s, labels, scope_base);
+                }
+            },
+            .fn_decl, .fn_expr, .arrow_fn => {
+                const f = hir_mod.fnDeclOf(self.hir, node);
+                const new_base = labels.items.len;
+                for (hir_mod.fnParams(self.hir, node)) |p| {
+                    if (self.hir.kindOf(p) == .parameter) {
+                        try self.scanUnusedLabelsInNode(hir_mod.parameterOf(self.hir, p).default_value, labels, new_base);
+                    }
+                }
+                try self.scanUnusedLabelsInNode(f.body, labels, new_base);
+            },
+            .class_decl, .class_expr => {
+                const new_base = labels.items.len;
+                for (hir_mod.classMembers(self.hir, node)) |member| {
+                    try self.scanUnusedLabelsInNode(member, labels, new_base);
+                }
+            },
+            .if_stmt => {
+                const i = hir_mod.ifOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(i.cond, labels, scope_base);
+                try self.scanUnusedLabelsInNode(i.then_branch, labels, scope_base);
+                try self.scanUnusedLabelsInNode(i.else_branch, labels, scope_base);
+            },
+            .while_stmt => {
+                const w = hir_mod.whileOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(w.cond, labels, scope_base);
+                try self.scanUnusedLabelsInNode(w.body, labels, scope_base);
+            },
+            .do_while_stmt => {
+                const w = hir_mod.doWhileOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(w.body, labels, scope_base);
+                try self.scanUnusedLabelsInNode(w.cond, labels, scope_base);
+            },
+            .for_stmt => {
+                const fr = hir_mod.forStmtOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(fr.init, labels, scope_base);
+                try self.scanUnusedLabelsInNode(fr.cond, labels, scope_base);
+                try self.scanUnusedLabelsInNode(fr.update, labels, scope_base);
+                try self.scanUnusedLabelsInNode(fr.body, labels, scope_base);
+            },
+            .for_in_stmt, .for_of_stmt => {
+                const fio = hir_mod.forInOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(fio.source, labels, scope_base);
+                try self.scanUnusedLabelsInNode(fio.body, labels, scope_base);
+            },
+            .switch_stmt => {
+                const sw = hir_mod.switchOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(sw.discriminant, labels, scope_base);
+                for (hir_mod.switchCases(self.hir, node)) |case_node| {
+                    const sc = hir_mod.switchCaseOf(self.hir, case_node);
+                    try self.scanUnusedLabelsInNode(sc.value, labels, scope_base);
+                    for (hir_mod.switchCaseStmts(self.hir, case_node)) |s| {
+                        try self.scanUnusedLabelsInNode(s, labels, scope_base);
+                    }
+                }
+            },
+            .try_stmt => {
+                const ts = hir_mod.tryOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(ts.block, labels, scope_base);
+                try self.scanUnusedLabelsInNode(ts.catch_block, labels, scope_base);
+                try self.scanUnusedLabelsInNode(ts.finally_block, labels, scope_base);
+            },
+            .namespace_decl => {
+                const new_base = labels.items.len;
+                for (hir_mod.namespaceBody(self.hir, node)) |s| {
+                    try self.scanUnusedLabelsInNode(s, labels, new_base);
+                }
+            },
+            .export_decl => try self.scanUnusedLabelsInNode(hir_mod.exportOf(self.hir, node).decl, labels, scope_base),
+            .var_decl, .let_decl, .const_decl => try self.scanUnusedLabelsInNode(hir_mod.varDeclOf(self.hir, node).init, labels, scope_base),
+            .return_stmt => try self.scanUnusedLabelsInNode(hir_mod.returnOf(self.hir, node).value, labels, scope_base),
+            .throw_stmt => try self.scanUnusedLabelsInNode(hir_mod.throwOf(self.hir, node).value, labels, scope_base),
+            .call_expr, .new_expr => {
+                const c = hir_mod.callOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(c.callee, labels, scope_base);
+                for (hir_mod.callArgs(self.hir, node)) |arg| try self.scanUnusedLabelsInNode(arg, labels, scope_base);
+            },
+            .assignment => {
+                const a = hir_mod.assignmentOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(a.target, labels, scope_base);
+                try self.scanUnusedLabelsInNode(a.value, labels, scope_base);
+            },
+            .binary_op => {
+                const b = hir_mod.binopOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(b.lhs, labels, scope_base);
+                try self.scanUnusedLabelsInNode(b.rhs, labels, scope_base);
+            },
+            .logical_op => {
+                const l = hir_mod.logicalOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(l.lhs, labels, scope_base);
+                try self.scanUnusedLabelsInNode(l.rhs, labels, scope_base);
+            },
+            .unary_op => try self.scanUnusedLabelsInNode(hir_mod.unaryOf(self.hir, node).operand, labels, scope_base),
+            .conditional => {
+                const c = hir_mod.conditionalOf(self.hir, node);
+                try self.scanUnusedLabelsInNode(c.cond, labels, scope_base);
+                try self.scanUnusedLabelsInNode(c.then_branch, labels, scope_base);
+                try self.scanUnusedLabelsInNode(c.else_branch, labels, scope_base);
+            },
+            .object_literal => {
+                for (hir_mod.objectLiteralProps(self.hir, node)) |p| try self.scanUnusedLabelsInNode(p, labels, scope_base);
+            },
+            .object_property => try self.scanUnusedLabelsInNode(hir_mod.objectPropertyOf(self.hir, node).value, labels, scope_base),
+            .array_literal => {
+                for (hir_mod.arrayLiteralElements(self.hir, node)) |el| try self.scanUnusedLabelsInNode(el, labels, scope_base);
+            },
+            .as_expr, .satisfies_expr, .type_assertion, .non_null_expr => try self.scanUnusedLabelsInNode(hir_mod.asExpressionOf(self.hir, node).expr, labels, scope_base),
+            .await_expr => try self.scanUnusedLabelsInNode(hir_mod.awaitExprOf(self.hir, node).expr, labels, scope_base),
+            .yield_expr => try self.scanUnusedLabelsInNode(hir_mod.yieldExprOf(self.hir, node).expr, labels, scope_base),
+            .spread => try self.scanUnusedLabelsInNode(hir_mod.spreadOf(self.hir, node).expression, labels, scope_base),
             else => {},
         }
     }
@@ -28901,24 +29827,36 @@ pub const Checker = struct {
         if (params.len == 0) return;
         var refs: std.AutoHashMapUnmanaged(hir_mod.StringId, void) = .empty;
         defer refs.deinit(self.gpa);
-        try self.collectIdentifierRefs(body, &refs);
         for (params) |p| {
             const pp = hir_mod.parameterOf(self.hir, p);
-            if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
-            const id = hir_mod.identifierOf(self.hir, pp.name);
-            const name_str = self.string_interner.get(id.name);
-            if (name_str.len > 0 and name_str[0] == '_') continue;
-            if (refs.contains(id.name)) continue;
-            const msg = try std.fmt.allocPrint(
-                self.diag_arena.allocator(),
-                "'{s}' is declared but its value is never read.",
-                .{name_str},
-            );
-            try self.diagnostics.append(self.gpa, .{
-                .node = p,
-                .code = TsCodes.declared_but_not_read,
-                .message = msg,
-            });
+            try self.collectAllUnusedCheckRefs(pp.default_value, &refs);
+        }
+        try self.collectAllUnusedCheckRefs(body, &refs);
+        for (params) |p| {
+            const pp = hir_mod.parameterOf(self.hir, p);
+            if (pp.flags.is_parameter_property) continue;
+            if (pp.name == hir_mod.none_node_id) continue;
+            switch (self.hir.kindOf(pp.name)) {
+                .identifier => {
+                    const id = hir_mod.identifierOf(self.hir, pp.name);
+                    const name_str = self.string_interner.get(id.name);
+                    if (name_str.len > 0 and name_str[0] == '_') continue;
+                    if (std.mem.eql(u8, name_str, "this")) continue;
+                    if (refs.contains(id.name)) continue;
+                    const msg = try std.fmt.allocPrint(
+                        self.diag_arena.allocator(),
+                        "'{s}' is declared but its value is never read.",
+                        .{name_str},
+                    );
+                    try self.diagnostics.append(self.gpa, .{
+                        .node = pp.name,
+                        .code = TsCodes.declared_but_not_read,
+                        .message = msg,
+                    });
+                },
+                .array_pattern, .object_pattern => try self.checkUnusedDestructuringPattern(pp.name, &refs),
+                else => {},
+            }
         }
     }
 
@@ -35544,9 +36482,12 @@ pub const Checker = struct {
         try contextual_params.ensureTotalCapacity(self.gpa, param_nodes.len);
         for (param_nodes, 0..) |param_node, i| {
             const param = hir_mod.parameterOf(self.hir, param_node);
-            const param_t = if (param.type_annotation != hir_mod.none_node_id and i < source_params.len)
-                source_params[i]
-            else if (i < target_params.len)
+            const param_t = if (param.type_annotation != hir_mod.none_node_id) blk: {
+                if (i < source_params.len) break :blk source_params[i];
+                const node_t = self.hir.typeOf(param_node);
+                if (node_t != types.Primitive.none) break :blk node_t;
+                break :blk self.lowererLowerWithTypeParams(param.type_annotation) catch types.Primitive.any;
+            } else if (i < target_params.len)
                 target_params[i]
             else if (i < source_params.len)
                 source_params[i]
@@ -37399,6 +38340,8 @@ pub const Checker = struct {
             .while_stmt => self.fnBodyHasReturnValueSyntax(hir_mod.whileOf(self.hir, node).body),
             .do_while_stmt => self.fnBodyHasReturnValueSyntax(hir_mod.doWhileOf(self.hir, node).body),
             .for_stmt => self.fnBodyHasReturnValueSyntax(hir_mod.forStmtOf(self.hir, node).body),
+            .for_in_stmt, .for_of_stmt => self.fnBodyHasReturnValueSyntax(hir_mod.forInOf(self.hir, node).body),
+            .labeled_stmt => self.fnBodyHasReturnValueSyntax(hir_mod.labeledStmtOf(self.hir, node).body),
             .try_stmt => blk: {
                 const ts = hir_mod.tryOf(self.hir, node);
                 break :blk self.fnBodyHasReturnValueSyntax(ts.block) or
@@ -41433,8 +42376,10 @@ pub const Checker = struct {
             }
             const body_t: TypeId = if ((pp.flags.is_optional or jsdoc_marks_optional) and pp.default_value == hir_mod.none_node_id)
                 signature_t
-            else
-                t;
+            else if (jsdoc_marks_optional and pp.default_value != hir_mod.none_node_id and self.typeIncludesUndefined(t)) blk: {
+                const without_undefined = self.subtractType(t, types.Primitive.undefined_t) catch t;
+                break :blk if (without_undefined != types.Primitive.never and without_undefined != types.Primitive.none) without_undefined else t;
+            } else t;
             self.hir.setType(p, body_t);
             if (pp.name != hir_mod.none_node_id) self.hir.setType(pp.name, body_t);
             if (is_this_param) {
@@ -43023,6 +43968,10 @@ pub const Checker = struct {
 
     fn sourceUsesLegacyDecorators(self: *Checker) bool {
         if (self.source_facts.legacy_decorators) |cached| return cached;
+        if (self.experimental_decorators_option) |enabled| {
+            self.source_facts.legacy_decorators = enabled;
+            return enabled;
+        }
         const src = self.source orelse return false;
         const result = std.mem.indexOf(u8, src, "@experimentalDecorators: true") != null or
             std.mem.indexOf(u8, src, "@experimentaldecorators: true") != null or
@@ -43159,7 +44108,7 @@ pub const Checker = struct {
     }
 
     fn checkNoLibRequiredGlobalTypes(self: *Checker, root: NodeId, stmts: []const NodeId) CheckError!void {
-        if (!self.sourceHasNoLibTrueDirective()) return;
+        if (!self.sourceHasNoLibTrueDirective() and !self.configured_no_lib) return;
         const RequiredGlobal = struct { name: []const u8, arity: usize };
         const require_extended_function_globals = self.strict_flags.strict_bind_call_apply;
         const required = [_]RequiredGlobal{
@@ -43183,6 +44132,8 @@ pub const Checker = struct {
                 continue;
             }
             const decl = self.topLevelGlobalTypeDecl(stmts, global.name) orelse {
+                // Another script/declaration file may own this global type.
+                if (self.hasGlobalTypeDecl(anchor, global.name)) continue;
                 try self.reportMissingGlobalTypeOnce(anchor, global.name);
                 continue;
             };
@@ -46778,6 +47729,12 @@ pub const Checker = struct {
                             if (pp.name == hir_mod.none_node_id or self.hir.kindOf(pp.name) != .identifier) continue;
                             const pid = hir_mod.identifierOf(self.hir, pp.name);
                             if (pp.flags.is_parameter_property) {
+                                if (self.strict_flags.erasable_syntax_only and
+                                    !self.nodeIsInAmbientContext(m) and
+                                    !self.virtualSectionIsJsLike(m))
+                                {
+                                    try self.reportErasableSyntaxOnly(param_node);
+                                }
                                 try self.checkConstructorParamPropertyMerge(param_node, pid.name, &temporaries.ctor_param_property_merges);
                                 // TS2398 ÃÂ¢ÃÂÃÂ a parameter property named
                                 // `constructor` is rejected. Anchored at
@@ -61963,7 +62920,22 @@ pub const Checker = struct {
         // CommonJS-style `import = require(...)` form is rejected.
         // Mirrors `es6modulekindWithES5Target10` /
         // `verbatimModuleSyntaxRestrictionsESM`.
-        const module_is_esm = self.strict_flags.erasable_syntax_only or
+        const configured_cjs_like = std.ascii.eqlIgnoreCase(self.module_kind, "commonjs") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "amd") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "umd") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "system") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "node16") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "node18") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "node20") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "nodenext") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "preserve");
+        const configured_esm = std.ascii.eqlIgnoreCase(self.module_kind, "esnext") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "es2015") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "es2020") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "es2022") or
+            std.ascii.eqlIgnoreCase(self.module_kind, "es6");
+        const module_is_esm = configured_esm or
+            (self.strict_flags.erasable_syntax_only and !configured_cjs_like) or
             self.sourceDirectiveValueMentions("module", "esnext") or
             self.sourceDirectiveValueMentions("module", "es2015") or
             self.sourceDirectiveValueMentions("module", "es2020") or
@@ -61976,9 +62948,10 @@ pub const Checker = struct {
         }
         if (self.importDeclIsRequireAssignment(node) and
             self.strict_flags.erasable_syntax_only and
+            !self.nodeIsInAmbientContext(node) and
             !self.virtualSectionIsJsLike(node))
         {
-            try self.report(node, TsCodes.erasable_syntax_only, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
+            try self.reportErasableSyntaxOnly(node);
         }
         // TS8002: import-equals in a JavaScript file (here a .cjs section
         // under module: preserve) is reported as "'import ... =' can only
@@ -62177,6 +63150,7 @@ pub const Checker = struct {
             return;
         }
         if (self.hir.kindOf(node) == .import_decl and self.importDeclIsSideEffectOnlySyntax(node)) {
+            if (!self.strict_flags.no_unchecked_side_effect_imports) return;
             const side_effect_msg = try std.fmt.allocPrint(
                 self.diag_arena.allocator(),
                 "Cannot find module or type declarations for side-effect import of '{s}'.",
@@ -62257,6 +63231,7 @@ pub const Checker = struct {
 
     fn checkResolvedJsonImportAttributes(self: *Checker, node: NodeId, imp: hir_mod.ImportPayload, spec: []const u8) CheckError!void {
         const module_kind_name = self.jsonImportAttributeModuleKindName() orelse return;
+        if (self.sectionFileIsCommonJsFormatForNodeMode(node)) return;
         if (imp.is_type_only or !self.importDeclRequestsModuleExports(node, imp)) return;
         for (hir_mod.importNamed(self.hir, node)) |spec_node| {
             if (self.hir.kindOf(spec_node) != .import_specifier) continue;
@@ -63089,6 +64064,10 @@ pub const Checker = struct {
                     return true;
                 return false;
             };
+            if (external.project_reference_output) |output| {
+                try self.reportProjectReferenceOutputNotBuilt(node, spec, output, external.resolved_path);
+                return true;
+            }
             switch (external.kind) {
                 .implementation => {
                     if (try self.reportExternalJsxResolutionDiagnostic(node, spec, external.diagnostic_path orelse external.resolved_path)) return true;
@@ -63423,6 +64402,7 @@ pub const Checker = struct {
     }
 
     fn reportExternalArbitraryExtensionDeclarationImport(self: *Checker, node: NodeId, spec: []const u8, resolved_path: []const u8) CheckError!bool {
+        if (self.strict_flags.allow_arbitrary_extensions) return false;
         const display = externalArbitraryExtensionDeclarationDisplayPath(spec, resolved_path) orelse return false;
         const msg = try std.fmt.allocPrint(
             self.diag_arena.allocator(),
@@ -63446,9 +64426,7 @@ pub const Checker = struct {
         if (!std.mem.endsWith(u8, resolved_path, ".ts")) return null;
         if (std.mem.indexOf(u8, resolved_path, ".d.") == null) return null;
         if (!std.mem.endsWith(u8, resolved_path[0 .. resolved_path.len - ".ts".len], ext)) return null;
-        var display = resolved_path;
-        while (std.mem.startsWith(u8, display, "/")) display = display[1..];
-        return display;
+        return resolved_path;
     }
 
     /// TS2307 for re-export forms (`export * from`, `export * as ns
@@ -63458,6 +64436,7 @@ pub const Checker = struct {
     fn checkExportFromModuleResolution(self: *Checker, node: NodeId, ex: hir_mod.ExportPayload) CheckError!void {
         const spec = self.string_interner.get(ex.module);
         if (spec.len == 0) return;
+        try self.checkImportingTsExtensionSpecifier(node, spec, ex.is_type_only);
         if (!std.mem.startsWith(u8, spec, ".")) {
             if (try self.checkVirtualBareModuleImport(node, spec)) return;
             if (try self.virtualClassicBareModuleExists(node, spec)) return;
@@ -63542,6 +64521,7 @@ pub const Checker = struct {
             return;
         }
         if (self.hir.kindOf(node) == .import_decl and self.importDeclIsSideEffectOnlySyntax(node)) {
+            if (!self.strict_flags.no_unchecked_side_effect_imports) return;
             const msg = try std.fmt.allocPrint(
                 self.diag_arena.allocator(),
                 "Cannot find module or type declarations for side-effect import of '{s}'.",
@@ -64207,17 +65187,19 @@ pub const Checker = struct {
             std.mem.endsWith(u8, spec, ".tsx") or
             std.mem.endsWith(u8, spec, ".mts") or
             std.mem.endsWith(u8, spec, ".cts"))) return;
-        if ((try self.resolveVirtualRelativeModule(node, spec)) != .none) return;
+        if (self.sourceHasVirtualFilenameSections()) {
+            if ((try self.resolveVirtualRelativeModule(node, spec)) != .none) return;
+        } else if (self.external_resolver != null) {
+            if (try self.importTypeModuleExists(args[0], spec)) return;
+        } else {
+            return;
+        }
         const msg = try std.fmt.allocPrint(
             self.diag_arena.allocator(),
             "Cannot find module '{s}' or its corresponding type declarations.",
             .{spec},
         );
-        try self.diagnostics.append(self.gpa, .{
-            .node = args[0],
-            .code = TsCodes.cannot_find_module,
-            .message = msg,
-        });
+        try self.reportOnce(args[0], TsCodes.cannot_find_module, msg);
     }
 
     fn checkBareRequireCallImport(self: *Checker, callee: NodeId, args: []const NodeId) CheckError!void {
@@ -65760,8 +66742,57 @@ pub const Checker = struct {
         }
     }
 
+    fn reportErasableSyntaxOnly(self: *Checker, anchor: NodeId) CheckError!void {
+        try self.reportOnce(anchor, TsCodes.erasable_syntax_only, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
+    }
+
+    fn nodeIsInAmbientContext(self: *Checker, node: NodeId) bool {
+        if (self.virtualSectionIsDeclarationFile(node) or
+            self.declarationSourceHasLeadingDeclare(node) or
+            self.hasAmbientModuleDeclarationAncestor(node))
+        {
+            return true;
+        }
+        var cur = self.hir.parentOf(node);
+        while (cur != hir_mod.none_node_id) : (cur = self.hir.parentOf(cur)) {
+            switch (self.hir.kindOf(cur)) {
+                .namespace_decl, .module_decl => if (self.declarationSourceHasLeadingDeclare(cur) or self.namespaceDeclIsAmbient(cur)) return true,
+                .class_decl => if (self.declarationSourceHasLeadingDeclare(cur)) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn checkImportEqualsEntity(self: *Checker, node: NodeId, imp: hir_mod.ImportPayload) CheckError!void {
         if (imp.import_equals == hir_mod.none_node_id) return;
+        if (self.strict_flags.erasable_syntax_only and
+            !self.nodeIsInAmbientContext(node) and
+            !self.virtualSectionIsJsLike(node))
+        {
+            const parent = self.hir.parentOf(node);
+            const anchor = if (parent != hir_mod.none_node_id and self.hir.kindOf(parent) == .export_decl) parent else node;
+            var export_pos: ?u32 = null;
+            if (anchor == node) {
+                if (self.source) |src| {
+                    var i: usize = @min(@as(usize, self.hir.spanOf(node).start), src.len);
+                    while (i > 0 and (src[i - 1] == ' ' or src[i - 1] == '\t' or src[i - 1] == '\r' or src[i - 1] == '\n')) : (i -= 1) {}
+                    if (i >= "export".len and std.mem.eql(u8, src[i - "export".len .. i], "export")) {
+                        const kw_start = i - "export".len;
+                        if (kw_start == 0 or (!std.ascii.isAlphanumeric(src[kw_start - 1]) and src[kw_start - 1] != '_' and src[kw_start - 1] != '$')) {
+                            export_pos = @intCast(kw_start);
+                        }
+                    }
+                }
+            }
+            if (export_pos) |pos| {
+                if (!self.diagnosticExists(anchor, TsCodes.erasable_syntax_only)) {
+                    try self.reportAt(anchor, pos, TsCodes.erasable_syntax_only, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.");
+                }
+            } else {
+                try self.reportErasableSyntaxOnly(anchor);
+            }
+        }
         if (self.hir.kindOf(imp.import_equals) != .type_ref) return;
         // TS2303 ÃÂ¢ÃÂÃÂ `import a = b; import b = a;` (and longer chains) form
         // a cycle of import aliases that resolves back to itself. Emitted
@@ -66953,7 +67984,7 @@ pub const Checker = struct {
                 {
                     if (imp.is_type_only) return .type_only_alias;
                     const default_name = self.string_interner.intern("default") catch return error.OutOfMemory;
-                    if (std.mem.startsWith(u8, spec, ".")) {
+                    if (std.mem.startsWith(u8, spec, ".") and self.sourceHasVirtualFilenameSections() and self.external_resolver == null) {
                         return try self.virtualRelativeModuleNamedExportRuntimeStatus(stmt, spec, default_name);
                     }
                     return self.externalModuleNamedExportRuntimeStatus(stmt, spec, default_name);
@@ -66973,7 +68004,10 @@ pub const Checker = struct {
                         if (status != .unknown and status != .missing) return status;
                         continue;
                     }
-                    const status = try self.virtualRelativeModuleNamedExportRuntimeStatus(stmt, spec, sp.imported);
+                    const status = if (self.sourceHasVirtualFilenameSections() and self.external_resolver == null)
+                        try self.virtualRelativeModuleNamedExportRuntimeStatus(stmt, spec, sp.imported)
+                    else
+                        self.externalModuleNamedExportRuntimeStatus(stmt, spec, sp.imported);
                     switch (status) {
                         .type_only_decl, .type_only_alias => {
                             saw_type_only = true;
@@ -67381,7 +68415,20 @@ pub const Checker = struct {
         // inspect. Its genuine TS7016 stays on the resolution path instead.
         if (self.pathIsJsLike(resolved.path) and !resolved.is_declaration) return;
         const info = resolver.moduleExport(spec, self.importer_path, "default") orelse return;
-        if (info.exported_value or info.exported_type) return;
+        if (info.exported_value) return;
+        if (info.exported_type) {
+            if (!imp.is_type_only and self.typeOnlyVerbatimDiagnosticsEnabled(node) and !self.virtualSectionIsJsLike(node)) {
+                const status = moduleExportRuntimeStatus(info);
+                if (status == .type_only_decl or status == .type_only_alias) {
+                    const binding_name = if (imp.default_binding != hir_mod.none_node_id and self.hir.kindOf(imp.default_binding) == .identifier)
+                        hir_mod.identifierOf(self.hir, imp.default_binding).name
+                    else
+                        self.string_interner.intern("default") catch return error.OutOfMemory;
+                    try self.reportTypeOnlyImportRequired(imp.default_binding, binding_name, status);
+                }
+            }
+            return;
+        }
         if (info.default_import_info) |owner| {
             const usage_is_esm = !self.effectiveModuleKindIs("commonjs") and
                 !self.effectiveModuleKindIs("amd") and !self.effectiveModuleKindIs("umd") and
@@ -76335,6 +77382,13 @@ pub const Checker = struct {
             try self.report(e.name, TsCodes.enum_name_cannot_be_primitive, msg);
         }
         const enum_is_ambient = self.enumDeclIsAmbient(node);
+        if (self.strict_flags.erasable_syntax_only and
+            !enum_is_ambient and
+            !self.hasAmbientModuleDeclarationAncestor(node) and
+            !self.virtualSectionIsJsLike(node))
+        {
+            try self.reportErasableSyntaxOnly(e.name);
+        }
         if (e.is_const) {
             try self.const_enums.put(self.gpa, enum_name, {});
             if (enum_is_ambient) try self.ambient_const_enums.put(self.gpa, enum_name, {});
@@ -114483,12 +115537,13 @@ pub const Checker = struct {
                     else
                         try self.checkExpression(function.body);
                     const literal_ret = try self.expressionLiteralType(function.body, body_t);
+                    const prev_sig = source_sig;
                     source_sig = self.interner.internSignature(
-                        self.interner.signatureParams(target_sig),
+                        self.interner.signatureParams(prev_sig),
                         literal_ret,
                         false,
                     ) catch return error.OutOfMemory;
-                    try self.copySignatureParameterMetadata(source_sig, target_sig);
+                    try self.copySignatureParameterMetadata(source_sig, prev_sig);
                 }
                 if (init_t >= self.interner.pool.typeCount() or
                     !self.interner.pool.flagsOf(init_t).is_object_type) return source_sig;
@@ -118661,7 +119716,7 @@ pub const Checker = struct {
             if (self.currentThisType()) |this_t| return this_t;
         }
 
-        if (self.strict_flags.no_implicit_any and
+        if (self.strict_flags.no_implicit_this and
             !self.sourceHasStrictFalseDirective() and
             (!self.identifierThisIsArrowCaptured(node) or directly_in_namespace) and
             !self.thisInsideObjectLiteralMethod(node) and
@@ -119710,14 +120765,20 @@ pub const Checker = struct {
         const member = hir_mod.memberOf(self.hir, call.callee);
         if (!std.mem.eql(u8, self.string_interner.get(member.name), "bind")) return;
         if (diagnostic_start >= self.diagnostics.items.len) return;
+        const arg0_span = self.hir.spanOf(args[0]);
         for (self.diagnostics.items[diagnostic_start..]) |*diagnostic| {
-            if (diagnostic.node != args[0] or diagnostic.code != TsCodes.argument_type_mismatch) continue;
+            const matches_arg0_direct = diagnostic.node == args[0] and diagnostic.code == TsCodes.argument_type_mismatch;
+            const diag_span = self.hir.spanOf(diagnostic.node);
+            const matches_arg0_prop = diagnostic.code == TsCodes.type_not_assignable and
+                diag_span.start >= arg0_span.start and diag_span.end <= arg0_span.end;
+            if (!matches_arg0_direct and !matches_arg0_prop) continue;
             diagnostic.code = TsCodes.no_overload_matches;
             diagnostic.message = "No overload matches this call.";
             diagnostic.chain = &.{};
             diagnostic.related = &.{};
             const params = self.interner.signatureParams(sig);
-            if (params.len > 0 and
+            if (matches_arg0_direct and
+                params.len > 0 and
                 params[0] < self.interner.pool.typeCount() and
                 self.interner.pool.flagsOf(params[0]).is_literal)
             {
@@ -119725,6 +120786,47 @@ pub const Checker = struct {
             }
             return;
         }
+    }
+
+    fn strictBindResultType(
+        self: *Checker,
+        callee: NodeId,
+        args: []const NodeId,
+    ) CheckError!?TypeId {
+        if (!self.strict_flags.strict_bind_call_apply) return null;
+        if (self.hir.kindOf(callee) != .member_access) return null;
+        const member = hir_mod.memberOf(self.hir, callee);
+        if (!std.mem.eql(u8, self.string_interner.get(member.name), "bind")) return null;
+        const receiver_t = self.hir.typeOf(member.object);
+        if (receiver_t == types.Primitive.none) return null;
+        const sig = self.nonConstructCallSignatureOfType(receiver_t) orelse return null;
+        const params = self.interner.signatureParams(sig);
+        const ret = self.interner.signatureReturn(sig) orelse types.Primitive.any;
+        const bound_count: usize = if (args.len > 1) args.len - 1 else 0;
+        const is_rest = self.rest_signatures.contains(sig) and params.len > 0;
+        const rem: []const TypeId = if (is_rest) blk: {
+            const fixed_len = params.len - 1;
+            break :blk if (bound_count <= fixed_len) params[bound_count..] else params[fixed_len..];
+        } else params[@min(bound_count, params.len)..];
+        const bound_sig = try self.interner.internSignature(rem, ret, false);
+        if (is_rest) {
+            try self.rest_signatures.put(self.gpa, bound_sig, {});
+        }
+        if (self.signature_min_args.get(sig)) |orig_min| {
+            const new_min: usize = if (orig_min > bound_count) orig_min - bound_count else 0;
+            if (new_min < rem.len) {
+                try self.signature_min_args.put(self.gpa, bound_sig, new_min);
+            }
+        }
+        if (self.signature_param_names.get(sig)) |orig_names| {
+            if (bound_count < orig_names.len) {
+                const gop = try self.signature_param_names.getOrPut(self.gpa, bound_sig);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = try self.gpa.dupe(hir_mod.StringId, orig_names[bound_count..]);
+                }
+            }
+        }
+        return bound_sig;
     }
 
     fn diagnosticExistsOnNode(self: *Checker, node: NodeId, code: u32) bool {
@@ -124038,6 +125140,13 @@ pub const Checker = struct {
             error.UnsupportedProgramType => return null,
             error.OutOfMemory => return error.OutOfMemory,
         };
+        if (declaration.is_type_alias and params.len == 0 and declaration.name.len > 0 and
+            result >= types.Primitive.first_dynamic and result < self.interner.pool.typeCount() and
+            self.interner.isSignature(result) and !self.alias_display_names.contains(result))
+        {
+            const stored = try self.diag_arena.allocator().dupe(u8, declaration.name);
+            try self.alias_display_names.put(self.gpa, result, stored);
+        }
         if (declaration.body) |body| switch (body.*) {
             .record => try self.program_record_alias_annotations.put(self.gpa, anchor, declaration),
             else => {},
@@ -129582,6 +130691,9 @@ pub const Checker = struct {
                         }
                         self.rewriteStrictBindThisMismatch(node, args, effective_callee_t, strict_bind_diag_start);
                     }
+                    if (try self.strictBindResultType(c.callee, args)) |bound_t| {
+                        break :blk try self.optionalChainResult(bound_t, call_is_optional_chain);
+                    }
                     if (try self.builtinPromiseInstanceCallType(c.callee, arg_types.items, self.interner.signatureReturn(effective_callee_t))) |promise_t| {
                         break :blk try self.optionalChainResult(promise_t, call_is_optional_chain);
                     }
@@ -131853,6 +132965,13 @@ pub const Checker = struct {
                 // expression for diagnostics, then return the
                 // asserted type. No assignability check: `as` is
                 // an explicit override.
+                if (self.hir.kindOf(node) == .type_assertion and
+                    self.strict_flags.erasable_syntax_only and
+                    !self.virtualSectionIsDeclarationFile(node) and
+                    !self.virtualSectionIsJsLike(node))
+                {
+                    try self.reportErasableSyntaxOnly(node);
+                }
                 try self.checkTypeAssertionMtsCts(node);
                 const a = hir_mod.asExpressionOf(self.hir, node);
                 if (a.type_node == hir_mod.none_node_id) {
@@ -139842,6 +140961,7 @@ pub const Checker = struct {
         const ns_node = self.findNamespaceByPath(root_stmts, &jsx_path) orelse
             self.findGlobalAugmentedNamespaceByPath(root_stmts, &jsx_path) orelse {
             if (self.sourceHasReactJsxReference()) return try self.jsxReactIntrinsicPropsType(tag_name);
+            if (self.program_has_jsx_intrinsic_elements) return types.Primitive.any;
             return null;
         };
         const decl = self.findNamedTypeDeclInNamespace(ns_node, intrinsic_name) orelse return null;
@@ -140125,7 +141245,8 @@ pub const Checker = struct {
         const root_stmts = hir_mod.blockStmts(self.hir, root);
         const jsx_path = [_]hir_mod.StringId{jsx_name};
         const ns_node = self.findNamespaceByPath(root_stmts, &jsx_path) orelse
-            self.findGlobalAugmentedNamespaceByPath(root_stmts, &jsx_path) orelse return false;
+            self.findGlobalAugmentedNamespaceByPath(root_stmts, &jsx_path) orelse
+            return self.program_has_jsx_intrinsic_elements;
         return self.findNamedTypeDeclInNamespace(ns_node, intrinsic_name) != null;
     }
 
@@ -140149,7 +141270,8 @@ pub const Checker = struct {
         const root_stmts = hir_mod.blockStmts(self.hir, root);
         const jsx_path = [_]hir_mod.StringId{jsx_name};
         return self.findNamespaceByPath(root_stmts, &jsx_path) != null or
-            self.findGlobalAugmentedNamespaceByPath(root_stmts, &jsx_path) != null;
+            self.findGlobalAugmentedNamespaceByPath(root_stmts, &jsx_path) != null or
+            self.program_has_jsx_intrinsic_elements;
     }
 
     fn nodeIsSuperReference(self: *Checker, node: NodeId) bool {
@@ -146436,7 +147558,8 @@ pub const Checker = struct {
     /// in that case. Matches `parserSuperExpression3`.
     fn callCalleeAlreadyHasMissingPropertyDiagnostic(self: *Checker, callee: NodeId) bool {
         for (self.diagnostics.items) |d| {
-            if (d.code != TsCodes.property_does_not_exist) continue;
+            if (d.code != TsCodes.property_does_not_exist and
+                d.code != TsCodes.property_does_not_exist_target_library) continue;
             if (d.node == callee or self.nodeIsAncestorOf(callee, d.node)) return true;
         }
         return false;
@@ -157209,6 +158332,7 @@ pub const Checker = struct {
     fn libGatedPropertyMember(self: *Checker, receiver_t: TypeId, member_name: hir_mod.StringId) ?[]const u8 {
         const name = self.string_interner.get(member_name);
         if (std.mem.eql(u8, name, "toSorted") and self.arrayCallbackReceiverIsArrayLike(receiver_t)) return "es2023";
+        if (std.mem.eql(u8, name, "at") and (self.arrayCallbackReceiverIsArrayLike(receiver_t) or self.typeHasStringPrimitivePart(receiver_t))) return "es2022";
         if (self.typeHasStringPrimitivePart(receiver_t)) {
             if (std.mem.eql(u8, name, "includes")) return "es2015";
         }
@@ -157217,6 +158341,7 @@ pub const Checker = struct {
         // Mirrors `useObjectValuesAndEntries3`.
         if (receiver_t != types.Primitive.none and receiver_t == self.lib_cache.object_global) {
             if (std.mem.eql(u8, name, "values") or std.mem.eql(u8, name, "entries")) return "es2017";
+            if (std.mem.eql(u8, name, "hasOwn")) return "es2022";
         }
         return null;
     }
@@ -157256,10 +158381,8 @@ pub const Checker = struct {
                 return true;
             }
         } else {
-            const has_lib_directive = self.sourceMarkerPosition("@lib") != null;
-            if (has_lib_directive) {
-                if (!self.sourceLibDirectiveExcludes(required)) return false;
-            } else if (!self.sourceTargetExcludesLib(required)) return false;
+            if (self.configured_no_lib or self.sourceHasReferenceLibDirective(required)) return false;
+            if (!self.effectiveLibraryExcludes(required)) return false;
         }
 
         const prop_name = self.string_interner.get(member_name);
@@ -170419,6 +171542,7 @@ pub const Checker = struct {
     }
 
     fn reportThisImplicitlyAny(self: *Checker, node: NodeId) CheckError!void {
+        if (!self.strict_flags.no_implicit_this) return;
         if (self.diagnosticExists(node, TsCodes.this_implicitly_any)) return;
         var related: []const RelatedInfo = &.{};
         if (self.thisShadowingContainerWithOuterThis(node)) |container| {
@@ -191101,7 +192225,13 @@ pub const Checker = struct {
                 .{ arg_name, param_name },
             );
         }
-        return try self.formatArgumentNotAssignable(arg_t, param_t, position);
+        const resolved_param_t = self.resolveGenericType(param_t) catch param_t;
+        const effective_arg_t = if (self.interner.unionAliasInfo(resolved_param_t) != null and
+            self.typeCouldHaveTopLevelSingletonTypes(resolved_param_t, 0))
+            (self.expressionLiteralType(arg_node, arg_t) catch arg_t)
+        else
+            arg_t;
+        return try self.formatArgumentNotAssignable(effective_arg_t, param_t, position);
     }
 
     fn qualifiedClassArgumentDiagnosticName(self: *Checker, arg_node: NodeId, arg_t: TypeId) ?[]const u8 {
@@ -191276,6 +192406,30 @@ pub const Checker = struct {
                         );
                     }
                 }
+            }
+        }
+        const resolved_param_for_alias = self.resolveGenericType(param_t) catch param_t;
+        if (self.interner.unionAliasInfo(resolved_param_for_alias)) |alias_info| {
+            const alias_arg_t = if (try self.widenLiteralUnionForArgDiagnostic(arg_t, resolved_param_for_alias)) |widened|
+                widened
+            else if (!self.typeCouldHaveTopLevelSingletonTypes(resolved_param_for_alias, 0) and
+                self.shouldWidenForArgDiagnostic(arg_t, resolved_param_for_alias))
+                self.widenLiteralType(arg_t)
+            else
+                arg_t;
+            const arg_is_union = alias_arg_t < self.interner.pool.typeCount() and
+                self.interner.pool.flagsOf(alias_arg_t).is_union;
+            const arg_text = if (arg_is_union)
+                ((try self.simpleDiagnosticTypeName(alias_arg_t)) orelse null)
+            else
+                (try self.literalDiagnosticName(alias_arg_t)) orelse
+                    ((try self.simpleDiagnosticTypeName(alias_arg_t)) orelse null);
+            if (arg_text) |text| {
+                return try std.fmt.allocPrint(
+                    self.diag_arena.allocator(),
+                    "Argument of type '{s}' is not assignable to parameter of type '{s}'.",
+                    .{ text, self.string_interner.get(alias_info.name) },
+                );
             }
         }
         const literal_key_target = if (self.unionHasBroadPropertyKeyMember(param_t))
@@ -209154,7 +210308,7 @@ pub const Checker = struct {
                 return .{ .code = TsCodes.type_not_assignable, .message = msg, .children = children };
             }
         }
-        if (include_nullish_child) {
+        if (include_nullish_child and source != types.Primitive.null_t and source != types.Primitive.undefined_t) {
             if (try self.nullishSourceAssignabilityChain(source, target)) |child| {
                 const children = try arena.alloc(DiagnosticChainEntry, 1);
                 children[0] = child;
@@ -222042,7 +223196,6 @@ pub const Checker = struct {
         );
         try self.diagnostics.append(self.gpa, .{
             .node = target_node,
-            .pos = self.memberAccessNamePos(target_node),
             .code = TsCodes.exact_optional_property_assignment,
             .message = msg,
         });
@@ -265005,18 +266158,16 @@ test "checker: void equality with non-nullish primitives emits TS2367" {
     try T.expectEqual(@as(usize, 3), count_2367);
 }
 
-test "checker: isolatedModules emits TS1205 for `export const enum`" {
+test "checker: isolatedModules allows `export const enum` (preserved at emit)" {
     const s = try newSetup(
         \\export const enum E { A, B }
     );
     defer destroySetup(s);
     s.checker.setStrictFlags(.{ .isolated_modules = true });
     try s.checker.checkSourceFile(s.root);
-    var found = false;
     for (s.checker.diagnostics.items) |d| {
-        if (d.code == TsCodes.isolated_modules_reexport) found = true;
+        try T.expect(d.code != TsCodes.isolated_modules_reexport);
     }
-    try T.expect(found);
 }
 
 test "checker: isolatedModules off ÃÂ¢ÃÂÃÂ `export const enum` passes silently" {
@@ -269591,7 +270742,7 @@ test "checker: TS9009 for exported class accessor pairs under isolatedDeclaratio
 test "checker: TS9009 for local class later exported by specifier under isolatedDeclarations" {
     const source =
         \\class D {
-        \\  get a() { return 1; }
+        \\  get a() { return 1 + 2; }
         \\  set a(v) {}
         \\}
         \\export { D };
@@ -288984,6 +290135,30 @@ test "checker: external barrel miss without owner local fact remains TS2305" {
 test "checker: external resolver project-reference output mapping reports TS6305" {
     const s = try newSetup(
         \\import { value } from "@this/package";
+        \\value;
+    );
+    defer destroySetup(s);
+    var stub = StubExternalResolver{
+        .canned_path = "/index.ts",
+        .canned_is_declaration = false,
+        .canned_project_reference_output = "/types/index.d.ts",
+    };
+    s.checker.setExternalResolver(.{ .ptr = &stub, .vtable = &StubExternalResolver.vtable });
+    s.checker.setImporterPath("/src/app.ts");
+    try s.checker.checkSourceFile(s.root);
+
+    var found = false;
+    for (s.checker.diagnostics.items) |d| {
+        if (d.code != TsCodes.project_reference_output_not_built) continue;
+        try T.expectEqualStrings("Output file '/types/index.d.ts' has not been built from source file '/index.ts'.", d.message);
+        found = true;
+    }
+    try T.expect(found);
+}
+
+test "checker: external resolver project-reference relative output mapping reports TS6305" {
+    const s = try newSetup(
+        \\import { value } from "../index";
         \\value;
     );
     defer destroySetup(s);
@@ -320708,4 +321883,21 @@ test "checker: keys of a reducible generic intersection stay deferred" {
     s.checker.setStrictFlags(.{ .strict_null_checks = true });
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 2), s.checker.diagnostics.items.len);
+}
+
+test "checker: configured noLib validates required globals across program providers" {
+    const s = try newSetup("export const value: number = 1;");
+    defer destroySetup(s);
+    s.checker.setConfiguredLibraries(null, true);
+    s.checker.setStrictFlags(.{ .strict_bind_call_apply = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 10), checkerCountCode(s, TsCodes.cannot_find_global_type));
+
+    const provided = try newSetup("export const value: number = 1;");
+    defer destroySetup(provided);
+    provided.checker.setConfiguredLibraries(null, true);
+    provided.checker.setProgramGlobalTypeNames(&.{ "Array", "Boolean", "CallableFunction", "Function", "IArguments", "NewableFunction", "Number", "Object", "RegExp", "String" });
+    provided.checker.setStrictFlags(.{ .strict_bind_call_apply = true });
+    try provided.checker.checkSourceFile(provided.root);
+    try T.expectEqual(@as(usize, 0), checkerCountCode(provided, TsCodes.cannot_find_global_type));
 }
