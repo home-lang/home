@@ -1118,9 +1118,12 @@ pub const Parser = struct {
     ///
     /// Returns: Statement AST node (declarations are represented as statements)
     fn declaration(self: *Parser) ParseError!ast.Stmt {
-        // Capture any doc comments (///) before the declaration
+        // Capture any contiguous doc comments (///) before the declaration.
+        // Previously an `if` only consumed a single `///` line, leaving
+        // subsequent `///` lines to fail statement parsing and synchronize past
+        // the following `export fn` / `struct` declaration.
         var doc_comment: ?[]const u8 = null;
-        if (self.check(.DocComment)) {
+        while (self.check(.DocComment)) {
             const doc_token = self.advance();
             doc_comment = doc_token.lexeme;
         }

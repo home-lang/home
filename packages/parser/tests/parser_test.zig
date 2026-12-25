@@ -2147,3 +2147,30 @@ test "parser: float patterns use expression suffixes and separators" {
         try testing.expectEqual(expected, program.statements[0].MatchStmt.arms[0].pattern.FloatLiteral);
     }
 }
+
+test "parser: multi-line doc comments preserve following export fn declaration" {
+    const source =
+        \\/// First doc line
+        \\///
+        \\/// Second doc line
+        \\export fn write_cr3(value: usize) {
+        \\    return
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, source);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    try testing.expectEqual(@as(usize, 1), program.statements.len);
+    try testing.expect(program.statements[0] == .FnDecl);
+    const fn_decl = program.statements[0].FnDecl;
+    try testing.expectEqualStrings("write_cr3", fn_decl.name);
+    try testing.expect(fn_decl.is_exported);
+}
