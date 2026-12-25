@@ -17190,3 +17190,11 @@ test "tsc_main: an imported type merges with a local value of the same name" {
         .{ "/proj/c.ts", "import { A } from './b';\nA;" },
     }, .codes = &.{1362} });
 }
+
+test "tsc_main: an import alias names the import type it goes through" {
+    try expectProjectCodes(.{ .options = "\"module\":\"commonjs\"", .files = &.{
+        .{ "/proj/a.ts", "export class A {}" },
+        .{ "/proj/b.ts", "import type { A } from './a';\nexport { A };\nexport type { A as B } from './a';" },
+        .{ "/proj/c.ts", "import * as b from './b';\nimport A = b.A;\nimport B = b.B;" },
+    }, .codes = &.{ 1379, 1380 } });
+}

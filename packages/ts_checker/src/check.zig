@@ -66916,8 +66916,31 @@ pub const Checker = struct {
             if (self.external_resolver) |resolver| {
                 if (self.moduleSpecifierForLocalAlias(root_name, node)) |mod_spec_id| {
                     const spec = self.string_interner.get(mod_spec_id);
-                    const member_text = self.string_interner.get(r.name);
+                    // `ns.a.A`: the module's own export is the segment after
+                    // the module alias.
+                    const member = if (qualifiers.len > 1 and self.hir.kindOf(qualifiers[1]) == .identifier)
+                        hir_mod.identifierOf(self.hir, qualifiers[1]).name
+                    else
+                        r.name;
+                    const member_text = self.string_interner.get(member);
                     if (resolver.moduleExport(spec, self.importer_path, member_text)) |info| {
+                        if (info.type_only_import) {
+                            var related = self.exportedHereRelatedInfo(member_text, info);
+                            if (related.len != 0) related = try self.diag_arena.allocator().dupe(RelatedInfo, &.{.{
+                                .node = related[0].node,
+                                .pos = related[0].pos,
+                                .file = related[0].file,
+                                .code = TsCodes.name_was_imported_here,
+                                .message = try std.fmt.allocPrint(self.diag_arena.allocator(), "'{s}' was imported here.", .{member_text}),
+                            }});
+                            try self.diagnostics.append(self.gpa, .{
+                                .node = imp.import_equals,
+                                .code = TsCodes.import_alias_references_import_type,
+                                .message = "An import alias cannot reference a declaration that was imported using 'import type'.",
+                                .related = related,
+                            });
+                            return;
+                        }
                         if (info.type_only_export) {
                             try self.diagnostics.append(self.gpa, .{
                                 .node = imp.import_equals,
