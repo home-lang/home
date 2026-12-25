@@ -687,6 +687,33 @@ pub const HirAotCompiler = struct {
         }
     }
 
+    fn emitRawArm64(self: *HirAotCompiler, insn: u32) CompileError!void {
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bytes, insn, .little);
+        try self.assembler.code.appendSlice(self.assembler.allocator, &bytes);
+    }
+
+    fn emitBinaryAlu(self: *HirAotCompiler, op: hir_mod.BinOp) CompileError!void {
+        switch (op) {
+            .add => try self.assembler.addRegReg(.x0, .x0, .x1),
+            .sub => try self.assembler.subRegReg(.x0, .x0, .x1),
+            .mul => try self.assembler.mulRegReg(.x0, .x0, .x1),
+            .div => try self.assembler.divRegReg(.x0, .x0, .x1),
+            .mod => {
+                // 2-insn ARM64 signed remainder: sdiv x9, x0, x1; msub x0, x9, x1, x0
+                try self.assembler.divRegReg(.x9, .x0, .x1);
+                try self.emitRawArm64(0x9B018120); // msub x0, x9, x1, x0
+            },
+            .bit_and => try self.emitRawArm64(0x8A010000), // and x0, x0, x1
+            .bit_or => try self.emitRawArm64(0xAA010000), // orr x0, x0, x1
+            .bit_xor => try self.emitRawArm64(0xCA010000), // eor x0, x0, x1
+            .shl => try self.emitRawArm64(0x9AC12000), // lslv x0, x0, x1
+            .shr => try self.emitRawArm64(0x9AC12800), // asrv x0, x0, x1
+            .shr_unsigned => try self.emitRawArm64(0x9AC12400), // lsrv x0, x0, x1
+            else => return error.UnsupportedConstruct,
+        }
+    }
+
     fn emitExpr(self: *HirAotCompiler, id: NodeId) CompileError!void {
         if (id == hir_mod.none_node_id) return;
         switch (self.hir.kindOf(id)) {
@@ -718,6 +745,7 @@ pub const HirAotCompiler = struct {
                         try self.assembler.cmpRegImm(.x0, 0);
                         try self.assembler.cset(.x0, .eq);
                     },
+                    .bit_not => try self.emitRawArm64(0xAA2003E0), // mvn x0, x0
                     else => return error.UnsupportedConstruct,
                 }
             },
@@ -799,16 +827,7 @@ pub const HirAotCompiler = struct {
                 }
 
                 switch (bp.op) {
-                    .add => try self.assembler.addRegReg(.x0, .x0, .x1),
-                    .sub => try self.assembler.subRegReg(.x0, .x0, .x1),
-                    .mul => try self.assembler.mulRegReg(.x0, .x0, .x1),
-                    .div => try self.assembler.divRegReg(.x0, .x0, .x1),
-                    .mod => {
-                        // rem = x0 - (x0 / x1) * x1
-                        try self.assembler.divRegReg(.x9, .x0, .x1);
-                        try self.assembler.mulRegReg(.x9, .x9, .x1);
-                        try self.assembler.subRegReg(.x0, .x0, .x9);
-                    },
+                    .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr, .shr_unsigned => try self.emitBinaryAlu(bp.op),
                     .eq, .eq_strict => {
                         try self.assembler.cmpRegReg(.x0, .x1);
                         try self.assembler.cset(.x0, .eq);
@@ -846,12 +865,7 @@ pub const HirAotCompiler = struct {
                         if (ap.op) |op| {
                             try self.assembler.movRegReg(.x1, .x0);
                             try self.emitLoadLocal(loc, .x0);
-                            switch (op) {
-                                .add => try self.assembler.addRegReg(.x0, .x0, .x1),
-                                .sub => try self.assembler.subRegReg(.x0, .x0, .x1),
-                                .mul => try self.assembler.mulRegReg(.x0, .x0, .x1),
-                                else => return error.UnsupportedConstruct,
-                            }
+                            try self.emitBinaryAlu(op);
                         }
                         try self.emitStoreLocal(loc, .x0);
                     },
@@ -871,12 +885,7 @@ pub const HirAotCompiler = struct {
                         if (ap.op) |op| {
                             try self.assembler.movRegReg(.x1, .x0);
                             try self.assembler.ldrRegMem(.x0, .x9, @intCast(foff));
-                            switch (op) {
-                                .add => try self.assembler.addRegReg(.x0, .x0, .x1),
-                                .sub => try self.assembler.subRegReg(.x0, .x0, .x1),
-                                .mul => try self.assembler.mulRegReg(.x0, .x0, .x1),
-                                else => return error.UnsupportedConstruct,
-                            }
+                            try self.emitBinaryAlu(op);
                         }
                         try self.assembler.strRegMem(.x0, .x9, @intCast(foff));
                     },
@@ -899,9 +908,16 @@ pub const HirAotCompiler = struct {
                 const args = hir_mod.callArgs(self.hir, id);
                 if (args.len + 1 > 8) return error.TooManyArguments;
 
-                // Allocate object storage via platform allocator (`_malloc` on macOS, mmap on Linux).
-                try self.assembler.movRegImm64(.x0, @intCast(layout.sizeBytes()));
+                // Allocate object storage via platform allocator (`_malloc` on macOS, mmap on Linux)
+                // and deterministically zero-initialize every 8-byte field slot.
+                const obj_size = layout.sizeBytes();
+                try self.assembler.movRegImm64(.x0, @intCast(obj_size));
                 try self.emitAllocBytes();
+                try self.assembler.movRegImm64(.x9, 0);
+                var z_off: usize = 0;
+                while (z_off < obj_size) : (z_off += 8) {
+                    try self.assembler.strRegMem(.x9, .x0, @intCast(z_off));
+                }
 
                 // Evaluate constructor args with `this` saved first.
                 try self.assembler.pushReg(.x0);
@@ -1172,11 +1188,11 @@ pub const HirAotCompiler = struct {
         try self.assembler.patchBcond(not_neg_br, .ge, self.assembler.getPosition());
 
         // Digit loop (do-while so 0 prints "0"):
-        //   q = x9 / 10; r = x9 - q * 10; x10 -= 1; *x10 = r + '0'; x9 = q; if x9 != 0 loop
+        // Uses UNSIGNED `udiv` + `msub` so `INT64_MIN` (-9223372036854775808, whose negated bit pattern
+        // is unsigned 0x8000000000000000) formats accurately without signed-division overflow!
         const digit_loop = self.assembler.getPosition();
-        try self.assembler.divRegReg(.x13, .x9, .x12); // x13 = q
-        try self.assembler.mulRegReg(.x14, .x13, .x12); // x14 = q * 10
-        try self.assembler.subRegReg(.x14, .x9, .x14); // x14 = rem
+        try self.emitRawArm64(0x9ACC092D); // udiv x13, x9, x12
+        try self.emitRawArm64(0x9B0CA5AE); // msub x14, x13, x12, x9
         try self.assembler.addRegImm(.x14, .x14, '0');
         try self.assembler.subRegImm(.x10, .x10, 1);
         try self.assembler.strbRegMem(.x14, .x10, 0);
@@ -2050,6 +2066,56 @@ test "ts_aot #815: hybrid AOT + JIT in one process — report, content-hash cach
     }
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, bun_run.term);
     try testing.expect(std.mem.indexOf(u8, bun_run.stdout, "HYBRID_OK aotSum=333833500 aotFib=832040") != null);
+}
+
+test "ts_aot HirAotCompiler: formats INT64_MIN via udiv+msub, executes bitwise/shift/compound ops, and zero-inits class objects" {
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var threaded = std.Io.Threaded.init(allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const src =
+        \\class ZeroBox {
+        \\  a: number;
+        \\  b: number;
+        \\  constructor(v: number) {
+        \\    this.a = v;
+        \\  }
+        \\}
+        \\function bitOps(x: number): number {
+        \\  let v: number = (x & 255) | 16;
+        \\  v ^= 3;
+        \\  v <<= 2;
+        \\  v >>= 1;
+        \\  v /= 2;
+        \\  v %= 100;
+        \\  return v + (~0);
+        \\}
+        \\const zb = new ZeroBox(7);
+        \\console.log(zb.a);
+        \\console.log(zb.b);
+        \\console.log(bitOps(42));
+        \\const int64Min: number = 1 << 63;
+        \\console.log(int64Min);
+    ;
+    const bin_path = "/tmp/home_hir_aot_wave2_test";
+    defer Io.Dir.cwd().deleteFile(io, bin_path) catch {};
+
+    try compileTypeScriptToExecutable(allocator, io, src, "wave2_hir.ts", bin_path, NativeTarget.host());
+    const sign = try std.process.run(allocator, io, .{ .argv = &.{ "codesign", "--sign", "-", "--force", bin_path } });
+    defer allocator.free(sign.stdout);
+    defer allocator.free(sign.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sign.term);
+
+    const run = try std.process.run(allocator, io, .{ .argv = &.{bin_path} });
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+    // bitOps(42): ((42 & 255) | 16) = 58; 58 ^ 3 = 57; 57 << 2 = 228; 228 >> 1 = 114; 114 / 2 = 57; 57 % 100 = 57; 57 + (-1) = 56
+    try testing.expectEqualStrings("7\n0\n56\n-9223372036854775808\n", run.stdout);
 }
 
 test {
