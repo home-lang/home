@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as dc from 'node:diagnostics_channel';
+import * as events from 'node:events';
 import * as net from 'node:net';
 
 describe('Node.js compatibility wave 3', () => {
@@ -105,5 +106,27 @@ describe('Node.js compatibility wave 3', () => {
     );
     expect(order).toEqual(['start:9', 'body:9', 'asyncStart:42', 'cb:42', 'asyncEnd', 'end']);
     tc.start.unbindStore(als);
+  });
+
+  test('node:events exposes EventEmitterAsyncResource, static listenerCount, and init', () => {
+    const als = new AsyncLocalStorage<string>();
+    let ee!: events.EventEmitterAsyncResource;
+    als.run('async-ctx-1', () => {
+      ee = new events.EventEmitterAsyncResource({ name: 'wave3-ee' });
+    });
+    expect(ee instanceof events.EventEmitter).toBe(true);
+    expect(typeof ee.asyncId).toBe('number');
+    expect(typeof ee.triggerAsyncId).toBe('number');
+    expect(ee.asyncResource).toBeTruthy();
+
+    let seen: [string | undefined, number] | null = null;
+    ee.on('ping', (n: number) => {
+      seen = [als.getStore(), n];
+    });
+    expect(events.EventEmitter.listenerCount(ee, 'ping')).toBe(1);
+    ee.emit('ping', 123);
+    expect(seen).toEqual(['async-ctx-1', 123]);
+    expect(ee.emitDestroy()).toBe(ee);
+    expect(typeof events.EventEmitter.init).toBe('function');
   });
 });

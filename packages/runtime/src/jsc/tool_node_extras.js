@@ -4000,6 +4000,73 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
         return { [Symbol.dispose]() { signal.removeEventListener('abort', listener); } };
       };
     }
+    const EE = builtins.events.EventEmitter || builtins.events;
+    if (typeof EE === 'function') {
+      if (typeof EE.init !== 'function') {
+        EE.init = function init(opts) {
+          EE.call(this, opts);
+        };
+      }
+      if (typeof EE.listenerCount !== 'function') {
+        EE.listenerCount = function listenerCount(emitter, type) {
+          if (typeof emitter.listenerCount === 'function') return emitter.listenerCount(type);
+          return EE.prototype.listenerCount.call(emitter, type);
+        };
+      }
+      if (typeof builtins.events.init !== 'function') builtins.events.init = EE.init;
+      if (typeof builtins.events.listenerCount !== 'function') builtins.events.listenerCount = EE.listenerCount;
+      if (!('usingDomains' in builtins.events)) builtins.events.usingDomains = false;
+      if (typeof builtins.events.EventEmitterAsyncResource !== 'function') {
+        const kAsyncResource = Symbol('kAsyncResource');
+        class EventEmitterAsyncResource extends EE {
+          constructor(options) {
+            let name;
+            let opts;
+            if (typeof options === 'string') {
+              name = options;
+              opts = {};
+            } else {
+              opts = options && typeof options === 'object' ? options : {};
+              name = opts.name || new.target.name;
+            }
+            super(opts);
+            const ah = builtins.async_hooks || builtins['node:async_hooks'];
+            const AsyncResourceCtor = ah && ah.AsyncResource;
+            if (typeof AsyncResourceCtor === 'function') {
+              const res = new AsyncResourceCtor(name, opts);
+              res.eventEmitter = this;
+              this[kAsyncResource] = res;
+            } else {
+              this[kAsyncResource] = {
+                eventEmitter: this,
+                asyncId: () => 0,
+                triggerAsyncId: () => 0,
+                emitDestroy() { return this; },
+                runInAsyncScope(fn, thisArg, ...args) { return fn.apply(thisArg, args); },
+              };
+            }
+          }
+          get asyncResource() { return this[kAsyncResource]; }
+          get asyncId() { return this[kAsyncResource].asyncId(); }
+          get triggerAsyncId() { return this[kAsyncResource].triggerAsyncId(); }
+          emitDestroy() {
+            this[kAsyncResource].emitDestroy();
+            return this;
+          }
+          emit(type, ...args) {
+            return this[kAsyncResource].runInAsyncScope(super.emit, this, type, ...args);
+          }
+        }
+        builtins.events.EventEmitterAsyncResource = EventEmitterAsyncResource;
+        EE.EventEmitterAsyncResource = EventEmitterAsyncResource;
+      }
+      if (builtins['node:events'] && builtins['node:events'] !== builtins.events) {
+        builtins['node:events'].EventEmitterAsyncResource = builtins.events.EventEmitterAsyncResource;
+        builtins['node:events'].init = builtins.events.init;
+        builtins['node:events'].listenerCount = builtins.events.listenerCount;
+        builtins['node:events'].usingDomains = builtins.events.usingDomains;
+      }
+    }
   }
   if (typeof Buffer.compare !== 'function') {
     const nativeBufCompare = globalThis.__home_tool_buf_compare;
