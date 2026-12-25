@@ -783,7 +783,18 @@ const FnBuilder = struct {
     /// For `f64_t`, `Math.abs(v) > 0.0` is false for +0.0, -0.0, and NaN, and true for all other values!
     /// For `js_string_t`, `v.length > 0` matches JS truthiness (`Boolean("") === false`).
     fn toBranchCond(self: *FnBuilder, v: ir.ValueId) !ir.ValueId {
-        const ty = self.f.insts.items[v].ty;
+        const inst = self.f.insts.items[v];
+        if (inst.op == .const_null or inst.op == .const_undef) {
+            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+        }
+        const ty = inst.ty;
+        if (ty == .nanbox_t) {
+            const null_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_null, .ty = .nanbox_t });
+            const undef_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+            const ne_null = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = v, .b = null_v });
+            const ne_undef = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ne, .ty = .bool_t, .a = v, .b = undef_v });
+            return self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_and, .ty = .bool_t, .a = ne_null, .b = ne_undef });
+        }
         if (ty == .f64_t) {
             const av = try self.f.emit(self.cur_block, .{ .id = 0, .op = .math_abs, .ty = .f64_t, .a = v });
             const zf = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 });
@@ -2025,9 +2036,16 @@ const FnBuilder = struct {
                 const lp = hir_mod.logicalOf(self.hir, id);
                 const lhs = try self.lowerExpr(lp.lhs);
                 const lty = self.f.insts.items[lhs].ty;
-                // True JS nullish coalescing (`??`): unboxed primitives/objects/strings/arrays are NEVER null/undefined!
-                if (lp.op == .nullish and lty != .nanbox_t) {
-                    return lhs;
+                // True JS nullish coalescing (`??`): unboxed primitives/objects/strings/arrays are NEVER null/undefined,
+                // while static `const_null` / `const_undef` always evaluate to `rhs` with `rhs`'s exact unboxed type!
+                if (lp.op == .nullish) {
+                    if (lty != .nanbox_t) return lhs;
+                    if (self.f.insts.items[lhs].op == .const_null or self.f.insts.items[lhs].op == .const_undef) {
+                        return self.lowerExpr(lp.rhs);
+                    }
+                }
+                if (lp.op == .@"or" and (self.f.insts.items[lhs].op == .const_null or self.f.insts.items[lhs].op == .const_undef)) {
+                    return self.lowerExpr(lp.rhs);
                 }
                 const lhs_cond = try self.toBranchCond(lhs);
                 const res_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = lty, .imm_i64 = 1 });
