@@ -1766,6 +1766,22 @@ const Verifier = struct {
         }
     }
 
+    fn isNeverCall(self: *const Verifier, expr: *const ast.Expr) bool {
+        if (expr.* != .CallExpr) return false;
+        const call = expr.CallExpr;
+        if (call.callee.* == .Identifier) {
+            const name = call.callee.Identifier.name;
+            if (self.functions.get(name)) |fn_decl| {
+                if (fn_decl.return_type) |rt| {
+                    return std.mem.eql(u8, rt, "never") or std.mem.eql(u8, rt, "noreturn");
+                }
+                return false;
+            }
+            return std.mem.eql(u8, name, "panic");
+        }
+        return false;
+    }
+
     fn matchesFilter(self: *const Verifier, fn_name: []const u8) bool {
         if (self.options.only_prefix) |prefix| {
             return std.mem.startsWith(u8, fn_name, prefix);
@@ -1922,7 +1938,7 @@ const Verifier = struct {
             },
             .ExprStmt => |expr| {
                 try self.verifyExpr(expr, state);
-                return false;
+                return self.isNeverCall(expr);
             },
             .AssertStmt => |a| {
                 try self.verifyExpr(a.condition, state);
@@ -2190,6 +2206,22 @@ const Verifier = struct {
                 }
             },
             .BinaryExpr => |bin| {
+                if (bin.op == .And) {
+                    try self.verifyExpr(bin.left, state);
+                    var rhs_state = try state.clone();
+                    defer rhs_state.deinit();
+                    try rhs_state.assumeCondition(bin.left, false);
+                    try self.verifyExpr(bin.right, &rhs_state);
+                    return;
+                }
+                if (bin.op == .Or) {
+                    try self.verifyExpr(bin.left, state);
+                    var rhs_state = try state.clone();
+                    defer rhs_state.deinit();
+                    try rhs_state.assumeCondition(bin.left, true);
+                    try self.verifyExpr(bin.right, &rhs_state);
+                    return;
+                }
                 try self.verifyExpr(bin.left, state);
                 try self.verifyExpr(bin.right, state);
 

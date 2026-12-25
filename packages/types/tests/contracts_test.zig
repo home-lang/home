@@ -693,3 +693,32 @@ test "verifier stays sound for signed loop indices, mutated globals across calls
     defer r3.deinit(allocator);
     try std.testing.expect(!r3.allDischarged());
 }
+
+
+test "verifier discharges short-circuit &&/|| guards and diverging : never calls" {
+    const allocator = std.testing.allocator;
+    const prog = try parseSource(allocator,
+        \\var buf: [16]u8 = undefined
+        \\fn die(): never {
+        \\  loop {}
+        \\}
+        \\fn safe_ops(a: u64, b: u64, idx: u32): u64 {
+        \\  if a != 0 and b > 100 / a {
+        \\    return 1
+        \\  }
+        \\  if idx >= 16 or buf[idx] == 0 {
+        \\    return 0
+        \\  }
+        \\  if b == 0 {
+        \\    die()
+        \\  }
+        \\  return a / b
+        \\}
+    );
+    defer prog.deinit(allocator);
+    var rep = try home.types.contract_verifier.verifyProgram(allocator, "short_circuit.home", prog, .{});
+    defer rep.deinit();
+    try std.testing.expect(rep.allDischarged());
+    try std.testing.expectEqual(@as(usize, 2), rep.summary().elided_div_checks);
+    try std.testing.expectEqual(@as(usize, 1), rep.summary().elided_bounds_checks);
+}
