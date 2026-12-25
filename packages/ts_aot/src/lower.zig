@@ -44,6 +44,14 @@ const ClassDeclRef = struct {
     node: NodeId,
 };
 
+const ModuleGlobalInfo = struct {
+    slot: i64,
+    ty: ir.ValType,
+    shape_id: ?sema_mod.ShapeId = null,
+    array_elem_type: ?ir.ValType = null,
+    map_val_type: ?ir.ValType = null,
+};
+
 const CookedStr = struct {
     text: []const u8,
     owned: bool,
@@ -74,6 +82,8 @@ pub const LowerContext = struct {
     fn_return_types: std.StringHashMap(ir.ValType),
     fn_return_shapes: std.StringHashMap(sema_mod.ShapeId),
     enum_members: std.StringHashMap(EnumConstVal),
+    module_globals: std.StringHashMap(ModuleGlobalInfo),
+    next_global_slot: i64 = 0,
     non_empty_mod_inits: std.ArrayListUnmanaged(mg.ModuleId) = .empty,
     owned_keys: std.ArrayListUnmanaged([]u8) = .empty,
     anon_fn_counter: u32 = 0,
@@ -96,6 +106,7 @@ pub const LowerContext = struct {
             .fn_return_types = std.StringHashMap(ir.ValType).init(allocator),
             .fn_return_shapes = std.StringHashMap(sema_mod.ShapeId).init(allocator),
             .enum_members = std.StringHashMap(EnumConstVal).init(allocator),
+            .module_globals = std.StringHashMap(ModuleGlobalInfo).init(allocator),
         };
         defer {
             ctx.class_has_ctor.deinit();
@@ -104,6 +115,7 @@ pub const LowerContext = struct {
             ctx.fn_return_types.deinit();
             ctx.fn_return_shapes.deinit();
             ctx.enum_members.deinit();
+            ctx.module_globals.deinit();
             ctx.non_empty_mod_inits.deinit(allocator);
             for (ctx.owned_keys.items) |k| allocator.free(k);
             ctx.owned_keys.deinit(allocator);
@@ -201,6 +213,49 @@ pub const LowerContext = struct {
             }
         }
 
+        // Pass 0b: register module-level globals referenced by any function/class or exported across modules.
+        var fn_ident_refs = std.StringHashMap(void).init(allocator);
+        defer fn_ident_refs.deinit();
+        for (graph.init_order.items) |mod_id| {
+            const mod = &graph.modules.items[mod_id];
+            if (mod.kind == .json or mod.root == hir_mod.none_node_id or mod.hir.kindOf(mod.root) != .block_stmt) continue;
+            for (hir_mod.blockStmts(&mod.hir, mod.root)) |raw_s| {
+                const s = unwrapExport(&mod.hir, raw_s);
+                if (s == hir_mod.none_node_id) continue;
+                const k = mod.hir.kindOf(s);
+                if (k == .fn_decl or k == .class_decl) {
+                    const sp = mod.hir.spanOf(s);
+                    if (sp.end <= mod.source.len and sp.start < sp.end) {
+                        try scanSourceIdentifiers(mod.source[sp.start..sp.end], &fn_ident_refs);
+                    }
+                }
+            }
+        }
+        for (graph.init_order.items) |mod_id| {
+            const mod = &graph.modules.items[mod_id];
+            if (mod.kind == .json or mod.root == hir_mod.none_node_id or mod.hir.kindOf(mod.root) != .block_stmt) continue;
+            for (hir_mod.blockStmts(&mod.hir, mod.root)) |raw_s| {
+                const is_exported = (mod.hir.kindOf(raw_s) == .export_decl);
+                const s = unwrapExport(&mod.hir, raw_s);
+                if (s == hir_mod.none_node_id) continue;
+                const k = mod.hir.kindOf(s);
+                if (k != .let_decl and k != .var_decl and k != .const_decl) continue;
+                const vp = hir_mod.varDeclOf(&mod.hir, s);
+                const vname = identText(&mod.hir, &mod.sint, vp.name) orelse continue;
+                if (!is_exported and !fn_ident_refs.contains(vname)) continue;
+                if (ctx.module_globals.contains(vname)) continue;
+                if (vp.init != hir_mod.none_node_id) {
+                    const ik = mod.hir.kindOf(vp.init);
+                    if (ik == .arrow_fn or ik == .fn_expr or ik == .literal_regex) continue;
+                }
+                const info = inferModuleGlobalInfo(mod, vp, sema, &ctx.fn_return_types, &ctx.fn_return_shapes, ctx.next_global_slot);
+                ctx.next_global_slot += 1;
+                const owned_name = try allocator.dupe(u8, vname);
+                try ctx.owned_keys.append(allocator, owned_name);
+                try ctx.module_globals.put(owned_name, info);
+            }
+        }
+
         for (graph.init_order.items) |mod_id| {
             const mod = &graph.modules.items[mod_id];
             if (mod.kind == .json or mod.root == hir_mod.none_node_id) continue;
@@ -272,6 +327,7 @@ pub const LowerContext = struct {
         var init_fn = try ir.FunctionIr.init(self.allocator, init_name, .i64_t);
         errdefer init_fn.deinit();
         var builder = FnBuilder.init(self, mod, &init_fn, try init_fn.addBlock(), null);
+        builder.is_module_init = true;
         defer builder.deinit();
 
         // Entry `main()` runs every non-entry module initializer in topological `init_order` first!
@@ -439,6 +495,8 @@ const FnBuilder = struct {
     local_fn_aliases: std.StringHashMap([]const u8),
     loop_stack: std.ArrayListUnmanaged(LoopTarget) = .empty,
     class_name: ?[]const u8,
+    is_module_init: bool = false,
+    scope_depth: u32 = 0,
     active_catch_block: ?ir.BlockId = null,
     inline_return_slot: ?ir.ValueId = null,
     inline_return_bb: ?ir.BlockId = null,
@@ -504,6 +562,7 @@ const FnBuilder = struct {
         mutable_locals: std.StringHashMap(ir.ValueId),
         local_shapes: std.StringHashMap(sema_mod.ShapeId),
         local_fn_aliases: std.StringHashMap([]const u8),
+        prev_depth: u32,
 
         fn deinit(self: *ScopeSnapshot) void {
             self.env.deinit();
@@ -513,14 +572,16 @@ const FnBuilder = struct {
         }
     };
 
-    fn saveScope(self: *const FnBuilder) !ScopeSnapshot {
+    fn saveScope(self: *FnBuilder) !ScopeSnapshot {
         var snap = ScopeSnapshot{
             .env = try self.env.clone(),
             .mutable_locals = try self.mutable_locals.clone(),
             .local_shapes = try self.local_shapes.clone(),
             .local_fn_aliases = try self.local_fn_aliases.clone(),
+            .prev_depth = self.scope_depth,
         };
         errdefer snap.deinit();
+        self.scope_depth += 1;
         return snap;
     }
 
@@ -533,6 +594,46 @@ const FnBuilder = struct {
         self.mutable_locals = snap.mutable_locals;
         self.local_shapes = snap.local_shapes;
         self.local_fn_aliases = snap.local_fn_aliases;
+        self.scope_depth = snap.prev_depth;
+    }
+
+    fn emitGlobalLoad(self: *FnBuilder, ginfo: ModuleGlobalInfo) !ir.ValueId {
+        const slot_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = ginfo.slot });
+        const sp = try self.f.emitCallArgs(&.{slot_v});
+        const sym = if (ginfo.ty == .f64_t) "__home_rt_global_get_f64" else "__home_rt_global_get";
+        const v = try self.f.emit(self.cur_block, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = ginfo.ty,
+            .symbol = try self.f.internSymbol(sym),
+            .args_start = sp.start,
+            .args_len = sp.len,
+        });
+        if (ginfo.shape_id) |sid| try self.val_shapes.put(v, sid);
+        if (ginfo.array_elem_type) |ety| try self.array_elem_types.put(v, ety);
+        if (ginfo.map_val_type) |mty| try self.map_val_types.put(v, mty);
+        return v;
+    }
+
+    fn emitGlobalStore(self: *FnBuilder, ginfo: ModuleGlobalInfo, raw_val: ir.ValueId) !void {
+        var val = raw_val;
+        const vty = self.f.insts.items[val].ty;
+        if (ginfo.ty == .f64_t and vty == .i64_t) {
+            val = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = val });
+        } else if (ginfo.ty == .i64_t and vty == .f64_t) {
+            val = try self.f.emit(self.cur_block, .{ .id = 0, .op = .f64_to_i64, .ty = .i64_t, .a = val });
+        }
+        const slot_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = ginfo.slot });
+        const sp = try self.f.emitCallArgs(&.{ slot_v, val });
+        const sym = if (ginfo.ty == .f64_t) "__home_rt_global_set_f64" else "__home_rt_global_set";
+        _ = try self.f.emit(self.cur_block, .{
+            .id = 0,
+            .op = .call_static,
+            .ty = .void_t,
+            .symbol = try self.f.internSymbol(sym),
+            .args_start = sp.start,
+            .args_len = sp.len,
+        });
     }
 
     /// Convert an arbitrary SSA value to an exact ECMAScript truthy `bool_t` branch condition.
@@ -690,6 +791,18 @@ const FnBuilder = struct {
                 const val_arr_ety = self.array_elem_types.get(val);
                 const val_map_vty = self.map_val_types.get(val);
                 const val_rx_id = self.regex_ids.get(val);
+
+                // Top-level module global initialization (shared with all functions/methods & importing modules)
+                if (self.is_module_init and self.scope_depth == 0) {
+                    if (self.ctx.module_globals.get(vname)) |ginfo| {
+                        try self.emitGlobalStore(ginfo, val);
+                        _ = self.mutable_locals.remove(vname);
+                        _ = self.env.remove(vname);
+                        _ = self.local_fn_aliases.remove(vname);
+                        if (val_shape) |sid| try self.local_shapes.put(vname, sid);
+                        return;
+                    }
+                }
 
                 if (self.hir.kindOf(id) == .let_decl or self.hir.kindOf(id) == .var_decl) {
                     const slot_ty = self.f.insts.items[val].ty;
@@ -1254,6 +1367,9 @@ const FnBuilder = struct {
                     return ld;
                 }
                 if (self.env.get(name)) |v| return v;
+                if (self.ctx.module_globals.get(name)) |ginfo| {
+                    return self.emitGlobalLoad(ginfo);
+                }
                 // Built-in global numeric/primitive constants
                 if (std.mem.eql(u8, name, "NaN")) {
                     return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.nan(f64) });
@@ -1601,20 +1717,30 @@ const FnBuilder = struct {
                         break :blk inner;
                     },
                     .typeof => blk: {
-                        const kind_code: i64 = switch (inner_ty) {
-                            .i32_t, .i64_t, .f64_t => 1, // "number"
-                            .bool_t => 2, // "boolean"
-                            .js_string_t => 3, // "string"
-                            .aot_obj_t, .js_array_t => 4, // "object"
-                            .js_closure_t => 5, // "function"
-                            else => 0, // "undefined"
+                        if (self.hir.kindOf(up.operand) == .literal_null) {
+                            const sid = try self.ctx.module_ir.addString("object");
+                            break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+                        }
+                        const static_str: ?[]const u8 = if (self.regex_ids.contains(inner))
+                            "object"
+                        else switch (inner_ty) {
+                            .i32_t, .i64_t, .f64_t => "number",
+                            .bool_t => "boolean",
+                            .js_string_t => "string",
+                            .aot_obj_t, .js_array_t, .raw_ptr_t => "object",
+                            .js_closure_t => "function",
+                            else => null,
                         };
+                        if (static_str) |ts| {
+                            const sid = try self.ctx.module_ir.addString(ts);
+                            break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+                        }
                         break :blk self.f.emit(self.cur_block, .{
                             .id = 0,
                             .op = .typeof_val,
                             .ty = .js_string_t,
                             .a = inner,
-                            .imm_i64 = kind_code,
+                            .imm_i64 = 0,
                         });
                     },
                     else => inner,
@@ -3328,6 +3454,8 @@ const FnBuilder = struct {
                         store_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = store_v });
                     }
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slot, .b = store_v });
+                } else if (!self.env.contains(vname) and self.ctx.module_globals.contains(vname)) {
+                    try self.emitGlobalStore(self.ctx.module_globals.get(vname).?, rhs);
                 } else {
                     try self.env.put(vname, rhs);
                 }
@@ -3615,6 +3743,113 @@ const FnBuilder = struct {
         return null;
     }
 };
+
+fn scanSourceIdentifiers(src: []const u8, out: *std.StringHashMap(void)) !void {
+    var i: usize = 0;
+    while (i < src.len) {
+        const c = src[i];
+        if (std.ascii.isAlphabetic(c) or c == '_' or c == '$') {
+            const start = i;
+            i += 1;
+            while (i < src.len and (std.ascii.isAlphanumeric(src[i]) or src[i] == '_' or src[i] == '$')) i += 1;
+            try out.put(src[start..i], {});
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn inferModuleGlobalInfo(
+    mod: *const mg.LoadedModule,
+    vp: hir_mod.VarDeclPayload,
+    sema: *const sema_mod.ProgramSema,
+    fn_ret_types: *const std.StringHashMap(ir.ValType),
+    fn_ret_shapes: *const std.StringHashMap(sema_mod.ShapeId),
+    slot: i64,
+) ModuleGlobalInfo {
+    var info = ModuleGlobalInfo{ .slot = slot, .ty = .i64_t };
+    const ann_ty = typeFromHir(&mod.hir, &mod.sint, vp.type_annotation, sema);
+    if (ann_ty != .nanbox_t) info.ty = ann_ty;
+    if (typeRefName(&mod.hir, &mod.sint, vp.type_annotation)) |tn| {
+        if (sema.class_to_shape.get(tn)) |sid| {
+            info.ty = .aot_obj_t;
+            info.shape_id = sid;
+        }
+    }
+    if (vp.init == hir_mod.none_node_id) return info;
+    var init_id = vp.init;
+    while (init_id != hir_mod.none_node_id) {
+        const k = mod.hir.kindOf(init_id);
+        if (k == .as_expr or k == .satisfies_expr or k == .type_assertion or k == .non_null_expr) {
+            init_id = hir_mod.asExpressionOf(&mod.hir, init_id).expr;
+        } else break;
+    }
+    switch (mod.hir.kindOf(init_id)) {
+        .literal_number => {
+            const fv = hir_mod.literalNumberOf(&mod.hir, init_id);
+            if (info.ty != .f64_t) {
+                info.ty = if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) .i64_t else .f64_t;
+            }
+        },
+        .unary_op => {
+            const up = hir_mod.unaryOf(&mod.hir, init_id);
+            if (up.op == .neg and mod.hir.kindOf(up.operand) == .literal_number) {
+                const fv = hir_mod.literalNumberOf(&mod.hir, up.operand);
+                if (info.ty != .f64_t) {
+                    info.ty = if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) .i64_t else .f64_t;
+                }
+            }
+        },
+        .literal_bool => info.ty = .bool_t,
+        .literal_string, .template_literal => info.ty = .js_string_t,
+        .array_literal => {
+            info.ty = .js_array_t;
+            const al = hir_mod.arrayLiteralOf(&mod.hir, init_id);
+            const elems = mod.hir.childSlice(al.elements_start, al.elements_len);
+            var ety: ir.ValType = .i64_t;
+            for (elems) |e| {
+                const ek = mod.hir.kindOf(e);
+                if (ek == .literal_string or ek == .template_literal) {
+                    ety = .js_string_t;
+                } else if (ek == .literal_number) {
+                    const fv = hir_mod.literalNumberOf(&mod.hir, e);
+                    if (@floor(fv) != fv and ety != .js_string_t) ety = .f64_t;
+                }
+            }
+            info.array_elem_type = ety;
+        },
+        .object_literal => {
+            info.ty = .aot_obj_t;
+            if (sema.obj_lit_shapes.get(sema_mod.ProgramSema.objLitKey(mod.id, init_id))) |sid| {
+                info.shape_id = sid;
+            }
+        },
+        .new_expr => {
+            const cp = hir_mod.callOf(&mod.hir, init_id);
+            if (identText(&mod.hir, &mod.sint, cp.callee)) |cname| {
+                if (std.mem.eql(u8, cname, "Map") or std.mem.eql(u8, cname, "Set")) {
+                    info.ty = .raw_ptr_t;
+                    info.map_val_type = .i64_t;
+                } else if (std.mem.eql(u8, cname, "Array")) {
+                    info.ty = .js_array_t;
+                    info.array_elem_type = .i64_t;
+                } else if (sema.class_to_shape.get(cname)) |sid| {
+                    info.ty = .aot_obj_t;
+                    info.shape_id = sid;
+                }
+            }
+        },
+        .call_expr => {
+            const cp = hir_mod.callOf(&mod.hir, init_id);
+            if (identText(&mod.hir, &mod.sint, cp.callee)) |fname| {
+                if (fn_ret_types.get(fname)) |rt| info.ty = rt;
+                if (fn_ret_shapes.get(fname)) |rs| info.shape_id = rs;
+            }
+        },
+        else => {},
+    }
+    return info;
+}
 
 fn unwrapExport(hir: *const Hir, id: NodeId) NodeId {
     if (id == hir_mod.none_node_id) return id;

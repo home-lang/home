@@ -2161,6 +2161,29 @@ pub export fn __home_rt_regex_test(bc_opt: ?*const SimpleStr, flags_bits: i64, a
     return 0;
 }
 
+/// Runtime-free module-level mutable global slots (shared across `main()`, `__mod_init_*`, and all functions/methods).
+var g_module_globals: [1024]u64 = @splat(0);
+
+pub export fn __home_rt_global_get(slot: i64) callconv(.c) u64 {
+    if (slot < 0 or slot >= @as(i64, @intCast(g_module_globals.len))) return 0;
+    return g_module_globals[@intCast(slot)];
+}
+
+pub export fn __home_rt_global_set(slot: i64, val: u64) callconv(.c) void {
+    if (slot < 0 or slot >= @as(i64, @intCast(g_module_globals.len))) return;
+    g_module_globals[@intCast(slot)] = val;
+}
+
+pub export fn __home_rt_global_get_f64(slot: i64) callconv(.c) f64 {
+    if (slot < 0 or slot >= @as(i64, @intCast(g_module_globals.len))) return 0.0;
+    return @bitCast(g_module_globals[@intCast(slot)]);
+}
+
+pub export fn __home_rt_global_set_f64(slot: i64, val: f64) callconv(.c) void {
+    if (slot < 0 or slot >= @as(i64, @intCast(g_module_globals.len))) return;
+    g_module_globals[@intCast(slot)] = @bitCast(val);
+}
+
 /// Runtime-free thread-local exceptions, closures, and mutable capture cells.
 pub export fn __home_rt_throw_simple(val_bits: u64) callconv(.c) void {
     g_simple_exc_active = true;
@@ -2401,4 +2424,8 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqual(@as(i64, 1), __home_rt_regex_test(&rx_str, 1, 1, __home_rt_str_from_lit("A42", 3)));
     try testing.expectEqual(@as(i64, 0), __home_rt_regex_test(&rx_str, 0, 1, __home_rt_str_from_lit("A42", 3)));
     try testing.expectEqual(@as(i64, 0), __home_rt_regex_test(&rx_str, 1, 1, __home_rt_str_from_lit("a42x", 4)));
+    __home_rt_global_set(7, 12345);
+    try testing.expectEqual(@as(u64, 12345), __home_rt_global_get(7));
+    __home_rt_global_set_f64(8, 3.25);
+    try testing.expectEqual(@as(f64, 3.25), __home_rt_global_get_f64(8));
 }
