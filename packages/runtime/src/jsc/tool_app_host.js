@@ -918,43 +918,61 @@
     ));
   }
 
-  async function serializeFormDataAsync(fd) {
-    const boundary = '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  function isBlobLike(v) {
+    return Boolean(v && typeof v === 'object' && (
+      (typeof globalThis.Blob === 'function' && v instanceof globalThis.Blob) ||
+      v._bytes instanceof Uint8Array ||
+      (typeof v.arrayBuffer === 'function' && typeof v.size === 'number' && !isFormDataObj(v))
+    ));
+  }
+
+  function makeFormDataBoundary() {
+    return '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+
+  function snapshotFormDataEntries(fd) {
+    const entries = [];
+    for (const [k, v] of fd.entries()) entries.push([k, v]);
+    return entries;
+  }
+
+  async function serializeFormDataEntriesAsync(entries, boundary) {
+    const b = boundary || makeFormDataBoundary();
     const chunks = [];
-    for (const [k, v] of fd.entries()) {
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i];
       const safeName = String(k).replace(/"/g, '%22');
       if (v && typeof v === 'object' && (v._bytes instanceof Uint8Array || typeof v.arrayBuffer === 'function')) {
         const fname = String(v.name || 'blob').replace(/"/g, '%22');
         const ctype = v.type || 'application/octet-stream';
         const data = v._bytes instanceof Uint8Array ? v._bytes : new Uint8Array(await v.arrayBuffer());
-        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`));
+        chunks.push(encodeUtf8(`--${b}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`));
         chunks.push(data);
         chunks.push(encodeUtf8('\r\n'));
       } else {
-        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(v)}\r\n`));
+        chunks.push(encodeUtf8(`--${b}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(v)}\r\n`));
       }
     }
-    chunks.push(encodeUtf8(`--${boundary}--\r\n`));
-    return { bytes: concatUint8(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+    chunks.push(encodeUtf8(`--${b}--\r\n`));
+    return { bytes: concatUint8(chunks), contentType: `multipart/form-data; boundary=${b}` };
   }
 
-  function serializeFormData(fd) {
-    const boundary = '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-    const chunks = [];
-    for (const [k, v] of fd.entries()) {
-      const safeName = String(k).replace(/"/g, '%22');
-      if (v && typeof v === 'object' && v._bytes instanceof Uint8Array) {
-        const fname = String(v.name || 'blob').replace(/"/g, '%22');
-        const ctype = v.type || 'application/octet-stream';
-        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"; filename="${fname}"\r\nContent-Type: ${ctype}\r\n\r\n`));
-        chunks.push(v._bytes);
-        chunks.push(encodeUtf8('\r\n'));
-      } else {
-        chunks.push(encodeUtf8(`--${boundary}\r\nContent-Disposition: form-data; name="${safeName}"\r\n\r\n${String(v)}\r\n`));
-      }
-    }
-    chunks.push(encodeUtf8(`--${boundary}--\r\n`));
-    return { bytes: concatUint8(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+  async function serializeFormDataAsync(fd, boundary) {
+    return serializeFormDataEntriesAsync(snapshotFormDataEntries(fd), boundary);
+  }
+
+  function makeAsyncBytesStream(produceBytes) {
+    return new globalThis.ReadableStream({
+      async start(controller) {
+        try {
+          const bytes = await produceBytes();
+          if (bytes && bytes.byteLength > 0) controller.enqueue(bytes);
+          controller.close();
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+    });
   }
 
   function parseFormDataBytes(bytes, contentType) {
@@ -1070,46 +1088,53 @@
 
   class HomeRequest {
     constructor(input, init) {
+      this._bodyBytes = null;
+      this._bodyStream = null;
+      this._bodyFormData = null;
+      this._bodyBlob = null;
+      const assignBody = (body) => {
+        if (body === null || body === undefined) {
+          return;
+        }
+        if (isFormDataObj(body)) {
+          const boundary = makeFormDataBoundary();
+          this._bodyFormData = { entries: snapshotFormDataEntries(body), boundary };
+          if (!this.headers.has('content-type')) this.headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
+        } else if (isBlobLike(body)) {
+          if (body._bytes instanceof Uint8Array) {
+            this._bodyBytes = body._bytes;
+          } else {
+            this._bodyBlob = body;
+          }
+          if (!this.headers.has('content-type') && body.type) this.headers.set('content-type', body.type);
+        } else if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
+          this._bodyBytes = encodeUtf8(body.toString());
+          if (!this.headers.has('content-type')) this.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+        } else if (typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
+          this._bodyStream = body;
+        } else {
+          this._bodyBytes = toUint8(body);
+        }
+      };
       if (input instanceof HomeRequest) {
         this.url = input.url;
         this.method = (init && init.method ? String(init.method) : input.method).toUpperCase();
         this.headers = new HeadersCtor((init && init.headers) || input.headers);
         if (init && init.body !== undefined) {
-          if (isFormDataObj(init.body)) {
-            const ser = serializeFormData(init.body);
-            this._bodyBytes = ser.bytes;
-            this._bodyStream = null;
-            if (!this.headers.has('content-type')) this.headers.set('content-type', ser.contentType);
-          } else if (init.body && typeof init.body === 'object' && (typeof init.body.getReader === 'function' || typeof init.body[Symbol.asyncIterator] === 'function')) {
-            this._bodyStream = init.body;
-            this._bodyBytes = null;
-          } else {
-            this._bodyStream = null;
-            this._bodyBytes = init.body === null ? null : toUint8(init.body);
-          }
+          assignBody(init.body);
         } else {
           this._bodyBytes = input._bodyBytes;
           this._bodyStream = input._bodyStream || null;
+          this._bodyFormData = input._bodyFormData ? { entries: input._bodyFormData.entries.slice(), boundary: input._bodyFormData.boundary } : null;
+          this._bodyBlob = input._bodyBlob || null;
         }
         this.signal = (init && init.signal) || input.signal || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       } else {
         this.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
         this.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
         this.headers = new HeadersCtor(init && init.headers);
-        this._bodyStream = null;
         if (init && init.body !== undefined && init.body !== null) {
-          if (isFormDataObj(init.body)) {
-            const ser = serializeFormData(init.body);
-            this._bodyBytes = ser.bytes;
-            if (!this.headers.has('content-type')) this.headers.set('content-type', ser.contentType);
-          } else if (typeof init.body === 'object' && (typeof init.body.getReader === 'function' || typeof init.body[Symbol.asyncIterator] === 'function')) {
-            this._bodyStream = init.body;
-            this._bodyBytes = null;
-          } else {
-            this._bodyBytes = toUint8(init.body);
-          }
-        } else {
-          this._bodyBytes = null;
+          assignBody(init.body);
         }
         this.signal = (init && init.signal) || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       }
@@ -1117,6 +1142,16 @@
     }
     get body() {
       if (this._bodyStream) return this._bodyStream;
+      if (this._bodyFormData) {
+        const fdInfo = this._bodyFormData;
+        this._bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
+        return this._bodyStream;
+      }
+      if (this._bodyBlob) {
+        const blob = this._bodyBlob;
+        this._bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
+        return this._bodyStream;
+      }
       if (this._bodyBytes) {
         this._bodyStream = makeByteStream(this._bodyBytes);
         return this._bodyStream;
@@ -1127,6 +1162,12 @@
       if (this.bodyUsed) throw new TypeError('Body already used');
       this.bodyUsed = true;
       if (this._bodyStream) return drainStreamToBytes(this._bodyStream);
+      if (this._bodyFormData) {
+        return (await serializeFormDataEntriesAsync(this._bodyFormData.entries, this._bodyFormData.boundary)).bytes;
+      }
+      if (this._bodyBlob) {
+        return new Uint8Array(await this._bodyBlob.arrayBuffer());
+      }
       return (this._bodyBytes || new Uint8Array(0)).slice();
     }
     async arrayBuffer() {
@@ -1150,15 +1191,23 @@
           signal: this.signal,
         });
       }
-      return new HomeRequest(this.url, {
+      const r = new HomeRequest(this.url, {
         method: this.method,
         headers: this.headers,
         body: this._bodyBytes ? this._bodyBytes.slice() : null,
         signal: this.signal,
       });
+      if (this._bodyFormData) {
+        r._bodyFormData = { entries: this._bodyFormData.entries.slice(), boundary: this._bodyFormData.boundary };
+      }
+      if (this._bodyBlob) {
+        r._bodyBlob = this._bodyBlob;
+      }
+      return r;
     }
   }
-  if (fullAppMode || typeof globalThis.Request !== 'function') globalThis.Request = HomeRequest;
+  // Always install HomeRequest so FormData, native Blob/File, and ReadableStream bodies work seamlessly
+  globalThis.Request = HomeRequest;
 
   class HomeResponse {
     constructor(body, init) {
@@ -1174,12 +1223,18 @@
       this._bodyFileTemp = null;
       this._bodyStream = null;
       this._bodyBytes = null;
+      this._bodyFormData = null;
+      this._bodyBlob = null;
 
       if (body === null || body === undefined) {
         this._bodyBytes = new Uint8Array(0);
       } else if (typeof body === 'object' && typeof body.__homeFilePath === 'string') {
         this.__homeFilePath = body.__homeFilePath;
         if (!this.headers.has('content-type') && body.type) this.headers.set('content-type', body.type);
+      } else if (isFormDataObj(body)) {
+        const boundary = makeFormDataBoundary();
+        this._bodyFormData = { entries: snapshotFormDataEntries(body), boundary };
+        if (!this.headers.has('content-type')) this.headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
       } else if (typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
         this._bodyStream = body;
       } else if (typeof body === 'string') {
@@ -1191,8 +1246,12 @@
         this._bodyBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
       } else if (body instanceof ArrayBuffer) {
         this._bodyBytes = new Uint8Array(body);
-      } else if (typeof globalThis.Blob === 'function' && body instanceof globalThis.Blob) {
-        this._bodyBytes = body._bytes || new Uint8Array(0);
+      } else if (isBlobLike(body)) {
+        if (body._bytes instanceof Uint8Array) {
+          this._bodyBytes = body._bytes;
+        } else {
+          this._bodyBlob = body;
+        }
         if (!this.headers.has('content-type') && body.type) this.headers.set('content-type', body.type);
       } else if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
         this._bodyBytes = encodeUtf8(body.toString());
@@ -1204,6 +1263,16 @@
     get ok() { return this.status >= 200 && this.status < 300; }
     get body() {
       if (this._bodyStream) return this._bodyStream;
+      if (this._bodyFormData) {
+        const fdInfo = this._bodyFormData;
+        this._bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
+        return this._bodyStream;
+      }
+      if (this._bodyBlob) {
+        const blob = this._bodyBlob;
+        this._bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
+        return this._bodyStream;
+      }
       if (this._bodyFileTemp) {
         this._bodyStream = makeFileBackingStream(this._bodyFileTemp, true);
         return this._bodyStream;
@@ -1218,6 +1287,12 @@
       if (this.bodyUsed) throw new TypeError('Body already used');
       this.bodyUsed = true;
       if (this._bodyStream) return drainStreamToBytes(this._bodyStream);
+      if (this._bodyFormData) {
+        return (await serializeFormDataEntriesAsync(this._bodyFormData.entries, this._bodyFormData.boundary)).bytes;
+      }
+      if (this._bodyBlob) {
+        return new Uint8Array(await this._bodyBlob.arrayBuffer());
+      }
       if (this._bodyFileTemp) {
         const fp = this._bodyFileTemp;
         this._bodyFileTemp = null;
@@ -1241,6 +1316,7 @@
       const b = await this._consumeBytes();
       return new globalThis.Blob([b], { type: this.headers.get('content-type') || '' });
     }
+    async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
     clone() {
       if (this.bodyUsed) throw new TypeError('Response body has already been used');
       let clonedBody = this._bodyBytes ? this._bodyBytes.slice() : null;
@@ -1257,6 +1333,14 @@
         redirected: this.redirected,
       });
       r.__homeFilePath = this.__homeFilePath;
+      if (this._bodyFormData) {
+        r._bodyBytes = null;
+        r._bodyFormData = { entries: this._bodyFormData.entries.slice(), boundary: this._bodyFormData.boundary };
+      }
+      if (this._bodyBlob) {
+        r._bodyBytes = null;
+        r._bodyBlob = this._bodyBlob;
+      }
       return r;
     }
     static json(data, init) {
@@ -1577,11 +1661,24 @@
       let proxyUrl = null;
       let maxDecompressedBytes = 0;
 
+      let pendingFormData = null;
+      let pendingBodyAsync = null;
       if (input && typeof input === 'object' && typeof input.url === 'string') {
         url = input.url;
         if (input.method) method = String(input.method).toUpperCase();
         if (input.headers) reqHeaders = new HeadersCtor(input.headers);
-        if (input._bodyBytes) reqBody = input._bodyBytes;
+        if (input._bodyFormData) {
+          const fdInfo = input._bodyFormData;
+          pendingBodyAsync = async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes;
+        } else if (input._bodyBlob) {
+          const blob = input._bodyBlob;
+          pendingBodyAsync = async () => new Uint8Array(await blob.arrayBuffer());
+        } else if (input._bodyStream) {
+          const stream = input._bodyStream;
+          pendingBodyAsync = async () => drainStreamToBytes(stream);
+        } else if (input._bodyBytes) {
+          reqBody = input._bodyBytes;
+        }
         if (input.signal) signal = input.signal;
         if (input.redirect) redirect = String(input.redirect).toLowerCase();
       } else if (typeof URL !== 'undefined' && input instanceof URL) {
@@ -1590,15 +1687,31 @@
         url = String(input);
       }
 
-      let pendingFormData = null;
       if (init && typeof init === 'object') {
         if (init.method) method = String(init.method).toUpperCase();
         if (init.headers) reqHeaders = new HeadersCtor(init.headers);
         if (init.body !== undefined && init.body !== null) {
           if (isFormDataObj(init.body)) {
             pendingFormData = init.body;
+            pendingBodyAsync = null;
+          } else if (isBlobLike(init.body)) {
+            if (!reqHeaders.has('content-type') && init.body.type) reqHeaders.set('content-type', init.body.type);
+            if (init.body._bytes instanceof Uint8Array) {
+              reqBody = init.body._bytes;
+              pendingBodyAsync = null;
+            } else {
+              const blob = init.body;
+              pendingBodyAsync = async () => new Uint8Array(await blob.arrayBuffer());
+            }
+            pendingFormData = null;
+          } else if (typeof init.body === 'object' && (typeof init.body.getReader === 'function' || typeof init.body[Symbol.asyncIterator] === 'function')) {
+            const stream = init.body;
+            pendingBodyAsync = async () => drainStreamToBytes(stream);
+            pendingFormData = null;
           } else {
             reqBody = toUint8(init.body);
+            pendingFormData = null;
+            pendingBodyAsync = null;
           }
         }
         if (init.signal) signal = init.signal;
@@ -1743,6 +1856,13 @@
         serializeFormDataAsync(pendingFormData).then((ser) => {
           reqBody = ser.bytes;
           if (!reqHeaders.has('content-type')) reqHeaders.set('content-type', ser.contentType);
+          startNativeFetch();
+        }).catch(reject);
+        return;
+      }
+      if (pendingBodyAsync) {
+        pendingBodyAsync().then((bytes) => {
+          reqBody = bytes;
           startNativeFetch();
         }).catch(reject);
         return;
