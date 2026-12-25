@@ -26,6 +26,21 @@ pub const PatternChecker = struct {
         self.errors.deinit(self.allocator);
     }
 
+    fn isIntType(t: Type) bool {
+        return switch (t) {
+            .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128 => true,
+            else => false,
+        };
+    }
+
+    fn unwrapAs(pattern: *const ast.Pattern) *const ast.Pattern {
+        var cur = pattern;
+        while (cur.* == .As) {
+            cur = cur.As.pattern;
+        }
+        return cur;
+    }
+
     /// Check if a match expression is exhaustive.
     ///
     /// Dispatches on the scrutinee type so each algebraic family gets its own
@@ -39,9 +54,10 @@ pub const PatternChecker = struct {
         patterns: []const *ast.Pattern,
         loc: ast.SourceLocation,
     ) !bool {
-        // Bare wildcard or identifier is always exhaustive regardless of type.
+        // Bare wildcard or identifier (including wrapped in `x @ _`) is always exhaustive.
         for (patterns) |p| {
-            if (p.* == .Wildcard or p.* == .Identifier) return true;
+            const inner = unwrapAs(p);
+            if (inner.* == .Wildcard or inner.* == .Identifier) return true;
         }
 
         return switch (match_type) {
@@ -50,7 +66,7 @@ pub const PatternChecker = struct {
             .Bool => try self.checkBoolExhaustiveness(patterns, loc),
             // For Int/Float/String the only way to be total is via a wildcard
             // (handled above). Anything else is non-exhaustive.
-            .Int, .I32, .I64, .Float, .F32, .F64, .String => blk: {
+            .Int, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128, .Float, .F32, .F64, .String => blk: {
                 try self.addError(
                     "non-exhaustive patterns: add a wildcard `_` arm to match the remaining cases",
                     loc,
@@ -81,7 +97,7 @@ pub const PatternChecker = struct {
         loc: ast.SourceLocation,
     ) !bool {
         return switch (pattern.*) {
-            .IntLiteral => expected_type == .Int or expected_type == .I32 or expected_type == .I64,
+            .IntLiteral => isIntType(expected_type),
             .FloatLiteral => expected_type == .Float or expected_type == .F32 or expected_type == .F64,
             .StringLiteral => expected_type == .String,
             .BoolLiteral => expected_type == .Bool,
@@ -155,17 +171,18 @@ pub const PatternChecker = struct {
 
             .EnumVariant => |variant_pat| blk: {
                 if (expected_type == .Result) {
-                    if (!std.mem.eql(u8, variant_pat.variant, "Ok") and
-                        !std.mem.eql(u8, variant_pat.variant, "Err"))
-                    {
+                    const is_ok = std.mem.eql(u8, variant_pat.variant, "Ok");
+                    const is_err = std.mem.eql(u8, variant_pat.variant, "Err");
+                    if (!is_ok and !is_err) {
                         try self.addError("Result patterns must use Ok or Err", loc);
                         break :blk false;
                     }
-                    if (variant_pat.payload == null) {
+                    const payload = variant_pat.payload orelse {
                         try self.addError("Result variant pattern requires a payload", loc);
                         break :blk false;
-                    }
-                    break :blk true;
+                    };
+                    const payload_type = if (is_ok) expected_type.Result.ok_type.* else expected_type.Result.err_type.*;
+                    break :blk try self.checkPattern(payload, payload_type, loc);
                 }
                 if (expected_type != .Enum) {
                     try self.addError("Pattern is an enum variant but type is not an enum", loc);
@@ -229,7 +246,8 @@ pub const PatternChecker = struct {
 
         var has_wildcard = false;
 
-        for (patterns) |pattern| {
+        for (patterns) |raw_pattern| {
+            const pattern = unwrapAs(raw_pattern);
             switch (pattern.*) {
                 .Wildcard, .Identifier => {
                     has_wildcard = true;
@@ -239,7 +257,8 @@ pub const PatternChecker = struct {
                     try covered_variants.put(variant_pat.variant, {});
                 },
                 .Or => |or_patterns| {
-                    for (or_patterns) |or_pat| {
+                    for (or_patterns) |raw_or_pat| {
+                        const or_pat = unwrapAs(raw_or_pat);
                         if (or_pat.* == .EnumVariant) {
                             try covered_variants.put(or_pat.EnumVariant.variant, {});
                         } else if (or_pat.* == .Wildcard or or_pat.* == .Identifier) {
@@ -282,7 +301,8 @@ pub const PatternChecker = struct {
         var has_false = false;
         var has_wildcard = false;
 
-        for (patterns) |pattern| {
+        for (patterns) |raw_pattern| {
+            const pattern = unwrapAs(raw_pattern);
             switch (pattern.*) {
                 .Wildcard, .Identifier => {
                     has_wildcard = true;
@@ -296,7 +316,8 @@ pub const PatternChecker = struct {
                     }
                 },
                 .Or => |or_patterns| {
-                    for (or_patterns) |or_pat| {
+                    for (or_patterns) |raw_or_pat| {
+                        const or_pat = unwrapAs(raw_or_pat);
                         if (or_pat.* == .BoolLiteral) {
                             if (or_pat.BoolLiteral) {
                                 has_true = true;
@@ -329,14 +350,16 @@ pub const PatternChecker = struct {
     ) !bool {
         var has_ok = false;
         var has_err = false;
-        for (patterns) |pattern| {
+        for (patterns) |raw_pattern| {
+            const pattern = unwrapAs(raw_pattern);
             switch (pattern.*) {
                 .Wildcard, .Identifier => return true,
                 .EnumVariant => |variant| {
                     if (std.mem.eql(u8, variant.variant, "Ok")) has_ok = true;
                     if (std.mem.eql(u8, variant.variant, "Err")) has_err = true;
                 },
-                .Or => |alternatives| for (alternatives) |alternative| {
+                .Or => |alternatives| for (alternatives) |raw_alt| {
+                    const alternative = unwrapAs(raw_alt);
                     if (alternative.* == .Wildcard or alternative.* == .Identifier) return true;
                     if (alternative.* != .EnumVariant) continue;
                     if (std.mem.eql(u8, alternative.EnumVariant.variant, "Ok")) has_ok = true;
@@ -499,7 +522,10 @@ pub const PatternMatcher = struct {
     }
 
     /// Check if patterns overlap (could match the same value)
-    pub fn patternsOverlap(p1: *const ast.Pattern, p2: *const ast.Pattern) bool {
+    pub fn patternsOverlap(raw_p1: *const ast.Pattern, raw_p2: *const ast.Pattern) bool {
+        const p1 = PatternChecker.unwrapAs(raw_p1);
+        const p2 = PatternChecker.unwrapAs(raw_p2);
+
         // Wildcard overlaps with everything
         if (p1.* == .Wildcard or p2.* == .Wildcard) return true;
         if (p1.* == .Identifier or p2.* == .Identifier) return true;
@@ -619,4 +645,47 @@ test "isIrrefutable: only wildcard / identifier / nested-irrefutable" {
     try std.testing.expect(PatternMatcher.isIrrefutable(&w));
     try std.testing.expect(PatternMatcher.isIrrefutable(&i));
     try std.testing.expect(!PatternMatcher.isIrrefutable(&n));
+}
+
+test "checkPattern accepts fixed-width unsigned and small signed integer literals" {
+    var checker = PatternChecker.init(std.testing.allocator);
+    defer checker.deinit();
+
+    var p: ast.Pattern = .{ .IntLiteral = 42 };
+    try std.testing.expect(try checker.checkPattern(&p, .U8, dummy_loc));
+    try std.testing.expect(try checker.checkPattern(&p, .U32, dummy_loc));
+    try std.testing.expect(try checker.checkPattern(&p, .U64, dummy_loc));
+    try std.testing.expect(try checker.checkPattern(&p, .I8, dummy_loc));
+    try std.testing.expect(try checker.checkPattern(&p, .I16, dummy_loc));
+    try std.testing.expect(!try checker.checkPattern(&p, .Bool, dummy_loc));
+}
+
+test "exhaustiveness unwraps As patterns for Bool" {
+    var checker = PatternChecker.init(std.testing.allocator);
+    defer checker.deinit();
+
+    var p_true = makeBoolPattern(true);
+    var p_false = makeBoolPattern(false);
+    var as_true: ast.Pattern = .{ .As = .{ .name = "t", .pattern = &p_true } };
+    var as_false: ast.Pattern = .{ .As = .{ .name = "f", .pattern = &p_false } };
+    const patterns = [_]*ast.Pattern{ &as_true, &as_false };
+
+    try std.testing.expect(try checker.checkExhaustiveness(.Bool, &patterns, dummy_loc));
+}
+
+test "checkPattern validates Result payload pattern type" {
+    var checker = PatternChecker.init(std.testing.allocator);
+    defer checker.deinit();
+
+    const ok_t: Type = .I32;
+    const err_t: Type = .String;
+    const res_t: Type = .{ .Result = .{ .ok_type = &ok_t, .err_type = &err_t } };
+
+    var bad_payload: ast.Pattern = .{ .StringLiteral = "oops" };
+    var ok_pat: ast.Pattern = .{ .EnumVariant = .{ .variant = "Ok", .payload = &bad_payload } };
+    try std.testing.expect(!try checker.checkPattern(&ok_pat, res_t, dummy_loc));
+
+    var good_payload: ast.Pattern = .{ .IntLiteral = 7 };
+    var ok_good: ast.Pattern = .{ .EnumVariant = .{ .variant = "Ok", .payload = &good_payload } };
+    try std.testing.expect(try checker.checkPattern(&ok_good, res_t, dummy_loc));
 }

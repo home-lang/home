@@ -130,20 +130,20 @@ pub const ErrorHandler = struct {
         result_types: []const Type,
         loc: ast.SourceLocation,
     ) !?Type {
-        if (result_types.len == 0) return null;
+        // Find the first Result type rather than assuming result_types[0] is one.
+        var common_error: ?Type = null;
 
-        // Start with the first error type
-        const common_error = result_types[0].Result.err_type.*;
-
-        // Try to find a common error type
-        for (result_types[1..]) |result_type| {
+        for (result_types) |result_type| {
             if (result_type != .Result) continue;
 
             const err_type = result_type.Result.err_type.*;
-
-            if (!self.errorTypesCompatible(err_type, common_error)) {
-                try self.addError("Incompatible error types in Result expressions", loc);
-                return null;
+            if (common_error) |expected| {
+                if (!self.errorTypesCompatible(err_type, expected)) {
+                    try self.addError("Incompatible error types in Result expressions", loc);
+                    return null;
+                }
+            } else {
+                common_error = err_type;
             }
         }
 
@@ -157,9 +157,11 @@ pub const ErrorHandler = struct {
         err_type: Type,
     ) !*Type {
         const ok_ptr = try self.allocator.create(Type);
+        errdefer self.allocator.destroy(ok_ptr);
         ok_ptr.* = ok_type;
 
         const err_ptr = try self.allocator.create(Type);
+        errdefer self.allocator.destroy(err_ptr);
         err_ptr.* = err_type;
 
         const result_ptr = try self.allocator.create(Type);
@@ -286,3 +288,30 @@ pub const ResultUtils = struct {
         return false;
     }
 };
+
+test "inferErrorType skips non-Result leading types without panicking" {
+    var handler = ErrorHandler.init(std.testing.allocator);
+    defer handler.deinit();
+
+    const ok_t: Type = .I32;
+    const err_t: Type = .String;
+    const res_t: Type = .{ .Result = .{ .ok_type = &ok_t, .err_type = &err_t } };
+    const types = [_]Type{ .Int, res_t };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+
+    const inferred = try handler.inferErrorType(&types, loc);
+    try std.testing.expect(inferred != null);
+    try std.testing.expect(inferred.? == .String);
+    try std.testing.expect(!handler.hasErrors());
+}
+
+test "inferErrorType returns null when no Result types are present" {
+    var handler = ErrorHandler.init(std.testing.allocator);
+    defer handler.deinit();
+
+    const types = [_]Type{ .Int, .Bool };
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    const inferred = try handler.inferErrorType(&types, loc);
+    try std.testing.expect(inferred == null);
+    try std.testing.expect(!handler.hasErrors());
+}
