@@ -1040,6 +1040,113 @@ fn runSourceImpl(
     return natural_exit.exit_code;
 }
 
+fn appendResolvedPreloadsJson(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    cwd: []const u8,
+    preloads: []const []const u8,
+) !void {
+    try buf.append(allocator, '[');
+    for (preloads, 0..) |pre, idx| {
+        if (idx > 0) try buf.append(allocator, ',');
+        var owned_pre: ?[]u8 = null;
+        defer if (owned_pre) |p| allocator.free(p);
+        const resolved_pre: []const u8 = if (std.mem.startsWith(u8, pre, ".") or std.mem.startsWith(u8, pre, "/")) blk: {
+            const rp = try std.fs.path.resolve(allocator, &.{ cwd, pre });
+            owned_pre = rp;
+            break :blk rp;
+        } else blk: {
+            const candidate = try std.fs.path.resolve(allocator, &.{ cwd, pre });
+            if (std.Io.Dir.cwd().access(g_io, candidate, .{})) |_| {
+                owned_pre = candidate;
+                break :blk candidate;
+            } else |_| {
+                allocator.free(candidate);
+                break :blk pre;
+            }
+        };
+        try buf.append(allocator, '"');
+        for (resolved_pre) |ch| {
+            if (ch == '"' or ch == '\\') try buf.append(allocator, '\\');
+            try buf.append(allocator, ch);
+        }
+        try buf.append(allocator, '"');
+    }
+    try buf.append(allocator, ']');
+}
+
+fn buildPreloadedEntryDriver(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    preloads: []const []const u8,
+    start_entry_expr: []const u8,
+) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "(() => {\n  const preloads = ");
+    try appendResolvedPreloadsJson(allocator, &buf, cwd, preloads);
+    try buf.appendSlice(allocator,
+        \\;
+        \\  let settled = false;
+        \\  let failure = undefined;
+        \\  let hasFailure = false;
+        \\  let check = null;
+        \\  const startEntry = () => {
+        \\    check = 
+    );
+    try buf.appendSlice(allocator, start_entry_expr);
+    try buf.appendSlice(allocator,
+        \\;
+        \\    return Promise.resolve(check && check.promise).then(() => {
+        \\      if (typeof check === 'function') check();
+        \\    });
+        \\  };
+        \\  let ready;
+        \\  try {
+        \\    let chain = null;
+        \\    for (let i = 0; i < preloads.length; i++) {
+        \\      const spec = preloads[i];
+        \\      if (chain) {
+        \\        chain = chain.then(() => {
+        \\          const pc = Home.startModule(spec);
+        \\          return Promise.resolve(pc && pc.promise).then(() => {
+        \\            if (typeof pc === 'function') pc();
+        \\          });
+        \\        });
+        \\      } else {
+        \\        const pc = Home.startModule(spec);
+        \\        if (pc && pc.promise) {
+        \\          chain = Promise.resolve(pc.promise).then(() => {
+        \\            if (typeof pc === 'function') pc();
+        \\          });
+        \\        } else if (typeof pc === 'function') {
+        \\          pc();
+        \\        }
+        \\      }
+        \\    }
+        \\    ready = chain ? chain.then(startEntry) : startEntry();
+        \\  } catch (syncErr) {
+        \\    ready = Promise.reject(syncErr);
+        \\  }
+        \\  ready.then(() => {
+        \\    settled = true;
+        \\  }, err => {
+        \\    settled = true;
+        \\    hasFailure = true;
+        \\    failure = err;
+        \\  });
+        \\  return () => {
+        \\    if (hasFailure) throw failure;
+        \\    if (!settled) {
+        \\      if (typeof check === 'function') check();
+        \\      throw new Error('Preloaded entry did not settle before exit');
+        \\    }
+        \\  };
+        \\})();
+    );
+    return try buf.toOwnedSlice(allocator);
+}
+
 pub fn runUnifiedCli(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
     if (try tryRunEmbeddedStandalone(allocator, init)) return;
@@ -1047,6 +1154,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     _ = iterator.next();
     var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
     defer conditions.deinit(allocator);
+    var top_preloads: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer top_preloads.deinit(allocator);
     var check_cli: RunCheckCliOverrides = .{};
     var top_no_config = false;
     var top_config_path: ?[]const u8 = null;
@@ -1056,6 +1165,17 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try conditions.append(allocator, iterator.next() orelse usage());
         } else if (std.mem.startsWith(u8, command, "--conditions=")) {
             try conditions.append(allocator, command["--conditions=".len..]);
+        } else if (std.mem.eql(u8, command, "--preload") or std.mem.eql(u8, command, "-r") or std.mem.eql(u8, command, "--require")) {
+            try top_preloads.append(allocator, iterator.next() orelse usage());
+        } else if (std.mem.startsWith(u8, command, "--preload=")) {
+            const v = command["--preload=".len..];
+            if (v.len > 0) try top_preloads.append(allocator, v);
+        } else if (std.mem.startsWith(u8, command, "-r=")) {
+            const v = command["-r=".len..];
+            if (v.len > 0) try top_preloads.append(allocator, v);
+        } else if (std.mem.startsWith(u8, command, "--require=")) {
+            const v = command["--require=".len..];
+            if (v.len > 0) try top_preloads.append(allocator, v);
         } else if (std.mem.eql(u8, command, "--no-config")) {
             top_no_config = true;
         } else if (std.mem.eql(u8, command, "-c") or std.mem.eql(u8, command, "--config")) {
@@ -1094,7 +1214,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         const flag = iterator.next();
         if (is_explicit_eval and flag != null and !std.mem.eql(u8, flag.?, "--print")) usage();
         const should_print = print_flag_cmd or (flag != null and std.mem.eql(u8, flag.?, "--print"));
-        const uses_module_eval = !should_print and hasEvalModuleSyntax(input);
+        const uses_module_eval = !should_print and (hasEvalModuleSyntax(input) or top_preloads.items.len > 0);
         if (uses_module_eval) {
             const cwd = try std.process.currentPathAlloc(g_io, allocator);
             defer allocator.free(cwd);
@@ -1104,10 +1224,15 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             defer allocator.free(src_json);
             const path_json = try std.json.Stringify.valueAlloc(allocator, virtual_path, .{});
             defer allocator.free(path_json);
-            const driver = try std.fmt.allocPrint(allocator, "Home.evalModule({s}, {s});\n", .{ src_json, path_json });
+            const eval_call = try std.fmt.allocPrint(allocator, "Home.evalModule({s}, {s})", .{ src_json, path_json });
+            defer allocator.free(eval_call);
+            const driver = if (top_preloads.items.len > 0)
+                try buildPreloadedEntryDriver(allocator, cwd, top_preloads.items, eval_call)
+            else
+                try std.fmt.allocPrint(allocator, "{s};\n", .{eval_call});
             defer allocator.free(driver);
             const argv = [_][]const u8{ "home", "eval" };
-            const code = try runSource(allocator, driver, "home:tool-eval", &argv, false, true, conditions.items, !is_explicit_eval);
+            const code = try runSource(allocator, driver, "home:tool-eval", &argv, false, true, conditions.items, !is_explicit_eval or top_preloads.items.len > 0);
             if (code != 0) std.process.exit(code);
             return;
         }
@@ -1119,7 +1244,18 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             std.mem.indexOf(u8, emitted, "await\n") != null);
         var wrapped_eval: ?[]u8 = null;
         defer if (wrapped_eval) |w| allocator.free(w);
-        const eval_source = if (needs_top_level_await) blk: {
+        const eval_source = if (top_preloads.items.len > 0) blk: {
+            const cwd = try std.process.currentPathAlloc(g_io, allocator);
+            defer allocator.free(cwd);
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(allocator);
+            try buf.appendSlice(allocator, "for (const __pre of ");
+            try appendResolvedPreloadsJson(allocator, &buf, cwd, top_preloads.items);
+            try buf.appendSlice(allocator, ") { const __pc = Home.startModule(__pre); if (typeof __pc === 'function') __pc(); }\n");
+            try buf.appendSlice(allocator, emitted);
+            wrapped_eval = try buf.toOwnedSlice(allocator);
+            break :blk wrapped_eval.?;
+        } else if (needs_top_level_await) blk: {
             wrapped_eval = try std.fmt.allocPrint(
                 allocator,
                 "(async () => {{\n{s}\n}})().catch((e) => {{ console.error(e); if (typeof process !== 'undefined') process.exitCode = 1; }});\n",
@@ -1129,7 +1265,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         } else emitted;
         const argv = [_][]const u8{ "home", "eval" };
         // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
-        const code = try runSource(allocator, eval_source, "home:tool-eval", &argv, should_print, false, conditions.items, !is_explicit_eval);
+        const code = try runSource(allocator, eval_source, "home:tool-eval", &argv, should_print, false, conditions.items, !is_explicit_eval or top_preloads.items.len > 0);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -1505,6 +1641,9 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             return;
         }
 
+        var run_preloads: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer run_preloads.deinit(allocator);
+        try run_preloads.appendSlice(allocator, top_preloads.items);
         var arg_idx: usize = 0;
         var path = if (arg_idx < raw_run_args.items.len) blk: {
             const p = raw_run_args.items[arg_idx];
@@ -1525,6 +1664,31 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 arg_idx += 1;
             } else if (std.mem.startsWith(u8, path, "--conditions=")) {
                 try conditions.append(allocator, path["--conditions=".len..]);
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.eql(u8, path, "--preload") or std.mem.eql(u8, path, "-r") or std.mem.eql(u8, path, "--require")) {
+                if (arg_idx >= raw_run_args.items.len) usage();
+                try run_preloads.append(allocator, raw_run_args.items[arg_idx]);
+                arg_idx += 1;
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.startsWith(u8, path, "--preload=")) {
+                const v = path["--preload=".len..];
+                if (v.len > 0) try run_preloads.append(allocator, v);
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.startsWith(u8, path, "-r=")) {
+                const v = path["-r=".len..];
+                if (v.len > 0) try run_preloads.append(allocator, v);
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.startsWith(u8, path, "--require=")) {
+                const v = path["--require=".len..];
+                if (v.len > 0) try run_preloads.append(allocator, v);
                 if (arg_idx >= raw_run_args.items.len) usage();
                 path = raw_run_args.items[arg_idx];
                 arg_idx += 1;
@@ -1550,7 +1714,13 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try argv.append(allocator, raw_run_args.items[arg_idx]);
         }
 
-        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, false);
+        const owned_driver: ?[]u8 = if (run_preloads.items.len > 0)
+            try buildPreloadedEntryDriver(allocator, cwd, run_preloads.items, "Home.startModule(process.argv[1])")
+        else
+            null;
+        defer if (owned_driver) |d| allocator.free(d);
+        const driver_src = owned_driver orelse "Home.startModule(process.argv[1]);";
+        const code = try runSource(allocator, driver_src, entry_path, argv.items, false, true, conditions.items, run_preloads.items.len > 0);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -1562,6 +1732,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         defer test_files.deinit(allocator);
         var preloads: std.ArrayListUnmanaged([]const u8) = .empty;
         defer preloads.deinit(allocator);
+        try preloads.appendSlice(allocator, top_preloads.items);
         var bail = false;
         var only_failures = false;
         var run_todo = false;
@@ -1612,13 +1783,16 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 reporter_outfile = iterator.next();
             } else if (std.mem.startsWith(u8, arg, "--reporter-outfile=")) {
                 reporter_outfile = arg["--reporter-outfile=".len..];
-            } else if (std.mem.eql(u8, arg, "--preload") or std.mem.eql(u8, arg, "-r")) {
+            } else if (std.mem.eql(u8, arg, "--preload") or std.mem.eql(u8, arg, "-r") or std.mem.eql(u8, arg, "--require")) {
                 if (iterator.next()) |v| try preloads.append(allocator, v);
             } else if (std.mem.startsWith(u8, arg, "--preload=")) {
                 const v = arg["--preload=".len..];
                 if (v.len > 0) try preloads.append(allocator, v);
             } else if (std.mem.startsWith(u8, arg, "-r=")) {
                 const v = arg["-r=".len..];
+                if (v.len > 0) try preloads.append(allocator, v);
+            } else if (std.mem.startsWith(u8, arg, "--require=")) {
+                const v = arg["--require=".len..];
                 if (v.len > 0) try preloads.append(allocator, v);
             } else if (std.mem.eql(u8, arg, "--outcome-file")) {
                 outcome_file = iterator.next();
@@ -1744,34 +1918,8 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try opts_buf.append(allocator, '"');
         }
         if (preloads.items.len > 0) {
-            try opts_buf.appendSlice(allocator, ",preloads:[");
-            for (preloads.items, 0..) |pre, idx| {
-                if (idx > 0) try opts_buf.append(allocator, ',');
-                var owned_pre: ?[]u8 = null;
-                defer if (owned_pre) |p| allocator.free(p);
-                const resolved_pre: []const u8 = if (std.mem.startsWith(u8, pre, ".") or std.mem.startsWith(u8, pre, "/")) blk: {
-                    const rp = try std.fs.path.resolve(allocator, &.{ cwd, pre });
-                    owned_pre = rp;
-                    break :blk rp;
-                } else blk: {
-                    // Check if a relative file exists in cwd; otherwise pass specifier through for node_modules resolution.
-                    const candidate = try std.fs.path.resolve(allocator, &.{ cwd, pre });
-                    if (std.Io.Dir.cwd().access(g_io, candidate, .{})) |_| {
-                        owned_pre = candidate;
-                        break :blk candidate;
-                    } else |_| {
-                        allocator.free(candidate);
-                        break :blk pre;
-                    }
-                };
-                try opts_buf.append(allocator, '"');
-                for (resolved_pre) |ch| {
-                    if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
-                    try opts_buf.append(allocator, ch);
-                }
-                try opts_buf.append(allocator, '"');
-            }
-            try opts_buf.append(allocator, ']');
+            try opts_buf.appendSlice(allocator, ",preloads:");
+            try appendResolvedPreloadsJson(allocator, &opts_buf, cwd, preloads.items);
         }
         try opts_buf.appendSlice(allocator, "};\n");
 
@@ -1904,7 +2052,13 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         try argv.append(allocator, "home");
         try argv.append(allocator, entry_path);
         while (iterator.next()) |arg| try argv.append(allocator, arg);
-        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, true);
+        const owned_driver: ?[]u8 = if (top_preloads.items.len > 0)
+            try buildPreloadedEntryDriver(allocator, cwd, top_preloads.items, "Home.startModule(process.argv[1])")
+        else
+            null;
+        defer if (owned_driver) |d| allocator.free(d);
+        const driver_src = owned_driver orelse "Home.startModule(process.argv[1]);";
+        const code = try runSource(allocator, driver_src, entry_path, argv.items, false, true, conditions.items, true);
         if (code != 0) std.process.exit(code);
         return;
     }

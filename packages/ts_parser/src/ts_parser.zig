@@ -16303,8 +16303,7 @@ pub const Parser = struct {
                 break;
             }
             const next_tok = if (self.peek().kind == .identifier or
-                self.peek().kind.isContextualKeyword() or
-                self.peek().kind.isPrimitiveTypeKeyword())
+                self.peek().kind.isKeyword())
                 self.advance()
             else
                 try self.expect(.identifier, "qualified-name member");
@@ -38747,6 +38746,20 @@ test "parser: incomplete member access before newline statement keyword preserve
     {
         // Same-line keyword property access must remain valid.
         var s = try newTestSetup("const y = obj.export;");
+        defer destroyTestSetup(s);
+        _ = try s.parser.parseSourceFile();
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
+}
+
+test "parser: qualified type name accepts reserved and strict-mode keywords" {
+    const cases = [_][]const u8{
+        "enum TreeNodeType { static = 0, param = 1 } type S = TreeNodeType.static;",
+        "interface I { type: TreeNodeType.static; other: Foo.default.return; }",
+        "class C implements Ns.public.private<TreeNodeType.static> {}",
+    };
+    for (cases) |src| {
+        var s = try newTestSetup(src);
         defer destroyTestSetup(s);
         _ = try s.parser.parseSourceFile();
         try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
