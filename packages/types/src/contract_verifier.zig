@@ -2015,6 +2015,18 @@ const Verifier = struct {
                 var it = modified.iterator();
                 while (it.next()) |e| state.havoc(e.key_ptr.*);
 
+                // If the loop condition or body contains a call, any non-shadowed
+                // mutable global may change between iterations — havoc them up front.
+                if (exprHasCall(w.condition) or blockHasCall(w.body)) {
+                    var mg_it = self.mutable_globals.iterator();
+                    while (mg_it.next()) |e| {
+                        const gname = e.key_ptr.*;
+                        if (!self.local_names.contains(gname) and !self.global_array_lens.contains(gname)) {
+                            state.havoc(gname);
+                        }
+                    }
+                }
+
                 // Sound inductive invariant synthesis: if a modified variable `v`
                 // starts in `pre_iv` and every assignment to `v` in the loop body
                 // evaluates (even under the havoc'd state) to a bounded interval,
@@ -2065,6 +2077,16 @@ const Verifier = struct {
                 var it = modified.iterator();
                 while (it.next()) |e| state.havoc(e.key_ptr.*);
 
+                if (blockHasCall(f.body)) {
+                    var mg_it = self.mutable_globals.iterator();
+                    while (mg_it.next()) |e| {
+                        const gname = e.key_ptr.*;
+                        if (!self.local_names.contains(gname) and !self.global_array_lens.contains(gname)) {
+                            state.havoc(gname);
+                        }
+                    }
+                }
+
                 var body_state = try state.clone();
                 defer body_state.deinit();
                 // If iterating over `lo..hi` or `lo..=hi`, seed loop variable bounds!
@@ -2093,6 +2115,136 @@ const Verifier = struct {
                     }
                 }
                 _ = try self.verifyBlock(f.body, &body_state);
+                return false;
+            },
+            .DoWhileStmt => |dw| {
+                var modified = std.StringHashMap(void).init(self.allocator);
+                defer modified.deinit();
+                try collectAssignedVarsInBlock(dw.body, &modified);
+                try collectAssignedVarsInExpr(dw.condition, &modified);
+
+                var it = modified.iterator();
+                while (it.next()) |e| state.havoc(e.key_ptr.*);
+
+                if (blockHasCall(dw.body) or exprHasCall(dw.condition)) {
+                    var mg_it = self.mutable_globals.iterator();
+                    while (mg_it.next()) |e| {
+                        const gname = e.key_ptr.*;
+                        if (!self.local_names.contains(gname) and !self.global_array_lens.contains(gname)) {
+                            state.havoc(gname);
+                        }
+                    }
+                }
+
+                var body_state = try state.clone();
+                defer body_state.deinit();
+                _ = try self.verifyBlock(dw.body, &body_state);
+                try self.verifyExpr(dw.condition, &body_state);
+
+                var it2 = modified.iterator();
+                while (it2.next()) |e| state.havoc(e.key_ptr.*);
+                return false;
+            },
+            .SwitchStmt => |sw| {
+                try self.verifyExpr(sw.value, state);
+
+                var has_default = false;
+                var all_return = true;
+                var joined: ?FactState = null;
+                defer if (joined) |*j| j.deinit();
+
+                for (sw.cases) |case_clause| {
+                    if (case_clause.is_default) has_default = true;
+                    var case_state = try state.clone();
+                    defer case_state.deinit();
+
+                    for (case_clause.patterns) |pat| {
+                        try self.verifyExpr(pat, &case_state);
+                    }
+                    // When a single non-default pattern matches, assume `sw.value == pat`.
+                    if (!case_clause.is_default and case_clause.patterns.len == 1) {
+                        try case_state.assumeComparison(.Equal, sw.value, case_clause.patterns[0]);
+                    }
+
+                    var case_returns = false;
+                    for (case_clause.body) |body_stmt| {
+                        if (case_state.unreachable_path) {
+                            case_returns = true;
+                            break;
+                        }
+                        if (try self.verifyStmt(body_stmt, &case_state)) {
+                            case_returns = true;
+                            break;
+                        }
+                    }
+
+                    if (!case_returns) {
+                        all_return = false;
+                        if (joined) |*j| {
+                            try j.joinWith(&case_state);
+                        } else {
+                            joined = try case_state.clone();
+                        }
+                    }
+                }
+
+                if (!has_default) {
+                    all_return = false;
+                    if (joined) |*j| {
+                        try j.joinWith(state);
+                    } else {
+                        joined = try state.clone();
+                    }
+                }
+
+                if (all_return and has_default) {
+                    state.unreachable_path = true;
+                    return true;
+                }
+                if (joined) |*j| {
+                    state.deinit();
+                    state.* = try j.clone();
+                }
+                return false;
+            },
+            .IfLetStmt => |il| {
+                try self.verifyExpr(il.value, state);
+
+                var then_state = try state.clone();
+                defer then_state.deinit();
+                if (il.binding) |bname| {
+                    then_state.havoc(bname);
+                }
+                const then_returns = try self.verifyBlock(il.then_block, &then_state);
+
+                var else_state = try state.clone();
+                defer else_state.deinit();
+                const else_returns = if (il.else_block) |eb|
+                    try self.verifyBlock(eb, &else_state)
+                else
+                    false;
+
+                if (then_returns and else_returns) {
+                    state.unreachable_path = true;
+                    return true;
+                }
+                if (then_returns and !else_returns) {
+                    state.deinit();
+                    state.* = try else_state.clone();
+                    return false;
+                }
+                if (!then_returns and else_returns) {
+                    state.deinit();
+                    state.* = try then_state.clone();
+                    return false;
+                }
+                try then_state.joinWith(&else_state);
+                state.deinit();
+                state.* = try then_state.clone();
+                return false;
+            },
+            .DeferStmt => |d| {
+                try self.verifyExpr(d.body, state);
                 return false;
             },
             else => return false,
@@ -2335,6 +2487,10 @@ const Verifier = struct {
                 defer else_s.deinit();
                 try else_s.assumeCondition(ie.condition, true);
                 try self.verifyExpr(ie.else_branch, &else_s);
+
+                try then_s.joinWith(&else_s);
+                state.deinit();
+                state.* = try then_s.clone();
             },
             .BlockExpr => |be| {
                 var sub = try state.clone();
@@ -2354,6 +2510,10 @@ const Verifier = struct {
                 defer else_s.deinit();
                 try else_s.assumeCondition(t.condition, true);
                 try self.verifyExpr(t.false_val, &else_s);
+
+                try then_s.joinWith(&else_s);
+                state.deinit();
+                state.* = try then_s.clone();
             },
             .MemberExpr => |m| try self.verifyExpr(m.object, state),
             .ArrayLiteral => |al| {
@@ -2840,27 +3000,107 @@ fn parseFixedArrayLen(type_name: []const u8, const_ints: *const std.StringHashMa
     return null;
 }
 
-fn varAddressTakenInBlock(block: *const ast.BlockStmt, name: []const u8) bool {
+fn blockHasCall(block: *const ast.BlockStmt) bool {
     for (block.statements) |stmt| {
-        switch (stmt) {
-            .BlockStmt => |b| if (varAddressTakenInBlock(b, name)) return true,
-            .IfStmt => |is| {
-                if (varAddressTakenInExpr(is.condition, name)) return true;
-                if (varAddressTakenInBlock(is.then_block, name)) return true;
-                if (is.else_block) |eb| if (varAddressTakenInBlock(eb, name)) return true;
-            },
-            .WhileStmt => |w| {
-                if (varAddressTakenInExpr(w.condition, name)) return true;
-                if (varAddressTakenInBlock(w.body, name)) return true;
-            },
-            .ForStmt => |f| if (varAddressTakenInBlock(f.body, name)) return true,
-            .ExprStmt => |e| if (varAddressTakenInExpr(e, name)) return true,
-            .LetDecl => |ld| if (ld.value) |v| if (varAddressTakenInExpr(v, name)) return true,
-            .ReturnStmt => |r| if (r.value) |v| if (varAddressTakenInExpr(v, name)) return true,
-            else => {},
-        }
+        if (stmtHasCall(stmt)) return true;
     }
     return false;
+}
+
+fn stmtHasCall(stmt: ast.Stmt) bool {
+    return switch (stmt) {
+        .BlockStmt => |b| blockHasCall(b),
+        .IfStmt => |is| exprHasCall(is.condition) or blockHasCall(is.then_block) or
+            (if (is.else_block) |eb| blockHasCall(eb) else false),
+        .IfLetStmt => |il| exprHasCall(il.value) or blockHasCall(il.then_block) or
+            (if (il.else_block) |eb| blockHasCall(eb) else false),
+        .WhileStmt => |w| exprHasCall(w.condition) or blockHasCall(w.body),
+        .DoWhileStmt => |dw| blockHasCall(dw.body) or exprHasCall(dw.condition),
+        .ForStmt => |f| exprHasCall(f.iterable) or blockHasCall(f.body),
+        .SwitchStmt => |sw| blk: {
+            if (exprHasCall(sw.value)) break :blk true;
+            for (sw.cases) |cc| {
+                for (cc.patterns) |p| if (exprHasCall(p)) break :blk true;
+                for (cc.body) |bs| if (stmtHasCall(bs)) break :blk true;
+            }
+            break :blk false;
+        },
+        .DeferStmt => |d| exprHasCall(d.body),
+        .ExprStmt => |e| exprHasCall(e),
+        .LetDecl => |ld| if (ld.value) |v| exprHasCall(v) else false,
+        .ReturnStmt => |r| if (r.value) |v| exprHasCall(v) else false,
+        .AssertStmt => |a| exprHasCall(a.condition),
+        else => false,
+    };
+}
+
+fn exprHasCall(expr: *const ast.Expr) bool {
+    return switch (expr.*) {
+        .CallExpr, .StaticCallExpr, .DispatchCall => true,
+        .AssignmentExpr => |a| exprHasCall(a.target) or exprHasCall(a.value),
+        .BinaryExpr => |b| exprHasCall(b.left) or exprHasCall(b.right),
+        .UnaryExpr => |u| exprHasCall(u.operand),
+        .IndexExpr => |ix| exprHasCall(ix.array) or exprHasCall(ix.index),
+        .MemberExpr => |m| exprHasCall(m.object),
+        .IfExpr => |ie| exprHasCall(ie.condition) or exprHasCall(ie.then_branch) or exprHasCall(ie.else_branch),
+        .TernaryExpr => |t| exprHasCall(t.condition) or exprHasCall(t.true_val) or exprHasCall(t.false_val),
+        .TypeCastExpr => |tc| exprHasCall(tc.value),
+        .ReflectExpr => |re| exprHasCall(re.target) or
+            (if (re.second_arg) |a2| exprHasCall(a2) else false) or
+            (if (re.third_arg) |a3| exprHasCall(a3) else false),
+        .ArrayLiteral => |al| blk: {
+            for (al.elements) |el| if (exprHasCall(el)) break :blk true;
+            break :blk false;
+        },
+        .TupleExpr => |te| blk: {
+            for (te.elements) |el| if (exprHasCall(el)) break :blk true;
+            break :blk false;
+        },
+        .StructLiteral => |sl| blk: {
+            for (sl.fields) |f| if (exprHasCall(f.value)) break :blk true;
+            break :blk false;
+        },
+        .BlockExpr => |be| blk: {
+            for (be.statements) |s| if (stmtHasCall(s)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn varAddressTakenInBlock(block: *const ast.BlockStmt, name: []const u8) bool {
+    for (block.statements) |stmt| {
+        if (varAddressTakenInStmt(stmt, name)) return true;
+    }
+    return false;
+}
+
+fn varAddressTakenInStmt(stmt: ast.Stmt, name: []const u8) bool {
+    return switch (stmt) {
+        .BlockStmt => |b| varAddressTakenInBlock(b, name),
+        .IfStmt => |is| varAddressTakenInExpr(is.condition, name) or
+            varAddressTakenInBlock(is.then_block, name) or
+            (if (is.else_block) |eb| varAddressTakenInBlock(eb, name) else false),
+        .IfLetStmt => |il| varAddressTakenInExpr(il.value, name) or
+            varAddressTakenInBlock(il.then_block, name) or
+            (if (il.else_block) |eb| varAddressTakenInBlock(eb, name) else false),
+        .WhileStmt => |w| varAddressTakenInExpr(w.condition, name) or varAddressTakenInBlock(w.body, name),
+        .DoWhileStmt => |dw| varAddressTakenInBlock(dw.body, name) or varAddressTakenInExpr(dw.condition, name),
+        .ForStmt => |f| varAddressTakenInExpr(f.iterable, name) or varAddressTakenInBlock(f.body, name),
+        .SwitchStmt => |sw| blk: {
+            if (varAddressTakenInExpr(sw.value, name)) break :blk true;
+            for (sw.cases) |cc| {
+                for (cc.patterns) |p| if (varAddressTakenInExpr(p, name)) break :blk true;
+                for (cc.body) |bs| if (varAddressTakenInStmt(bs, name)) break :blk true;
+            }
+            break :blk false;
+        },
+        .DeferStmt => |d| varAddressTakenInExpr(d.body, name),
+        .ExprStmt => |e| varAddressTakenInExpr(e, name),
+        .LetDecl => |ld| if (ld.value) |v| varAddressTakenInExpr(v, name) else false,
+        .ReturnStmt => |r| if (r.value) |v| varAddressTakenInExpr(v, name) else false,
+        else => false,
+    };
 }
 
 fn varAddressTakenInExpr(expr: *const ast.Expr, name: []const u8) bool {
@@ -2869,10 +3109,32 @@ fn varAddressTakenInExpr(expr: *const ast.Expr, name: []const u8) bool {
             varAddressTakenInExpr(u.operand, name),
         .AssignmentExpr => |a| varAddressTakenInExpr(a.target, name) or varAddressTakenInExpr(a.value, name),
         .BinaryExpr => |b| varAddressTakenInExpr(b.left, name) or varAddressTakenInExpr(b.right, name),
+        .IndexExpr => |ix| varAddressTakenInExpr(ix.array, name) or varAddressTakenInExpr(ix.index, name),
+        .MemberExpr => |m| varAddressTakenInExpr(m.object, name),
+        .IfExpr => |ie| varAddressTakenInExpr(ie.condition, name) or varAddressTakenInExpr(ie.then_branch, name) or varAddressTakenInExpr(ie.else_branch, name),
+        .TernaryExpr => |t| varAddressTakenInExpr(t.condition, name) or varAddressTakenInExpr(t.true_val, name) or varAddressTakenInExpr(t.false_val, name),
+        .TypeCastExpr => |tc| varAddressTakenInExpr(tc.value, name),
         .CallExpr => |c| blk: {
+            if (varAddressTakenInExpr(c.callee, name)) break :blk true;
             for (c.args) |arg| {
                 if (varAddressTakenInExpr(arg, name)) break :blk true;
             }
+            break :blk false;
+        },
+        .ArrayLiteral => |al| blk: {
+            for (al.elements) |el| if (varAddressTakenInExpr(el, name)) break :blk true;
+            break :blk false;
+        },
+        .TupleExpr => |te| blk: {
+            for (te.elements) |el| if (varAddressTakenInExpr(el, name)) break :blk true;
+            break :blk false;
+        },
+        .StructLiteral => |sl| blk: {
+            for (sl.fields) |f| if (varAddressTakenInExpr(f.value, name)) break :blk true;
+            break :blk false;
+        },
+        .BlockExpr => |be| blk: {
+            for (be.statements) |s| if (varAddressTakenInStmt(s, name)) break :blk true;
             break :blk false;
         },
         .ReflectExpr => |re| varAddressTakenInExpr(re.target, name) or
@@ -2911,27 +3173,55 @@ fn foldLoopAssignedIntervalsBlock(
     if (!ok.*) return;
     for (block.statements) |stmt| {
         if (!ok.*) return;
-        switch (stmt) {
-            .BlockStmt => |b| try foldLoopAssignedIntervalsBlock(b, name, havoc_state, acc, ok),
-            .IfStmt => |is| {
-                try foldLoopAssignedIntervalsExpr(is.condition, name, havoc_state, acc, ok);
-                try foldLoopAssignedIntervalsBlock(is.then_block, name, havoc_state, acc, ok);
-                if (is.else_block) |eb| try foldLoopAssignedIntervalsBlock(eb, name, havoc_state, acc, ok);
-            },
-            .WhileStmt => |w| {
-                try foldLoopAssignedIntervalsExpr(w.condition, name, havoc_state, acc, ok);
-                try foldLoopAssignedIntervalsBlock(w.body, name, havoc_state, acc, ok);
-            },
-            .ForStmt => |f| try foldLoopAssignedIntervalsBlock(f.body, name, havoc_state, acc, ok),
-            .ExprStmt => |e| try foldLoopAssignedIntervalsExpr(e, name, havoc_state, acc, ok),
-            .LetDecl => |ld| {
-                if (ld.value) |v| try foldLoopAssignedIntervalsExpr(v, name, havoc_state, acc, ok);
-            },
-            .ReturnStmt => |r| {
-                if (r.value) |v| try foldLoopAssignedIntervalsExpr(v, name, havoc_state, acc, ok);
-            },
-            else => {},
-        }
+        try foldLoopAssignedIntervalsStmt(stmt, name, havoc_state, acc, ok);
+    }
+}
+
+fn foldLoopAssignedIntervalsStmt(
+    stmt: ast.Stmt,
+    name: []const u8,
+    havoc_state: *const FactState,
+    acc: *Interval,
+    ok: *bool,
+) std.mem.Allocator.Error!void {
+    if (!ok.*) return;
+    switch (stmt) {
+        .BlockStmt => |b| try foldLoopAssignedIntervalsBlock(b, name, havoc_state, acc, ok),
+        .IfStmt => |is| {
+            try foldLoopAssignedIntervalsExpr(is.condition, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsBlock(is.then_block, name, havoc_state, acc, ok);
+            if (is.else_block) |eb| try foldLoopAssignedIntervalsBlock(eb, name, havoc_state, acc, ok);
+        },
+        .IfLetStmt => |il| {
+            try foldLoopAssignedIntervalsExpr(il.value, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsBlock(il.then_block, name, havoc_state, acc, ok);
+            if (il.else_block) |eb| try foldLoopAssignedIntervalsBlock(eb, name, havoc_state, acc, ok);
+        },
+        .WhileStmt => |w| {
+            try foldLoopAssignedIntervalsExpr(w.condition, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsBlock(w.body, name, havoc_state, acc, ok);
+        },
+        .DoWhileStmt => |dw| {
+            try foldLoopAssignedIntervalsBlock(dw.body, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsExpr(dw.condition, name, havoc_state, acc, ok);
+        },
+        .ForStmt => |f| try foldLoopAssignedIntervalsBlock(f.body, name, havoc_state, acc, ok),
+        .SwitchStmt => |sw| {
+            try foldLoopAssignedIntervalsExpr(sw.value, name, havoc_state, acc, ok);
+            for (sw.cases) |cc| {
+                for (cc.patterns) |p| try foldLoopAssignedIntervalsExpr(p, name, havoc_state, acc, ok);
+                for (cc.body) |bs| try foldLoopAssignedIntervalsStmt(bs, name, havoc_state, acc, ok);
+            }
+        },
+        .DeferStmt => |d| try foldLoopAssignedIntervalsExpr(d.body, name, havoc_state, acc, ok),
+        .ExprStmt => |e| try foldLoopAssignedIntervalsExpr(e, name, havoc_state, acc, ok),
+        .LetDecl => |ld| {
+            if (ld.value) |v| try foldLoopAssignedIntervalsExpr(v, name, havoc_state, acc, ok);
+        },
+        .ReturnStmt => |r| {
+            if (r.value) |v| try foldLoopAssignedIntervalsExpr(v, name, havoc_state, acc, ok);
+        },
+        else => {},
     }
 }
 
@@ -2953,6 +3243,7 @@ fn foldLoopAssignedIntervalsExpr(
                     return;
                 }
             }
+            try foldLoopAssignedIntervalsExpr(a.target, name, havoc_state, acc, ok);
             try foldLoopAssignedIntervalsExpr(a.value, name, havoc_state, acc, ok);
         },
         .BinaryExpr => |b| {
@@ -2960,17 +3251,50 @@ fn foldLoopAssignedIntervalsExpr(
             try foldLoopAssignedIntervalsExpr(b.right, name, havoc_state, acc, ok);
         },
         .UnaryExpr => |u| try foldLoopAssignedIntervalsExpr(u.operand, name, havoc_state, acc, ok),
+        .IndexExpr => |ix| {
+            try foldLoopAssignedIntervalsExpr(ix.array, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsExpr(ix.index, name, havoc_state, acc, ok);
+        },
+        .MemberExpr => |m| try foldLoopAssignedIntervalsExpr(m.object, name, havoc_state, acc, ok),
+        .IfExpr => |ie| {
+            try foldLoopAssignedIntervalsExpr(ie.condition, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsExpr(ie.then_branch, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsExpr(ie.else_branch, name, havoc_state, acc, ok);
+        },
+        .TernaryExpr => |t| {
+            try foldLoopAssignedIntervalsExpr(t.condition, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsExpr(t.true_val, name, havoc_state, acc, ok);
+            try foldLoopAssignedIntervalsExpr(t.false_val, name, havoc_state, acc, ok);
+        },
+        .TypeCastExpr => |tc| try foldLoopAssignedIntervalsExpr(tc.value, name, havoc_state, acc, ok),
+        .ReflectExpr => |re| {
+            try foldLoopAssignedIntervalsExpr(re.target, name, havoc_state, acc, ok);
+            if (re.second_arg) |a2| try foldLoopAssignedIntervalsExpr(a2, name, havoc_state, acc, ok);
+            if (re.third_arg) |a3| try foldLoopAssignedIntervalsExpr(a3, name, havoc_state, acc, ok);
+        },
         .CallExpr => |c| {
+            try foldLoopAssignedIntervalsExpr(c.callee, name, havoc_state, acc, ok);
             for (c.args) |arg| try foldLoopAssignedIntervalsExpr(arg, name, havoc_state, acc, ok);
         },
-        .BlockExpr => |be| {
-            for (be.statements) |s| {
-                switch (s) {
-                    .ExprStmt => |e| try foldLoopAssignedIntervalsExpr(e, name, havoc_state, acc, ok),
-                    .BlockStmt => |b| try foldLoopAssignedIntervalsBlock(b, name, havoc_state, acc, ok),
-                    else => {},
+        .ArrayLiteral => |al| {
+            for (al.elements) |el| try foldLoopAssignedIntervalsExpr(el, name, havoc_state, acc, ok);
+        },
+        .TupleExpr => |te| {
+            for (te.elements) |el| try foldLoopAssignedIntervalsExpr(el, name, havoc_state, acc, ok);
+        },
+        .StructLiteral => |sl| {
+            for (sl.fields) |f| try foldLoopAssignedIntervalsExpr(f.value, name, havoc_state, acc, ok);
+        },
+        .InlineAsm => |ia| {
+            for (ia.outputs) |out_op| {
+                if (out_op.expr.* == .Identifier and std.mem.eql(u8, out_op.expr.Identifier.name, name)) {
+                    ok.* = false;
+                    return;
                 }
             }
+        },
+        .BlockExpr => |be| {
+            for (be.statements) |s| try foldLoopAssignedIntervalsStmt(s, name, havoc_state, acc, ok);
         },
         else => {},
     }
@@ -2978,29 +3302,51 @@ fn foldLoopAssignedIntervalsExpr(
 
 fn collectAssignedVarsInBlock(block: *const ast.BlockStmt, out: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
     for (block.statements) |stmt| {
-        switch (stmt) {
-            .BlockStmt => |b| try collectAssignedVarsInBlock(b, out),
-            .IfStmt => |is| {
-                try collectAssignedVarsInExpr(is.condition, out);
-                try collectAssignedVarsInBlock(is.then_block, out);
-                if (is.else_block) |eb| try collectAssignedVarsInBlock(eb, out);
-            },
-            .WhileStmt => |w| {
-                try collectAssignedVarsInExpr(w.condition, out);
-                try collectAssignedVarsInBlock(w.body, out);
-            },
-            .ForStmt => |f| {
-                try collectAssignedVarsInBlock(f.body, out);
-            },
-            .ExprStmt => |e| try collectAssignedVarsInExpr(e, out),
-            .LetDecl => |ld| {
-                if (ld.value) |v| try collectAssignedVarsInExpr(v, out);
-            },
-            .ReturnStmt => |r| {
-                if (r.value) |v| try collectAssignedVarsInExpr(v, out);
-            },
-            else => {},
-        }
+        try collectAssignedVarsInStmt(stmt, out);
+    }
+}
+
+fn collectAssignedVarsInStmt(stmt: ast.Stmt, out: *std.StringHashMap(void)) std.mem.Allocator.Error!void {
+    switch (stmt) {
+        .BlockStmt => |b| try collectAssignedVarsInBlock(b, out),
+        .IfStmt => |is| {
+            try collectAssignedVarsInExpr(is.condition, out);
+            try collectAssignedVarsInBlock(is.then_block, out);
+            if (is.else_block) |eb| try collectAssignedVarsInBlock(eb, out);
+        },
+        .IfLetStmt => |il| {
+            try collectAssignedVarsInExpr(il.value, out);
+            try collectAssignedVarsInBlock(il.then_block, out);
+            if (il.else_block) |eb| try collectAssignedVarsInBlock(eb, out);
+        },
+        .WhileStmt => |w| {
+            try collectAssignedVarsInExpr(w.condition, out);
+            try collectAssignedVarsInBlock(w.body, out);
+        },
+        .DoWhileStmt => |dw| {
+            try collectAssignedVarsInBlock(dw.body, out);
+            try collectAssignedVarsInExpr(dw.condition, out);
+        },
+        .ForStmt => |f| {
+            try collectAssignedVarsInExpr(f.iterable, out);
+            try collectAssignedVarsInBlock(f.body, out);
+        },
+        .SwitchStmt => |sw| {
+            try collectAssignedVarsInExpr(sw.value, out);
+            for (sw.cases) |cc| {
+                for (cc.patterns) |p| try collectAssignedVarsInExpr(p, out);
+                for (cc.body) |bs| try collectAssignedVarsInStmt(bs, out);
+            }
+        },
+        .DeferStmt => |d| try collectAssignedVarsInExpr(d.body, out),
+        .ExprStmt => |e| try collectAssignedVarsInExpr(e, out),
+        .LetDecl => |ld| {
+            if (ld.value) |v| try collectAssignedVarsInExpr(v, out);
+        },
+        .ReturnStmt => |r| {
+            if (r.value) |v| try collectAssignedVarsInExpr(v, out);
+        },
+        else => {},
     }
 }
 
@@ -3009,6 +3355,8 @@ fn collectAssignedVarsInExpr(expr: *const ast.Expr, out: *std.StringHashMap(void
         .AssignmentExpr => |a| {
             if (a.target.* == .Identifier) {
                 try out.put(a.target.Identifier.name, {});
+            } else {
+                try collectAssignedVarsInExpr(a.target, out);
             }
             try collectAssignedVarsInExpr(a.value, out);
         },
@@ -3017,8 +3365,39 @@ fn collectAssignedVarsInExpr(expr: *const ast.Expr, out: *std.StringHashMap(void
             try collectAssignedVarsInExpr(b.right, out);
         },
         .UnaryExpr => |u| try collectAssignedVarsInExpr(u.operand, out),
+        .IndexExpr => |ix| {
+            try collectAssignedVarsInExpr(ix.array, out);
+            try collectAssignedVarsInExpr(ix.index, out);
+        },
+        .MemberExpr => |m| try collectAssignedVarsInExpr(m.object, out),
+        .IfExpr => |ie| {
+            try collectAssignedVarsInExpr(ie.condition, out);
+            try collectAssignedVarsInExpr(ie.then_branch, out);
+            try collectAssignedVarsInExpr(ie.else_branch, out);
+        },
+        .TernaryExpr => |t| {
+            try collectAssignedVarsInExpr(t.condition, out);
+            try collectAssignedVarsInExpr(t.true_val, out);
+            try collectAssignedVarsInExpr(t.false_val, out);
+        },
+        .TypeCastExpr => |tc| try collectAssignedVarsInExpr(tc.value, out),
+        .ReflectExpr => |re| {
+            try collectAssignedVarsInExpr(re.target, out);
+            if (re.second_arg) |a2| try collectAssignedVarsInExpr(a2, out);
+            if (re.third_arg) |a3| try collectAssignedVarsInExpr(a3, out);
+        },
         .CallExpr => |c| {
+            try collectAssignedVarsInExpr(c.callee, out);
             for (c.args) |arg| try collectAssignedVarsInExpr(arg, out);
+        },
+        .ArrayLiteral => |al| {
+            for (al.elements) |el| try collectAssignedVarsInExpr(el, out);
+        },
+        .TupleExpr => |te| {
+            for (te.elements) |el| try collectAssignedVarsInExpr(el, out);
+        },
+        .StructLiteral => |sl| {
+            for (sl.fields) |f| try collectAssignedVarsInExpr(f.value, out);
         },
         .InlineAsm => |ia| {
             for (ia.outputs) |out_op| {
@@ -3028,13 +3407,7 @@ fn collectAssignedVarsInExpr(expr: *const ast.Expr, out: *std.StringHashMap(void
             }
         },
         .BlockExpr => |be| {
-            for (be.statements) |s| {
-                switch (s) {
-                    .ExprStmt => |e| try collectAssignedVarsInExpr(e, out),
-                    .BlockStmt => |b| try collectAssignedVarsInBlock(b, out),
-                    else => {},
-                }
-            }
+            for (be.statements) |s| try collectAssignedVarsInStmt(s, out);
         },
         else => {},
     }

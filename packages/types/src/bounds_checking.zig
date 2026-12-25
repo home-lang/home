@@ -57,7 +57,7 @@ pub const BoundsInfo = struct {
     /// Check if index is definitely in bounds
     pub fn isInBounds(self: BoundsInfo, index: IndexRange) bool {
         if (self.known_length) |len| {
-            return index.min_index >= 0 and index.max_index < @as(i64, @intCast(len));
+            return index.min_index >= 0 and @as(i128, index.max_index) < @as(i128, len);
         }
         return false;
     }
@@ -65,7 +65,7 @@ pub const BoundsInfo = struct {
     /// Check if index might be out of bounds
     pub fn mightBeOutOfBounds(self: BoundsInfo, index: IndexRange) bool {
         if (self.known_length) |len| {
-            return index.max_index >= @as(i64, @intCast(len)) or index.min_index < 0;
+            return @as(i128, index.max_index) >= @as(i128, len) or index.min_index < 0;
         }
         // Unknown length - might be out of bounds
         return true;
@@ -94,7 +94,7 @@ pub const IndexRange = struct {
 
     pub fn isDefinitelyValid(self: IndexRange, bounds: BoundsInfo) bool {
         if (bounds.known_length) |len| {
-            return self.min_index >= 0 and self.max_index < @as(i64, @intCast(len));
+            return self.min_index >= 0 and @as(i128, self.max_index) < @as(i128, len);
         }
         return false;
     }
@@ -105,7 +105,7 @@ pub const IndexRange = struct {
 
         // Definitely invalid if EVERY value in [min_index, max_index] is >= known length
         if (bounds.known_length) |len| {
-            return self.min_index >= @as(i64, @intCast(len));
+            return @as(i128, self.min_index) >= @as(i128, len);
         }
 
         return false;
@@ -308,6 +308,7 @@ pub const BoundsTracker = struct {
             self.allocator.free(check_key);
             return;
         }
+        errdefer self.allocator.free(check_key);
         try self.checked_indices.put(check_key, true);
     }
 
@@ -422,9 +423,15 @@ pub const BoundsTracker = struct {
         const current = self.getIndexRange(var_name);
 
         return switch (operator) {
-            .LessThan => IndexRange.init(current.min_index, @min(current.max_index, value - 1)),
+            .LessThan => IndexRange.init(
+                current.min_index,
+                @min(current.max_index, std.math.sub(i64, value, 1) catch std.math.minInt(i64)),
+            ),
             .LessEqual => IndexRange.init(current.min_index, @min(current.max_index, value)),
-            .GreaterThan => IndexRange.init(@max(current.min_index, value + 1), current.max_index),
+            .GreaterThan => IndexRange.init(
+                @max(current.min_index, std.math.add(i64, value, 1) catch std.math.maxInt(i64)),
+                current.max_index,
+            ),
             .GreaterEqual => IndexRange.init(@max(current.min_index, value), current.max_index),
             .Equal => IndexRange.constant(value),
             .NotEqual => current, // Can't refine much
@@ -432,10 +439,12 @@ pub const BoundsTracker = struct {
     }
 
     fn addError(self: *BoundsTracker, err: BoundsError) !void {
+        errdefer self.allocator.free(err.message);
         try self.errors.append(self.allocator, err);
     }
 
     fn addWarning(self: *BoundsTracker, warning: BoundsWarning) !void {
+        errdefer self.allocator.free(warning.message);
         try self.warnings.append(self.allocator, warning);
     }
 
@@ -523,23 +532,35 @@ pub const RuntimeBoundsChecks = struct {
 // ============================================================================
 
 pub const StaticAnalysis = struct {
-    /// Compute index range from addition
+    fn clampI64(v: i128) i64 {
+        if (v < std.math.minInt(i64)) return std.math.minInt(i64);
+        if (v > std.math.maxInt(i64)) return std.math.maxInt(i64);
+        return @intCast(v);
+    }
+
+    /// Compute index range from addition (saturating to i64 bounds)
     pub fn rangeAdd(a: IndexRange, b: IndexRange) IndexRange {
-        return IndexRange.init(a.min_index + b.min_index, a.max_index + b.max_index);
+        return IndexRange.init(
+            clampI64(@as(i128, a.min_index) + @as(i128, b.min_index)),
+            clampI64(@as(i128, a.max_index) + @as(i128, b.max_index)),
+        );
     }
 
-    /// Compute index range from subtraction
+    /// Compute index range from subtraction (saturating to i64 bounds)
     pub fn rangeSub(a: IndexRange, b: IndexRange) IndexRange {
-        return IndexRange.init(a.min_index - b.max_index, a.max_index - b.min_index);
+        return IndexRange.init(
+            clampI64(@as(i128, a.min_index) - @as(i128, b.max_index)),
+            clampI64(@as(i128, a.max_index) - @as(i128, b.min_index)),
+        );
     }
 
-    /// Compute index range from multiplication (saturating to avoid overflow)
+    /// Compute index range from multiplication (sign-exact saturation in i128)
     pub fn rangeMul(a: IndexRange, b: IndexRange) IndexRange {
-        const products = [4]i64{
-            std.math.mul(i64, a.min_index, b.min_index) catch std.math.maxInt(i64),
-            std.math.mul(i64, a.min_index, b.max_index) catch std.math.minInt(i64),
-            std.math.mul(i64, a.max_index, b.min_index) catch std.math.minInt(i64),
-            std.math.mul(i64, a.max_index, b.max_index) catch std.math.maxInt(i64),
+        const products = [4]i128{
+            @as(i128, a.min_index) * @as(i128, b.min_index),
+            @as(i128, a.min_index) * @as(i128, b.max_index),
+            @as(i128, a.max_index) * @as(i128, b.min_index),
+            @as(i128, a.max_index) * @as(i128, b.max_index),
         };
 
         var min = products[0];
@@ -549,7 +570,7 @@ pub const StaticAnalysis = struct {
             max = @max(max, p);
         }
 
-        return IndexRange.init(min, max);
+        return IndexRange.init(clampI64(min), clampI64(max));
     }
 
     /// Intersect two ranges (AND condition)
