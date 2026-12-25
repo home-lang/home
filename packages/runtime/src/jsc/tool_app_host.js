@@ -3605,6 +3605,32 @@
       }
     };
 
+    function createBunPipeReadableStream(pipe) {
+      const RSCtor = typeof globalThis.ReadableStream === 'function' ? globalThis.ReadableStream : null;
+      if (!RSCtor) return pipe;
+      const reader = pipe.getReader();
+      return new RSCtor({
+        pull(controller) {
+          return reader.read().then((step) => {
+            if (step.done) {
+              try { controller.close(); } catch {}
+            } else {
+              const val = step.value;
+              const u8 = val instanceof Uint8Array
+                ? val
+                : new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+              controller.enqueue(u8);
+            }
+          }, (err) => {
+            try { controller.error(err); } catch {}
+          });
+        },
+        cancel() {
+          pipe.destroy();
+        },
+      });
+    }
+
     // Full app-runtime Bun.spawn with real streaming stdout/stderr pipes
     bunApi.spawn = function bunSpawn(cmdOrOpts, maybeOpts) {
       let argv, opts;
@@ -3629,8 +3655,10 @@
         stderr: rawStderr !== undefined && rawStderr !== null ? rawStderr : 'inherit',
       });
 
-      const stdoutStream = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
-      const stderrStream = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
+      const stdoutPipe = info.stdoutFd >= 0 ? createPipeStream(info.stdoutFd) : null;
+      const stderrPipe = info.stderrFd >= 0 ? createPipeStream(info.stderrFd) : null;
+      const stdoutStream = stdoutPipe ? createBunPipeReadableStream(stdoutPipe) : null;
+      const stderrStream = stderrPipe ? createBunPipeReadableStream(stderrPipe) : null;
       const stdinStream = info.stdinFd >= 0 ? createWritablePipe(info.stdinFd) : null;
 
       if (isStdinData && info.stdinFd >= 0) {
@@ -3694,8 +3722,8 @@
           _signalCode: null,
           _signalNumber: 0,
           _referenced: true,
-          _stdoutPipe: stdoutStream,
-          _stderrPipe: stderrStream,
+          _stdoutPipe: stdoutPipe,
+          _stderrPipe: stderrPipe,
           _onExit(code, sig, sigNum) {
             exitCode = code;
             signalCode = sig;
@@ -3712,7 +3740,7 @@
 
     if (!bunApi.stdin) {
       bunApi.stdin = {
-        stream() { return createPipeStream(0); },
+        stream() { return createBunPipeReadableStream(createPipeStream(0)); },
       };
     }
     if (!bunApi.stdout) bunApi.stdout = process.stdout;

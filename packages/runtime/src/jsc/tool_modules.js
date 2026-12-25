@@ -1052,7 +1052,13 @@
   Home.resolveModule = function(specifier, parentPath) {
     specifier = String(specifier);
     if (isBuiltin(specifier)) return specifier;
-    const resolved = resolveNative(String(specifier), String(parentPath || ''), true);
+    let resolved = null;
+    try {
+      resolved = resolveNative(String(specifier), String(parentPath || ''), true, true);
+    } catch {}
+    if (resolved === null) {
+      resolved = resolveNative(String(specifier), String(parentPath || ''), true, false);
+    }
     if (resolved === null) throw new Error(`cannot resolve module ${specifier}`);
     return resolved.path;
   };
