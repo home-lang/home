@@ -3231,4 +3231,452 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       return indentUnit.length > 0 ? serializeBlock(rootVal, '') : serializeFlow(rootVal);
     };
   }
+
+  // ---- #1154 Wave 2: Bun.color, deepMatch, randomUUIDv5, sha, sliceAnsi, wrapAnsi, readableStreamTo*, metadata ----
+  if (!('cwd' in bunApi)) {
+    Object.defineProperty(bunApi, 'cwd', {
+      get() { return typeof process !== 'undefined' && typeof process.cwd === 'function' ? process.cwd() : '/'; },
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  if (!('origin' in bunApi)) bunApi.origin = '';
+  if (!('isStandaloneExecutable' in bunApi)) bunApi.isStandaloneExecutable = false;
+  if (!('version_with_sha' in bunApi)) bunApi.version_with_sha = `${bunApi.version} (${bunApi.revision})`;
+  if (!('enableANSIColors' in bunApi)) {
+    const noColor = typeof process !== 'undefined' && process.env && ('NO_COLOR' in process.env && process.env.NO_COLOR !== '');
+    const forceColor = typeof process !== 'undefined' && process.env && ('FORCE_COLOR' in process.env && process.env.FORCE_COLOR !== '0');
+    bunApi.enableANSIColors = forceColor ? true : !noColor;
+  }
+  if (typeof bunApi.fetch !== 'function' && typeof globalThis.fetch === 'function') {
+    bunApi.fetch = function bunFetch(input, init) { return globalThis.fetch(input, init); };
+  }
+  if (typeof bunApi.sha !== 'function') {
+    bunApi.sha = function sha(data, encoding) {
+      return bunApi.SHA512_256.hash(data, encoding);
+    };
+  }
+
+  // Bun.deepMatch(subset, object)
+  bunApi.deepMatch = function deepMatch(subset, object) {
+    if (Object.is(subset, object)) return true;
+    if (subset === null || object === null || typeof subset !== 'object' || typeof object !== 'object') return false;
+    if (subset instanceof Date && object instanceof Date) return Object.is(subset.getTime(), object.getTime());
+    if (subset instanceof RegExp && object instanceof RegExp) return subset.source === object.source && subset.flags === object.flags;
+    if (Array.isArray(subset)) {
+      if (!Array.isArray(object) || subset.length !== object.length) return false;
+      for (let i = 0; i < subset.length; i++) if (!bunApi.deepMatch(subset[i], object[i])) return false;
+      return true;
+    }
+    if (subset instanceof Map) {
+      if (!(object instanceof Map)) return false;
+      for (const [k, v] of subset.entries()) {
+        if (!object.has(k) || !bunApi.deepMatch(v, object.get(k))) return false;
+      }
+      return true;
+    }
+    if (subset instanceof Set) {
+      if (!(object instanceof Set)) return false;
+      for (const v of subset.values()) { if (!object.has(v)) return false; }
+      return true;
+    }
+    for (const k of Object.keys(subset)) {
+      if (!(k in object)) return false;
+      if (!bunApi.deepMatch(subset[k], object[k])) return false;
+    }
+    return true;
+  };
+
+  // Bun.randomUUIDv5(name, namespace, encoding)
+  const UUIDV5_NAMESPACES = {
+    dns: '6ba7b810-9dad-11d1-80b4-00c04fd430c8',
+    url: '6ba7b811-9dad-11d1-80b4-00c04fd430c8',
+    oid: '6ba7b812-9dad-11d1-80b4-00c04fd430c8',
+    x500: '6ba7b814-9dad-11d1-80b4-00c04fd430c8',
+  };
+  function parseUuidBytes(ns) {
+    if (ns instanceof Uint8Array) {
+      if (ns.byteLength !== 16) throw new TypeError('UUID namespace buffer must be 16 bytes');
+      return ns;
+    }
+    if (ArrayBuffer.isView(ns)) {
+      const u = new Uint8Array(ns.buffer, ns.byteOffset, ns.byteLength);
+      if (u.byteLength !== 16) throw new TypeError('UUID namespace buffer must be 16 bytes');
+      return u;
+    }
+    const raw = typeof ns === 'string' ? (UUIDV5_NAMESPACES[ns.toLowerCase()] || ns) : '';
+    const hex = raw.replace(/-/g, '');
+    if (!/^[0-9a-fA-F]{32}$/.test(hex)) throw new TypeError('Invalid UUID namespace');
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  bunApi.randomUUIDv5 = function randomUUIDv5(name, namespace, encoding) {
+    const nsBytes = parseUuidBytes(namespace);
+    const nameBytes = typeof name === 'string'
+      ? new TextEncoder().encode(name)
+      : (name instanceof ArrayBuffer ? new Uint8Array(name)
+        : (ArrayBuffer.isView(name) ? new Uint8Array(name.buffer, name.byteOffset, name.byteLength) : new TextEncoder().encode(String(name))));
+    const combined = new Uint8Array(16 + nameBytes.byteLength);
+    combined.set(nsBytes, 0);
+    combined.set(nameBytes, 16);
+    const hash = new Uint8Array(cryptoApi.createHash('sha1').update(combined).digest());
+    const uuid = hash.subarray(0, 16);
+    uuid[6] = (uuid[6] & 0x0f) | 0x50;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    if (encoding === 'buffer') return Buffer.from(uuid);
+    if (encoding === 'base64') return Buffer.from(uuid).toString('base64');
+    if (encoding === 'base64url') return Buffer.from(uuid).toString('base64url');
+    const hex = Buffer.from(uuid).toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+  };
+
+  // Bun.readableStreamToBlob / readableStreamToFormData
+  async function readAllStreamBytes(stream) {
+    if (!stream || typeof stream.getReader !== 'function') throw new TypeError('Expected a ReadableStream');
+    const reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const u8 = value instanceof Uint8Array ? value
+        : (typeof value === 'string' ? new TextEncoder().encode(value)
+          : (ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value)));
+      chunks.push(u8);
+      total += u8.byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+    return merged;
+  }
+  bunApi.readableStreamToBlob = async function readableStreamToBlob(stream) {
+    return new Blob([await readAllStreamBytes(stream)]);
+  };
+  bunApi.readableStreamToFormData = async function readableStreamToFormData(stream, boundary) {
+    const bytes = await readAllStreamBytes(stream);
+    const contentType = boundary ? `multipart/form-data; boundary=${boundary}` : 'application/x-www-form-urlencoded';
+    return await new Response(bytes, { headers: { 'content-type': contentType } }).formData();
+  };
+
+  // Bun.color(input, outputFormat)
+  const CSS_NAMED_COLORS = {
+    black: 0x000000, silver: 0xc0c0c0, gray: 0x808080, grey: 0x808080, white: 0xffffff,
+    maroon: 0x800000, red: 0xff0000, purple: 0x800080, fuchsia: 0xff00ff, magenta: 0xff00ff,
+    green: 0x008000, lime: 0x00ff00, olive: 0x808000, yellow: 0xffff00, navy: 0x000080,
+    blue: 0x0000ff, teal: 0x008080, aqua: 0x00ffff, cyan: 0x00ffff, orange: 0xffa500,
+    rebeccapurple: 0x663399, pink: 0xffc0cb, coral: 0xff7f50, crimson: 0xdc143c,
+    gold: 0xffd700, indigo: 0x4b0082, violet: 0xee82ee, brown: 0xa52a2a,
+    salmon: 0xfa8072, tomato: 0xff6347, turquoise: 0x40e0d0, skyblue: 0x87ceeb,
+    steelblue: 0x4682b4, slategray: 0x708090, slategrey: 0x708090,
+    darkgray: 0xa9a9a9, darkgrey: 0xa9a9a9, lightgray: 0xd3d3d3, lightgrey: 0xd3d3d3,
+    darkblue: 0x00008b, darkgreen: 0x006400, darkred: 0x8b0000,
+    lightblue: 0xadd8e6, lightgreen: 0x90ee90,
+  };
+  function clampByte(n) { return Math.max(0, Math.min(255, Math.round(n))); }
+  function hslToRgb(h, s, l) {
+    h = ((h % 360) + 360) % 360;
+    s = Math.max(0, Math.min(1, s));
+    l = Math.max(0, Math.min(1, l));
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = l - c / 2;
+    let r = 0, g = 0, b = 0;
+    if (h < 60) { r = c; g = x; }
+    else if (h < 120) { r = x; g = c; }
+    else if (h < 180) { g = c; b = x; }
+    else if (h < 240) { g = x; b = c; }
+    else if (h < 300) { r = x; b = c; }
+    else { r = c; b = x; }
+    return [clampByte((r + m) * 255), clampByte((g + m) * 255), clampByte((b + m) * 255)];
+  }
+  function rgbToHsl(r, g, b) {
+    r /= 255; g /= 255; b /= 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b);
+    const l = (max + min) / 2;
+    let h = 0, s = 0;
+    if (max !== min) {
+      const d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+      else if (max === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h *= 60;
+    }
+    return [Math.round(h), Math.round(s * 100), Math.round(l * 100)];
+  }
+  function parseColorRgba(input) {
+    if (typeof input === 'number') {
+      if (!Number.isFinite(input) || input < 0 || input > 0xffffff) return null;
+      const n = Math.floor(input);
+      return [(n >>> 16) & 255, (n >>> 8) & 255, n & 255, 1];
+    }
+    if (Array.isArray(input)) {
+      if (input.length < 3) return null;
+      const r = Number(input[0]), g = Number(input[1]), b = Number(input[2]);
+      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+      const rawA = input.length >= 4 ? Number(input[3]) : 1;
+      const a = Number.isFinite(rawA) ? (rawA > 1 ? rawA / 255 : Math.max(0, Math.min(1, rawA))) : 1;
+      return [clampByte(r), clampByte(g), clampByte(b), a];
+    }
+    if (input && typeof input === 'object') {
+      if ('r' in input && 'g' in input && 'b' in input) {
+        const r = Number(input.r), g = Number(input.g), b = Number(input.b);
+        if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+        const rawA = 'a' in input ? Number(input.a) : 1;
+        const a = Number.isFinite(rawA) ? (rawA > 1 ? rawA / 255 : Math.max(0, Math.min(1, rawA))) : 1;
+        return [clampByte(r), clampByte(g), clampByte(b), a];
+      }
+      return null;
+    }
+    if (typeof input !== 'string') return null;
+    const s = input.trim().toLowerCase();
+    if (!s) return null;
+    if (s === 'transparent') return [0, 0, 0, 0];
+    if (Object.prototype.hasOwnProperty.call(CSS_NAMED_COLORS, s)) {
+      const n = CSS_NAMED_COLORS[s];
+      return [(n >>> 16) & 255, (n >>> 8) & 255, n & 255, 1];
+    }
+    if (s[0] === '#') {
+      const hex = s.slice(1);
+      if (/^[0-9a-f]{3}$/.test(hex)) {
+        return [parseInt(hex[0] + hex[0], 16), parseInt(hex[1] + hex[1], 16), parseInt(hex[2] + hex[2], 16), 1];
+      }
+      if (/^[0-9a-f]{4}$/.test(hex)) {
+        return [parseInt(hex[0] + hex[0], 16), parseInt(hex[1] + hex[1], 16), parseInt(hex[2] + hex[2], 16), parseInt(hex[3] + hex[3], 16) / 255];
+      }
+      if (/^[0-9a-f]{6}$/.test(hex)) {
+        return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16), 1];
+      }
+      if (/^[0-9a-f]{8}$/.test(hex)) {
+        return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16), parseInt(hex.slice(6, 8), 16) / 255];
+      }
+      return null;
+    }
+    const rgbMatch = /^rgba?\(\s*([^)]+)\s*\)$/.exec(s);
+    if (rgbMatch) {
+      const parts = rgbMatch[1].replace(/\//g, ' ').split(/[\s,]+/).filter(Boolean);
+      if (parts.length < 3 || parts.length > 4) return null;
+      const parseChan = (p) => p.endsWith('%') ? (parseFloat(p) * 2.55) : parseFloat(p);
+      const r = parseChan(parts[0]), g = parseChan(parts[1]), b = parseChan(parts[2]);
+      if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+      let a = 1;
+      if (parts.length === 4) {
+        a = parts[3].endsWith('%') ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]);
+        if (!Number.isFinite(a)) return null;
+        a = Math.max(0, Math.min(1, a));
+      }
+      return [clampByte(r), clampByte(g), clampByte(b), a];
+    }
+    const hslMatch = /^hsla?\(\s*([^)]+)\s*\)$/.exec(s);
+    if (hslMatch) {
+      const parts = hslMatch[1].replace(/\//g, ' ').split(/[\s,]+/).filter(Boolean);
+      if (parts.length < 3 || parts.length > 4) return null;
+      let h = parseFloat(parts[0]);
+      if (parts[0].endsWith('turn')) h *= 360;
+      else if (parts[0].endsWith('rad')) h *= 180 / Math.PI;
+      else if (parts[0].endsWith('grad')) h *= 0.9;
+      const sat = parseFloat(parts[1]) / 100;
+      const lig = parseFloat(parts[2]) / 100;
+      if (!Number.isFinite(h) || !Number.isFinite(sat) || !Number.isFinite(lig)) return null;
+      let a = 1;
+      if (parts.length === 4) {
+        a = parts[3].endsWith('%') ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]);
+        if (!Number.isFinite(a)) return null;
+        a = Math.max(0, Math.min(1, a));
+      }
+      const [r, g, b] = hslToRgb(h, sat, lig);
+      return [r, g, b, a];
+    }
+    return null;
+  }
+  bunApi.color = function color(input, outputFormat = 'css') {
+    const rgba = parseColorRgba(input);
+    if (!rgba) return null;
+    const [r, g, b, a] = rgba;
+    const hex2 = (n) => n.toString(16).padStart(2, '0');
+    switch (outputFormat) {
+      case 'hex': return `#${hex2(r)}${hex2(g)}${hex2(b)}`;
+      case 'HEX': return `#${hex2(r)}${hex2(g)}${hex2(b)}`.toUpperCase();
+      case 'number': return ((r << 16) | (g << 8) | b) >>> 0;
+      case 'rgb': return `rgb(${r}, ${g}, ${b})`;
+      case 'rgba': return `rgba(${r}, ${g}, ${b}, ${Number(a.toFixed(4))})`;
+      case 'css': return a < 1 ? `rgba(${r}, ${g}, ${b}, ${Number(a.toFixed(4))})` : `rgb(${r}, ${g}, ${b})`;
+      case 'hsl': { const [h, sat, lig] = rgbToHsl(r, g, b); return `hsl(${h}, ${sat}%, ${lig}%)`; }
+      case '{rgb}': return { r, g, b };
+      case '{rgba}': return { r, g, b, a };
+      case '[rgb]': return [r, g, b];
+      case '[rgba]': return [r, g, b, clampByte(a * 255)];
+      case 'ansi':
+      case 'ansi-16m': return `\x1b[38;2;${r};${g};${b}m`;
+      case 'ansi-256': {
+        const idx = (r === g && g === b)
+          ? (r < 8 ? 16 : r > 248 ? 231 : Math.round(((r - 8) / 247) * 24) + 232)
+          : 16 + 36 * Math.round((r / 255) * 5) + 6 * Math.round((g / 255) * 5) + Math.round((b / 255) * 5);
+        return `\x1b[38;5;${idx}m`;
+      }
+      case 'ansi-16': {
+        const bright = Math.max(r, g, b) > 170 ? 60 : 0;
+        const code = 30 + (r > 127 ? 1 : 0) + (g > 127 ? 2 : 0) + (b > 127 ? 4 : 0) + bright;
+        return `\x1b[${code}m`;
+      }
+      default:
+        throw new Error(`Invalid output format: ${outputFormat}`);
+    }
+  };
+
+  // Bun.sliceAnsi & Bun.wrapAnsi
+  const ANSI_SGR_RE = /^\x1b\[([0-9;]*)m/;
+  function sgrCloseFor(openCode) {
+    const m = /^\x1b\[(\d+)/.exec(openCode);
+    if (!m) return '\x1b[0m';
+    const n = parseInt(m[1], 10);
+    if ((n >= 30 && n <= 38) || (n >= 90 && n <= 97)) return '\x1b[39m';
+    if ((n >= 40 && n <= 48) || (n >= 100 && n <= 107)) return '\x1b[49m';
+    if (n === 1 || n === 2) return '\x1b[22m';
+    if (n === 3) return '\x1b[23m';
+    if (n === 4) return '\x1b[24m';
+    return '\x1b[0m';
+  }
+  function updateActiveSgr(active, seq) {
+    if (seq === '\x1b[0m' || seq === '\x1b[m') { active.length = 0; return; }
+    if (seq === '\x1b[39m') {
+      for (let i = active.length - 1; i >= 0; i--) if (sgrCloseFor(active[i]) === '\x1b[39m') active.splice(i, 1);
+      return;
+    }
+    if (seq === '\x1b[49m') {
+      for (let i = active.length - 1; i >= 0; i--) if (sgrCloseFor(active[i]) === '\x1b[49m') active.splice(i, 1);
+      return;
+    }
+    active.push(seq);
+  }
+  bunApi.sliceAnsi = function sliceAnsi(str, start = 0, end = Infinity) {
+    const text = String(str);
+    const plain = text.replace(/\x1b\[[0-9;]*m/g, '');
+    const total = plain.length;
+    let s = start < 0 ? Math.max(0, total + start) : start;
+    let e = end === undefined ? total : (end < 0 ? Math.max(0, total + end) : end);
+    if (s >= e || s >= total) return '';
+    let vis = 0;
+    let out = '';
+    const active = [];
+    let opened = false;
+    for (let i = 0; i < text.length;) {
+      if (text[i] === '\x1b') {
+        const m = ANSI_SGR_RE.exec(text.slice(i));
+        if (m) {
+          const seq = m[0];
+          updateActiveSgr(active, seq);
+          if (opened && vis <= e) out += seq;
+          i += seq.length;
+          continue;
+        }
+      }
+      if (vis >= s && vis < e) {
+        if (!opened) {
+          for (let a = 0; a < active.length; a++) out += active[a];
+          opened = true;
+        }
+        out += text[i];
+      }
+      vis++;
+      i++;
+      if (vis >= e) break;
+    }
+    if (opened && active.length > 0) {
+      for (let a = active.length - 1; a >= 0; a--) out += sgrCloseFor(active[a]);
+    }
+    return out;
+  };
+  bunApi.wrapAnsi = function wrapAnsi(str, columns, options) {
+    const width = Math.max(1, Number(columns) || 80);
+    const hard = Boolean(options && options.hard);
+    const lines = String(str).split('\n');
+    const outLines = [];
+    const active = [];
+    for (const rawLine of lines) {
+      // Tokenize into words preserving ANSI codes
+      let curLine = '';
+      let curLen = 0;
+      let curOpen = false;
+      const emitOpen = () => {
+        if (!curOpen && active.length > 0) {
+          for (let a = 0; a < active.length; a++) curLine += active[a];
+          curOpen = true;
+        }
+      };
+      const flushLine = () => {
+        if (curOpen && active.length > 0) {
+          for (let a = active.length - 1; a >= 0; a--) curLine += sgrCloseFor(active[a]);
+        }
+        outLines.push(curLine);
+        curLine = '';
+        curLen = 0;
+        curOpen = false;
+      };
+      const tokens = [];
+      let tok = '';
+      let tokVis = 0;
+      let isSpace = false;
+      for (let i = 0; i < rawLine.length;) {
+        if (rawLine[i] === '\x1b') {
+          const m = ANSI_SGR_RE.exec(rawLine.slice(i));
+          if (m) { tok += m[0]; i += m[0].length; continue; }
+        }
+        const ch = rawLine[i];
+        const sp = ch === ' ';
+        if (tok.length > 0 && sp !== isSpace) {
+          tokens.push({ text: tok, vis: tokVis, isSpace });
+          tok = '';
+          tokVis = 0;
+        }
+        isSpace = sp;
+        tok += ch;
+        tokVis++;
+        i++;
+      }
+      if (tok.length > 0) tokens.push({ text: tok, vis: tokVis, isSpace });
+      for (const t of tokens) {
+        if (t.isSpace && curLen === 0) {
+          // Process any ANSI codes embedded in leading spaces without printing spaces
+          for (let i = 0; i < t.text.length;) {
+            if (t.text[i] === '\x1b') {
+              const m = ANSI_SGR_RE.exec(t.text.slice(i));
+              if (m) { updateActiveSgr(active, m[0]); i += m[0].length; continue; }
+            }
+            i++;
+          }
+          continue;
+        }
+        if (curLen > 0 && curLen + t.vis > width) {
+          flushLine();
+          if (t.isSpace) continue;
+        }
+        emitOpen();
+        for (let i = 0; i < t.text.length;) {
+          if (t.text[i] === '\x1b') {
+            const m = ANSI_SGR_RE.exec(t.text.slice(i));
+            if (m) {
+              updateActiveSgr(active, m[0]);
+              curLine += m[0];
+              if (active.length === 0) curOpen = false;
+              else curOpen = true;
+              i += m[0].length;
+              continue;
+            }
+          }
+          if (hard && curLen >= width) {
+            flushLine();
+            emitOpen();
+          }
+          curLine += t.text[i];
+          curLen++;
+          i++;
+        }
+      }
+      flushLine();
+    }
+    return outLines.join('\n');
+  };
 };

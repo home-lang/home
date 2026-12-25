@@ -857,6 +857,24 @@
     entry.watcher.on('change', listener);
     return entry.watcher;
   };
+  fs.mkdtempDisposableSync = function mkdtempDisposableSync(prefix, options) {
+    const dir = fs.mkdtempSync(prefix, options);
+    const remove = function remove() {
+      fs.rmSync(dir, { recursive: true, force: true });
+    };
+    const disposable = { path: dir, remove };
+    if (typeof Symbol.dispose === 'symbol') disposable[Symbol.dispose] = remove;
+    return disposable;
+  };
+  fs.openAsBlob = async function openAsBlob(path, options) {
+    const data = fs.readFileSync(path);
+    const type = (options && typeof options === 'object' && typeof options.type === 'string') ? options.type : '';
+    return new Blob([data], { type });
+  };
+  fs._toUnixTimestamp = function _toUnixTimestamp(time) {
+    const t = parseUnixTime(time);
+    return t.sec + t.nsec / 1e9;
+  };
   fs.unwatchFile = function unwatchFile(filename, listener) {
     const key = posixPath.resolve(filePath(filename));
     const entry = statWatchers.get(key);
@@ -1078,6 +1096,12 @@
     utimes: async function(path, atime, mtime) { fs.utimesSync(path, atime, mtime); },
     lutimes: async function(path, atime, mtime) { fs.lutimesSync(path, atime, mtime); },
     futimes: async function(fd, atime, mtime) { fs.futimesSync(fd, atime, mtime); },
+    exists: async function(path) { return fs.existsSync(path); },
+    fstat: async function(fd, options) { return fs.fstatSync(fd, options); },
+    fsync: async function(fd) { fs.fsyncSync(fd); },
+    fdatasync: async function(fd) { fs.fsyncSync(fd); },
+    ftruncate: async function(fd, len) { fs.ftruncateSync(fd, len); },
+    close: async function(fd) { fs.closeSync(fd); },
     unlink: async function(path) { unlinkFile(path); },
     copyFile: async function(source, destination, mode) { copyFile(source, destination, mode); },
     cp: async function(source, destination, options) {
@@ -1429,6 +1453,9 @@
     fileURLToPath: function(url, options) {
       if (process.platform === 'win32' || options !== undefined) unsupported('Home fileURLToPath currently supports native POSIX conversion without options');
       return typeof url === 'string' ? fileReferrer(url) : fileURLObjectPath(url);
+    },
+    fileURLToPathBuffer: function(url, options) {
+      return bufferApi.Buffer.from(urlApi.fileURLToPath(url, options), 'utf8');
     },
   };
   if (typeof ProviderURL === 'function') urlApi.URL = ProviderURL;
