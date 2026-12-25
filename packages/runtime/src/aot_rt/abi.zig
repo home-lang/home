@@ -1629,6 +1629,7 @@ const SimpleMapEntry = extern struct {
     state: u8, // 0 = empty, 1 = occupied, 2 = tombstone
     key: u64,
     val: u64,
+    order: u64,
 };
 
 pub const SimpleMap = extern struct {
@@ -1636,6 +1637,7 @@ pub const SimpleMap = extern struct {
     cap: u64,
     len: u64,
     used: u64,
+    next_order: u64,
 };
 
 fn simpleMapHashKey(key: u64, is_str: bool) u64 {
@@ -1688,7 +1690,7 @@ pub export fn __home_rt_map_new() callconv(.c) ?*SimpleMap {
     const m: *SimpleMap = @ptrCast(mem);
     const init_cap: u64 = 16;
     const raw = std.c.calloc(@intCast(init_cap), @sizeOf(SimpleMapEntry)) orelse return null;
-    m.* = .{ .entries = @ptrCast(@alignCast(raw)), .cap = init_cap, .len = 0, .used = 0 };
+    m.* = .{ .entries = @ptrCast(@alignCast(raw)), .cap = init_cap, .len = 0, .used = 0, .next_order = 0 };
     return m;
 }
 
@@ -1708,7 +1710,8 @@ pub export fn __home_rt_map_set(m_opt: ?*SimpleMap, key: u64, val: u64, is_str_i
         if (st == 0) {
             const dst = first_tomb orelse idx;
             if (first_tomb == null) m.used += 1;
-            entries[dst] = .{ .state = 1, .key = key, .val = val };
+            m.next_order += 1;
+            entries[dst] = .{ .state = 1, .key = key, .val = val, .order = m.next_order };
             m.len += 1;
             return m;
         }
@@ -1786,6 +1789,135 @@ pub export fn __home_rt_map_clear(m_opt: ?*SimpleMap) callconv(.c) void {
 pub export fn __home_rt_map_size(m_opt: ?*const SimpleMap) callconv(.c) i64 {
     const m = m_opt orelse return 0;
     return @intCast(m.len);
+}
+
+fn mapCollectOrdered(m_opt: ?*const SimpleMap, take_vals: bool) ?*PackedArray {
+    const m = m_opt orelse return __home_rt_packed_arr_new(0);
+    const n: usize = @intCast(m.len);
+    const out = __home_rt_packed_arr_new(@intCast(@max(n, 4))) orelse return null;
+    if (n == 0) return out;
+    const entries = m.entries orelse return out;
+    const cap: usize = @intCast(m.cap);
+    const tmp_raw = std.c.malloc(n * @sizeOf(SimpleMapEntry)) orelse return out;
+    defer std.c.free(tmp_raw);
+    const tmp: [*]SimpleMapEntry = @ptrCast(@alignCast(tmp_raw));
+    var count: usize = 0;
+    for (0..cap) |i| {
+        if (entries[i].state == 1 and count < n) {
+            tmp[count] = entries[i];
+            count += 1;
+        }
+    }
+    // Insertion-sort by insertion `order` (exact ECMAScript Map/Set iteration order!)
+    for (1..count) |i| {
+        const key_e = tmp[i];
+        var j = i;
+        while (j > 0 and tmp[j - 1].order > key_e.order) : (j -= 1) {
+            tmp[j] = tmp[j - 1];
+        }
+        tmp[j] = key_e;
+    }
+    for (0..count) |i| {
+        _ = __home_rt_packed_arr_push(out, if (take_vals) tmp[i].val else tmp[i].key);
+    }
+    return out;
+}
+
+pub export fn __home_rt_map_keys(m_opt: ?*const SimpleMap) callconv(.c) ?*PackedArray {
+    return mapCollectOrdered(m_opt, false);
+}
+
+pub export fn __home_rt_map_values(m_opt: ?*const SimpleMap) callconv(.c) ?*PackedArray {
+    return mapCollectOrdered(m_opt, true);
+}
+
+pub export fn __home_rt_packed_arr_clone(arr_opt: ?*const PackedArray) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return __home_rt_packed_arr_new(0);
+    const n: usize = @intCast(arr.len);
+    const out = __home_rt_packed_arr_new(@intCast(@max(n, 4))) orelse return null;
+    if (n > 0) {
+        if (arr.data) |src| {
+            if (out.data) |dst| {
+                @memcpy(dst[0..n], src[0..n]);
+                out.len = arr.len;
+            }
+        }
+    }
+    return out;
+}
+
+extern "c" fn snprintf(buf: [*]u8, size: usize, fmt: [*:0]const u8, ...) c_int;
+
+pub export fn __home_rt_f64_to_fixed(v: f64, digits_raw: i64) callconv(.c) ?*SimpleStr {
+    if (std.math.isNan(v)) return __home_rt_str_from_lit("NaN", 3);
+    if (std.math.isPositiveInf(v)) return __home_rt_str_from_lit("Infinity", 8);
+    if (std.math.isNegativeInf(v)) return __home_rt_str_from_lit("-Infinity", 9);
+    const d: c_int = @intCast(@max(@as(i64, 0), @min(digits_raw, 20)));
+    const clean_v: f64 = if (v == 0.0) 0.0 else v;
+    var buf: [128]u8 = undefined;
+    const n_c = snprintf(&buf, buf.len, "%.*f", d, clean_v);
+    if (n_c <= 0) return __home_rt_str_from_lit("0", 1);
+    const n: usize = @min(@as(usize, @intCast(n_c)), buf.len - 1);
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + n) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    @memcpy(dst[0..n], buf[0..n]);
+    out.* = .{ .ptr = dst, .len = n };
+    return out;
+}
+
+pub export fn __home_rt_i64_to_radix_str(v: i64, radix_raw: i64) callconv(.c) ?*SimpleStr {
+    const radix: u64 = if (radix_raw >= 2 and radix_raw <= 36) @intCast(radix_raw) else 10;
+    const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+    var tmp: [72]u8 = undefined;
+    var pos: usize = tmp.len;
+    const neg = v < 0;
+    var mag: u64 = if (neg) @as(u64, @bitCast(-%v)) else @as(u64, @intCast(v));
+    if (mag == 0) {
+        pos -= 1;
+        tmp[pos] = '0';
+    } else {
+        while (mag > 0) {
+            pos -= 1;
+            tmp[pos] = alphabet[@intCast(mag % radix)];
+            mag /= radix;
+        }
+        if (neg) {
+            pos -= 1;
+            tmp[pos] = '-';
+        }
+    }
+    const sl = tmp[pos..];
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + sl.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    @memcpy(dst[0..sl.len], sl);
+    out.* = .{ .ptr = dst, .len = sl.len };
+    return out;
+}
+
+pub export fn __home_rt_str_from_char_code(code: i64) callconv(.c) ?*SimpleStr {
+    const cp: u21 = @intCast(@as(u16, @truncate(@as(u64, @bitCast(code)))));
+    var ubuf: [4]u8 = undefined;
+    const n: usize = std.unicode.utf8Encode(cp, &ubuf) catch 0;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + n) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    if (n > 0) @memcpy(dst[0..n], ubuf[0..n]);
+    out.* = .{ .ptr = dst, .len = n };
+    return out;
+}
+
+pub export fn __home_rt_math_acosh(x: f64) callconv(.c) f64 {
+    return std.math.acosh(x);
+}
+
+pub export fn __home_rt_math_asinh(x: f64) callconv(.c) f64 {
+    return std.math.asinh(x);
+}
+
+pub export fn __home_rt_math_atanh(x: f64) callconv(.c) f64 {
+    return std.math.atanh(x);
 }
 
 // ============================================================================
@@ -2161,6 +2293,159 @@ pub export fn __home_rt_regex_test(bc_opt: ?*const SimpleStr, flags_bits: i64, a
     return 0;
 }
 
+/// Anchored Thompson NFA match starting at `start_pos`: returns greedy longest match end offset or `null`.
+fn rxMatchAt(bc: []const u8, input: []const u8, start_pos: usize, icase: bool, multiline: bool, dot_all: bool) ?usize {
+    const MAX_STATES = 1024;
+    if (bc.len == 0 or bc.len > MAX_STATES) return null;
+
+    var cur_list: [MAX_STATES]u16 = undefined;
+    var nxt_list: [MAX_STATES]u16 = undefined;
+    var gen: [MAX_STATES]u32 = @splat(0);
+    var cur_gen: u32 = 1;
+    var cur_len: usize = 0;
+    var best_end: ?usize = null;
+
+    if (rxAddState(bc, input, start_pos, multiline, &cur_list, &cur_len, gen[0..bc.len], cur_gen, 0)) {
+        best_end = start_pos;
+    }
+
+    var pos = start_pos;
+    while (pos < input.len and cur_len > 0) : (pos += 1) {
+        const ch = input[pos];
+        cur_gen +%= 1;
+        if (cur_gen == 0) {
+            @memset(gen[0..bc.len], 0);
+            cur_gen = 1;
+        }
+        var nxt_len: usize = 0;
+        var hit = false;
+        for (cur_list[0..cur_len]) |pc_u16| {
+            const pc: usize = pc_u16;
+            const op = bc[pc];
+            var matched = false;
+            var next_pc: usize = pc + 1;
+            switch (op) {
+                RxOp.LIT => {
+                    if (pc + 1 < bc.len) {
+                        matched = rxCharEq(ch, bc[pc + 1], icase);
+                        next_pc = pc + 2;
+                    }
+                },
+                RxOp.ANY => matched = dot_all or (ch != '\n' and ch != '\r'),
+                RxOp.DIGIT => matched = std.ascii.isDigit(ch),
+                RxOp.NDIGIT => matched = !std.ascii.isDigit(ch),
+                RxOp.WORD => matched = rxIsWord(ch),
+                RxOp.NWORD => matched = !rxIsWord(ch),
+                RxOp.SPACE => matched = rxIsSpace(ch),
+                RxOp.NSPACE => matched = !rxIsSpace(ch),
+                RxOp.CLASS => {
+                    const r = rxClassMatches(bc, pc, ch, icase);
+                    matched = r.matched;
+                    next_pc = r.next_pc;
+                },
+                else => {},
+            }
+            if (matched) {
+                if (rxAddState(bc, input, pos + 1, multiline, &nxt_list, &nxt_len, gen[0..bc.len], cur_gen, next_pc)) {
+                    hit = true;
+                }
+            }
+        }
+        if (hit) best_end = pos + 1;
+        @memcpy(cur_list[0..nxt_len], nxt_list[0..nxt_len]);
+        cur_len = nxt_len;
+    }
+    return best_end;
+}
+
+pub export fn __home_rt_regex_search(bc_opt: ?*const SimpleStr, flags_bits: i64, anchored_zero: i64, input_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const bc = (bc_opt orelse return -1).slice();
+    const input = if (input_opt) |p| p.slice() else "";
+    const icase = (flags_bits & 1) != 0;
+    const multiline = (flags_bits & 2) != 0;
+    const dot_all = (flags_bits & 4) != 0;
+    const limit: usize = if (anchored_zero != 0) 0 else input.len;
+    var s: usize = 0;
+    while (s <= limit) : (s += 1) {
+        if (rxMatchAt(bc, input, s, icase, multiline, dot_all) != null) return @intCast(s);
+    }
+    return -1;
+}
+
+pub export fn __home_rt_regex_replace(
+    bc_opt: ?*const SimpleStr,
+    flags_bits: i64,
+    anchored_zero: i64,
+    input_opt: ?*const SimpleStr,
+    rep_opt: ?*const SimpleStr,
+    replace_all: i64,
+) callconv(.c) ?*SimpleStr {
+    const bc = (bc_opt orelse return @constCast(input_opt)).slice();
+    const input = if (input_opt) |p| p.slice() else "";
+    const rep = if (rep_opt) |p| p.slice() else "";
+    const icase = (flags_bits & 1) != 0;
+    const multiline = (flags_bits & 2) != 0;
+    const dot_all = (flags_bits & 4) != 0;
+    const do_all = (replace_all != 0);
+
+    // Two-pass zero-realloc assembly: collect match spans on stack (up to 128) or compute total length cleanly.
+    const Span = struct { s: usize, e: usize };
+    var spans: [128]Span = undefined;
+    var scount: usize = 0;
+    const limit: usize = if (anchored_zero != 0) 0 else input.len;
+    var pos: usize = 0;
+    while (pos <= limit and scount < spans.len) {
+        if (rxMatchAt(bc, input, pos, icase, multiline, dot_all)) |end_p| {
+            spans[scount] = .{ .s = pos, .e = end_p };
+            scount += 1;
+            if (!do_all) break;
+            pos = if (end_p > pos) end_p else pos + 1;
+        } else {
+            pos += 1;
+        }
+    }
+    if (scount == 0) {
+        const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + input.len) orelse return null;
+        const out: *SimpleStr = @ptrCast(mem);
+        const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+        if (input.len > 0) @memcpy(dst[0..input.len], input);
+        out.* = .{ .ptr = dst, .len = input.len };
+        return out;
+    }
+    var total: usize = 0;
+    var prev: usize = 0;
+    for (spans[0..scount]) |sp| {
+        total += (sp.s - prev) + rep.len;
+        prev = sp.e;
+    }
+    total += input.len - prev;
+
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    var off: usize = 0;
+    prev = 0;
+    for (spans[0..scount]) |sp| {
+        const pre_len = sp.s - prev;
+        if (pre_len > 0) {
+            @memcpy(dst[off .. off + pre_len], input[prev..sp.s]);
+            off += pre_len;
+        }
+        if (rep.len > 0) {
+            @memcpy(dst[off .. off + rep.len], rep);
+            off += rep.len;
+        }
+        prev = sp.e;
+    }
+    const tail = input.len - prev;
+    if (tail > 0) {
+        @memcpy(dst[off .. off + tail], input[prev..]);
+        off += tail;
+    }
+    out.* = .{ .ptr = dst, .len = off };
+    return out;
+}
+
 /// Runtime-free module-level mutable global slots (shared across `main()`, `__mod_init_*`, and all functions/methods).
 var g_module_globals: [1024]u64 = @splat(0);
 
@@ -2428,4 +2713,17 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqual(@as(u64, 12345), __home_rt_global_get(7));
     __home_rt_global_set_f64(8, 3.25);
     try testing.expectEqual(@as(f64, 3.25), __home_rt_global_get_f64(8));
+    try testing.expectEqualStrings("3.14", __home_rt_f64_to_fixed(3.14159, 2).?.slice());
+    try testing.expectEqualStrings("ff", __home_rt_i64_to_radix_str(255, 16).?.slice());
+    try testing.expectEqualStrings("-101010", __home_rt_i64_to_radix_str(-42, 2).?.slice());
+    try testing.expectEqualStrings("A", __home_rt_str_from_char_code(65).?.slice());
+    // Regex search & replace: \d+ -> DIGIT, SPLIT(+3), JMP(-6), MATCH
+    const dplus_bc = [_]u8{ RxOp.DIGIT, RxOp.SPLIT, 3, 0, RxOp.JMP, @bitCast(@as(i8, -7)), @bitCast(@as(i8, -1)), RxOp.MATCH };
+    const dplus_str = SimpleStr{ .ptr = &dplus_bc, .len = dplus_bc.len };
+    try testing.expectEqual(@as(i64, 4), __home_rt_regex_search(&dplus_str, 0, 0, __home_rt_str_from_lit("abc_123_def", 11)));
+    try testing.expectEqualStrings("a#b#c", __home_rt_regex_replace(&dplus_str, 0, 0, __home_rt_str_from_lit("a12b345c", 8), __home_rt_str_from_lit("#", 1), 1).?.slice());
+    const mk = __home_rt_map_keys(smap).?;
+    try testing.expectEqual(@as(u64, 1), mk.len);
+    const cloned = __home_rt_packed_arr_clone(parts).?;
+    try testing.expectEqual(@as(u64, 2), cloned.len);
 }
