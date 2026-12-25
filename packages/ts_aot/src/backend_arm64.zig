@@ -273,6 +273,11 @@ pub const Arm64SsaBackend = struct {
         };
     }
 
+    fn isFpCmp(f: *const ir.FunctionIr, inst: ir.Inst) bool {
+        return (inst.a != ir.NONE_VAL and f.insts.items[inst.a].ty == .f64_t) or
+            (inst.b != ir.NONE_VAL and f.insts.items[inst.b].ty == .f64_t);
+    }
+
     fn cmpCond(op: ir.Opcode) arm64.Assembler.Cond {
         return switch (op) {
             .cmp_eq => .eq,
@@ -285,10 +290,34 @@ pub const Arm64SsaBackend = struct {
         };
     }
 
+    /// IEEE-754 ordered floating-point condition codes after ARM64 `fcmp`:
+    /// `.mi` (N==1) for `<` and `.ls` (C==0 || Z==1) for `<=` evaluate to FALSE on NaN (V==1),
+    /// whereas signed `.lt`/`.le` would wrongly evaluate to TRUE on NaN!
+    fn cmpCondFor(f: *const ir.FunctionIr, inst: ir.Inst) arm64.Assembler.Cond {
+        if (!isFpCmp(f, inst)) return cmpCond(inst.op);
+        return switch (inst.op) {
+            .cmp_eq => .eq,
+            .cmp_ne => .ne,
+            .cmp_lt => .mi,
+            .cmp_le => .ls,
+            .cmp_gt => .gt,
+            .cmp_ge => .ge,
+            else => .ne,
+        };
+    }
+
     fn invertCond(cond: arm64.Assembler.Cond) arm64.Assembler.Cond {
         return switch (cond) {
             .eq => .ne,
             .ne => .eq,
+            .hs => .lo,
+            .lo => .hs,
+            .mi => .pl,
+            .pl => .mi,
+            .vs => .vc,
+            .vc => .vs,
+            .hi => .ls,
+            .ls => .hi,
             .lt => .ge,
             .ge => .lt,
             .le => .gt,
@@ -420,8 +449,11 @@ pub const Arm64SsaBackend = struct {
                     }
                 }
                 // Check operands `inst.a` and `inst.b` for fusable same-block shift or mul!
+                // CRITICAL: an instruction can fuse AT MOST ONE operand (`fused_one`), otherwise
+                // `(a*b)+(c*d)` or `(x<<2)+(y<<3)` would skip BOTH operands and read 0 for the unfused one!
+                var fused_one = false;
                 inline for (.{ inst.a, inst.b }) |cand_id| {
-                    if (cand_id != ir.NONE_VAL and cand_id < n and use_count[cand_id] == 1 and !crosses_block[cand_id] and def_block[cand_id] == bid) {
+                    if (!fused_one and cand_id != ir.NONE_VAL and cand_id < n and use_count[cand_id] == 1 and !crosses_block[cand_id] and def_block[cand_id] == bid) {
                         const cand = f.insts.items[cand_id];
                         // Ensure no `store_local` or call sits strictly between `cand_id` and `iid`.
                         var clean = true;
@@ -446,7 +478,10 @@ pub const Arm64SsaBackend = struct {
                                     .sub_i64 => (cand_id == inst.b),
                                     else => false,
                                 };
-                                if (can_fuse_shift) fused_shift[cand_id] = true;
+                                if (can_fuse_shift) {
+                                    fused_shift[cand_id] = true;
+                                    fused_one = true;
+                                }
                             } else if (cand.op == .mul_i64 and cand.b != ir.NONE_VAL) {
                                 const rhs_c = f.insts.items[cand.b];
                                 const is_pm1 = (rhs_c.op == .const_i64 and rhs_c.imm_i64 >= 3 and
@@ -455,12 +490,15 @@ pub const Arm64SsaBackend = struct {
                                 if (rhs_c.op != .const_i64) {
                                     if (inst.op == .add_i64 or (inst.op == .sub_i64 and cand_id == inst.b)) {
                                         fused_mul[cand_id] = true;
+                                        fused_one = true;
                                     }
                                 } else if (is_pm1 and inst.op == .add_i64) {
                                     fused_mul[cand_id] = true;
+                                    fused_one = true;
                                 }
                             } else if (cand.op == .mul_f64 and (inst.op == .add_f64 or (inst.op == .sub_f64 and cand_id == inst.b))) {
                                 fused_mul[cand_id] = true;
+                                fused_one = true;
                             }
                         }
                     }
@@ -1490,7 +1528,7 @@ pub const Arm64SsaBackend = struct {
                     return;
                 }
 
-                // 3. Immediate fast paths!
+                // 3. Immediate fast paths (including negative immediates via add<->sub flip)!
                 if (plan.locs[inst.b] == .inline_const) {
                     const imm = plan.locs[inst.b].inline_const;
                     if (inst.op == .add_i64 and imm >= 0 and imm <= 4095) {
@@ -1499,9 +1537,21 @@ pub const Arm64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, dst);
                         return;
                     }
+                    if (inst.op == .add_i64 and imm < 0 and imm >= -4095) {
+                        const ra = try self.loadValToReg(plan, inst.a, .x16);
+                        try self.asm_buf.subRegImm(dst, ra, @intCast(-imm));
+                        try self.storeRegToVal(plan, inst.id, dst);
+                        return;
+                    }
                     if (inst.op == .sub_i64 and imm >= 0 and imm <= 4095) {
                         const ra = try self.loadValToReg(plan, inst.a, .x16);
                         try self.asm_buf.subRegImm(dst, ra, @intCast(imm));
+                        try self.storeRegToVal(plan, inst.id, dst);
+                        return;
+                    }
+                    if (inst.op == .sub_i64 and imm < 0 and imm >= -4095) {
+                        const ra = try self.loadValToReg(plan, inst.a, .x16);
+                        try self.asm_buf.addRegImm(dst, ra, @intCast(-imm));
                         try self.storeRegToVal(plan, inst.id, dst);
                         return;
                     }
@@ -1576,8 +1626,8 @@ pub const Arm64SsaBackend = struct {
                     .div_i64 => try self.asm_buf.divRegReg(dst, ra, rb),
                     .mod_i64 => {
                         try self.asm_buf.divRegReg(.x8, ra, rb);
-                        try self.asm_buf.mulRegReg(.x8, .x8, rb);
-                        try self.asm_buf.subRegReg(dst, ra, .x8);
+                        // msub dst, x8, rb, ra -> dst = ra - x8 * rb (2 insns instead of 3!)
+                        try self.emitRaw32(0x9B008000 | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(ra)) << 10) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x8)) << 5) | @as(u32, @intFromEnum(dst)));
                     },
                     .bit_and => try self.asm_buf.andRegReg(dst, ra, rb),
                     .bit_or => try self.asm_buf.orrRegReg(dst, ra, rb),
@@ -1723,7 +1773,7 @@ pub const Arm64SsaBackend = struct {
             .select => {
                 if (plan.locs[inst.id] == .none) return;
                 const cond: arm64.Assembler.Cond = if (inst.a != ir.NONE_VAL and plan.fused_cmp[inst.a])
-                    cmpCond(f.insts.items[inst.a].op)
+                    cmpCondFor(f, f.insts.items[inst.a])
                 else blk: {
                     const rc = try self.loadValToReg(plan, inst.a, .x8);
                     try self.asm_buf.cmpRegImm(rc, 0);
@@ -1744,7 +1794,7 @@ pub const Arm64SsaBackend = struct {
                 }
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
-                const is_fp = (inst.a != ir.NONE_VAL and f.insts.items[inst.a].ty == .f64_t);
+                const is_fp = isFpCmp(f, inst);
                 if (is_fp) {
                     const da = try self.loadValToFpReg(plan, inst.a, FP_TMP_A);
                     const db = try self.loadValToFpReg(plan, inst.b, FP_TMP_B);
@@ -1754,6 +1804,10 @@ pub const Arm64SsaBackend = struct {
                     if (inst.b != ir.NONE_VAL) {
                         if (plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const >= 0 and plan.locs[inst.b].inline_const <= 4095) {
                             try self.asm_buf.cmpRegImm(ra, @intCast(plan.locs[inst.b].inline_const));
+                        } else if (plan.locs[inst.b] == .inline_const and plan.locs[inst.b].inline_const < 0 and plan.locs[inst.b].inline_const >= -4095) {
+                            // cmn ra, #(-imm) == adds xzr, ra, #(-imm) (1 instruction for negative comparisons!)
+                            const mag: u32 = @intCast(-plan.locs[inst.b].inline_const);
+                            try self.emitRaw32(0xB100001F | (mag << 10) | (@as(u32, @intFromEnum(ra)) << 5));
                         } else {
                             const rb = try self.loadValToReg(plan, inst.b, .x17);
                             try self.asm_buf.cmpRegReg(ra, rb);
@@ -1764,7 +1818,7 @@ pub const Arm64SsaBackend = struct {
                 }
                 if (plan.fused_cmp[inst.id] or plan.locs[inst.id] == .none) return;
                 const dst = destReg(plan, inst.id, .x16);
-                try self.asm_buf.cset(dst, cmpCond(inst.op));
+                try self.asm_buf.cset(dst, cmpCondFor(f, inst));
                 try self.storeRegToVal(plan, inst.id, dst);
             },
             .alloc_stack_obj => {
@@ -2000,41 +2054,56 @@ pub const Arm64SsaBackend = struct {
                 }
             },
             .str_concat => {
-                // Convert non-string operands to SimpleStr on the fly, then concat in 1 bump alloc!
+                // Load BOTH raw operands BEFORE any call or SP adjustment so spilled operands
+                // read unshifted [sp, #off] and caller-saved regs are never clobbered mid-op!
                 const aty = f.insts.items[inst.a].ty;
                 const bty = f.insts.items[inst.b].ty;
-                // Keep b safe in x17/stack if a needs a conversion call; save converted a in x19? No, save on stack or use x0/x1.
-                // Safest: convert a -> push/keep, convert b -> x1, pop a -> x0, call concat!
                 if (aty == .f64_t) {
-                    const da = try self.loadValToFpReg(plan, inst.a, 0);
-                    try self.emitFmovFpToFp(0, da);
-                    try self.emitCallSymbol("__home_rt_f64_to_str");
-                } else if (aty != .js_string_t) {
-                    const ra = try self.loadValToReg(plan, inst.a, .x0);
-                    if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
-                    try self.emitCallSymbol("__home_rt_i64_to_str");
+                    const da = try self.loadValToFpReg(plan, inst.a, FP_TMP_A);
+                    try self.emitFmovFpToGpr(.x16, da);
                 } else {
-                    const ra = try self.loadValToReg(plan, inst.a, .x0);
-                    if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                    const ra = try self.loadValToReg(plan, inst.a, .x16);
+                    if (ra != .x16) try self.asm_buf.movRegReg(.x16, ra);
                 }
-                if (bty != .js_string_t) {
-                    // Save x0 across b conversion call!
-                    try self.asm_buf.stpPreIndex(.x0, .x0, .sp, -16);
-                    if (bty == .f64_t) {
-                        const db = try self.loadValToFpReg(plan, inst.b, 0);
-                        try self.emitFmovFpToFp(0, db);
+                if (bty == .f64_t) {
+                    const db = try self.loadValToFpReg(plan, inst.b, FP_TMP_B);
+                    try self.emitFmovFpToGpr(.x17, db);
+                } else {
+                    const rb = try self.loadValToReg(plan, inst.b, .x17);
+                    if (rb != .x17) try self.asm_buf.movRegReg(.x17, rb);
+                }
+
+                // Convert a -> x0 (preserving b in [sp] if a calls a helper)
+                if (aty != .js_string_t) {
+                    try self.asm_buf.stpPreIndex(.x17, .x17, .sp, -16);
+                    if (aty == .f64_t) {
+                        try self.emitFmovGprToFp(0, .x16);
                         try self.emitCallSymbol("__home_rt_f64_to_str");
                     } else {
-                        const rb = try self.loadValToReg(plan, inst.b, .x0);
-                        if (rb != .x0) try self.asm_buf.movRegReg(.x0, rb);
+                        try self.asm_buf.movRegReg(.x0, .x16);
+                        try self.emitCallSymbol("__home_rt_i64_to_str");
+                    }
+                    try self.asm_buf.ldpPostIndex(.x17, .x16, .sp, 16);
+                } else {
+                    try self.asm_buf.movRegReg(.x0, .x16);
+                }
+
+                // Convert b -> x1 (preserving str(a) in [sp] if b calls a helper)
+                if (bty != .js_string_t) {
+                    try self.asm_buf.stpPreIndex(.x0, .x0, .sp, -16);
+                    if (bty == .f64_t) {
+                        try self.emitFmovGprToFp(0, .x17);
+                        try self.emitCallSymbol("__home_rt_f64_to_str");
+                    } else {
+                        try self.asm_buf.movRegReg(.x0, .x17);
                         try self.emitCallSymbol("__home_rt_i64_to_str");
                     }
                     try self.asm_buf.movRegReg(.x1, .x0);
                     try self.asm_buf.ldpPostIndex(.x0, .x16, .sp, 16);
                 } else {
-                    const rb = try self.loadValToReg(plan, inst.b, .x1);
-                    if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                    try self.asm_buf.movRegReg(.x1, .x17);
                 }
+
                 try self.emitCallSymbol("__home_rt_str_concat_simple");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
@@ -2172,7 +2241,7 @@ pub const Arm64SsaBackend = struct {
                     return;
                 }
 
-                const cond: arm64.Assembler.Cond = cmpCond(f.insts.items[inst.a].op);
+                const cond: arm64.Assembler.Cond = cmpCondFor(f, f.insts.items[inst.a]);
                 if (next_bid != null and next_bid.? == inst.target_block) {
                     const inv = invertCond(cond);
                     const e_pos = self.asm_buf.getPosition();
@@ -2247,4 +2316,122 @@ test "Arm64SsaBackend lowers SSA IR to Mach-O, ELF64, and Windows ARM64 COFF obj
         try testing.expectEqual(@as(usize, 1), res.func_count);
         try testing.expect(res.code_bytes >= 16);
     }
+}
+
+test "Arm64SsaBackend dual-mul/shift fusion, IEEE-754 NaN fcmp, and msub mod execute accurately on ARM64" {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const testing = std.testing;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    // fn hypotSq(a, b) = (a * a) + (b * b) -> 3*3 + 4*4 = 25
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "hypotSq", .i64_t);
+        try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+        const bb0 = try f.addBlock();
+        const p0 = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const p1 = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const m0 = try f.emit(bb0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = p0, .b = p0 });
+        const m1 = try f.emit(bb0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = p1, .b = p1 });
+        const s = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = m0, .b = m1 });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = s });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // fn shiftSum(a, b) = (a << 2) + (b << 3) -> (3<<2) + (5<<3) = 12 + 40 = 52
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "shiftSum", .i64_t);
+        try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+        const bb0 = try f.addBlock();
+        const p0 = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const p1 = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const k2 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 2 });
+        const k3 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+        const s0 = try f.emit(bb0, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = p0, .b = k2 });
+        const s1 = try f.emit(bb0, .{ .id = 0, .op = .shl, .ty = .i64_t, .a = p1, .b = k3 });
+        const s = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s0, .b = s1 });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = s });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // fn nanCheck(a: f64, b: f64) = (a < b ? 1 : 0) + (a <= b ? 2 : 0) -> MUST be 0 when a is NaN!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "nanCheck", .i64_t);
+        try f.param_types.appendSlice(testing.allocator, &.{ .f64_t, .f64_t });
+        const bb0 = try f.addBlock();
+        const p0 = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 0 });
+        const p1 = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .f64_t, .imm_i64 = 1 });
+        const z = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+        const c1 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+        const c2 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 2 });
+        const lt = try f.emit(bb0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = p0, .b = p1 });
+        const s1 = try f.emit(bb0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = lt, .b = c1, .c = z });
+        const le = try f.emit(bb0, .{ .id = 0, .op = .cmp_le, .ty = .bool_t, .a = p0, .b = p1 });
+        const s2 = try f.emit(bb0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = le, .b = c2, .c = z });
+        const tot = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s1, .b = s2 });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = tot });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // fn main(): calls all 3 + msub mod -> returns 0 on full match, non-zero otherwise!
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
+        const bb0 = try f.addBlock();
+        const k3 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 3 });
+        const k4 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 4 });
+        const k5 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 5 });
+        const a1 = try f.emitCallArgs(&.{ k3, k4 });
+        const r1 = try f.emit(bb0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("hypotSq"), .args_start = a1.start, .args_len = a1.len });
+        const a2 = try f.emitCallArgs(&.{ k3, k5 });
+        const r2 = try f.emit(bb0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("shiftSum"), .args_start = a2.start, .args_len = a2.len });
+        const nan_v = try f.emit(bb0, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = std.math.nan(f64) });
+        const one_f = try f.emit(bb0, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = 1.0 });
+        const a3 = try f.emitCallArgs(&.{ nan_v, one_f });
+        const r3 = try f.emit(bb0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("nanCheck"), .args_start = a3.start, .args_len = a3.len });
+        // r1(25) + r2(52) + r3(0) = 77; 77 + (-7) = 70; 70 % 5 = 0!
+        const s12 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = r1, .b = r2 });
+        const s123 = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s12, .b = r3 });
+        const km7 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -7 });
+        const shifted = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = s123, .b = km7 });
+        const k70 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 70 });
+        const diff = try f.emit(bb0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = shifted, .b = k70 });
+        // Also check 23 % 5 == 3 -> (23 % 5) - 3 == 0
+        const k23 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 23 });
+        const rem = try f.emit(bb0, .{ .id = 0, .op = .mod_i64, .ty = .i64_t, .a = k23, .b = k5 });
+        const rem_err = try f.emit(bb0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = rem, .b = k3 });
+        const total_err = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = diff, .b = rem_err });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = total_err });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    try mod.verify();
+    const obj_path = "/tmp/home_aot_arm64_exec_test.o";
+    const exe_path = "/tmp/home_aot_arm64_exec_test";
+    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+    defer Io.Dir.cwd().deleteFile(io, exe_path) catch {};
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    var res = try be.emitModuleObject(io, &mod, obj_path, "fusion_nan.ts");
+    defer res.deinit(testing.allocator);
+
+    const cc = try std.process.run(testing.allocator, io, .{ .argv = &.{ "cc", obj_path, "-o", exe_path } });
+    defer testing.allocator.free(cc.stdout);
+    defer testing.allocator.free(cc.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cc.term);
+
+    const sign = try std.process.run(testing.allocator, io, .{ .argv = &.{ "codesign", "--sign", "-", "--force", exe_path } });
+    defer testing.allocator.free(sign.stdout);
+    defer testing.allocator.free(sign.stderr);
+
+    const run = try std.process.run(testing.allocator, io, .{ .argv = &.{exe_path} });
+    defer testing.allocator.free(run.stdout);
+    defer testing.allocator.free(run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
 }
