@@ -434,6 +434,57 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\console.log("nullish", z0 ?? 99);
         \\const fTern = 1 > 2 ? 10 : 2.5;
         \\console.log("mixedTern", fTern);
+        \\
+        \\// Wave 2 parity: BCE in-place array transform, pow2 mod, class extends/super, Number/Math, casts, rich string/array methods!
+        \\function scaleInPlace(a: number[]): number {
+        \\  for (let i = 0; i < a.length; i++) {
+        \\    a[i] = a[i] * 2 + 1;
+        \\  }
+        \\  return a.length;
+        \\}
+        \\const bceArr = [1, 2, 3, 4, 5];
+        \\scaleInPlace(bceArr);
+        \\console.log("bce", bceArr.join(","), (-5) % 2, (-7) % 4, 7 % 4, (-16) / 4);
+        \\
+        \\class Animal {
+        \\  legs = 4;
+        \\  weight: number;
+        \\  constructor(w: number) {
+        \\    this.weight = w;
+        \\  }
+        \\  mass(): number {
+        \\    return this.weight * 2;
+        \\  }
+        \\}
+        \\class Dog extends Animal {
+        \\  bonus = 3;
+        \\  constructor(w: number) {
+        \\    super(w + 1);
+        \\  }
+        \\  score(): number {
+        \\    return super.mass() + this.legs + this.bonus;
+        \\  }
+        \\}
+        \\const dog = new Dog(10);
+        \\console.log("inherit", dog.legs, dog.weight, dog.mass(), dog.score());
+        \\
+        \\console.log("numPred",
+        \\  Number.isNaN(NaN) ? 1 : 0, Number.isNaN(42) ? 1 : 0,
+        \\  Number.isFinite(Infinity) ? 1 : 0, Number.isFinite(42.5) ? 1 : 0,
+        \\  Number.isInteger(5.0) ? 1 : 0, Number.isInteger(5.25) ? 1 : 0,
+        \\  isNaN(NaN) ? 1 : 0, isFinite(10.5) ? 1 : 0);
+        \\console.log("math2", Math.fround(1.5), Math.cbrt(27), Math.expm1(0), Math.log1p(0));
+        \\let pwr = 3;
+        \\pwr **= 2;
+        \\let greet = "hi";
+        \\greet += "!";
+        \\console.log("casts", String(42), String(true), Number("  12.5 "), +"3.25", Boolean(0) ? 1 : 0, Boolean(5) ? 1 : 0, pwr, greet, "ok=" + true);
+        \\const rawStr = "  Home AOT  ";
+        \\console.log("str2", rawStr.trim(), rawStr.trim().toUpperCase(), rawStr.trim().toLowerCase(), rawStr.trim().endsWith("AOT") ? 1 : 0, "ab".repeat(3), "abcdef".substring(4, 1));
+        \\const xs = [10, 20, 30, 40];
+        \\console.log("arr2", xs.indexOf(30), xs.indexOf(99), xs.includes(20) ? 1 : 0, xs.slice(1, 3).join("-"));
+        \\xs.reverse();
+        \\console.log("arrRev", xs.join(","));
     ;
 
     const helper_path = dir ++ "/helper.ts";

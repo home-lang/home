@@ -347,3 +347,68 @@ console.log("math", 2 ** 3, Math.hypot(3, 4), Math.round(3.5), apply(mult, 14));
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Wave 2 features (extends/super, BCE, Number/Math, casts, rich string/array methods)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-wave2-'))
+  try {
+    const src = `class Animal {
+  legs = 4;
+  weight: number;
+  constructor(w: number) {
+    this.weight = w;
+  }
+  mass(): number {
+    return this.weight * 2;
+  }
+}
+
+class Dog extends Animal {
+  bonus = 3;
+  constructor(w: number) {
+    super(w + 1);
+  }
+  score(): number {
+    return super.mass() + this.legs + this.bonus;
+  }
+}
+
+function scaleInPlace(a: number[]): number {
+  for (let i = 0; i < a.length; i++) {
+    a[i] = a[i] * 2 + 1;
+  }
+  return a.length;
+}
+
+const bceArr = [1, 2, 3, 4, 5];
+scaleInPlace(bceArr);
+const dog = new Dog(10);
+let pwr = 3;
+pwr **= 2;
+let greet = "hi";
+greet += "!";
+const rawStr = "  Home AOT  ";
+const xs = [10, 20, 30, 40];
+console.log("bce", bceArr.join(","), (-5) % 2, (-7) % 4, (-16) / 4);
+console.log("inherit", dog.legs, dog.weight, dog.mass(), dog.score());
+console.log("numPred", Number.isNaN(NaN) ? 1 : 0, Number.isFinite(Infinity) ? 1 : 0, Number.isInteger(5.0) ? 1 : 0, Number.isInteger(5.25) ? 1 : 0);
+console.log("math2", Math.fround(1.5), Math.cbrt(27), Math.expm1(0), Math.log1p(0));
+console.log("casts", String(42), String(true), Number("  12.5 "), +"3.25", Boolean(0) ? 1 : 0, pwr, greet, "ok=" + true);
+console.log("str2", rawStr.trim(), rawStr.trim().toUpperCase(), rawStr.trim().toLowerCase(), rawStr.trim().endsWith("AOT") ? 1 : 0, "ab".repeat(3), "abcdef".substring(4, 1));
+console.log("arr2", xs.indexOf(30), xs.indexOf(99), xs.includes(20) ? 1 : 0, xs.slice(1, 3).join("-"));
+xs.reverse();
+console.log("arrRev", xs.join(","));
+`
+    const tsFile = join(dir, 'wave2.ts')
+    const outBin = join(dir, 'wave2_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'Wave 2 AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
