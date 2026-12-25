@@ -162,6 +162,7 @@ pub const Opcode = enum(u8) {
     packed_array_sum_f64,
     alloc_closure,
     call_closure,
+    load_closure_env,
     alloc_cell,
     load_cell,
     store_cell,

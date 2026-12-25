@@ -1422,7 +1422,7 @@ fn promoteNonEscapingObjectsAndSroa(allocator: std.mem.Allocator, f: *ir.Functio
     for (f.insts.items) |inst| {
         if (inst.dead) continue;
         switch (inst.op) {
-            .ret, .throw_exc, .coro_suspend, .print_val, .print_i64, .print_f64, .print_str => {
+            .ret, .throw_exc, .coro_suspend, .print_val, .print_i64, .print_f64, .print_str, .alloc_closure => {
                 if (inst.a != ir.NONE_VAL) escapes[inst.a] = true;
             },
             .store_field, .store_local, .set_prop_ic, .array_push, .set_elem, .packed_array_push, .set_packed_elem, .store_cell => {

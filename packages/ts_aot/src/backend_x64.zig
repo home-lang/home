@@ -1547,13 +1547,17 @@ pub const X64SsaBackend = struct {
                 } else {
                     try self.asm_buf.xorRegReg(self.argReg(0), self.argReg(0));
                 }
-                try self.asm_buf.xorRegReg(self.argReg(1), self.argReg(1));
+                if (inst.a != ir.NONE_VAL) {
+                    const a1 = self.argReg(1);
+                    const env_r = try self.loadValToReg(plan, inst.a, a1);
+                    if (env_r != a1) try self.asm_buf.movRegReg(a1, env_r);
+                } else {
+                    try self.asm_buf.xorRegReg(self.argReg(1), self.argReg(1));
+                }
                 _ = try self.emitCallSymbol("__home_rt_closure_new_simple");
                 try self.storeRegToVal(plan, inst.id, .rax);
             },
             .call_closure => {
-                const clo_r = try self.loadValToReg(plan, inst.a, .r10);
-                try self.asm_buf.movRegMem(.r10, clo_r, 0); // SimpleClosure.fn_ptr
                 const args = f.argSlice(inst);
                 const max_regs: usize = if (self.abi == .win64) 4 else 6;
                 var gpr_idx: usize = 0;
@@ -1577,6 +1581,9 @@ pub const X64SsaBackend = struct {
                         }
                     }
                 }
+                const clo_r = try self.loadValToReg(plan, inst.a, .rax);
+                try self.asm_buf.movRegMem(.r10, clo_r, 0); // SimpleClosure.fn_ptr
+                try self.asm_buf.movRegMem(.r11, clo_r, 8); // SimpleClosure.env_ptr (hidden reg r11)
                 // call r10 -> 41 FF D2
                 try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x41, 0xFF, 0xD2 });
                 if (inst.ty != .void_t) {
@@ -1593,6 +1600,10 @@ pub const X64SsaBackend = struct {
                         .target_bb = cb,
                     });
                 }
+            },
+            .load_closure_env => {
+                if (plan.locs[inst.id] == .none) return;
+                try self.storeRegToVal(plan, inst.id, .r11);
             },
             .throw_exc => {
                 const a0 = self.argReg(0);

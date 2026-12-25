@@ -2441,9 +2441,8 @@ pub const Arm64SsaBackend = struct {
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
             .call_closure => {
-                // Load fn_ptr into x17 (never touched by x0..x7 arg loads or loadValToFpReg's x16!).
-                const clo_r = try self.loadValToReg(plan, inst.a, .x17);
-                try self.asm_buf.ldrRegMem(.x17, clo_r, 0); // SimpleClosure.fn_ptr at +0
+                // Load args FIRST into x0..x7/d0..d7 (never touches x9..x15 or x19..x28),
+                // THEN load fn_ptr -> x17 and env_ptr -> x15 from SimpleClosure { fn_ptr, env_ptr }!
                 const args = f.argSlice(inst);
                 const gpr_regs = [_]arm64.Assembler.Register{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 };
                 var gpr_idx: usize = 0;
@@ -2463,6 +2462,9 @@ pub const Arm64SsaBackend = struct {
                         }
                     }
                 }
+                const clo_r = try self.loadValToReg(plan, inst.a, .x16);
+                try self.asm_buf.ldrRegMem(.x17, clo_r, 0); // SimpleClosure.fn_ptr at +0
+                try self.asm_buf.ldrRegMem(.x15, clo_r, 8); // SimpleClosure.env_ptr at +8 (passed in hidden reg x15)
                 try self.emitRaw32(0xD63F0220); // blr x17
                 if (inst.ty != .void_t) {
                     if (inst.ty == .f64_t) {
@@ -2477,6 +2479,10 @@ pub const Arm64SsaBackend = struct {
                     try branches.append(self.allocator, .{ .pos = bpos, .target_bb = cb, .kind = .cbnz, .reg = .x0 });
                     try self.emitRaw32(0xB5000000);
                 }
+            },
+            .load_closure_env => {
+                if (plan.locs[inst.id] == .none) return;
+                try self.storeRegToVal(plan, inst.id, .x15);
             },
             .typeof_val => {
                 if (plan.locs[inst.id] == .none) return;
@@ -2498,7 +2504,12 @@ pub const Arm64SsaBackend = struct {
                 } else {
                     try self.asm_buf.movRegImm64(.x0, 0);
                 }
-                try self.asm_buf.movRegImm64(.x1, 0);
+                if (inst.a != ir.NONE_VAL) {
+                    const env_r = try self.loadValToReg(plan, inst.a, .x1);
+                    if (env_r != .x1) try self.asm_buf.movRegReg(.x1, env_r);
+                } else {
+                    try self.asm_buf.movRegImm64(.x1, 0);
+                }
                 try self.emitCallSymbol("__home_rt_closure_new_simple");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
