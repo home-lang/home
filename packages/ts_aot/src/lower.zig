@@ -15,6 +15,7 @@ const hir_mod = @import("hir");
 const Hir = hir_mod.Hir;
 const NodeId = hir_mod.NodeId;
 const StringInterner = @import("string_interner").Interner;
+const ts_lexer = @import("ts_lexer");
 const aot_rt = @import("aot_rt");
 const ir = @import("ir.zig");
 const mg = @import("module_graph.zig");
@@ -42,6 +43,24 @@ const ClassDeclRef = struct {
     mod: *const mg.LoadedModule,
     node: NodeId,
 };
+
+const CookedStr = struct {
+    text: []const u8,
+    owned: bool,
+    fn deinit(self: CookedStr, allocator: std.mem.Allocator) void {
+        if (self.owned) allocator.free(self.text);
+    }
+};
+
+/// Cook raw ECMAScript string literal escapes (`\n`, `\"`, `\\`, `\xHH`, `\uHHHH`, etc.).
+/// Zero-allocation fast path when no backslash is present.
+fn cookStringLiteral(allocator: std.mem.Allocator, raw: []const u8) !CookedStr {
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) return .{ .text = raw, .owned = false };
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try ts_lexer.appendCookedStringText(allocator, raw, &out);
+    return .{ .text = try out.toOwnedSlice(allocator), .owned = true };
+}
 
 pub const LowerContext = struct {
     allocator: std.mem.Allocator,
@@ -131,8 +150,10 @@ pub const LowerContext = struct {
                                     next_int = v + 1;
                                 }
                             } else if (mod.hir.kindOf(op.value) == .literal_string) {
-                                const sv = mod.sint.get(hir_mod.literalStringOf(&mod.hir, op.value).value);
-                                try ctx.enum_members.put(full_key, .{ .str = sv });
+                                const raw_sv = mod.sint.get(hir_mod.literalStringOf(&mod.hir, op.value).value);
+                                const cooked = try cookStringLiteral(allocator, raw_sv);
+                                if (cooked.owned) try ctx.owned_keys.append(allocator, @constCast(cooked.text));
+                                try ctx.enum_members.put(full_key, .{ .str = cooked.text });
                             }
                         }
                     },
@@ -1149,9 +1170,11 @@ const FnBuilder = struct {
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (bv) 1 else 0 });
             },
             .literal_string => {
-                const s = self.sint.get(hir_mod.literalStringOf(self.hir, id).value);
-                _ = try self.const_pool.internString(s);
-                const sid = try self.ctx.module_ir.addString(s);
+                const raw_s = self.sint.get(hir_mod.literalStringOf(self.hir, id).value);
+                const cooked = try cookStringLiteral(self.allocator, raw_s);
+                defer cooked.deinit(self.allocator);
+                _ = try self.const_pool.internString(cooked.text);
+                const sid = try self.ctx.module_ir.addString(cooked.text);
                 return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
             },
             .literal_regex => {
@@ -1726,12 +1749,16 @@ const FnBuilder = struct {
                 if (std.mem.eql(u8, cname, "RegExp")) {
                     const args_hir = hir_mod.callArgs(self.hir, id);
                     if (args_hir.len >= 1 and self.hir.kindOf(args_hir[0]) == .literal_string) {
-                        const pattern = self.sint.get(hir_mod.literalStringOf(self.hir, args_hir[0]).value);
-                        const flags = if (args_hir.len >= 2 and self.hir.kindOf(args_hir[1]) == .literal_string)
+                        const raw_pat = self.sint.get(hir_mod.literalStringOf(self.hir, args_hir[0]).value);
+                        const cooked_pat = try cookStringLiteral(self.allocator, raw_pat);
+                        defer cooked_pat.deinit(self.allocator);
+                        const raw_flags = if (args_hir.len >= 2 and self.hir.kindOf(args_hir[1]) == .literal_string)
                             self.sint.get(hir_mod.literalStringOf(self.hir, args_hir[1]).value)
                         else
                             "";
-                        const rx_id = try self.const_pool.compileRegex(pattern, flags);
+                        const cooked_flags = try cookStringLiteral(self.allocator, raw_flags);
+                        defer cooked_flags.deinit(self.allocator);
+                        const rx_id = try self.const_pool.compileRegex(cooked_pat.text, cooked_flags.text);
                         const bc = self.const_pool.regexes.items[rx_id].bytecode;
                         const bc_sid = try self.ctx.module_ir.addString(bc);
                         const v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = bc_sid });
@@ -3426,9 +3453,11 @@ const FnBuilder = struct {
                 .imm_i64 = if (hir_mod.literalBoolOf(ohir, nid)) 1 else 0,
             }),
             .literal_string => blk: {
-                const s = osint.get(hir_mod.literalStringOf(ohir, nid).value);
-                _ = try self.const_pool.internString(s);
-                const sid = try self.ctx.module_ir.addString(s);
+                const raw_s = osint.get(hir_mod.literalStringOf(ohir, nid).value);
+                const cooked = try cookStringLiteral(self.allocator, raw_s);
+                defer cooked.deinit(self.allocator);
+                _ = try self.const_pool.internString(cooked.text);
+                const sid = try self.ctx.module_ir.addString(cooked.text);
                 break :blk try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
             },
             else => null,
