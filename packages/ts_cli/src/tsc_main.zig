@@ -17090,6 +17090,14 @@ test "tsc_main: a type-only enum or namespace used as a value names the import" 
     });
 }
 
+test "tsc_main: extensionless dynamic import under nodenext asks for an extension" {
+    try expectProjectCodes(.{
+        .options = "\"module\":\"nodenext\",\"moduleResolution\":\"nodenext\"",
+        .files = &.{.{ "/proj/a.mts", "import('./foo');" }},
+        .codes = &.{2834},
+    });
+}
+
 test "tsc_main: rewriteRelativeImportExtensions from tsconfig permits ts specifiers" {
     const files = [_][2][]const u8{ .{ "/proj/b.ts", "export const b = 1;" }, .{ "/proj/a.ts", "import { b } from './b.ts';\nb;" } };
     const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";

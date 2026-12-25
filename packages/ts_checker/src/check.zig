@@ -129802,11 +129802,15 @@ pub const Checker = struct {
                                 // A module specifier is not a Node global name.
                                 // Program ambient exports and filesystem resolution
                                 // own dynamic imports just as they own static ones.
-                                if (!try self.importTypeModuleExists(args[0], spec)) {
+                                // An extensionless relative path never resolves in
+                                // ECMAScript mode, so its own diagnostic takes the
+                                // place of the unresolved-module one.
+                                if (try self.checkNodeEsmRelativeImportExtensionDiagnostic(args[0], spec, true)) {
+                                    // Reported.
+                                } else if (!try self.importTypeModuleExists(args[0], spec)) {
                                     const message = try std.fmt.allocPrint(self.diag_arena.allocator(), "Cannot find module '{s}' or its corresponding type declarations.", .{spec});
                                     try self.reportOnce(args[0], TsCodes.cannot_find_module, message);
                                 } else {
-                                    _ = try self.checkNodeEsmRelativeImportExtensionDiagnostic(args[0], spec, true);
                                     try self.checkImportingTsExtensionSpecifier(args[0], spec, false);
                                 }
                             } else if (self.isKnownNodeBuiltinSpecifier(spec) and !try self.hasExplicitAmbientModuleName(args[0], spec)) {
