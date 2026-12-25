@@ -13559,7 +13559,7 @@ pub const Parser = struct {
 
         const inner = try self.parseTypeAnnotation();
         const close = try self.expectClosingMatch(.close_paren, "')' to close grouped type", open_tok.span.start, "(", ")");
-        _ = close;
+        try self.builder.addTypeParens(inner, .{ .start = open_tok.span.start, .end = close.span.end });
         return inner;
     }
 

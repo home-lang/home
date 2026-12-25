@@ -1182,6 +1182,14 @@ pub const ObjectTypePayload = struct {
 // Hir storage
 // ============================================================================
 
+/// Grouping parentheses written around a type node.
+pub const TypeParens = struct {
+    /// Number of nested pairs (`((T))` is 2).
+    count: u32,
+    /// Outermost pair, from its `(` to just past its `)`.
+    span: Span,
+};
+
 /// Cold side-table for rare fields. Per Tier 1 §11.4: JSDoc text,
 /// original-source comments, debug strings — all kept off the hot path.
 pub const ColdData = struct {
@@ -1197,12 +1205,17 @@ pub const ColdData = struct {
     /// adding the field to the hot `InterfaceMemberPayload`. Mirrors
     /// `computedPropertyNames35_ES{5,6}`.
     interface_member_key_expr: std.AutoHashMapUnmanaged(NodeId, NodeId),
+    /// Maps a type node → the grouping parentheses written around it.
+    /// HIR drops the parentheses themselves, but a printer needs them:
+    /// `(A | B)[]` and `A | B[]` are different types.
+    type_parens: std.AutoHashMapUnmanaged(NodeId, TypeParens),
 
     pub fn empty() ColdData {
         return .{
             .jsdoc = .empty,
             .debug_names = .empty,
             .interface_member_key_expr = .empty,
+            .type_parens = .empty,
         };
     }
 
@@ -1210,6 +1223,7 @@ pub const ColdData = struct {
         self.jsdoc.deinit(gpa);
         self.debug_names.deinit(gpa);
         self.interface_member_key_expr.deinit(gpa);
+        self.type_parens.deinit(gpa);
     }
 };
 
@@ -3142,6 +3156,14 @@ pub const Builder = struct {
         return id;
     }
 
+    /// Record one more pair of grouping parentheses around a type node.
+    /// `span` runs from the `(` to just past the `)`.
+    pub fn addTypeParens(self: *Builder, node: NodeId, span: Span) !void {
+        const entry = try self.hir.cold.type_parens.getOrPut(self.hir.gpa, node);
+        const inner: u32 = if (entry.found_existing) entry.value_ptr.count else 0;
+        entry.value_ptr.* = .{ .count = inner + 1, .span = span };
+    }
+
     /// Record the computed key-expression for an `interface_member`
     /// (declared with `[expr]:` form). Stored in `ColdData` rather
     /// than the hot payload because only a handful of interface
@@ -3764,6 +3786,11 @@ pub fn interfaceMemberOf(hir: *const Hir, id: NodeId) InterfaceMemberPayload {
 pub fn interfaceMemberKeyExpr(hir: *const Hir, id: NodeId) NodeId {
     if (hir.kindOf(id) != .interface_member) return none_node_id;
     return hir.cold.interface_member_key_expr.get(id) orelse none_node_id;
+}
+
+/// Grouping parentheses written around a type node, if any.
+pub fn typeParensOf(hir: *const Hir, id: NodeId) ?TypeParens {
+    return hir.cold.type_parens.get(id);
 }
 
 pub fn objectTypeOf(hir: *const Hir, id: NodeId) ObjectTypePayload {

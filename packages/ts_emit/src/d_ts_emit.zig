@@ -2604,6 +2604,16 @@ pub const Emitter = struct {
     }
 
     fn emitTypeNode(self: *Emitter, node: NodeId) anyerror!void {
+        const parens = hir_mod.typeParensOf(self.hir, node) orelse return self.emitBareTypeNode(node);
+        try self.mapAt(parens.span.start);
+        for (0..parens.count) |_| try self.write("(");
+        try self.emitBareTypeNode(node);
+        for (0..parens.count) |_| try self.write(")");
+        try self.mapAt(parens.span.end);
+    }
+
+    /// Emit a type node without the grouping parentheses written around it.
+    fn emitBareTypeNode(self: *Emitter, node: NodeId) anyerror!void {
         const span = self.hir.spanOf(node);
         try self.mapAt(span.start);
         switch (self.hir.kindOf(node)) {
@@ -3574,5 +3584,34 @@ test "d.ts: interfaces, object types, and classes preserve index signatures" {
             "    [k: string]: number;\n" ++
             "}\n",
         em.out.items,
+    );
+}
+
+fn emitTestSource(src: []const u8) ![]u8 {
+    const s = try newSetup(src);
+    defer destroySetup(s);
+    var em = Emitter.init(T.allocator, &s.hir, &s.sint, .{ .indent = "    ", .multiline_object_types = true });
+    defer em.deinit();
+    em.setSource(src);
+    try em.emitSourceFile(s.root);
+    return T.allocator.dupe(u8, em.out.items);
+}
+
+/// The source is already in the form TypeScript 5.9.3 writes, so the emitter
+/// must hand it back unchanged.
+fn expectEmitUnchanged(src: []const u8) !void {
+    const out = try emitTestSource(src);
+    defer T.allocator.free(out);
+    try T.expectEqualStrings(src, out);
+}
+
+test "d.ts: written type parentheses survive declaration emission" {
+    try expectEmitUnchanged(
+        \\export type Items = (string | number)[];
+        \\export type Callback = (() => void) | string;
+        \\export type Keys<T> = keyof (T | string);
+        \\export type Nested = ((string | number));
+        \\export type Chosen<T> = (T extends string ? 1 : 2) extends 1 ? "y" : "n";
+        \\
     );
 }
