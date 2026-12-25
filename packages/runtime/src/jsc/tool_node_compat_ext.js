@@ -12943,15 +12943,118 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       return sock;
     }
 
+    function matchDnsWildcard(host, pattern) {
+      const h = host.toLowerCase();
+      const p = pattern.toLowerCase();
+      if (h === p) return true;
+      if (!p.includes('*')) return false;
+      const pParts = p.split('.');
+      const hParts = h.split('.');
+      if (pParts.length !== hParts.length || pParts.length < 3) return false;
+      for (let i = 1; i < pParts.length; i++) {
+        if (pParts[i].includes('*') || pParts[i] !== hParts[i]) return false;
+      }
+      const firstP = pParts[0];
+      const firstH = hParts[0];
+      if (firstP.startsWith('xn--') || firstH.startsWith('xn--')) return false;
+      const starIdx = firstP.indexOf('*');
+      if (starIdx !== firstP.lastIndexOf('*')) return false;
+      const prefix = firstP.slice(0, starIdx);
+      const suffix = firstP.slice(starIdx + 1);
+      return firstH.length >= prefix.length + suffix.length &&
+        firstH.startsWith(prefix) && firstH.endsWith(suffix);
+    }
+
+    function checkServerIdentity(hostname, cert) {
+      if (!cert || typeof cert !== 'object') {
+        return nodeErr('ERR_TLS_CERT_ALTNAME_INVALID', 'Certificate is empty');
+      }
+      const subject = cert.subject;
+      let altNames = cert.subjectaltname;
+      let dnsNames = [];
+      let ips = [];
+      let uriNames = [];
+      if (typeof altNames === 'string' && altNames.length > 0) {
+        const parts = altNames.split(/,\s*/);
+        for (let i = 0; i < parts.length; i++) {
+          const item = parts[i];
+          if (item.startsWith('DNS:')) dnsNames.push(item.slice(4));
+          else if (item.startsWith('IP Address:')) ips.push(item.slice(11));
+          else if (item.startsWith('URI:')) uriNames.push(item.slice(4));
+        }
+      }
+      let host = String(hostname);
+      if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+      const ipVer = typeof netBase.isIP === 'function' ? netBase.isIP(host) : 0;
+      let valid = false;
+      let reason = 'Unknown reason';
+      if (ipVer !== 0) {
+        valid = ips.some((ip) => ip.toLowerCase() === host.toLowerCase());
+        if (!valid) reason = `IP: ${host} is not in the cert's list: ${ips.join(', ')}`;
+      } else {
+        const normHost = host.endsWith('.') ? host.slice(0, -1) : host;
+        if (dnsNames.length > 0) {
+          valid = dnsNames.some((pattern) => matchDnsWildcard(normHost, pattern));
+          if (!valid) reason = `Host: ${normHost}. is not in the cert's altnames: ${altNames}`;
+        } else if (subject && subject.CN) {
+          const cns = Array.isArray(subject.CN) ? subject.CN : [subject.CN];
+          valid = cns.some((cn) => matchDnsWildcard(normHost, String(cn)));
+          if (!valid) reason = `Host: ${normHost}. is not cert's CN: ${cns[0]}`;
+        } else if (uriNames.length > 0) {
+          reason = `Host: ${normHost}. is not in the cert's altnames: ${altNames}`;
+        } else {
+          reason = 'Cert does not contain a DNS name';
+        }
+      }
+      if (!valid) {
+        const err = new Error(`Hostname/IP does not match certificate's altnames: ${reason}`);
+        err.reason = reason;
+        err.host = hostname;
+        err.cert = cert;
+        err.code = 'ERR_TLS_CERT_ALTNAME_INVALID';
+        return err;
+      }
+      return undefined;
+    }
+
+    function convertALPNProtocols(protocols, out) {
+      if (!out || typeof out !== 'object') {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "out" argument must be of type object.', TypeError);
+      }
+      if (Array.isArray(protocols)) {
+        const parts = [];
+        for (let i = 0; i < protocols.length; i++) {
+          const p = typeof protocols[i] === 'string'
+            ? Buffer.from(protocols[i], 'utf8')
+            : Buffer.from(protocols[i].buffer, protocols[i].byteOffset, protocols[i].byteLength);
+          if (p.length === 0 || p.length > 255) {
+            throw nodeErr('ERR_OUT_OF_RANGE', 'ALPN protocol length must be between 1 and 255 bytes.', RangeError);
+          }
+          parts.push(Buffer.from([p.length]), p);
+        }
+        out.ALPNProtocols = Buffer.concat(parts);
+      } else if (ArrayBuffer.isView(protocols)) {
+        out.ALPNProtocols = Buffer.from(protocols.buffer, protocols.byteOffset, protocols.byteLength);
+      } else {
+        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "protocols" argument must be an Array, TypedArray, or DataView.', TypeError);
+      }
+    }
+
     const tlsMod = {
       TLSSocket,
       Server: TLSServer,
       SecureContext,
       createSecureContext,
+      checkServerIdentity,
+      convertALPNProtocols,
       connect: tlsConnect,
       createServer(opts, cb) { return new TLSServer(opts, cb); },
       getCiphers() { return ['tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256', 'tls_aes_128_gcm_sha256']; },
       rootCertificates: Object.freeze([]),
+      CLIENT_RENEG_LIMIT: 3,
+      CLIENT_RENEG_WINDOW: 600,
+      DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384',
+      DEFAULT_ECDH_CURVE: 'auto',
       DEFAULT_MIN_VERSION: 'TLSv1.2',
       DEFAULT_MAX_VERSION: 'TLSv1.3',
       _parseAlpnProtocols: parseAlpnProtocols,

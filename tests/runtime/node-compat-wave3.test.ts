@@ -12,6 +12,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as qs from 'node:querystring';
 import * as sqlite from 'node:sqlite';
+import * as tls from 'node:tls';
 import * as util from 'node:util';
 import * as v8 from 'node:v8';
 import * as zlib from 'node:zlib';
@@ -343,5 +344,22 @@ describe('Node.js compatibility wave 3', () => {
     expect(process.sourceMapsEnabled).toBe(true);
     process.setSourceMapsEnabled(false);
     expect(process.sourceMapsEnabled).toBe(false);
+  });
+
+  test('node:tls supports checkServerIdentity, convertALPNProtocols, and default constants', () => {
+    expect(tls.checkServerIdentity('example.com', { subjectaltname: 'DNS:example.com' } as any)).toBeUndefined();
+    expect(tls.checkServerIdentity('sub.example.com', { subjectaltname: 'DNS:*.example.com' } as any)).toBeUndefined();
+    expect(tls.checkServerIdentity('a.b.example.com', { subjectaltname: 'DNS:*.example.com' } as any)?.code).toBe('ERR_TLS_CERT_ALTNAME_INVALID');
+    expect(tls.checkServerIdentity('127.0.0.1', { subjectaltname: 'IP Address:127.0.0.1' } as any)).toBeUndefined();
+    expect(tls.checkServerIdentity('127.0.0.2', { subjectaltname: 'IP Address:127.0.0.1' } as any)?.code).toBe('ERR_TLS_CERT_ALTNAME_INVALID');
+    expect(tls.checkServerIdentity('cn.example.com', { subject: { CN: 'cn.example.com' } } as any)).toBeUndefined();
+
+    const alpnOut: { ALPNProtocols?: Buffer } = {};
+    tls.convertALPNProtocols(['h2', 'http/1.1'], alpnOut);
+    expect(alpnOut.ALPNProtocols).toEqual(Buffer.from([2, 0x68, 0x32, 8, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31]));
+    expect(tls.CLIENT_RENEG_LIMIT).toBe(3);
+    expect(tls.CLIENT_RENEG_WINDOW).toBe(600);
+    expect(tls.DEFAULT_ECDH_CURVE).toBe('auto');
+    expect(typeof tls.DEFAULT_CIPHERS).toBe('string');
   });
 });
