@@ -1,0 +1,563 @@
+{
+  "matrix": {
+    "index_sig/dot-access-and-bracket-ok#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(7,17): error TS4111: Property 'extra' comes from an index signature, so it must be accessed with ['extra'].",
+        "src/a.ts(9,17): error TS4111: Property 'foo' comes from an index signature, so it must be accessed with ['foo'].",
+        "src/a.ts(10,7): error TS4111: Property 'extra' comes from an index signature, so it must be accessed with ['extra']."
+      ],
+      "native_diags": [
+        "src/a.ts(7,17): error TS4111: Property 'extra' comes from an index signature, so it must be accessed with ['extra'].",
+        "src/a.ts(9,17): error TS4111: Property 'foo' comes from an index signature, so it must be accessed with ['foo'].",
+        "src/a.ts(10,7): error TS4111: Property 'extra' comes from an index signature, so it must be accessed with ['extra']."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function readSetting(s, r) {\n    const a = s.known;\n    const b = s.extra;\n    const c = s['extra'];\n    const d = r.foo;\n    s.extra = 'updated';\n    return `${a}:${b ?? ''}:${c ?? ''}:${d ?? 0}`;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function readSetting(s, r) {\n    const a = s.known;\n    const b = s.extra;\n    const c = s['extra'];\n    const d = r.foo;\n    s.extra = 'updated';\n    return `${a}:${b ?? ''}:${c ?? ''}:${d ?? 0}`;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"k:e:e:2\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"k:e:e:2\"}",
+        "stderr": ""
+      }
+    },
+    "index_sig/disabled-allows-dot#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function readDot(s) {\n    return s.known + ':' + (s.extra ?? '');\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function readDot(s) {\n    return s.known + ':' + (s.extra ?? '');\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"k:e\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"k:e\"}",
+        "stderr": ""
+      }
+    },
+    "unchecked_idx/arrays-records-tuples-destructuring#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(8,11): error TS2322: Type 'string | undefined' is not assignable to type 'string'.",
+        "src/a.ts(9,11): error TS2322: Type 'number | undefined' is not assignable to type 'number'.",
+        "src/a.ts(12,11): error TS2322: Type 'number | undefined' is not assignable to type 'number'.",
+        "src/a.ts(14,11): error TS2322: Type 'number | undefined' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/a.ts(8,11): error TS2322: Type 'string | undefined' is not assignable to type 'string'.",
+        "src/a.ts(9,11): error TS2322: Type 'number | undefined' is not assignable to type 'number'.",
+        "src/a.ts(12,11): error TS2322: Type 'number | undefined' is not assignable to type 'number'.",
+        "src/a.ts(14,11): error TS2322: Type 'number | undefined' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function readAll(arr, rec, tup, ro, i) {\n    const first = arr[0];\n    const val = rec['x'];\n    const s = tup[0];\n    const n = tup[1];\n    const dyn = ro[i];\n    const [head] = ro;\n    const h = head;\n    return first.length + val + s.length + n + dyn + h;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function readAll(arr, rec, tup, ro, i) {\n    const first = arr[0];\n    const val = rec['x'];\n    const s = tup[0];\n    const n = tup[1];\n    const dyn = ro[i];\n    const [head] = ro;\n    const h = head;\n    return first.length + val + s.length + n + dyn + h;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":25}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":25}",
+        "stderr": ""
+      }
+    },
+    "exact_opt/assign-call-return-write-and-delete#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(7,5): error TS2375: Type '{ host: undefined; }' is not assignable to type 'Cfg' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.",
+        "src/a.ts(10,11): error TS2375: Type '{ host: undefined; }' is not assignable to type 'Cfg' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.",
+        "src/a.ts(12,5): error TS2412: Type 'undefined' is not assignable to type 'string' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+        "src/a.ts(15,20): error TS2379: Argument of type '{ host: undefined; }' is not assignable to parameter of type 'Cfg' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties."
+      ],
+      "native_diags": [
+        "src/a.ts(7,5): error TS2375: Type '{ host: undefined; }' is not assignable to type 'Cfg' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.",
+        "src/a.ts(10,11): error TS2375: Type '{ host: undefined; }' is not assignable to type 'Cfg' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.",
+        "src/a.ts(12,5): error TS2412: Type 'undefined' is not assignable to type 'string' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+        "src/a.ts(15,20): error TS2379: Argument of type '{ host: undefined; }' is not assignable to parameter of type 'Cfg' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "function takeCfg(c) { return c.host ?? 'localhost'; }\nexport function makeBadCfg() {\n    return { host: undefined };\n}\nexport function run() {\n    const o1 = { host: undefined };\n    const o2 = { port: undefined };\n    o2.host = undefined;\n    o2.port = undefined;\n    delete o2.host;\n    return takeCfg({ host: undefined }) + ':' + (o1.host ?? 'none');\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "function takeCfg(c) { return c.host ?? 'localhost'; }\nexport function makeBadCfg() {\n    return { host: undefined };\n}\nexport function run() {\n    const o1 = { host: undefined };\n    const o2 = { port: undefined };\n    o2.host = undefined;\n    o2.port = undefined;\n    delete o2.host;\n    return takeCfg({ host: undefined }) + ':' + (o1.host ?? 'none');\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"localhost:none\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"localhost:none\"}",
+        "stderr": ""
+      }
+    },
+    "exact_opt/requires-strict-null-checks-ts5052#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "tsconfig.json(5,5): error TS5052: Option 'exactOptionalPropertyTypes' cannot be specified without specifying option 'strictNullChecks'.",
+        "tsconfig.json(6,5): error TS5052: Option 'exactOptionalPropertyTypes' cannot be specified without specifying option 'strictNullChecks'."
+      ],
+      "native_diags": [
+        "tsconfig.json(5,5): error TS5052: Option 'exactOptionalPropertyTypes' cannot be specified without specifying option 'strictNullChecks'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export const ok = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export const ok = 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "override/implicit-override-and-modifiers#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(9,17): error TS4115: This parameter property must have an 'override' modifier because it overrides a member in base class 'Mid'.",
+        "src/a.ts(10,9): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Mid'.",
+        "src/a.ts(11,12): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Mid'.",
+        "src/a.ts(12,14): error TS4113: This member cannot have an 'override' modifier because it is not declared in the base class 'Mid'.",
+        "src/a.ts(19,14): error TS4112: This member cannot have an 'override' modifier because its containing class 'Standalone' does not extend another class."
+      ],
+      "native_diags": [
+        "src/a.ts(9,17): error TS4115: This parameter property must have an 'override' modifier because it overrides a member in base class 'Mid'.",
+        "src/a.ts(10,9): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Mid'.",
+        "src/a.ts(11,12): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Mid'.",
+        "src/a.ts(12,14): error TS4113: This member cannot have an 'override' modifier because it is not declared in the base class 'Mid'.",
+        "src/a.ts(19,14): error TS4112: This member cannot have an 'override' modifier because its containing class 'Standalone' does not extend another class."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "class Grand {\n    id = 1;\n    get tag() { return 'g'; }\n    static kind() { return 'G'; }\n    greet() { return 'hi'; }\n}\nclass Mid extends Grand {\n}\nexport class Leaf extends Mid {\n    id;\n    constructor(id) {\n        super();\n        this.id = id;\n    }\n    get tag() { return 'l'; }\n    static kind() { return 'L'; }\n    missingField = 3;\n}\nexport class GoodLeaf extends Mid {\n    id;\n    constructor(id) {\n        super();\n        this.id = id;\n    }\n    greet() { return 'good:' + this.id; }\n}\nexport class Standalone {\n    orphan() { }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Grand {\n    id = 1;\n    get tag() { return 'g'; }\n    static kind() { return 'G'; }\n    greet() { return 'hi'; }\n}\nclass Mid extends Grand {\n}\nexport class Leaf extends Mid {\n    id;\n    constructor(id) {\n        super();\n        this.id = id;\n    }\n    get tag() { return 'l'; }\n    static kind() { return 'L'; }\n    missingField = 3;\n}\nexport class GoodLeaf extends Mid {\n    id;\n    constructor(id) {\n        super();\n        this.id = id;\n    }\n    greet() { return 'good:' + this.id; }\n}\nexport class Standalone {\n    orphan() { }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"id\":9,\"tag\":\"l\",\"kind\":\"L\",\"ok\":\"good:4\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"id\":9,\"tag\":\"l\",\"kind\":\"L\",\"ok\":\"good:4\"}",
+        "stderr": ""
+      }
+    },
+    "override/disabled-clean#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Base {\n    greet() { return 'base'; }\n}\nexport class Sub extends Base {\n    greet() { return 'sub'; }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Base {\n    greet() { return 'base'; }\n}\nexport class Sub extends Base {\n    greet() { return 'sub'; }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"msg\":\"sub\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"msg\":\"sub\"}",
+        "stderr": ""
+      }
+    },
+    "catch_unknown/unknown-vs-narrowed-and-explicit-any#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(5,16): error TS18046: 'e' is of type 'unknown'."
+      ],
+      "native_diags": [
+        "src/a.ts(5,16): error TS18046: 'e' is of type 'unknown'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function catchBad() {\n    try {\n        throw new Error('boom');\n    }\n    catch (e) {\n        return e.message;\n    }\n}\nexport function catchAny() {\n    try {\n        throw new Error('any-ok');\n    }\n    catch (e) {\n        return e.message;\n    }\n}\nexport function catchNarrow() {\n    try {\n        throw new Error('narrow-ok');\n    }\n    catch (e) {\n        if (e instanceof Error)\n            return e.message;\n        return String(e);\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function catchBad() {\n    try {\n        throw new Error('boom');\n    }\n    catch (e) {\n        return e.message;\n    }\n}\nexport function catchAny() {\n    try {\n        throw new Error('any-ok');\n    }\n    catch (e) {\n        return e.message;\n    }\n}\nexport function catchNarrow() {\n    try {\n        throw new Error('narrow-ok');\n    }\n    catch (e) {\n        if (e instanceof Error)\n            return e.message;\n        return String(e);\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":\"any-ok\",\"b\":\"narrow-ok\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":\"any-ok\",\"b\":\"narrow-ok\"}",
+        "stderr": ""
+      }
+    },
+    "catch_unknown/false-overrides-strict#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function catchLoose() {\n    try {\n        throw new Error('loose');\n    }\n    catch (e) {\n        return e.message;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function catchLoose() {\n    try {\n        throw new Error('loose');\n    }\n    catch (e) {\n        return e.message;\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"loose\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"loose\"}",
+        "stderr": ""
+      }
+    },
+    "cli/overrides-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Base {\n    m() { return 'b'; }\n}\nexport class Sub extends Base {\n    m() { return 's'; }\n}\nexport function run(r, arr) {\n    const a = r.k;\n    const first = arr[0];\n    const o = { x: undefined };\n    o.x = undefined;\n    try {\n        throw new Error('e');\n    }\n    catch (e) {\n        return `${a}:${first}:${new Sub().m()}:${e.message}`;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Base {\n    m() { return 'b'; }\n}\nexport class Sub extends Base {\n    m() { return 's'; }\n}\nexport function run(r, arr) {\n    const a = r.k;\n    const first = arr[0];\n    const o = { x: undefined };\n    o.x = undefined;\n    try {\n        throw new Error('e');\n    }\n    catch (e) {\n        return `${a}:${first}:${new Sub().m()}:${e.message}`;\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"hi:ok:s:e\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"hi:ok:s:e\"}",
+        "stderr": ""
+      }
+    },
+    "cli/overrides-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Base {\n    m() { return 'b'; }\n}\nexport class Sub extends Base {\n    m() { return 's'; }\n}\nexport function run(r, arr) {\n    const a = r.k;\n    const first = arr[0];\n    const o = { x: undefined };\n    o.x = undefined;\n    try {\n        throw new Error('e');\n    }\n    catch (e) {\n        return `${a}:${first}:${new Sub().m()}:${e.message}`;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Base {\n    m() { return 'b'; }\n}\nexport class Sub extends Base {\n    m() { return 's'; }\n}\nexport function run(r, arr) {\n    const a = r.k;\n    const first = arr[0];\n    const o = { x: undefined };\n    o.x = undefined;\n    try {\n        throw new Error('e');\n    }\n    catch (e) {\n        return `${a}:${first}:${new Sub().m()}:${e.message}`;\n    }\n}\n"
+      },
+      "classic_show_config_subset": {
+        "noPropertyAccessFromIndexSignature": true,
+        "noUncheckedIndexedAccess": true,
+        "exactOptionalPropertyTypes": true,
+        "noImplicitOverride": true,
+        "useUnknownInCatchVariables": true
+      },
+      "native_show_config_subset": {
+        "noPropertyAccessFromIndexSignature": true,
+        "noUncheckedIndexedAccess": true,
+        "exactOptionalPropertyTypes": true,
+        "noImplicitOverride": true,
+        "useUnknownInCatchVariables": true
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-strict-surface-and-rebuild#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(2,33): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Base'.",
+        "src/a.ts(5,17): error TS4111: Property 'k' comes from an index signature, so it must be accessed with ['k'].",
+        "src/a.ts(6,11): error TS2322: Type 'string | undefined' is not assignable to type 'string'.",
+        "src/a.ts(8,5): error TS2412: Type 'undefined' is not assignable to type 'number' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+        "src/a.ts(12,56): error TS18046: 'e' is of type 'unknown'."
+      ],
+      "native_diags": [
+        "src/a.ts(2,33): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Base'.",
+        "src/a.ts(5,17): error TS4111: Property 'k' comes from an index signature, so it must be accessed with ['k'].",
+        "src/a.ts(6,11): error TS2322: Type 'string | undefined' is not assignable to type 'string'.",
+        "src/a.ts(8,5): error TS2412: Type 'undefined' is not assignable to type 'number' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+        "src/a.ts(12,56): error TS18046: 'e' is of type 'unknown'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "class Base {\n    m() { return 'b'; }\n}\nexport class Sub extends Base {\n    m() { return 's'; }\n}\nexport function run(r, arr) {\n    const a = r.k;\n    const first = arr[0];\n    const o = {};\n    o.x = undefined;\n    try {\n        throw new Error('bad');\n    }\n    catch (e) {\n        return `${a ?? ''}:${first}:${new Sub().m()}:${e.message}`;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Base {\n    m() { return 'b'; }\n}\nexport class Sub extends Base {\n    m() { return 's'; }\n}\nexport function run(r, arr) {\n    const a = r.k;\n    const first = arr[0];\n    const o = {};\n    o.x = undefined;\n    try {\n        throw new Error('bad');\n    }\n    catch (e) {\n        return `${a ?? ''}:${first}:${new Sub().m()}:${e.message}`;\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-strict-surface-and-rebuild#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Base {\n    m() { return 'b'; }\n}\nexport class Sub extends Base {\n    m() { return 's'; }\n}\nexport function run(r, arr) {\n    const a = r['k'] ?? '';\n    const first = arr[0] ?? '';\n    const o = { x: undefined };\n    o.x = undefined;\n    try {\n        throw new Error('fixed');\n    }\n    catch (e) {\n        const msg = e instanceof Error ? e.message : String(e);\n        return `${a}:${first}:${new Sub().m()}:${msg}`;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Base {\n    m() { return 'b'; }\n}\nexport class Sub extends Base {\n    m() { return 's'; }\n}\nexport function run(r, arr) {\n    const a = r['k'] ?? '';\n    const first = arr[0] ?? '';\n    const o = { x: undefined };\n    o.x = undefined;\n    try {\n        throw new Error('fixed');\n    }\n    catch (e) {\n        const msg = e instanceof Error ? e.message : String(e);\n        return `${a}:${first}:${new Sub().m()}:${msg}`;\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"hi:ok:s:fixed\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"hi:ok:s:fixed\"}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-strict-surface#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { Base, type Bag } from '../../lib/dist/lib.js';\nexport declare class Sub extends Base {\n    label(): string;\n}\nexport declare function run(bag: Bag): string;\nexport declare const out: string;\n",
+        "app/dist/main.js": "import { Base } from '../../lib/dist/lib.js';\nexport class Sub extends Base {\n    label() { return 'sub'; }\n}\nexport function run(bag) {\n    return `${bag['extra'] ?? ''}:${new Sub().label()}`;\n}\nexport const out = run({ extra: 'ok' });\n",
+        "lib/dist/lib.d.ts": "export interface Bag {\n    [k: string]: string;\n}\nexport interface Cfg {\n    host?: string;\n}\nexport declare class Base {\n    label(): string;\n}\n",
+        "lib/dist/lib.js": "export class Base {\n    label() { return 'base'; }\n}\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { Base, type Bag } from '../../lib/dist/lib.js';\nexport declare class Sub extends Base {\n    label(): string;\n}\nexport declare function run(bag: Bag): string;\nexport declare const out: string;\n",
+        "app/dist/main.js": "import { Base } from '../../lib/dist/lib.js';\nexport class Sub extends Base {\n    label() { return 'sub'; }\n}\nexport function run(bag) {\n    return `${bag['extra'] ?? ''}:${new Sub().label()}`;\n}\nexport const out = run({ extra: 'ok' });\n",
+        "lib/dist/lib.d.ts": "export interface Bag {\n    [k: string]: string;\n}\nexport interface Cfg {\n    host?: string;\n}\nexport declare class Base {\n    label(): string;\n}\n",
+        "lib/dist/lib.js": "export class Base {\n    label() { return 'base'; }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":\"ok:sub\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":\"ok:sub\"}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-strict-surface#1": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(2,33): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Base'.",
+        "app/src/main.ts(4,19): error TS4111: Property 'extra' comes from an index signature, so it must be accessed with ['extra'].",
+        "app/src/main.ts(6,5): error TS2412: Type 'undefined' is not assignable to type 'string' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+        "app/src/main.ts(10,51): error TS18046: 'e' is of type 'unknown'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,33): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Base'.",
+        "app/src/main.ts(4,19): error TS4111: Property 'extra' comes from an index signature, so it must be accessed with ['extra'].",
+        "app/src/main.ts(6,5): error TS2412: Type 'undefined' is not assignable to type 'string' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+        "app/src/main.ts(10,51): error TS18046: 'e' is of type 'unknown'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { Base, type Bag } from '../../lib/dist/lib.js';\nexport declare class Sub extends Base {\n    label(): string;\n}\nexport declare function run(bag: Bag): string;\nexport declare const out: string;\n",
+        "app/dist/main.js": "import { Base } from '../../lib/dist/lib.js';\nexport class Sub extends Base {\n    label() { return 'sub'; }\n}\nexport function run(bag) {\n    const v = bag.extra;\n    const cfg = {};\n    cfg.host = undefined;\n    try {\n        throw new Error('err');\n    }\n    catch (e) {\n        return `${v ?? ''}:${new Sub().label()}:${e.message}`;\n    }\n}\nexport const out = run({ extra: 'ok' });\n",
+        "lib/dist/lib.d.ts": "export interface Bag {\n    [k: string]: string;\n}\nexport interface Cfg {\n    host?: string;\n}\nexport declare class Base {\n    label(): string;\n}\n",
+        "lib/dist/lib.js": "export class Base {\n    label() { return 'base'; }\n}\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { Base, type Bag } from '../../lib/dist/lib.js';\nexport declare class Sub extends Base {\n    label(): string;\n}\nexport declare function run(bag: Bag): string;\nexport declare const out: string;\n",
+        "app/dist/main.js": "import { Base } from '../../lib/dist/lib.js';\nexport class Sub extends Base {\n    label() { return 'sub'; }\n}\nexport function run(bag) {\n    const v = bag.extra;\n    const cfg = {};\n    cfg.host = undefined;\n    try {\n        throw new Error('err');\n    }\n    catch (e) {\n        return `${v ?? ''}:${new Sub().label()}:${e.message}`;\n    }\n}\nexport const out = run({ extra: 'ok' });\n",
+        "lib/dist/lib.d.ts": "export interface Bag {\n    [k: string]: string;\n}\nexport interface Cfg {\n    host?: string;\n}\nexport declare class Base {\n    label(): string;\n}\n",
+        "lib/dist/lib.js": "export class Base {\n    label() { return 'base'; }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  },
+  "watch": {
+    "watch/index-and-exact-opt-recovery#initial_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(3,17): error TS4111: Property 'host' comes from an index signature, so it must be accessed with ['host'].",
+        "src/a.ts(4,11): error TS2322: Type 'string | undefined' is not assignable to type 'string'.",
+        "src/a.ts(6,5): error TS2412: Type 'undefined' is not assignable to type 'string' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target."
+      ],
+      "native_diags": [
+        "src/a.ts(3,17): error TS4111: Property 'host' comes from an index signature, so it must be accessed with ['host'].",
+        "src/a.ts(4,11): error TS2322: Type 'string | undefined' is not assignable to type 'string'.",
+        "src/a.ts(6,5): error TS2412: Type 'undefined' is not assignable to type 'string' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function run(r, arr) {\n    const a = r.host;\n    const first = arr[0];\n    const cfg = {};\n    cfg.host = undefined;\n    return `${a ?? ''}:${first}`;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function run(r, arr) {\n    const a = r.host;\n    const first = arr[0];\n    const cfg = {};\n    cfg.host = undefined;\n    return `${a ?? ''}:${first}`;\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/index-and-exact-opt-recovery#fix_all": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function run(r, arr) {\n    const a = r['host'] ?? '';\n    const first = arr[0] ?? '';\n    const cfg = {};\n    delete cfg.host;\n    return `${a}:${first}`;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function run(r, arr) {\n    const a = r['host'] ?? '';\n    const first = arr[0] ?? '';\n    const cfg = {};\n    delete cfg.host;\n    return `${a}:${first}`;\n}\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"h:f\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"h:f\"}",
+        "stderr": ""
+      }
+    },
+    "watch/override-and-catch-unknown-recovery#initial_override_and_catch": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(2,33): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Base'.",
+        "src/a.ts(7,16): error TS18046: 'e' is of type 'unknown'."
+      ],
+      "native_diags": [
+        "src/a.ts(2,33): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Base'.",
+        "src/a.ts(7,16): error TS18046: 'e' is of type 'unknown'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "class Base {\n    tag() { return 'b'; }\n}\nexport class Sub extends Base {\n    tag() { return 's'; }\n}\nexport function failMsg() {\n    try {\n        throw new Error('oops');\n    }\n    catch (e) {\n        return e.message;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Base {\n    tag() { return 'b'; }\n}\nexport class Sub extends Base {\n    tag() { return 's'; }\n}\nexport function failMsg() {\n    try {\n        throw new Error('oops');\n    }\n    catch (e) {\n        return e.message;\n    }\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/override-and-catch-unknown-recovery#fix_override_and_catch": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Base {\n    tag() { return 'b'; }\n}\nexport class Sub extends Base {\n    tag() { return 's'; }\n}\nexport function failMsg() {\n    try {\n        throw new Error('oops');\n    }\n    catch (e) {\n        return e instanceof Error ? e.message : String(e);\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Base {\n    tag() { return 'b'; }\n}\nexport class Sub extends Base {\n    tag() { return 's'; }\n}\nexport function failMsg() {\n    try {\n        throw new Error('oops');\n    }\n    catch (e) {\n        return e instanceof Error ? e.message : String(e);\n    }\n}\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"tag\":\"s\",\"msg\":\"oops\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"tag\":\"s\",\"msg\":\"oops\"}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-strict-surface-edit#initial_clean_build": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { Base, type Bag } from '../../lib/dist/lib.js';\nexport declare class Sub extends Base {\n    label(): string;\n}\nexport declare function run(bag: Bag): string;\n",
+        "app/dist/main.js": "import { Base } from '../../lib/dist/lib.js';\nexport class Sub extends Base {\n    label() { return 'sub'; }\n}\nexport function run(bag) { return bag['x'] ?? ''; }\n",
+        "lib/dist/lib.d.ts": "export interface Bag {\n    [k: string]: string;\n}\nexport interface Cfg {\n    host?: string;\n}\nexport declare class Base {\n    label(): string;\n}\n",
+        "lib/dist/lib.js": "export class Base {\n    label() { return 'base'; }\n}\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { Base, type Bag } from '../../lib/dist/lib.js';\nexport declare class Sub extends Base {\n    label(): string;\n}\nexport declare function run(bag: Bag): string;\n",
+        "app/dist/main.js": "import { Base } from '../../lib/dist/lib.js';\nexport class Sub extends Base {\n    label() { return 'sub'; }\n}\nexport function run(bag) { return bag['x'] ?? ''; }\n",
+        "lib/dist/lib.d.ts": "export interface Bag {\n    [k: string]: string;\n}\nexport interface Cfg {\n    host?: string;\n}\nexport declare class Base {\n    label(): string;\n}\n",
+        "lib/dist/lib.js": "export class Base {\n    label() { return 'base'; }\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-strict-surface-edit#introduce_strict_surface_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(2,33): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Base'.",
+        "app/src/main.ts(5,5): error TS2412: Type 'undefined' is not assignable to type 'string' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+        "app/src/main.ts(6,16): error TS4111: Property 'x' comes from an index signature, so it must be accessed with ['x']."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,33): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Base'.",
+        "app/src/main.ts(5,5): error TS2412: Type 'undefined' is not assignable to type 'string' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.",
+        "app/src/main.ts(6,16): error TS4111: Property 'x' comes from an index signature, so it must be accessed with ['x']."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { Base, type Bag } from '../../lib/dist/lib.js';\nexport declare class Sub extends Base {\n    label(): string;\n}\nexport declare function run(bag: Bag): string;\n",
+        "app/dist/main.js": "import { Base } from '../../lib/dist/lib.js';\nexport class Sub extends Base {\n    label() { return 'sub'; }\n}\nexport function run(bag) {\n    const cfg = {};\n    cfg.host = undefined;\n    return bag.x ?? '';\n}\n",
+        "lib/dist/lib.d.ts": "export interface Bag {\n    [k: string]: string;\n}\nexport interface Cfg {\n    host?: string;\n}\nexport declare class Base {\n    label(): string;\n}\n",
+        "lib/dist/lib.js": "export class Base {\n    label() { return 'base'; }\n}\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { Base, type Bag } from '../../lib/dist/lib.js';\nexport declare class Sub extends Base {\n    label(): string;\n}\nexport declare function run(bag: Bag): string;\n",
+        "app/dist/main.js": "import { Base } from '../../lib/dist/lib.js';\nexport class Sub extends Base {\n    label() { return 'sub'; }\n}\nexport function run(bag) {\n    const cfg = {};\n    cfg.host = undefined;\n    return bag.x ?? '';\n}\n",
+        "lib/dist/lib.d.ts": "export interface Bag {\n    [k: string]: string;\n}\nexport interface Cfg {\n    host?: string;\n}\nexport declare class Base {\n    label(): string;\n}\n",
+        "lib/dist/lib.js": "export class Base {\n    label() { return 'base'; }\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}

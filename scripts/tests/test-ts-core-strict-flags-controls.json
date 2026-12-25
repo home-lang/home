@@ -1,0 +1,541 @@
+{
+  "matrix": {
+    "bind_call_apply/typed-bind-call-apply#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(14,19): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.",
+        "src/a.ts(16,19): error TS2345: Argument of type 'number' is not assignable to parameter of type 'string'.",
+        "src/a.ts(18,19): error TS2345: Argument of type 'string' is not assignable to parameter of type 'boolean'.",
+        "src/a.ts(19,41): error TS2322: Type 'string' is not assignable to type 'number'.",
+        "src/a.ts(20,43): error TS2322: Type 'string' is not assignable to type 'number'.",
+        "src/a.ts(21,41): error TS2769: No overload matches this call.",
+        "src/a.ts(23,36): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.",
+        "src/a.ts(24,45): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "native_diags": [
+        "src/a.ts(14,19): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.",
+        "src/a.ts(16,19): error TS2345: Argument of type 'number' is not assignable to parameter of type 'string'.",
+        "src/a.ts(18,19): error TS2345: Argument of type 'string' is not assignable to parameter of type 'boolean'.",
+        "src/a.ts(19,41): error TS2322: Type 'string' is not assignable to type 'number'.",
+        "src/a.ts(20,43): error TS2322: Type 'string' is not assignable to type 'number'.",
+        "src/a.ts(21,41): error TS2769: No overload matches this call.",
+        "src/a.ts(23,36): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.",
+        "src/a.ts(24,45): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "function add3(a, b, c) {\n    return `${a}:${b}:${c}`;\n}\nfunction withThis(x) {\n    return this.id + x;\n}\nexport function okRun() {\n    const b1 = add3.bind(undefined, 7);\n    const bThis = withThis.bind({ id: 10 });\n    return `${b1('ok', true)}:${bThis(5)}:${withThis.call({ id: 2 }, 3)}:${withThis.apply({ id: 4 }, [6])}`;\n}\nexport function badRun() {\n    const b0 = add3.bind(undefined);\n    const r0 = b0('bad', 'ok', true);\n    const b1 = add3.bind(undefined, 1);\n    const r1 = b1(2, true);\n    const b2 = add3.bind(undefined, 1, 'x');\n    const r2 = b2('notbool');\n    const badThisCall = withThis.call({ id: 'nope' }, 1);\n    const badThisApply = withThis.apply({ id: 'nope' }, [1]);\n    const badThisBind = withThis.bind({ id: 'nope' });\n    const okThisBind = withThis.bind({ id: 5 });\n    const badBoundArg = okThisBind('str');\n    const badBindArg = add3.bind(undefined, 'wrong');\n    return r0 + r1 + r2 + badThisCall + badThisApply + badThisBind(1) + badBoundArg + badBindArg('s', true);\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "function add3(a, b, c) {\n    return `${a}:${b}:${c}`;\n}\nfunction withThis(x) {\n    return this.id + x;\n}\nexport function okRun() {\n    const b1 = add3.bind(undefined, 7);\n    const bThis = withThis.bind({ id: 10 });\n    return `${b1('ok', true)}:${bThis(5)}:${withThis.call({ id: 2 }, 3)}:${withThis.apply({ id: 4 }, [6])}`;\n}\nexport function badRun() {\n    const b0 = add3.bind(undefined);\n    const r0 = b0('bad', 'ok', true);\n    const b1 = add3.bind(undefined, 1);\n    const r1 = b1(2, true);\n    const b2 = add3.bind(undefined, 1, 'x');\n    const r2 = b2('notbool');\n    const badThisCall = withThis.call({ id: 'nope' }, 1);\n    const badThisApply = withThis.apply({ id: 'nope' }, [1]);\n    const badThisBind = withThis.bind({ id: 'nope' });\n    const okThisBind = withThis.bind({ id: 5 });\n    const badBoundArg = okThisBind('str');\n    const badBindArg = add3.bind(undefined, 'wrong');\n    return r0 + r1 + r2 + badThisCall + badThisApply + badThisBind(1) + badBoundArg + badBindArg('s', true);\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"7:ok:true:15:5:10\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"7:ok:true:15:5:10\"}",
+        "stderr": ""
+      }
+    },
+    "bind_call_apply/disabled-under-strict#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "function add(a, b) { return a + b; }\nexport function run() {\n    const bound = add.bind(undefined, 10);\n    return add.call(undefined, 1, 2) + add.apply(undefined, [3, 4]) + bound(5);\n}\nexport function looseChecks() {\n    const b = add.bind(undefined, 'x');\n    return [add.call(undefined, 'a'), add.apply(undefined, ['b']), b('c')];\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "function add(a, b) { return a + b; }\nexport function run() {\n    const bound = add.bind(undefined, 10);\n    return add.call(undefined, 1, 2) + add.apply(undefined, [3, 4]) + bound(5);\n}\nexport function looseChecks() {\n    const b = add.bind(undefined, 'x');\n    return [add.call(undefined, 'a'), add.apply(undefined, ['b']), b('c')];\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":25}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":25}",
+        "stderr": ""
+      }
+    },
+    "prop_init/uninitialized-vs-ctor-definite-optional-declare#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(2,5): error TS2564: Property 'name' has no initializer and is not definitely assigned in the constructor."
+      ],
+      "native_diags": [
+        "src/a.ts(2,5): error TS2564: Property 'name' has no initializer and is not definitely assigned in the constructor."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export class User {\n    name;\n    age = 0;\n    definite;\n    optional;\n    initInCtor;\n    constructor() {\n        this.initInCtor = 42;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export class User {\n    name;\n    age = 0;\n    definite;\n    optional;\n    initInCtor;\n    constructor() {\n        this.initInCtor = 42;\n    }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"age\":0,\"initInCtor\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"age\":0,\"initInCtor\":42}",
+        "stderr": ""
+      }
+    },
+    "prop_init/disabled-under-strict#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export class User {\n    name;\n    ok = 7;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export class User {\n    name;\n    ok = 7;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":7}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":7}",
+        "stderr": ""
+      }
+    },
+    "prop_init/requires-strict-null-checks-ts5052#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "tsconfig.json(5,5): error TS5052: Option 'strictPropertyInitialization' cannot be specified without specifying option 'strictNullChecks'.",
+        "tsconfig.json(6,5): error TS5052: Option 'strictPropertyInitialization' cannot be specified without specifying option 'strictNullChecks'."
+      ],
+      "native_diags": [
+        "tsconfig.json(5,5): error TS5052: Option 'strictPropertyInitialization' cannot be specified without specifying option 'strictNullChecks'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export class A {\n    x = 1;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export class A {\n    x = 1;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "implicit_this/unannotated-vs-explicit-this#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(2,12): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation."
+      ],
+      "native_diags": [
+        "src/a.ts(2,12): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "export function implicitThisFn(x) {\n    return this.value + x;\n}\nexport function explicitThisFn(x) {\n    return this.value + x;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function implicitThisFn(x) {\n    return this.value + x;\n}\nexport function explicitThisFn(x) {\n    return this.value + x;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":15}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":15}",
+        "stderr": ""
+      }
+    },
+    "implicit_this/disabled-under-strict#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "export function looseThis(x) {\n    return this.value + x;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "export function looseThis(x) {\n    return this.value + x;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":7}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":7}",
+        "stderr": ""
+      }
+    },
+    "fn_types/contravariant-fn-vs-bivariant-method#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(6,11): error TS2322: Type '(d: Dog) => string' is not assignable to type 'FnHandler'."
+      ],
+      "native_diags": [
+        "src/a.ts(6,11): error TS2322: Type '(d: Dog) => string' is not assignable to type 'FnHandler'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nexport function badAssign() {\n    const fn = (d) => d.bark();\n    return fn;\n}\nexport function runMethod() {\n    const m = { handle(d) { return d.bark(); } };\n    return m.handle(new Dog());\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nexport function badAssign() {\n    const fn = (d) => d.bark();\n    return fn;\n}\nexport function runMethod() {\n    const m = { handle(d) { return d.bark(); } };\n    return m.handle(new Dog());\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"woof\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"woof\"}",
+        "stderr": ""
+      }
+    },
+    "fn_types/disabled-under-strict#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nexport function runFn() {\n    const fn = (d) => d.bark();\n    return fn(new Dog());\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nexport function runFn() {\n    const fn = (d) => d.bark();\n    return fn(new Dog());\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"woof\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"woof\"}",
+        "stderr": ""
+      }
+    },
+    "cli/overrides-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nfunction add(a, b) { return a + b; }\nexport class Box {\n    label;\n}\nexport function looseThis(x) { return this.v + x; }\nexport function run() {\n    const fn = (d) => d.bark();\n    const b = add.bind(undefined, 1);\n    return `${fn(new Dog())}:${b(2)}:${looseThis.call({ v: 3 }, 4)}`;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nfunction add(a, b) { return a + b; }\nexport class Box {\n    label;\n}\nexport function looseThis(x) { return this.v + x; }\nexport function run() {\n    const fn = (d) => d.bark();\n    const b = add.bind(undefined, 1);\n    return `${fn(new Dog())}:${b(2)}:${looseThis.call({ v: 3 }, 4)}`;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"woof:3:7\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"woof:3:7\"}",
+        "stderr": ""
+      }
+    },
+    "cli/overrides-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nfunction add(a, b) { return a + b; }\nexport class Box {\n    label;\n}\nexport function looseThis(x) { return this.v + x; }\nexport function run() {\n    const fn = (d) => d.bark();\n    const b = add.bind(undefined, 1);\n    return `${fn(new Dog())}:${b(2)}:${looseThis.call({ v: 3 }, 4)}`;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nfunction add(a, b) { return a + b; }\nexport class Box {\n    label;\n}\nexport function looseThis(x) { return this.v + x; }\nexport function run() {\n    const fn = (d) => d.bark();\n    const b = add.bind(undefined, 1);\n    return `${fn(new Dog())}:${b(2)}:${looseThis.call({ v: 3 }, 4)}`;\n}\n"
+      },
+      "classic_show_config_subset": {
+        "strictPropertyInitialization": true,
+        "noImplicitThis": true,
+        "strictBindCallApply": true,
+        "strictFunctionTypes": true
+      },
+      "native_show_config_subset": {
+        "strictPropertyInitialization": true,
+        "noImplicitThis": true,
+        "strictBindCallApply": true,
+        "strictFunctionTypes": true
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-core-strict-and-rebuild#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(5,20): error TS2564: Property 'label' has no initializer and is not definitely assigned in the constructor.",
+        "src/a.ts(6,45): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation.",
+        "src/a.ts(8,11): error TS2322: Type '(d: Dog) => string' is not assignable to type 'FnHandler'.",
+        "src/a.ts(10,34): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "native_diags": [
+        "src/a.ts(5,20): error TS2564: Property 'label' has no initializer and is not definitely assigned in the constructor.",
+        "src/a.ts(6,45): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation.",
+        "src/a.ts(8,11): error TS2322: Type '(d: Dog) => string' is not assignable to type 'FnHandler'.",
+        "src/a.ts(10,34): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nfunction add(a, b) { return a + b; }\nexport class Box {\n    label;\n}\nexport function badThis(x) { return this.v + x; }\nexport function run() {\n    const fn = (d) => d.bark();\n    const b = add.bind(undefined, 10);\n    return `${fn(new Dog())}:${b('bad')}`;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nfunction add(a, b) { return a + b; }\nexport class Box {\n    label;\n}\nexport function badThis(x) { return this.v + x; }\nexport function run() {\n    const fn = (d) => d.bark();\n    const b = add.bind(undefined, 10);\n    return `${fn(new Dog())}:${b('bad')}`;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-core-strict-and-rebuild#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nfunction add(a, b) { return a + b; }\nexport class Box {\n    label = 'box';\n}\nexport function goodThis(x) { return this.v + x; }\nexport function run() {\n    const fn = (a) => a.name;\n    const b = add.bind(undefined, 10);\n    return `${new Box().label}:${fn(new Animal())}:${b(5)}:${goodThis.call({ v: 2 }, 3)}`;\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nfunction add(a, b) { return a + b; }\nexport class Box {\n    label = 'box';\n}\nexport function goodThis(x) { return this.v + x; }\nexport function run() {\n    const fn = (a) => a.name;\n    const b = add.bind(undefined, 10);\n    return `${new Box().label}:${fn(new Animal())}:${b(5)}:${goodThis.call({ v: 2 }, 3)}`;\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"box:a:15:5\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":\"box:a:15:5\"}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-core-strict#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: string;\n",
+        "app/dist/main.js": "import { add, Animal } from '../../lib/dist/lib.js';\nconst fn = (a) => a.name;\nconst add10 = add.bind(undefined, 10);\nexport const out = `${fn(new Animal())}:${add10(5)}`;\n",
+        "lib/dist/lib.d.ts": "export declare function add(a: number, b: number): number;\nexport declare class Animal {\n    name: string;\n}\nexport declare class Dog extends Animal {\n    bark(): string;\n}\nexport type FnHandler = (a: Animal) => string;\n",
+        "lib/dist/lib.js": "export function add(a, b) { return a + b; }\nexport class Animal {\n    name = 'a';\n}\nexport class Dog extends Animal {\n    bark() { return 'woof'; }\n}\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: string;\n",
+        "app/dist/main.js": "import { add, Animal } from '../../lib/dist/lib.js';\nconst fn = (a) => a.name;\nconst add10 = add.bind(undefined, 10);\nexport const out = `${fn(new Animal())}:${add10(5)}`;\n",
+        "lib/dist/lib.d.ts": "export declare function add(a: number, b: number): number;\nexport declare class Animal {\n    name: string;\n}\nexport declare class Dog extends Animal {\n    bark(): string;\n}\nexport type FnHandler = (a: Animal) => string;\n",
+        "lib/dist/lib.js": "export function add(a, b) { return a + b; }\nexport class Animal {\n    name = 'a';\n}\nexport class Dog extends Animal {\n    bark() { return 'woof'; }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":\"a:15\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":\"a:15\"}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-core-strict#1": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(2,20): error TS2564: Property 'title' has no initializer and is not definitely assigned in the constructor.",
+        "app/src/main.ts(3,45): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation.",
+        "app/src/main.ts(4,7): error TS2322: Type '(d: Dog) => string' is not assignable to type 'FnHandler'.",
+        "app/src/main.ts(6,54): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,20): error TS2564: Property 'title' has no initializer and is not definitely assigned in the constructor.",
+        "app/src/main.ts(3,45): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation.",
+        "app/src/main.ts(4,7): error TS2322: Type '(d: Dog) => string' is not assignable to type 'FnHandler'.",
+        "app/src/main.ts(6,54): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare class Box {\n    title: string;\n}\nexport declare function badThis(x: number): any;\nexport declare const out: string;\n",
+        "app/dist/main.js": "import { add, Dog } from '../../lib/dist/lib.js';\nexport class Box {\n    title;\n}\nexport function badThis(x) { return this.v + x; }\nconst fn = (d) => d.bark();\nconst add10 = add.bind(undefined, 10);\nexport const out = `${fn(new Dog())}:${add10('oops')}`;\n",
+        "lib/dist/lib.d.ts": "export declare function add(a: number, b: number): number;\nexport declare class Animal {\n    name: string;\n}\nexport declare class Dog extends Animal {\n    bark(): string;\n}\nexport type FnHandler = (a: Animal) => string;\n",
+        "lib/dist/lib.js": "export function add(a, b) { return a + b; }\nexport class Animal {\n    name = 'a';\n}\nexport class Dog extends Animal {\n    bark() { return 'woof'; }\n}\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare class Box {\n    title: string;\n}\nexport declare function badThis(x: number): any;\nexport declare const out: string;\n",
+        "app/dist/main.js": "import { add, Dog } from '../../lib/dist/lib.js';\nexport class Box {\n    title;\n}\nexport function badThis(x) { return this.v + x; }\nconst fn = (d) => d.bark();\nconst add10 = add.bind(undefined, 10);\nexport const out = `${fn(new Dog())}:${add10('oops')}`;\n",
+        "lib/dist/lib.d.ts": "export declare function add(a: number, b: number): number;\nexport declare class Animal {\n    name: string;\n}\nexport declare class Dog extends Animal {\n    bark(): string;\n}\nexport type FnHandler = (a: Animal) => string;\n",
+        "lib/dist/lib.js": "export function add(a, b) { return a + b; }\nexport class Animal {\n    name = 'a';\n}\nexport class Dog extends Animal {\n    bark() { return 'woof'; }\n}\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  },
+  "watch": {
+    "watch/bind-and-prop-init-recovery#initial_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(2,20): error TS2564: Property 'name' has no initializer and is not definitely assigned in the constructor.",
+        "src/a.ts(5,18): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "native_diags": [
+        "src/a.ts(2,20): error TS2564: Property 'name' has no initializer and is not definitely assigned in the constructor.",
+        "src/a.ts(5,18): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "function add(a, b) { return a + b; }\nexport class Box {\n    name;\n}\nexport function run() {\n    const add10 = add.bind(undefined, 10);\n    return add10('bad');\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "function add(a, b) { return a + b; }\nexport class Box {\n    name;\n}\nexport function run() {\n    const add10 = add.bind(undefined, 10);\n    return add10('bad');\n}\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/bind-and-prop-init-recovery#fix_all": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "function add(a, b) { return a + b; }\nexport class Box {\n    name = 'ok';\n}\nexport function run() {\n    const add10 = add.bind(undefined, 10);\n    return add10(5);\n}\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "function add(a, b) { return a + b; }\nexport class Box {\n    name = 'ok';\n}\nexport function run() {\n    const add10 = add.bind(undefined, 10);\n    return add10(5);\n}\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"name\":\"ok\",\"sum\":15}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"name\":\"ok\",\"sum\":15}",
+        "stderr": ""
+      }
+    },
+    "watch/implicit-this-and-fn-types-recovery#initial_this_and_fn": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(4,45): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation.",
+        "src/a.ts(5,14): error TS2322: Type '(d: Dog) => string' is not assignable to type 'FnHandler'."
+      ],
+      "native_diags": [
+        "src/a.ts(4,45): error TS2683: 'this' implicitly has type 'any' because it does not have a type annotation.",
+        "src/a.ts(5,14): error TS2322: Type '(d: Dog) => string' is not assignable to type 'FnHandler'."
+      ],
+      "classic_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nexport function useThis(x) { return this.v + x; }\nexport const handler = (d) => d.bark();\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nclass Dog extends Animal {\n    bark() { return 'woof'; }\n}\nexport function useThis(x) { return this.v + x; }\nexport const handler = (d) => d.bark();\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/implicit-this-and-fn-types-recovery#fix_this_and_fn": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nexport function useThis(x) { return this.v + x; }\nexport const handler = (a) => a.name;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "class Animal {\n    name = 'a';\n}\nexport function useThis(x) { return this.v + x; }\nexport const handler = (a) => a.name;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":10,\"h\":\"cat\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":10,\"h\":\"cat\"}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-core-strict-edit#initial_clean_build": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/dist/lib.js';\nconst add10 = add.bind(undefined, 10);\nexport const out = add10(5);\n",
+        "lib/dist/lib.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/lib.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/dist/lib.js';\nconst add10 = add.bind(undefined, 10);\nexport const out = add10(5);\n",
+        "lib/dist/lib.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/lib.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-core-strict-edit#introduce_core_strict_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(2,20): error TS2564: Property 'label' has no initializer and is not definitely assigned in the constructor.",
+        "app/src/main.ts(4,34): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,20): error TS2564: Property 'label' has no initializer and is not definitely assigned in the constructor.",
+        "app/src/main.ts(4,34): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare class Box {\n    label: string;\n}\nexport declare const out: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/dist/lib.js';\nexport class Box {\n    label;\n}\nconst add10 = add.bind(undefined, 10);\nexport const out = add10('oops');\n",
+        "lib/dist/lib.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/lib.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare class Box {\n    label: string;\n}\nexport declare const out: number;\n",
+        "app/dist/main.js": "import { add } from '../../lib/dist/lib.js';\nexport class Box {\n    label;\n}\nconst add10 = add.bind(undefined, 10);\nexport const out = add10('oops');\n",
+        "lib/dist/lib.d.ts": "export declare function add(a: number, b: number): number;\n",
+        "lib/dist/lib.js": "export function add(a, b) { return a + b; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}
