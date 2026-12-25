@@ -445,14 +445,14 @@ pub const X64SsaBackend = struct {
             }
         }
 
-        // Fused integer `cmp_*` immediately before `br_if` in the same block (skip f64 cmp so NaN handling is exact!).
+        // Fused integer `cmp_*` immediately before `br_if` or `select` in the same block (skip f64 cmp so NaN handling is exact!).
         for (emit_order) |bid| {
             const blk = &f.blocks.items[bid];
             var prev_live: ?ir.ValueId = null;
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
                 if (inst.dead) continue;
-                if (inst.op == .br_if and prev_live != null and inst.a == prev_live.?) {
+                if ((inst.op == .br_if or inst.op == .select) and prev_live != null and inst.a == prev_live.?) {
                     const cmp_id = prev_live.?;
                     const cmp_i = f.insts.items[cmp_id];
                     const is_fp = (cmp_i.a != ir.NONE_VAL and f.insts.items[cmp_i.a].ty == .f64_t) or
@@ -665,6 +665,33 @@ pub const X64SsaBackend = struct {
             },
             .none => {
                 try self.asm_buf.xorRegReg(tmp, tmp);
+                return tmp;
+            },
+        }
+    }
+
+    /// Loads a value into a register without clobbering EFLAGS (uses `mov reg, 0` instead of `xor reg, reg`).
+    fn loadValToRegPreserveFlags(self: *X64SsaBackend, plan: *const RegPlan, id: ir.ValueId, tmp: x64.Register) !x64.Register {
+        if (id == ir.NONE_VAL or id >= plan.locs.len) {
+            try self.asm_buf.movRegImm32(tmp, 0);
+            return tmp;
+        }
+        switch (plan.locs[id]) {
+            .reg => |r| return r,
+            .spill => |off| {
+                try self.asm_buf.movRegMem(tmp, .rbp, off);
+                return tmp;
+            },
+            .inline_const => |imm| {
+                if (fitsI32(imm)) {
+                    try self.asm_buf.movRegImm32(tmp, @intCast(imm));
+                } else {
+                    try self.asm_buf.movRegImm64(tmp, imm);
+                }
+                return tmp;
+            },
+            .none => {
+                try self.asm_buf.movRegImm32(tmp, 0);
                 return tmp;
             },
         }
@@ -929,6 +956,20 @@ pub const X64SsaBackend = struct {
                         try self.storeRegToVal(plan, inst.id, work);
                         return;
                     }
+                    // Non-destructive 3-operand `IMUL r64, r64, imm8/imm32` (saves `mov work, ra` AND uses 4-byte imm8 form!).
+                    if (inst.op == .mul_i64 and fitsI32(imm) and !(imm > 0 and ((@as(u64, @intCast(imm)) & (@as(u64, @intCast(imm)) - 1)) == 0))) {
+                        const rex: u8 = 0x48 | (if (work.needsRexPrefix()) @as(u8, 0x04) else 0) | (if (ra.needsRexPrefix()) @as(u8, 0x01) else 0);
+                        const modrm: u8 = 0xC0 | (@as(u8, work.encodeModRM()) << 3) | ra.encodeModRM();
+                        if (imm >= -128 and imm <= 127) {
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x6B, modrm, @bitCast(@as(i8, @intCast(imm))) });
+                        } else {
+                            var imm_bytes: [4]u8 = undefined;
+                            std.mem.writeInt(i32, &imm_bytes, @intCast(imm), .little);
+                            try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ rex, 0x69, modrm, imm_bytes[0], imm_bytes[1], imm_bytes[2], imm_bytes[3] });
+                        }
+                        try self.storeRegToVal(plan, inst.id, work);
+                        return;
+                    }
                 } else if (inst.op == .add_i64 and ra != work) {
                     const rb = try self.loadValToReg(plan, inst.b, .r10);
                     if (rb != .rsp) {
@@ -1169,8 +1210,8 @@ pub const X64SsaBackend = struct {
                 }
                 const ra = try self.loadValToReg(plan, inst.a, .rax);
                 const rb_loc = if (inst.b != ir.NONE_VAL and inst.b < plan.locs.len) plan.locs[inst.b] else ValLoc.none;
-                if (rb_loc == .inline_const and rb_loc.inline_const == 0 and (inst.op == .cmp_eq or inst.op == .cmp_ne)) {
-                    // 3-byte `test ra, ra` instead of loading 0 + `cmp ra, r10`!
+                if (rb_loc == .inline_const and rb_loc.inline_const == 0) {
+                    // 3-byte `test ra, ra` sets ZF, SF, and clears OF=0 — valid for ALL 6 signed comparisons against 0!
                     try self.asm_buf.testRegReg(ra, ra);
                 } else if (rb_loc == .inline_const and rb_loc.inline_const >= -128 and rb_loc.inline_const <= 127) {
                     // 4-byte `cmp ra, imm8`: REX.W + 83 /7 ib
@@ -1196,6 +1237,25 @@ pub const X64SsaBackend = struct {
             },
             .select => {
                 if (plan.locs[inst.id] == .none) return;
+                if (inst.a != ir.NONE_VAL and plan.fused_cmp[inst.a]) {
+                    // Fused `cmp` + `select` -> direct `cmovCC rax, r10` without clobbering EFLAGS!
+                    const rc = try self.loadValToRegPreserveFlags(plan, inst.c, .rax);
+                    if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
+                    const rb = try self.loadValToRegPreserveFlags(plan, inst.b, .r10);
+                    if (rb != .r10) try self.asm_buf.movRegReg(.r10, rb);
+                    const cmov_op: u8 = switch (f.insts.items[inst.a].op) {
+                        .cmp_eq => 0x44, // cmove
+                        .cmp_ne => 0x45, // cmovne
+                        .cmp_lt => 0x4C, // cmovl
+                        .cmp_le => 0x4E, // cmovle
+                        .cmp_gt => 0x4F, // cmovg
+                        .cmp_ge => 0x4D, // cmovge
+                        else => 0x45,
+                    };
+                    try self.asm_buf.code.appendSlice(self.asm_buf.allocator, &.{ 0x49, 0x0F, cmov_op, 0xC2 });
+                    try self.storeRegToVal(plan, inst.id, .rax);
+                    return;
+                }
                 const rc = try self.loadValToReg(plan, inst.c, .rax);
                 if (rc != .rax) try self.asm_buf.movRegReg(.rax, rc);
                 const rb = try self.loadValToReg(plan, inst.b, .r10);
@@ -2019,4 +2079,32 @@ test "X64SsaBackend lowers SSA IR to Linux ELF64, macOS Mach-O, and Win64 COFF o
             try testing.expect(std.mem.indexOf(u8, elf_bytes, "__home_rt_str_from_lit") != null);
         }
     }
+}
+
+test "X64SsaBackend emits fused cmp+select CMOVcc, 3-operand IMUL imm8, and TEST r,r for signed zero cmp" {
+    const testing = std.testing;
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    var f = try ir.FunctionIr.init(testing.allocator, "cmovImul", .i64_t);
+    try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t });
+    const b0 = try f.addBlock();
+    const x = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+    const y = try f.emit(b0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+    const k7 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+    const mul7 = try f.emit(b0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = x, .b = k7 }); // 3-operand imul imm8 (0x6B)
+    const k0 = try f.emit(b0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+    const lt0 = try f.emit(b0, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = mul7, .b = k0 }); // test r, r
+    const sel = try f.emit(b0, .{ .id = 0, .op = .select, .ty = .i64_t, .a = lt0, .b = y, .c = k0 }); // cmovl rax, r10 (49 0F 4C C2)
+    _ = try f.emit(b0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = sel });
+    try mod.functions.append(testing.allocator, f);
+    try mod.verify();
+
+    var be = X64SsaBackend.init(testing.allocator, .sysv, .elf);
+    defer be.deinit();
+    try be.emitFunction(&mod.functions.items[0], &mod);
+    const code = be.asm_buf.code.items;
+    // Verify 3-operand `imul r64, r64, 7` (opcode 0x6B) and fused `cmovl rax, r10` (`49 0F 4C C2`)!
+    try testing.expect(std.mem.indexOfScalar(u8, code, 0x6B) != null);
+    try testing.expect(std.mem.indexOf(u8, code, &.{ 0x49, 0x0F, 0x4C, 0xC2 }) != null);
 }
