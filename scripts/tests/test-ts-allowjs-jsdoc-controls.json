@@ -1,0 +1,540 @@
+{
+  "matrix": {
+    "typedef/object-param-and-returns-valid#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: number;\n    name: string;\n};\n",
+        "dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "export type User = {\n    id: number;\n    name: string;\n};\n/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":\"u42\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":\"u42\"}",
+        "stderr": ""
+      }
+    },
+    "typedef/object-param-type-error#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/app.ts(3,34): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/app.ts(3,34): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\nexport declare const bad: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 1, name: 'a' });\nexport const bad = fmt({ id: 'oops', name: 'a' });\n",
+        "dist/lib.d.ts": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: number;\n    name: string;\n};\n",
+        "dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\nexport declare const bad: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 1, name: 'a' });\nexport const bad = fmt({ id: 'oops', name: 'a' });\n",
+        "dist/lib.d.ts": "export type User = {\n    id: number;\n    name: string;\n};\n/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typedef/property-tags-valid-and-error#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/app.ts(3,26): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/app.ts(3,26): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const ok: number;\nexport declare const bad: number;\n",
+        "dist/app.js": "import { mag } from './lib.js';\nexport const ok = mag({ x: 1, y: 2 });\nexport const bad = mag({ x: 'no', y: 2 });\n",
+        "dist/lib.d.ts": "/**\n * @typedef {object} Point\n * @property {number} x\n * @property {number} y\n */\n/** @param {Point} p\n * @returns {number} */\nexport function mag(p: Point): number;\nexport type Point = {\n    x: number;\n    y: number;\n};\n",
+        "dist/lib.js": "/**\n * @typedef {object} Point\n * @property {number} x\n * @property {number} y\n */\n/** @param {Point} p\n * @returns {number} */\nexport function mag(p) { return p.x + p.y; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const ok: number;\nexport declare const bad: number;\n",
+        "dist/app.js": "import { mag } from './lib.js';\nexport const ok = mag({ x: 1, y: 2 });\nexport const bad = mag({ x: 'no', y: 2 });\n",
+        "dist/lib.d.ts": "export type Point = {\n    x: number;\n    y: number;\n};\n/**\n * @typedef {object} Point\n * @property {number} x\n * @property {number} y\n */\n/** @param {Point} p\n * @returns {number} */\nexport declare function mag(p: Point): number;\n",
+        "dist/lib.js": "/**\n * @typedef {object} Point\n * @property {number} x\n * @property {number} y\n */\n/** @param {Point} p\n * @returns {number} */\nexport function mag(p) { return p.x + p.y; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typedef/union-exported-type-import#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/app.ts(3,32): error TS2345: Argument of type '\"nope\"' is not assignable to parameter of type 'Status'."
+      ],
+      "native_diags": [
+        "src/app.ts(3,32): error TS2345: Argument of type '\"nope\"' is not assignable to parameter of type 'Status'."
+      ],
+      "classic_emitted": {
+        "dist/app.d.ts": "import { type Status } from './lib.js';\nexport declare const a: Status;\nexport declare const b: boolean;\n",
+        "dist/app.js": "import { isOk } from './lib.js';\nexport const a = 'ok';\nexport const b = isOk('nope');\n",
+        "dist/lib.d.ts": "/** @typedef {\"ok\" | \"err\"} Status */\n/** @param {Status} s\n * @returns {boolean} */\nexport function isOk(s: Status): boolean;\nexport type Status = \"ok\" | \"err\";\n",
+        "dist/lib.js": "/** @typedef {\"ok\" | \"err\"} Status */\n/** @param {Status} s\n * @returns {boolean} */\nexport function isOk(s) { return s === \"ok\"; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "import { type Status } from './lib.js';\nexport declare const a: Status;\nexport declare const b: boolean;\n",
+        "dist/app.js": "import { isOk } from './lib.js';\nexport const a = 'ok';\nexport const b = isOk('nope');\n",
+        "dist/lib.d.ts": "export type Status = \"ok\" | \"err\";\n/** @typedef {\"ok\" | \"err\"} Status */\n/** @param {Status} s\n * @returns {boolean} */\nexport declare function isOk(s: Status): boolean;\n",
+        "dist/lib.js": "/** @typedef {\"ok\" | \"err\"} Status */\n/** @param {Status} s\n * @returns {boolean} */\nexport function isOk(s) { return s === \"ok\"; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "typedef/reexport-star-from-js#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.d.ts": "import { type Status } from './barrel.js';\nexport declare const a: Status;\nexport declare const ok: boolean;\n",
+        "dist/app.js": "import { isOk } from './barrel.js';\nexport const a = 'ok';\nexport const ok = isOk(a);\n",
+        "dist/barrel.d.ts": "export * from \"./lib.js\";\n",
+        "dist/barrel.js": "export * from './lib.js';\n",
+        "dist/lib.d.ts": "/** @typedef {\"ok\" | \"err\"} Status */\n/** @param {Status} s\n * @returns {boolean} */\nexport function isOk(s: Status): boolean;\nexport type Status = \"ok\" | \"err\";\n",
+        "dist/lib.js": "/** @typedef {\"ok\" | \"err\"} Status */\n/** @param {Status} s\n * @returns {boolean} */\nexport function isOk(s) { return s === 'ok'; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "import { type Status } from './barrel.js';\nexport declare const a: Status;\nexport declare const ok: boolean;\n",
+        "dist/app.js": "import { isOk } from './barrel.js';\nexport const a = 'ok';\nexport const ok = isOk(a);\n",
+        "dist/barrel.d.ts": "export * from './lib.js';\n",
+        "dist/barrel.js": "export * from './lib.js';\n",
+        "dist/lib.d.ts": "export type Status = \"ok\" | \"err\";\n/** @typedef {\"ok\" | \"err\"} Status */\n/** @param {Status} s\n * @returns {boolean} */\nexport declare function isOk(s: Status): boolean;\n",
+        "dist/lib.js": "/** @typedef {\"ok\" | \"err\"} Status */\n/** @param {Status} s\n * @returns {boolean} */\nexport function isOk(s) { return s === 'ok'; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":\"ok\",\"ok\":true}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":\"ok\",\"ok\":true}",
+        "stderr": ""
+      }
+    },
+    "jsdoc/type-tag-on-const-and-error#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/lib.js(4,14): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "native_diags": [
+        "src/lib.js(4,14): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const n: number;\n",
+        "dist/app.js": "import { count } from './lib.js';\nexport const n = count;\n",
+        "dist/lib.d.ts": "/** @type {number} */\nexport const count: number;\n/** @type {string} */\nexport const bad: string;\n",
+        "dist/lib.js": "/** @type {number} */\nexport const count = 42;\n/** @type {string} */\nexport const bad = 99;\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const n: number;\n",
+        "dist/app.js": "import { count } from './lib.js';\nexport const n = count;\n",
+        "dist/lib.d.ts": "/** @type {number} */\nexport declare const count: number;\n/** @type {string} */\nexport declare const bad: string;\n",
+        "dist/lib.js": "/** @type {number} */\nexport const count = 42;\n/** @type {string} */\nexport const bad = 99;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "jsdoc/optional-param-with-default#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const x: number;\nexport declare const y: number;\n",
+        "dist/app.js": "import { add } from './lib.js';\nexport const x = add(41);\nexport const y = add(40, 2);\n",
+        "dist/lib.d.ts": "/** @param {number} a\n * @param {number} [b]\n * @returns {number} */\nexport function add(a: number, b?: number): number;\n",
+        "dist/lib.js": "/** @param {number} a\n * @param {number} [b]\n * @returns {number} */\nexport function add(a, b = 1) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const x: number;\nexport declare const y: number;\n",
+        "dist/app.js": "import { add } from './lib.js';\nexport const x = add(41);\nexport const y = add(40, 2);\n",
+        "dist/lib.d.ts": "/** @param {number} a\n * @param {number} [b]\n * @returns {number} */\nexport declare function add(a: number, b?: number): number;\n",
+        "dist/lib.js": "/** @param {number} a\n * @param {number} [b]\n * @returns {number} */\nexport function add(a, b = 1) { return a + b; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":42,\"y\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":42,\"y\":42}",
+        "stderr": ""
+      }
+    },
+    "directives/allowjs-without-checkjs-and-ts-check#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/checked.js(3,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/checked.js(3,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/checked.d.ts": "/** @type {number} */\nexport const y: number;\n",
+        "dist/checked.js": "// @ts-check\n/** @type {number} */\nexport const y = 'flagged';\n",
+        "dist/unchecked.d.ts": "/** @type {number} */\nexport const x: number;\n",
+        "dist/unchecked.js": "/** @type {number} */\nexport const x = 'ignored';\n"
+      },
+      "native_emitted": {
+        "dist/checked.d.ts": "/** @type {number} */\nexport declare const y: number;\n",
+        "dist/checked.js": "// @ts-check\n/** @type {number} */\nexport const y = 'flagged';\n",
+        "dist/unchecked.d.ts": "/** @type {number} */\nexport declare const x: number;\n",
+        "dist/unchecked.js": "/** @type {number} */\nexport const x = 'ignored';\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "directives/checkjs-with-ts-nocheck-optout#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/active.js(2,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/active.js(2,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/active.d.ts": "/** @type {number} */\nexport const y: number;\n",
+        "dist/active.js": "/** @type {number} */\nexport const y = 'flagged';\n",
+        "dist/skip.d.ts": "/** @type {number} */\nexport const x: number;\n",
+        "dist/skip.js": "// @ts-nocheck\n/** @type {number} */\nexport const x = 'ignored';\n"
+      },
+      "native_emitted": {
+        "dist/active.d.ts": "/** @type {number} */\nexport declare const y: number;\n",
+        "dist/active.js": "/** @type {number} */\nexport const y = 'flagged';\n",
+        "dist/skip.d.ts": "/** @type {number} */\nexport declare const x: number;\n",
+        "dist/skip.js": "// @ts-nocheck\n/** @type {number} */\nexport const x = 'ignored';\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/allowjs-checkjs-override-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": {
+        "allowJs": true,
+        "checkJs": true
+      },
+      "native_show_config_subset": {
+        "allowJs": true,
+        "checkJs": true
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/allowjs-checkjs-override-and-showconfig#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/lib.js(2,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/lib.js(2,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/app.js": "export const a = 1;\n",
+        "dist/lib.js": "/** @type {number} */\nexport const x = 'oops';\n"
+      },
+      "native_emitted": {
+        "dist/app.js": "export const a = 1;\n",
+        "dist/lib.js": "/** @type {number} */\nexport const x = 'oops';\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/jsdoc-typedef-edit-and-rebuild#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: number;\n    name: string;\n};\n",
+        "dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "export type User = {\n    id: number;\n    name: string;\n};\n/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":\"u42\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":\"u42\"}",
+        "stderr": ""
+      }
+    },
+    "incremental/jsdoc-typedef-edit-and-rebuild#1": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/app.ts(2,33): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "native_diags": [
+        "src/app.ts(2,33): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: string;\n    name: string;\n};\n",
+        "dist/lib.js": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "export type User = {\n    id: string;\n    name: string;\n};\n/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "dist/lib.js": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/solution-js-lib-consumed-by-ts-app#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const sample: User;\nexport declare const label: string;\n",
+        "app/dist/main.js": "import { fmt } from '../../lib/dist/lib.js';\nexport const sample = { id: 42, name: 'home' };\nexport const label = fmt(sample);\n",
+        "lib/dist/lib.d.ts": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: number;\n    name: string;\n};\n",
+        "lib/dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + ':' + u.id; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const sample: User;\nexport declare const label: string;\n",
+        "app/dist/main.js": "import { fmt } from '../../lib/dist/lib.js';\nexport const sample = { id: 42, name: 'home' };\nexport const label = fmt(sample);\n",
+        "lib/dist/lib.d.ts": "export type User = {\n    id: number;\n    name: string;\n};\n/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "lib/dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + ':' + u.id; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"home:42\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"home:42\"}",
+        "stderr": ""
+      }
+    },
+    "build/solution-js-lib-consumed-by-ts-app#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const sample: User;\nexport declare const label: string;\n",
+        "app/dist/main.js": "import { fmt } from '../../lib/dist/lib.js';\nexport const sample = { id: 42, name: 'home' };\nexport const label = fmt(sample);\n",
+        "lib/dist/lib.d.ts": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: number;\n    name: string;\n};\n",
+        "lib/dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + ':' + u.id; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const sample: User;\nexport declare const label: string;\n",
+        "app/dist/main.js": "import { fmt } from '../../lib/dist/lib.js';\nexport const sample = { id: 42, name: 'home' };\nexport const label = fmt(sample);\n",
+        "lib/dist/lib.d.ts": "export type User = {\n    id: number;\n    name: string;\n};\n/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "lib/dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + ':' + u.id; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"home:42\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"home:42\"}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/edit-js-typedef-breaks-then-fixes-ts#initial_type_error": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/app.ts(2,33): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "native_diags": [
+        "src/app.ts(2,33): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: string;\n    name: string;\n};\n",
+        "dist/lib.js": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "export type User = {\n    id: string;\n    name: string;\n};\n/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "dist/lib.js": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/edit-js-typedef-breaks-then-fixes-ts#fix_js_typedef": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: number;\n    name: string;\n};\n",
+        "dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "native_emitted": {
+        "dist/app.d.ts": "export declare const ok: string;\n",
+        "dist/app.js": "import { fmt } from './lib.js';\nexport const ok = fmt({ id: 42, name: 'u' });\n",
+        "dist/lib.d.ts": "export type User = {\n    id: number;\n    name: string;\n};\n/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + u.id; }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":\"u42\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":\"u42\"}",
+        "stderr": ""
+      }
+    },
+    "watch/toggle-ts-check-in-js#initial_unchecked": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/toggle-ts-check-in-js#enable_ts_check": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/lib.js(3,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/lib.js(3,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-js-lib-edit#initial_clean_build": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const sample: User;\nexport declare const label: string;\n",
+        "app/dist/main.js": "import { fmt } from '../../lib/dist/lib.js';\nexport const sample = { id: 42, name: 'home' };\nexport const label = fmt(sample);\n",
+        "lib/dist/lib.d.ts": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: number;\n    name: string;\n};\n",
+        "lib/dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + ':' + u.id; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const sample: User;\nexport declare const label: string;\n",
+        "app/dist/main.js": "import { fmt } from '../../lib/dist/lib.js';\nexport const sample = { id: 42, name: 'home' };\nexport const label = fmt(sample);\n",
+        "lib/dist/lib.d.ts": "export type User = {\n    id: number;\n    name: string;\n};\n/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "lib/dist/lib.js": "/** @typedef {{ id: number, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + ':' + u.id; }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"home:42\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"label\":\"home:42\"}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-js-lib-edit#break_lib_typedef": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(2,31): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,31): error TS2322: Type 'number' is not assignable to type 'string'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const sample: User;\nexport declare const label: string;\n",
+        "app/dist/main.js": "import { fmt } from '../../lib/dist/lib.js';\nexport const sample = { id: 42, name: 'home' };\nexport const label = fmt(sample);\n",
+        "lib/dist/lib.d.ts": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u: User): string;\nexport type User = {\n    id: string;\n    name: string;\n};\n",
+        "lib/dist/lib.js": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + ':' + u.id; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const sample: User;\nexport declare const label: string;\n",
+        "app/dist/main.js": "import { fmt } from '../../lib/dist/lib.js';\nexport const sample = { id: 42, name: 'home' };\nexport const label = fmt(sample);\n",
+        "lib/dist/lib.d.ts": "export type User = {\n    id: string;\n    name: string;\n};\n/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport declare function fmt(u: User): string;\n",
+        "lib/dist/lib.js": "/** @typedef {{ id: string, name: string }} User */\n/** @param {User} u\n * @returns {string} */\nexport function fmt(u) { return u.name + ':' + u.id; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}

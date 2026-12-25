@@ -1,0 +1,640 @@
+{
+  "matrix": {
+    "verbatim/named-and-reexport-errors#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(1,10): error TS1484: 'Foo' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.",
+        "src/a.ts(2,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'."
+      ],
+      "native_diags": [
+        "src/a.ts(1,10): error TS1484: 'Foo' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.",
+        "src/a.ts(2,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'."
+      ],
+      "classic_emitted": {
+        "dist/a.d.ts": "import { Foo } from './types.js';\nexport { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { Foo, val } from './types.js';\nexport { Foo } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 1;\n",
+        "dist/types.js": "export const val = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "import { Foo } from './types.js';\nexport { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { Foo, val } from './types.js';\nexport { Foo } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 1;\n",
+        "dist/types.js": "export const val = 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "verbatim/inline-type-specifiers-clean#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.d.ts": "import { type Foo } from './types.js';\nexport { type Foo, val } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { val } from './types.js';\nexport { val } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 7;\n",
+        "dist/types.js": "export const val = 7;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "import { type Foo } from './types.js';\nexport { type Foo, val } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { val } from './types.js';\nexport { val } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 7;\n",
+        "dist/types.js": "export const val = 7;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":{\"a\":7},\"val\":7}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":{\"a\":7},\"val\":7}",
+        "stderr": ""
+      }
+    },
+    "verbatim/default-type-import-and-fix#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/bad.ts(1,8): error TS1484: 'Def' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled."
+      ],
+      "native_diags": [
+        "src/bad.ts(1,8): error TS1484: 'Def' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled."
+      ],
+      "classic_emitted": {
+        "dist/bad.d.ts": "import Def from './def.js';\nexport declare const d: Def;\n",
+        "dist/bad.js": "import Def from './def.js';\nexport const d = { k: 'a' };\n",
+        "dist/def.d.ts": "export default interface Def {\n    k: string;\n}\n",
+        "dist/def.js": "export {};\n",
+        "dist/good.d.ts": "import type Def from './def.js';\nexport declare const d: Def;\n",
+        "dist/good.js": "export const d = { k: 'ok' };\n"
+      },
+      "native_emitted": {
+        "dist/bad.d.ts": "import Def from './def.js';\nexport declare const d: Def;\n",
+        "dist/bad.js": "import Def from './def.js';\nexport const d = { k: 'a' };\n",
+        "dist/def.d.ts": "export default interface Def {\n    k: string;\n}\n",
+        "dist/def.js": "export {};\n",
+        "dist/good.d.ts": "import type Def from './def.js';\nexport declare const d: Def;\n",
+        "dist/good.js": "export const d = { k: 'ok' };\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"d\":{\"k\":\"ok\"}}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"d\":{\"k\":\"ok\"}}",
+        "stderr": ""
+      }
+    },
+    "verbatim/barrel-class-export-type#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/re.ts(1,10): error TS1448: 'Box' resolves to a type-only declaration and must be re-exported using a type-only re-export when 'verbatimModuleSyntax' is enabled.",
+        "src/use.ts(1,10): error TS1485: 'Box' resolves to a type-only declaration and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled."
+      ],
+      "native_diags": [
+        "src/re.ts(1,10): error TS1448: 'Box' resolves to a type-only declaration and must be re-exported using a type-only re-export when 'verbatimModuleSyntax' is enabled.",
+        "src/use.ts(1,10): error TS1485: 'Box' resolves to a type-only declaration and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled."
+      ],
+      "classic_emitted": {
+        "dist/barrel.d.ts": "export type { Box } from './cls.js';\n",
+        "dist/barrel.js": "export {};\n",
+        "dist/cls.d.ts": "export declare class Box {\n    v: number;\n}\n",
+        "dist/cls.js": "export class Box {\n    v = 1;\n}\n",
+        "dist/re.d.ts": "export { Box } from './barrel.js';\n",
+        "dist/re.js": "export { Box } from './barrel.js';\n",
+        "dist/use.d.ts": "import { Box } from './barrel.js';\nexport type B = Box;\n",
+        "dist/use.js": "import { Box } from './barrel.js';\n"
+      },
+      "native_emitted": {
+        "dist/barrel.d.ts": "export type { Box } from './cls.js';\n",
+        "dist/barrel.js": "export {};\n",
+        "dist/cls.d.ts": "export declare class Box {\n    v: number;\n}\n",
+        "dist/cls.js": "export class Box {\n    v = 1;\n}\n",
+        "dist/re.d.ts": "export { Box } from './barrel.js';\n",
+        "dist/re.js": "export { Box } from './barrel.js';\n",
+        "dist/use.d.ts": "import { Box } from './barrel.js';\nexport type B = Box;\n",
+        "dist/use.js": "import { Box } from './barrel.js';\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "verbatim/preserves-unused-value-and-local-type-reexport#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/local.ts(2,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'."
+      ],
+      "native_diags": [
+        "src/local.ts(2,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'."
+      ],
+      "classic_emitted": {
+        "dist/keep.d.ts": "export declare const n = 1;\n",
+        "dist/keep.js": "import { side } from './side.js';\nexport const n = 1;\n",
+        "dist/local.d.ts": "interface Local {\n    x: number;\n}\nexport { Local };\n",
+        "dist/local.js": "export { Local };\n",
+        "dist/side.d.ts": "export declare const side = 1;\n",
+        "dist/side.js": "export const side = 1;\n"
+      },
+      "native_emitted": {
+        "dist/keep.d.ts": "export declare const n = 1;\n",
+        "dist/keep.js": "import { side } from './side.js';\nexport const n = 1;\n",
+        "dist/local.d.ts": "interface Local {\n    x: number;\n}\nexport { Local };\n",
+        "dist/local.js": "export { Local };\n",
+        "dist/side.d.ts": "export declare const side = 1;\n",
+        "dist/side.js": "export const side = 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "isolated/direct-and-local-reexport-elision#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/direct.ts(1,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.",
+        "src/re.ts(2,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'."
+      ],
+      "native_diags": [
+        "src/direct.ts(1,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.",
+        "src/re.ts(2,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'."
+      ],
+      "classic_emitted": {
+        "dist/direct.d.ts": "export { I } from './types.js';\n",
+        "dist/direct.js": "export {};\n",
+        "dist/re.d.ts": "import { I, v } from './types.js';\nexport { I, v };\n",
+        "dist/re.js": "import { v } from './types.js';\nexport { v };\n",
+        "dist/types.d.ts": "export interface I {\n    x: number;\n}\nexport declare const v = 42;\n",
+        "dist/types.js": "export const v = 42;\n"
+      },
+      "native_emitted": {
+        "dist/direct.d.ts": "export { I } from './types.js';\n",
+        "dist/direct.js": "export {};\n",
+        "dist/re.d.ts": "import { I, v } from './types.js';\nexport { I, v };\n",
+        "dist/re.js": "import { v } from './types.js';\nexport { v };\n",
+        "dist/types.d.ts": "export interface I {\n    x: number;\n}\nexport declare const v = 42;\n",
+        "dist/types.js": "export const v = 42;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42,\"dKeys\":[]}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42,\"dKeys\":[]}",
+        "stderr": ""
+      }
+    },
+    "isolated/const-enum-and-ambient-const-enum#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/consumer.ts(2,18): error TS2748: Cannot access ambient const enums when 'isolatedModules' is enabled."
+      ],
+      "native_diags": [
+        "src/consumer.ts(2,18): error TS2748: Cannot access ambient const enums when 'isolatedModules' is enabled."
+      ],
+      "classic_emitted": {
+        "dist/consumer.d.ts": "import { D } from './ambient.js';\nexport declare const b = D.B;\n",
+        "dist/consumer.js": "import { D } from './ambient.js';\nexport const b = D.B;\n",
+        "dist/local.d.ts": "export declare const enum E {\n    A = 1\n}\nexport declare const x = E.A;\n",
+        "dist/local.js": "export var E;\n(function (E) {\n    E[E[\"A\"] = 1] = \"A\";\n})(E || (E = {}));\nexport const x = E.A;\n"
+      },
+      "native_emitted": {
+        "dist/consumer.d.ts": "import { D } from './ambient.js';\nexport declare const b = D.B;\n",
+        "dist/consumer.js": "import { D } from './ambient.js';\nexport const b = D.B;\n",
+        "dist/local.d.ts": "export declare const enum E {\n    A = 1\n}\nexport declare const x = E.A;\n",
+        "dist/local.js": "export var E;\n(function (E) {\n    E[E[\"A\"] = 1] = \"A\";\n})(E || (E = {}));\nexport const x = E.A;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":1,\"x\":1}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":1,\"x\":1}",
+        "stderr": ""
+      }
+    },
+    "isolated/barrel-type-reexport-and-local-interface#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/local.ts(3,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.",
+        "src/re.ts(1,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'."
+      ],
+      "native_diags": [
+        "src/local.ts(3,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'.",
+        "src/re.ts(1,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'."
+      ],
+      "classic_emitted": {
+        "dist/barrel.d.ts": "export type { T } from './t.js';\n",
+        "dist/barrel.js": "export {};\n",
+        "dist/local.d.ts": "interface Local {\n    x: number;\n}\ndeclare const v = 9;\nexport { Local, v };\n",
+        "dist/local.js": "const v = 9;\nexport { v };\n",
+        "dist/re.d.ts": "export { T } from './barrel.js';\n",
+        "dist/re.js": "export {};\n",
+        "dist/t.d.ts": "export interface T {\n    a: number;\n}\n",
+        "dist/t.js": "export {};\n"
+      },
+      "native_emitted": {
+        "dist/barrel.d.ts": "export type { T } from './t.js';\n",
+        "dist/barrel.js": "export {};\n",
+        "dist/local.d.ts": "interface Local {\n    x: number;\n}\ndeclare const v = 9;\nexport { Local, v };\n",
+        "dist/local.js": "const v = 9;\nexport { v };\n",
+        "dist/re.d.ts": "export { T } from './barrel.js';\n",
+        "dist/re.js": "export {};\n",
+        "dist/t.d.ts": "export interface T {\n    a: number;\n}\n",
+        "dist/t.js": "export {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":9}",
+        "stderr": ""
+      }
+    },
+    "default/local-and-remote-type-elision#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.d.ts": "interface Local {\n    x: number;\n}\ndeclare const v = 3;\nexport { Local, v };\n",
+        "dist/a.js": "const v = 3;\nexport { v };\n",
+        "dist/b.d.ts": "export { I, val } from './types.js';\n",
+        "dist/b.js": "export { val } from './types.js';\n",
+        "dist/types.d.ts": "export interface I {\n    a: number;\n}\nexport declare const val = 5;\n",
+        "dist/types.js": "export const val = 5;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "interface Local {\n    x: number;\n}\ndeclare const v = 3;\nexport { Local, v };\n",
+        "dist/a.js": "const v = 3;\nexport { v };\n",
+        "dist/b.d.ts": "export { I, val } from './types.js';\n",
+        "dist/b.js": "export { val } from './types.js';\n",
+        "dist/types.d.ts": "export interface I {\n    a: number;\n}\nexport declare const val = 5;\n",
+        "dist/types.js": "export const val = 5;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":3,\"val\":5}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":3,\"val\":5}",
+        "stderr": ""
+      }
+    },
+    "cli/verbatim-and-isolated-overrides-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.d.ts": "import { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "export const x = { a: 1 };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\n",
+        "dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "import { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "export const x = { a: 1 };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\n",
+        "dist/types.js": "export {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":{\"a\":1}}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":{\"a\":1}}",
+        "stderr": ""
+      }
+    },
+    "cli/verbatim-and-isolated-overrides-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.d.ts": "import { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "export const x = { a: 1 };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\n",
+        "dist/types.js": "export {};\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "import { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "export const x = { a: 1 };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\n",
+        "dist/types.js": "export {};\n"
+      },
+      "classic_show_config_subset": {
+        "verbatimModuleSyntax": false,
+        "isolatedModules": true,
+        "declaration": true
+      },
+      "native_show_config_subset": {
+        "verbatimModuleSyntax": false,
+        "isolatedModules": true,
+        "declaration": true
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/toggle-type-reexport-and-rebuild#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/a.ts(2,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'."
+      ],
+      "native_diags": [
+        "src/a.ts(2,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'."
+      ],
+      "classic_emitted": {
+        "dist/a.d.ts": "import { type Foo } from './types.js';\nexport { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { val } from './types.js';\nexport { Foo } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 11;\n",
+        "dist/types.js": "export const val = 11;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "import { type Foo } from './types.js';\nexport { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { val } from './types.js';\nexport { Foo } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 11;\n",
+        "dist/types.js": "export const val = 11;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/toggle-type-reexport-and-rebuild#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.d.ts": "import { type Foo } from './types.js';\nexport { type Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { val } from './types.js';\nexport {} from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 11;\n",
+        "dist/types.js": "export const val = 11;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "import { type Foo } from './types.js';\nexport { type Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { val } from './types.js';\nexport {} from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 11;\n",
+        "dist/types.js": "export const val = 11;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":{\"a\":11}}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":{\"a\":11}}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-verbatim-lib-and-app#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const user: User;\n",
+        "app/dist/main.js": "import { makeUser } from '../../lib/dist/lib.js';\nexport const user = makeUser(1);\n",
+        "lib/dist/lib.d.ts": "export interface User {\n    id: number;\n}\nexport declare function makeUser(id: number): User;\n",
+        "lib/dist/lib.js": "export function makeUser(id) { return { id }; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const user: User;\n",
+        "app/dist/main.js": "import { makeUser } from '../../lib/dist/lib.js';\nexport const user = makeUser(1);\n",
+        "lib/dist/lib.d.ts": "export interface User {\n    id: number;\n}\nexport declare function makeUser(id: number): User;\n",
+        "lib/dist/lib.js": "export function makeUser(id) { return { id }; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"user\":{\"id\":1}}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"user\":{\"id\":1}}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-verbatim-lib-and-app#1": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "app/src/main.ts(1,10): error TS1484: 'User' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled."
+      ],
+      "native_diags": [
+        "app/src/main.ts(1,10): error TS1484: 'User' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { User } from '../../lib/dist/lib.js';\nexport declare const user: User;\n",
+        "app/dist/main.js": "import { User, makeUser } from '../../lib/dist/lib.js';\nexport const user = makeUser(2);\n",
+        "lib/dist/lib.d.ts": "export interface User {\n    id: number;\n}\nexport declare function makeUser(id: number): User;\n",
+        "lib/dist/lib.js": "export function makeUser(id) { return { id }; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { User } from '../../lib/dist/lib.js';\nexport declare const user: User;\n",
+        "app/dist/main.js": "import { User, makeUser } from '../../lib/dist/lib.js';\nexport const user = makeUser(2);\n",
+        "lib/dist/lib.d.ts": "export interface User {\n    id: number;\n}\nexport declare function makeUser(id: number): User;\n",
+        "lib/dist/lib.js": "export function makeUser(id) { return { id }; }\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  },
+  "watch": {
+    "watch/verbatim-import-fix-and-break#initial_ts1484": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/a.ts(1,10): error TS1484: 'Foo' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled."
+      ],
+      "native_diags": [
+        "src/a.ts(1,10): error TS1484: 'Foo' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled."
+      ],
+      "classic_emitted": {
+        "dist/a.d.ts": "import { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { Foo, val } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 3;\n",
+        "dist/types.js": "export const val = 3;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "import { Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { Foo, val } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 3;\n",
+        "dist/types.js": "export const val = 3;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/verbatim-import-fix-and-break#fix_inline_type": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.d.ts": "import { type Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { val } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 3;\n",
+        "dist/types.js": "export const val = 3;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "import { type Foo } from './types.js';\nexport declare const x: Foo;\n",
+        "dist/a.js": "import { val } from './types.js';\nexport const x = { a: val };\n",
+        "dist/types.d.ts": "export interface Foo {\n    a: number;\n}\nexport declare const val = 3;\n",
+        "dist/types.js": "export const val = 3;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":{\"a\":3}}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":{\"a\":3}}",
+        "stderr": ""
+      }
+    },
+    "watch/isolated-reexport-elision-recovery#initial_ts1205": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/re.ts(2,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'."
+      ],
+      "native_diags": [
+        "src/re.ts(2,10): error TS1205: Re-exporting a type when 'isolatedModules' is enabled requires using 'export type'."
+      ],
+      "classic_emitted": {
+        "dist/re.d.ts": "import { I, v } from './types.js';\nexport { I, v };\n",
+        "dist/re.js": "import { v } from './types.js';\nexport { v };\n",
+        "dist/types.d.ts": "export interface I {\n    x: number;\n}\nexport declare const v = 5;\n",
+        "dist/types.js": "export const v = 5;\n"
+      },
+      "native_emitted": {
+        "dist/re.d.ts": "import { I, v } from './types.js';\nexport { I, v };\n",
+        "dist/re.js": "import { v } from './types.js';\nexport { v };\n",
+        "dist/types.d.ts": "export interface I {\n    x: number;\n}\nexport declare const v = 5;\n",
+        "dist/types.js": "export const v = 5;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/isolated-reexport-elision-recovery#fix_export_type": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/re.d.ts": "import { type I, v } from './types.js';\nexport { type I, v };\n",
+        "dist/re.js": "import { v } from './types.js';\nexport { v };\n",
+        "dist/types.d.ts": "export interface I {\n    x: number;\n}\nexport declare const v = 5;\n",
+        "dist/types.js": "export const v = 5;\n"
+      },
+      "native_emitted": {
+        "dist/re.d.ts": "import { type I, v } from './types.js';\nexport { type I, v };\n",
+        "dist/re.js": "import { v } from './types.js';\nexport { v };\n",
+        "dist/types.d.ts": "export interface I {\n    x: number;\n}\nexport declare const v = 5;\n",
+        "dist/types.js": "export const v = 5;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":5}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":5}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-verbatim-edit#initial_clean_build": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const user: User;\n",
+        "app/dist/main.js": "import { makeUser } from '../../lib/dist/lib.js';\nexport const user = makeUser(10);\n",
+        "lib/dist/lib.d.ts": "export interface User {\n    id: number;\n}\nexport declare function makeUser(id: number): User;\n",
+        "lib/dist/lib.js": "export function makeUser(id) { return { id }; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport declare const user: User;\n",
+        "app/dist/main.js": "import { makeUser } from '../../lib/dist/lib.js';\nexport const user = makeUser(10);\n",
+        "lib/dist/lib.d.ts": "export interface User {\n    id: number;\n}\nexport declare function makeUser(id: number): User;\n",
+        "lib/dist/lib.js": "export function makeUser(id) { return { id }; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-verbatim-edit#break_app_reexport": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "app/src/main.ts(2,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'."
+      ],
+      "native_diags": [
+        "app/src/main.ts(2,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport { User } from '../../lib/dist/lib.js';\nexport declare const user: User;\n",
+        "app/dist/main.js": "import { makeUser } from '../../lib/dist/lib.js';\nexport { User } from '../../lib/dist/lib.js';\nexport const user = makeUser(10);\n",
+        "lib/dist/lib.d.ts": "export interface User {\n    id: number;\n}\nexport declare function makeUser(id: number): User;\n",
+        "lib/dist/lib.js": "export function makeUser(id) { return { id }; }\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "import { type User } from '../../lib/dist/lib.js';\nexport { User } from '../../lib/dist/lib.js';\nexport declare const user: User;\n",
+        "app/dist/main.js": "import { makeUser } from '../../lib/dist/lib.js';\nexport { User } from '../../lib/dist/lib.js';\nexport const user = makeUser(10);\n",
+        "lib/dist/lib.d.ts": "export interface User {\n    id: number;\n}\nexport declare function makeUser(id: number): User;\n",
+        "lib/dist/lib.js": "export function makeUser(id) { return { id }; }\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}
