@@ -1795,6 +1795,78 @@ const FnBuilder = struct {
                             if (self.array_elem_types.get(recv)) |ety| try self.array_elem_types.put(res, ety);
                             return res;
                         }
+                        if (std.mem.eql(u8, mname, "indexOf") and lowered_args.items.len >= 1) {
+                            const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            var target_v = lowered_args.items[0];
+                            if (ety == .f64_t and self.f.insts.items[target_v].ty != .f64_t) {
+                                target_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = target_v });
+                            }
+                            return self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .packed_array_index_of,
+                                .ty = .i64_t,
+                                .a = recv,
+                                .b = target_v,
+                                .imm_i64 = if (ety == .f64_t) 1 else 0,
+                            });
+                        }
+                        if (std.mem.eql(u8, mname, "includes") and lowered_args.items.len >= 1) {
+                            const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            var target_v = lowered_args.items[0];
+                            if (ety == .f64_t and self.f.insts.items[target_v].ty != .f64_t) {
+                                target_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = target_v });
+                            }
+                            const idx_v = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .packed_array_index_of,
+                                .ty = .i64_t,
+                                .a = recv,
+                                .b = target_v,
+                                .imm_i64 = if (ety == .f64_t) 1 else 0,
+                            });
+                            const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = idx_v, .b = z });
+                        }
+                        if (std.mem.eql(u8, mname, "reverse")) {
+                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_reverse, .ty = .js_array_t, .a = recv });
+                            if (self.array_elem_types.get(recv)) |ety| try self.array_elem_types.put(res, ety);
+                            return res;
+                        }
+                        if (std.mem.eql(u8, mname, "slice")) {
+                            const start_v = if (lowered_args.items.len >= 1)
+                                lowered_args.items[0]
+                            else
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            const end_v = if (lowered_args.items.len >= 2)
+                                lowered_args.items[1]
+                            else
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = recv });
+                            const res = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .packed_array_slice,
+                                .ty = .js_array_t,
+                                .a = recv,
+                                .b = start_v,
+                                .c = end_v,
+                            });
+                            if (self.array_elem_types.get(recv)) |ety| try self.array_elem_types.put(res, ety);
+                            return res;
+                        }
+                        if (std.mem.eql(u8, mname, "join")) {
+                            const ety = self.array_elem_types.get(recv) orelse .i64_t;
+                            const sep_v: ir.ValueId = if (lowered_args.items.len >= 1)
+                                lowered_args.items[0]
+                            else
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                            return self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .packed_array_join,
+                                .ty = .js_string_t,
+                                .a = recv,
+                                .b = sep_v,
+                                .imm_i64 = if (ety == .f64_t) 1 else 0,
+                            });
+                        }
                     } else if (recv_ty == .js_string_t) {
                         if (std.mem.eql(u8, mname, "charCodeAt") and lowered_args.items.len >= 1) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_char_code_at, .ty = .i64_t, .a = recv, .b = lowered_args.items[0] });
@@ -1812,6 +1884,21 @@ const FnBuilder = struct {
                             const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_eq, .ty = .bool_t, .a = pos, .b = z });
                         }
+                        if (std.mem.eql(u8, mname, "endsWith") and lowered_args.items.len >= 1) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_ends_with, .ty = .bool_t, .a = recv, .b = lowered_args.items[0] });
+                        }
+                        if (std.mem.eql(u8, mname, "trim")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_trim, .ty = .js_string_t, .a = recv });
+                        }
+                        if (std.mem.eql(u8, mname, "toUpperCase")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_to_upper, .ty = .js_string_t, .a = recv });
+                        }
+                        if (std.mem.eql(u8, mname, "toLowerCase")) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_to_lower, .ty = .js_string_t, .a = recv });
+                        }
+                        if (std.mem.eql(u8, mname, "repeat") and lowered_args.items.len >= 1) {
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_repeat, .ty = .js_string_t, .a = recv, .b = lowered_args.items[0] });
+                        }
                         if (std.mem.eql(u8, mname, "slice") and lowered_args.items.len >= 1) {
                             const start_v = lowered_args.items[0];
                             const end_v = if (lowered_args.items.len >= 2)
@@ -1819,6 +1906,14 @@ const FnBuilder = struct {
                             else
                                 try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = recv });
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_slice, .ty = .js_string_t, .a = recv, .b = start_v, .c = end_v });
+                        }
+                        if (std.mem.eql(u8, mname, "substring") and lowered_args.items.len >= 1) {
+                            const start_v = lowered_args.items[0];
+                            const end_v = if (lowered_args.items.len >= 2)
+                                lowered_args.items[1]
+                            else
+                                try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_len, .ty = .i64_t, .a = recv });
+                            return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_substring, .ty = .js_string_t, .a = recv, .b = start_v, .c = end_v });
                         }
                     }
 

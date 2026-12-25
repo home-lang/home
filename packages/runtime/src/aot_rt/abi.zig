@@ -823,6 +823,69 @@ pub export fn __home_rt_str_slice(s_opt: ?*const SimpleStr, start_raw: i64, end_
     return __home_rt_str_from_lit(src.ptr + s_clamped, e_clamped - s_clamped);
 }
 
+pub export fn __home_rt_str_substring(s_opt: ?*const SimpleStr, start_raw: i64, end_raw: i64) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    const len_i: i64 = @intCast(src.len);
+    var a: usize = @intCast(std.math.clamp(start_raw, 0, len_i));
+    var b: usize = @intCast(std.math.clamp(end_raw, 0, len_i));
+    if (a > b) std.mem.swap(usize, &a, &b);
+    if (b <= a) return __home_rt_str_from_lit("", 0);
+    return __home_rt_str_from_lit(src.ptr + a, b - a);
+}
+
+pub export fn __home_rt_str_ends_with(s_opt: ?*const SimpleStr, suf_opt: ?*const SimpleStr) callconv(.c) i64 {
+    const src = (s_opt orelse return 0).slice();
+    const suf = (suf_opt orelse return 0).slice();
+    return if (std.mem.endsWith(u8, src, suf)) 1 else 0;
+}
+
+pub export fn __home_rt_str_trim(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    const trimmed = std.mem.trim(u8, src, " \t\n\r\x0B\x0C");
+    return __home_rt_str_from_lit(trimmed.ptr, trimmed.len);
+}
+
+pub export fn __home_rt_str_to_upper(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (src.len == 0) return __home_rt_str_from_lit("", 0);
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + src.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    for (src, 0..) |c, i| dst[i] = std.ascii.toUpper(c);
+    out.* = .{ .ptr = dst, .len = src.len };
+    return out;
+}
+
+pub export fn __home_rt_str_to_lower(s_opt: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (src.len == 0) return __home_rt_str_from_lit("", 0);
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + src.len) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    for (src, 0..) |c, i| dst[i] = std.ascii.toLower(c);
+    out.* = .{ .ptr = dst, .len = src.len };
+    return out;
+}
+
+pub export fn __home_rt_str_repeat(s_opt: ?*const SimpleStr, count_raw: i64) callconv(.c) ?*SimpleStr {
+    const src = (s_opt orelse return __home_rt_str_from_lit("", 0)).slice();
+    if (count_raw <= 0 or src.len == 0) return __home_rt_str_from_lit("", 0);
+    if (count_raw == 1 and s_opt != null) return @constCast(s_opt.?);
+    const count: usize = @intCast(count_raw);
+    const total = std.math.mul(usize, src.len, count) catch return null;
+    if (total > 64 * 1024 * 1024) return null;
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    var off: usize = 0;
+    for (0..count) |_| {
+        @memcpy(dst[off .. off + src.len], src);
+        off += src.len;
+    }
+    out.* = .{ .ptr = dst, .len = total };
+    return out;
+}
+
 /// Single-allocation fused SimpleStr concatenation (header + bytes in one bump alloc, zero redundant memset!).
 pub export fn __home_rt_str_concat_simple(a: ?*const SimpleStr, b: ?*const SimpleStr) callconv(.c) ?*SimpleStr {
     const sa = if (a) |p| p.slice() else "undefined";
@@ -984,6 +1047,90 @@ pub export fn __home_rt_packed_arr_fill(arr_opt: ?*PackedArray, bits: u64) callc
         @memset(d[0..len], bits);
     }
     return arr;
+}
+
+pub export fn __home_rt_packed_arr_index_of(arr_opt: ?*const PackedArray, target_bits: u64, is_f64: i64) callconv(.c) i64 {
+    const arr = arr_opt orelse return -1;
+    const ptr = arr.data orelse return -1;
+    const n: usize = @intCast(arr.len);
+    if (is_f64 != 0) {
+        const needle: f64 = @bitCast(target_bits);
+        if (std.math.isNan(needle)) return -1;
+        for (0..n) |i| {
+            const elem: f64 = @bitCast(ptr[i]);
+            if (elem == needle) return @intCast(i);
+        }
+        return -1;
+    }
+    for (0..n) |i| {
+        if (ptr[i] == target_bits) return @intCast(i);
+    }
+    return -1;
+}
+
+pub export fn __home_rt_packed_arr_reverse(arr_opt: ?*PackedArray) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return null;
+    const ptr = arr.data orelse return arr;
+    const n: usize = @intCast(arr.len);
+    var lo: usize = 0;
+    var hi: usize = n;
+    while (lo + 1 < hi) {
+        hi -= 1;
+        std.mem.swap(u64, &ptr[lo], &ptr[hi]);
+        lo += 1;
+    }
+    return arr;
+}
+
+pub export fn __home_rt_packed_arr_slice(arr_opt: ?*const PackedArray, start_raw: i64, end_raw: i64) callconv(.c) ?*PackedArray {
+    const arr = arr_opt orelse return __home_rt_packed_arr_new(8);
+    const len_i: i64 = @intCast(arr.len);
+    const s_clamped: usize = @intCast(std.math.clamp(if (start_raw < 0) len_i + start_raw else start_raw, 0, len_i));
+    const e_clamped: usize = @intCast(std.math.clamp(if (end_raw < 0) len_i + end_raw else end_raw, 0, len_i));
+    if (e_clamped <= s_clamped) return __home_rt_packed_arr_new(8);
+    const out_len = e_clamped - s_clamped;
+    const out = __home_rt_packed_arr_new(@max(out_len, 8)) orelse return null;
+    if (arr.data) |src| {
+        @memcpy(out.data.?[0..out_len], src[s_clamped..e_clamped]);
+        out.len = out_len;
+    }
+    return out;
+}
+
+pub export fn __home_rt_packed_arr_join(arr_opt: ?*const PackedArray, sep_opt: ?*const SimpleStr, is_f64: i64) callconv(.c) ?*SimpleStr {
+    const arr = arr_opt orelse return __home_rt_str_from_lit("", 0);
+    const n: usize = @intCast(arr.len);
+    if (n == 0) return __home_rt_str_from_lit("", 0);
+    const ptr = arr.data orelse return __home_rt_str_from_lit("", 0);
+    const sep = if (sep_opt) |s| s.slice() else ",";
+
+    var total: usize = sep.len * (n - 1);
+    var tmp: [64]u8 = undefined;
+    for (0..n) |i| {
+        const piece = if (is_f64 != 0)
+            (formatF64Into(&tmp, @as(f64, @bitCast(ptr[i])), false) orelse "")
+        else
+            (std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "");
+        total += piece.len;
+    }
+    const mem = g_nursery.allocUninit(@sizeOf(SimpleStr) + total) orelse return null;
+    const out: *SimpleStr = @ptrCast(mem);
+    const dst: [*]u8 = @as([*]u8, @ptrCast(mem)) + @sizeOf(SimpleStr);
+    var off: usize = 0;
+    for (0..n) |i| {
+        if (i > 0 and sep.len > 0) {
+            @memcpy(dst[off .. off + sep.len], sep);
+            off += sep.len;
+        }
+        const piece = if (is_f64 != 0)
+            (formatF64Into(&tmp, @as(f64, @bitCast(ptr[i])), false) orelse "")
+        else
+            (std.fmt.bufPrint(&tmp, "{d}", .{@as(i64, @bitCast(ptr[i]))}) catch "");
+        @memcpy(dst[off .. off + piece.len], piece);
+        off += piece.len;
+    }
+    out.* = .{ .ptr = dst, .len = total };
+    return out;
 }
 
 /// Thin libm / ECMAScript math wrappers (dead-stripped by linker when unused!).
@@ -1222,4 +1369,21 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqual(@as(f64, 42.5), __home_rt_str_to_f64(__home_rt_str_from_lit("  42.5 ", 7)));
     try testing.expectEqual(@as(f64, 255.0), __home_rt_str_to_f64(__home_rt_str_from_lit("0xff", 4)));
     try testing.expect(std.math.isNan(__home_rt_str_to_f64(__home_rt_str_from_lit("abc", 3))));
+    try testing.expectEqual(@as(i64, 1), __home_rt_str_ends_with(s1, __home_rt_str_from_lit("world", 5)));
+    try testing.expectEqualStrings("hi", __home_rt_str_trim(__home_rt_str_from_lit("  hi\t\n", 6)).?.slice());
+    try testing.expectEqualStrings("HELLO", __home_rt_str_to_upper(__home_rt_str_from_lit("Hello", 5)).?.slice());
+    try testing.expectEqualStrings("hello", __home_rt_str_to_lower(__home_rt_str_from_lit("Hello", 5)).?.slice());
+    try testing.expectEqualStrings("ababab", __home_rt_str_repeat(__home_rt_str_from_lit("ab", 2), 3).?.slice());
+    try testing.expectEqualStrings("llo", __home_rt_str_substring(s1, 5, 2).?.slice());
+
+    const parr = __home_rt_packed_arr_new(4).?;
+    _ = __home_rt_packed_arr_push(parr, 10);
+    _ = __home_rt_packed_arr_push(parr, 20);
+    _ = __home_rt_packed_arr_push(parr, 30);
+    try testing.expectEqual(@as(i64, 1), __home_rt_packed_arr_index_of(parr, 20, 0));
+    try testing.expectEqual(@as(i64, -1), __home_rt_packed_arr_index_of(parr, 99, 0));
+    const pslice = __home_rt_packed_arr_slice(parr, 1, 3).?;
+    try testing.expectEqualStrings("20-30", __home_rt_packed_arr_join(pslice, __home_rt_str_from_lit("-", 1), 0).?.slice());
+    _ = __home_rt_packed_arr_reverse(parr);
+    try testing.expectEqualStrings("30,20,10", __home_rt_packed_arr_join(parr, null, 0).?.slice());
 }

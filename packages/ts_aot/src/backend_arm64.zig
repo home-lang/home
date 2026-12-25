@@ -279,6 +279,12 @@ pub const Arm64SsaBackend = struct {
             .str_char_code_at,
             .str_index_of,
             .str_slice,
+            .str_substring,
+            .str_ends_with,
+            .str_trim,
+            .str_to_upper,
+            .str_to_lower,
+            .str_repeat,
             .str_to_f64,
             .i64_to_str,
             .f64_to_str,
@@ -289,6 +295,10 @@ pub const Arm64SsaBackend = struct {
             .packed_array_push,
             .packed_array_pop,
             .packed_array_fill,
+            .packed_array_index_of,
+            .packed_array_reverse,
+            .packed_array_slice,
+            .packed_array_join,
             .set_packed_elem,
             .alloc_closure,
             .math_round,
@@ -2055,6 +2065,33 @@ pub const Arm64SsaBackend = struct {
                 try self.emitCallSymbol("__home_rt_packed_arr_fill");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
+            .packed_array_index_of, .packed_array_join => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                const rb = try self.loadValToReg(plan, inst.b, .x17);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                try self.asm_buf.movRegImm64(.x2, inst.imm_i64);
+                try self.emitCallSymbol(if (inst.op == .packed_array_index_of) "__home_rt_packed_arr_index_of" else "__home_rt_packed_arr_join");
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .packed_array_reverse => {
+                const ra = try self.loadValToReg(plan, inst.a, .x0);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                try self.emitCallSymbol("__home_rt_packed_arr_reverse");
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .packed_array_slice => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .x16);
+                const rb = try self.loadValToReg(plan, inst.b, .x17);
+                const rc = try self.loadValToReg(plan, inst.c, .x8);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
+                if (rc != .x2) try self.asm_buf.movRegReg(.x2, rc);
+                try self.emitCallSymbol("__home_rt_packed_arr_slice");
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
             .packed_array_pop => {
                 const ra = try self.loadValToReg(plan, inst.a, .x0);
                 if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
@@ -2344,16 +2381,34 @@ pub const Arm64SsaBackend = struct {
                 try self.emitCallSymbol("__home_rt_str_eq");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
-            .str_char_code_at, .str_index_of => {
+            .str_char_code_at, .str_index_of, .str_ends_with, .str_repeat => {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .x16);
                 const rb = try self.loadValToReg(plan, inst.b, .x17);
                 if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
                 if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
-                try self.emitCallSymbol(if (inst.op == .str_char_code_at) "__home_rt_str_char_code_at" else "__home_rt_str_index_of");
+                const sym = switch (inst.op) {
+                    .str_char_code_at => "__home_rt_str_char_code_at",
+                    .str_index_of => "__home_rt_str_index_of",
+                    .str_ends_with => "__home_rt_str_ends_with",
+                    else => "__home_rt_str_repeat",
+                };
+                try self.emitCallSymbol(sym);
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
-            .str_slice => {
+            .str_trim, .str_to_upper, .str_to_lower => {
+                if (plan.locs[inst.id] == .none) return;
+                const ra = try self.loadValToReg(plan, inst.a, .x0);
+                if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
+                const sym = switch (inst.op) {
+                    .str_trim => "__home_rt_str_trim",
+                    .str_to_upper => "__home_rt_str_to_upper",
+                    else => "__home_rt_str_to_lower",
+                };
+                try self.emitCallSymbol(sym);
+                try self.storeRegToVal(plan, inst.id, .x0);
+            },
+            .str_slice, .str_substring => {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .x16);
                 const rb = try self.loadValToReg(plan, inst.b, .x17);
@@ -2361,7 +2416,7 @@ pub const Arm64SsaBackend = struct {
                 if (ra != .x0) try self.asm_buf.movRegReg(.x0, ra);
                 if (rb != .x1) try self.asm_buf.movRegReg(.x1, rb);
                 if (rc != .x2) try self.asm_buf.movRegReg(.x2, rc);
-                try self.emitCallSymbol("__home_rt_str_slice");
+                try self.emitCallSymbol(if (inst.op == .str_substring) "__home_rt_str_substring" else "__home_rt_str_slice");
                 try self.storeRegToVal(plan, inst.id, .x0);
             },
             .str_to_f64 => {
