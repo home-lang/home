@@ -520,11 +520,12 @@ pub const Arm64SsaBackend = struct {
                                 (n <= 1024 and (prev.op == .cmp_lt or prev.op == .cmp_ge) and f.insts.items[prev.a].ty == .i64_t)))
                         {
                             fused_cbz[pid] = true;
+                            if (prev.a < n and def_pos[iid] > last_use_pos[prev.a]) last_use_pos[prev.a] = def_pos[iid];
                             // Further fuse single-use `bit_and(x, 1 << k)` + `cmp_eq/ne(..., 0)` + `br_if` -> single `tbz`/`tbnz`!
                             // Bound function size so intra-function delta always fits in TBZ's signed 14-bit (±32 KB) range.
                             if (n <= 1024 and (prev.op == .cmp_eq or prev.op == .cmp_ne) and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
                                 const cand = f.insts.items[prev.a];
-                                if (cand.op == .bit_and and cand.a != ir.NONE_VAL and cand.b != ir.NONE_VAL and
+                                if (cand.op == .bit_and and cand.a != ir.NONE_VAL and cand.a < n and !fused_shift[cand.a] and cand.b != ir.NONE_VAL and
                                     f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 > 0)
                                 {
                                     const mask_u: u64 = @intCast(f.insts.items[cand.b].imm_i64);
@@ -542,7 +543,10 @@ pub const Arm64SsaBackend = struct {
                                                 break;
                                             }
                                         }
-                                        if (clean_tbz) fused_tbz[prev.a] = true;
+                                        if (clean_tbz) {
+                                            fused_tbz[prev.a] = true;
+                                            if (def_pos[iid] > last_use_pos[cand.a]) last_use_pos[cand.a] = def_pos[iid];
+                                        }
                                     }
                                 }
                             }
@@ -582,6 +586,9 @@ pub const Arm64SsaBackend = struct {
                                 if (can_fuse_shift) {
                                     fused_shift[cand_id] = true;
                                     fused_one = true;
+                                    if (cand.a != ir.NONE_VAL and cand.a < n and def_pos[iid] > last_use_pos[cand.a]) {
+                                        last_use_pos[cand.a] = def_pos[iid];
+                                    }
                                 }
                             } else if (cand.op == .mul_i64 and cand.b != ir.NONE_VAL) {
                                 const rhs_c = f.insts.items[cand.b];
@@ -592,14 +599,19 @@ pub const Arm64SsaBackend = struct {
                                     if (inst.op == .add_i64 or (inst.op == .sub_i64 and cand_id == inst.b)) {
                                         fused_mul[cand_id] = true;
                                         fused_one = true;
+                                        if (cand.a != ir.NONE_VAL and cand.a < n and def_pos[iid] > last_use_pos[cand.a]) last_use_pos[cand.a] = def_pos[iid];
+                                        if (cand.b != ir.NONE_VAL and cand.b < n and def_pos[iid] > last_use_pos[cand.b]) last_use_pos[cand.b] = def_pos[iid];
                                     }
                                 } else if (is_pm1 and inst.op == .add_i64) {
                                     fused_mul[cand_id] = true;
                                     fused_one = true;
+                                    if (cand.a != ir.NONE_VAL and cand.a < n and def_pos[iid] > last_use_pos[cand.a]) last_use_pos[cand.a] = def_pos[iid];
                                 }
                             } else if (cand.op == .mul_f64 and (inst.op == .add_f64 or (inst.op == .sub_f64 and cand_id == inst.b))) {
                                 fused_mul[cand_id] = true;
                                 fused_one = true;
+                                if (cand.a != ir.NONE_VAL and cand.a < n and def_pos[iid] > last_use_pos[cand.a]) last_use_pos[cand.a] = def_pos[iid];
+                                if (cand.b != ir.NONE_VAL and cand.b < n and def_pos[iid] > last_use_pos[cand.b]) last_use_pos[cand.b] = def_pos[iid];
                             }
                         }
                     }
@@ -701,7 +713,7 @@ pub const Arm64SsaBackend = struct {
             }
             if (ok) {
                 if (store_target) |slot| {
-                    if (slot != ir.NONE_VAL and slot < n and (locs[slot] == .reg or locs[slot] == .fp_reg)) {
+                    if (slot != ir.NONE_VAL and slot < n and f.insts.items[slot].imm_i64 == 1 and (locs[slot] == .reg or locs[slot] == .fp_reg)) {
                         if ((inst.ty == .f64_t) == (locs[slot] == .fp_reg)) {
                             locs[inst.id] = locs[slot];
                         }
@@ -3067,6 +3079,85 @@ test "Arm64SsaBackend pow2 signed div/mod, LSL #12 imms, and cbz/cbnz fusion exe
     defer be.deinit();
     var res = try be.emitModuleObject(io, &mod, obj_path, "pow2.ts");
     defer res.deinit(testing.allocator);
+
+    const cc = try std.process.run(testing.allocator, io, .{ .argv = &.{ "cc", obj_path, "-o", exe_path } });
+    defer testing.allocator.free(cc.stdout);
+    defer testing.allocator.free(cc.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, cc.term);
+
+    const sign = try std.process.run(testing.allocator, io, .{ .argv = &.{ "codesign", "--sign", "-", "--force", exe_path } });
+    defer testing.allocator.free(sign.stdout);
+    defer testing.allocator.free(sign.stderr);
+
+    const run = try std.process.run(testing.allocator, io, .{ .argv = &.{exe_path} });
+    defer testing.allocator.free(run.stdout);
+    defer testing.allocator.free(run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.term);
+}
+
+test "ARM64 deferred MADD fusion extends operand liveness and O0 param coalescing preserves value" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    const testing = std.testing;
+    const io = testing.io;
+
+    var mod = ir.ModuleIr.init(testing.allocator);
+    defer mod.deinit();
+
+    // fn maddLive(base: i64, a: i64, b: i64) -> i64:
+    // Exercises:
+    // 1. O0-style `alloc_local` (imm_i64=0, NOT skip-zero-init) after `param` (must not clobber `base`)
+    // 2. `mul_i64(la, lb)` fused into `add_i64(lacc, prod)` across an intervening `load_local(acc)`
+    //    (linear scan must keep `la` and `lb` live through `add_i64` so `lacc` never reuses their register!)
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "maddLive", .i64_t);
+        try f.param_types.appendSlice(testing.allocator, &.{ .i64_t, .i64_t, .i64_t });
+        const bb0 = try f.addBlock();
+        const p_base = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 0 });
+        const p_a = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 1 });
+        const p_b = try f.emit(bb0, .{ .id = 0, .op = .param, .ty = .i64_t, .imm_i64 = 2 });
+        // Allocate enough spilled locals that the final 3 live in stack slots (mirrors large functions).
+        var slots: [12]ir.ValueId = undefined;
+        for (0..12) |si| {
+            slots[si] = try f.emit(bb0, .{ .id = 0, .op = .alloc_local, .ty = .i64_t, .imm_i64 = 0 });
+        }
+        _ = try f.emit(bb0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slots[9], .b = p_base });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slots[10], .b = p_a });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = slots[11], .b = p_b });
+        const la = try f.emit(bb0, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = slots[10] });
+        const lb = try f.emit(bb0, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = slots[11] });
+        const prod = try f.emit(bb0, .{ .id = 0, .op = .mul_i64, .ty = .i64_t, .a = la, .b = lb });
+        const lacc = try f.emit(bb0, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = slots[9] });
+        const sum = try f.emit(bb0, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = lacc, .b = prod });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = sum });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    // fn main(): maddLive(100, 7, 6) - 142 == 0
+    {
+        var f = try ir.FunctionIr.init(testing.allocator, "main", .i64_t);
+        const bb0 = try f.addBlock();
+        const k100 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 100 });
+        const k7 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 7 });
+        const k6 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 6 });
+        const args = try f.emitCallArgs(&.{ k100, k7, k6 });
+        const res = try f.emit(bb0, .{ .id = 0, .op = .call_static, .ty = .i64_t, .symbol = try f.internSymbol("maddLive"), .args_start = args.start, .args_len = args.len });
+        const k142 = try f.emit(bb0, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 142 });
+        const diff = try f.emit(bb0, .{ .id = 0, .op = .sub_i64, .ty = .i64_t, .a = res, .b = k142 });
+        _ = try f.emit(bb0, .{ .id = 0, .op = .ret, .ty = .void_t, .a = diff });
+        try mod.functions.append(testing.allocator, f);
+    }
+
+    try mod.verify();
+    const obj_path = "/tmp/home_aot_arm64_madd_live_test.o";
+    const exe_path = "/tmp/home_aot_arm64_madd_live_test";
+    defer Io.Dir.cwd().deleteFile(io, obj_path) catch {};
+    defer Io.Dir.cwd().deleteFile(io, exe_path) catch {};
+
+    var be = Arm64SsaBackend.init(testing.allocator, .macho);
+    defer be.deinit();
+    var out = try be.emitModuleObject(io, &mod, obj_path, "madd_live.ts");
+    defer out.deinit(testing.allocator);
 
     const cc = try std.process.run(testing.allocator, io, .{ .argv = &.{ "cc", obj_path, "-o", exe_path } });
     defer testing.allocator.free(cc.stdout);

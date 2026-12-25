@@ -2191,12 +2191,18 @@ const FnBuilder = struct {
                 const inner = try self.lowerExpr(up.operand);
                 const inner_ty = self.f.insts.items[inner].ty;
                 return switch (up.op) {
-                    .neg => self.f.emit(self.cur_block, .{
-                        .id = 0,
-                        .op = if (inner_ty == .f64_t) .neg_f64 else .neg_i64,
-                        .ty = if (inner_ty == .f64_t) .f64_t else .i64_t,
-                        .a = inner,
-                    }),
+                    .neg => blk: {
+                        // Preserve IEEE-754 negative zero (`-0.0`) so `Object.is(0, -0)` is false!
+                        if (self.hir.kindOf(up.operand) == .literal_number and hir_mod.literalNumberOf(self.hir, up.operand) == 0.0) {
+                            break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .const_f64, .ty = .f64_t, .imm_f64 = -0.0 });
+                        }
+                        break :blk self.f.emit(self.cur_block, .{
+                            .id = 0,
+                            .op = if (inner_ty == .f64_t) .neg_f64 else .neg_i64,
+                            .ty = if (inner_ty == .f64_t) .f64_t else .i64_t,
+                            .a = inner,
+                        });
+                    },
                     .not => blk: {
                         const cond_v = try self.toBranchCond(inner);
                         const z = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
@@ -5293,7 +5299,9 @@ fn inferModuleGlobalInfo(
             const up = hir_mod.unaryOf(&mod.hir, init_id);
             if (up.op == .neg and mod.hir.kindOf(up.operand) == .literal_number) {
                 const fv = hir_mod.literalNumberOf(&mod.hir, up.operand);
-                if (info.ty != .f64_t) {
+                if (fv == 0.0) {
+                    info.ty = .f64_t;
+                } else if (info.ty != .f64_t) {
                     info.ty = if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) .i64_t else .f64_t;
                 }
             }
