@@ -1,0 +1,96 @@
+name: Update Compatibility Status Docs
+
+on:
+  workflow_run:
+    workflows: ['Bun & Node.js runtime compatibility']
+    branches: [main]
+    types: [completed]
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: 'Comma-separated upstream suites to measure'
+        required: false
+        default: 'node_parallel,node_sequential,bun_node'
+
+concurrency:
+  group: compat-status-docs
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  measure-and-publish:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          submodules: false
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Use cached pantry toolchain and zig-js
+        uses: actions/cache@v5
+        with:
+          path: |
+            pantry
+            .pantry-zig-018
+          key: pantry-runtime-${{ runner.os }}-${{ hashFiles('pantry.lock', 'pantry.json') }}
+          restore-keys: |
+            pantry-runtime-${{ runner.os }}-
+
+      - name: Install toolchain and zig-js via Pantry
+        run: ./scripts/setup-toolchain.sh
+
+      - name: Build zig-js static library from Pantry package
+        run: ./scripts/build-zig-js.sh
+
+      - name: Build unified home binary against Pantry zig-js
+        env:
+          HOME_RUN_MAX_MB: '3840'
+        run: perl scripts/run-bounded.pl 1200 ./pantry/.bin/zig build home -Doptimize=ReleaseSafe -j2 --summary all
+
+      - name: Measure upstream Node.js compatibility and regenerate docs
+        env:
+          SUITES: ${{ github.event.inputs.suites || 'node_parallel,node_sequential,bun_node' }}
+        run: |
+          python3 scripts/run-upstream-compat-suite.py \
+            --suites "$SUITES" \
+            --workers 4 \
+            --timeout 6 \
+            --json-out docs/compatibility-status.json \
+            --md-out docs/docs/COMPATIBILITY_STATUS.md \
+            --node-md-out docs/docs/PARITY-NODE.md
+
+      - name: Verify documentation path portability
+        run: bun scripts/check-docs-paths.mjs
+
+      - name: Commit and push updated compatibility status docs
+        run: |
+          if git diff --quiet docs/compatibility-status.json docs/docs/COMPATIBILITY_STATUS.md docs/docs/PARITY-NODE.md; then
+            echo "No compatibility status changes to publish."
+            exit 0
+          fi
+          git config user.name "Chris Breuer"
+          git config user.email "chrisbreuer93@gmail.com"
+          git add docs/compatibility-status.json docs/docs/COMPATIBILITY_STATUS.md docs/docs/PARITY-NODE.md
+          PCT=$(python3 -c '
+          import json
+          d = json.load(open("docs/compatibility-status.json"))
+          s = d.get("suites", {})
+          p = sum(s.get(k, {}).get("passed", 0) for k in ("node_parallel", "node_sequential", "bun_node"))
+          sk = sum(s.get(k, {}).get("skipped", 0) for k in ("node_parallel", "node_sequential", "bun_node"))
+          t = sum(s.get(k, {}).get("total", 0) for k in ("node_parallel", "node_sequential", "bun_node"))
+          r = t - sk
+          print(f"{(100.0 * p / r):.1f}% runnable ({p}/{r}), {(100.0 * p / t):.1f}% total" if r and t else "updated")
+          ')
+          HOME_SKIP_COMPAT_HOOK=1 git commit -m "docs(compat): update Node.js compatibility status (${PCT})"
+          git pull --rebase origin main
+          HOME_SKIP_CI_LIVENESS=1 git push origin main
