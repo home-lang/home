@@ -58,6 +58,10 @@ pub const ConstGenerics = struct {
     }
 
     pub fn deinit(self: *ConstGenerics) void {
+        for (self.instantiations.items) |inst| {
+            self.allocator.free(inst.const_args);
+            self.allocator.free(inst.mangled_name);
+        }
         self.const_params.deinit();
         self.instantiations.deinit();
     }
@@ -94,11 +98,15 @@ pub const ConstGenerics = struct {
 
         // Generate mangled name
         const mangled = try self.mangleName(type_name, const_args);
+        errdefer self.allocator.free(mangled);
+
+        const duped_args = try self.allocator.dupe(ConstParam.Value, const_args);
+        errdefer self.allocator.free(duped_args);
 
         // Store instantiation
         try self.instantiations.append(.{
             .type_name = type_name,
-            .const_args = try self.allocator.dupe(ConstParam.Value, const_args),
+            .const_args = duped_args,
             .mangled_name = mangled,
             .generated = false,
         });
@@ -106,13 +114,20 @@ pub const ConstGenerics = struct {
         return mangled;
     }
 
-    /// Validate const parameter against constraints
+    /// Validate const parameter against its declared kind and constraints
     pub fn validateConstParam(
         self: *ConstGenerics,
         param: *const ConstParam,
         value: ConstParam.Value,
     ) !bool {
-        _ = self;
+        // First ensure the argument kind matches the parameter's declared kind.
+        const kind_matches = switch (param.kind) {
+            .integer => value == .integer,
+            .boolean => value == .boolean,
+            .string => value == .string,
+            .type_ref => value == .type_ref,
+        };
+        if (!kind_matches) return false;
 
         if (param.constraint) |constraint| {
             switch (constraint) {
@@ -159,17 +174,28 @@ pub const ConstGenerics = struct {
 
             switch (arg) {
                 .integer => |v| {
-                    const str = try std.fmt.allocPrint(self.allocator, "{d}", .{v});
+                    if (v < 0) {
+                        // Avoid '-' in mangled symbol identifiers (and handle i64 min safely)
+                        const mag: u64 = @intCast(-@as(i128, v));
+                        const str = try std.fmt.allocPrint(self.allocator, "in{d}", .{mag});
+                        defer self.allocator.free(str);
+                        try name.appendSlice(str);
+                    } else {
+                        const str = try std.fmt.allocPrint(self.allocator, "i{d}", .{v});
+                        defer self.allocator.free(str);
+                        try name.appendSlice(str);
+                    }
+                },
+                .boolean => |v| {
+                    try name.appendSlice(if (v) "btrue" else "bfalse");
+                },
+                .string => |s| {
+                    const str = try std.fmt.allocPrint(self.allocator, "s{d}_{s}", .{ s.len, s });
                     defer self.allocator.free(str);
                     try name.appendSlice(str);
                 },
-                .boolean => |v| {
-                    try name.appendSlice(if (v) "true" else "false");
-                },
-                .string => |s| {
-                    try name.appendSlice(s);
-                },
                 .type_ref => |t| {
+                    try name.appendSlice("t");
                     try name.appendSlice(t);
                 },
                 .unresolved => {

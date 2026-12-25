@@ -374,12 +374,17 @@ pub const TraitChecker = struct {
     fn checkCircularInheritance(
         self: *TraitChecker,
         trait_name: []const u8,
-        _: []const []const u8,
+        super_traits: []const []const u8,
     ) !void {
         var visited = std.StringHashMap(void).init(self.allocator);
         defer visited.deinit();
 
-        try self.checkCircularInheritanceHelper(trait_name, &visited);
+        // Seed with the trait currently being checked so self-cycles and
+        // cycles involving unregistered traits are detected immediately.
+        try visited.put(trait_name, {});
+        for (super_traits) |super_trait| {
+            try self.checkCircularInheritanceHelper(super_trait, &visited);
+        }
     }
 
     fn checkCircularInheritanceHelper(
@@ -487,11 +492,15 @@ pub const TraitChecker = struct {
         return switch (type_expr.*) {
             .Named => |name| try self.allocator.dupe(u8, name),
             .SelfType => try self.allocator.dupe(u8, "Self"),
-            .Generic => |gen| try std.fmt.allocPrint(
-                self.allocator,
-                "{s}<...>",
-                .{gen.base},
-            ),
+            .Generic => |gen| {
+                const base = try self.typeExprToString(gen.base);
+                defer self.allocator.free(base);
+                return try std.fmt.allocPrint(
+                    self.allocator,
+                    "{s}<...>",
+                    .{base},
+                );
+            },
             .Reference => |ref| {
                 const inner = try self.typeExprToString(ref.inner);
                 defer self.allocator.free(inner);
@@ -511,6 +520,7 @@ pub const TraitChecker = struct {
     }
 
     fn addError(self: *TraitChecker, err: TraitError) !void {
+        errdefer self.allocator.free(err.message);
         try self.errors.append(err);
     }
 
@@ -539,6 +549,8 @@ pub const TraitError = struct {
         ExtraAssociatedType,
         CircularInheritance,
         InvalidMethodSignature,
+        MethodSignatureMismatch,
+        TraitBoundNotSatisfied,
         InvalidTypeParameter,
     };
 

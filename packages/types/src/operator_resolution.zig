@@ -42,10 +42,16 @@ pub const OperatorResolver = struct {
             if (self.trait_system.getImplementation(lhs_type, impl_key)) |impl| {
                 const output_type = impl.associated_types.get("Output") orelse lhs_type;
 
+                const trait_dup = try self.allocator.dupe(u8, trait_name);
+                errdefer self.allocator.free(trait_dup);
+                const method_dup = try self.allocator.dupe(u8, method_name);
+                errdefer self.allocator.free(method_dup);
+                const output_dup = try self.allocator.dupe(u8, output_type);
+
                 return OperatorResolution{
-                    .trait_name = try self.allocator.dupe(u8, trait_name),
-                    .method_name = try self.allocator.dupe(u8, method_name),
-                    .output_type = try self.allocator.dupe(u8, output_type),
+                    .trait_name = trait_dup,
+                    .method_name = method_dup,
+                    .output_type = output_dup,
                     .is_assignment = self.isAssignmentOp(op),
                 };
             }
@@ -68,10 +74,16 @@ pub const OperatorResolver = struct {
             if (self.trait_system.getImplementation(operand_type, trait_name)) |impl| {
                 const output_type = impl.associated_types.get("Output") orelse operand_type;
 
+                const trait_dup = try self.allocator.dupe(u8, trait_name);
+                errdefer self.allocator.free(trait_dup);
+                const method_dup = try self.allocator.dupe(u8, method_name);
+                errdefer self.allocator.free(method_dup);
+                const output_dup = try self.allocator.dupe(u8, output_type);
+
                 return OperatorResolution{
-                    .trait_name = try self.allocator.dupe(u8, trait_name),
-                    .method_name = try self.allocator.dupe(u8, method_name),
-                    .output_type = try self.allocator.dupe(u8, output_type),
+                    .trait_name = trait_dup,
+                    .method_name = method_dup,
+                    .output_type = output_dup,
                     .is_assignment = false,
                 };
             }
@@ -101,10 +113,16 @@ pub const OperatorResolver = struct {
             if (self.trait_system.getImplementation(array_type, impl_key)) |impl| {
                 const output_type = impl.associated_types.get("Output") orelse array_type;
 
+                const trait_dup = try self.allocator.dupe(u8, trait_name);
+                errdefer self.allocator.free(trait_dup);
+                const method_dup = try self.allocator.dupe(u8, method_name);
+                errdefer self.allocator.free(method_dup);
+                const output_dup = try self.allocator.dupe(u8, output_type);
+
                 return OperatorResolution{
-                    .trait_name = try self.allocator.dupe(u8, trait_name),
-                    .method_name = try self.allocator.dupe(u8, method_name),
-                    .output_type = try self.allocator.dupe(u8, output_type),
+                    .trait_name = trait_dup,
+                    .method_name = method_dup,
+                    .output_type = output_dup,
                     .is_assignment = false,
                 };
             }
@@ -193,18 +211,20 @@ pub const OperatorDesugarer = struct {
             res.deinit(self.allocator);
         }
 
-        // Create method call: lhs.method_name(rhs)
-        const member_expr = try self.allocator.create(ast.MemberExpr);
-        member_expr.* = .{
-            .node = .{ .type = .MemberExpr, .loc = binary_expr.node.loc },
-            .object = binary_expr.left,
-            .member = resolution.method_name,
-        };
+        // Duplicate method_name so MemberExpr does not dangle after resolution.deinit()
+        const method_name = try self.allocator.dupe(u8, resolution.method_name);
+        errdefer self.allocator.free(method_name);
 
         const member_as_expr = try self.allocator.create(ast.Expr);
-        member_as_expr.* = .{ .MemberExpr = member_expr.* };
+        errdefer self.allocator.destroy(member_as_expr);
+        member_as_expr.* = .{ .MemberExpr = .{
+            .node = .{ .type = .MemberExpr, .loc = binary_expr.node.loc },
+            .object = binary_expr.left,
+            .member = method_name,
+        } };
 
         var args = try self.allocator.alloc(*ast.Expr, 1);
+        errdefer self.allocator.free(args);
         args[0] = binary_expr.right;
 
         const call_expr = try self.allocator.create(ast.CallExpr);
@@ -233,18 +253,19 @@ pub const OperatorDesugarer = struct {
             res.deinit(self.allocator);
         }
 
-        // Create method call: operand.method_name()
-        const member_expr = try self.allocator.create(ast.MemberExpr);
-        member_expr.* = .{
-            .node = .{ .type = .MemberExpr, .loc = unary_expr.node.loc },
-            .object = unary_expr.operand,
-            .member = resolution.method_name,
-        };
+        const method_name = try self.allocator.dupe(u8, resolution.method_name);
+        errdefer self.allocator.free(method_name);
 
         const member_as_expr = try self.allocator.create(ast.Expr);
-        member_as_expr.* = .{ .MemberExpr = member_expr.* };
+        errdefer self.allocator.destroy(member_as_expr);
+        member_as_expr.* = .{ .MemberExpr = .{
+            .node = .{ .type = .MemberExpr, .loc = unary_expr.node.loc },
+            .object = unary_expr.operand,
+            .member = method_name,
+        } };
 
         const args = try self.allocator.alloc(*ast.Expr, 0);
+        errdefer self.allocator.free(args);
 
         const call_expr = try self.allocator.create(ast.CallExpr);
         call_expr.* = .{
@@ -275,18 +296,19 @@ pub const OperatorDesugarer = struct {
             res.deinit(self.allocator);
         }
 
-        // Create method call: array.index(index) or array.index_mut(index)
-        const member_expr = try self.allocator.create(ast.MemberExpr);
-        member_expr.* = .{
-            .node = .{ .type = .MemberExpr, .loc = index_expr.node.loc },
-            .object = index_expr.array,
-            .member = resolution.method_name,
-        };
+        const method_name = try self.allocator.dupe(u8, resolution.method_name);
+        errdefer self.allocator.free(method_name);
 
         const member_as_expr = try self.allocator.create(ast.Expr);
-        member_as_expr.* = .{ .MemberExpr = member_expr.* };
+        errdefer self.allocator.destroy(member_as_expr);
+        member_as_expr.* = .{ .MemberExpr = .{
+            .node = .{ .type = .MemberExpr, .loc = index_expr.node.loc },
+            .object = index_expr.array,
+            .member = method_name,
+        } };
 
         var args = try self.allocator.alloc(*ast.Expr, 1);
+        errdefer self.allocator.free(args);
         args[0] = index_expr.index;
 
         const call_expr = try self.allocator.create(ast.CallExpr);
