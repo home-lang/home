@@ -5444,8 +5444,9 @@ const FnBuilder = struct {
                 var prop_name: ?[]const u8 = null;
                 var target_pp = pp;
                 if (pp.flags.is_rename_binding_key) {
-                    if (pp.name != hir_mod.none_node_id and self.hir.kindOf(pp.name) == .literal_string) {
-                        const raw_k = self.sint.get(hir_mod.literalStringOf(self.hir, pp.name).value);
+                    const key_node = if (pp.name != hir_mod.none_node_id) pp.name else pp.default_value;
+                    if (key_node != hir_mod.none_node_id and self.hir.kindOf(key_node) == .literal_string) {
+                        const raw_k = self.sint.get(hir_mod.literalStringOf(self.hir, key_node).value);
                         const ck = try cookStringLiteral(self.allocator, raw_k);
                         if (ck.owned) {
                             prop_name_owned = @constCast(ck.text);
@@ -5454,7 +5455,7 @@ const FnBuilder = struct {
                             prop_name = ck.text;
                         }
                     } else {
-                        prop_name = identText(self.hir, self.sint, pp.name);
+                        prop_name = identText(self.hir, self.sint, key_node);
                     }
                     if (ei + 1 < elems.len and elems[ei + 1] != hir_mod.none_node_id and self.hir.kindOf(elems[ei + 1]) == .parameter) {
                         ei += 1;
