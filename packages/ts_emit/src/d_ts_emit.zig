@@ -2619,6 +2619,12 @@ pub const Emitter = struct {
         switch (self.hir.kindOf(node)) {
             .type_ref => {
                 const r = hir_mod.typeRefOf(self.hir, node);
+                // HIR stores `unique symbol` as a plain reference to `symbol`.
+                if (std.mem.eql(u8, self.interner.get(r.name), "symbol")) {
+                    if (self.sourceSlice(span)) |text| {
+                        if (std.mem.startsWith(u8, text, "unique")) try self.write("unique ");
+                    }
+                }
                 if (r.import_module == null and hir_mod.typeRefQualifier(self.hir, node).len == 0) {
                     try self.noteImportUse(self.interner.get(r.name));
                 }
@@ -2754,9 +2760,20 @@ pub const Emitter = struct {
             .typeof_type => {
                 const t = hir_mod.typeofTypeOf(self.hir, node);
                 try self.write("typeof ");
-                if (self.hir.kindOf(t.operand) == .type_ref) {
-                    try self.emitTypeNode(t.operand);
-                } else try self.emitIdentifier(t.operand);
+                switch (self.hir.kindOf(t.operand)) {
+                    .type_ref => try self.emitTypeNode(t.operand),
+                    // `typeof f<string>`
+                    .call_expr => {
+                        try self.emitIdentifier(hir_mod.callOf(self.hir, t.operand).callee);
+                        try self.write("<");
+                        for (hir_mod.callTypeArgs(self.hir, t.operand), 0..) |arg, i| {
+                            if (i > 0) try self.write(", ");
+                            try self.emitTypeNode(arg);
+                        }
+                        try self.write(">");
+                    },
+                    else => try self.emitIdentifier(t.operand),
+                }
             },
             .indexed_access_type => {
                 const ia = hir_mod.indexedAccessTypeOf(self.hir, node);
@@ -2778,23 +2795,24 @@ pub const Emitter = struct {
             .type_literal => {
                 const lt = hir_mod.literalTypeOf(self.hir, node);
                 if (lt.negative) try self.write("-");
+                // String and number literals keep their source spelling.
+                const written = self.sourceSlice(self.hir.spanOf(lt.literal));
                 switch (self.hir.kindOf(lt.literal)) {
-                    .literal_string => {
+                    .literal_string => if (written) |text| try self.write(text) else {
                         const s = hir_mod.literalStringOf(self.hir, lt.literal);
-                        try self.write("\"");
-                        try self.write(self.interner.get(s.value));
-                        try self.write("\"");
+                        try appendEscapedDoubleQuoted(&self.out, self.gpa, self.interner.get(s.value));
                     },
-                    .literal_number => {
-                        var nbuf: [32]u8 = undefined;
+                    .literal_number => if (written) |text| try self.write(text) else {
+                        var nbuf: [64]u8 = undefined;
                         const v = hir_mod.literalNumberOf(self.hir, lt.literal);
-                        try self.write(try std.fmt.bufPrint(&nbuf, "{d}", .{v}));
+                        try self.write(try ts_checker.number_literal.format(&nbuf, v));
                     },
+                    .literal_bigint => try self.emitBigIntDigits(self.interner.get(hir_mod.literalBigIntOf(self.hir, lt.literal).digits)),
                     .literal_bool => {
                         const v = hir_mod.literalBoolOf(self.hir, lt.literal);
                         try self.write(if (v) "true" else "false");
                     },
-                    else => try self.write("unknown"),
+                    else => try self.write(written orelse "unknown"),
                 }
             },
             .object_type => {
@@ -2849,6 +2867,37 @@ pub const Emitter = struct {
             else => try self.write(self.sourceSlice(span) orelse "unknown"),
         }
         try self.mapAt(span.end);
+    }
+
+    /// Write a bigint literal the way TypeScript normalizes it: separators are
+    /// dropped, hexadecimal is kept, and binary and octal become decimal.
+    fn emitBigIntDigits(self: *Emitter, digits: []const u8) !void {
+        const text = try self.gpa.alloc(u8, digits.len);
+        defer self.gpa.free(text);
+        var len: usize = 0;
+        for (digits) |c| {
+            if (c == '_') continue;
+            text[len] = std.ascii.toLower(c);
+            len += 1;
+        }
+        const plain = text[0..len];
+        const base: u8 = if (std.mem.startsWith(u8, plain, "0b")) 2 else if (std.mem.startsWith(u8, plain, "0o")) 8 else 10;
+        if (base == 10) {
+            try self.write(plain);
+        } else {
+            var value = try std.math.big.int.Managed.init(self.gpa);
+            defer value.deinit();
+            // Malformed digits already have a syntax error; keep them as written.
+            value.setString(base, plain[2..]) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try self.write(plain);
+                return self.write("n");
+            };
+            const decimal = try value.toString(self.gpa, 10, .lower);
+            defer self.gpa.free(decimal);
+            try self.write(decimal);
+        }
+        try self.write("n");
     }
 
     fn sourceSlice(self: *const Emitter, span: hir_mod.Span) ?[]const u8 {
@@ -3824,6 +3873,27 @@ test "d.ts: readonly types and tuple elements are printed" {
         \\    a: string,
         \\    b: number
         \\];
+        \\
+    );
+}
+
+test "d.ts: literal types keep their spelling" {
+    try expectEmitUnchanged(
+        \\export type Text = 'single' | "q\"q" | 'a\nb';
+        \\export type Num = -1 | 0x10 | 1e3 | 1_000;
+        \\export type Big = 1n | -1n | 0x10n;
+        \\
+    );
+    const out = try emitTestSource("export type Big = 0b11n | 1_0n | -0o7n;\n");
+    defer T.allocator.free(out);
+    try T.expectEqualStrings("export type Big = 3n | 10n | -7n;\n", out);
+}
+
+test "d.ts: unique symbol and typeof type arguments are printed" {
+    try expectEmitUnchanged(
+        \\export declare const tag: unique symbol;
+        \\export declare function make<T>(x: T): T;
+        \\export type Made = ReturnType<typeof make<string>>;
         \\
     );
 }
