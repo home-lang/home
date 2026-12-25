@@ -1,0 +1,537 @@
+{
+  "compilers": {
+    "classic": {
+      "path": "/opt/homebrew/lib/node_modules/typescript/bin/tsc",
+      "sha256": "8d5fa5bd883fec0979fc2004f1fe1d99aef40570155d550eadc0b03b55513bf0",
+      "version": "Version 5.7.3\n",
+      "implementation_sha256": "66c4607764c07c9abdc75add38ff4fec3ec6d8434ca36dfd2d1906ce59e926b0"
+    },
+    "native": {
+      "path": "/Users/glennmichaeltorregosa/Documents/Projects/stx/node_modules/@typescript/typescript-darwin-arm64/lib/tsc",
+      "sha256": "a82f731365ad69d5c4c15f5e18fba4584bf3b7b839960172a76c3462b5114bf2",
+      "version": "Version 7.0.2\n"
+    }
+  },
+  "matrix": {
+    "single-and-env/pretty-true": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "single-and-env/pretty-false": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      }
+    },
+    "single-and-env/pretty-bare": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "single-and-env/pipe-default": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      }
+    },
+    "single-and-env/pipe-force-color": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "single-and-env/pipe-force-color-zero": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "single-and-env/pipe-force-color-empty": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      }
+    },
+    "single-and-env/pipe-force-and-no-color": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      }
+    },
+    "single-and-env/pty-default": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "single-and-env/pty-no-color": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      }
+    },
+    "single-and-env/pty-no-color-zero": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      }
+    },
+    "single-and-env/pty-no-color-empty": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "single-and-env/pty-term-dumb": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "single-and-env/pty-pretty-false": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      }
+    },
+    "single-and-env/no-color-cli-pretty-true": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "single-and-env/direct-file-pretty-true": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS5112: \u001b[0mtsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.\n"
+      }
+    },
+    "single-and-env/direct-file-pty-default": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS5112: \u001b[0mtsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.\n"
+      }
+    },
+    "config-precedence/cfg-true-pipe": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "config-precedence/cfg-true-no-color": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "config-precedence/cfg-false-pty": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n"
+      }
+    },
+    "config-precedence/cfg-false-cli-true": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "config-precedence/cfg-true-cli-false": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+      }
+    },
+    "config-precedence/cfg-extends-true-pipe": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "excerpts-and-spans/gutter-105-tab-crlf": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m105\u001b[0m:\u001b[93m8\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m105\u001b[0m  const z: number = 'bad';\n\u001b[7m   \u001b[0m \u001b[91m       ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:105\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m105\u001b[0m:\u001b[93m8\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m105\u001b[0m  const z: number = 'bad';\n\u001b[7m   \u001b[0m \u001b[91m       ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:105\u001b[0m\n\n"
+      }
+    },
+    "excerpts-and-spans/tabs-midline": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96mtabs.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in tabs.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96mtabs.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in tabs.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "excerpts-and-spans/multiline-4-lines": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m6\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2345: \u001b[0mArgument of type '{ a: number; b: number; }' is not assignable to parameter of type 'number'.\n\n\u001b[7m2\u001b[0m take({\n\u001b[7m \u001b[0m \u001b[91m     ~\u001b[0m\n\u001b[7m3\u001b[0m   a: 1,\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~\u001b[0m\n\u001b[7m4\u001b[0m   b: 2,\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~\u001b[0m\n\u001b[7m5\u001b[0m });\n\u001b[7m \u001b[0m \u001b[91m~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:2\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m6\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2345: \u001b[0mArgument of type '{ a: number; b: number; }' is not assignable to parameter of type 'number'.\n\n\u001b[7m2\u001b[0m take({\n\u001b[7m \u001b[0m \u001b[91m     ~\u001b[0m\n\u001b[7m3\u001b[0m   a: 1,\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~\u001b[0m\n\u001b[7m4\u001b[0m   b: 2,\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~\u001b[0m\n\u001b[7m5\u001b[0m });\n\u001b[7m \u001b[0m \u001b[91m~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:2\u001b[0m\n\n"
+      }
+    },
+    "excerpts-and-spans/multiline-8-lines-elided": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m6\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2345: \u001b[0mArgument of type '{ k1: number; k2: number; k3: number; k4: number; k5: number; k6: number; }' is not assignable to parameter of type 'number'.\n\n\u001b[7m  2\u001b[0m take({\n\u001b[7m   \u001b[0m \u001b[91m     ~\u001b[0m\n\u001b[7m  3\u001b[0m   k1: 1,\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~\u001b[0m\n\u001b[7m...\u001b[0m \n\u001b[7m  8\u001b[0m   k6: 6,\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~\u001b[0m\n\u001b[7m  9\u001b[0m });\n\u001b[7m   \u001b[0m \u001b[91m~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:2\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m6\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2345: \u001b[0mArgument of type '{ k1: number; k2: number; k3: number; k4: number; k5: number; k6: number; }' is not assignable to parameter of type 'number'.\n\n\u001b[7m  2\u001b[0m take({\n\u001b[7m   \u001b[0m \u001b[91m     ~\u001b[0m\n\u001b[7m  3\u001b[0m   k1: 1,\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~\u001b[0m\n\u001b[7m...\u001b[0m \n\u001b[7m  8\u001b[0m   k6: 6,\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~\u001b[0m\n\u001b[7m  9\u001b[0m });\n\u001b[7m   \u001b[0m \u001b[91m~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:2\u001b[0m\n\n"
+      }
+    },
+    "excerpts-and-spans/eof-no-newline": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96meof.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m17\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS1109: \u001b[0mExpression expected.\n\n\u001b[7m1\u001b[0m export const x =\n\u001b[7m \u001b[0m \u001b[91m                \u001b[0m\n\n\nFound 1 error in eof.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96meof.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m17\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS1109: \u001b[0mExpression expected.\n\n\u001b[7m1\u001b[0m export const x =\n\u001b[7m \u001b[0m \u001b[91m                ~\u001b[0m\n\n\nFound 1 error in eof.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "excerpts-and-spans/eof-multiline": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96meof2.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m17\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS1109: \u001b[0mExpression expected.\n\n\u001b[7m2\u001b[0m export const x =\n\u001b[7m \u001b[0m \u001b[91m                \u001b[0m\n\n\nFound 1 error in eof2.ts\u001b[90m:2\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96meof2.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m17\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS1109: \u001b[0mExpression expected.\n\n\u001b[7m2\u001b[0m export const x =\n\u001b[7m \u001b[0m \u001b[91m                ~\u001b[0m\n\n\nFound 1 error in eof2.ts\u001b[90m:2\u001b[0m\n\n"
+      }
+    },
+    "excerpts-and-spans/config-unknown-option": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96mtsconfig.json\u001b[0m:\u001b[93m4\u001b[0m:\u001b[93m5\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS5023: \u001b[0mUnknown compiler option 'watOption'.\n\n\u001b[7m4\u001b[0m     \"watOption\": true\n\u001b[7m \u001b[0m \u001b[91m    ~~~~~~~~~~~\u001b[0m\n\n\nFound 1 error in tsconfig.json\u001b[90m:4\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96mtsconfig.json\u001b[0m:\u001b[93m4\u001b[0m:\u001b[93m5\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS5023: \u001b[0mUnknown compiler option 'watOption'.\n\n\u001b[7m4\u001b[0m     \"watOption\": true\n\u001b[7m \u001b[0m \u001b[91m    ~~~~~~~~~~~\u001b[0m\n\n\nFound 1 error in tsconfig.json\u001b[90m:4\u001b[0m\n\n"
+      }
+    },
+    "excerpts-and-spans/related-info-pretty": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96mb.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS1380: \u001b[0mAn import alias cannot reference a declaration that was imported using 'import type'.\n\n\u001b[7m2\u001b[0m import Bar = Foo;\n\u001b[7m \u001b[0m \u001b[91m             ~~~\u001b[0m\n\n  \u001b[96mb.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m15\u001b[0m\n    \u001b[7m1\u001b[0m import type { Foo } from './a';\n    \u001b[7m \u001b[0m \u001b[96m              ~~~\u001b[0m\n    'Foo' was imported here.\n\n\nFound 1 error in b.ts\u001b[90m:2\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96mb.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS1380: \u001b[0mAn import alias cannot reference a declaration that was imported using 'import type'.\n\n\u001b[7m2\u001b[0m import Bar = Foo;\n\u001b[7m \u001b[0m \u001b[91m             ~~~\u001b[0m\n\n  \u001b[96mb.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m15\u001b[0m - 'Foo' was imported here.\n    \u001b[7m1\u001b[0m import type { Foo } from './a';\n    \u001b[7m \u001b[0m \u001b[96m              ~~~\u001b[0m\n\n\nFound 1 error in b.ts\u001b[90m:2\u001b[0m\n\n"
+      }
+    },
+    "summaries-and-globals/same-file-multi": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const a1: number = 'x';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m2\u001b[0m export const a2: string = 123;\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\nFound 2 errors in the same file, starting at: a.ts\u001b[90m:1\u001b[0m\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const a1: number = 'x';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m2\u001b[0m export const a2: string = 123;\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\nFound 2 errors in the same file, starting at: a.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "summaries-and-globals/multi-file-table": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const e0: number = 's0';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m2\u001b[0m export const e1: number = 's1';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m3\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m3\u001b[0m export const e2: number = 's2';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m4\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m4\u001b[0m export const e3: number = 's3';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m5\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m5\u001b[0m export const e4: number = 's4';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m6\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m6\u001b[0m export const e5: number = 's5';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m7\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m7\u001b[0m export const e6: number = 's6';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m8\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m8\u001b[0m export const e7: number = 's7';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m9\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m9\u001b[0m export const e8: number = 's8';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m10\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m10\u001b[0m export const e9: number = 's9';\n\u001b[7m  \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96mz.ts\u001b[0m:\u001b[93m3\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m3\u001b[0m export const z1: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\nFound 11 errors in 2 files.\n\nErrors  Files\n    10  a.ts\u001b[90m:1\u001b[0m\n     1  z.ts\u001b[90m:3\u001b[0m\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const e0: number = 's0';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m2\u001b[0m export const e1: number = 's1';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m3\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m3\u001b[0m export const e2: number = 's2';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m4\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m4\u001b[0m export const e3: number = 's3';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m5\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m5\u001b[0m export const e4: number = 's4';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m6\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m6\u001b[0m export const e5: number = 's5';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m7\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m7\u001b[0m export const e6: number = 's6';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m8\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m8\u001b[0m export const e7: number = 's7';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m9\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m9\u001b[0m export const e8: number = 's8';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m10\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m10\u001b[0m export const e9: number = 's9';\n\u001b[7m  \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\u001b[96mz.ts\u001b[0m:\u001b[93m3\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m3\u001b[0m export const z1: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~\u001b[0m\n\n\nFound 11 errors in 2 files.\n\nErrors  Files\n    10  a.ts\u001b[90m:1\u001b[0m\n     1  z.ts\u001b[90m:3\u001b[0m\n\n"
+      }
+    },
+    "summaries-and-globals/ts18003-empty-inputs": {
+      "classic": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS18003: \u001b[0mNo inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"none/*.ts\"]' and 'exclude' paths were '[]'.\n\n\nFound 1 error.\n\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS18003: \u001b[0mNo inputs were found in config file '<ROOT>/tsconfig.json'. Specified 'include' paths were '[\"none/*.ts\"]' and 'exclude' paths were '[]'.\n\nFound 1 error.\n\n"
+      }
+    },
+    "summaries-and-globals/ts5055-overwrite-pretty": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS5055: \u001b[0mCannot write file '<ROOT>/a.js' because it would overwrite input file.\n\n\nFound 1 error.\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS5055: \u001b[0mCannot write file '<ROOT>/a.js' because it would overwrite input file.\n\nFound 1 error.\n\n"
+      }
+    },
+    "summaries-and-globals/ts6370-build-conflict-pretty": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS6370: \u001b[0mOptions 'clean' and 'watch' cannot be combined.\n\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS6370: \u001b[0mOptions 'clean' and 'watch' cannot be combined.\n"
+      }
+    },
+    "summaries-and-globals/ts6202-build-cycle-pretty": {
+      "classic": {
+        "exit": 4,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS6202: \u001b[0mProject references may not form a circular graph. Cycle detected: <ROOT>/cycle/tsconfig.json\n\n\nFound 1 error.\n\n"
+      },
+      "native": {
+        "exit": 4,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS6202: \u001b[0mProject references may not form a circular graph. Cycle detected: <ROOT>/cycle/tsconfig.json\n\nFound 1 error.\n\n"
+      }
+    },
+    "summaries-and-globals/ts5042-project-and-files-pretty": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "error TS5042: Option 'project' cannot be mixed with source files on a command line.\n"
+      },
+      "native": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[91merror\u001b[0m\u001b[90m TS5042: \u001b[0mOption 'project' cannot be mixed with source files on a command line.\n"
+      }
+    },
+    "solution-build/build-pretty-true-multi": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\nFound 2 errors.\n\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\nFound 2 errors in 2 files.\n\nErrors  Files\n     1  app/index.ts\u001b[90m:1\u001b[0m\n     1  lib/index.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "solution-build/build-pretty-false-multi": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "lib/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\napp/index.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "lib/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\napp/index.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+      }
+    },
+    "solution-build/build-pipe-ignores-subproject-pretty": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "lib/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\napp/index.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "lib/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\napp/index.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+      }
+    },
+    "solution-build/build-pty-no-color-ignores-subproject-pretty": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "lib/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\napp/index.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "lib/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\napp/index.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+      }
+    },
+    "solution-build/build-pty-default": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\nFound 2 errors.\n\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\nFound 2 errors in 2 files.\n\nErrors  Files\n     1  app/index.ts\u001b[90m:1\u001b[0m\n     1  lib/index.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "solution-build/build-force-color": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "lib/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\napp/index.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\nFound 2 errors in 2 files.\n\nErrors  Files\n     1  app/index.ts\u001b[90m:1\u001b[0m\n     1  lib/index.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    },
+    "solution-build/build-one-error": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96mone/index.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m2\u001b[0m export const x: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error.\n\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96mone/index.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m2\u001b[0m export const x: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in one/index.ts\u001b[90m:2\u001b[0m\n\n"
+      }
+    },
+    "solution-build/build-two-same-file": {
+      "classic": {
+        "exit": 1,
+        "normalized_stdout": "\u001b[96mtwo/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const a: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\u001b[96mtwo/index.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m2\u001b[0m export const b: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 2 errors.\n\n"
+      },
+      "native": {
+        "exit": 2,
+        "normalized_stdout": "\u001b[96mtwo/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const a: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\u001b[96mtwo/index.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m2\u001b[0m export const b: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 2 errors in the same file, starting at: two/index.ts\u001b[90m:1\u001b[0m\n\n"
+      }
+    }
+  },
+  "watch": {
+    "watch-project-pretty": {
+      "initial": {
+        "classic": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] Starting compilation in watch mode...\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n",
+        "native": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] Starting compilation in watch mode...\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n"
+      },
+      "fix": {
+        "classic": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n[\u001b[90m<TIME>\u001b[0m] Found 0 errors. Watching for file changes.\n\n",
+        "native": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n[\u001b[90m<TIME>\u001b[0m] Found 0 errors. Watching for file changes.\n\n"
+      },
+      "break-again": {
+        "classic": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'again';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n",
+        "native": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'again';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n"
+      }
+    },
+    "watch-project-preserve": {
+      "initial": {
+        "classic": "[\u001b[90m<TIME>\u001b[0m] Starting compilation in watch mode...\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n",
+        "native": "[\u001b[90m<TIME>\u001b[0m] Starting compilation in watch mode...\n\n\u001b[96ma.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const x: number = 'oops';\n\u001b[7m \u001b[0m \u001b[91m             ~\u001b[0m\n\n\nFound 1 error in a.ts\u001b[90m:1\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n"
+      },
+      "fix": {
+        "classic": "[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n[\u001b[90m<TIME>\u001b[0m] Found 0 errors. Watching for file changes.\n\n",
+        "native": "[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n[\u001b[90m<TIME>\u001b[0m] Found 0 errors. Watching for file changes.\n\n"
+      }
+    },
+    "watch-project-plain": {
+      "initial": {
+        "classic": "\n<TIME> - Starting compilation in watch mode...\n\na.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n\n<TIME> - Found 1 error. Watching for file changes.\n",
+        "native": "<TIME> - Starting compilation in watch mode...\n\na.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n<TIME> - Found 1 error. Watching for file changes.\n\n"
+      },
+      "fix": {
+        "classic": "\n<TIME> - File change detected. Starting incremental compilation...\n\n\n<TIME> - Found 0 errors. Watching for file changes.\n",
+        "native": "<TIME> - File change detected. Starting incremental compilation...\n\n<TIME> - Found 0 errors. Watching for file changes.\n\n"
+      }
+    },
+    "watch-build-pretty": {
+      "initial": {
+        "classic": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] Starting compilation in watch mode...\n\n\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 2 errors. Watching for file changes.\n\n",
+        "native": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] Starting compilation in watch mode...\n\n\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 2 errors. Watching for file changes.\n\n"
+      },
+      "fix-lib": {
+        "classic": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n",
+        "native": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n"
+      },
+      "fix-app": {
+        "classic": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n[\u001b[90m<TIME>\u001b[0m] Found 0 errors. Watching for file changes.\n\n",
+        "native": "\u001b[2J\u001b[3J\u001b[H[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n[\u001b[90m<TIME>\u001b[0m] Found 0 errors. Watching for file changes.\n\n"
+      }
+    },
+    "watch-build-preserve": {
+      "initial": {
+        "classic": "[\u001b[90m<TIME>\u001b[0m] Starting compilation in watch mode...\n\n\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 2 errors. Watching for file changes.\n\n",
+        "native": "[\u001b[90m<TIME>\u001b[0m] Starting compilation in watch mode...\n\n\u001b[96mlib/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'string' is not assignable to type 'number'.\n\n\u001b[7m1\u001b[0m export const libErr: number = 'bad';\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 2 errors. Watching for file changes.\n\n"
+      },
+      "fix-lib": {
+        "classic": "[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n",
+        "native": "[\u001b[90m<TIME>\u001b[0m] File change detected. Starting incremental compilation...\n\n\u001b[96mapp/index.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m14\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2322: \u001b[0mType 'number' is not assignable to type 'string'.\n\n\u001b[7m1\u001b[0m export const appErr: string = 1;\n\u001b[7m \u001b[0m \u001b[91m             ~~~~~~\u001b[0m\n\n[\u001b[90m<TIME>\u001b[0m] Found 1 error. Watching for file changes.\n\n"
+      }
+    }
+  }
+}

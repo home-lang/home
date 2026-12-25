@@ -1,0 +1,524 @@
+{
+  "watch": {
+    "watch/otrunc-source-120ms#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 2,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/otrunc-source-120ms#otrunc_write_b": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 2,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": true,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":82}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":82}",
+        "stderr": ""
+      }
+    },
+    "watch/otrunc-tsconfig-120ms#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 6,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/otrunc-tsconfig-120ms#otrunc_tsconfig_decl": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 2,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.d.ts",
+        "dist/a.js",
+        "dist/b.d.ts",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js",
+        "src/a.js",
+        "src/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/burst-two-files-80ms#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 3,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/burst-two-files-80ms#burst_rename_symbol": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 5,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": true,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":51}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":51}",
+        "stderr": ""
+      }
+    },
+    "watch/atomic-rename-save#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 2,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/atomic-rename-save#atomic_rename_same_len": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 1,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":50}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":50}",
+        "stderr": ""
+      }
+    },
+    "watch/permanent-truncate-and-recover#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 7,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/permanent-truncate-and-recover#permanent_truncate_a": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 4,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/permanent-truncate-and-recover#recover_a": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 1,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "native_emitted": [
+        "dist/a.js",
+        "dist/b.js"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":100}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":100}",
+        "stderr": ""
+      }
+    },
+    "watch/solution-otrunc-upstream-120ms#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 2,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/solution-otrunc-upstream-120ms#otrunc_lib_index": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 4,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": true,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":51}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":51}",
+        "stderr": ""
+      }
+    },
+    "watch/solution-burst-two-projects-80ms#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 2,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/solution-burst-two-projects-80ms#burst_lib_and_app": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 2,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": true,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":43}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":43}",
+        "stderr": ""
+      }
+    },
+    "watch/solution-atomic-rename#initial": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 2,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":42}",
+        "stderr": ""
+      }
+    },
+    "watch/solution-atomic-rename#atomic_rename_lib": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_cycles": 1,
+      "native_cycles": 1,
+      "classic_had_transient_error": false,
+      "native_had_transient_error": false,
+      "classic_final_found_zero": true,
+      "native_final_found_zero": true,
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "app/tsconfig.tsbuildinfo",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js",
+        "lib/tsconfig.tsbuildinfo"
+      ],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":48}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"value\":48}",
+        "stderr": ""
+      }
+    }
+  }
+}
