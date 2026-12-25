@@ -208,6 +208,14 @@ pub const SourceMap = struct {
         return try buf.toOwnedSlice(self.gpa);
     }
 
+    /// Render only the V3 base64-VLQ `mappings` string. Caller owns the result.
+    pub fn encodeMappingsAlloc(self: *SourceMap) ![]u8 {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(self.gpa);
+        try self.encodeMappings(&buf);
+        return try buf.toOwnedSlice(self.gpa);
+    }
+
     fn encodeMappings(self: *SourceMap, buf: *std.ArrayListUnmanaged(u8)) !void {
         // Sort mappings by (gen_line, gen_col).
         std.sort.pdq(Mapping, self.mappings.items, {}, mappingLessThan);

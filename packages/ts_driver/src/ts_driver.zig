@@ -2487,6 +2487,45 @@ pub fn compileSource(
     return c;
 }
 
+pub const EmittedWithSourceMap = struct {
+    js: []u8,
+    mappings: []u8,
+};
+
+/// Emit executable code alongside its V3 base64-VLQ source-map `mappings`
+/// string so runtime stack traces can map emitted positions back to original
+/// source lines and columns (#1147). Caller owns both slices.
+pub fn emitPreparedSourceWithSourceMap(
+    c: *const Compilation,
+    options: ts_emit.Options,
+    source_name: []const u8,
+) CompileError!EmittedWithSourceMap {
+    if (c.root == hir_mod.none_node_id) return error.ParseError;
+    for (c.diagnostics.items) |diagnostic| {
+        if (diagnostic.isSyntactic()) return error.ParseError;
+    }
+    var sm = ts_emit.SourceMap.init(c.gpa, source_name);
+    defer sm.deinit();
+    sm.include_sources_content = false;
+    const src_idx = sm.addSource(source_name, null) catch return error.OutOfMemory;
+
+    var emit_opts = options;
+    emit_opts.source_map = &sm;
+    emit_opts.source_map_src_idx = src_idx;
+
+    var printer = ts_emit.Printer.init(c.gpa, &c.hir, &c.interner, emit_opts);
+    defer printer.deinit();
+    printer.setSource(c.source);
+    printer.printSourceFile(c.root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.EmitError,
+    };
+    const js = printer.toOwnedSlice() catch return error.OutOfMemory;
+    errdefer c.gpa.free(js);
+    const mappings = sm.encodeMappingsAlloc() catch return error.OutOfMemory;
+    return .{ .js = js, .mappings = mappings };
+}
+
 /// Emit executable code from a prepared source without semantic typechecking.
 /// Runtime hosts need TypeScript erasure, not diagnostics for JavaScript bundles.
 /// Keep syntax recovery out of execution; compileSource/checkPreparedSource remain

@@ -212,6 +212,8 @@ pub const TranspileModuleOut = extern struct {
     eval_deps_len: usize = 0,
     static_imports_ptr: ?[*]u8 = null,
     static_imports_len: usize = 0,
+    source_map_ptr: ?[*]u8 = null,
+    source_map_len: usize = 0,
     is_esm: u8 = 0,
     top_await: u8 = 0,
 };
@@ -380,10 +382,10 @@ export fn home_tsc_transpile_module(
         }
     }
 
-    const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch return 1;
+    const emitted_pair = ts_driver.emitPreparedSourceWithSourceMap(compilation, options.emit, path) catch return 1;
     out.* = .{
-        .emitted_ptr = emitted.ptr,
-        .emitted_len = emitted.len,
+        .emitted_ptr = emitted_pair.js.ptr,
+        .emitted_len = emitted_pair.js.len,
         .meta_ptr = meta_binding.ptr,
         .meta_len = meta_binding.len,
         .module_ptr = if (module_binding) |b| b.ptr else null,
@@ -396,6 +398,8 @@ export fn home_tsc_transpile_module(
         .eval_deps_len = if (eval_deps_binding) |b| b.len else 0,
         .static_imports_ptr = static_json.ptr,
         .static_imports_len = static_json.len,
+        .source_map_ptr = if (emitted_pair.mappings.len > 0) emitted_pair.mappings.ptr else null,
+        .source_map_len = emitted_pair.mappings.len,
         .is_esm = if (is_esm) 1 else 0,
         .top_await = if (top_await) 1 else 0,
     };
