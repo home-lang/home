@@ -1,0 +1,1198 @@
+{
+  "matrix": {
+    "allowjs/mjs-cjs-js#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "cjs_export_equals",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"c\":3}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "cjs_export_equals",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"c\":3}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-cjs-lib-and-esm-app#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "app/dist/b.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "lib/dist/a.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": null,
+      "native_exit": 0,
+      "native_js_info": {
+        "app/dist/b.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "lib/dist/a.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-cjs-lib-and-esm-app#1": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "app/dist/b.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "lib/dist/a.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": null,
+      "native_exit": 0,
+      "native_js_info": {
+        "app/dist/b.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "lib/dist/a.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "cjs/default-and-named-interop#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/dep.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/use.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"out\":\"hi1\"}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/dep.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/use.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"out\":\"hi1\"}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "cjs/dynamic-import-preserved#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/esm.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/loader.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": true,
+          "use_strict": true
+        },
+        "dist/main.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": true,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"load\":42,\"run\":42}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/esm.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/loader.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": true,
+          "use_strict": true
+        },
+        "dist/main.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": true,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"load\":42,\"run\":42}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "cjs/export-equals-and-import-require#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/dep.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "cjs_export_equals",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/use.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"dep\":10,\"doubled\":20}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/dep.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "cjs_export_equals",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/use.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"dep\":10,\"doubled\":20}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "cjs/namespace-import-interop#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/dep.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/use.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"out\":17}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/dep.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/use.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"out\":17}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "detection/no-imports-exports-forced#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/plain.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/plain.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/plain.mjs": {
+          "empty_export_marker": true,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "classic_node_check": null,
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/plain.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/plain.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/plain.mjs": {
+          "empty_export_marker": true,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "emit/declarations-and-sourcemaps#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": true,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": true,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": true,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"c\":3}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": true,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": true,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": true,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"c\":3}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "format/mixed-type-cjs#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"c\":5}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"c\":5}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "format/mixed-type-module#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"add\":7,\"c\":4}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"add\":7,\"c\":4}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "format/nested-package-override#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/cjs/sub.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/root.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"r\":1,\"s\":2}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/cjs/sub.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/root.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"r\":1,\"s\":2}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "format/no-package-json#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"c\":3}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"c\":3}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "format/node16-mixed#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"c\":3}"
+      },
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        },
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2,\"c\":3}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/package-type-flip#0": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": null,
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "incremental/package-type-flip#1": {
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "classic_node_check": null,
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    }
+  },
+  "watch": {
+    "watch/mixed-edit-cts#edit_cts": {
+      "classic_has_errors": false,
+      "classic_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"b\":99}"
+      },
+      "native_has_errors": false,
+      "native_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"b\":99}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/mixed-edit-cts#initial": {
+      "classic_has_errors": false,
+      "classic_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2}"
+      },
+      "native_has_errors": false,
+      "native_js_info": {
+        "dist/a.mjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "dist/b.cjs": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"a\":1,\"b\":2}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/package-type-flip#flip_to_module": {
+      "classic_has_errors": false,
+      "classic_js_info": {
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "classic_node_check": null,
+      "native_has_errors": false,
+      "native_js_info": {
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "watch/package-type-flip#initial": {
+      "classic_has_errors": false,
+      "classic_js_info": {
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": null,
+      "native_has_errors": false,
+      "native_js_info": {
+        "dist/c.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-nodenext#edit_lib": {
+      "classic_has_errors": false,
+      "classic_js_info": {
+        "app/dist/b.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "lib/dist/a.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": null,
+      "native_has_errors": false,
+      "native_js_info": {
+        "app/dist/b.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "lib/dist/a.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-nodenext#initial": {
+      "classic_has_errors": false,
+      "classic_js_info": {
+        "app/dist/b.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "lib/dist/a.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "classic_node_check": null,
+      "native_has_errors": false,
+      "native_js_info": {
+        "app/dist/b.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": false,
+          "format": "esm",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": false
+        },
+        "lib/dist/a.js": {
+          "empty_export_marker": false,
+          "esmodule_marker": true,
+          "format": "cjs_esmodule",
+          "has_source_map_url": false,
+          "lowered_dynamic_import": false,
+          "native_dynamic_import": false,
+          "use_strict": true
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    }
+  }
+}

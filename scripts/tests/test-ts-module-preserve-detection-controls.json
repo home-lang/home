@@ -1,0 +1,452 @@
+{
+  "matrix": {
+    "preserve/hybrid-esm-and-cjs#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/cjs.js": "const val = { n: 42 };\nmodule.exports = val;\n",
+        "dist/esm.js": "export const greeting = 'hi';\n",
+        "dist/index.js": "import { greeting } from './esm';\nconst cjs = require(\"./cjs\");\nexport const msg = greeting + cjs.n;\nexport const dyn = () => import('./esm');\n",
+        "dist/types.js": ""
+      },
+      "native_emitted": {
+        "dist/cjs.js": "const val = { n: 42 };\nmodule.exports = val;\n",
+        "dist/esm.js": "export const greeting = 'hi';\n",
+        "dist/index.js": "import { greeting } from './esm';\nconst cjs = require(\"./cjs\");\nexport const msg = greeting + cjs.n;\nexport const dyn = () => import('./esm');\n",
+        "dist/types.js": ""
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "preserve/export-equals-value-and-dts#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.d.ts": "declare function add(x: number, y: number): number;\nexport = add;\n",
+        "dist/a.js": "function add(x, y) { return x + y; }\nmodule.exports = add;\n"
+      },
+      "native_emitted": {
+        "dist/a.d.ts": "declare function add(x: number, y: number): number;\nexport = add;\n",
+        "dist/a.js": "function add(x, y) { return x + y; }\nmodule.exports = add;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":42}",
+        "stderr": ""
+      }
+    },
+    "preserve/export-equals-type-only-vs-merged#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/consumer.js": "",
+        "dist/merged.js": "const M = { x: 7 };\nmodule.exports = M;\n",
+        "dist/typeonly.js": ""
+      },
+      "native_emitted": {
+        "dist/consumer.js": "",
+        "dist/merged.js": "const M = { x: 7 };\nmodule.exports = M;\n",
+        "dist/typeonly.js": ""
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":7}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":7}",
+        "stderr": ""
+      }
+    },
+    "preserve/module-detection-force#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "const x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const x = 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "detection/force-esnext#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "const x = 1;\nexport {};\n",
+        "dist/b.js": "const x = 'ok';\nexport {};\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const x = 1;\nexport {};\n",
+        "dist/b.js": "const x = 'ok';\nexport {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"keys\":[]}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"keys\":[]}",
+        "stderr": ""
+      }
+    },
+    "detection/force-commonjs#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst x = 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"esm\":true}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"esm\":true}",
+        "stderr": ""
+      }
+    },
+    "detection/legacy-esnext#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "detection/cli-override-and-showconfig#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": {
+        "moduleDetection": "force"
+      },
+      "native_show_config_subset": {
+        "moduleDetection": "force"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "detection/cli-override-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "const x = 1;\nexport {};\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const x = 1;\nexport {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "validation/invalid-module-detection-cfg#0": {
+      "classic_exit": 2,
+      "native_exit": 1,
+      "classic_diags": [
+        "tsconfig.json(1,41): error TS6046: Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."
+      ],
+      "native_diags": [
+        "tsconfig.json(1,41): error TS6046: Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "validation/invalid-module-detection-cli#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS6046: Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."
+      ],
+      "native_diags": [
+        "error TS6046: Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "validation/invalid-module-detection-cli#1": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "error TS6046: Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."
+      ],
+      "native_diags": [
+        "error TS6046: Argument for '--moduleDetection' option must be: 'auto', 'legacy', 'force'."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/module-detection-change#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/module-detection-change#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const x = 1;\nexport {};\n"
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/solution-preserve-and-force#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const val: number;\n",
+        "app/dist/main.js": "import { makeBox } from '../../lib/dist/index.js';\nexport const val = makeBox(42).n;\n",
+        "app/dist/script.d.ts": "export {};\n",
+        "app/dist/script.js": "const localOnly = 9;\nexport {};\n",
+        "lib/dist/index.d.ts": "import type { Box } from './types';\nexport declare function makeBox(n: number): Box;\n",
+        "lib/dist/index.js": "export function makeBox(n) { return { n }; }\n",
+        "lib/dist/types.d.ts": "export interface Box {\n    n: number;\n}\n",
+        "lib/dist/types.js": ""
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const val: number;\n",
+        "app/dist/main.js": "import { makeBox } from '../../lib/dist/index.js';\nexport const val = makeBox(42).n;\n",
+        "app/dist/script.d.ts": "export {};\n",
+        "app/dist/script.js": "const localOnly = 9;\nexport {};\n",
+        "lib/dist/index.d.ts": "import type { Box } from './types';\nexport declare function makeBox(n: number): Box;\n",
+        "lib/dist/index.js": "export function makeBox(n) { return { n }; }\n",
+        "lib/dist/types.d.ts": "export interface Box {\n    n: number;\n}\n",
+        "lib/dist/types.js": ""
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      }
+    },
+    "build/solution-preserve-and-force#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const val: number;\n",
+        "app/dist/main.js": "import { makeBox } from '../../lib/dist/index.js';\nexport const val = makeBox(42).n;\n",
+        "app/dist/script.d.ts": "export {};\n",
+        "app/dist/script.js": "const localOnly = 9;\nexport {};\n",
+        "lib/dist/index.d.ts": "import type { Box } from './types';\nexport declare function makeBox(n: number): Box;\n",
+        "lib/dist/index.js": "export function makeBox(n) { return { n }; }\n",
+        "lib/dist/types.d.ts": "export interface Box {\n    n: number;\n}\n",
+        "lib/dist/types.js": ""
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const val: number;\n",
+        "app/dist/main.js": "import { makeBox } from '../../lib/dist/index.js';\nexport const val = makeBox(42).n;\n",
+        "app/dist/script.d.ts": "export {};\n",
+        "app/dist/script.js": "const localOnly = 9;\nexport {};\n",
+        "lib/dist/index.d.ts": "import type { Box } from './types';\nexport declare function makeBox(n: number): Box;\n",
+        "lib/dist/index.js": "export function makeBox(n) { return { n }; }\n",
+        "lib/dist/types.d.ts": "export interface Box {\n    n: number;\n}\n",
+        "lib/dist/types.js": ""
+      },
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"n\":42}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/toggle-module-detection-esnext#initial_legacy": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/toggle-module-detection-esnext#switch_force": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "const x = 1;\nexport {};\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/toggle-module-detection-cjs#initial_legacy": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/toggle-module-detection-cjs#switch_force": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "\"use strict\";\nconst x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst x = 1;\n"
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/preserve-edit-export-equals#initial_add": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "function op(x, y) { return x + y; }\nmodule.exports = op;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "function op(x, y) { return x + y; }\nmodule.exports = op;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":13}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":13}",
+        "stderr": ""
+      }
+    },
+    "watch/preserve-edit-export-equals#edit_mul": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/a.js": "function op(x, y) { return x * y; }\nmodule.exports = op;\n"
+      },
+      "native_emitted": {
+        "dist/a.js": "function op(x, y) { return x * y; }\nmodule.exports = op;\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"v\":42}",
+        "stderr": ""
+      }
+    }
+  }
+}
