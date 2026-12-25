@@ -3708,16 +3708,34 @@ pub const TypeChecker = struct {
         // value, so it is valid in every value context.
         if (from == .Never) return true;
 
-        // Value can be coerced to Optional of that type (T -> ?T)
+        // Value can be coerced to Optional of that type (T -> ?T), and
+        // Optional<A> -> Optional<B> (including None = Optional<Unknown>).
         // This must be checked first to handle Int -> ?i32 coercion
         if (to == .Optional) {
             const inner_type = to.Optional.*;
+            if (from == .Optional) {
+                const from_inner = from.Optional.*;
+                if (from_inner == .Unknown or from_inner.equals(inner_type) or canCoerce(from_inner, inner_type)) {
+                    return true;
+                }
+                return false;
+            }
             // Check if from type matches or can coerce to the inner type
             if (from.equals(inner_type)) {
                 return true;
             }
             // Also check if from can coerce to inner type
             return canCoerce(from, inner_type);
+        }
+        // Result<A, B> -> Result<C, D> (supports Ok(v) and Err(e) constructors).
+        if (to == .Result and from == .Result) {
+            const ok_match = from.Result.ok_type.* == .Unknown or
+                from.Result.ok_type.equals(to.Result.ok_type.*) or
+                canCoerce(from.Result.ok_type.*, to.Result.ok_type.*);
+            const err_match = from.Result.err_type.* == .Unknown or
+                from.Result.err_type.equals(to.Result.err_type.*) or
+                canCoerce(from.Result.err_type.*, to.Result.err_type.*);
+            if (ok_match and err_match) return true;
         }
         // Error-union sugar (`!T` desugars to `Result<T, AnyError>`):
         // allow both ok-values (`T`) and `error.Variant` (`AnyError`) to flow into `!T`.
@@ -3961,6 +3979,21 @@ pub const TypeChecker = struct {
             .UnaryExpr => |unary| try self.inferUnaryExprWithHint(unary, eff_hint),
             .ReflectExpr => |reflect| try self.inferReflectExpression(reflect, eff_hint),
             .MemberExpr => |member| try self.inferMemberExpressionWithHint(member, eff_hint),
+            .StructLiteral => |struct_lit| try self.inferStructLiteralWithHint(struct_lit, eff_hint),
+            .CallExpr => |call| try self.inferCallExpressionWithHint(call, hint),
+            .Identifier => |id| blk: {
+                if (std.mem.eql(u8, id.name, "None") and self.env.get("None") == null) {
+                    if (hint) |raw_h| {
+                        if (raw_h == .Optional) break :blk raw_h;
+                    }
+                    const unk = try self.allocator.create(Type);
+                    errdefer self.allocator.destroy(unk);
+                    unk.* = Type.Unknown;
+                    try self.allocated_types.append(self.allocator, unk);
+                    break :blk Type{ .Optional = unk };
+                }
+                break :blk try self.inferExpression(expr);
+            },
             else => try self.inferExpression(expr),
         };
     }
@@ -4584,7 +4617,14 @@ pub const TypeChecker = struct {
                     try self.addError("use of possibly uninitialized variable", id.node.loc);
                 }
 
-                return self.env.get(id.name) orelse {
+                return self.env.get(id.name) orelse blk: {
+                    if (std.mem.eql(u8, id.name, "None")) {
+                        const unk = try self.allocator.create(Type);
+                        errdefer self.allocator.destroy(unk);
+                        unk.* = Type.Unknown;
+                        try self.allocated_types.append(self.allocator, unk);
+                        break :blk Type{ .Optional = unk };
+                    }
                     try self.addError("Undefined variable", id.node.loc);
                     return error.UndefinedVariable;
                 };
@@ -4963,9 +5003,51 @@ pub const TypeChecker = struct {
     }
 
     fn inferCallExpression(self: *TypeChecker, call: *const ast.CallExpr) TypeError!Type {
+        return try self.inferCallExpressionWithHint(call, null);
+    }
+
+    fn inferCallExpressionWithHint(self: *TypeChecker, call: *const ast.CallExpr, hint: ?Type) TypeError!Type {
         if (call.callee.* == .Identifier) {
             const func_name = call.callee.Identifier.name;
             const declared_type = self.env.get(func_name);
+            // Built-in Option/Result constructors when not shadowed by user declarations.
+            if (declared_type == null and call.args.len == 1 and call.named_args.len == 0) {
+                if (std.mem.eql(u8, func_name, "Some")) {
+                    const inner_hint: ?Type = if (hint != null and hint.? == .Optional) hint.?.Optional.* else null;
+                    const inner_ty = try self.inferExpressionWithHint(call.args[0], inner_hint);
+                    const inner_ptr = try self.allocator.create(Type);
+                    errdefer self.allocator.destroy(inner_ptr);
+                    inner_ptr.* = inner_ty;
+                    try self.allocated_types.append(self.allocator, inner_ptr);
+                    return Type{ .Optional = inner_ptr };
+                }
+                if (std.mem.eql(u8, func_name, "Ok")) {
+                    const ok_hint: ?Type = if (hint != null and hint.? == .Result) hint.?.Result.ok_type.* else null;
+                    const ok_ty = try self.inferExpressionWithHint(call.args[0], ok_hint);
+                    const ok_ptr = try self.allocator.create(Type);
+                    errdefer self.allocator.destroy(ok_ptr);
+                    ok_ptr.* = ok_ty;
+                    try self.allocated_types.append(self.allocator, ok_ptr);
+                    const err_ptr = try self.allocator.create(Type);
+                    errdefer self.allocator.destroy(err_ptr);
+                    err_ptr.* = if (hint != null and hint.? == .Result) hint.?.Result.err_type.* else Type.Unknown;
+                    try self.allocated_types.append(self.allocator, err_ptr);
+                    return Type{ .Result = .{ .ok_type = ok_ptr, .err_type = err_ptr } };
+                }
+                if (std.mem.eql(u8, func_name, "Err")) {
+                    const err_hint: ?Type = if (hint != null and hint.? == .Result) hint.?.Result.err_type.* else null;
+                    const err_ty = try self.inferExpressionWithHint(call.args[0], err_hint);
+                    const ok_ptr = try self.allocator.create(Type);
+                    errdefer self.allocator.destroy(ok_ptr);
+                    ok_ptr.* = if (hint != null and hint.? == .Result) hint.?.Result.ok_type.* else Type.Unknown;
+                    try self.allocated_types.append(self.allocator, ok_ptr);
+                    const err_ptr = try self.allocator.create(Type);
+                    errdefer self.allocator.destroy(err_ptr);
+                    err_ptr.* = err_ty;
+                    try self.allocated_types.append(self.allocator, err_ptr);
+                    return Type{ .Result = .{ .ok_type = ok_ptr, .err_type = err_ptr } };
+                }
+            }
             const intrinsic_type = if (self.kernel_mode and declared_type == null)
                 kernel_intrinsic_types.get(func_name)
             else
@@ -5953,8 +6035,36 @@ pub const TypeChecker = struct {
     }
 
     fn inferStructLiteral(self: *TypeChecker, struct_lit: *const ast.StructLiteralExpr) TypeError!Type {
+        return try self.inferStructLiteralWithHint(struct_lit, null);
+    }
+
+    fn inferStructLiteralWithHint(self: *TypeChecker, struct_lit: *const ast.StructLiteralExpr, hint: ?Type) TypeError!Type {
         // Look up the struct type in the environment
         const type_name = struct_lit.type_name;
+
+        // Anonymous struct literal `.{ .field = val }`: resolve from contextual hint.
+        if (type_name.len == 0) {
+            if (hint) |raw_hint| {
+                const unwrapped = unwrapHint(raw_hint);
+                if (unwrapped == .Struct) {
+                    for (struct_lit.fields) |field| {
+                        var field_hint: ?Type = null;
+                        for (unwrapped.Struct.fields) |sf| {
+                            if (std.mem.eql(u8, sf.name, field.name)) {
+                                field_hint = sf.type;
+                                break;
+                            }
+                        }
+                        _ = try self.inferExpressionWithHint(field.value, field_hint);
+                    }
+                    return unwrapped;
+                }
+            }
+            for (struct_lit.fields) |field| {
+                _ = try self.inferExpression(field.value);
+            }
+            return Type.Unknown;
+        }
 
         // First try direct lookup in environment
         if (self.env.get(type_name)) |struct_type| {
@@ -5969,9 +6079,17 @@ pub const TypeChecker = struct {
                 return error.TypeMismatch;
             }
 
-            // Validate field types (optional: check each field against struct definition)
+            // Pass each declared field's type as contextual hint so `undefined`,
+            // `None`, `.Variant`, and integer literals infer cleanly inside struct literals.
             for (struct_lit.fields) |field| {
-                _ = try self.inferExpression(field.value);
+                var field_hint: ?Type = null;
+                for (struct_type.Struct.fields) |sf| {
+                    if (std.mem.eql(u8, sf.name, field.name)) {
+                        field_hint = sf.type;
+                        break;
+                    }
+                }
+                _ = try self.inferExpressionWithHint(field.value, field_hint);
             }
 
             return struct_type;
@@ -7757,6 +7875,47 @@ test "type: leading-dot enum shorthand resolves from context and environment" {
         \\fn drive(d: *Device): Mode {
         \\    d.mode = .IDLE
         \\    return accept_mode(.STOPPED)
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
+}
+
+test "type: built-in Some/None/Ok/Err constructors and hint-aware struct literals" {
+    const testing = std.testing;
+
+    const src =
+        \\enum State { READY, BUSY }
+        \\struct Config {
+        \\    state: State,
+        \\    tag: ?u32,
+        \\    buf: [4]u8,
+        \\}
+        \\fn make_opt(flag: bool): ?u8 {
+        \\    if flag { return Some(42) }
+        \\    return None
+        \\}
+        \\fn make_res(flag: bool): Result<u32, i32> {
+        \\    if flag { return Ok(7) }
+        \\    return Err(-1)
+        \\}
+        \\fn make_cfg(): Config {
+        \\    return Config {
+        \\        state: .READY,
+        \\        tag: None,
+        \\        buf: undefined,
+        \\    }
         \\}
     ;
     var lexer = Lexer.init(testing.allocator, src);
