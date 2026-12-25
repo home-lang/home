@@ -179,11 +179,29 @@ pub const LifetimeTracker = struct {
 
     /// Exit current scope
     pub fn exitScope(self: *LifetimeTracker, scope_id: u32) !void {
-        // Check for dangling references
+        // Release borrows whose own lifetime ends with this scope before
+        // checking for dangling references: a borrow dying in the same scope
+        // as its referent does not outlive it, and must not linger after exit.
+        var expired_borrows = std.ArrayList([]const u8).empty;
+        defer expired_borrows.deinit(self.allocator);
+
+        var exp_iter = self.active_borrows.iterator();
+        while (exp_iter.next()) |borrow| {
+            if (self.var_lifetimes.get(borrow.key_ptr.*)) |borrow_lt| {
+                if (borrow_lt.scope_id == scope_id) {
+                    try expired_borrows.append(self.allocator, borrow.key_ptr.*);
+                }
+            }
+        }
+        for (expired_borrows.items) |bname| {
+            _ = self.active_borrows.remove(bname);
+        }
+
+        // Check for dangling references (remaining borrows outliving this scope)
         var iter = self.var_lifetimes.iterator();
         while (iter.next()) |entry| {
             if (entry.value_ptr.scope_id == scope_id) {
-                // Check if this variable is borrowed elsewhere
+                // Check if this variable is still borrowed by an outer scope
                 var borrow_iter = self.active_borrows.iterator();
                 while (borrow_iter.next()) |borrow| {
                     if (std.mem.eql(u8, borrow.value_ptr.*, entry.key_ptr.*)) {
@@ -366,6 +384,20 @@ pub const LifetimeTracker = struct {
                     self.allocator,
                     "Cannot move from '{s}' (state: {s})",
                     .{ from, @tagName(source_state) },
+                ),
+                .location = loc,
+                .variable_name = from,
+            });
+            return;
+        }
+
+        if (self.hasAnyBorrow(from)) {
+            try self.addError(.{
+                .kind = .ConflictingBorrow,
+                .message = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Cannot move '{s}' while it is borrowed",
+                    .{from},
                 ),
                 .location = loc,
                 .variable_name = from,
@@ -601,5 +633,36 @@ test "dangling reference detection" {
     // Exit inner scope (y goes out of scope)
     try tracker.exitScope(scope2);
 
+    try std.testing.expect(tracker.hasErrors());
+}
+
+test "inner-scope borrow expires cleanly on exitScope" {
+    var tracker = LifetimeTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    const outer = tracker.enterScope();
+    try tracker.declareOwned("x", outer);
+
+    const inner = tracker.enterScope();
+    try tracker.createBorrow("r1", "x", inner, loc);
+    try tracker.exitScope(inner);
+    try std.testing.expect(!tracker.hasErrors());
+
+    // After inner borrow expires, mutable borrow of x in outer scope is valid.
+    try tracker.createBorrowMut("r2", "x", outer, loc);
+    try std.testing.expect(!tracker.hasErrors());
+}
+
+test "cannot move value while borrowed" {
+    var tracker = LifetimeTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    const scope1 = tracker.enterScope();
+    try tracker.declareOwned("x", scope1);
+    try tracker.createBorrow("r", "x", scope1, loc);
+
+    try tracker.moveValue("x", "y", scope1, loc);
     try std.testing.expect(tracker.hasErrors());
 }

@@ -178,6 +178,22 @@ pub const MoveTracker = struct {
             return;
         }
 
+        // Non-movable types (e.g. pinned / self-referential) cannot be moved
+        if (!semantics.canMove()) {
+            try self.addError(.{
+                .kind = .MoveFromMovedValue,
+                .message = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Cannot move '{s}': type '{s}' is non-movable",
+                    .{ from, type_name },
+                ),
+                .location = loc,
+                .variable_name = from,
+                .move_location = null,
+            });
+            return;
+        }
+
         // Check if source can be moved
         const state = self.getState(from);
         if (!state.canMove()) {
@@ -359,10 +375,9 @@ pub const MoveTracker = struct {
         try self.var_states.put(var_name, .Initialized);
         _ = self.move_history.remove(var_name);
 
-        // Clear field states
-        if (self.field_states.get(var_name)) |fields| {
-            var owned_fields = fields;
-            owned_fields.clearRetainingCapacity();
+        // Clear field states in place (getPtr avoids mutating a stack copy)
+        if (self.field_states.getPtr(var_name)) |fields| {
+            fields.clearRetainingCapacity();
         }
     }
 
@@ -564,4 +579,30 @@ test "reinitialize after move" {
     try tracker.checkUse("x", loc);
 
     try std.testing.expect(!tracker.hasErrors());
+}
+
+test "reinitialize clears partial field moves in place" {
+    var tracker = MoveTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    try tracker.initialize("s");
+    try tracker.moveField("s", "field1", "a", loc);
+    try tracker.reinitialize("s", loc);
+
+    // Moving field1 again after reinitializing s must succeed without false UseAfterMove.
+    try tracker.moveField("s", "field1", "b", loc);
+    try std.testing.expect(!tracker.hasErrors());
+}
+
+test "non-movable type rejects moveValue" {
+    var tracker = MoveTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    try tracker.registerType("Pinned", .NonMovable);
+    try tracker.initialize("p");
+
+    try tracker.moveValue("p", "q", "Pinned", loc);
+    try std.testing.expect(tracker.hasErrors());
 }
