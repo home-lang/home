@@ -1227,38 +1227,49 @@ pub const TypeChecker = struct {
                         try self.env.define(alias_decl.name, alias_type);
                     }
                 },
+                .LetDecl => |decl| {
+                    // Zig-style primitive type aliases: `pub const AudioSample = i16;`
+                    if (decl.type_name == null) {
+                        if (decl.value) |value| {
+                            if (value.* == .Identifier and isPrimitiveTypeName(value.Identifier.name)) {
+                                const alias_type = try self.parseTypeName(value.Identifier.name);
+                                if (alias_type != .Unknown) {
+                                    try self.env.define(decl.name, alias_type);
+                                }
+                            }
+                        }
+                    }
+                },
                 else => {},
             }
         }
 
-        // First pass (phase 1): collect module-level declarations
+        // First pass (phase 1a): pre-register struct/enum names and traits so
+        // forward-referenced and mutually recursive struct/enum fields resolve
+        // cleanly regardless of declaration order.
         for (self.program.statements) |stmt| {
             switch (stmt) {
-                .FnDecl => |fn_decl| {
-                    try self.collectFunctionSignature(fn_decl);
+                .StructDecl => |struct_decl| {
+                    try self.env.define(struct_decl.name, Type{ .Struct = .{
+                        .name = struct_decl.name,
+                        .fields = &.{},
+                    } });
                 },
-                .LetDecl => |decl| {
-                    // Module-level let declaration - register in environment
-                    if (decl.value) |value| {
-                        const err_count_before = self.errors.items.len;
-                        const value_type = if (decl.type_name) |type_name|
-                            try self.parseTypeName(type_name)
-                        else
-                            self.inferExpression(value) catch |err| blk: {
-                                if (err == error.OutOfMemory) return err;
-                                // Discard speculative Pass-1 errors; Pass 2 reports them once with full diagnostics.
-                                while (self.errors.items.len > err_count_before) {
-                                    const popped = self.errors.pop().?;
-                                    self.allocator.free(popped.message);
-                                }
-                                break :blk Type.Unknown;
-                            };
-                        try self.env.define(decl.name, value_type);
-                    } else if (decl.type_name) |type_name| {
-                        const var_type = try self.parseTypeName(type_name);
-                        try self.env.define(decl.name, var_type);
-                    }
+                .EnumDecl => |enum_decl| {
+                    try self.env.define(enum_decl.name, Type{ .Enum = .{
+                        .name = enum_decl.name,
+                        .variants = &.{},
+                    } });
                 },
+                .TraitDecl => |trait_decl| try self.trait_declarations.put(trait_decl.name, trait_decl),
+                else => {},
+            }
+        }
+
+        // First pass (phase 1b): populate full struct and enum layouts/methods
+        // before collecting function signatures and module-level bindings.
+        for (self.program.statements) |stmt| {
+            switch (stmt) {
                 .StructDecl => |struct_decl| {
                     // Pre-register struct type
                     var fields = std.ArrayList(Type.StructType.Field).empty;
@@ -1344,7 +1355,46 @@ pub const TypeChecker = struct {
                     };
                     try self.env.define(enum_decl.name, enum_type);
                 },
-                .TraitDecl => |trait_decl| try self.trait_declarations.put(trait_decl.name, trait_decl),
+                else => {},
+            }
+        }
+
+        // First pass (phase 1c): collect function signatures and module-level bindings
+        // now that all imports, aliases, structs, and enums are registered.
+        for (self.program.statements) |stmt| {
+            switch (stmt) {
+                .FnDecl => |fn_decl| {
+                    try self.collectFunctionSignature(fn_decl);
+                },
+                .LetDecl => |decl| {
+                    if (decl.type_name == null) {
+                        if (decl.value) |value| {
+                            if (value.* == .Identifier and isPrimitiveTypeName(value.Identifier.name)) {
+                                continue;
+                            }
+                        }
+                    }
+                    // Module-level let declaration - register in environment
+                    if (decl.value) |value| {
+                        const err_count_before = self.errors.items.len;
+                        const value_type = if (decl.type_name) |type_name|
+                            try self.parseTypeName(type_name)
+                        else
+                            self.inferExpression(value) catch |err| blk: {
+                                if (err == error.OutOfMemory) return err;
+                                // Discard speculative Pass-1 errors; Pass 2 reports them once with full diagnostics.
+                                while (self.errors.items.len > err_count_before) {
+                                    const popped = self.errors.pop().?;
+                                    self.allocator.free(popped.message);
+                                }
+                                break :blk Type.Unknown;
+                            };
+                        try self.env.define(decl.name, value_type);
+                    } else if (decl.type_name) |type_name| {
+                        const var_type = try self.parseTypeName(type_name);
+                        try self.env.define(decl.name, var_type);
+                    }
+                },
                 else => {},
             }
         }
@@ -2544,6 +2594,12 @@ pub const TypeChecker = struct {
                         self.checkExpressionAgainst(value, declared_type, synthesized) catch {};
                         break :blk declared_type;
                     } else blk: {
+                        // Zig-style primitive type alias: `pub const AudioSample = i16;`
+                        if (value.* == .Identifier and isPrimitiveTypeName(value.Identifier.name)) {
+                            const alias_type = try self.parseTypeName(value.Identifier.name);
+                            try self.env.define(decl.name, alias_type);
+                            return;
+                        }
                         // SYNTHESIS mode: infer type from value.
                         break :blk self.synthesizeExpression(value) catch Type.Unknown;
                     };
@@ -3925,9 +3981,8 @@ pub const TypeChecker = struct {
             null;
         const result_hint = explicit_type orelse hint;
         const operand_hint: ?Type = switch (reflect.kind) {
-            .As, .BitCast, .IntCast, .FloatCast, .PtrCast, .Truncate,
-            .PtrFromInt, .IntToFloat, .FloatToInt, .IntToEnum,
-            => result_hint,
+            .As, .BitCast, .IntCast, .FloatCast, .PtrCast, .Truncate => result_hint,
+            .PtrFromInt => Type.U64,
             else => null,
         };
 
@@ -3936,7 +3991,7 @@ pub const TypeChecker = struct {
         // visiting the operand.
         const writes_through_target = switch (reflect.kind) {
             .PtrFromInt, .PtrCast, .BitCast, .As, .IntFromPtr, .PtrToInt,
-            .MemSet, .MemCpy,
+            .MemSet, .MemCpy, .VaStart,
             => true,
             else => false,
         };
@@ -6275,10 +6330,18 @@ pub const TypeChecker = struct {
             return parsed_type;
         }
 
-        // For other parsed types that resolved to Struct, use that
+        // For other parsed types that resolved to Struct (e.g. `mod.Struct`),
+        // propagate each declared field's type as contextual hint just like direct lookup.
         if (parsed_type == .Struct) {
             for (struct_lit.fields) |field| {
-                _ = try self.inferExpression(field.value);
+                var field_hint: ?Type = null;
+                for (parsed_type.Struct.fields) |sf| {
+                    if (std.mem.eql(u8, sf.name, field.name)) {
+                        field_hint = sf.type;
+                        break;
+                    }
+                }
+                _ = try self.inferExpressionWithHint(field.value, field_hint);
             }
             return parsed_type;
         }
@@ -7813,6 +7876,21 @@ test "type: parseTypeName handles unit (), module.Type, and readable typeToStrin
     try testing.expectEqualStrings("Key", key_str);
 }
 
+fn isPrimitiveTypeName(name: []const u8) bool {
+    const primitives = [_][]const u8{
+        "int",         "i8",          "i16",           "i32",            "i64",
+        "i128",        "u8",          "u16",           "u32",            "u64",
+        "u128",        "usize",       "isize",         "float",          "f32",
+        "f64",         "bool",        "string",        "str",            "void",
+        "never",       "noreturn",    "anyopaque",     "anytype",        "comptime_int",
+        "comptime_float", "AnyError", "anyerror",
+    };
+    for (primitives) |p| {
+        if (std.mem.eql(u8, name, p)) return true;
+    }
+    return TypeChecker.parseArbitraryIntWidth(name) != null;
+}
+
 fn findTopLevelComma(s: []const u8) ?usize {
     var depth: usize = 0;
     for (s, 0..) |ch, i| {
@@ -8122,6 +8200,35 @@ test "type: enum methods, Option/Result methods, anyopaque/anytype, and sibling 
         \\        return res.unwrap_or(0)
         \\    }
         \\    return opt.unwrap_or(1)
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
+}
+
+test "type: forward-referenced structs, primitive const aliases, and @intToPtr operand hint" {
+    const testing = std.testing;
+
+    const src =
+        \\pub const AudioSample = i16
+        \\pub const NULL_PTR: *void = @intToPtr(*void, 0)
+        \\fn make_node(next: *Node): Node {
+        \\    return Node { .sample = 0, .next = next }
+        \\}
+        \\struct Node {
+        \\    sample: AudioSample,
+        \\    next: *Node,
         \\}
     ;
     var lexer = Lexer.init(testing.allocator, src);
