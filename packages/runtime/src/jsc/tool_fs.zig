@@ -5,6 +5,7 @@ const bun = @import("bun");
 const callback = @import("callback.zig");
 const api = @import("extern_fns.zig");
 const types = @import("opaques.zig");
+extern "c" fn futimens(fd: c_int, times: *const [2]std.c.timespec) c_int;
 const io = std.Io.Threaded.global_single_threaded.io();
 const tool_file_max = 8 * 1024 * 1024;
 
@@ -553,6 +554,28 @@ fn descriptorOperation(
             .ok => populateStatObject(c, object, stat),
             .err => |err| return nativeFailure(c, object, err, "fstat"),
             .unsupported => return failure(c, object, error.Unsupported),
+        }
+    } else if (std.mem.eql(u8, op, "futimes")) {
+        if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return failure(c, object, error.Unsupported);
+        if (count < 6) return failure(c, object, error.Unsupported);
+        const atime_sec_f = api.JSValueToNumber(c, args[2], exception);
+        const atime_nsec_f = api.JSValueToNumber(c, args[3], exception);
+        const mtime_sec_f = api.JSValueToNumber(c, args[4], exception);
+        const mtime_nsec_f = api.JSValueToNumber(c, args[5], exception);
+        if (!std.math.isFinite(atime_sec_f) or !std.math.isFinite(atime_nsec_f) or
+            !std.math.isFinite(mtime_sec_f) or !std.math.isFinite(mtime_nsec_f))
+        {
+            return failure(c, object, error.Unsupported);
+        }
+        const times = [2]std.c.timespec{
+            .{ .sec = @intFromFloat(@trunc(atime_sec_f)), .nsec = @intFromFloat(@trunc(atime_nsec_f)) },
+            .{ .sec = @intFromFloat(@trunc(mtime_sec_f)), .nsec = @intFromFloat(@trunc(mtime_nsec_f)) },
+        };
+        while (true) {
+            const res = futimens(fd, &times);
+            const err = std.posix.errno(res);
+            if (err == .SUCCESS) break;
+            if (err != .INTR) return nativeFailure(c, object, err, "futimes");
         }
     } else if (std.mem.eql(u8, op, "close")) {
         if (host.owned.close(fd)) |err| return nativeFailure(c, object, err, "close");

@@ -514,8 +514,8 @@
     if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff) nodeArgumentError('ERR_OUT_OF_RANGE', 'file descriptor must be a nonnegative int32', true);
     return fd;
   }
-  function fdOperation(operation, fd, data) {
-    const result = nativeFd(operation, fileDescriptor(fd), data);
+  function fdOperation(operation, fd, ...rest) {
+    const result = nativeFd(operation, fileDescriptor(fd), ...rest);
     if (result === null) throw new Error('Native descriptor operation failed');
     if (result.error) {
       const error = new Error(`${result.error}: ${operation} ${fd}`);
@@ -643,10 +643,47 @@
       },
     });
   }
+  class Stats {
+    constructor(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs) {
+      this.dev = dev || 0;
+      this.mode = mode || 0;
+      this.nlink = nlink || 0;
+      this.uid = uid || 0;
+      this.gid = gid || 0;
+      this.rdev = rdev || 0;
+      this.blksize = blksize || 0;
+      this.ino = ino || 0;
+      this.size = size || 0;
+      this.blocks = blocks || 0;
+      this.atimeMs = atimeMs || 0;
+      this.mtimeMs = mtimeMs || 0;
+      this.ctimeMs = ctimeMs || 0;
+      this.birthtimeMs = birthtimeMs || 0;
+      this.atime = new Date(Number(this.atimeMs));
+      this.mtime = new Date(Number(this.mtimeMs));
+      this.ctime = new Date(Number(this.ctimeMs));
+      this.birthtime = new Date(Number(this.birthtimeMs));
+    }
+    _modeType() { return (Number(this.mode) & 0o170000); }
+    isFile() { return this._modeType() === 0o100000; }
+    isDirectory() { return this._modeType() === 0o040000; }
+    isSymbolicLink() { return this._modeType() === 0o120000; }
+    isBlockDevice() { return this._modeType() === 0o060000; }
+    isCharacterDevice() { return this._modeType() === 0o020000; }
+    isFIFO() { return this._modeType() === 0o010000; }
+    isSocket() { return this._modeType() === 0o140000; }
+  }
+  fs.Stats = Stats;
+  fs.F_OK = 0;
+  fs.R_OK = 4;
+  fs.W_OK = 2;
+  fs.X_OK = 1;
+
   function statResult(result, asBigInt) {
     const kind = result.kind;
     delete result.kind;
     delete result.identity;
+    Object.setPrototypeOf(result, Stats.prototype);
     const atimeNs = typeof result._atimeNs === 'string' ? BigInt(result._atimeNs) : BigInt(Math.trunc((result.atimeMs || 0) * 1e6));
     const mtimeNs = typeof result._mtimeNs === 'string' ? BigInt(result._mtimeNs) : BigInt(Math.trunc((result.mtimeMs || 0) * 1e6));
     const ctimeNs = typeof result._ctimeNs === 'string' ? BigInt(result._ctimeNs) : BigInt(Math.trunc((result.ctimeMs || 0) * 1e6));
@@ -737,6 +774,99 @@
       err.syscall = res.syscall || 'lutimes';
       if (res.errno !== undefined) err.errno = res.errno;
       throw err;
+    }
+  };
+  fs.lutimesSync.__homeNativeNs = true;
+  fs.futimesSync = function(fd, atime, mtime) {
+    const a = parseUnixTime(atime);
+    const m = parseUnixTime(mtime);
+    fdOperation('futimes', fd, a.sec, a.nsec, m.sec, m.nsec);
+  };
+  fs.futimesSync.__homeNativeNs = true;
+  fs.utimes = function(path, atime, mtime, callback) {
+    if (typeof callback !== 'function') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'utimes callback must be a function');
+    scheduleFilesystemTask(function() {
+      let err = null;
+      try { fs.utimesSync(path, atime, mtime); } catch (e) { err = e; }
+      callback(err);
+    }, 0);
+  };
+  fs.lutimes = function(path, atime, mtime, callback) {
+    if (typeof callback !== 'function') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'lutimes callback must be a function');
+    scheduleFilesystemTask(function() {
+      let err = null;
+      try { fs.lutimesSync(path, atime, mtime); } catch (e) { err = e; }
+      callback(err);
+    }, 0);
+  };
+  fs.futimes = function(fd, atime, mtime, callback) {
+    if (typeof callback !== 'function') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'futimes callback must be a function');
+    scheduleFilesystemTask(function() {
+      let err = null;
+      try { fs.futimesSync(fd, atime, mtime); } catch (e) { err = e; }
+      callback(err);
+    }, 0);
+  };
+  const statWatchers = new Map();
+  function emptyStats(asBigInt) {
+    const z = asBigInt ? 0n : 0;
+    const st = new Stats(z, z, z, z, z, z, z, z, z, z, z, z, z, z);
+    if (asBigInt) {
+      st.atimeNs = 0n; st.mtimeNs = 0n; st.ctimeNs = 0n; st.birthtimeNs = 0n;
+    }
+    return st;
+  }
+  function statForWatch(target, asBigInt) {
+    try { return fs.statSync(target, { bigint: Boolean(asBigInt) }); }
+    catch { return emptyStats(Boolean(asBigInt)); }
+  }
+  function statsChanged(a, b) {
+    return a.mtimeMs !== b.mtimeMs || a.ctimeMs !== b.ctimeMs || a.size !== b.size || a.ino !== b.ino || a.mode !== b.mode || a.nlink !== b.nlink;
+  }
+  fs.watchFile = function watchFile(filename, options, listener) {
+    if (typeof options === 'function') { listener = options; options = {}; }
+    if (typeof listener !== 'function') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'watchFile listener must be a function');
+    const opts = (options && typeof options === 'object') ? options : {};
+    const persistent = opts.persistent !== false;
+    const interval = Math.max(5, Number(opts.interval) || 5007);
+    const asBigInt = Boolean(opts.bigint);
+    const key = posixPath.resolve(filePath(filename));
+    let entry = statWatchers.get(key);
+    if (!entry) {
+      const watcher = new eventsApi.EventEmitter();
+      let prev = statForWatch(key, asBigInt);
+      const timer = globalThis.setInterval(() => {
+        const curr = statForWatch(key, asBigInt);
+        if (statsChanged(curr, prev)) {
+          const oldPrev = prev;
+          prev = curr;
+          watcher.emit('change', curr, oldPrev);
+        }
+      }, interval);
+      if (!persistent && timer && typeof timer.unref === 'function') timer.unref();
+      watcher.ref = function() { if (timer && typeof timer.ref === 'function') timer.ref(); return watcher; };
+      watcher.unref = function() { if (timer && typeof timer.unref === 'function') timer.unref(); return watcher; };
+      watcher.stop = function() {
+        globalThis.clearInterval(timer);
+        statWatchers.delete(key);
+        watcher.emit('stop');
+      };
+      entry = { watcher, timer };
+      statWatchers.set(key, entry);
+    }
+    entry.watcher.on('change', listener);
+    return entry.watcher;
+  };
+  fs.unwatchFile = function unwatchFile(filename, listener) {
+    const key = posixPath.resolve(filePath(filename));
+    const entry = statWatchers.get(key);
+    if (!entry) return;
+    if (typeof listener === 'function') {
+      entry.watcher.removeListener('change', listener);
+      if (entry.watcher.listenerCount('change') === 0) entry.watcher.stop();
+    } else {
+      entry.watcher.removeAllListeners('change');
+      entry.watcher.stop();
     }
   };
   fs.fstatSync = function(fd, options) {
@@ -945,6 +1075,9 @@
     readlink: async function(path, options) { return fs.readlinkSync(path, options); },
     truncate: async function(path, len) { fs.truncateSync(path, len); },
     lstat: async function(path, options) { return fs.lstatSync(path, options); },
+    utimes: async function(path, atime, mtime) { fs.utimesSync(path, atime, mtime); },
+    lutimes: async function(path, atime, mtime) { fs.lutimesSync(path, atime, mtime); },
+    futimes: async function(fd, atime, mtime) { fs.futimesSync(fd, atime, mtime); },
     unlink: async function(path) { unlinkFile(path); },
     copyFile: async function(source, destination, mode) { copyFile(source, destination, mode); },
     cp: async function(source, destination, options) {
