@@ -17044,6 +17044,32 @@ fn expectProjectCodes(case: ProjectCheckCase) !void {
     try std.testing.expectEqualSlices(u32, case.codes, actual.items);
 }
 
+test "tsc_main: dynamic import accepts the built-in Promise when no library is installed" {
+    const files = [_][2][]const u8{ .{ "/proj/b.ts", "export const b = 1;" }, .{ "/proj/a.ts", "export const m = import('./b');" } };
+    try expectProjectCodes(.{ .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", .files = &files, .codes = &.{} });
+    // Asking for no library at all is still an error.
+    try expectProjectCodes(.{
+        .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"noLib\":true",
+        .files = &files,
+        // `Promise` and the ten types every file needs.
+        .codes = &.{ 2318, 2318, 2318, 2318, 2318, 2318, 2318, 2318, 2318, 2318, 2318, 2711 },
+    });
+}
+
+test "tsc_main: rewriteRelativeImportExtensions from tsconfig permits ts specifiers" {
+    const files = [_][2][]const u8{ .{ "/proj/b.ts", "export const b = 1;" }, .{ "/proj/a.ts", "import { b } from './b.ts';\nb;" } };
+    const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
+    try expectProjectCodes(.{ .options = base, .files = &files, .codes = &.{5097} });
+    try expectProjectCodes(.{ .options = base ++ ",\"rewriteRelativeImportExtensions\":true", .files = &files, .codes = &.{} });
+}
+
+test "tsc_main: allowArbitraryExtensions from tsconfig admits declared assets" {
+    const files = [_][2][]const u8{ .{ "/proj/styles.d.css.ts", "export {};" }, .{ "/proj/a.ts", "import {} from './styles.css';" } };
+    const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
+    try expectProjectCodes(.{ .options = base, .files = &files, .codes = &.{6263} });
+    try expectProjectCodes(.{ .options = base ++ ",\"allowArbitraryExtensions\":true", .files = &files, .codes = &.{} });
+}
+
 test "tsc_main: allowUmdGlobalAccess from tsconfig permits UMD globals in modules" {
     const files = [_][2][]const u8{
         .{ "/proj/foo.d.ts", "declare class Thing { foo(): number; }\nexport = Thing;\nexport as namespace Foo;" },
@@ -17052,4 +17078,23 @@ test "tsc_main: allowUmdGlobalAccess from tsconfig permits UMD globals in module
     const base = "\"module\":\"commonjs\"";
     try expectProjectCodes(.{ .options = base, .files = &files, .codes = &.{2686} });
     try expectProjectCodes(.{ .options = base ++ ",\"allowUmdGlobalAccess\":true", .files = &files, .codes = &.{} });
+}
+
+test "tsc_main: noUncheckedSideEffectImports false skips unresolved side-effect imports" {
+    const files = [_][2][]const u8{.{ "/proj/a.ts", "import './nope';\nexport {};" }};
+    const base = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"";
+    try expectProjectCodes(.{ .options = base, .files = &files, .codes = &.{2882} });
+    try expectProjectCodes(.{ .options = base ++ ",\"noUncheckedSideEffectImports\":false", .files = &files, .codes = &.{} });
+}
+
+test "tsc_main: allowUnreachableCode and allowUnusedLabels from tsconfig are enforced" {
+    const files = [_][2][]const u8{.{
+        "/proj/a.ts",
+        "export function f(): number { return 1; var hoisted; interface Local {} const x = 2; }\n" ++
+            "unused: for (;;) { break; }\n" ++
+            "used: for (;;) { for (;;) { break used; } }",
+    }};
+    try expectProjectCodes(.{ .files = &files, .codes = &.{} });
+    try expectProjectCodes(.{ .options = "\"allowUnreachableCode\":false", .files = &files, .codes = &.{7027} });
+    try expectProjectCodes(.{ .options = "\"allowUnusedLabels\":false", .files = &files, .codes = &.{7028} });
 }
