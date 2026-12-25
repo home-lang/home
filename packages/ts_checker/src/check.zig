@@ -220412,7 +220412,8 @@ pub const Checker = struct {
         // `any` without emitting TS7022 ÃÂ¢ÃÂÃÂ only the related TS2448
         // remains. Mirrors `ES5For-of20` (strict:false ÃÂ¢ÃÂÃÂ no TS7022)
         // vs `ES5For-of17` (default strict ÃÂ¢ÃÂÃÂ TS7022 fires).
-        const no_implicit_any_off = self.sourceDirectiveValueMentions("strict", "false") or
+        const no_implicit_any_off = !self.strict_flags.no_implicit_any or
+            self.sourceDirectiveValueMentions("strict", "false") or
             self.sourceDirectiveValueMentions("noImplicitAny", "false");
         if (!no_implicit_any_off and self.nodeContainsIdentifier(source, id.name)) {
             has_self_reference = true;
@@ -251117,6 +251118,7 @@ test "checker: for-of let target self-references emit TS7022" {
         \\}
     );
     defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     var found = false;
     for (s.checker.diagnostics.items) |d| {
@@ -293919,6 +293921,7 @@ test "checker: for-of let-binding self-referenced in iterable emits TS7022" {
         \\for (let v of v) { v; }
     );
     defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     var found_7022 = false;
     var found_2454 = false;
@@ -293947,6 +293950,7 @@ test "checker: for-of let-binding self-reference under @strict:false skips TS702
         \\}
     );
     defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .no_implicit_any = true });
     try s.checker.checkSourceFile(s.root);
     for (s.checker.diagnostics.items) |d| {
         try T.expect(d.code != TsCodes.variable_self_reference_implicitly_any);

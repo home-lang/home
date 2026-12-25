@@ -17159,6 +17159,12 @@ test "tsc_main: package.json map facts reach the checker" {
     });
 }
 
+test "tsc_main: strict false silences the for-of self reference" {
+    const files = [_][2][]const u8{.{ "/proj/a.ts", "for (var v of v) {}" }};
+    try expectProjectCodes(.{ .options = "\"strict\":false", .files = &files, .codes = &.{} });
+    try expectProjectCodes(.{ .options = "\"strict\":false,\"noImplicitAny\":true", .files = &files, .codes = &.{7022} });
+}
+
 test "tsc_main: a type-only import stays restricted through export default" {
     try expectProjectCodes(.{
         .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"",
