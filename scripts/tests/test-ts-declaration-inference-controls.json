@@ -1,0 +1,573 @@
+{
+  "compilers": {
+    "classic": {
+      "path": "/opt/homebrew/lib/node_modules/typescript/bin/tsc",
+      "sha256": "8d5fa5bd883fec0979fc2004f1fe1d99aef40570155d550eadc0b03b55513bf0",
+      "version": "Version 5.7.3\n",
+      "implementation_sha256": "66c4607764c07c9abdc75add38ff4fec3ec6d8434ca36dfd2d1906ce59e926b0"
+    },
+    "native": {
+      "path": "/Users/glennmichaeltorregosa/Documents/Projects/stx/node_modules/@typescript/typescript-darwin-arm64/lib/tsc",
+      "sha256": "a82f731365ad69d5c4c15f5e18fba4584bf3b7b839960172a76c3462b5114bf2",
+      "version": "Version 7.0.2\n"
+    }
+  },
+  "matrix": {
+    "primitives-and-literals/const-and-widening": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const num = 42;\nexport declare const neg = -7;\nexport declare const str = \"hello\";\nexport declare const flag = true;\nexport declare const no = false;\nexport declare const big = 10n;\nexport declare let mutableNum: number;\nexport declare let mutableStr: string;\nexport declare let mutableBool: boolean;\nexport declare var varNum: number;\nexport declare const computed: number;\nexport declare const strExpr: string;\nexport declare const nil: null;\nexport declare const undef: undefined;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const num = 42;\nexport declare const neg = -7;\nexport declare const str = \"hello\";\nexport declare const flag = true;\nexport declare const no = false;\nexport declare const big = 10n;\nexport declare let mutableNum: number;\nexport declare let mutableStr: string;\nexport declare let mutableBool: boolean;\nexport declare var varNum: number;\nexport declare const computed: number;\nexport declare const strExpr: string;\nexport declare const nil: null;\nexport declare const undef: undefined;\n"
+          }
+        }
+      ]
+    },
+    "primitives-and-literals/const-and-widening-nocheck": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const num = 42;\nexport declare const neg = -7;\nexport declare const str = \"hello\";\nexport declare const flag = true;\nexport declare const no = false;\nexport declare const big = 10n;\nexport declare let mutableNum: number;\nexport declare let mutableStr: string;\nexport declare let mutableBool: boolean;\nexport declare var varNum: number;\nexport declare const computed: number;\nexport declare const strExpr: string;\nexport declare const nil: null;\nexport declare const undef: undefined;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const num = 42;\nexport declare const neg = -7;\nexport declare const str = \"hello\";\nexport declare const flag = true;\nexport declare const no = false;\nexport declare const big = 10n;\nexport declare let mutableNum: number;\nexport declare let mutableStr: string;\nexport declare let mutableBool: boolean;\nexport declare var varNum: number;\nexport declare const computed: number;\nexport declare const strExpr: string;\nexport declare const nil: null;\nexport declare const undef: undefined;\n"
+          }
+        }
+      ]
+    },
+    "primitives-and-literals/direct-cli-declaration": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const num = 42;\nexport declare const neg = -7;\nexport declare const str = \"hello\";\nexport declare const flag = true;\nexport declare const no = false;\nexport declare const big = 10n;\nexport declare let mutableNum: number;\nexport declare let mutableStr: string;\nexport declare let mutableBool: boolean;\nexport declare var varNum: number;\nexport declare const computed: number;\nexport declare const strExpr: string;\nexport declare const nil: null;\nexport declare const undef: undefined;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 1,
+          "normalized_stdout": "error TS5112: tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.\n",
+          "dts": {}
+        }
+      ]
+    },
+    "primitives-and-literals/script-global-unannotated": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "declare const gNum = 42;\ndeclare let gStr: string;\ndeclare function gFn(x?: number): number;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "declare const gNum = 42;\ndeclare let gStr: string;\ndeclare function gFn(x?: number): number;\n"
+          }
+        }
+      ]
+    },
+    "objects-arrays-as-const/objects-arrays-calls": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const obj: {\n    a: number;\n    b: string;\n    c: boolean;\n};\nexport declare const arr: number[];\nexport declare const mixed: (string | number)[];\nexport declare const refVal: {\n    count: number;\n};\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const obj: {\n    a: number;\n    b: string;\n    c: boolean;\n};\nexport declare const arr: number[];\nexport declare const mixed: (string | number)[];\nexport declare const refVal: {\n    count: number;\n};\n"
+          }
+        }
+      ]
+    },
+    "objects-arrays-as-const/as-const-literals-objects-tuples": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const lit: \"fixed\";\nexport declare const numLit: 7;\nexport declare const objConst: {\n    readonly a: 1;\n    readonly b: \"x\";\n};\nexport declare const tupConst: readonly [1, \"a\"];\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const lit: \"fixed\";\nexport declare const numLit: 7;\nexport declare const objConst: {\n    readonly a: 1;\n    readonly b: \"x\";\n};\nexport declare const tupConst: readonly [1, \"a\"];\n"
+          }
+        }
+      ]
+    },
+    "objects-arrays-as-const/module-local-pruning": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const result: number;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const result: number;\n"
+          }
+        }
+      ]
+    },
+    "functions-and-defaults/arrows-and-defaults": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const arrow: (x: number, y: number) => number;\nexport declare const arrowVoid: (x: string) => void;\nexport declare function greet(name?: string, count?: number, loud?: boolean): string | number;\nexport declare function withRest(first?: string, ...rest: number[]): string;\nexport declare function optParam(x?: number): number | undefined;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const arrow: (x: number, y: number) => number;\nexport declare const arrowVoid: (x: string) => void;\nexport declare function greet(name?: string, count?: number, loud?: boolean): string | number;\nexport declare function withRest(first?: string, ...rest: number[]): string;\nexport declare function optParam(x?: number): number | undefined;\n"
+          }
+        }
+      ]
+    },
+    "functions-and-defaults/return-widening": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const C = 42;\nexport declare const S = \"hi\";\nexport declare const B = true;\nexport declare function retConstNum(): number;\nexport declare function retConstStr(): string;\nexport declare function retLitNum(): number;\nexport declare function retLitBool(): boolean;\nexport declare const arrowConst: () => number;\nexport declare const arrowDefault: (a: number, b?: string) => string;\nexport declare const fnExpr: (a?: number) => number;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare const C = 42;\nexport declare const S = \"hi\";\nexport declare const B = true;\nexport declare function retConstNum(): number;\nexport declare function retConstStr(): string;\nexport declare function retLitNum(): number;\nexport declare function retLitBool(): boolean;\nexport declare const arrowConst: () => number;\nexport declare const arrowDefault: (a: number, b?: string) => string;\nexport declare const fnExpr: (a?: number) => number;\n"
+          }
+        }
+      ]
+    },
+    "functions-and-defaults/export-default-fn": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export default function (x?: number): number;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export default function (x?: number): number;\n"
+          }
+        }
+      ]
+    },
+    "functions-and-defaults/export-default-literal": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "declare const _default: 42;\nexport default _default;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "declare const _default = 42;\nexport default _default;\n"
+          }
+        }
+      ]
+    },
+    "class-members/class-basic-and-getters": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare class Counter {\n    value: number;\n    readonly tag = \"counter\";\n    static kind: string;\n    readonly num: number;\n    inc(step?: number): number;\n    get current(): number;\n}\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare class Counter {\n    value: number;\n    readonly tag = \"counter\";\n    static kind: string;\n    readonly num: number;\n    inc(step?: number): number;\n    get current(): number;\n}\n"
+          }
+        }
+      ]
+    },
+    "class-members/class-modifiers-and-privacy": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare class Box {\n    x: number;\n    private y;\n    readonly z: boolean;\n    pub: number;\n    protected prot: string;\n    private priv;\n    private readonly privRo;\n    static readonly ST = 42;\n    readonly obj: {\n        x: number;\n    };\n    private helper;\n    protected protoFn(n?: number): number;\n    static make(): Box;\n    get val(): number;\n    set val(v: number);\n    constructor(x?: number, y?: string, z?: boolean);\n}\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare class Box {\n    x: number;\n    private y;\n    readonly z: boolean;\n    pub: number;\n    protected prot: string;\n    private priv;\n    private readonly privRo;\n    static readonly ST = 42;\n    readonly obj: {\n        x: number;\n    };\n    private helper;\n    protected protoFn(n?: number): number;\n    static make(): Box;\n    get val(): number;\n    set val(v: number);\n    constructor(x?: number, y?: string, z?: boolean);\n}\n"
+          }
+        }
+      ]
+    },
+    "class-members/class-nocheck": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare class Box {\n    x: number;\n    private y;\n    readonly z: boolean;\n    pub: number;\n    protected prot: string;\n    private priv;\n    private readonly privRo;\n    static readonly ST = 42;\n    readonly obj: {\n        x: number;\n    };\n    private helper;\n    protected protoFn(n?: number): number;\n    static make(): Box;\n    get val(): number;\n    set val(v: number);\n    constructor(x?: number, y?: string, z?: boolean);\n}\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/index.d.ts": "export declare class Box {\n    x: number;\n    private y;\n    readonly z: boolean;\n    pub: number;\n    protected prot: string;\n    private priv;\n    private readonly privRo;\n    static readonly ST = 42;\n    readonly obj: {\n        x: number;\n    };\n    private helper;\n    protected protoFn(n?: number): number;\n    static make(): Box;\n    get val(): number;\n    set val(v: number);\n    constructor(x?: number, y?: string, z?: boolean);\n}\n"
+          }
+        }
+      ]
+    },
+    "cross-file-and-build/cross-file-project": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/app.d.ts": "export declare const item: {\n    id: number;\n};\nexport declare const doubled: number;\nexport declare function getSeed(): number;\nexport declare function getLabel(): string;\n",
+            "dist/dep.d.ts": "export declare const SEED = 42;\nexport declare let label: string;\nexport declare function createItem(): {\n    id: number;\n};\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/app.d.ts": "export declare const item: {\n    id: number;\n};\nexport declare const doubled: number;\nexport declare function getSeed(): number;\nexport declare function getLabel(): string;\n",
+            "dist/dep.d.ts": "export declare const SEED = 42;\nexport declare let label: string;\nexport declare function createItem(): {\n    id: number;\n};\n"
+          }
+        }
+      ]
+    },
+    "cross-file-and-build/cross-file-nocheck": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/app.d.ts": "export declare const item: {\n    id: number;\n};\nexport declare const doubled: number;\nexport declare function getSeed(): number;\nexport declare function getLabel(): string;\n",
+            "dist/dep.d.ts": "export declare const SEED = 42;\nexport declare let label: string;\nexport declare function createItem(): {\n    id: number;\n};\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "dist/app.d.ts": "export declare const item: {\n    id: number;\n};\nexport declare const doubled: number;\nexport declare function getSeed(): number;\nexport declare function getLabel(): string;\n",
+            "dist/dep.d.ts": "export declare const SEED = 42;\nexport declare let label: string;\nexport declare function createItem(): {\n    id: number;\n};\n"
+          }
+        }
+      ]
+    },
+    "cross-file-and-build/build-solution-inferred": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      ]
+    },
+    "cross-file-and-build/build-solution-nocheck": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      ]
+    },
+    "cross-file-and-build/build-solution-emit-decl-only": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      ]
+    },
+    "cross-file-and-build/build-solution-incremental-up-to-date": {
+      "classic": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        },
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      ],
+      "native": [
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        },
+        {
+          "exit": 0,
+          "normalized_stdout": "",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      ]
+    }
+  },
+  "watch": {
+    "watch-project-inferred": {
+      "initial": {
+        "classic": {
+          "normalized_stdout": "Starting compilation in watch mode...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/index.d.ts": "export declare const val = 1;\nexport declare let tag: string;\nexport declare function inc(n?: number): number;\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "Starting compilation in watch mode...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/index.d.ts": "export declare const val = 1;\nexport declare let tag: string;\nexport declare function inc(n?: number): number;\n"
+          }
+        }
+      },
+      "change-literal": {
+        "classic": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/index.d.ts": "export declare const val = 2;\nexport declare let tag: string;\nexport declare function inc(n?: number): number;\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/index.d.ts": "export declare const val = 2;\nexport declare let tag: string;\nexport declare function inc(n?: number): number;\n"
+          }
+        }
+      },
+      "change-type": {
+        "classic": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/index.d.ts": "export declare const val = 2;\nexport declare let tag: number;\nexport declare function inc(n?: number): number;\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/index.d.ts": "export declare const val = 2;\nexport declare let tag: number;\nexport declare function inc(n?: number): number;\n"
+          }
+        }
+      }
+    },
+    "watch-project-nocheck": {
+      "initial": {
+        "classic": {
+          "normalized_stdout": "Starting compilation in watch mode...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/app.d.ts": "export declare const item: {\n    id: number;\n};\nexport declare const next: number;\n",
+            "dist/dep.d.ts": "export declare const SEED = 42;\nexport declare function createItem(): {\n    id: number;\n};\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "Starting compilation in watch mode...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/app.d.ts": "export declare const item: {\n    id: number;\n};\nexport declare const next: number;\n",
+            "dist/dep.d.ts": "export declare const SEED = 42;\nexport declare function createItem(): {\n    id: number;\n};\n"
+          }
+        }
+      },
+      "edit-dep": {
+        "classic": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/app.d.ts": "export declare const item: {\n    id: number;\n    name: string;\n};\nexport declare const next: number;\n",
+            "dist/dep.d.ts": "export declare const SEED = 42;\nexport declare function createItem(): {\n    id: number;\n    name: string;\n};\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "dist/app.d.ts": "export declare const item: {\n    id: number;\n    name: string;\n};\nexport declare const next: number;\n",
+            "dist/dep.d.ts": "export declare const SEED = 42;\nexport declare function createItem(): {\n    id: number;\n    name: string;\n};\n"
+          }
+        }
+      }
+    },
+    "watch-build-inferred": {
+      "initial": {
+        "classic": {
+          "normalized_stdout": "Starting compilation in watch mode...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "Starting compilation in watch mode...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      },
+      "same-dts-impl": {
+        "classic": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: string;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: string;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      },
+      "change-inferred-type": {
+        "classic": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: number;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: number;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        },
+        "native": {
+          "normalized_stdout": "File change detected. Starting incremental compilation...\nFound 0 errors. Watching for file changes.\n",
+          "dts": {
+            "app/dist/index.d.ts": "export declare const out: number;\nexport declare const summary: number;\n",
+            "lib/dist/index.d.ts": "export declare const VERSION = 1;\nexport declare let mode: number;\nexport declare function scale(n: number, factor?: number): number;\n"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,593 @@
+{
+  "matrix": {
+    "emit_skip/multi-file-partial-dts-and-decl-map#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/bad.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/bad.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/bad.js": "export const bad = 1 + 2;\n",
+        "dist/good.d.ts": "export declare const ok: number;\nexport declare function add(a: number, b: number): number;\n//# sourceMappingURL=good.d.ts.map",
+        "dist/good.js": "export const ok = 42;\nexport function add(a, b) { return a + b; }\n"
+      },
+      "native_emitted": {
+        "dist/bad.js": "export const bad = 1 + 2;\n",
+        "dist/good.d.ts": "export declare const ok: number;\nexport declare function add(a: number, b: number): number;\n//# sourceMappingURL=good.d.ts.map",
+        "dist/good.js": "export const ok = 42;\nexport function add(a, b) { return a + b; }\n"
+      },
+      "classic_emitted_maps": [
+        "dist/good.d.ts.map"
+      ],
+      "native_emitted_maps": [
+        "dist/good.d.ts.map"
+      ],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":45}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"sum\":45}",
+        "stderr": ""
+      }
+    },
+    "emit_skip/emit-declaration-only-and-nocheck#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/bad.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/bad.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/good.d.ts": "export declare function ok(n: number): number;\n"
+      },
+      "native_emitted": {
+        "dist/good.d.ts": "export declare function ok(n: number): number;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "emit_skip/semantic-error-still-emits-dts#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "src/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "native_diags": [
+        "src/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'."
+      ],
+      "classic_emitted": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 'oops';\n"
+      },
+      "native_emitted": {
+        "dist/index.d.ts": "export declare const x: number;\n",
+        "dist/index.js": "export const x = 'oops';\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":\"oops\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"x\":\"oops\"}",
+        "stderr": ""
+      }
+    },
+    "emit_skip/no-emit-on-error-blocks-all#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/bad.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/bad.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "classic_emitted": {},
+      "native_emitted": {},
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "annotations/fn-method-param-var-prop-default-errors#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(1,17): error TS9007: Function must have an explicit return type annotation with --isolatedDeclarations.",
+        "src/index.ts(5,30): error TS9011: Parameter must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(8,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(10,5): error TS9012: Property must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(11,5): error TS9008: Method must have an explicit return type annotation with --isolatedDeclarations.",
+        "src/index.ts(16,16): error TS9037: Default exports can't be inferred with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,17): error TS9007: Function must have an explicit return type annotation with --isolatedDeclarations.",
+        "src/index.ts(5,30): error TS9011: Parameter must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(8,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(10,5): error TS9012: Property must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(11,5): error TS9008: Method must have an explicit return type annotation with --isolatedDeclarations.",
+        "src/index.ts(16,16): error TS9037: Default exports can't be inferred with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/index.js": "export function multi(flag) {\n    if (flag)\n        return 1;\n    return 2;\n}\nexport function badParam(x = 1 + 2) {\n    return x;\n}\nexport const computed = 1 + 2;\nexport class Box {\n    value = 1 + 2;\n    compute(flag) {\n        if (flag)\n            return 10;\n        return 20;\n    }\n}\nexport default 1 + 2;\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "export function multi(flag) {\n    if (flag)\n        return 1;\n    return 2;\n}\nexport function badParam(x = 1 + 2) {\n    return x;\n}\nexport const computed = 1 + 2;\nexport class Box {\n    value = 1 + 2;\n    compute(flag) {\n        if (flag)\n            return 10;\n        return 20;\n    }\n}\nexport default 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"m\":1,\"p\":3,\"c\":3,\"v\":3,\"cm\":20,\"d\":3}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"m\":1,\"p\":3,\"c\":3,\"v\":3,\"cm\":20,\"d\":3}",
+        "stderr": ""
+      }
+    },
+    "annotations/accessors-and-literal-defaults-clean#0": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/index.d.ts": "export declare function defaults(a?: string, b?: number, c?: number, d?: boolean, e?: null): string;\nexport declare class G {\n    private _p;\n    get a(): string;\n    get b(): number;\n    get c(): number;\n    get d(): boolean;\n    get h(): number;\n    get i(): null;\n    get paired(): string;\n    set paired(v: string);\n}\n",
+        "dist/index.js": "export function defaults(a = 'hi', b = 42, c = -1, d = true, e = null) {\n    return `${a}:${b}:${c}:${d}:${e}`;\n}\nexport class G {\n    _p = 'init';\n    get a() { return 'ok'; }\n    get b() { return 42; }\n    get c() { return -1; }\n    get d() { return true; }\n    get h() { return 1; }\n    get i() { return null; }\n    get paired() {\n        const s = this._p;\n        return s;\n    }\n    set paired(v) {\n        this._p = v;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/index.d.ts": "export declare function defaults(a?: string, b?: number, c?: number, d?: boolean, e?: null): string;\nexport declare class G {\n    private _p;\n    get a(): string;\n    get b(): number;\n    get c(): number;\n    get d(): boolean;\n    get h(): number;\n    get i(): null;\n    get paired(): string;\n    set paired(v: string);\n}\n",
+        "dist/index.js": "export function defaults(a = 'hi', b = 42, c = -1, d = true, e = null) {\n    return `${a}:${b}:${c}:${d}:${e}`;\n}\nexport class G {\n    _p = 'init';\n    get a() { return 'ok'; }\n    get b() { return 42; }\n    get c() { return -1; }\n    get d() { return true; }\n    get h() { return 1; }\n    get i() { return null; }\n    get paired() {\n        const s = this._p;\n        return s;\n    }\n    set paired(v) {\n        this._p = v;\n    }\n}\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"d\":\"hi:42:-1:true:null\",\"a\":\"ok\",\"b\":42,\"c\":-1,\"flag\":true,\"h\":1,\"i\":null,\"p\":\"next\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"d\":\"hi:42:-1:true:null\",\"a\":\"ok\",\"b\":42,\"c\":-1,\"flag\":true,\"h\":1,\"i\":null,\"p\":\"next\"}",
+        "stderr": ""
+      }
+    },
+    "annotations/accessor-nontrivial-getter-ts9009#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(3,9): error TS9009: At least one accessor must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(4,9): error TS9009: At least one accessor must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/index.ts(3,9): error TS9009: At least one accessor must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(4,9): error TS9009: At least one accessor must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/index.js": "export class Box {\n    get ok() { return 'ok'; }\n    get calc() { return 1 + 2; }\n    get indirect() {\n        const s = 'x';\n        return s;\n    }\n}\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "export class Box {\n    get ok() { return 'ok'; }\n    get calc() { return 1 + 2; }\n    get indirect() {\n        const s = 'x';\n        return s;\n    }\n}\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":\"ok\",\"calc\":3,\"indirect\":\"x\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"ok\":\"ok\",\"calc\":3,\"indirect\":\"x\"}",
+        "stderr": ""
+      }
+    },
+    "constructs/array-spread-binding-class-expr-computed-expando-enum#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(3,20): error TS9017: Only const arrays can be inferred with --isolatedDeclarations.",
+        "src/index.ts(4,28): error TS9015: Objects that contain spread assignments can't be inferred with --isolatedDeclarations.",
+        "src/index.ts(5,27): error TS9016: Objects that contain shorthand properties can't be inferred with --isolatedDeclarations.",
+        "src/index.ts(7,27): error TS9018: Arrays with spread elements can't inferred with --isolatedDeclarations.",
+        "src/index.ts(8,16): error TS9019: Binding elements can't be exported directly with --isolatedDeclarations.",
+        "src/index.ts(12,26): error TS9021: Extends clause can't contain an expression with --isolatedDeclarations.",
+        "src/index.ts(13,24): error TS9022: Inference from class expressions is not supported with --isolatedDeclarations.",
+        "src/index.ts(15,1): error TS9023: Assigning properties to functions without declaring them is not supported with --isolatedDeclarations. Add an explicit declaration for the properties assigned to this function.",
+        "src/index.ts(18,5): error TS9038: Computed property names on class or object literals cannot be inferred with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/index.ts(3,20): error TS9017: Only const arrays can be inferred with --isolatedDeclarations.",
+        "src/index.ts(4,28): error TS9015: Objects that contain spread assignments can't be inferred with --isolatedDeclarations.",
+        "src/index.ts(5,27): error TS9016: Objects that contain shorthand properties can't be inferred with --isolatedDeclarations.",
+        "src/index.ts(7,27): error TS9018: Arrays with spread elements can't inferred with --isolatedDeclarations.",
+        "src/index.ts(8,16): error TS9019: Binding elements can't be exported directly with --isolatedDeclarations.",
+        "src/index.ts(12,26): error TS9021: Extends clause can't contain an expression with --isolatedDeclarations.",
+        "src/index.ts(13,24): error TS9022: Inference from class expressions is not supported with --isolatedDeclarations.",
+        "src/index.ts(15,1): error TS9023: Assigning properties to functions without declaring them is not supported with --isolatedDeclarations. Add an explicit declaration for the properties assigned to this function.",
+        "src/index.ts(18,5): error TS9038: Computed property names on class or object literals cannot be inferred with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/index.js": "const base = { a: 1 };\nconst localVal = 2;\nexport const arr = [1, 2];\nexport const objSpread = { ...base, b: 2 };\nexport const objShort = { localVal };\nconst nums = [1, 2];\nexport const spreadArr = [...nums];\nexport const { a } = base;\nlet ext = 10;\nexport var E;\n(function (E) {\n    E[E[\"A\"] = ext] = \"A\";\n})(E || (E = {}));\nfunction getBase() { return class {\n}; }\nexport class Sub extends getBase() {\n}\nexport const Derived = class {\n    x = 1;\n};\nexport function expFn() { return 7; }\nexpFn.tag = 'v1';\nconst key = 'k';\nexport class Comp {\n    [key] = 9;\n}\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "const base = { a: 1 };\nconst localVal = 2;\nexport const arr = [1, 2];\nexport const objSpread = { ...base, b: 2 };\nexport const objShort = { localVal };\nconst nums = [1, 2];\nexport const spreadArr = [...nums];\nexport const { a } = base;\nlet ext = 10;\nexport var E;\n(function (E) {\n    E[E[\"A\"] = ext] = \"A\";\n})(E || (E = {}));\nfunction getBase() { return class {\n}; }\nexport class Sub extends getBase() {\n}\nexport const Derived = class {\n    x = 1;\n};\nexport function expFn() { return 7; }\nexpFn.tag = 'v1';\nconst key = 'k';\nexport class Comp {\n    [key] = 9;\n}\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":1,\"e\":10,\"fn\":7,\"tag\":\"v1\",\"k\":9}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"a\":1,\"e\":10,\"fn\":7,\"tag\":\"v1\",\"k\":9}",
+        "stderr": ""
+      }
+    },
+    "config/ts5069-no-declaration-and-ts5053-allowjs#0": {
+      "classic_exit": 2,
+      "native_exit": 2,
+      "classic_diags": [
+        "tsconfig.json(5,5): error TS5053: Option 'allowJs' cannot be specified with option 'isolatedDeclarations'.",
+        "tsconfig.json(5,5): error TS5069: Option 'isolatedDeclarations' cannot be specified without specifying option 'declaration' or option 'composite'.",
+        "tsconfig.json(6,5): error TS5053: Option 'allowJs' cannot be specified with option 'isolatedDeclarations'."
+      ],
+      "native_diags": [
+        "tsconfig.json(5,5): error TS5053: Option 'allowJs' cannot be specified with option 'isolatedDeclarations'.",
+        "tsconfig.json(5,5): error TS5069: Option 'isolatedDeclarations' cannot be specified without specifying option 'declaration' or option 'composite'."
+      ],
+      "classic_emitted": {
+        "dist/index.js": "export const x = 1;\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "export const x = 1;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "cli/override-and-showconfig#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/index.js": "export const bad = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "export const bad = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"bad\":3}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"bad\":3}",
+        "stderr": ""
+      }
+    },
+    "cli/override-and-showconfig#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/index.js": "export const bad = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "export const bad = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": {
+        "declaration": true,
+        "isolatedDeclarations": true
+      },
+      "native_show_config_subset": {
+        "declaration": true,
+        "isolatedDeclarations": true
+      },
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-isolated-decl-and-emit-dts#0": {
+      "classic_exit": 1,
+      "native_exit": 1,
+      "classic_diags": [
+        "src/index.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/index.js": "export const bad = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "export const bad = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "incremental/fix-isolated-decl-and-emit-dts#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/index.d.ts": "export declare const bad: number;\n",
+        "dist/index.js": "export const bad = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "dist/index.d.ts": "export declare const bad: number;\n",
+        "dist/index.js": "export const bad = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"bad\":3}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"bad\":3}",
+        "stderr": ""
+      }
+    },
+    "build/composite-solution-isolated-declarations#0": {
+      "classic_exit": 1,
+      "native_exit": 2,
+      "classic_diags": [
+        "lib/src/lib.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations.",
+        "app/src/main.ts(1,21): error TS7016: Could not find a declaration file for module '../../lib/dist/lib.js'. '<ROOT>/lib/dist/lib.js' implicitly has an 'any' type."
+      ],
+      "native_diags": [
+        "lib/src/lib.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations.",
+        "app/src/main.ts(1,21): error TS7016: Could not find a declaration file for module '../../lib/dist/lib.js'. '<ROOT>/lib/dist/lib.js' implicitly has an 'any' type."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { val } from '../../lib/dist/lib.js';\nexport const out = val + 10;\n",
+        "lib/dist/lib.js": "export const val = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { val } from '../../lib/dist/lib.js';\nexport const out = val + 10;\n",
+        "lib/dist/lib.js": "export const val = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "build/composite-solution-isolated-declarations#1": {
+      "classic_exit": 0,
+      "native_exit": 0,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { val } from '../../lib/dist/lib.js';\nexport const out = val + 10;\n",
+        "lib/dist/lib.d.ts": "export declare const val: number;\n",
+        "lib/dist/lib.js": "export const val = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { val } from '../../lib/dist/lib.js';\nexport const out = val + 10;\n",
+        "lib/dist/lib.d.ts": "export declare const val: number;\n",
+        "lib/dist/lib.js": "export const val = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_show_config_subset": null,
+      "native_show_config_subset": null,
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":13}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"out\":13}",
+        "stderr": ""
+      }
+    }
+  },
+  "watch": {
+    "watch/dts-skip-and-recovery#initial_ts9010_skips_dts": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/index.js": "export const val = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "export const val = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/dts-skip-and-recovery#fix_emits_dts": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/index.d.ts": "export declare const val: number;\n",
+        "dist/index.js": "export const val = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "dist/index.d.ts": "export declare const val: number;\n",
+        "dist/index.js": "export const val = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"val\":3}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"val\":3}",
+        "stderr": ""
+      }
+    },
+    "watch/param-default-and-accessor-recovery#initial_param_and_getter_errors": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "src/index.ts(1,23): error TS9011: Parameter must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(3,9): error TS9009: At least one accessor must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "native_diags": [
+        "src/index.ts(1,23): error TS9011: Parameter must have an explicit type annotation with --isolatedDeclarations.",
+        "src/index.ts(3,9): error TS9009: At least one accessor must have an explicit type annotation with --isolatedDeclarations."
+      ],
+      "classic_emitted": {
+        "dist/index.js": "export function f(x = 1 + 2) { return x; }\nexport class Box {\n    get label() { return 'a' + 'b'; }\n}\n"
+      },
+      "native_emitted": {
+        "dist/index.js": "export function f(x = 1 + 2) { return x; }\nexport class Box {\n    get label() { return 'a' + 'b'; }\n}\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/param-default-and-accessor-recovery#fix_with_annotations_and_literals": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "dist/index.d.ts": "export declare function f(x?: number): number;\nexport declare class Box {\n    get label(): string;\n}\n",
+        "dist/index.js": "export function f(x = 1 + 2) { return x; }\nexport class Box {\n    get label() { return 'ab'; }\n}\n"
+      },
+      "native_emitted": {
+        "dist/index.d.ts": "export declare function f(x?: number): number;\nexport declare class Box {\n    get label(): string;\n}\n",
+        "dist/index.js": "export function f(x = 1 + 2) { return x; }\nexport class Box {\n    get label() { return 'ab'; }\n}\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_node_check": {
+        "exit": 0,
+        "stdout": "{\"f\":3,\"label\":\"ab\"}",
+        "stderr": ""
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stdout": "{\"f\":3,\"label\":\"ab\"}",
+        "stderr": ""
+      }
+    },
+    "watch/build-solution-isolated-decl-recovery#initial_lib_ts9010_and_app_ts6305": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [
+        "lib/src/lib.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations.",
+        "app/src/main.ts(1,21): error TS7016: Could not find a declaration file for module '../../lib/dist/lib.js'. '<ROOT>/lib/dist/lib.js' implicitly has an 'any' type."
+      ],
+      "native_diags": [
+        "lib/src/lib.ts(1,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations.",
+        "app/src/main.ts(1,21): error TS7016: Could not find a declaration file for module '../../lib/dist/lib.js'. '<ROOT>/lib/dist/lib.js' implicitly has an 'any' type."
+      ],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { val } from '../../lib/dist/lib.js';\nexport const out = val + 10;\n",
+        "lib/dist/lib.js": "export const val = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { val } from '../../lib/dist/lib.js';\nexport const out = val + 10;\n",
+        "lib/dist/lib.js": "export const val = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_node_check": null,
+      "native_node_check": null
+    },
+    "watch/build-solution-isolated-decl-recovery#fix_lib_builds_both": {
+      "classic_ready": true,
+      "native_ready": true,
+      "classic_diags": [],
+      "native_diags": [],
+      "classic_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { val } from '../../lib/dist/lib.js';\nexport const out = val + 10;\n",
+        "lib/dist/lib.d.ts": "export declare const val: number;\n",
+        "lib/dist/lib.js": "export const val = 1 + 2;\n"
+      },
+      "native_emitted": {
+        "app/dist/main.d.ts": "export declare const out: number;\n",
+        "app/dist/main.js": "import { val } from '../../lib/dist/lib.js';\nexport const out = val + 10;\n",
+        "lib/dist/lib.d.ts": "export declare const val: number;\n",
+        "lib/dist/lib.js": "export const val = 1 + 2;\n"
+      },
+      "classic_emitted_maps": [],
+      "native_emitted_maps": [],
+      "classic_node_check": null,
+      "native_node_check": null
+    }
+  }
+}
