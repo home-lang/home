@@ -728,6 +728,12 @@ pub const Emitter = struct {
         try self.mapAt(self.hir.spanOf(node).end);
     }
 
+    fn isFunctionExpr(self: *const Emitter, node: NodeId) bool {
+        if (node == hir_mod.none_node_id) return false;
+        const kind = self.hir.kindOf(node);
+        return kind == .arrow_fn or kind == .fn_expr;
+    }
+
     fn isAsConstExpr(self: *const Emitter, node: NodeId) bool {
         if (node == hir_mod.none_node_id) return false;
         const k = self.hir.kindOf(node);
@@ -1368,6 +1374,8 @@ pub const Emitter = struct {
                     try self.write(": ");
                     try self.write(rendered);
                 }
+            } else if (self.type_interner != null and !self.options.is_js_source) {
+                try self.write(if (p.flags.is_rest) ": any[]" else ": any");
             }
         }
         try self.write(") => ");
@@ -1642,6 +1650,10 @@ pub const Emitter = struct {
                         try self.emitTypeNode(op.type_annotation);
                     } else if (op.is_readonly and try self.emitSimpleLiteralInitializer(op.value)) {
                         // Readonly literal property emitted as `readonly tag = "counter";`.
+                    } else if (self.type_interner != null and !self.options.is_js_source and self.isFunctionExpr(op.value)) {
+                        // Print the written signature: a type guard's checked type is only `boolean`.
+                        try self.write(": ");
+                        try self.emitInferredFunctionExprType(op.value);
                     } else if (self.type_interner) |ti| {
                         var prop_t: ts_checker.TypeId = self.hir.typeOf(m);
                         if (prop_t == 0 and op.key != hir_mod.none_node_id) prop_t = self.hir.typeOf(op.key);
@@ -3896,4 +3908,10 @@ test "d.ts: unique symbol and typeof type arguments are printed" {
         \\export type Made = ReturnType<typeof make<string>>;
         \\
     );
+}
+
+test "d.ts: class fields keep the type guard of a function initializer" {
+    const out = try emitTestTyped("export class W { f = (x: unknown): x is string => typeof x === 'string'; }");
+    defer T.allocator.free(out);
+    try T.expectEqualStrings("export declare class W {\n  f: (x: unknown) => x is string;\n}\n", out);
 }
