@@ -84,6 +84,9 @@ pub const LowerContext = struct {
     enum_members: std.StringHashMap(EnumConstVal),
     module_globals: std.StringHashMap(ModuleGlobalInfo),
     next_global_slot: i64 = 0,
+    dyn_shapes: std.ArrayListUnmanaged(sema_mod.InferredShape) = .empty,
+    field_shapes: std.AutoHashMap(u64, sema_mod.ShapeId),
+    field_arr_types: std.AutoHashMap(u64, ir.ValType),
     non_empty_mod_inits: std.ArrayListUnmanaged(mg.ModuleId) = .empty,
     owned_keys: std.ArrayListUnmanaged([]u8) = .empty,
     anon_fn_counter: u32 = 0,
@@ -107,6 +110,8 @@ pub const LowerContext = struct {
             .fn_return_shapes = std.StringHashMap(sema_mod.ShapeId).init(allocator),
             .enum_members = std.StringHashMap(EnumConstVal).init(allocator),
             .module_globals = std.StringHashMap(ModuleGlobalInfo).init(allocator),
+            .field_shapes = std.AutoHashMap(u64, sema_mod.ShapeId).init(allocator),
+            .field_arr_types = std.AutoHashMap(u64, ir.ValType).init(allocator),
         };
         defer {
             ctx.class_has_ctor.deinit();
@@ -116,6 +121,10 @@ pub const LowerContext = struct {
             ctx.fn_return_shapes.deinit();
             ctx.enum_members.deinit();
             ctx.module_globals.deinit();
+            for (ctx.dyn_shapes.items) |*ds| ds.deinit(allocator);
+            ctx.dyn_shapes.deinit(allocator);
+            ctx.field_shapes.deinit();
+            ctx.field_arr_types.deinit();
             ctx.non_empty_mod_inits.deinit(allocator);
             for (ctx.owned_keys.items) |k| allocator.free(k);
             ctx.owned_keys.deinit(allocator);
@@ -269,6 +278,18 @@ pub const LowerContext = struct {
         try self.owned_keys.append(self.allocator, key);
         try self.fn_return_types.put(key, rty);
         if (rshape) |sid| try self.fn_return_shapes.put(key, sid);
+    }
+
+    fn getShape(self: *const LowerContext, sid: sema_mod.ShapeId) ?*const sema_mod.InferredShape {
+        if (sid == 0) return null;
+        if (sid <= self.sema.shapes.items.len) return &self.sema.shapes.items[sid - 1];
+        const dyn_idx = sid - self.sema.shapes.items.len - 1;
+        if (dyn_idx < self.dyn_shapes.items.len) return &self.dyn_shapes.items[dyn_idx];
+        return null;
+    }
+
+    fn fieldMetaKey(sid: sema_mod.ShapeId, slot: u16) u64 {
+        return (@as(u64, sid) << 32) | @as(u64, slot);
     }
 
     fn lowerModule(self: *LowerContext, mod: *const mg.LoadedModule) !void {
@@ -732,8 +753,7 @@ const FnBuilder = struct {
                         const pp = hir_mod.parameterOf(self.hir, elem_id);
                         const pname = identText(self.hir, self.sint, pp.name) orelse continue;
                         if (sid_opt) |sid| {
-                            if (sid > 0 and sid <= self.sema.shapes.items.len) {
-                                const shape = &self.sema.shapes.items[sid - 1];
+                            if (self.ctx.getShape(sid)) |shape| {
                                 if (shape.findFieldSlot(pname)) |slot| {
                                     const fty = fieldKindToValType(shape.findFieldKind(pname) orelse .i64_val);
                                     const fv = try self.f.emit(self.cur_block, .{
@@ -744,6 +764,12 @@ const FnBuilder = struct {
                                         .shape_id = sid,
                                         .slot_index = slot,
                                     });
+                                    if (self.ctx.field_shapes.get(LowerContext.fieldMetaKey(sid, slot))) |fsid| {
+                                        try self.val_shapes.put(fv, fsid);
+                                    }
+                                    if (self.ctx.field_arr_types.get(LowerContext.fieldMetaKey(sid, slot))) |faet| {
+                                        try self.array_elem_types.put(fv, faet);
+                                    }
                                     try self.bindLocalValue(pname, fv, is_mut);
                                     continue;
                                 }
@@ -1005,6 +1031,67 @@ const FnBuilder = struct {
                 } else {
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body_bb });
                 }
+
+                self.cur_block = exit_bb;
+            },
+            .for_in_stmt => {
+                // Lower `for (const/let k in obj)` over compile-time known AotObject shapes (and arrays).
+                var for_snap = try self.saveScope();
+                defer self.restoreScope(&for_snap);
+                const fop = hir_mod.forInOf(self.hir, id);
+                const src_v = try self.lowerExpr(fop.source);
+                const keys_arr = try self.emitObjectKeys(fop.source, src_v);
+                const len_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = keys_arr });
+                const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                const idx_slot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .i64_t, .imm_i64 = 1 });
+                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx_slot, .b = z0 });
+
+                const body_bb = try self.f.addBlock();
+                const cont_bb = try self.f.addBlock();
+                const exit_bb = try self.f.addBlock();
+                const init_lt = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = z0, .b = len_v });
+                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = init_lt, .target_block = body_bb, .else_block = exit_bb });
+
+                const target_kind = self.hir.kindOf(fop.target);
+                const is_mutable_target = (target_kind == .let_decl or target_kind == .var_decl);
+                const elem_name: ?[]const u8 = switch (target_kind) {
+                    .let_decl, .const_decl, .var_decl => identText(self.hir, self.sint, hir_mod.varDeclOf(self.hir, fop.target).name),
+                    .identifier => identText(self.hir, self.sint, fop.target),
+                    else => null,
+                };
+
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb });
+                self.cur_block = body_bb;
+                const cur_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
+                const key_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = .js_string_t, .a = keys_arr, .b = cur_i });
+                if (elem_name) |ename| {
+                    if (is_mutable_target) {
+                        const eslot = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_local, .ty = .js_string_t });
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = eslot, .b = key_v });
+                        try self.mutable_locals.put(ename, eslot);
+                        _ = self.env.remove(ename);
+                    } else {
+                        try self.env.put(ename, key_v);
+                        _ = self.mutable_locals.remove(ename);
+                    }
+                }
+                try self.lowerStmt(fop.body);
+                if (!self.blockHasTerminator(self.cur_block)) {
+                    const c1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                    const next_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = cur_i, .b = c1 });
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx_slot, .b = next_i });
+                    const back_lt = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = next_i, .b = len_v });
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = back_lt, .target_block = body_bb, .else_block = exit_bb });
+                }
+                _ = self.loop_stack.pop();
+
+                self.cur_block = cont_bb;
+                const c_cur = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
+                const c1b = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
+                const c_next = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = c_cur, .b = c1b });
+                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .store_local, .ty = .void_t, .a = idx_slot, .b = c_next });
+                const c_lt = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = c_next, .b = len_v });
+                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br_if, .ty = .void_t, .a = c_lt, .target_block = body_bb, .else_block = exit_bb });
 
                 self.cur_block = exit_bb;
             },
@@ -1486,9 +1573,140 @@ const FnBuilder = struct {
             .object_literal => {
                 const ol = hir_mod.objectLiteralOf(self.hir, id);
                 const props = self.hir.childSlice(ol.props_start, ol.props_len);
-                const key = sema_mod.ProgramSema.objLitKey(self.mod.id, id);
-                const sid = self.sema.obj_lit_shapes.get(key) orelse 0;
-                const slot_count: i64 = @intCast(@max(props.len, 1));
+
+                const PropEntry = struct {
+                    name: []const u8,
+                    owned_name: bool = false,
+                    val: ir.ValueId,
+                    kind: aot_rt.compiled_shape.FieldKind,
+                    nested_shape: ?sema_mod.ShapeId = null,
+                    nested_arr_ety: ?ir.ValType = null,
+                };
+                var entries: std.ArrayListUnmanaged(PropEntry) = .empty;
+                defer {
+                    for (entries.items) |e| {
+                        if (e.owned_name) self.allocator.free(e.name);
+                    }
+                    entries.deinit(self.allocator);
+                }
+
+                for (props) |pid| {
+                    const pk = self.hir.kindOf(pid);
+                    if (pk == .spread) {
+                        const sp_expr = hir_mod.spreadOf(self.hir, pid).expression;
+                        const src_v = try self.lowerExpr(sp_expr);
+                        if (self.shapeOfValue(sp_expr, src_v)) |src_sid| {
+                            if (self.ctx.getShape(src_sid)) |src_shape| {
+                                for (src_shape.fields.items) |sf| {
+                                    const fty = fieldKindToValType(sf.kind);
+                                    const fv = try self.f.emit(self.cur_block, .{
+                                        .id = 0,
+                                        .op = .load_field,
+                                        .ty = fty,
+                                        .a = src_v,
+                                        .shape_id = src_sid,
+                                        .slot_index = sf.slot_index,
+                                    });
+                                    const nsh = self.ctx.field_shapes.get(LowerContext.fieldMetaKey(src_sid, sf.slot_index));
+                                    const nae = self.ctx.field_arr_types.get(LowerContext.fieldMetaKey(src_sid, sf.slot_index));
+                                    var updated = false;
+                                    for (entries.items) |*ex| {
+                                        if (std.mem.eql(u8, ex.name, sf.name)) {
+                                            ex.val = fv;
+                                            ex.kind = sf.kind;
+                                            ex.nested_shape = nsh;
+                                            ex.nested_arr_ety = nae;
+                                            updated = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!updated) {
+                                        try entries.append(self.allocator, .{
+                                            .name = sf.name,
+                                            .val = fv,
+                                            .kind = sf.kind,
+                                            .nested_shape = nsh,
+                                            .nested_arr_ety = nae,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (pk != .object_property) continue;
+                    const op = hir_mod.objectPropertyOf(self.hir, pid);
+                    var pname: ?[]const u8 = null;
+                    var owned_name = false;
+                    if (op.key != hir_mod.none_node_id) {
+                        if (self.hir.kindOf(op.key) == .identifier) {
+                            pname = self.sint.get(hir_mod.identifierOf(self.hir, op.key).name);
+                        } else if (self.hir.kindOf(op.key) == .literal_string) {
+                            const raw_k = self.sint.get(hir_mod.literalStringOf(self.hir, op.key).value);
+                            const ck = try cookStringLiteral(self.allocator, raw_k);
+                            pname = ck.text;
+                            owned_name = ck.owned;
+                        }
+                    }
+                    const pv = try self.lowerExpr(op.value);
+                    const pty = self.f.insts.items[pv].ty;
+                    const fkind = valTypeToFieldKind(pty);
+                    const nsh = self.shapeOfValue(op.value, pv);
+                    const nae = self.array_elem_types.get(pv);
+                    if (pname) |kn| {
+                        var updated = false;
+                        for (entries.items) |*ex| {
+                            if (std.mem.eql(u8, ex.name, kn)) {
+                                ex.val = pv;
+                                ex.kind = fkind;
+                                ex.nested_shape = nsh;
+                                ex.nested_arr_ety = nae;
+                                if (owned_name) self.allocator.free(kn);
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated) {
+                            try entries.append(self.allocator, .{
+                                .name = kn,
+                                .owned_name = owned_name,
+                                .val = pv,
+                                .kind = fkind,
+                                .nested_shape = nsh,
+                                .nested_arr_ety = nae,
+                            });
+                        }
+                    } else if (owned_name) {
+                        self.allocator.free(pname.?);
+                    }
+                }
+
+                // Register an exact sealed shape reflecting all spread + shorthand + typed fields!
+                const sid: sema_mod.ShapeId = @intCast(self.sema.shapes.items.len + self.ctx.dyn_shapes.items.len + 1);
+                var shape = sema_mod.InferredShape{
+                    .id = sid,
+                    .name = try std.fmt.allocPrint(self.allocator, "__dynobj_{d}", .{sid}),
+                    .module_id = self.mod.id,
+                    .is_class = false,
+                    .is_sealed = true,
+                };
+                errdefer shape.deinit(self.allocator);
+                for (entries.items, 0..) |e, slot_i| {
+                    try shape.fields.append(self.allocator, .{
+                        .name = try self.allocator.dupe(u8, e.name),
+                        .kind = e.kind,
+                        .slot_index = @intCast(slot_i),
+                    });
+                    if (e.nested_shape) |nsid| {
+                        try self.ctx.field_shapes.put(LowerContext.fieldMetaKey(sid, @intCast(slot_i)), nsid);
+                    }
+                    if (e.nested_arr_ety) |naet| {
+                        try self.ctx.field_arr_types.put(LowerContext.fieldMetaKey(sid, @intCast(slot_i)), naet);
+                    }
+                }
+                try self.ctx.dyn_shapes.append(self.allocator, shape);
+
+                const slot_count: i64 = @intCast(@max(entries.items.len, 1));
                 const obj = try self.f.emit(self.cur_block, .{
                     .id = 0,
                     .op = .alloc_aot_obj,
@@ -1496,19 +1714,16 @@ const FnBuilder = struct {
                     .shape_id = sid,
                     .imm_i64 = slot_count,
                 });
-                if (sid > 0) try self.val_shapes.put(obj, sid);
-                for (props, 0..) |pid, pi| {
-                    if (self.hir.kindOf(pid) != .object_property) continue;
-                    const op = hir_mod.objectPropertyOf(self.hir, pid);
-                    const pv = try self.lowerExpr(op.value);
+                try self.val_shapes.put(obj, sid);
+                for (entries.items, 0..) |e, slot_i| {
                     _ = try self.f.emit(self.cur_block, .{
                         .id = 0,
                         .op = .store_field,
                         .ty = .void_t,
                         .a = obj,
-                        .b = pv,
+                        .b = e.val,
                         .shape_id = sid,
-                        .slot_index = @intCast(pi),
+                        .slot_index = @intCast(slot_i),
                     });
                 }
                 return obj;
@@ -1754,6 +1969,27 @@ const FnBuilder = struct {
                 const lty = self.f.insts.items[lhs].ty;
                 const rty = self.f.insts.items[rhs].ty;
 
+                if (bp.op == .in) {
+                    if (self.shapeOfValue(bp.rhs, rhs)) |rsid| {
+                        if (self.ctx.getShape(rsid)) |shape| {
+                            if (self.hir.kindOf(bp.lhs) == .literal_string) {
+                                const raw_k = self.sint.get(hir_mod.literalStringOf(self.hir, bp.lhs).value);
+                                const ck = try cookStringLiteral(self.allocator, raw_k);
+                                defer ck.deinit(self.allocator);
+                                const has = shape.findFieldSlot(ck.text) != null;
+                                return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = if (has) 1 else 0 });
+                            }
+                        }
+                    }
+                    if (rty == .js_array_t and (lty == .i64_t or lty == .i32_t)) {
+                        const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                        const alen = try self.f.emit(self.cur_block, .{ .id = 0, .op = .array_len, .ty = .i64_t, .a = rhs });
+                        const ge0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_ge, .ty = .bool_t, .a = lhs, .b = z0 });
+                        const lt_len = try self.f.emit(self.cur_block, .{ .id = 0, .op = .cmp_lt, .ty = .bool_t, .a = lhs, .b = alen });
+                        return self.f.emit(self.cur_block, .{ .id = 0, .op = .bit_and, .ty = .bool_t, .a = ge0, .b = lt_len });
+                    }
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 });
+                }
                 if (bp.op == .add and (lty == .js_string_t or rty == .js_string_t)) {
                     return self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = lhs, .b = rhs });
                 }
@@ -2103,11 +2339,10 @@ const FnBuilder = struct {
                     }
                 }
                 if (self.shapeOfValue(mp.object, obj)) |sid| {
-                    if (sid > 0 and sid <= self.sema.shapes.items.len) {
-                        const shape = &self.sema.shapes.items[sid - 1];
+                    if (self.ctx.getShape(sid)) |shape| {
                         if (shape.findFieldSlot(fname)) |slot| {
                             const fty = fieldKindToValType(shape.findFieldKind(fname) orelse .i64_val);
-                            return self.f.emit(self.cur_block, .{
+                            const ld = try self.f.emit(self.cur_block, .{
                                 .id = 0,
                                 .op = .load_field,
                                 .ty = fty,
@@ -2115,6 +2350,13 @@ const FnBuilder = struct {
                                 .shape_id = sid,
                                 .slot_index = slot,
                             });
+                            if (self.ctx.field_shapes.get(LowerContext.fieldMetaKey(sid, slot))) |fsid| {
+                                try self.val_shapes.put(ld, fsid);
+                            }
+                            if (self.ctx.field_arr_types.get(LowerContext.fieldMetaKey(sid, slot))) |faet| {
+                                try self.array_elem_types.put(ld, faet);
+                            }
+                            return ld;
                         }
                     }
                 }
@@ -2423,32 +2665,54 @@ const FnBuilder = struct {
                         if (std.mem.eql(u8, oname, "performance") and std.mem.eql(u8, mname, "now")) {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .f64_t, .symbol = try self.f.internSymbol("__home_rt_perf_now") });
                         }
+                        if (std.mem.eql(u8, oname, "Object")) {
+                            if (std.mem.eql(u8, mname, "keys") and lowered_args.items.len >= 1) {
+                                return self.emitObjectKeys(args_hir[0], lowered_args.items[0]);
+                            }
+                            if (std.mem.eql(u8, mname, "values") and lowered_args.items.len >= 1) {
+                                return self.emitObjectValues(args_hir[0], lowered_args.items[0]);
+                            }
+                            if (std.mem.eql(u8, mname, "assign") and lowered_args.items.len >= 1) {
+                                const dst = lowered_args.items[0];
+                                if (self.shapeOfValue(args_hir[0], dst)) |dsid| {
+                                    if (self.ctx.getShape(dsid)) |dshape| {
+                                        for (1..lowered_args.items.len) |si| {
+                                            const src = lowered_args.items[si];
+                                            if (self.shapeOfValue(args_hir[si], src)) |ssid| {
+                                                if (self.ctx.getShape(ssid)) |sshape| {
+                                                    for (sshape.fields.items) |sf| {
+                                                        if (dshape.findFieldSlot(sf.name)) |dslot| {
+                                                            const fty = fieldKindToValType(sf.kind);
+                                                            const fv = try self.f.emit(self.cur_block, .{
+                                                                .id = 0,
+                                                                .op = .load_field,
+                                                                .ty = fty,
+                                                                .a = src,
+                                                                .shape_id = ssid,
+                                                                .slot_index = sf.slot_index,
+                                                            });
+                                                            _ = try self.f.emit(self.cur_block, .{
+                                                                .id = 0,
+                                                                .op = .store_field,
+                                                                .ty = .void_t,
+                                                                .a = dst,
+                                                                .b = fv,
+                                                                .shape_id = dsid,
+                                                                .slot_index = dslot,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                return dst;
+                            }
+                        }
                         if (std.mem.eql(u8, oname, "JSON") and std.mem.eql(u8, mname, "stringify") and lowered_args.items.len >= 1) {
                             const av = lowered_args.items[0];
-                            const aty = self.f.insts.items[av].ty;
-                            return switch (aty) {
-                                .i64_t, .i32_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = av }),
-                                .bool_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .bool_to_str, .ty = .js_string_t, .a = av }),
-                                .f64_t => blk: {
-                                    const sp = try self.f.emitCallArgs(&.{av});
-                                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_f64"), .args_start = sp.start, .args_len = sp.len });
-                                },
-                                .js_string_t => blk: {
-                                    const sp = try self.f.emitCallArgs(&.{av});
-                                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_str"), .args_start = sp.start, .args_len = sp.len });
-                                },
-                                .js_array_t => blk: {
-                                    const ety = self.array_elem_types.get(av) orelse .i64_t;
-                                    const kc: i64 = if (ety == .js_string_t) 2 else if (ety == .f64_t) 1 else 0;
-                                    const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = kc });
-                                    const sp = try self.f.emitCallArgs(&.{ av, kv });
-                                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_arr"), .args_start = sp.start, .args_len = sp.len });
-                                },
-                                else => blk: {
-                                    const sid = try self.ctx.module_ir.addString("null");
-                                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
-                                },
-                            };
+                            return self.lowerJsonStringifyVal(av, self.shapeOfValue(args_hir[0], av), self.array_elem_types.get(av), 0);
                         }
                         // 2b. `super.method(...)` dispatch to parent class method!
                         if (std.mem.eql(u8, oname, "super")) {
@@ -3474,8 +3738,8 @@ const FnBuilder = struct {
             const obj = try self.lowerExpr(mp.object);
             const fname = self.sint.get(mp.name);
             if (self.shapeOfValue(mp.object, obj)) |sid| {
-                if (sid > 0 and sid <= self.sema.shapes.items.len) {
-                    if (self.sema.shapes.items[sid - 1].findFieldSlot(fname)) |slot| {
+                if (self.ctx.getShape(sid)) |shape| {
+                    if (shape.findFieldSlot(fname)) |slot| {
                         _ = try self.f.emit(self.cur_block, .{
                             .id = 0,
                             .op = .store_field,
@@ -3492,6 +3756,125 @@ const FnBuilder = struct {
             const str_id = try self.const_pool.internString(fname);
             _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .set_prop_ic, .ty = .void_t, .a = obj, .b = rhs, .imm_i64 = str_id });
         }
+    }
+
+    fn emitObjectKeys(self: *FnBuilder, obj_node: NodeId, obj_v: ir.ValueId) anyerror!ir.ValueId {
+        const arr = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_packed_array, .ty = .js_array_t, .imm_i64 = 8 });
+        try self.array_elem_types.put(arr, .js_string_t);
+        if (self.shapeOfValue(obj_node, obj_v)) |sid| {
+            if (self.ctx.getShape(sid)) |shape| {
+                for (shape.fields.items) |fld| {
+                    const ksid = try self.ctx.module_ir.addString(fld.name);
+                    const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = ksid });
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = arr, .b = kv });
+                }
+            }
+        }
+        return arr;
+    }
+
+    fn emitObjectValues(self: *FnBuilder, obj_node: NodeId, obj_v: ir.ValueId) anyerror!ir.ValueId {
+        const arr = try self.f.emit(self.cur_block, .{ .id = 0, .op = .alloc_packed_array, .ty = .js_array_t, .imm_i64 = 8 });
+        var elem_ty: ir.ValType = .i64_t;
+        if (self.shapeOfValue(obj_node, obj_v)) |sid| {
+            if (self.ctx.getShape(sid)) |shape| {
+                var all_str = shape.fields.items.len > 0;
+                var has_f64 = false;
+                for (shape.fields.items) |fld| {
+                    if (fld.kind != .js_string) all_str = false;
+                    if (fld.kind == .f64_val) has_f64 = true;
+                }
+                elem_ty = if (all_str) .js_string_t else if (has_f64) .f64_t else .i64_t;
+                for (shape.fields.items) |fld| {
+                    const fty = fieldKindToValType(fld.kind);
+                    var fv = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .load_field,
+                        .ty = fty,
+                        .a = obj_v,
+                        .shape_id = sid,
+                        .slot_index = fld.slot_index,
+                    });
+                    if (elem_ty == .f64_t and fty == .i64_t) {
+                        fv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = fv });
+                    }
+                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = arr, .b = fv });
+                }
+            }
+        }
+        try self.array_elem_types.put(arr, elem_ty);
+        return arr;
+    }
+
+    fn lowerJsonStringifyVal(self: *FnBuilder, av: ir.ValueId, shape_opt: ?sema_mod.ShapeId, arr_ety_opt: ?ir.ValType, depth: usize) anyerror!ir.ValueId {
+        if (depth >= 16) {
+            const sid = try self.ctx.module_ir.addString("null");
+            return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+        }
+        const aty = self.f.insts.items[av].ty;
+        return switch (aty) {
+            .i64_t, .i32_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_str, .ty = .js_string_t, .a = av }),
+            .bool_t => self.f.emit(self.cur_block, .{ .id = 0, .op = .bool_to_str, .ty = .js_string_t, .a = av }),
+            .f64_t => blk: {
+                const sp = try self.f.emitCallArgs(&.{av});
+                break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_f64"), .args_start = sp.start, .args_len = sp.len });
+            },
+            .js_string_t => blk: {
+                const sp = try self.f.emitCallArgs(&.{av});
+                break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_str"), .args_start = sp.start, .args_len = sp.len });
+            },
+            .js_array_t => blk: {
+                const ety = arr_ety_opt orelse (self.array_elem_types.get(av) orelse .i64_t);
+                const kc: i64 = if (ety == .js_string_t) 2 else if (ety == .f64_t) 1 else 0;
+                const kv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = kc });
+                const sp = try self.f.emitCallArgs(&.{ av, kv });
+                break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_json_stringify_arr"), .args_start = sp.start, .args_len = sp.len });
+            },
+            .aot_obj_t => blk: {
+                const sid = shape_opt orelse self.val_shapes.get(av) orelse 0;
+                const shape = self.ctx.getShape(sid) orelse {
+                    const esid = try self.ctx.module_ir.addString("{}");
+                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = esid });
+                };
+                if (shape.fields.items.len == 0) {
+                    const esid = try self.ctx.module_ir.addString("{}");
+                    break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = esid });
+                }
+                const open_sid = try self.ctx.module_ir.addString("{");
+                var acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = open_sid });
+                for (shape.fields.items, 0..) |fld, fi| {
+                    const prefix = if (fi == 0)
+                        try std.fmt.allocPrint(self.allocator, "\"{s}\":", .{fld.name})
+                    else
+                        try std.fmt.allocPrint(self.allocator, ",\"{s}\":", .{fld.name});
+                    defer self.allocator.free(prefix);
+                    const psid = try self.ctx.module_ir.addString(prefix);
+                    const pv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = psid });
+                    acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = acc, .b = pv });
+
+                    const fty = fieldKindToValType(fld.kind);
+                    const fv = try self.f.emit(self.cur_block, .{
+                        .id = 0,
+                        .op = .load_field,
+                        .ty = fty,
+                        .a = av,
+                        .shape_id = sid,
+                        .slot_index = fld.slot_index,
+                    });
+                    const nsh = self.ctx.field_shapes.get(LowerContext.fieldMetaKey(sid, fld.slot_index));
+                    const nae = self.ctx.field_arr_types.get(LowerContext.fieldMetaKey(sid, fld.slot_index));
+                    const fstr = try self.lowerJsonStringifyVal(fv, nsh, nae, depth + 1);
+                    acc = try self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = acc, .b = fstr });
+                }
+                const close_sid = try self.ctx.module_ir.addString("}");
+                const close_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = close_sid });
+                break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .str_concat, .ty = .js_string_t, .a = acc, .b = close_v });
+            },
+            else => blk: {
+                const sid = try self.ctx.module_ir.addString("null");
+                break :blk self.f.emit(self.cur_block, .{ .id = 0, .op = .const_str, .ty = .js_string_t, .imm_i64 = sid });
+            },
+        };
     }
 
     fn initClassFieldDefaults(self: *FnBuilder, obj: ir.ValueId, sid: sema_mod.ShapeId, depth: usize) anyerror!void {
@@ -3849,6 +4232,19 @@ fn inferModuleGlobalInfo(
         else => {},
     }
     return info;
+}
+
+fn valTypeToFieldKind(ty: ir.ValType) aot_rt.compiled_shape.FieldKind {
+    return switch (ty) {
+        .i32_t => .i32_val,
+        .i64_t => .i64_val,
+        .f64_t => .f64_val,
+        .bool_t => .bool_val,
+        .js_string_t => .js_string,
+        .js_array_t => .js_array,
+        .aot_obj_t => .aot_obj,
+        else => .nanbox,
+    };
 }
 
 fn unwrapExport(hir: *const Hir, id: NodeId) NodeId {

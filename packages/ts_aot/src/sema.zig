@@ -492,6 +492,15 @@ fn inferFieldKindFromHir(hir: *const Hir, sint: *const StringInterner, init_node
             if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) break :blk .i64_val;
             break :blk .f64_val;
         },
+        .unary_op => blk: {
+            const up = hir_mod.unaryOf(hir, init_node);
+            if (up.op == .neg and hir.kindOf(up.operand) == .literal_number) {
+                const fv = hir_mod.literalNumberOf(hir, up.operand);
+                if (@floor(fv) == fv and @abs(fv) < 9007199254740991.0) break :blk .i64_val;
+                break :blk .f64_val;
+            }
+            break :blk .nanbox;
+        },
         .literal_bool => .bool_val,
         .literal_string, .template_literal => .js_string,
         .array_literal, .array_type => .js_array,
