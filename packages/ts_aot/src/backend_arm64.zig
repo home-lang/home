@@ -51,9 +51,10 @@ const PendingAdr = struct {
 const PendingBranch = struct {
     pos: usize,
     target_bb: ir.BlockId,
-    kind: enum { uncond, cond, cbz, cbnz },
+    kind: enum { uncond, cond, cbz, cbnz, tbz, tbnz },
     cond: arm64.Assembler.Cond = .eq,
     reg: arm64.Assembler.Register = .x0,
+    bit_pos: u6 = 0,
 };
 
 pub const Arm64SsaBackend = struct {
@@ -228,6 +229,7 @@ pub const Arm64SsaBackend = struct {
         locs: []ValLoc,
         fused_cmp: []bool,
         fused_cbz: []bool,
+        fused_tbz: []bool,
         fused_shift: []bool,
         fused_mul: []bool,
         stack_obj_offsets: []i32,
@@ -244,6 +246,7 @@ pub const Arm64SsaBackend = struct {
             allocator.free(self.locs);
             allocator.free(self.fused_cmp);
             allocator.free(self.fused_cbz);
+            allocator.free(self.fused_tbz);
             allocator.free(self.fused_shift);
             allocator.free(self.fused_mul);
             allocator.free(self.stack_obj_offsets);
@@ -398,6 +401,10 @@ pub const Arm64SsaBackend = struct {
         errdefer self.allocator.free(fused_cbz);
         @memset(fused_cbz, false);
 
+        const fused_tbz = try self.allocator.alloc(bool, n);
+        errdefer self.allocator.free(fused_tbz);
+        @memset(fused_tbz, false);
+
         const fused_shift = try self.allocator.alloc(bool, n);
         errdefer self.allocator.free(fused_shift);
         @memset(fused_shift, false);
@@ -511,6 +518,32 @@ pub const Arm64SsaBackend = struct {
                             f.insts.items[prev.b].imm_i64 == 0)
                         {
                             fused_cbz[pid] = true;
+                            // Further fuse single-use `bit_and(x, 1 << k)` + `cmp_eq/ne(..., 0)` + `br_if` -> single `tbz`/`tbnz`!
+                            // Bound function size so intra-function delta always fits in TBZ's signed 14-bit (±32 KB) range.
+                            if (n <= 1024 and prev.a < n and use_count[prev.a] == 1 and !crosses_block[prev.a] and def_block[prev.a] == bid) {
+                                const cand = f.insts.items[prev.a];
+                                if (cand.op == .bit_and and cand.a != ir.NONE_VAL and cand.b != ir.NONE_VAL and
+                                    f.insts.items[cand.b].op == .const_i64 and f.insts.items[cand.b].imm_i64 > 0)
+                                {
+                                    const mask_u: u64 = @intCast(f.insts.items[cand.b].imm_i64);
+                                    if ((mask_u & (mask_u - 1)) == 0) {
+                                        var clean_tbz = true;
+                                        var k = bi;
+                                        while (k > 0) {
+                                            k -= 1;
+                                            const mid = blk.insts.items[k];
+                                            if (mid == prev.a) break;
+                                            if (mid == pid) continue;
+                                            const mi = f.insts.items[mid];
+                                            if (!mi.dead and (mi.op == .store_local or isInstCallLike(mi))) {
+                                                clean_tbz = false;
+                                                break;
+                                            }
+                                        }
+                                        if (clean_tbz) fused_tbz[prev.a] = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -749,7 +782,7 @@ pub const Arm64SsaBackend = struct {
             while (idx < blk.insts.items.len) : (idx += 1) {
                 const iid = blk.insts.items[idx];
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_mul[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_shift[iid] or fused_mul[iid]) continue;
                 if (locs[iid] != .none or crosses_block[iid]) continue;
 
                 // Skip zero-instruction coalesced `load_local`s when finding next real emitted instruction!
@@ -801,7 +834,7 @@ pub const Arm64SsaBackend = struct {
             const blk = &f.blocks.items[bid];
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_mul[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_shift[iid] or fused_mul[iid]) continue;
                 if (locs[iid] != .none or use_count[iid] == 0) continue;
 
                 var crosses_call = false;
@@ -847,7 +880,7 @@ pub const Arm64SsaBackend = struct {
 
             for (blk.insts.items) |iid| {
                 const inst = f.insts.items[iid];
-                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_shift[iid] or fused_mul[iid]) continue;
+                if (inst.dead or inst.ty == .void_t or fused_cmp[iid] or fused_tbz[iid] or fused_shift[iid] or fused_mul[iid]) continue;
                 if (locs[iid] != .none or use_count[iid] == 0) continue;
 
                 if (inst.ty == .f64_t) {
@@ -921,6 +954,7 @@ pub const Arm64SsaBackend = struct {
             .locs = locs,
             .fused_cmp = fused_cmp,
             .fused_cbz = fused_cbz,
+            .fused_tbz = fused_tbz,
             .fused_shift = fused_shift,
             .fused_mul = fused_mul,
             .stack_obj_offsets = stack_obj_offsets,
@@ -1299,6 +1333,15 @@ pub const Arm64SsaBackend = struct {
                     const enc: u32 = base | imm19 | @as(u32, @intFromEnum(br.reg));
                     std.mem.writeInt(u32, self.asm_buf.code.items[br.pos..][0..4], enc, .little);
                 },
+                .tbz, .tbnz => {
+                    const delta_words: i32 = @intCast(@divExact(@as(i64, @intCast(target_pos)) - @as(i64, @intCast(br.pos)), 4));
+                    const imm14: u32 = (@as(u32, @bitCast(delta_words)) & 0x3FFF) << 5;
+                    const b5: u32 = @as(u32, br.bit_pos >> 5) << 31;
+                    const b40: u32 = @as(u32, br.bit_pos & 0x1F) << 19;
+                    const base: u32 = if (br.kind == .tbz) 0x36000000 else 0x37000000;
+                    const enc: u32 = base | b5 | b40 | imm14 | @as(u32, @intFromEnum(br.reg));
+                    std.mem.writeInt(u32, self.asm_buf.code.items[br.pos..][0..4], enc, .little);
+                },
             }
         }
 
@@ -1429,7 +1472,7 @@ pub const Arm64SsaBackend = struct {
         next_bid: ?ir.BlockId,
         branches: *std.ArrayListUnmanaged(PendingBranch),
     ) !void {
-        if (plan.fused_shift[inst.id] or plan.fused_mul[inst.id]) return;
+        if (plan.fused_shift[inst.id] or plan.fused_mul[inst.id] or plan.fused_tbz[inst.id]) return;
 
         switch (inst.op) {
             .param => {
@@ -2643,14 +2686,34 @@ pub const Arm64SsaBackend = struct {
                 try self.asm_buf.b(0);
             },
             .br_if => {
-                // Fused integer `cmp_eq(x, 0)` / `cmp_ne(x, 0)` -> single `cbz`/`cbnz` instruction (saves `cmp #0`!)
+                // Fused integer `cmp_eq(x, 0)` / `cmp_ne(x, 0)` -> single `cbz`/`cbnz` (or `tbz`/`tbnz` for `(x & (1 << k)) == 0`!)
                 if (inst.a != ir.NONE_VAL and plan.fused_cbz[inst.a]) {
                     const cmp_i = f.insts.items[inst.a];
-                    const ra = try self.loadValToReg(plan, cmp_i.a, .x16);
-                    // For `cmp_eq(x, 0)`: zero goes to target_block, non-zero to else_block.
-                    // For `cmp_ne(x, 0)`: non-zero goes to target_block, zero to else_block.
                     const zero_target = if (cmp_i.op == .cmp_eq) inst.target_block else inst.else_block;
                     const nonzero_target = if (cmp_i.op == .cmp_eq) inst.else_block else inst.target_block;
+                    if (plan.fused_tbz[cmp_i.a]) {
+                        const and_i = f.insts.items[cmp_i.a];
+                        const bit_pos: u6 = @intCast(@ctz(@as(u64, @intCast(f.insts.items[and_i.b].imm_i64))));
+                        const ra = try self.loadValToReg(plan, and_i.a, .x16);
+                        if (next_bid != null and next_bid.? == nonzero_target) {
+                            const pos = self.asm_buf.getPosition();
+                            try branches.append(self.allocator, .{ .pos = pos, .target_bb = zero_target, .kind = .tbz, .reg = ra, .bit_pos = bit_pos });
+                            try self.emitRaw32(0x36000000);
+                        } else if (next_bid != null and next_bid.? == zero_target) {
+                            const pos = self.asm_buf.getPosition();
+                            try branches.append(self.allocator, .{ .pos = pos, .target_bb = nonzero_target, .kind = .tbnz, .reg = ra, .bit_pos = bit_pos });
+                            try self.emitRaw32(0x37000000);
+                        } else {
+                            const z_pos = self.asm_buf.getPosition();
+                            try branches.append(self.allocator, .{ .pos = z_pos, .target_bb = zero_target, .kind = .tbz, .reg = ra, .bit_pos = bit_pos });
+                            try self.emitRaw32(0x36000000);
+                            const nz_pos = self.asm_buf.getPosition();
+                            try branches.append(self.allocator, .{ .pos = nz_pos, .target_bb = nonzero_target, .kind = .uncond });
+                            try self.asm_buf.b(0);
+                        }
+                        return;
+                    }
+                    const ra = try self.loadValToReg(plan, cmp_i.a, .x16);
                     if (next_bid != null and next_bid.? == nonzero_target) {
                         const pos = self.asm_buf.getPosition();
                         try branches.append(self.allocator, .{ .pos = pos, .target_bb = zero_target, .kind = .cbz, .reg = ra });

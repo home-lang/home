@@ -161,36 +161,38 @@ fn applyValueRemap(f: *ir.FunctionIr, remap: []ir.ValueId) void {
 
 fn isInlineableCallee(callee: *const ir.FunctionIr) bool {
     var live_blocks: usize = 0;
-    var single_bid: ir.BlockId = 0;
-    for (callee.blocks.items) |blk| {
-        if (!blk.is_dead) {
-            live_blocks += 1;
-            single_bid = blk.id;
-        }
-    }
-    if (live_blocks != 1) return false;
-
-    const blk = &callee.blocks.items[single_bid];
     var live_count: usize = 0;
     var has_ret = false;
-    for (blk.insts.items) |iid| {
-        const ins = callee.insts.items[iid];
-        if (ins.dead) continue;
-        live_count += 1;
-        if (live_count > 32) return false;
-        switch (ins.op) {
-            .throw_exc, .catch_exc, .coro_suspend => return false,
-            .call_static => {
-                // Disallow directly recursive callees.
-                if (ins.symbol) |sym| {
-                    if (std.mem.eql(u8, sym, callee.name)) return false;
-                }
-            },
-            .ret => has_ret = true,
-            else => {},
+    for (callee.blocks.items) |blk| {
+        if (blk.is_dead) continue;
+        live_blocks += 1;
+        if (live_blocks > 4) return false;
+        for (blk.insts.items) |iid| {
+            const ins = callee.insts.items[iid];
+            if (ins.dead) continue;
+            live_count += 1;
+            if (live_count > 32 or (live_blocks > 1 and live_count > 24)) return false;
+            switch (ins.op) {
+                .throw_exc, .catch_exc, .coro_suspend, .load_closure_env => return false,
+                .br => {
+                    // Require strictly forward edges (acyclic DAG) for multi-block inlining!
+                    if (ins.target_block <= blk.id) return false;
+                },
+                .br_if => {
+                    if (ins.target_block <= blk.id or ins.else_block <= blk.id) return false;
+                },
+                .call_static => {
+                    // Disallow directly recursive callees.
+                    if (ins.symbol) |sym| {
+                        if (std.mem.eql(u8, sym, callee.name)) return false;
+                    }
+                },
+                .ret => has_ret = true,
+                else => {},
+            }
         }
     }
-    return has_ret;
+    return live_blocks >= 1 and has_ret;
 }
 
 fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: *OptStats) !void {
@@ -202,13 +204,17 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
 
     for (mod.functions.items, 0..) |*caller, caller_idx| {
         var inlined_in_fn: usize = 0;
-        for (caller.blocks.items) |*blk| {
-            if (blk.is_dead) continue;
+        var bi: usize = 0;
+        while (bi < caller.blocks.items.len) : (bi += 1) {
+            if (caller.blocks.items[bi].is_dead) continue;
             var new_insts: std.ArrayListUnmanaged(ir.InstId) = .empty;
             errdefer new_insts.deinit(allocator);
 
             var did_inline_blk = false;
-            for (blk.insts.items) |iid| {
+            const orig_len = caller.blocks.items[bi].insts.items.len;
+            var ii: usize = 0;
+            while (ii < orig_len) : (ii += 1) {
+                const iid = caller.blocks.items[bi].insts.items[ii];
                 const call_inst = caller.insts.items[iid];
                 if (call_inst.dead or call_inst.op != .call_static or inlined_in_fn >= 16 or caller.insts.items.len > 512) {
                     try new_insts.append(allocator, iid);
@@ -237,84 +243,201 @@ fn inlineSmallFunctions(allocator: std.mem.Allocator, mod: *ir.ModuleIr, stats: 
                     continue;
                 }
 
-                // Locate callee's single live block.
-                var callee_bid: ir.BlockId = 0;
+                // Count live blocks in callee.
+                var callee_live_blocks: usize = 0;
+                var callee_entry: ir.BlockId = 0;
                 for (callee.blocks.items) |cb| {
                     if (!cb.is_dead) {
-                        callee_bid = cb.id;
-                        break;
+                        if (callee_live_blocks == 0) callee_entry = cb.id;
+                        callee_live_blocks += 1;
                     }
                 }
-                const cblk = &callee.blocks.items[callee_bid];
-                const call_args = caller.argSlice(call_inst);
 
+                if (callee_live_blocks > 1 and call_inst.catch_block != null) {
+                    try new_insts.append(allocator, iid);
+                    continue;
+                }
+
+                const call_args = caller.argSlice(call_inst);
                 const val_map = try allocator.alloc(ir.ValueId, callee.insts.items.len);
                 defer allocator.free(val_map);
                 @memset(val_map, ir.NONE_VAL);
 
-                var ret_val: ir.ValueId = ir.NONE_VAL;
-                for (cblk.insts.items) |ciid| {
-                    const ci = callee.insts.items[ciid];
-                    if (ci.dead) continue;
-                    if (ci.op == .param) {
-                        const pidx: usize = @intCast(ci.imm_i64);
-                        if (pidx < call_args.len) {
-                            val_map[ciid] = call_args[pidx];
-                        } else {
-                            const fallback_id: ir.ValueId = @intCast(caller.insts.items.len);
-                            const fallback: ir.Inst = switch (ci.ty) {
-                                .f64_t => .{ .id = fallback_id, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 },
-                                .i64_t, .i32_t => .{ .id = fallback_id, .op = .const_i64, .ty = ci.ty, .imm_i64 = 0 },
-                                .bool_t => .{ .id = fallback_id, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 },
-                                else => .{ .id = fallback_id, .op = .const_undef, .ty = .nanbox_t },
-                            };
-                            try caller.insts.append(allocator, fallback);
-                            try new_insts.append(allocator, fallback_id);
-                            val_map[ciid] = fallback_id;
+                if (callee_live_blocks == 1) {
+                    // Single-block zero-CFG-overhead inlining fast path.
+                    const cblk = &callee.blocks.items[callee_entry];
+                    var ret_val: ir.ValueId = ir.NONE_VAL;
+                    for (cblk.insts.items) |ciid| {
+                        const ci = callee.insts.items[ciid];
+                        if (ci.dead) continue;
+                        if (ci.op == .param) {
+                            const pidx: usize = @intCast(ci.imm_i64);
+                            if (pidx < call_args.len) {
+                                val_map[ciid] = call_args[pidx];
+                            } else {
+                                const fallback_id: ir.ValueId = @intCast(caller.insts.items.len);
+                                const fallback: ir.Inst = switch (ci.ty) {
+                                    .f64_t => .{ .id = fallback_id, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 },
+                                    .i64_t, .i32_t => .{ .id = fallback_id, .op = .const_i64, .ty = ci.ty, .imm_i64 = 0 },
+                                    .bool_t => .{ .id = fallback_id, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 },
+                                    else => .{ .id = fallback_id, .op = .const_undef, .ty = .nanbox_t },
+                                };
+                                try caller.insts.append(allocator, fallback);
+                                try new_insts.append(allocator, fallback_id);
+                                val_map[ciid] = fallback_id;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if (ci.op == .ret) {
-                        ret_val = if (ci.a != ir.NONE_VAL) val_map[ci.a] else ir.NONE_VAL;
-                        break;
-                    }
-                    var cloned = ci;
-                    const new_id: ir.ValueId = @intCast(caller.insts.items.len);
-                    cloned.id = new_id;
-                    if (cloned.a != ir.NONE_VAL) cloned.a = val_map[cloned.a];
-                    if (cloned.b != ir.NONE_VAL) cloned.b = val_map[cloned.b];
-                    if (cloned.c != ir.NONE_VAL) cloned.c = val_map[cloned.c];
-                    if (cloned.symbol) |csym| {
-                        cloned.symbol = try caller.internSymbol(csym);
-                    }
-                    if (cloned.args_len > 0) {
-                        const cargs = callee.argSlice(ci);
-                        var mapped_args = try allocator.alloc(ir.ValueId, cargs.len);
-                        defer allocator.free(mapped_args);
-                        for (cargs, 0..) |ca, k| {
-                            mapped_args[k] = if (ca < val_map.len and val_map[ca] != ir.NONE_VAL) val_map[ca] else ca;
+                        if (ci.op == .ret) {
+                            ret_val = if (ci.a != ir.NONE_VAL) val_map[ci.a] else ir.NONE_VAL;
+                            break;
                         }
-                        const span = try caller.emitCallArgs(mapped_args);
-                        cloned.args_start = span.start;
-                        cloned.args_len = span.len;
+                        var cloned = ci;
+                        const new_id: ir.ValueId = @intCast(caller.insts.items.len);
+                        cloned.id = new_id;
+                        if (cloned.a != ir.NONE_VAL) cloned.a = val_map[cloned.a];
+                        if (cloned.b != ir.NONE_VAL) cloned.b = val_map[cloned.b];
+                        if (cloned.c != ir.NONE_VAL) cloned.c = val_map[cloned.c];
+                        if (cloned.symbol) |csym| {
+                            cloned.symbol = try caller.internSymbol(csym);
+                        }
+                        if (cloned.args_len > 0) {
+                            const cargs = callee.argSlice(ci);
+                            var mapped_args = try allocator.alloc(ir.ValueId, cargs.len);
+                            defer allocator.free(mapped_args);
+                            for (cargs, 0..) |ca, k| {
+                                mapped_args[k] = if (ca < val_map.len and val_map[ca] != ir.NONE_VAL) val_map[ca] else ca;
+                            }
+                            const span = try caller.emitCallArgs(mapped_args);
+                            cloned.args_start = span.start;
+                            cloned.args_len = span.len;
+                        }
+                        try caller.insts.append(allocator, cloned);
+                        try new_insts.append(allocator, new_id);
+                        val_map[ciid] = new_id;
                     }
-                    try caller.insts.append(allocator, cloned);
-                    try new_insts.append(allocator, new_id);
-                    val_map[ciid] = new_id;
-                }
 
-                if (call_inst.ty != .void_t and ret_val != ir.NONE_VAL) {
-                    replaceAllUses(caller, iid, ret_val);
+                    if (call_inst.ty != .void_t and ret_val != ir.NONE_VAL) {
+                        replaceAllUses(caller, iid, ret_val);
+                    }
+                    caller.insts.items[iid].dead = true;
+                    did_inline_blk = true;
+                    inlined_in_fn += 1;
+                    stats.inlined_calls += 1;
+                } else {
+                    // Multi-block acyclic DAG inlining (splits caller block at `call_inst`!).
+                    const res_slot: ir.ValueId = if (call_inst.ty != .void_t) blk_rs: {
+                        const rsid: ir.ValueId = @intCast(caller.insts.items.len);
+                        try caller.insts.append(allocator, .{ .id = rsid, .op = .alloc_local, .ty = call_inst.ty, .imm_i64 = 1 });
+                        try new_insts.append(allocator, rsid);
+                        break :blk_rs rsid;
+                    } else ir.NONE_VAL;
+
+                    const block_map = try allocator.alloc(ir.BlockId, callee.blocks.items.len);
+                    defer allocator.free(block_map);
+                    @memset(block_map, 0);
+                    for (callee.blocks.items) |cb| {
+                        if (!cb.is_dead) {
+                            block_map[cb.id] = try caller.addBlock();
+                        }
+                    }
+                    const cont_bb = try caller.addBlock();
+
+                    // Jump from caller pre-block into cloned callee entry.
+                    const jmp_id: ir.ValueId = @intCast(caller.insts.items.len);
+                    try caller.insts.append(allocator, .{ .id = jmp_id, .op = .br, .ty = .void_t, .target_block = block_map[callee_entry] });
+                    try new_insts.append(allocator, jmp_id);
+
+                    // Clone every live callee block in forward topological order.
+                    for (callee.blocks.items) |cb| {
+                        if (cb.is_dead) continue;
+                        const dst_bb = block_map[cb.id];
+                        for (cb.insts.items) |ciid| {
+                            const ci = callee.insts.items[ciid];
+                            if (ci.dead) continue;
+                            if (ci.op == .param) {
+                                const pidx: usize = @intCast(ci.imm_i64);
+                                if (pidx < call_args.len) {
+                                    val_map[ciid] = call_args[pidx];
+                                } else {
+                                    const fb_id: ir.ValueId = @intCast(caller.insts.items.len);
+                                    const fb: ir.Inst = switch (ci.ty) {
+                                        .f64_t => .{ .id = fb_id, .op = .const_f64, .ty = .f64_t, .imm_f64 = 0.0 },
+                                        .i64_t, .i32_t => .{ .id = fb_id, .op = .const_i64, .ty = ci.ty, .imm_i64 = 0 },
+                                        .bool_t => .{ .id = fb_id, .op = .const_bool, .ty = .bool_t, .imm_i64 = 0 },
+                                        else => .{ .id = fb_id, .op = .const_undef, .ty = .nanbox_t },
+                                    };
+                                    try caller.insts.append(allocator, fb);
+                                    try caller.blocks.items[dst_bb].insts.append(allocator, fb_id);
+                                    val_map[ciid] = fb_id;
+                                }
+                                continue;
+                            }
+                            if (ci.op == .ret) {
+                                if (res_slot != ir.NONE_VAL and ci.a != ir.NONE_VAL) {
+                                    const st_id: ir.ValueId = @intCast(caller.insts.items.len);
+                                    try caller.insts.append(allocator, .{ .id = st_id, .op = .store_local, .ty = .void_t, .a = res_slot, .b = val_map[ci.a] });
+                                    try caller.blocks.items[dst_bb].insts.append(allocator, st_id);
+                                }
+                                const br_id: ir.ValueId = @intCast(caller.insts.items.len);
+                                try caller.insts.append(allocator, .{ .id = br_id, .op = .br, .ty = .void_t, .target_block = cont_bb });
+                                try caller.blocks.items[dst_bb].insts.append(allocator, br_id);
+                                break;
+                            }
+                            var cloned = ci;
+                            const new_id: ir.ValueId = @intCast(caller.insts.items.len);
+                            cloned.id = new_id;
+                            if (cloned.a != ir.NONE_VAL) cloned.a = val_map[cloned.a];
+                            if (cloned.b != ir.NONE_VAL) cloned.b = val_map[cloned.b];
+                            if (cloned.c != ir.NONE_VAL) cloned.c = val_map[cloned.c];
+                            if (cloned.op == .br) {
+                                cloned.target_block = block_map[ci.target_block];
+                            } else if (cloned.op == .br_if) {
+                                cloned.target_block = block_map[ci.target_block];
+                                cloned.else_block = block_map[ci.else_block];
+                            }
+                            if (cloned.symbol) |csym| {
+                                cloned.symbol = try caller.internSymbol(csym);
+                            }
+                            if (cloned.args_len > 0) {
+                                const cargs = callee.argSlice(ci);
+                                var mapped_args = try allocator.alloc(ir.ValueId, cargs.len);
+                                defer allocator.free(mapped_args);
+                                for (cargs, 0..) |ca, k| {
+                                    mapped_args[k] = if (ca < val_map.len and val_map[ca] != ir.NONE_VAL) val_map[ca] else ca;
+                                }
+                                const span = try caller.emitCallArgs(mapped_args);
+                                cloned.args_start = span.start;
+                                cloned.args_len = span.len;
+                            }
+                            try caller.insts.append(allocator, cloned);
+                            try caller.blocks.items[dst_bb].insts.append(allocator, new_id);
+                            val_map[ciid] = new_id;
+                        }
+                    }
+
+                    // Populate `cont_bb`: load return value + move all remaining instructions from `bi`!
+                    if (res_slot != ir.NONE_VAL) {
+                        const ld_id: ir.ValueId = @intCast(caller.insts.items.len);
+                        try caller.insts.append(allocator, .{ .id = ld_id, .op = .load_local, .ty = call_inst.ty, .a = res_slot });
+                        try caller.blocks.items[cont_bb].insts.append(allocator, ld_id);
+                        replaceAllUses(caller, iid, ld_id);
+                    }
+                    var rem_i = ii + 1;
+                    while (rem_i < orig_len) : (rem_i += 1) {
+                        try caller.blocks.items[cont_bb].insts.append(allocator, caller.blocks.items[bi].insts.items[rem_i]);
+                    }
+                    caller.insts.items[iid].dead = true;
+                    did_inline_blk = true;
+                    inlined_in_fn += 1;
+                    stats.inlined_calls += 1;
+                    break;
                 }
-                caller.insts.items[iid].dead = true;
-                did_inline_blk = true;
-                inlined_in_fn += 1;
-                stats.inlined_calls += 1;
             }
 
             if (did_inline_blk) {
-                blk.insts.deinit(allocator);
-                blk.insts = new_insts;
+                caller.blocks.items[bi].insts.deinit(allocator);
+                caller.blocks.items[bi].insts = new_insts;
             } else {
                 new_insts.deinit(allocator);
             }
@@ -1593,6 +1716,7 @@ fn isCsePure(op: ir.Opcode) bool {
         .str_trim, .str_to_upper, .str_to_lower, .str_repeat, .str_to_f64,
         .i64_to_str, .f64_to_str, .bool_to_str,
         .i64_to_f64, .f64_to_i64, .select,
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge,
         => true,
         else => false,
     };
