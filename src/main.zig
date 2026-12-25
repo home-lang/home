@@ -6459,6 +6459,25 @@ pub fn main(init: std.process.Init) !void {
         try tsc_cli.run(allocator, init.environ_map, args[1..]);
         return;
     }
+    if (comptime build_options.has_tool_runner) {
+        if (std.mem.eql(u8, program_name, "bunx") or std.mem.eql(u8, program_name, "bunx.exe") or
+            std.mem.eql(u8, program_name, "homex") or std.mem.eql(u8, program_name, "homex.exe"))
+        {
+            try tool_runner.runUnifiedCli(init);
+            return;
+        }
+        if (std.mem.eql(u8, program_name, "node") or std.mem.eql(u8, program_name, "node.exe")) {
+            if (args.len >= 2 and (std.mem.eql(u8, args[1], "-v") or std.mem.eql(u8, args[1], "--version"))) {
+                const stdout_file = std.Io.File.stdout();
+                stdout_file.writeStreamingAll(g_io, "v22.0.0\n") catch {};
+                return;
+            }
+            if (args.len >= 2) {
+                try tool_runner.runUnifiedCli(init);
+                return;
+            }
+        }
+    }
     if (build_options.enable_jsc and envFlagSet("HOME_NATIVE_VM") and
         (home_rt.cli.Command.isBunX(program_name) or std.mem.eql(u8, program_name, "homex") or std.mem.eql(u8, program_name, "homex.exe")))
     {
@@ -6578,6 +6597,14 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--env-file") or
             std.mem.startsWith(u8, command, "--env-file=") or
             std.mem.eql(u8, command, "--no-env-file") or
+            std.mem.eql(u8, command, "--bun") or
+            std.mem.eql(u8, command, "-b") or
+            std.mem.eql(u8, command, "--silent") or
+            std.mem.eql(u8, command, "--if-present") or
+            std.mem.eql(u8, command, "--cwd") or
+            std.mem.startsWith(u8, command, "--cwd=") or
+            std.mem.eql(u8, command, "x") or
+            std.mem.eql(u8, command, "exec") or
             std.mem.eql(u8, command, "--smol") or
             std.mem.eql(u8, command, "--no-warnings") or
             std.mem.eql(u8, command, "--expose-gc") or
@@ -6917,6 +6944,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "dev")) {
+        if (comptime build_options.has_tool_runner) {
+            const target_is_home = args.len >= 3 and isHomeSourceFile(args[2]);
+            if (!target_is_home and cwdHasPackageScript(allocator, "dev")) {
+                try tool_runner.runUnifiedCli(init);
+                return;
+            }
+        }
         if (try tryNativePackageRun(args, command, .AutoCommand)) return;
         const target = if (args.len >= 3) args[2] else null;
         try devCommand(allocator, target);
@@ -7116,7 +7150,18 @@ pub fn main(init: std.process.Init) !void {
     // Strict native add/install use the owned package manager. The pragmatic
     // command surface still routes to Pantry (Home's package manager).
     if (try tryNativeDependencyCommand(args)) return;
-    if (std.mem.eql(u8, command, "add") or std.mem.eql(u8, command, "i")) {
+    if (std.mem.eql(u8, command, "i")) {
+        var has_pkg_arg = false;
+        for (args[2..]) |a| {
+            if (a.len > 0 and a[0] != '-') {
+                has_pkg_arg = true;
+                break;
+            }
+        }
+        try execPantryCommand(allocator, if (has_pkg_arg) "add" else "install", args[2..]);
+        return;
+    }
+    if (std.mem.eql(u8, command, "add")) {
         try execPantryCommand(allocator, "add", args[2..]);
         return;
     }
@@ -7406,9 +7451,49 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (comptime build_options.has_tool_runner) {
+        if (command.len > 0 and command[0] != '-') {
+            try tool_runner.runUnifiedCli(init);
+            return;
+        }
+    }
+
     std.debug.print("{s}Error:{s} Unknown command '{s}'\n\n", .{ Color.Red.code(), Color.Reset.code(), command });
     printUsage();
     std.process.exit(1);
+}
+
+fn cwdHasPackageScript(allocator: std.mem.Allocator, script_name: []const u8) bool {
+    const initial_cwd = std.process.currentPathAlloc(g_io, allocator) catch return false;
+    defer allocator.free(initial_cwd);
+    var dir_owned: []u8 = allocator.dupe(u8, initial_cwd) catch return false;
+    defer allocator.free(dir_owned);
+    while (true) {
+        const pkg_path = std.fs.path.join(allocator, &.{ dir_owned, "package.json" }) catch return false;
+        defer allocator.free(pkg_path);
+        if (std.Io.Dir.cwd().readFileAlloc(g_io, pkg_path, allocator, std.Io.Limit.limited(4 * 1024 * 1024))) |raw| {
+            defer allocator.free(raw);
+            var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch null;
+            if (parsed) |*p| {
+                defer p.deinit();
+                if (p.value == .object) {
+                    if (p.value.object.get("scripts")) |scripts| {
+                        if (scripts == .object) {
+                            if (scripts.object.get(script_name)) |entry| {
+                                if (entry == .string) return true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+        const parent = std.fs.path.dirname(dir_owned) orelse break;
+        if (std.mem.eql(u8, parent, dir_owned)) break;
+        const next_dir = allocator.dupe(u8, parent) catch break;
+        allocator.free(dir_owned);
+        dir_owned = next_dir;
+    }
+    return false;
 }
 
 /// True if `s` names a runtime entry point by extension (used to recognize an

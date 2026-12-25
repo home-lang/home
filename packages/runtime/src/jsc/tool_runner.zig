@@ -5,6 +5,7 @@ const build_options = @import("build_options");
 const _tool_runtime_mod = @import("tool_runtime");
 const tool_runtime = if (@hasDecl(_tool_runtime_mod, "tool_runtime")) _tool_runtime_mod.tool_runtime else _tool_runtime_mod;
 const tool_dotenv = @import("tool_dotenv.zig");
+const tool_scripts = @import("tool_scripts.zig");
 
 const RunCheckCliOverrides = struct {
     check: ?bool = null,
@@ -1045,15 +1046,31 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
     const allocator = std.heap.smp_allocator;
     if (try tryRunEmbeddedStandalone(allocator, init)) return;
     var iterator = std.process.Args.Iterator.init(init.minimal.args);
-    _ = iterator.next();
+    const argv0 = iterator.next() orelse "home";
+    const prog_base = std.fs.path.basename(argv0);
+    const invoked_as_bunx = std.mem.eql(u8, prog_base, "bunx") or std.mem.eql(u8, prog_base, "bunx.exe") or
+        std.mem.eql(u8, prog_base, "homex") or std.mem.eql(u8, prog_base, "homex.exe");
     var conditions: std.ArrayListUnmanaged([]const u8) = .empty;
     defer conditions.deinit(allocator);
     var env_files: std.ArrayListUnmanaged([]const u8) = .empty;
     defer env_files.deinit(allocator);
     var top_no_env_file = false;
+    var top_use_bun = false;
+    var top_silent = false;
+    var top_if_present = false;
+    var top_cwd_override: ?[]const u8 = null;
     var check_cli: RunCheckCliOverrides = .{};
     var top_no_config = false;
     var top_config_path: ?[]const u8 = null;
+    if (invoked_as_bunx) {
+        var bx_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer bx_argv.deinit(allocator);
+        try bx_argv.appendSlice(allocator, &.{ "home", "x", "bunx" });
+        while (iterator.next()) |a| try bx_argv.append(allocator, a);
+        const code = try runSource(allocator, tool_scripts.package_script_driver_js, "home:bunx", bx_argv.items, false, false, conditions.items, true);
+        if (code != 0) std.process.exit(code);
+        return;
+    }
     var command = iterator.next() orelse usage();
     while (true) {
         if (std.mem.eql(u8, command, "--conditions")) {
@@ -1066,6 +1083,16 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try env_files.append(allocator, command["--env-file=".len..]);
         } else if (std.mem.eql(u8, command, "--no-env-file")) {
             top_no_env_file = true;
+        } else if (std.mem.eql(u8, command, "--bun") or std.mem.eql(u8, command, "-b")) {
+            top_use_bun = true;
+        } else if (std.mem.eql(u8, command, "--silent")) {
+            top_silent = true;
+        } else if (std.mem.eql(u8, command, "--if-present")) {
+            top_if_present = true;
+        } else if (std.mem.eql(u8, command, "--cwd")) {
+            top_cwd_override = iterator.next() orelse usage();
+        } else if (std.mem.startsWith(u8, command, "--cwd=")) {
+            top_cwd_override = command["--cwd=".len..];
         } else if (std.mem.eql(u8, command, "--no-config")) {
             top_no_config = true;
         } else if (std.mem.eql(u8, command, "-c") or std.mem.eql(u8, command, "--config")) {
@@ -1145,6 +1172,22 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         const argv = [_][]const u8{ "home", "eval" };
         // Direct `-e`/`-p` invocations come from Node/Bun test child spawns; keep `home-tool eval` strictly profile-pure.
         const code = try runSource(allocator, eval_source, "home:tool-eval", &argv, should_print, false, conditions.items, !is_explicit_eval);
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "x") or std.mem.eql(u8, command, "exec")) {
+        var bx_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer bx_argv.deinit(allocator);
+        try bx_argv.appendSlice(allocator, &.{ "home", "x", "bunx" });
+        if (top_use_bun) try bx_argv.append(allocator, "--bun");
+        if (top_silent) try bx_argv.append(allocator, "--silent");
+        if (top_cwd_override) |d| {
+            try bx_argv.append(allocator, "--cwd");
+            try bx_argv.append(allocator, d);
+        }
+        while (iterator.next()) |a| try bx_argv.append(allocator, a);
+        const code = try runSource(allocator, tool_scripts.package_script_driver_js, "home:bunx", bx_argv.items, false, false, conditions.items, true);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -1550,6 +1593,10 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         }
 
         var run_no_env_file = top_no_env_file;
+        var run_use_bun = top_use_bun;
+        var run_silent = top_silent;
+        var run_if_present = top_if_present;
+        var run_cwd_override = top_cwd_override;
         var arg_idx: usize = 0;
         var path = if (arg_idx < raw_run_args.items.len) blk: {
             const p = raw_run_args.items[arg_idx];
@@ -1590,6 +1637,33 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 if (arg_idx >= raw_run_args.items.len) usage();
                 path = raw_run_args.items[arg_idx];
                 arg_idx += 1;
+            } else if (std.mem.eql(u8, path, "--bun") or std.mem.eql(u8, path, "-b")) {
+                run_use_bun = true;
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.eql(u8, path, "--silent") or std.mem.eql(u8, path, "-s")) {
+                run_silent = true;
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.eql(u8, path, "--if-present")) {
+                run_if_present = true;
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.eql(u8, path, "--cwd")) {
+                if (arg_idx >= raw_run_args.items.len) usage();
+                run_cwd_override = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
+            } else if (std.mem.startsWith(u8, path, "--cwd=")) {
+                run_cwd_override = path["--cwd=".len..];
+                if (arg_idx >= raw_run_args.items.len) usage();
+                path = raw_run_args.items[arg_idx];
+                arg_idx += 1;
             } else if (std.mem.eql(u8, path, "--")) {
                 if (arg_idx >= raw_run_args.items.len) usage();
                 path = raw_run_args.items[arg_idx];
@@ -1597,8 +1671,41 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 break;
             } else break;
         }
-        const cwd = try std.process.currentPathAlloc(g_io, allocator);
+        const base_cwd = try std.process.currentPathAlloc(g_io, allocator);
+        defer allocator.free(base_cwd);
+        const cwd = if (run_cwd_override) |d| try std.fs.path.resolve(allocator, &.{ base_cwd, d }) else try allocator.dupe(u8, base_cwd);
         defer allocator.free(cwd);
+
+        // Package scripts and `node_modules/.bin` executables take precedence
+        // over bare names (matching Bun's `run_command.zig`), while explicit
+        // path-like or JS/TS file targets run directly as modules (#1140).
+        const is_explicit_file = tool_scripts.isExplicitPathLike(path) or
+            (tool_scripts.hasJsTsExtension(path) and tool_scripts.regularFileExists(allocator, cwd, path));
+        if (!is_reduced_profile and !is_explicit_file and
+            (tool_scripts.hasPackageScriptOrBin(allocator, cwd, path) or !tool_scripts.regularFileExists(allocator, cwd, path)))
+        {
+            if (env_files.items.len > 0) {
+                try tool_dotenv.loadAndApply(allocator, cwd, .{
+                    .env_files = env_files.items,
+                    .skip_default_files = true,
+                    .no_config = top_no_config,
+                    .config_path = top_config_path,
+                });
+            }
+            var ps_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer ps_argv.deinit(allocator);
+            try ps_argv.appendSlice(allocator, &.{ "home", "run", "run" });
+            if (run_use_bun) try ps_argv.append(allocator, "--bun");
+            if (run_silent) try ps_argv.append(allocator, "--silent");
+            if (run_if_present) try ps_argv.append(allocator, "--if-present");
+            try ps_argv.appendSlice(allocator, &.{ "--cwd", cwd, "--", path });
+            while (arg_idx < raw_run_args.items.len) : (arg_idx += 1) {
+                try ps_argv.append(allocator, raw_run_args.items[arg_idx]);
+            }
+            const code = try runSource(allocator, tool_scripts.package_script_driver_js, "home:package-script", ps_argv.items, false, false, conditions.items, true);
+            if (code != 0) std.process.exit(code);
+            return;
+        }
         // Node/Bun expose a lexical absolute entry path, even when invoked
         // relatively. Entry guards compare argv[1] with the module filename.
         const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, path });
@@ -1975,11 +2082,39 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         return;
     }
 
-    // Direct script invocation: `home-tool <script.js|ts|mjs|cjs> [args...]`
-    // Used when Node/Bun test suites spawn `process.execPath` directly.
+    // Direct script / package-script invocation: `home <script.js|ts|name> [args...]`
+    // Used when Node/Bun test suites spawn `process.execPath` directly or when
+    // invoking a `package.json` script / `node_modules/.bin` binary (#1140).
     if (!std.mem.startsWith(u8, command, "-")) {
-        const cwd = try std.process.currentPathAlloc(g_io, allocator);
+        const base_cwd = try std.process.currentPathAlloc(g_io, allocator);
+        defer allocator.free(base_cwd);
+        const cwd = if (top_cwd_override) |d| try std.fs.path.resolve(allocator, &.{ base_cwd, d }) else try allocator.dupe(u8, base_cwd);
         defer allocator.free(cwd);
+        const is_explicit_file = tool_scripts.isExplicitPathLike(command) or
+            (tool_scripts.hasJsTsExtension(command) and tool_scripts.regularFileExists(allocator, cwd, command));
+        if (!is_explicit_file and
+            (tool_scripts.hasPackageScriptOrBin(allocator, cwd, command) or !tool_scripts.regularFileExists(allocator, cwd, command)))
+        {
+            if (env_files.items.len > 0) {
+                try tool_dotenv.loadAndApply(allocator, cwd, .{
+                    .env_files = env_files.items,
+                    .skip_default_files = true,
+                    .no_config = top_no_config,
+                    .config_path = top_config_path,
+                });
+            }
+            var ps_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer ps_argv.deinit(allocator);
+            try ps_argv.appendSlice(allocator, &.{ "home", "run", "run" });
+            if (top_use_bun) try ps_argv.append(allocator, "--bun");
+            if (top_silent) try ps_argv.append(allocator, "--silent");
+            if (top_if_present) try ps_argv.append(allocator, "--if-present");
+            try ps_argv.appendSlice(allocator, &.{ "--cwd", cwd, "--", command });
+            while (iterator.next()) |arg| try ps_argv.append(allocator, arg);
+            const code = try runSource(allocator, tool_scripts.package_script_driver_js, "home:package-script", ps_argv.items, false, false, conditions.items, true);
+            if (code != 0) std.process.exit(code);
+            return;
+        }
         const entry_path = try std.fs.path.resolve(allocator, &.{ cwd, command });
         defer allocator.free(entry_path);
         try tool_dotenv.loadAndApply(allocator, cwd, .{
