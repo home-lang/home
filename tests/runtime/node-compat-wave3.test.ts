@@ -13,6 +13,7 @@ import * as path from 'node:path';
 import * as qs from 'node:querystring';
 import * as sqlite from 'node:sqlite';
 import * as tls from 'node:tls';
+import * as url from 'node:url';
 import * as util from 'node:util';
 import * as v8 from 'node:v8';
 import * as zlib from 'node:zlib';
@@ -361,5 +362,23 @@ describe('Node.js compatibility wave 3', () => {
     expect(tls.CLIENT_RENEG_WINDOW).toBe(600);
     expect(tls.DEFAULT_ECDH_CURVE).toBe('auto');
     expect(typeof tls.DEFAULT_CIPHERS).toBe('string');
+  });
+
+  test('WHATWG URLPattern matches path params, wildcards, regex groups, and baseURL', () => {
+    expect(url.URLPattern).toBe(globalThis.URLPattern);
+    const pat = new url.URLPattern({ pathname: '/users/:id/posts/:slug?' });
+    expect(pat.test('https://example.com/users/42/posts/hello')).toBe(true);
+    expect(pat.test('https://example.com/users/42/posts')).toBe(true);
+    expect(pat.test('https://example.com/other/42')).toBe(false);
+    const m = pat.exec('https://example.com/users/42/posts/hello');
+    expect(m?.pathname.groups).toEqual({ id: '42', slug: 'hello' });
+
+    const apiPat = new globalThis.URLPattern('https://*.example.com/api/:ver(\\d+)/*');
+    expect(apiPat.hasRegExpGroups).toBe(true);
+    const apiMatch = apiPat.exec('https://v1.example.com/api/2/items/list');
+    expect(apiMatch?.hostname.groups['0']).toBe('v1');
+    expect(apiMatch?.pathname.groups.ver).toBe('2');
+    expect(apiMatch?.pathname.groups['0']).toBe('items/list');
+    expect(apiPat.test('https://v1.example.com/api/abc/items')).toBe(false);
   });
 });
