@@ -689,6 +689,94 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\  Number.EPSILON > 0 ? 1 : 0);
         \\const optN = 255;
         \\console.log("w5_opt", Math.pow(7, 2), Math.pow(NaN, 0), Math.imul(6, 7), optN & -8, 12 | 3, 15 ^ 7, (1024 >> 2) >> 3);
+        \\
+        \\// Wave 6 parity: static class fields/methods, inherited getters/setters, instanceof,
+        \\// rest params (...rest), labeled break/continue, optional chaining, nested arrays,
+        \\// flat/flatMap, str.match(rx), TypedArrays, multi-block inlining, and ARM64 TBZ/TBNZ!
+        \\class Rect {
+        \\  static created = 0;
+        \\  w: number;
+        \\  h: number;
+        \\  constructor(w: number, h: number) {
+        \\    this.w = w;
+        \\    this.h = h;
+        \\  }
+        \\  static make(w: number, h: number): Rect {
+        \\    Rect.created++;
+        \\    return new Rect(w, h);
+        \\  }
+        \\  get area(): number {
+        \\    return this.w * this.h;
+        \\  }
+        \\  set width(v: number) {
+        \\    this.w = v;
+        \\  }
+        \\}
+        \\class Square extends Rect {
+        \\  constructor(s: number) {
+        \\    super(s, s);
+        \\  }
+        \\}
+        \\const r1 = Rect.make(3, 4);
+        \\const sq = new Square(5);
+        \\const a1 = sq.area;
+        \\sq.width = 7;
+        \\console.log("w6_cls", Rect.created, r1.area, a1, sq.area,
+        \\  sq instanceof Square ? 1 : 0,
+        \\  sq instanceof Rect ? 1 : 0,
+        \\  r1 instanceof Square ? 1 : 0,
+        \\  [1] instanceof Array ? 1 : 0,
+        \\  gMap instanceof Map ? 1 : 0,
+        \\  uniqSet instanceof Set ? 1 : 0,
+        \\  emailRx instanceof RegExp ? 1 : 0);
+        \\
+        \\function sumRest(base: number, ...nums: number[]): number {
+        \\  let total = base;
+        \\  for (const n of nums) total += n;
+        \\  return total;
+        \\}
+        \\let lblAcc = 0;
+        \\outer: for (let i = 0; i < 4; i++) {
+        \\  for (let j = 0; j < 4; j++) {
+        \\    if (j === 2) continue outer;
+        \\    if (i === 2 && j === 1) break outer;
+        \\    lblAcc = lblAcc * 10 + (i + j);
+        \\  }
+        \\}
+        \\let blkVal = 1;
+        \\doneBlk: {
+        \\  blkVal = 42;
+        \\  break doneBlk;
+        \\  blkVal = 999;
+        \\}
+        \\const nullAny: any = null;
+        \\const optArr = [10, 20, 30];
+        \\console.log("w6_ctrl", sumRest(10, 1, 2, 3, 4), sumRest(50), lblAcc, blkVal, r1?.w, nullAny?.x ?? 99, optArr?.[1], nullAny?.[0] ?? 77);
+        \\
+        \\const mat = [[1, 2], [3, 4, 5]];
+        \\let rowSum = 0;
+        \\for (const row of mat) {
+        \\  for (const cell of row) rowSum += cell;
+        \\}
+        \\const fm = [1, 2, 3].flatMap((x: number) => [x, x * 10]);
+        \\const mAll = "x10y205z3".match(/\d+/g);
+        \\const mOne = "x10y205".match(/\d+/);
+        \\const i32a = new Int32Array(4);
+        \\i32a[2] = 77;
+        \\const f64a = new Float64Array([1.5, 2.5]);
+        \\console.log("w6_arr", mat[1][2], rowSum, mat.flat().join(","), fm.join(","), mAll ? mAll.join(",") : "", mOne ? mOne.join(",") : "", i32a.join(","), f64a.join(","));
+        \\
+        \\function clampVal(x: number, lo: number, hi: number): number {
+        \\  if (x < lo) return lo;
+        \\  if (x > hi) return hi;
+        \\  return x;
+        \\}
+        \\let bitScore = 0;
+        \\for (let k = 0; k < 20; k++) {
+        \\  if ((k & 1) === 0) bitScore += 1;
+        \\  if ((k & 8) !== 0) bitScore += 10;
+        \\}
+        \\console.log("w6_opt", clampVal(-5, 0, 10), clampVal(5, 0, 10), clampVal(25, 0, 10), bitScore);
     ;
 
     const helper_path = dir ++ "/helper.ts";

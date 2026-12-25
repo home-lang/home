@@ -592,3 +592,87 @@ console.log("w5_std", String.fromCharCode(72, 105, 33), "ab".concat("cd"), "foo_
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Wave 6 features (static members, getters/setters, instanceof, rest params, labels, optional chaining, nested arrays, flat/flatMap, str.match, TypedArrays, TBZ/TBNZ, multi-block inline)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-wave6-'))
+  try {
+    const src = `class Rect {
+  static created = 0;
+  w: number;
+  h: number;
+  constructor(w: number, h: number) {
+    this.w = w;
+    this.h = h;
+  }
+  static make(w: number, h: number): Rect {
+    Rect.created++;
+    return new Rect(w, h);
+  }
+  get area(): number {
+    return this.w * this.h;
+  }
+  set width(v: number) {
+    this.w = v;
+  }
+}
+class Square extends Rect {
+  constructor(s: number) {
+    super(s, s);
+  }
+}
+function sumRest(base: number, ...nums: number[]): number {
+  let total = base;
+  for (const n of nums) total += n;
+  return total;
+}
+function clampVal(x: number, lo: number, hi: number): number {
+  if (x < lo) return lo;
+  if (x > hi) return hi;
+  return x;
+}
+
+const r1 = Rect.make(3, 4);
+const sq = new Square(5);
+const a1 = sq.area;
+sq.width = 7;
+
+let lblAcc = 0;
+outer: for (let i = 0; i < 4; i++) {
+  for (let j = 0; j < 4; j++) {
+    if (j === 2) continue outer;
+    if (i === 2 && j === 1) break outer;
+    lblAcc = lblAcc * 10 + (i + j);
+  }
+}
+const nullAny: any = null;
+const mat = [[1, 2], [3, 4, 5]];
+const fm = [1, 2, 3].flatMap((x: number) => [x, x * 10]);
+const mAll = "x10y205z3".match(/\\d+/g);
+const i32a = new Int32Array(4);
+i32a[2] = 77;
+const f64a = new Float64Array([1.5, 2.5]);
+let bitScore = 0;
+for (let k = 0; k < 20; k++) {
+  if ((k & 1) === 0) bitScore += 1;
+  if ((k & 8) !== 0) bitScore += 10;
+}
+
+console.log("w6_cls", Rect.created, r1.area, a1, sq.area, sq instanceof Rect ? 1 : 0, r1 instanceof Square ? 1 : 0, [1] instanceof Array ? 1 : 0);
+console.log("w6_ctrl", sumRest(10, 1, 2, 3, 4), sumRest(50), lblAcc, r1?.w, nullAny?.x ?? 99);
+console.log("w6_arr", mat[1][2], mat.flat().join(","), fm.join(","), mAll ? mAll.join(",") : "", i32a.join(","), f64a.join(","));
+console.log("w6_opt", clampVal(-5, 0, 10), clampVal(5, 0, 10), clampVal(25, 0, 10), bitScore);
+`
+    const tsFile = join(dir, 'wave6.ts')
+    const outBin = join(dir, 'wave6_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'Wave 6 AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
