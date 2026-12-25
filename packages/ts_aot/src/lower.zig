@@ -25,6 +25,7 @@ const cp_mod = @import("const_pool.zig");
 const LoopTarget = struct {
     break_bb: ir.BlockId,
     continue_bb: ?ir.BlockId,
+    label: ?[]const u8 = null,
 };
 
 const CaptureSpec = struct {
@@ -540,9 +541,12 @@ pub const LowerContext = struct {
         for (hir_mod.fnParams(&mod.hir, fn_id)) |pid| {
             const pp = hir_mod.parameterOf(&mod.hir, pid);
             const pname = identText(&mod.hir, &mod.sint, pp.name) orelse "_arg";
-            var pty = typeFromHir(&mod.hir, &mod.sint, pp.type_annotation, self.sema);
+            var pty = if (pp.flags.is_rest)
+                ir.ValType.js_array_t
+            else
+                typeFromHir(&mod.hir, &mod.sint, pp.type_annotation, self.sema);
             // Monomorphic untyped-JS parameter specialization: unannotated numeric params default to i64/f64!
-            if (pp.type_annotation == hir_mod.none_node_id and pty == .nanbox_t) {
+            if (!pp.flags.is_rest and pp.type_annotation == hir_mod.none_node_id and pty == .nanbox_t) {
                 pty = if (body_uses_floats) .f64_t else .i64_t;
             }
             try f.param_types.append(self.allocator, pty);
@@ -558,6 +562,8 @@ pub const LowerContext = struct {
                 const at = hir_mod.arrayTypeOf(&mod.hir, pp.type_annotation);
                 const ety = typeFromHir(&mod.hir, &mod.sint, at.element, self.sema);
                 try builder.array_elem_types.put(pv, if (ety == .f64_t) .f64_t else if (ety == .js_string_t) .js_string_t else .i64_t);
+            } else if (pp.flags.is_rest) {
+                try builder.array_elem_types.put(pv, .i64_t);
             }
             p_idx += 1;
         }
@@ -621,6 +627,7 @@ const FnBuilder = struct {
     regex_ids: std.AutoHashMap(ir.ValueId, cp_mod.RegexId),
     local_fn_aliases: std.StringHashMap([]const u8),
     loop_stack: std.ArrayListUnmanaged(LoopTarget) = .empty,
+    pending_label: ?[]const u8 = null,
     class_name: ?[]const u8,
     is_module_init: bool = false,
     scope_depth: u32 = 0,
@@ -1003,6 +1010,8 @@ const FnBuilder = struct {
             },
             .while_stmt => {
                 // Bottom-tested inverted loop: 1 branch per iteration!
+                const my_label = self.pending_label;
+                self.pending_label = null;
                 const wp = hir_mod.whileOf(self.hir, id);
                 const body_bb = try self.f.addBlock();
                 const latch_bb = try self.f.addBlock();
@@ -1018,7 +1027,7 @@ const FnBuilder = struct {
                     .else_block = exit_bb,
                 });
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = latch_bb });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = latch_bb, .label = my_label });
                 self.cur_block = body_bb;
                 try self.lowerStmt(wp.body);
                 if (!self.blockHasTerminator(self.cur_block)) {
@@ -1050,13 +1059,15 @@ const FnBuilder = struct {
                 self.cur_block = exit_bb;
             },
             .do_while_stmt => {
+                const my_label = self.pending_label;
+                self.pending_label = null;
                 const dp = hir_mod.doWhileOf(self.hir, id);
                 const body_bb = try self.f.addBlock();
                 const latch_bb = try self.f.addBlock();
                 const exit_bb = try self.f.addBlock();
                 _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body_bb });
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = latch_bb });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = latch_bb, .label = my_label });
                 self.cur_block = body_bb;
                 try self.lowerStmt(dp.body);
                 if (!self.blockHasTerminator(self.cur_block)) {
@@ -1087,6 +1098,8 @@ const FnBuilder = struct {
             },
             .for_stmt => {
                 // Bottom-tested inverted `for` loop with lexical init scope!
+                const my_label = self.pending_label;
+                self.pending_label = null;
                 var for_snap = try self.saveScope();
                 defer self.restoreScope(&for_snap);
                 const fp = hir_mod.forStmtOf(self.hir, id);
@@ -1110,7 +1123,7 @@ const FnBuilder = struct {
                     _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = body_bb });
                 }
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label });
                 self.cur_block = body_bb;
                 try self.lowerStmt(fp.body);
                 if (!self.blockHasTerminator(self.cur_block)) {
@@ -1152,6 +1165,8 @@ const FnBuilder = struct {
             },
             .for_in_stmt => {
                 // Lower `for (const/let k in obj)` over compile-time known AotObject shapes (and arrays).
+                const my_label = self.pending_label;
+                self.pending_label = null;
                 var for_snap = try self.saveScope();
                 defer self.restoreScope(&for_snap);
                 const fop = hir_mod.forInOf(self.hir, id);
@@ -1176,7 +1191,7 @@ const FnBuilder = struct {
                     else => null,
                 };
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label });
                 self.cur_block = body_bb;
                 const cur_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
                 const key_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .get_packed_elem, .ty = .js_string_t, .a = keys_arr, .b = cur_i });
@@ -1214,6 +1229,8 @@ const FnBuilder = struct {
             .for_of_stmt => {
                 // Lower `for (const/let x of arrOrStr)` over packed arrays AND strings to a bottom-tested indexed loop
                 // (packed array sum loops remain automatically eligible for 8-wide NEON/SSE2 SIMD vectorization!).
+                const my_label = self.pending_label;
+                self.pending_label = null;
                 var for_snap = try self.saveScope();
                 defer self.restoreScope(&for_snap);
                 const fop = hir_mod.forInOf(self.hir, id);
@@ -1258,7 +1275,7 @@ const FnBuilder = struct {
                     else => null,
                 };
 
-                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb });
+                try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = cont_bb, .label = my_label });
                 self.cur_block = body_bb;
                 const cur_i = try self.f.emit(self.cur_block, .{ .id = 0, .op = .load_local, .ty = .i64_t, .a = idx_slot });
                 const elem_v: ir.ValueId = if (is_str_iter) blk: {
@@ -1374,19 +1391,64 @@ const FnBuilder = struct {
                 _ = self.loop_stack.pop();
                 self.cur_block = exit_bb;
             },
-            .break_stmt => {
-                if (self.loop_stack.items.len > 0) {
-                    const target = self.loop_stack.items[self.loop_stack.items.len - 1].break_bb;
-                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = target });
+            .labeled_stmt => {
+                const lp = hir_mod.labeledStmtOf(self.hir, id);
+                const lname = identText(self.hir, self.sint, lp.label);
+                if (lp.body == hir_mod.none_node_id) return;
+                const bk = self.hir.kindOf(lp.body);
+                if (bk == .while_stmt or bk == .do_while_stmt or bk == .for_stmt or bk == .for_in_stmt or bk == .for_of_stmt or bk == .switch_stmt) {
+                    const prev = self.pending_label;
+                    self.pending_label = lname;
+                    try self.lowerStmt(lp.body);
+                    self.pending_label = prev;
+                } else {
+                    const exit_bb = try self.f.addBlock();
+                    try self.loop_stack.append(self.allocator, .{ .break_bb = exit_bb, .continue_bb = null, .label = lname });
+                    try self.lowerStmt(lp.body);
+                    _ = self.loop_stack.pop();
+                    if (!self.blockHasTerminator(self.cur_block)) {
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = exit_bb });
+                    }
+                    self.cur_block = exit_bb;
                 }
             },
-            .continue_stmt => {
+            .break_stmt => {
+                const lbl = identText(self.hir, self.sint, hir_mod.labelOf(self.hir, id).label);
                 var idx = self.loop_stack.items.len;
                 while (idx > 0) {
                     idx -= 1;
-                    if (self.loop_stack.items[idx].continue_bb) |target| {
-                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = target });
+                    const entry = self.loop_stack.items[idx];
+                    if (lbl) |want| {
+                        if (entry.label) |have| {
+                            if (std.mem.eql(u8, want, have)) {
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = entry.break_bb });
+                                break;
+                            }
+                        }
+                    } else {
+                        _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = entry.break_bb });
                         break;
+                    }
+                }
+            },
+            .continue_stmt => {
+                const lbl = identText(self.hir, self.sint, hir_mod.labelOf(self.hir, id).label);
+                var idx = self.loop_stack.items.len;
+                while (idx > 0) {
+                    idx -= 1;
+                    const entry = self.loop_stack.items[idx];
+                    if (entry.continue_bb) |target| {
+                        if (lbl) |want| {
+                            if (entry.label) |have| {
+                                if (std.mem.eql(u8, want, have)) {
+                                    _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = target });
+                                    break;
+                                }
+                            }
+                        } else {
+                            _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .br, .ty = .void_t, .target_block = target });
+                            break;
+                        }
                     }
                 }
             },
@@ -1684,8 +1746,12 @@ const FnBuilder = struct {
             .element_access => {
                 const ep = hir_mod.elementOf(self.hir, id);
                 const arr = try self.lowerExpr(ep.object);
+                const arr_ty = self.f.insts.items[arr].ty;
+                if (ep.optional and (arr_ty == .nanbox_t or self.f.insts.items[arr].op == .const_null or self.f.insts.items[arr].op == .const_undef)) {
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                }
                 const idx = try self.lowerExpr(ep.index);
-                if (self.f.insts.items[arr].ty == .js_string_t) {
+                if (arr_ty == .js_string_t) {
                     const c1 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 1 });
                     const end_idx = try self.f.emit(self.cur_block, .{ .id = 0, .op = .add_i64, .ty = .i64_t, .a = idx, .b = c1 });
                     return self.f.emit(self.cur_block, .{
@@ -2490,6 +2556,10 @@ const FnBuilder = struct {
 
                 const obj = try self.lowerExpr(mp.object);
                 const obj_ty = self.f.insts.items[obj].ty;
+                // Optional chaining `obj?.prop`: short-circuit null/undefined receivers cleanly!
+                if (mp.optional and (obj_ty == .nanbox_t or self.f.insts.items[obj].op == .const_null or self.f.insts.items[obj].op == .const_undef)) {
+                    return self.f.emit(self.cur_block, .{ .id = 0, .op = .const_undef, .ty = .nanbox_t });
+                }
                 // Compile-time static RegExp property folding (`.source`, `.flags`, `.ignoreCase`, `.multiline`, `.global`, `.dotAll`)
                 if (self.regex_ids.get(obj)) |rx_id| {
                     const rx = &self.const_pool.regexes.items[rx_id];
@@ -3698,18 +3768,59 @@ const FnBuilder = struct {
                             .catch_block = self.active_catch_block,
                         });
                     }
-                    // Supply omitted trailing parameter default values (`function f(a, b = 10)`)!
+                    // Supply omitted trailing parameter default values (`function f(a, b = 10)`) and pack `...rest` parameters!
                     if (self.ctx.fn_decls.get(fname)) |fref| {
                         const params = hir_mod.fnParams(&fref.mod.hir, fref.node);
-                        var pi = lowered_args.items.len;
-                        while (pi < params.len) : (pi += 1) {
-                            const pp = hir_mod.parameterOf(&fref.mod.hir, params[pi]);
-                            if (pp.default_value != hir_mod.none_node_id) {
-                                const dv: ?ir.ValueId = if (fref.mod == self.mod)
-                                    try self.lowerExpr(pp.default_value)
-                                else
-                                    try self.lowerCrossModConst(&fref.mod.hir, &fref.mod.sint, pp.default_value);
-                                if (dv) |v| try lowered_args.append(self.allocator, v);
+                        const has_rest = params.len > 0 and hir_mod.parameterOf(&fref.mod.hir, params[params.len - 1]).flags.is_rest;
+                        if (has_rest) {
+                            const rest_idx = params.len - 1;
+                            const rest_pp = hir_mod.parameterOf(&fref.mod.hir, params[rest_idx]);
+                            var rest_ety: ir.ValType = .i64_t;
+                            if (rest_pp.type_annotation != hir_mod.none_node_id and fref.mod.hir.kindOf(rest_pp.type_annotation) == .array_type) {
+                                const at = hir_mod.arrayTypeOf(&fref.mod.hir, rest_pp.type_annotation);
+                                const et = typeFromHir(&fref.mod.hir, &fref.mod.sint, at.element, self.sema);
+                                rest_ety = if (et == .f64_t) .f64_t else if (et == .js_string_t) .js_string_t else .i64_t;
+                            }
+                            while (lowered_args.items.len < rest_idx) {
+                                const pp = hir_mod.parameterOf(&fref.mod.hir, params[lowered_args.items.len]);
+                                if (pp.default_value != hir_mod.none_node_id) {
+                                    const dv: ?ir.ValueId = if (fref.mod == self.mod)
+                                        try self.lowerExpr(pp.default_value)
+                                    else
+                                        try self.lowerCrossModConst(&fref.mod.hir, &fref.mod.sint, pp.default_value);
+                                    if (dv) |v| try lowered_args.append(self.allocator, v) else break;
+                                } else {
+                                    try lowered_args.append(self.allocator, try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 }));
+                                }
+                            }
+                            const trailing = lowered_args.items[rest_idx..];
+                            const rest_arr = try self.f.emit(self.cur_block, .{
+                                .id = 0,
+                                .op = .alloc_packed_array,
+                                .ty = .js_array_t,
+                                .imm_i64 = @intCast(@max(trailing.len, 4)),
+                            });
+                            try self.array_elem_types.put(rest_arr, rest_ety);
+                            for (trailing) |raw_tv| {
+                                var tv = raw_tv;
+                                if (rest_ety == .f64_t and self.f.insts.items[tv].ty == .i64_t) {
+                                    tv = try self.f.emit(self.cur_block, .{ .id = 0, .op = .i64_to_f64, .ty = .f64_t, .a = tv });
+                                }
+                                _ = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_push, .ty = .void_t, .a = rest_arr, .b = tv });
+                            }
+                            lowered_args.shrinkRetainingCapacity(rest_idx);
+                            try lowered_args.append(self.allocator, rest_arr);
+                        } else {
+                            var pi = lowered_args.items.len;
+                            while (pi < params.len) : (pi += 1) {
+                                const pp = hir_mod.parameterOf(&fref.mod.hir, params[pi]);
+                                if (pp.default_value != hir_mod.none_node_id) {
+                                    const dv: ?ir.ValueId = if (fref.mod == self.mod)
+                                        try self.lowerExpr(pp.default_value)
+                                    else
+                                        try self.lowerCrossModConst(&fref.mod.hir, &fref.mod.sint, pp.default_value);
+                                    if (dv) |v| try lowered_args.append(self.allocator, v);
+                                }
                             }
                         }
                     }
