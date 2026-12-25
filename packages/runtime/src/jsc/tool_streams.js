@@ -38,17 +38,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     };
     if (typeof options !== 'object' || Array.isArray(options))
       throw new TypeError('Expected stream options');
-    const supported = ['read', 'write', 'final', 'destroy', 'transform', 'flush', 'objectMode', 'readableObjectMode', 'writableObjectMode', 'highWaterMark', 'readableHighWaterMark', 'writableHighWaterMark', 'allowHalfOpen'];
+    // The slim application host lacks these; other unknown options are the
+    // subclass's own, which Node ignores too.
     if (!isTestMode) {
-      for (const key of Object.keys(options)) {
-        if (!supported.includes(key))
-          unsupported(`Unsupported Home stream option: ${key}`);
+      for (const key of ['writev', 'construct', 'encoding', 'defaultEncoding', 'signal']) {
+        if (options[key] !== undefined && options[key] !== null) unsupported(`Unsupported Home stream option: ${key}`);
       }
-    }
-    const fnKeys = isTestMode ? ['read', 'write', 'writev', 'final', 'destroy', 'transform', 'flush', 'construct'] : ['read', 'write', 'final', 'destroy', 'transform', 'flush'];
-    for (const key of fnKeys) {
-      if (options[key] !== undefined && typeof options[key] !== 'function')
-        throw error('ERR_INVALID_ARG_TYPE', `Expected function ${key}`);
+      for (const key of ['autoDestroy', 'emitClose', 'decodeStrings']) {
+        if (options[key] === false) unsupported(`Unsupported Home stream option: ${key}`);
+      }
     }
     for (const key of ['objectMode', 'readableObjectMode', 'writableObjectMode', 'allowHalfOpen']) {
       if (options[key] !== undefined && typeof options[key] !== 'boolean')
@@ -137,15 +135,15 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       constructStarted: false,
       constructWaiters: [],
     });
-    if (isTestMode && opts.construct) this._construct = opts.construct;
+    if (isTestMode && typeof opts.construct === 'function') this._construct = opts.construct;
     if (isTestMode && typeof this._construct === 'function') startConstruct(this);
   }
   Object.setPrototypeOf(Stream.prototype, EventEmitter.prototype);
   Object.setPrototypeOf(Stream, EventEmitter);
-  function property(prototype, name, get) {
-    Object.defineProperty(prototype, name, {
-      configurable: true, get
-    });
+  function property(prototype, name, get, set) {
+    const desc = { configurable: true, get };
+    if (typeof set === 'function') desc.set = set;
+    Object.defineProperty(prototype, name, desc);
   }
   property(Stream.prototype, 'destroyed', function() {
     return life(this).destroyed;
@@ -325,9 +323,9 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     readers.set(this, {
       queue: [], length: 0, objectMode, highWaterMark: watermark(options, 'readable', objectMode, this instanceof Duplex), flowing: null, eof: false, endEmitted: false, reading: false, scheduled: false, notified: false, demand: false, didRead: false, readableEnabled: options.readable !== false, allowHalfOpen: options.allowHalfOpen !== false, encoding: initEnc, defaultEncoding: defaultEnc, decoder: (initEnc && typeof SD === 'function') ? new SD(initEnc) : null
     });
-    if (options.read)
+    if (typeof options.read === 'function')
       this._read = options.read;
-    if (options.destroy)
+    if (typeof options.destroy === 'function')
       this._destroy = options.destroy;
     if (isTestMode && options.signal && typeof options.signal.addEventListener === 'function') {
       const self = this;
@@ -614,7 +612,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
   }
   property(Readable.prototype, 'readable', function() {
-    return !life(this).destroyed && !readers.get(this).endEmitted;
+    const state = readers.get(this);
+    return !life(this).destroyed && !state.endEmitted && state.readableEnabled !== false;
+  }, function(value) {
+    const state = readers.get(this);
+    if (state) state.readableEnabled = Boolean(value);
   });
   property(Readable.prototype, 'readableEnded', function() {
     return readers.get(this).endEmitted;
@@ -683,13 +685,13 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
       decodeStrings: options.decodeStrings !== false,
       defaultEncoding: typeof options.defaultEncoding === 'string' ? normalizeStreamEnc(options.defaultEncoding) : 'utf8',
     });
-    if (options.write)
+    if (typeof options.write === 'function')
       stream._write = options.write;
-    if (isTestMode && options.writev)
+    if (isTestMode && typeof options.writev === 'function')
       stream._writev = options.writev;
-    if (options.final)
+    if (typeof options.final === 'function')
       stream._final = options.final;
-    if (options.destroy)
+    if (typeof options.destroy === 'function')
       stream._destroy = options.destroy;
   }
   function Writable(options) {
@@ -1054,7 +1056,11 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     });
   }
   property(Writable.prototype, 'writable', function() {
-    return !life(this).destroyed && life(this).error === null && !writers.get(this).ending;
+    const state = writers.get(this);
+    return !life(this).destroyed && life(this).error === null && !state.ending && state.writableEnabled !== false;
+  }, function(value) {
+    const state = writers.get(this);
+    if (state) state.writableEnabled = Boolean(value);
   });
   property(Writable.prototype, 'writableEnded', function() {
     return writers.get(this).ending;
@@ -1124,20 +1130,20 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     if (!this || !(this instanceof Stream))
       return new Transform(options);
     options = optionsFor(options);
-    const customFinal = options.final;
+    const customFinal = typeof options.final === 'function' ? options.final : undefined;
     const duplexOpts = (isTestMode && customFinal) ? Object.assign({}, options, { final: undefined }) : options;
     Duplex.call(this, duplexOpts);
     transforms.set(this, {
       pending: null,
       customFinal: isTestMode ? customFinal : null,
     });
-    if (options.transform)
+    if (typeof options.transform === 'function')
       this._transform = options.transform;
-    if (options.flush)
+    if (typeof options.flush === 'function')
       this._flush = options.flush;
     if (isTestMode && customFinal)
       this._final = customFinal;
-    if (options.final && !isTestMode)
+    if (customFinal && !isTestMode)
       unsupported('Home Transform final hooks require composition with flush');
   }
   Object.setPrototypeOf(Transform.prototype, Duplex.prototype);
@@ -1280,9 +1286,8 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
     return this;
   };
   Readable.from = function(iterable, options) {
+    // Like Node, the iterator's own read and destroy replace any passed in.
     options = optionsFor(options);
-    if (options.read || options.destroy)
-      unsupported('Readable.from owns its read/destroy hooks');
     if (typeof iterable === 'string' || Buffer.isBuffer(iterable))
       iterable = [iterable];
     const iterator = iterable && (typeof iterable[Symbol.asyncIterator] === 'function' ? iterable[Symbol.asyncIterator]() : typeof iterable[Symbol.iterator] === 'function' ? iterable[Symbol.iterator]() : null);
@@ -1378,7 +1383,7 @@ globalThis.__home_tool_streams_factory = function(EventEmitter, Buffer) {
         const complete = terminal(stream, readable, writable);
         if (state.closed && !complete)
           settle(error('ERR_STREAM_PREMATURE_CLOSE', 'Premature stream close'));
-        else if (complete && (state.closed || (readable && !writable && writer) || (writable && !readable && reader)))
+        else if (complete && (state.closed || !state.autoDestroy || !state.emitClose || (readable && !writable && writer) || (writable && !readable && reader)))
           settle();
       }
       stream.on('error', onerror);

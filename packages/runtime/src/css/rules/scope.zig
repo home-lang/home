@@ -1,17 +1,8 @@
-// Copied from bun/src/css/rules/scope.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Imports rewritten: @import("../css_parser.zig") → @import("../css_parser_stub.zig").
-// `css.selector.parser.SelectorList` is a small struct stub (`{v}`). The
-// `toCss` body reaches for `dest.writeStr`, `dest.whitespace`,
-// `css.selector.serialize.serializeSelectorList`, `dest.withContext`,
-// `dest.withClearedContext` — all stub-deferred. Only the pure-data shape
-// (`scope_start`, `scope_end`, `rules`, `loc`) lands. `deepClone` uses
-// `implementDeepClone` (shallow under stub).
-
 pub const css = @import("../css_parser.zig");
 const Printer = css.Printer;
 const PrintErr = css.PrintErr;
 const Location = css.css_rules.Location;
+const style = css.css_rules.style;
 const CssRuleList = css.CssRuleList;
 
 /// A [@scope](https://drafts.csswg.org/css-cascade-6/#scope-atrule) rule.
@@ -33,13 +24,14 @@ pub fn ScopeRule(comptime R: type) type {
         const This = @This();
 
         pub fn toCss(this: *const This, dest: *Printer) PrintErr!void {
+            // #[cfg(feature = "sourcemap")]
+            // dest.add_mapping(self.loc);
+
             try dest.writeStr("@scope");
             try dest.whitespace();
-            // Scope preludes can themselves contain nested selectors and need
-            // the same independent substitution budget as style preludes.
-            dest.nesting_expansions = 0;
             if (this.scope_start) |*scope_start| {
                 try dest.writeChar('(');
+                // try scope_start.toCss(dest);
                 try css.selector.serialize.serializeSelectorList(scope_start.v.slice(), dest, dest.context(), false);
                 try dest.writeChar(')');
                 try dest.whitespace();
@@ -50,6 +42,7 @@ pub fn ScopeRule(comptime R: type) type {
                 }
                 try dest.writeStr("to (");
                 // <scope-start> is treated as an ancestor of scope end.
+                // https://drafts.csswg.org/css-nesting/#nesting-at-scope
                 if (this.scope_start) |*scope_start| {
                     try dest.withContext(scope_start, scope_end, struct {
                         pub fn toCssFn(scope_end_: *const css.selector.parser.SelectorList, d: *Printer) PrintErr!void {
@@ -65,8 +58,9 @@ pub fn ScopeRule(comptime R: type) type {
             try dest.writeChar('{');
             dest.indent();
             try dest.newline();
-            // Nested style rules within @scope are implicitly relative to the
-            // <scope-start>, so clear the style context while printing them.
+            // Nested style rules within @scope are implicitly relative to the <scope-start>
+            // so clear our style context while printing them to avoid replacing & ourselves.
+            // https://drafts.csswg.org/css-cascade-6/#scoped-rules
             try dest.withClearedContext(&this.rules, CssRuleList(R).toCss);
             dest.dedent();
             try dest.newline();
@@ -78,6 +72,8 @@ pub fn ScopeRule(comptime R: type) type {
         }
     };
 }
+
+const std = @import("std");
 
 test "ScopeRule(void) data shape" {
     const T = ScopeRule(void);
@@ -102,5 +98,3 @@ test "ScopeRule(u8).deepClone preserves loc" {
     const cloned = r.deepClone(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 2), cloned.loc.line);
 }
-
-const std = @import("std");

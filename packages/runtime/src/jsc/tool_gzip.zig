@@ -209,7 +209,7 @@ fn operation(
     if (length > max_bytes + max_bytes / 8 + 1024) return failure(c, error.LimitExceeded);
     const allocator = std.heap.smp_allocator;
     const raw = if (length != 0) api.JSObjectGetTypedArrayBytesPtr(c, object, exception) orelse return null else null;
-    const borrowed: []const u8 = if (raw) |p| @as([*]const u8, @ptrCast(p))[0..length] else &.{};
+    const borrowed: []const u8 = if (raw) |p| @as([*]const u8, @ptrCast(p))[api.JSObjectGetTypedArrayByteOffset(c, object, exception)..][0..length] else &.{};
     // The managed view can relocate when the result is allocated. Copy it
     // before any further JS allocation and never retain a borrowed pointer.
     const input = allocator.dupe(u8, borrowed) catch return failure(c, error.OutOfMemory);

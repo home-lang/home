@@ -9,12 +9,16 @@
   const rawPack = globalThis.__home_tool_pack_standalone;
   delete globalThis.__home_tool_bundle_transpile;
   delete globalThis.__home_tool_pack_standalone;
+  const rawNodeFallback = globalThis.__home_tool_node_fallback;
+  delete globalThis.__home_tool_node_fallback;
+  if (globalThis.__home_tool_transpiler_edits) globalThis.__home_tool_transpiler_edits({ applyDefines, minifyWhitespace });
+  delete globalThis.__home_tool_transpiler_edits;
 
   if (!globalThis.Bun || typeof rawResolve !== 'function' || typeof rawTranspile !== 'function') return;
 
   const fs = Home.require('node:fs');
   const path = Home.require('node:path');
-  const crypto = Home.require('node:crypto');
+  const { isArrayBuffer } = Home.require('node:util/types');
 
   const NODE_BUILTINS = new Set([
     'assert', 'assert/strict', 'async_hooks', 'buffer', 'child_process', 'cluster',
@@ -27,6 +31,9 @@
     'timers/promises', 'tls', 'trace_events', 'tty', 'url', 'util', 'util/types',
     'v8', 'vm', 'wasi', 'worker_threads', 'zlib',
   ]);
+
+  // How Bun's messages name each kind of import.
+  const IMPORT_VERBS = { 'require-call': 'require()', 'dynamic-import': 'import()', 'require-resolve': 'require.resolve()' };
 
   const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
   function unsupported(message) {
@@ -78,6 +85,9 @@
     '.node': 'napi',
   };
 
+  // Loaders that `with { type: ... }` may ask for.
+  const IMPORT_TYPES = new Set(['js', 'jsx', 'ts', 'tsx', 'css', 'html', 'json', 'jsonc', 'json5', 'toml', 'yaml', 'text', 'md', 'file']);
+
   function inferLoader(filePath, customLoaders) {
     const ext = path.extname(filePath).toLowerCase();
     if (customLoaders && Object.prototype.hasOwnProperty.call(customLoaders, ext)) {
@@ -113,6 +123,23 @@
     const c = lastSig.charCodeAt(0);
     if (isIdentPartCode(c)) return REGEX_PRECEDING_KEYWORDS.has(lastWord);
     return lastSig !== ')' && lastSig !== ']' && lastSig !== '\'' && lastSig !== '"' && lastSig !== '`';
+  }
+
+  // Whether the `{` before `start` and the `}` at `end` hold a JSX expression.
+  // An attribute's value follows `name=` and is followed by another attribute
+  // or the end of the tag; a child stands between text and a tag.
+  function isJsxContainer(source, start, end) {
+    let at = start - 1;
+    while (at >= 0 && source[at] !== '{') at--;
+    let before = at - 1;
+    while (before >= 0 && /\s/.test(source[before])) before--;
+    const following = source.slice(end + 1, end + 256).trimStart();
+    if (source[before] === '=') {
+      const name = /<[\w$.:-]*(?:[^<>;]|=>)*?\s[\w$:-]+$/.exec(source.slice(Math.max(0, before - 2048), before));
+      return name !== null && /^(?:\/?>|[\w$:-]+[\s=/>]|\{\s*\.\.\.)/.test(following);
+    }
+    // `=> {X}` and `) {X}` open a block, where a shorthand cannot stand either.
+    return source[before] === '>' || (source[before] === '}' && /^[^;,)\]]*<\/?[\w$>]/.test(following)) || /^[^;,)\]}]*<\//.test(following);
   }
 
   // Applies compile-time `define` substitutions outside strings, comments,
@@ -234,11 +261,13 @@
             const after = nextSignificant(matchEnd);
             const a = source[after];
             const inBraces = brackets[brackets.length - 1] === '{' && (prevSig === '{' || prevSig === ',');
+            // `<a b={X}>` and `<a>{X}</a>` hold an expression, not an object.
+            const inJsxBraces = prevSig === '{' && a === '}' && isJsxContainer(source, start, after);
             const assigned = a === '=' && source[after + 1] !== '=' && source[after + 1] !== '>';
             const isKey = match === word && inBraces && a === ':';
             if (!assigned && !isKey) {
               keep(start);
-              const shorthand = match === word && inBraces && (a === ',' || a === '}');
+              const shorthand = match === word && inBraces && !inJsxBraces && (a === ',' || a === '}');
               const text = shorthand ? `${word}: ${defines.get(match)}` : defines.get(match);
               if (edits) edits.push([outLength, start, 0]);
               chunks.push(text);
@@ -468,7 +497,14 @@
   }
 
   function contentHash(text) {
-    return crypto.createHash('sha256').update(text).digest('hex').slice(0, 8);
+    // ContentHasher and bun.fmt.truncatedHash32.
+    const bytes = typeof text === 'string' ? Buffer.from(text, 'utf8') : text;
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64LE(BigInt(bytes.length));
+    let hash = globalThis.Bun.hash.xxHash64(Buffer.concat([length, bytes]), 0n);
+    let out = '';
+    for (let i = 0; i < 8; i++, hash >>= 8n) out += '0123456789abcdefghjkmnpqrstvwxyz'[Number(hash & 31n)];
+    return out;
   }
 
   function formatNaming(template, vars) {
@@ -720,238 +756,38 @@
   }
 
   // ---- CSS ------------------------------------------------------------------
-  // https://www.w3.org/TR/css-syntax-3/ (tokenization) and
-  // https://www.w3.org/TR/css-cascade-5/#at-import
+  // `tool_css_link.zig` parses, orders and prints stylesheets. This side reads
+  // files and resolves the references between them.
 
   const CSS_REMOTE_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
+  // What `@import` and `url()` may not name (LinkerContext.scanCSSImports).
+  const NOT_FOR_CSS = new Set(['js', 'jsx', 'ts', 'tsx', 'napi', 'json', 'jsonc', 'json5', 'yaml', 'html', 'md']);
+  const CSS_PROBES = ['', '.css', '/index.css'];
+  const CSS_REFERENCE_KINDS = { at: 'import-rule', at_conditional: 'import-rule', url: 'url-token', composes: 'composes' };
 
-  function cssUnescape(text) {
-    return text.replace(/\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|(\r\n|[\n\r\f])|([\s\S]))/g, (_, hex, newline, char) => {
-      if (hex) {
-        const value = parseInt(hex, 16);
-        return value === 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) ? '\uFFFD' : String.fromCodePoint(value);
-      }
-      return newline ? '' : char;
-    });
+  function askStylesheets(request) {
+    const answer = globalThis.__home_tool_css(JSON.stringify(request));
+    if (typeof answer !== 'string') throw new Error('Internal error: malformed stylesheet request');
+    return JSON.parse(answer);
   }
 
-  function cssQuote(text) {
-    return `"${text.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ')}"`;
-  }
-
-  // Splits a stylesheet into leading `@import`s and a body of literal text and
-  // `url()` references. Comments and strings never contribute references.
-  function parseStylesheet(source) {
-    const imports = [];
-    const body = [];
-    const len = source.length;
-    let i = 0;
-    let textStart = 0;
-    let depth = 0;
-    let importsAllowed = true;
-    let statementStart = true;
-
-    function skipComment(at) {
-      const end = source.indexOf('*/', at + 2);
-      return end === -1 ? len : end + 2;
+  // Positions as in Bun: the parser counts lines from 0 and errors are shown
+  // from 1, while warnings keep the parser's number.
+  function stylesheetPosition(mod, message, isError) {
+    const position = { lineText: '', file: mod.path, namespace: mod.namespace, line: 0, column: 0, length: message.length || 0, offset: 0 };
+    const lines = mod.css.source.split(/\r\n|[\n\r\f]/);
+    if (typeof message.offset === 'number') {
+      // Bun reports a missing class with a position from the other file, so it
+      // may lie past the end of this one.
+      const bytes = Buffer.from(mod.css.source, 'utf8');
+      const before = bytes.subarray(0, Math.max(0, Math.min(message.offset, bytes.length - 1))).toString('utf8').split(/\r\n|[\n\r\f]/);
+      return Object.assign(position, { lineText: lines[before.length - 1], line: before.length, column: before[before.length - 1].length + 1, offset: message.offset });
     }
-    function skipBlank(at) {
-      while (at < len) {
-        if (/[ \t\r\n\f]/.test(source[at])) at++;
-        else if (source[at] === '/' && source[at + 1] === '*') at = skipComment(at);
-        else break;
-      }
-      return at;
-    }
-    function readString(at) {
-      const quote = source[at];
-      let end = at + 1;
-      while (end < len && source[end] !== quote && source[end] !== '\n') end += source[end] === '\\' ? 2 : 1;
-      return { value: cssUnescape(source.slice(at + 1, Math.min(end, len))), end: Math.min(end + 1, len) };
-    }
-    // `at` points at the `u` of `url(`.
-    function readUrl(at) {
-      let start = at + 4;
-      while (start < len && /[ \t\r\n\f]/.test(source[start])) start++;
-      if (source[start] === '"' || source[start] === "'") {
-        const text = readString(start);
-        const close = skipBlank(text.end);
-        if (source[close] !== ')') return null;
-        return { value: text.value, end: close + 1 };
-      }
-      let end = start;
-      while (end < len && source[end] !== ')') end += source[end] === '\\' ? 2 : 1;
-      if (end >= len) return null;
-      return { value: cssUnescape(source.slice(start, end).trimEnd()), end: end + 1 };
-    }
-    function isUrlToken(at) {
-      return /^url\($/i.test(source.slice(at, at + 4)) && (at === 0 || !/[A-Za-z0-9_\-\\\u0080-\uFFFF]/.test(source[at - 1]));
-    }
-    function statementEnd(at) {
-      let nesting = 0;
-      while (at < len) {
-        const c = source[at];
-        if (c === '/' && source[at + 1] === '*') { at = skipComment(at); continue; }
-        if (c === '"' || c === "'") { at = readString(at).end; continue; }
-        if (c === '\\') { at += 2; continue; }
-        if (c === '(' || c === '[') nesting++;
-        else if (c === ')' || c === ']') nesting--;
-        else if (nesting <= 0 && (c === ';' || c === '{' || c === '}')) return at;
-        at++;
-      }
-      return len;
-    }
-    function flush(end) {
-      if (end > textStart) body.push(source.slice(textStart, end));
-    }
-
-    if (source.charCodeAt(0) === 0xFEFF) { i = 1; textStart = 1; }
-    while (i < len) {
-      const c = source[i];
-      if (/[ \t\r\n\f]/.test(c)) { i++; continue; }
-      if (c === '/' && source[i + 1] === '*') { i = skipComment(i); continue; }
-      if (statementStart && depth === 0 && (source.startsWith('<!--', i) || source.startsWith('-->', i))) {
-        i += source[i] === '<' ? 4 : 3;
-        continue;
-      }
-      if (c === '@' && statementStart && depth === 0) {
-        const name = (/^@([A-Za-z-]+)/.exec(source.slice(i, i + 32)) || ['', ''])[1].toLowerCase();
-        const end = statementEnd(i);
-        const isStatement = source[end] === ';' || end === len;
-        if (name === 'charset' && isStatement) {
-          flush(i);
-          i = textStart = Math.min(end + 1, len);
-          continue;
-        }
-        if (name === 'import' && isStatement && importsAllowed) {
-          const at = skipBlank(i + 7);
-          let target = null;
-          if (source[at] === '"' || source[at] === "'") target = readString(at);
-          else if (isUrlToken(at)) target = readUrl(at);
-          if (target) {
-            flush(i);
-            imports.push({ specifier: target.value, conditions: parseImportConditions(source.slice(target.end, end)) });
-            i = textStart = Math.min(end + 1, len);
-            continue;
-          }
-        }
-        if (name === 'namespace' && isStatement) {
-          importsAllowed = false;
-          i = Math.min(end + 1, len);
-          continue;
-        }
-        if (!(name === 'layer' && isStatement)) importsAllowed = false;
-        statementStart = false;
-        i++;
-        continue;
-      }
-      if (statementStart && c !== '}' && c !== ';') {
-        statementStart = false;
-        if (depth === 0) importsAllowed = false;
-      }
-      if (c === '"' || c === "'") { i = readString(i).end; continue; }
-      if (c === '\\') { i += 2; continue; }
-      if (c === '{') { depth++; statementStart = true; i++; continue; }
-      if (c === '}') { depth = Math.max(0, depth - 1); statementStart = true; i++; continue; }
-      if (c === ';') { statementStart = true; i++; continue; }
-      if ((c === 'u' || c === 'U') && isUrlToken(i)) {
-        const target = readUrl(i);
-        if (target) {
-          flush(i);
-          body.push({ url: target.value });
-          i = textStart = target.end;
-          continue;
-        }
-      }
-      i++;
-    }
-    flush(len);
-    return { imports, body };
-  }
-
-  function parseImportConditions(text) {
-    let rest = text.replace(/\/\*[\s\S]*?\*\//g, ' ').trim();
-    const out = { layer: null, supports: null, media: '' };
-    function takeFunction(name) {
-      if (!new RegExp(`^${name}\\(`, 'i').test(rest)) return null;
-      let nesting = 0;
-      for (let i = name.length; i < rest.length; i++) {
-        if (rest[i] === '(') nesting++;
-        else if (rest[i] === ')' && --nesting === 0) {
-          const inner = rest.slice(name.length + 1, i).trim();
-          rest = rest.slice(i + 1).trim();
-          return inner;
-        }
-      }
-      return null;
-    }
-    const layer = takeFunction('layer');
-    if (layer !== null) out.layer = layer;
-    else if (/^layer(?=$|\s)/i.test(rest)) {
-      out.layer = '';
-      rest = rest.slice(5).trim();
-    }
-    out.supports = takeFunction('supports');
-    out.media = rest;
-    return out;
-  }
-
-  function wrapStylesheet(text, conditions) {
-    let out = text;
-    if (conditions.layer !== null) out = `@layer${conditions.layer ? ` ${conditions.layer}` : ''} {\n${out}\n}`;
-    if (conditions.supports !== null) {
-      const test = /^(?:\(|not\b|selector\(|font-)/i.test(conditions.supports) ? conditions.supports : `(${conditions.supports})`;
-      out = `@supports ${test} {\n${out}\n}`;
-    }
-    if (conditions.media) out = `@media ${conditions.media} {\n${out}\n}`;
-    return out;
-  }
-
-  // Removes comments and insignificant whitespace. Whitespace is significant
-  // between most component values and before `(`, `:`, `.`, `#`, `[` and `+`/`-`
-  // in selectors and `calc()`, so only neighbours of `{};,` and `>` collapse.
-  function minifyStylesheet(source) {
-    let out = '';
-    let i = 0;
-    let pending = false;
-    while (i < source.length) {
-      const c = source[i];
-      if (/[ \t\r\n\f]/.test(c)) { pending = true; i++; continue; }
-      if (c === '/' && source[i + 1] === '*') {
-        const end = source.indexOf('*/', i + 2);
-        i = end === -1 ? source.length : end + 2;
-        pending = true;
-        continue;
-      }
-      const last = out[out.length - 1];
-      if (pending && out && !'{};,>'.includes(last) && !'{};,>'.includes(c)) out += ' ';
-      pending = false;
-      if (c === '}' && last === ';') out = out.slice(0, -1);
-      if (c === '"' || c === "'") {
-        let end = i + 1;
-        while (end < source.length && source[end] !== c) end += source[end] === '\\' ? 2 : 1;
-        out += source.slice(i, end + 1);
-        i = end + 1;
-        continue;
-      }
-      if (/^url\(/i.test(source.slice(i, i + 4))) {
-        let end = i + 4;
-        while (end < source.length && source[end] !== ')') {
-          if (source[end] === '"' || source[end] === "'") {
-            const quote = source[end++];
-            while (end < source.length && source[end] !== quote) end += source[end] === '\\' ? 2 : 1;
-          }
-          end += source[end] === '\\' ? 2 : 1;
-        }
-        out += source.slice(i, end + 1);
-        i = end + 1;
-        continue;
-      }
-      if (c === '\\') { out += source.slice(i, i + 2); i += 2; continue; }
-      out += c;
-      i++;
-    }
-    return out;
+    if (typeof message.line !== 'number') return null;
+    position.lineText = lines[message.line] || '';
+    position.line = message.line + (isError ? 1 : 0);
+    position.column = message.column;
+    return position;
   }
 
   // ---- Generated runtime ----------------------------------------------------
@@ -1002,7 +838,11 @@
       '  return function(s) {',
       '    var d = deps[s];',
       '    if (!d || "x" in d && !("e" in d)) return env.r(s);',
-      `    return "i" in d ? __load(d.i) : ${external.replace('__EXT__', '__extReq')};`,
+      '    if ("i" in d) {',
+      '      var x = __load(d.i);',
+      '      return __m[d.i][1] && Object.prototype.hasOwnProperty.call(x, "module.exports") ? x["module.exports"] : x;',
+      '    }',
+      `    return ${external.replace('__EXT__', '__extReq')};`,
       '  };',
       '}',
       'function __makeImp(deps, env) {',
@@ -1089,35 +929,9 @@
     return MIME_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
   }
 
-  function stripJsonComments(source) {
-    let out = '';
-    let i = 0;
-    while (i < source.length) {
-      const c = source[i];
-      if (c === '"') {
-        let end = i + 1;
-        while (end < source.length && source[end] !== '"') end += source[end] === '\\' ? 2 : 1;
-        out += source.slice(i, end + 1);
-        i = end + 1;
-      } else if (c === '/' && source[i + 1] === '/') {
-        while (i < source.length && source[i] !== '\n') i++;
-      } else if (c === '/' && source[i + 1] === '*') {
-        const end = source.indexOf('*/', i + 2);
-        i = end === -1 ? source.length : end + 2;
-        out += ' ';
-      } else if (c === ',' && /^,(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*[}\]]/.test(source.slice(i))) {
-        i++;
-      } else {
-        out += c;
-        i++;
-      }
-    }
-    return out;
-  }
-
   const DATA_PARSERS = {
     json: text => JSON.parse(text),
-    jsonc: text => JSON.parse(stripJsonComments(text)),
+    jsonc: text => globalThis.Bun.JSONC.parse(text),
     json5: text => globalThis.Bun.JSON5.parse(text),
     toml: text => globalThis.Bun.TOML.parse(text),
     yaml: text => globalThis.Bun.YAML.parse(text),
@@ -1127,14 +941,24 @@
     // JSON text is an expression, except that an own `__proto__` key must stay data.
     const json = JSON.stringify(value);
     if (json === undefined) return 'module.exports = undefined;';
-    return json.includes('"__proto__"')
-      ? `module.exports = JSON.parse(${JSON.stringify(json)});`
-      : `module.exports = ${json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')};`;
+    if (json.includes('"__proto__"')) return `module.exports = JSON.parse(${JSON.stringify(json)});`;
+    // Small data is laid out as Bun prints it; for large files that is not worth the time.
+    const text = json.length < 65536 ? printData(JSON.parse(json), '') : json;
+    return `module.exports = ${text.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')};`;
+  }
+
+  function printData(value, pad) {
+    if (Array.isArray(value)) return `[${value.map(item => printData(item, pad)).join(', ')}]`;
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    const keys = Object.keys(value);
+    if (keys.length === 0) return '{}';
+    const lines = keys.map(key => `${pad}  ${/^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key)}: ${printData(value[key], `${pad}  `)}`);
+    return `{\n${lines.join(',\n')}\n${pad}}`;
   }
 
   async function toBytes(contents) {
     if (typeof contents === 'string') return Buffer.from(contents, 'utf8');
-    if (contents instanceof ArrayBuffer) return Buffer.from(new Uint8Array(contents));
+    if (isArrayBuffer(contents)) return Buffer.from(new Uint8Array(contents));
     if (ArrayBuffer.isView(contents)) return Buffer.from(new Uint8Array(contents.buffer, contents.byteOffset, contents.byteLength));
     if (contents && typeof contents.arrayBuffer === 'function') return Buffer.from(new Uint8Array(await contents.arrayBuffer()));
     throw new TypeError('Expected file content to be a string, Blob, File, TypedArray, or ArrayBuffer');
@@ -1250,6 +1074,8 @@
     const rawEntrypoints = options.entrypoints.map(ep => String(ep));
     const externalList = Array.isArray(options.external) ? options.external : [];
     const externalMatchers = compileExternalMatcher(externalList);
+    // A relative path means one file, however it is imported.
+    const externalFiles = new Set(externalList.map(String).filter(item => isRelativeOrAbsolute(item) && !item.includes('*')).map(item => path.resolve(cwd, item)));
     const customLoaders = options.loader && typeof options.loader === 'object' ? options.loader : null;
     if (customLoaders) {
       for (const ext of Object.keys(customLoaders)) {
@@ -1275,6 +1101,13 @@
       }
     }
 
+    if (options.jsx !== undefined && options.jsx !== null && typeof options.jsx !== 'object') throw new TypeError('Expected jsx to be an object');
+    const jsx = options.jsx || {};
+    const jsxJson = JSON.stringify({
+      runtime: jsx.runtime, factory: jsx.factory, fragment: jsx.fragment, importSource: jsx.importSource,
+      production: jsx.development === undefined ? defines.get('process.env.NODE_ENV') === '"production"' : !jsx.development,
+    });
+
     const naming = options.naming;
     if (naming !== undefined && naming !== null && typeof naming !== 'string' && typeof naming !== 'object') {
       throw new TypeError('Expected naming to be a string or an object');
@@ -1293,6 +1126,7 @@
       ? [options.conditions]
       : Array.isArray(options.conditions) ? options.conditions.map(String) : [];
     const conditionsJson = JSON.stringify(Array.from(new Set([...customConditions, ...targetConditions])));
+    const styleConditionsJson = JSON.stringify(Array.from(new Set(['style', ...customConditions, ...targetConditions])));
     const requireConditionsJson = JSON.stringify(Array.from(new Set([
       ...customConditions, ...targetConditions.map(name => (name === 'import' ? 'require' : name)),
     ])));
@@ -1328,8 +1162,8 @@
       plugins: Array.isArray(options.plugins) ? options.plugins.slice() : [],
     });
 
-    function nativeResolvePath(specifier, importer, isImport) {
-      const res = rawResolve(specifier, importer || '', true, !!isImport, isImport ? conditionsJson : requireConditionsJson);
+    function nativeResolvePath(specifier, importer, isImport, conditions) {
+      const res = rawResolve(specifier, importer || '', true, !!isImport, conditions || (isImport ? conditionsJson : requireConditionsJson));
       if (!res || res.error || typeof res.path !== 'string') return null;
       return res.path;
     }
@@ -1366,8 +1200,8 @@
       }
       return { success: false, outputs: [], logs };
     }
-    function logError(message, name) {
-      const log = makeBuildLog('error', message);
+    function logError(message, name, position) {
+      const log = makeBuildLog('error', message, position);
       if (name) log.name = name;
       logs.push(log);
       return null;
@@ -1419,23 +1253,61 @@
       return null;
     }
 
+    // Mirrors Bun's resolver for browser targets: a module Bun has a polyfill
+    // for is bundled, `fs` and other `node:` modules are empty, and the rest
+    // cannot be bundled.
+    function resolveBrowserBuiltin(specifier, kind) {
+      if (specifier === 'bun' || specifier.startsWith('bun:')) {
+        return { error: `Browser build cannot ${IMPORT_VERBS[kind] || 'import'} Bun builtin: "${specifier}". When bundling for Bun, set target to 'bun'` };
+      }
+      const prefixed = specifier.startsWith('node:');
+      const name = prefixed ? specifier.slice(5) : specifier;
+      if (rawNodeFallback(name) !== undefined) return { path: name, namespace: 'node' };
+      if ((prefixed && NODE_BUILTINS.has(name)) || name === 'fs' || name.startsWith('fs/')) {
+        return kind === 'dynamic-import' ? { external: true, specifier } : { path: name, namespace: 'node' };
+      }
+      if (prefixed || !NODE_BUILTINS.has(name)) return null;
+      return { error: `Browser build cannot ${IMPORT_VERBS[kind] || 'import'} Node.js builtin: "${specifier}". To use Node.js builtins, set target to 'node' or 'bun'` };
+    }
+
+    // References in stylesheets are relative even without a leading `./`, and
+    // may end in a `?query` or `#fragment` that is not part of the file's name.
+    function resolveStylesheetReference(specifier, from) {
+      const cut = specifier.search(/[?#]/);
+      for (const length of cut > 0 ? [specifier.length, cut] : [specifier.length]) {
+        const request = specifier.slice(0, length);
+        const base = path.resolve(path.dirname(from), request);
+        if (externalFiles.has(base)) return { external: true, specifier };
+        const suffix = specifier.slice(length);
+        for (const probe of CSS_PROBES) {
+          const file = base + probe;
+          if (virtualFiles.has(file) || (fs.existsSync(file) && fs.statSync(file).isFile())) return { path: file, namespace: 'file', suffix };
+        }
+        const resolved = nativeResolvePath(request, from, true, styleConditionsJson);
+        if (resolved) return { path: resolved, namespace: 'file', suffix };
+      }
+      const hint = isRelativeOrAbsolute(specifier) ? '' : '. Maybe you need to "bun install"?';
+      return { error: `Could not resolve: "${specifier}"${hint}` };
+    }
+
     // `handled` requests that cannot be resolved are left for run time.
     async function resolveDependency(specifier, importer, namespace, kind, handled) {
       const hooked = await runResolveHooks(specifier, importer, namespace, kind);
       if (hooked) return hooked;
       if (isExternal(specifier)) return { external: true, specifier };
+      const from = namespace === 'file' ? importer : path.join(cwd, '[virtual]');
+      if (kind === 'url-token' || kind === 'import-rule' || kind === 'composes') return resolveStylesheetReference(specifier, from);
+      if (isRelativeOrAbsolute(specifier) && externalFiles.has(path.resolve(path.dirname(from), specifier))) return { external: true, specifier };
       const virtual = resolveVirtual(specifier, importer);
       if (virtual) return { path: virtual, namespace: 'file' };
-      const from = namespace === 'file' ? importer : path.join(cwd, '[virtual]');
-      let resolved = nativeResolvePath(specifier, from, kind !== 'require-call');
-      // url() and @import references are relative even without a leading `./`.
-      if (kind === 'url-token' || kind === 'import-rule') {
-        const relative = path.resolve(path.dirname(from), specifier);
-        if (fs.existsSync(relative)) resolved = relative;
+      if (target === 'browser' && !isRelativeOrAbsolute(specifier)) {
+        const builtin = resolveBrowserBuiltin(specifier, kind);
+        if (builtin) return builtin.error && handled ? { external: true, specifier } : builtin;
       }
+      const resolved = nativeResolvePath(specifier, from, kind !== 'require-call');
       if (!resolved) {
         if (handled) return { external: true, specifier };
-        const hint = isRelativeOrAbsolute(specifier) || kind === 'url-token' ? '' : '. Maybe you need to "bun install"?';
+        const hint = isRelativeOrAbsolute(specifier) ? '' : '. Maybe you need to "bun install"?';
         return { error: `Could not resolve: "${specifier}"${hint}` };
       }
       if (standalone && resolved.endsWith('.node')) return { external: true, specifier };
@@ -1457,7 +1329,9 @@
 
     async function addDependency(mod, specifier, kind, handled) {
       if (mod.deps.has(specifier)) return true;
-      const resolved = await resolveDependency(specifier, mod.path, mod.namespace, kind, handled);
+      // `with { type }` travels with the specifier; see the emitter bridge.
+      const [request, type] = specifier.split('#home:type=');
+      const resolved = await resolveDependency(request, mod.path, mod.namespace, kind, handled);
       if (resolved.error) {
         logError(resolved.error, 'ResolveMessage');
         return false;
@@ -1466,60 +1340,113 @@
         mod.deps.set(specifier, { kind, external: true, specifier: resolved.specifier });
         return true;
       }
-      const child = await loadModule(resolved.path, resolved.namespace);
+      const child = await loadModule(resolved.path, resolved.namespace, type);
       if (!child) return false;
       mod.deps.set(specifier, { kind, external: false, id: child.id });
       return true;
     }
 
-    async function loadStylesheet(mod, text) {
-      if (/\.module\.css$/i.test(mod.path)) return logError(`CSS modules are not implemented: ${mod.path}`);
-      const sheet = parseStylesheet(text);
-      mod.css = { imports: [], body: [] };
-      mod.code = 'module.exports = {};';
-      for (const rule of sheet.imports) {
-        if (CSS_REMOTE_RE.test(rule.specifier) || isExternal(rule.specifier)) {
-          mod.css.imports.push({ external: rule.specifier, conditions: rule.conditions });
-          continue;
+    const moduleLabel = mod => (mod.namespace === 'file' ? path.relative(cwd, mod.path).replace(/\\/g, '/') : mod.path);
+
+    // The stylesheets that `roots` reach, as a request sees them.
+    function stylesheetFiles(roots) {
+      const list = [...new Set(roots)];
+      const indexOf = new Map(list.map((mod, index) => [mod.id, index]));
+      for (let i = 0; i < list.length; i++) {
+        for (const record of list[i].css.records) {
+          if (record.id === undefined || indexOf.has(record.id)) continue;
+          indexOf.set(record.id, list.length);
+          list.push(modules[record.id]);
         }
-        const resolved = await resolveDependency(rule.specifier, mod.path, mod.namespace, 'import-rule', false);
-        if (resolved.error) return logError(resolved.error, 'ResolveMessage');
-        if (resolved.external) {
-          mod.css.imports.push({ external: resolved.specifier, conditions: rule.conditions });
-          continue;
-        }
-        const child = await loadModule(resolved.path, resolved.namespace);
-        if (!child) return null;
-        if (!child.css) return logError(`Cannot import a "${child.loader}" file into a CSS file: ${child.path}`);
-        mod.css.imports.push({ id: child.id, conditions: rule.conditions });
       }
-      for (const piece of sheet.body) {
-        if (typeof piece === 'string') { mod.css.body.push(piece); continue; }
-        const [, file, suffix] = /^([^?#]*)([\s\S]*)$/.exec(piece.url);
-        if (!file || CSS_REMOTE_RE.test(piece.url) || isExternal(piece.url)) {
-          mod.css.body.push(`url(${cssQuote(piece.url)})`);
+      const files = list.map(mod => ({
+        path: moduleLabel(mod),
+        source: mod.css.source,
+        modules: mod.css.modules,
+        records: mod.css.records.map(record => (record.id === undefined ? { url: record.url, other: record.other } : { file: indexOf.get(record.id) })),
+      }));
+      return { list, files, roots: roots.map(mod => indexOf.get(mod.id)) };
+    }
+
+    function reportStylesheets(list, answer) {
+      for (const message of answer.errors) logError(message.text, undefined, stylesheetPosition(list[message.file], message, true));
+      return answer.errors.length > 0;
+    }
+
+    async function loadStylesheet(mod, text) {
+      const source = text.replace(/^\uFEFF/, '');
+      const label = moduleLabel(mod);
+      mod.css = { source, modules: label.length > '.module.css'.length && label.endsWith('.module.css'), records: [], unusable: [] };
+      mod.code = 'module.exports = {};';
+      const scan = askStylesheets({ op: 'scan', target, files: [{ path: label, source, modules: mod.css.modules }] });
+      for (const message of scan.warnings) logs.push(makeBuildLog('warn', message.text, stylesheetPosition(mod, message, false)));
+      if (reportStylesheets([mod], scan)) return null;
+
+      let complete = true;
+      for (const reference of scan.records) {
+        const kind = CSS_REFERENCE_KINDS[reference.kind];
+        const { url } = reference;
+        if (CSS_REMOTE_RE.test(url) || isExternal(url)) {
+          mod.css.records.push({ url });
           continue;
         }
-        const resolved = await resolveDependency(file, mod.path, mod.namespace, 'url-token', false);
-        if (resolved.error) return logError(resolved.error, 'ResolveMessage');
+        const resolved = url ? await resolveDependency(url, mod.path, mod.namespace, kind, false) : { error: 'Could not resolve: "". Maybe you need to "bun install"?' };
+        if (resolved.error) {
+          logError(resolved.error, 'ResolveMessage', stylesheetPosition(mod, reference, true));
+          complete = false;
+          continue;
+        }
         if (resolved.external) {
-          mod.css.body.push(`url(${cssQuote(resolved.specifier + suffix)})`);
+          mod.css.records.push({ url: resolved.specifier });
           continue;
         }
+        const loader = inferLoader(resolved.path, customLoaders);
+        if (NOT_FOR_CSS.has(loader)) mod.css.unusable.push({ loader, offset: reference.offset });
+        if (kind !== 'url-token') {
+          const isPlugin = resolved.namespace !== 'file' || onLoadCbs.length > 0;
+          const child = loader === 'css' || isPlugin ? await loadModule(resolved.path, resolved.namespace) : null;
+          if ((loader === 'css' || isPlugin) && !child) complete = false;
+          else if (child && child.css) mod.css.records.push({ id: child.id });
+          else mod.css.records.push({ other: moduleLabel(resolved) });
+          continue;
+        }
+        const suffix = resolved.suffix === undefined ? /[?#][\s\S]*$|$/.exec(url)[0] : resolved.suffix;
         const bytes = await readModuleBytes(resolved.path);
-        if (!bytes) return null;
-        // Mirrors BundledAst.addUrlForCss: small files are inlined.
+        if (!bytes) { complete = false; continue; }
+        // Mirrors BundledAst.addUrlForCss: small files are inlined. A fragment
+        // still selects a part of the image there; a query has no meaning.
         if (bytes.length < ASSET_COPY_THRESHOLD) {
           const mime = mimeTypeOf(resolved.path).replace(/;.*$/, '');
-          mod.css.body.push(`url("data:${mime};base64,${bytes.toString('base64')}")`);
+          mod.css.records.push({ url: `data:${mime};base64,${bytes.toString('base64')}${suffix.includes('#') ? suffix.slice(suffix.indexOf('#')) : ''}` });
           continue;
         }
         let asset = assets.find(item => item.source === resolved.path);
         if (!asset) asset = addAsset({ path: resolved.path }, bytes);
         if (!asset) return null;
-        mod.css.body.push(`url("${assetToken(asset)}${suffix}")`);
+        mod.css.records.push({ url: assetToken(asset) + suffix });
       }
-      return mod;
+      return complete ? mod : null;
+    }
+
+    // What a CSS module exports depends on the files it composes from, so this
+    // waits until all of them are loaded.
+    function exportClassNames() {
+      let usable = true;
+      for (const mod of modules) {
+        for (const { loader, offset } of mod.css ? mod.css.unusable : []) {
+          logError(`Cannot import a ".${loader}" file into a CSS file`, undefined, stylesheetPosition(mod, { offset }, true));
+          usable = false;
+        }
+      }
+      const sheets = modules.filter(mod => mod.css && mod.css.modules);
+      if (sheets.length === 0) return usable;
+      const { list, files } = stylesheetFiles(sheets);
+      const answer = askStylesheets({ op: 'exports', target, files });
+      if (reportStylesheets(list, answer)) return false;
+      sheets.forEach((mod, index) => {
+        mod.code = dataModuleCode(Object.fromEntries(answer.exports[index].map(item => [item.name, item.value])));
+      });
+      return usable;
     }
 
     async function readModuleBytes(file) {
@@ -1531,8 +1458,11 @@
       }
     }
 
-    async function loadModule(modPath, namespace) {
-      const key = `${namespace}\0${modPath}`;
+    async function loadModule(modPath, namespace, type) {
+      // Polyfills are named after their module, `events` or `path/posix`.
+      const inferred = namespace === 'node' ? 'js' : inferLoader(modPath, customLoaders);
+      const wanted = IMPORT_TYPES.has(type) ? type : inferred;
+      const key = wanted === inferred ? `${namespace}\0${modPath}` : `${namespace}\0${modPath}\0${wanted}`;
       if (modulesByKey.has(key)) return modulesByKey.get(key);
       const mod = {
         id: modules.length, path: modPath, namespace, loader: 'js', code: '', original: '', bytes: 0,
@@ -1548,12 +1478,12 @@
         if (hook.namespace !== namespace) continue;
         hook.filter.lastIndex = 0;
         if (!hook.filter.test(modPath)) continue;
-        const res = await hook.cb({ path: modPath, namespace, loader: inferLoader(modPath, customLoaders), side: 'server' });
+        const res = await hook.cb({ path: modPath, namespace, loader: wanted, side: 'server' });
         if (res && typeof res === 'object') { loaded = res; break; }
       }
 
       let bytes;
-      const loader = (loaded && loaded.loader) || inferLoader(modPath, customLoaders);
+      const loader = (loaded && loaded.loader) || wanted;
       mod.loader = loader;
       if (loaded) {
         if (loader === 'object') {
@@ -1561,6 +1491,8 @@
           return mod;
         }
         bytes = await toBytes(loaded.contents === undefined || loaded.contents === null ? '' : loaded.contents);
+      } else if (namespace === 'node') {
+        bytes = Buffer.from(rawNodeFallback(modPath) || 'module.exports = {};');
       } else {
         if (namespace !== 'file') return logError(`No onLoad plugin handled virtual module "${namespace}:${modPath}"`);
         bytes = await readModuleBytes(modPath);
@@ -1621,7 +1553,7 @@
       const defineEdits = wantMap ? [] : null;
       const defined = applyDefines(stripped.body, defines, defineEdits);
       const virtualPath = namespace === 'file' ? modPath : `${modPath}.${loader}`;
-      const transpiled = rawTranspile(defined, virtualPath, loader !== 'ts', wantMap);
+      const transpiled = rawTranspile(defined, virtualPath, loader !== 'ts', wantMap, jsxJson);
       if (!transpiled || transpiled.error) {
         return logError(`${(transpiled && transpiled.error) || 'TranspileFailed'}: ${modPath}`);
       }
@@ -1643,16 +1575,17 @@
       mod.exportNames = JSON.parse(transpiled.exportNames || '[]');
       mod.starExports = JSON.parse(transpiled.starExports || '[]');
 
+      let complete = true;
       for (const specifier of JSON.parse(transpiled.staticImports || '[]')) {
-        if (!await addDependency(mod, specifier, 'import-statement', false)) return null;
+        if (!await addDependency(mod, specifier, 'import-statement', false)) complete = false;
       }
       for (const request of JSON.parse(transpiled.requires || '[]')) {
-        if (!await addDependency(mod, request.specifier, 'require-call', request.handled)) return null;
+        if (!await addDependency(mod, request.specifier, 'require-call', request.handled)) complete = false;
       }
       for (const request of JSON.parse(transpiled.dynamicImports || '[]')) {
-        if (!await addDependency(mod, request.specifier, 'dynamic-import', request.handled)) return null;
+        if (!await addDependency(mod, request.specifier, 'dynamic-import', request.handled)) complete = false;
       }
-      return mod;
+      return complete ? mod : null;
     }
 
     // 1. Load the module graph of every entrypoint.
@@ -1682,6 +1615,8 @@
       logError(err && err.message ? err.message : String(err));
       return failBuild();
     }
+
+    if (!exportClassNames()) return failBuild();
 
     const filePaths = entries.filter(entry => !entry.virtual).map(entry => entry.path);
     const rootDir = options.root ? path.resolve(cwd, String(options.root)) : commonParentDir(filePaths);
@@ -1777,11 +1712,22 @@
 
     // 3. Name assets, then generate chunk text with placeholders for paths that
     // depend on other chunks' hashes.
-    const usedPaths = new Map();
-    function claimPath(relPath, source) {
-      if (usedPaths.has(relPath)) logError(`Multiple files share the same output path: ${relPath} (${usedPaths.get(relPath)} and ${source})`);
-      usedPaths.set(relPath, source);
+    const claims = new Map();
+    function claimPath(relPath, source, kind, template) {
+      if (!claims.has(relPath)) claims.set(relPath, []);
+      claims.get(relPath).push({ source, kind, template });
       return relPath;
+    }
+    function reportSharedPaths() {
+      const shared = [...claims].filter(([, users]) => users.length > 1);
+      if (shared.length === 0) return;
+      logError(`Multiple files share the same output path\n${shared.map(([relPath, users]) => `  ./${relPath}:\n${users.map(user => `    from input ${user.source}\n`).join('')}`).join('')}`);
+      for (const kind of ['entry', 'chunk', 'asset']) {
+        const user = shared.flatMap(([, users]) => users.slice(1)).find(item => item.kind === kind);
+        if (!user) continue;
+        const advice = user.template.includes('[hash]') ? '; these inputs produce identical content' : ", consider adding '[hash]' to make filenames unique";
+        logs.push(makeBuildLog('note', `${kind} naming is './${user.template.replace(/^\.\//, '')}'${advice}`));
+      }
     }
     function dirFromRoot(file) {
       const relative = path.dirname(path.relative(rootDir, file)).replace(/\\/g, '/');
@@ -1791,7 +1737,7 @@
       const parsed = path.parse(asset.source);
       asset.relPath = claimPath(formatNaming(assetNaming, {
         dir: dirFromRoot(asset.source), name: parsed.name, ext: parsed.ext.slice(1), hash: asset.hash,
-      }), asset.source);
+      }), path.relative(cwd, asset.source).replace(/\\/g, '/'), 'asset', assetNaming);
     }
 
     function depsLiteral(mod, chunk, externals) {
@@ -1915,9 +1861,10 @@
           const parameters = ['exports', 'require', mod.moduleBinding || 'module', '__filename', '__dirname',
             mod.metaBinding || '__home_meta', mod.importBinding || '__home_imp', mod.dynamicImportBinding || '__home_dyn'];
           writer.push(`${mod.id}:[${depsByModule[index]},${mod.esModule ? 1 : 0},${mod.topLevelAwait ? 1 : 0},${mod.topLevelAwait ? 'async ' : ''}function(${parameters.join(',')}){`);
-          if (mod.esModule) writer.push('"use strict";');
+          // The block lets a module declare names its function has as parameters.
+          if (mod.esModule) writer.push('"use strict";{');
           writer.pushModule(mod);
-          writer.push('}],');
+          writer.push(mod.esModule ? '}}],' : '}],');
         });
         writer.push('}, __env);');
       }
@@ -1954,9 +1901,9 @@
       if (entry && entry.user) {
         const name = path.parse(entry.path).name;
         const dir = entry.virtual ? '' : dirFromRoot(entry.path);
-        chunk.relPath = claimPath(formatNaming(entryNaming, { dir, name, ext: 'js', hash: chunk.hash }), entry.path);
+        chunk.relPath = claimPath(formatNaming(entryNaming, { dir, name, ext: 'js', hash: chunk.hash }), moduleLabel(entry.mod), 'entry', entryNaming);
       } else {
-        chunk.relPath = claimPath(formatNaming(chunkNaming, { dir: '', name: 'chunk', ext: 'js', hash: chunk.hash }), `chunk ${chunk.index}`);
+        chunk.relPath = claimPath(formatNaming(chunkNaming, { dir: '', name: 'chunk', ext: 'js', hash: chunk.hash }), entry ? moduleLabel(entry.mod) : `chunk ${chunk.index}`, 'chunk', chunkNaming);
       }
     }
 
@@ -1974,56 +1921,19 @@
     }
     const outputPath = relPath => (outdir ? path.resolve(outdir, relPath) : `./${relPath}`);
 
-    // 4. Stylesheets: later duplicates win, as the cascade would decide.
-    function flattenStylesheets(roots) {
-      const items = [];
-      const visitRoot = function visit(id, conditions, chain) {
-        for (const rule of modules[id].css.imports) {
-          const nested = [rule.conditions, ...conditions];
-          if (rule.external !== undefined) items.push({ external: rule.external, conditions: nested });
-          else if (!chain.includes(rule.id)) visit(rule.id, nested, [...chain, rule.id]);
-        }
-        items.push({ id, conditions });
-      };
-      for (const root of roots) visitRoot(root.id, [], [root.id]);
-      const lastIndex = new Map();
-      const keyOf = item => JSON.stringify([item.external === undefined ? item.id : item.external, item.conditions]);
-      items.forEach((item, index) => lastIndex.set(keyOf(item), index));
-      return items.filter((item, index) => lastIndex.get(keyOf(item)) === index);
+    // 4. Stylesheets.
+    const minifyAny = doMinify || !!(minifyOpt && typeof minifyOpt === 'object' && (minifyOpt.syntax || minifyOpt.identifiers));
+    function generateStylesheet(sheets) {
+      const { list, files, roots } = stylesheetFiles(sheets);
+      const answer = askStylesheets({ op: 'link', target, minify_whitespace: doMinify, minify: minifyAny, roots, files });
+      return reportStylesheets(list, answer) ? '' : answer.code;
     }
-
-    function generateStylesheet(roots) {
-      const prelude = [];
-      const body = [];
-      for (const item of flattenStylesheets(roots)) {
-        if (item.external !== undefined) {
-          const [own, ...outer] = item.conditions;
-          const suffix = [
-            own.layer === null ? '' : own.layer ? `layer(${own.layer})` : 'layer',
-            own.supports === null ? '' : `supports(${own.supports})`,
-            own.media,
-          ].filter(Boolean).join(' ');
-          const rule = `@import ${cssQuote(item.external)}${suffix ? ` ${suffix}` : ''};`;
-          const nested = outer.some(cond => cond.layer !== null || cond.supports !== null || cond.media);
-          // An external sheet under outer conditions needs its own stylesheet
-          // to carry them; a data: URL keeps the nesting exact.
-          prelude.push(nested
-            ? outer.reduce((text, cond) => `@import "data:text/css,${encodeURIComponent(text)}"${[
-              cond.layer === null ? '' : cond.layer ? ` layer(${cond.layer})` : ' layer',
-              cond.supports === null ? '' : ` supports(${cond.supports})`,
-              cond.media ? ` ${cond.media}` : '',
-            ].join('')};`, rule)
-            : rule);
-          continue;
-        }
-        let text = modules[item.id].css.body.join('').trim();
-        if (!text) continue;
-        for (const conditions of item.conditions) text = wrapStylesheet(text, conditions);
-        const label = modules[item.id].namespace === 'file' ? path.relative(cwd, modules[item.id].path).replace(/\\/g, '/') : modules[item.id].path;
-        body.push(doMinify ? minifyStylesheet(text) : `/* ${label.replace(/\*\//g, '*\\/')} */\n${text}`);
-      }
-      const separator = doMinify ? '' : '\n';
-      return `${prelude.map(rule => rule + separator).join('')}${body.join(doMinify ? '' : '\n\n')}\n`;
+    // Asset paths go into quoted or, when minified, bare `url()`s.
+    function resolveStylesheetTokens(text, fromRelPath) {
+      return text.replace(/(url\()?@@HOME_ASSET_(\d+)@@/g, (_, bare, index) => {
+        const link = linkTo(fromRelPath, assets[Number(index)].relPath, true);
+        return bare ? bare + link.replace(/[\s"'()\\]/g, '\\$&') : link.replace(/["\\]/g, '\\$&');
+      });
     }
 
     // 5. Collect outputs: chunks, then source maps, then other files
@@ -2057,7 +1967,7 @@
           code += `//# sourceMappingURL=${publicPath ? `${publicPath}${chunk.relPath}` : path.basename(file)}.map\n`;
         }
         if (sourcemapOpt !== 'inline') {
-          map = emitFile(mapOutputs, claimPath(`${chunk.relPath}.map`, 'source map'), json, {
+          map = emitFile(mapOutputs, claimPath(`${chunk.relPath}.map`, 'source map', '', ''), json, {
             kind: 'sourcemap', loader: 'file', hash: contentHash(json), type: 'application/json;charset=utf-8',
           });
         }
@@ -2079,28 +1989,36 @@
       };
     }
 
+    const sharedStylesheets = new Set();
     for (const entry of entries) {
       const parsed = path.parse(entry.path);
       const nameFields = { dir: entry.virtual ? '' : dirFromRoot(entry.path), name: parsed.name };
       if (entry.user && typeof entry.mod.html === 'string') {
         const hash = contentHash(entry.mod.html);
-        emitFile(chunkOutputs, claimPath(formatNaming(entryNaming, { ...nameFields, ext: 'html', hash }), entry.path), entry.mod.html, {
+        emitFile(chunkOutputs, claimPath(formatNaming(entryNaming, { ...nameFields, ext: 'html', hash }), moduleLabel(entry.mod), 'entry', entryNaming), entry.mod.html, {
           kind: 'entry-point', loader: 'html', hash, type: 'text/html;charset=utf-8',
         });
         continue;
       }
       const sheets = entry.modules.filter(mod => mod.css);
       if (sheets.length === 0) continue;
+      // Scripts that load the same stylesheets share one file.
+      if (!entry.mod.css) {
+        const key = sheets.map(mod => mod.id).join(',');
+        if (sharedStylesheets.has(key)) continue;
+        sharedStylesheets.add(key);
+      }
       const text = generateStylesheet(sheets);
       const hash = contentHash(text);
       const relPath = claimPath(entry.user
         ? formatNaming(entryNaming, { ...nameFields, ext: 'css', hash })
-        : formatNaming(chunkNaming, { dir: '', name: 'chunk', ext: 'css', hash }), entry.path);
-      emitFile(chunkOutputs, relPath, resolveTokens(text, relPath), { kind: 'asset', loader: 'css', hash, type: 'text/css;charset=utf-8' });
+        : formatNaming(chunkNaming, { dir: '', name: 'chunk', ext: 'css', hash }), moduleLabel(entry.mod), ...(entry.user ? ['entry', entryNaming] : ['chunk', chunkNaming]));
+      emitFile(chunkOutputs, relPath, resolveStylesheetTokens(text, relPath), { kind: 'asset', loader: 'css', hash, type: 'text/css;charset=utf-8' });
     }
     for (const asset of assets) {
       emitFile(fileOutputs, asset.relPath, asset.bytes, { kind: 'asset', loader: 'file', hash: asset.hash, type: mimeTypeOf(asset.source) });
     }
+    reportSharedPaths();
     if (logs.some(log => log.level === 'error')) return failBuild();
 
     try {

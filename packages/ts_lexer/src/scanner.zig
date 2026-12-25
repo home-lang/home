@@ -106,6 +106,14 @@ pub const Scanner = struct {
     /// Whether to treat `<` as JSX. Set by the parser via
     /// `setInJsxContext` before calling `next` from a TSX position.
     jsx_context: bool,
+    /// Inside a JSX tag, where strings have no escapes, `/` is never a
+    /// regular expression and `>` always stands alone.
+    jsx_tag: bool,
+    /// A `<` that could only have opened a JSX element did not form one.
+    /// The caller may scan again with `setJsxRecovery` to report the errors.
+    jsx_malformed: bool,
+    /// Scan malformed JSX as plain tokens, guessing where tags end.
+    jsx_recovery: bool,
     diagnostics: std.ArrayListUnmanaged(Diagnostic),
     diag_arena: std.heap.ArenaAllocator,
     diagnostic_template_segment_start: ?u32,
@@ -162,6 +170,9 @@ pub const Scanner = struct {
             .line_start = 0,
             .saw_newline = false,
             .jsx_context = false,
+            .jsx_tag = false,
+            .jsx_malformed = false,
+            .jsx_recovery = false,
             .diagnostics = .empty,
             .diag_arena = std.heap.ArenaAllocator.init(gpa),
             .diagnostic_template_segment_start = null,
@@ -190,6 +201,10 @@ pub const Scanner = struct {
 
     pub fn setInJsxContext(self: *Scanner, in_jsx: bool) void {
         self.jsx_context = in_jsx;
+    }
+
+    pub fn setJsxRecovery(self: *Scanner, recovery: bool) void {
+        self.jsx_recovery = recovery;
     }
 
     fn peekChar(self: *const Scanner) u8 {
@@ -1021,7 +1036,7 @@ pub const Scanner = struct {
     }
 
     fn stringStartsInJsxAttribute(self: *const Scanner, start: u32) bool {
-        if (!self.jsx_context) return false;
+        if (!self.jsx_recovery) return false;
         var i: usize = @intCast(start);
         while (i > 0 and std.ascii.isWhitespace(self.source[i - 1])) : (i -= 1) {}
         if (i == 0 or self.source[i - 1] != '=') return false;
@@ -1037,10 +1052,39 @@ pub const Scanner = struct {
         return false;
     }
 
+    /// `"…"` in a JSX tag: no escapes, and it may span lines.
+    fn scanJsxAttributeString(self: *Scanner, gpa: std.mem.Allocator, quote: u8, start: u32, line: u32, flags: TokenFlags) ScanError!Token {
+        while (!self.isAtEnd()) {
+            const c = self.source[self.pos];
+            self.pos += 1;
+            if (c == quote) return .{
+                .span = .{ .start = start, .end = self.pos },
+                .kind = .string_literal,
+                .flags = flags,
+                .line = line,
+            };
+            self.countJsxLine(c);
+        }
+        self.report(gpa, "unterminated string literal");
+        self.pending_unterm_string_start = start;
+        self.pending_unterm_string_line = line;
+        self.pending_unterm_string_flags = flags;
+        return error.UnterminatedString;
+    }
+
+    /// Counts the line that `c`, just consumed, may have ended.
+    fn countJsxLine(self: *Scanner, c: u8) void {
+        if (c == '\n' or (c == '\r' and self.peekChar() != '\n')) {
+            self.line += 1;
+            self.line_start = self.pos;
+        }
+    }
+
     fn scanString(self: *Scanner, gpa: std.mem.Allocator, quote: u8, start: u32, line: u32, flags: TokenFlags) ScanError!Token {
         // Fresh literal — clear any suppression flag left over from a
         // prior scan so it only affects the literal that set it.
         self.suppress_unterminated_literal = false;
+        if (self.jsx_tag) return self.scanJsxAttributeString(gpa, quote, start, line, flags);
         var allow_jsx_attribute_newlines: ?bool = null;
         while (!self.isAtEnd()) {
             const c = self.source[self.pos];
@@ -1453,6 +1497,7 @@ pub const Scanner = struct {
                 // For Phase 1.B we emit the longest match here and let
                 // the parser disambiguate via `rescanGreater*` paths
                 // when generics need it.
+                if (self.jsx_tag) return self.tok(start, .greater_than, flags, line);
                 if (self.match('=')) return self.tok(start, .greater_than_equal, flags, line);
                 if (self.match('>')) {
                     if (self.match('>')) {
@@ -1499,7 +1544,8 @@ pub const Scanner = struct {
                 // into a bogus regex_literal and cascade into spurious
                 // TS2657 "one parent element" wraps, cf.
                 // `tsxAttributeResolution1`, `tsxFragmentErrors`).
-                if (self.jsx_context) {
+                if (self.jsx_tag) return self.tok(start, .slash, flags, line);
+                if (self.jsx_recovery) {
                     if (self.last_significant_kind == .less_than) {
                         return self.tok(start, .slash, flags, line);
                     }
@@ -1813,60 +1859,258 @@ pub const Scanner = struct {
         var tokens: std.ArrayList(Token) = .empty;
         errdefer tokens.deinit(gpa);
         try tokens.ensureTotalCapacity(gpa, self.source.len / 3 + 16);
-        while (true) {
-            const tok_ = self.next(gpa) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.UnterminatedString => {
-                    // Diagnostic already emitted by scanString; the
-                    // scanner position now sits on the EOL or EOF that
-                    // broke the literal. Synthesize a recovery
-                    // `string_literal` token that spans from the
-                    // opening quote to the bail-out position so the
-                    // parser can fold it into the surrounding
-                    // expression without emitting a follow-on TS1109
-                    // ("Expression expected.") at the EOF/EOL token.
-                    // Mirrors tsc on fixtures like
-                    // `unicodeExtendedEscapesInStrings24` / `…25` where
-                    // only the lexer-level TS1199 / TS1002 reaches the
-                    // user. The pending-token slot is cleared after
-                    // use so subsequent unterminated literals on later
-                    // lines (`scannerStringLiterals.ts`) still synthesize
-                    // their own recovery tokens.
-                    if (self.pending_unterm_string_start) |start| {
-                        const recovery: Token = .{
-                            .span = .{ .start = start, .end = self.pos },
-                            .kind = .string_literal,
-                            .flags = self.pending_unterm_string_flags,
-                            .line = self.pending_unterm_string_line,
-                        };
-                        self.pending_unterm_string_start = null;
-                        try tokens.append(gpa, recovery);
-                        self.last_significant_kind = .string_literal;
-                    }
-                    continue;
-                },
-                error.UnterminatedTemplate => {
-                    if (self.pending_unterm_template_start) |start| {
-                        const recovery: Token = .{
-                            .span = .{ .start = start, .end = self.pos },
-                            .kind = self.pending_unterm_template_kind,
-                            .flags = self.pending_unterm_template_flags,
-                            .line = self.pending_unterm_template_line,
-                        };
-                        self.pending_unterm_template_start = null;
-                        self.template_brace_stack.clearRetainingCapacity();
-                        self.template_tagged_stack.clearRetainingCapacity();
-                        try tokens.append(gpa, recovery);
-                        self.last_significant_kind = recovery.kind;
-                    }
-                    continue;
-                },
-                else => return err,
-            };
-            try tokens.append(gpa, tok_);
-            if (tok_.kind == .eof) break;
-        }
+        while (try self.scanToken(gpa, &tokens) != .eof) {}
         return tokens;
+    }
+
+    /// Appends the next token, or the whole JSX element that starts there.
+    /// Returns the kind of the token it scanned first, or `.invalid` for a
+    /// literal that never ended.
+    fn scanToken(self: *Scanner, gpa: std.mem.Allocator, tokens: *std.ArrayList(Token)) ScanError!TokenKind {
+        const previous = self.last_significant_kind;
+        const tok_ = self.next(gpa) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnterminatedString => {
+                // Diagnostic already emitted by scanString; the
+                // scanner position now sits on the EOL or EOF that
+                // broke the literal. Synthesize a recovery
+                // `string_literal` token that spans from the
+                // opening quote to the bail-out position so the
+                // parser can fold it into the surrounding
+                // expression without emitting a follow-on TS1109
+                // ("Expression expected.") at the EOF/EOL token.
+                // Mirrors tsc on fixtures like
+                // `unicodeExtendedEscapesInStrings24` / `…25` where
+                // only the lexer-level TS1199 / TS1002 reaches the
+                // user. The pending-token slot is cleared after
+                // use so subsequent unterminated literals on later
+                // lines (`scannerStringLiterals.ts`) still synthesize
+                // their own recovery tokens.
+                if (self.pending_unterm_string_start) |start| {
+                    const recovery: Token = .{
+                        .span = .{ .start = start, .end = self.pos },
+                        .kind = .string_literal,
+                        .flags = self.pending_unterm_string_flags,
+                        .line = self.pending_unterm_string_line,
+                    };
+                    self.pending_unterm_string_start = null;
+                    try tokens.append(gpa, recovery);
+                    self.last_significant_kind = .string_literal;
+                }
+                return .invalid;
+            },
+            error.UnterminatedTemplate => {
+                if (self.pending_unterm_template_start) |start| {
+                    const recovery: Token = .{
+                        .span = .{ .start = start, .end = self.pos },
+                        .kind = self.pending_unterm_template_kind,
+                        .flags = self.pending_unterm_template_flags,
+                        .line = self.pending_unterm_template_line,
+                    };
+                    self.pending_unterm_template_start = null;
+                    self.template_brace_stack.clearRetainingCapacity();
+                    self.template_tagged_stack.clearRetainingCapacity();
+                    try tokens.append(gpa, recovery);
+                    self.last_significant_kind = recovery.kind;
+                }
+                return .invalid;
+            },
+            else => return err,
+        };
+        try tokens.append(gpa, tok_);
+        if (tok_.kind == .less_than and self.jsx_context and !self.jsx_recovery and !self.jsx_tag) {
+            // `a < b` follows a value. After `)` or a finished element it
+            // may be either, so only a complete element counts there.
+            const certain = slashStartsRegex(previous) and previous != .close_brace;
+            const possible = certain or previous == .close_brace or previous == .close_paren or
+                (previous == .greater_than and tok_.flags.preceded_by_newline);
+            if (possible and !try self.tryJsxElement(gpa, tokens) and certain and !self.typeParametersFollow()) {
+                self.jsx_malformed = true;
+            }
+        }
+        return tok_.kind;
+    }
+
+    /// Scans the rest of the element whose `<` was just appended. When there
+    /// is no complete element, everything is left as it was after that `<`.
+    fn tryJsxElement(self: *Scanner, gpa: std.mem.Allocator, tokens: *std.ArrayList(Token)) ScanError!bool {
+        const token_count = tokens.items.len;
+        const diagnostic_count = self.diagnostics.items.len;
+        const braces = try gpa.dupe(u32, self.template_brace_stack.items);
+        defer gpa.free(braces);
+        const tagged = try gpa.dupe(bool, self.template_tagged_stack.items);
+        defer gpa.free(tagged);
+        const before = .{
+            self.pos,                   self.line,
+            self.line_start,            self.saw_newline,
+            self.last_significant_kind, self.last_bang_is_postfix,
+            self.jsx_malformed,
+        };
+        const complete = try self.scanJsxElement(gpa, tokens, 0);
+        self.jsx_tag = false;
+        if (complete) return true;
+
+        tokens.shrinkRetainingCapacity(token_count);
+        self.diagnostics.shrinkRetainingCapacity(diagnostic_count);
+        self.template_brace_stack.clearRetainingCapacity();
+        try self.template_brace_stack.appendSlice(gpa, braces);
+        self.template_tagged_stack.clearRetainingCapacity();
+        try self.template_tagged_stack.appendSlice(gpa, tagged);
+        self.pending_unterm_string_start = null;
+        self.pending_unterm_template_start = null;
+        self.pos, self.line, self.line_start, self.saw_newline, self.last_significant_kind, self.last_bang_is_postfix, self.jsx_malformed = before;
+        return false;
+    }
+
+    /// Whether what follows a `<` reads as `<T>(`, `<T,`, `<T extends` or
+    /// `<const T`, as in a generic arrow function or a function type.
+    fn typeParametersFollow(self: *const Scanner) bool {
+        var i: usize = self.pos;
+        while (i < self.source.len and std.ascii.isWhitespace(self.source[i])) i += 1;
+        const name_start = i;
+        while (i < self.source.len and isIdentCont(self.source[i])) i += 1;
+        const name = self.source[name_start..i];
+        if (name.len == 0) return false;
+        if (std.mem.eql(u8, name, "const")) return true;
+        while (i < self.source.len and std.ascii.isWhitespace(self.source[i])) i += 1;
+        if (i >= self.source.len) return false;
+        if (self.source[i] == ',') return true;
+        if (std.mem.startsWith(u8, self.source[i..], "extends")) return true;
+        if (self.source[i] != '>') return false;
+        i += 1;
+        while (i < self.source.len and std.ascii.isWhitespace(self.source[i])) i += 1;
+        return i < self.source.len and self.source[i] == '(';
+    }
+
+    const max_jsx_depth = 1024;
+
+    /// The tag, children and closing tag after a `<`. False when the source
+    /// is not a well-formed element; the caller then restores the scanner.
+    fn scanJsxElement(self: *Scanner, gpa: std.mem.Allocator, tokens: *std.ArrayList(Token), depth: u32) ScanError!bool {
+        if (depth > max_jsx_depth) return false;
+        self.jsx_tag = true;
+        const name_start = tokens.items.len;
+        var kind = try self.scanJsxName(gpa, tokens);
+        const name_end = tokens.items.len - 1;
+        const is_fragment = name_start == name_end;
+        if (is_fragment and kind != .greater_than) return false;
+
+        if (kind == .less_than) {
+            if (!try self.scanJsxTypeArguments(gpa, tokens)) return false;
+            kind = try self.scanToken(gpa, tokens);
+        }
+        while (kind != .greater_than) : (kind = try self.scanToken(gpa, tokens)) switch (kind) {
+            .slash => {
+                if (try self.scanToken(gpa, tokens) != .greater_than) return false;
+                self.jsx_tag = false;
+                return true;
+            },
+            .open_brace => if (!try self.scanJsxExpression(gpa, tokens)) return false,
+            .equal => switch (try self.scanToken(gpa, tokens)) {
+                .string_literal => {},
+                .open_brace => if (!try self.scanJsxExpression(gpa, tokens)) return false,
+                .less_than => {
+                    if (!try self.scanJsxElement(gpa, tokens, depth + 1)) return false;
+                    self.jsx_tag = true;
+                },
+                else => return false,
+            },
+            else => if (!isJsxNameToken(kind)) return false,
+        };
+
+        while (true) {
+            self.jsx_tag = false;
+            try self.scanJsxText(gpa, tokens);
+            if (self.isAtEnd()) return false;
+            if (self.peekChar() == '{') {
+                _ = try self.scanToken(gpa, tokens);
+                if (!try self.scanJsxExpression(gpa, tokens)) return false;
+                continue;
+            }
+            self.jsx_tag = true;
+            if (try self.scanToken(gpa, tokens) != .less_than) return false;
+            if (self.peekChar() != '/') {
+                if (!try self.scanJsxElement(gpa, tokens, depth + 1)) return false;
+                continue;
+            }
+            _ = try self.scanToken(gpa, tokens);
+            const close_start = tokens.items.len;
+            kind = try self.scanJsxName(gpa, tokens);
+            const close_end = tokens.items.len - 1;
+            self.jsx_tag = false;
+            if (kind != .greater_than or close_end - close_start != name_end - name_start) return false;
+            for (tokens.items[name_start..name_end], tokens.items[close_start..close_end]) |open, close| {
+                if (!std.mem.eql(u8, open.bytes(self.source), close.bytes(self.source))) return false;
+            }
+            return true;
+        }
+    }
+
+    /// Appends a tag's name, such as `my-tag` or `a.b`, and the token after
+    /// it. Returns the kind of the latter.
+    fn scanJsxName(self: *Scanner, gpa: std.mem.Allocator, tokens: *std.ArrayList(Token)) ScanError!TokenKind {
+        const start = tokens.items.len;
+        while (true) {
+            const kind = try self.scanToken(gpa, tokens);
+            const last = tokens.items.len - 1;
+            const continues = last == start or tokens.items[last].span.start == tokens.items[last - 1].span.end;
+            if (!continues or !isJsxNameToken(kind)) return kind;
+        }
+    }
+
+    /// The rest of `<A, B<C>>` after a component's name.
+    fn scanJsxTypeArguments(self: *Scanner, gpa: std.mem.Allocator, tokens: *std.ArrayList(Token)) ScanError!bool {
+        var open: u32 = 1;
+        while (open > 0) switch (try self.scanToken(gpa, tokens)) {
+            .less_than => open += 1,
+            .greater_than => open -= 1,
+            .open_brace => if (!try self.scanJsxExpression(gpa, tokens)) return false,
+            .eof, .invalid, .semicolon, .close_brace => return false,
+            else => {},
+        };
+        return true;
+    }
+
+    /// Ordinary code up to the `}` that matches the `{` just appended.
+    fn scanJsxExpression(self: *Scanner, gpa: std.mem.Allocator, tokens: *std.ArrayList(Token)) ScanError!bool {
+        const in_tag = self.jsx_tag;
+        self.jsx_tag = false;
+        defer self.jsx_tag = in_tag;
+        var open: u32 = 1;
+        while (open > 0) switch (try self.scanToken(gpa, tokens)) {
+            .open_brace => open += 1,
+            .close_brace => open -= 1,
+            .eof => return false,
+            else => {},
+        };
+        return true;
+    }
+
+    /// Text between tags runs up to the next `<` or `{`, whatever it holds.
+    fn scanJsxText(self: *Scanner, gpa: std.mem.Allocator, tokens: *std.ArrayList(Token)) ScanError!void {
+        const start = self.pos;
+        const line = self.line;
+        while (!self.isAtEnd()) {
+            const c = self.source[self.pos];
+            if (c == '<' or c == '{') break;
+            self.pos += 1;
+            self.countJsxLine(c);
+        }
+        if (self.pos == start) return;
+        try tokens.append(gpa, .{
+            .span = .{ .start = start, .end = self.pos },
+            .kind = .jsx_text,
+            .flags = .{ .in_jsx_context = true },
+            .line = line,
+        });
+        self.last_significant_kind = .jsx_text;
+    }
+
+    fn isJsxNameToken(kind: TokenKind) bool {
+        return switch (kind) {
+            .identifier, .minus, .minus_minus, .colon, .dot, .number_literal => true,
+            else => kind.isKeyword() or kind.isContextualKeyword(),
+        };
     }
 };
 
@@ -2858,4 +3102,63 @@ test "Scanner: postfix non-null bang before slash scans as division while prefix
         }
         try t.expectEqual(@as(usize, 3), regex_count);
     }
+}
+
+fn expectKinds(source: []const u8, expected: []const TokenKind) !void {
+    var s = Scanner.init(t.allocator, source);
+    s.setInJsxContext(true);
+    defer s.deinit(t.allocator);
+    var toks = try s.tokenize(t.allocator);
+    defer toks.deinit(t.allocator);
+    try t.expect(!s.jsx_malformed);
+    try t.expectEqual(@as(usize, 0), s.diagnostics.items.len);
+    try t.expectEqual(expected.len + 1, toks.items.len);
+    for (expected, toks.items[0..expected.len]) |kind, tok| try t.expectEqual(kind, tok.kind);
+}
+
+test "Scanner: a regular expression in a JSX file is left alone" {
+    try expectKinds("y={a:1},b=/^h:\\/\\//,e=2", &.{
+        .identifier, .equal, .open_brace,    .identifier, .colon,      .number_literal, .close_brace,    .comma,
+        .identifier, .equal, .regex_literal, .comma,      .identifier, .equal,          .number_literal,
+    });
+    try expectKinds("f(/>/g)", &.{ .identifier, .open_paren, .regex_literal, .close_paren });
+}
+
+test "Scanner: JSX text and attributes are not code" {
+    try expectKinds("x = <p a='\\'>Don't // `\\ </p>", &.{
+        .identifier,   .equal,    .less_than, .identifier, .identifier, .equal,        .string_literal,
+        .greater_than, .jsx_text, .less_than, .slash,      .identifier, .greater_than,
+    });
+    try expectKinds("<A b={'}'} c=<i/>>{/x>/}</A>", &.{
+        .less_than,  .identifier,    .identifier,  .equal,      .open_brace, .string_literal, .close_brace,
+        .identifier, .equal,         .less_than,   .identifier, .slash,      .greater_than,   .greater_than,
+        .open_brace, .regex_literal, .close_brace, .less_than,  .slash,      .identifier,     .greater_than,
+    });
+}
+
+test "Scanner: JSX names keep their parts and types" {
+    try expectKinds("<a.b-c d e:f={1}></a.b-c>", &.{
+        .less_than,    .identifier,   .dot,        .identifier, .minus,      .identifier,     .identifier,
+        .identifier,   .colon,        .identifier, .equal,      .open_brace, .number_literal, .close_brace,
+        .greater_than, .less_than,    .slash,      .identifier, .dot,        .identifier,     .minus,
+        .identifier,   .greater_than,
+    });
+    try expectKinds("<A<B<C>> d/>", &.{
+        .less_than,    .identifier,   .less_than,  .identifier, .less_than,    .identifier,
+        .greater_than, .greater_than, .identifier, .slash,      .greater_than,
+    });
+}
+
+test "Scanner: comparisons and type parameters are not JSX" {
+    try expectKinds("(a)<b", &.{ .open_paren, .identifier, .close_paren, .less_than, .identifier });
+    try expectKinds("x=<T,>(a)", &.{ .identifier, .equal, .less_than, .identifier, .comma, .greater_than, .open_paren, .identifier, .close_paren });
+}
+
+test "Scanner: an element that never closes is malformed" {
+    var s = Scanner.init(t.allocator, "x = <p>text");
+    s.setInJsxContext(true);
+    defer s.deinit(t.allocator);
+    var toks = try s.tokenize(t.allocator);
+    defer toks.deinit(t.allocator);
+    try t.expect(s.jsx_malformed);
 }

@@ -203,15 +203,13 @@ def is_skipped_output(output: str, is_bun_test: bool) -> bool:
     if "1..0 # Skipped:" in output or "# Skipped:" in output:
         return True
     if is_bun_test:
-        # home-tool test prints: PASS <file> (X pass, Y skip, Z todo)
+        # The report ends with one count per line, as in Bun: " 3 pass", " 0 fail".
         # If 0 tests actually ran & passed (e.g. describe.if(isLinux) or missing Postgres/Redis),
         # classify honestly as skipped, NEVER passed.
-        m = re.search(r"\((\d+)\s+pass,\s*(\d+)\s+skip,\s*(\d+)\s+todo\)", output)
-        if m:
-            return int(m.group(1)) == 0
-        m2 = re.search(r"(\d+)\s+pass,\s*(\d+)\s+fail(?:,\s*(\d+)\s+skip)?", output)
-        if m2:
-            return int(m2.group(1)) == 0 and int(m2.group(2)) == 0
+        passed = re.findall(r"^ (\d+) pass$", output, re.M)
+        failed = re.findall(r"^ (\d+) fail$", output, re.M)
+        if passed and failed:
+            return int(passed[-1]) == 0 and int(failed[-1]) == 0
     return False
 
 

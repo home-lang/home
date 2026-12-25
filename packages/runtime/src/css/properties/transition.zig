@@ -103,6 +103,46 @@ pub const Transition = struct {
     }
 };
 
+/// A value for the [view-transition-name](https://drafts.csswg.org/css-view-transitions-2/#view-transition-name-prop) property.
+pub const ViewTransitionName = union(enum) {
+    none,
+    auto,
+    @"match-element",
+    /// Scoped in CSS modules like the names in `::view-transition-*()`, so the two keep matching.
+    custom: css.css_values.ident.CustomIdent,
+
+    pub const parse = css.DeriveParse(@This()).parse;
+    pub const toCss = css.DeriveToCss(@This()).toCss;
+
+    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
+        return css.implementEql(@This(), lhs, rhs);
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+};
+
+/// A value for the [view-transition-group](https://drafts.csswg.org/css-view-transitions-2/#view-transition-group-prop) property.
+pub const ViewTransitionGroup = union(enum) {
+    normal,
+    contain,
+    nearest,
+    /// The `view-transition-name` of an ancestor.
+    custom: css.css_values.ident.CustomIdent,
+
+    pub const parse = css.DeriveParse(@This()).parse;
+    pub const toCss = css.DeriveToCss(@This()).toCss;
+
+    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
+        return css.implementEql(@This(), lhs, rhs);
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+};
+
 pub const TransitionHandler = struct {
     properties: ?struct { SmallList(PropertyId, 1), VendorPrefix } = null,
     durations: ?struct { SmallList(Time, 1), VendorPrefix } = null,

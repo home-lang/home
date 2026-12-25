@@ -11,6 +11,9 @@ const Targets = css.targets.Targets;
 const Feature = css.prefixes.Feature;
 
 const ColorScheme = css.css_properties.ui.ColorScheme;
+const ViewTransitionName = transition.ViewTransitionName;
+const ViewTransitionGroup = transition.ViewTransitionGroup;
+const NoneOrCustomIdentList = css.css_values.ident.NoneOrCustomIdentList;
 
 const TransformList = css.css_properties.transform.TransformList;
 const TransformStyle = css.css_properties.transform.TransformStyle;
@@ -139,6 +142,8 @@ const LineHeight = font.LineHeight;
 const Font = font.Font;
 // const VerticalAlign = font.VerticalAlign;
 const Transition = transition.Transition;
+const Animation = animation.Animation;
+const AnimationName = animation.AnimationName;
 // const AnimationNameList = animation.AnimationNameList;
 // const AnimationList = animation.AnimationList;
 // const AnimationIterationCount = animation.AnimationIterationCount;
@@ -437,6 +442,8 @@ pub const Property = union(PropertyIdTag) {
     @"transition-delay": struct { SmallList(Time, 1), VendorPrefix },
     @"transition-timing-function": struct { SmallList(EasingFunction, 1), VendorPrefix },
     transition: struct { SmallList(Transition, 1), VendorPrefix },
+    @"animation-name": struct { SmallList(AnimationName, 1), VendorPrefix },
+    animation: struct { SmallList(Animation, 1), VendorPrefix },
     transform: struct { TransformList, VendorPrefix },
     @"transform-origin": struct { Position, VendorPrefix },
     @"transform-style": struct { TransformStyle, VendorPrefix },
@@ -480,6 +487,9 @@ pub const Property = union(PropertyIdTag) {
     @"mask-box-image-outset": struct { Rect(LengthOrNumber), VendorPrefix },
     @"mask-box-image-repeat": struct { BorderImageRepeat, VendorPrefix },
     @"color-scheme": ColorScheme,
+    @"view-transition-name": ViewTransitionName,
+    @"view-transition-class": NoneOrCustomIdentList,
+    @"view-transition-group": ViewTransitionGroup,
     all: CSSWideKeyword,
     unparsed: UnparsedProperty,
     custom: CustomProperty,
@@ -3602,6 +3612,38 @@ pub const Property = union(PropertyIdTag) {
                 compile_error = compile_error ++ @typeName(SmallList(Transition, 1)) ++ ": does not have a eql() function.\n";
             }
 
+            if (!@hasDecl(SmallList(AnimationName, 1), "deepClone")) {
+                compile_error = compile_error ++ @typeName(SmallList(AnimationName, 1)) ++ ": does not have a deepClone() function.\n";
+            }
+
+            if (!@hasDecl(SmallList(AnimationName, 1), "parse")) {
+                compile_error = compile_error ++ @typeName(SmallList(AnimationName, 1)) ++ ": does not have a parse() function.\n";
+            }
+
+            if (!@hasDecl(SmallList(AnimationName, 1), "toCss")) {
+                compile_error = compile_error ++ @typeName(SmallList(AnimationName, 1)) ++ ": does not have a toCss() function.\n";
+            }
+
+            if (!@hasDecl(SmallList(AnimationName, 1), "eql")) {
+                compile_error = compile_error ++ @typeName(SmallList(AnimationName, 1)) ++ ": does not have a eql() function.\n";
+            }
+
+            if (!@hasDecl(SmallList(Animation, 1), "deepClone")) {
+                compile_error = compile_error ++ @typeName(SmallList(Animation, 1)) ++ ": does not have a deepClone() function.\n";
+            }
+
+            if (!@hasDecl(SmallList(Animation, 1), "parse")) {
+                compile_error = compile_error ++ @typeName(SmallList(Animation, 1)) ++ ": does not have a parse() function.\n";
+            }
+
+            if (!@hasDecl(SmallList(Animation, 1), "toCss")) {
+                compile_error = compile_error ++ @typeName(SmallList(Animation, 1)) ++ ": does not have a toCss() function.\n";
+            }
+
+            if (!@hasDecl(SmallList(Animation, 1), "eql")) {
+                compile_error = compile_error ++ @typeName(SmallList(Animation, 1)) ++ ": does not have a eql() function.\n";
+            }
+
             if (!@hasDecl(TransformList, "deepClone")) {
                 compile_error = compile_error ++ @typeName(TransformList) ++ ": does not have a deepClone() function.\n";
             }
@@ -4288,6 +4330,54 @@ pub const Property = union(PropertyIdTag) {
 
             if (!@hasDecl(ColorScheme, "eql")) {
                 compile_error = compile_error ++ @typeName(ColorScheme) ++ ": does not have a eql() function.\n";
+            }
+
+            if (!@hasDecl(ViewTransitionName, "deepClone")) {
+                compile_error = compile_error ++ @typeName(ViewTransitionName) ++ ": does not have a deepClone() function.\n";
+            }
+
+            if (!@hasDecl(ViewTransitionName, "parse")) {
+                compile_error = compile_error ++ @typeName(ViewTransitionName) ++ ": does not have a parse() function.\n";
+            }
+
+            if (!@hasDecl(ViewTransitionName, "toCss")) {
+                compile_error = compile_error ++ @typeName(ViewTransitionName) ++ ": does not have a toCss() function.\n";
+            }
+
+            if (!@hasDecl(ViewTransitionName, "eql")) {
+                compile_error = compile_error ++ @typeName(ViewTransitionName) ++ ": does not have a eql() function.\n";
+            }
+
+            if (!@hasDecl(NoneOrCustomIdentList, "deepClone")) {
+                compile_error = compile_error ++ @typeName(NoneOrCustomIdentList) ++ ": does not have a deepClone() function.\n";
+            }
+
+            if (!@hasDecl(NoneOrCustomIdentList, "parse")) {
+                compile_error = compile_error ++ @typeName(NoneOrCustomIdentList) ++ ": does not have a parse() function.\n";
+            }
+
+            if (!@hasDecl(NoneOrCustomIdentList, "toCss")) {
+                compile_error = compile_error ++ @typeName(NoneOrCustomIdentList) ++ ": does not have a toCss() function.\n";
+            }
+
+            if (!@hasDecl(NoneOrCustomIdentList, "eql")) {
+                compile_error = compile_error ++ @typeName(NoneOrCustomIdentList) ++ ": does not have a eql() function.\n";
+            }
+
+            if (!@hasDecl(ViewTransitionGroup, "deepClone")) {
+                compile_error = compile_error ++ @typeName(ViewTransitionGroup) ++ ": does not have a deepClone() function.\n";
+            }
+
+            if (!@hasDecl(ViewTransitionGroup, "parse")) {
+                compile_error = compile_error ++ @typeName(ViewTransitionGroup) ++ ": does not have a parse() function.\n";
+            }
+
+            if (!@hasDecl(ViewTransitionGroup, "toCss")) {
+                compile_error = compile_error ++ @typeName(ViewTransitionGroup) ++ ": does not have a toCss() function.\n";
+            }
+
+            if (!@hasDecl(ViewTransitionGroup, "eql")) {
+                compile_error = compile_error ++ @typeName(ViewTransitionGroup) ++ ": does not have a eql() function.\n";
             }
 
             const final_compile_error = compile_error;
@@ -5727,6 +5817,20 @@ pub const Property = union(PropertyIdTag) {
                     }
                 }
             },
+            .@"animation-name" => |pre| {
+                if (css.generic.parseWithOptions(SmallList(AnimationName, 1), input, options).asValue()) |c| {
+                    if (input.expectExhausted().isOk()) {
+                        return .{ .result = .{ .@"animation-name" = .{ c, pre } } };
+                    }
+                }
+            },
+            .animation => |pre| {
+                if (css.generic.parseWithOptions(SmallList(Animation, 1), input, options).asValue()) |c| {
+                    if (input.expectExhausted().isOk()) {
+                        return .{ .result = .{ .animation = .{ c, pre } } };
+                    }
+                }
+            },
             .transform => |pre| {
                 if (css.generic.parseWithOptions(TransformList, input, options).asValue()) |c| {
                     if (input.expectExhausted().isOk()) {
@@ -6028,6 +6132,27 @@ pub const Property = union(PropertyIdTag) {
                     }
                 }
             },
+            .@"view-transition-name" => {
+                if (css.generic.parseWithOptions(ViewTransitionName, input, options).asValue()) |c| {
+                    if (input.expectExhausted().isOk()) {
+                        return .{ .result = .{ .@"view-transition-name" = c } };
+                    }
+                }
+            },
+            .@"view-transition-class" => {
+                if (css.generic.parseWithOptions(NoneOrCustomIdentList, input, options).asValue()) |c| {
+                    if (input.expectExhausted().isOk()) {
+                        return .{ .result = .{ .@"view-transition-class" = c } };
+                    }
+                }
+            },
+            .@"view-transition-group" => {
+                if (css.generic.parseWithOptions(ViewTransitionGroup, input, options).asValue()) |c| {
+                    if (input.expectExhausted().isOk()) {
+                        return .{ .result = .{ .@"view-transition-group" = c } };
+                    }
+                }
+            },
             .all => return .{ .result = .{ .all = switch (CSSWideKeyword.parse(input)) {
                 .result => |v| v,
                 .err => |e| return .{ .err = e },
@@ -6255,6 +6380,8 @@ pub const Property = union(PropertyIdTag) {
             .@"transition-delay" => |*v| PropertyId{ .@"transition-delay" = v[1] },
             .@"transition-timing-function" => |*v| PropertyId{ .@"transition-timing-function" = v[1] },
             .transition => |*v| PropertyId{ .transition = v[1] },
+            .@"animation-name" => |*v| PropertyId{ .@"animation-name" = v[1] },
+            .animation => |*v| PropertyId{ .animation = v[1] },
             .transform => |*v| PropertyId{ .transform = v[1] },
             .@"transform-origin" => |*v| PropertyId{ .@"transform-origin" = v[1] },
             .@"transform-style" => |*v| PropertyId{ .@"transform-style" = v[1] },
@@ -6298,6 +6425,9 @@ pub const Property = union(PropertyIdTag) {
             .@"mask-box-image-outset" => |*v| PropertyId{ .@"mask-box-image-outset" = v[1] },
             .@"mask-box-image-repeat" => |*v| PropertyId{ .@"mask-box-image-repeat" = v[1] },
             .@"color-scheme" => .@"color-scheme",
+            .@"view-transition-name" => .@"view-transition-name",
+            .@"view-transition-class" => .@"view-transition-class",
+            .@"view-transition-group" => .@"view-transition-group",
             .all => PropertyId.all,
             .unparsed => |unparsed| unparsed.property_id,
             .custom => |c| .{ .custom = c.name },
@@ -6509,6 +6639,8 @@ pub const Property = union(PropertyIdTag) {
             .@"transition-delay" => |*v| .{ .@"transition-delay" = .{ v[0].deepClone(allocator), v[1] } },
             .@"transition-timing-function" => |*v| .{ .@"transition-timing-function" = .{ v[0].deepClone(allocator), v[1] } },
             .transition => |*v| .{ .transition = .{ v[0].deepClone(allocator), v[1] } },
+            .@"animation-name" => |*v| .{ .@"animation-name" = .{ v[0].deepClone(allocator), v[1] } },
+            .animation => |*v| .{ .animation = .{ v[0].deepClone(allocator), v[1] } },
             .transform => |*v| .{ .transform = .{ v[0].deepClone(allocator), v[1] } },
             .@"transform-origin" => |*v| .{ .@"transform-origin" = .{ v[0].deepClone(allocator), v[1] } },
             .@"transform-style" => |*v| .{ .@"transform-style" = .{ v[0].deepClone(allocator), v[1] } },
@@ -6552,6 +6684,9 @@ pub const Property = union(PropertyIdTag) {
             .@"mask-box-image-outset" => |*v| .{ .@"mask-box-image-outset" = .{ v[0].deepClone(allocator), v[1] } },
             .@"mask-box-image-repeat" => |*v| .{ .@"mask-box-image-repeat" = .{ v[0].deepClone(allocator), v[1] } },
             .@"color-scheme" => |*v| .{ .@"color-scheme" = v.deepClone(allocator) },
+            .@"view-transition-name" => |*v| .{ .@"view-transition-name" = v.deepClone(allocator) },
+            .@"view-transition-class" => |*v| .{ .@"view-transition-class" = v.deepClone(allocator) },
+            .@"view-transition-group" => |*v| .{ .@"view-transition-group" = v.deepClone(allocator) },
             .all => |*a| return .{ .all = a.deepClone(allocator) },
             .unparsed => |*u| return .{ .unparsed = u.deepClone(allocator) },
             .custom => |*c| return .{ .custom = c.deepClone(allocator) },
@@ -6773,6 +6908,8 @@ pub const Property = union(PropertyIdTag) {
             .@"transition-delay" => |*x| .{ "transition-delay", x.@"1" },
             .@"transition-timing-function" => |*x| .{ "transition-timing-function", x.@"1" },
             .transition => |*x| .{ "transition", x.@"1" },
+            .@"animation-name" => |*x| .{ "animation-name", x.@"1" },
+            .animation => |*x| .{ "animation", x.@"1" },
             .transform => |*x| .{ "transform", x.@"1" },
             .@"transform-origin" => |*x| .{ "transform-origin", x.@"1" },
             .@"transform-style" => |*x| .{ "transform-style", x.@"1" },
@@ -6816,6 +6953,9 @@ pub const Property = union(PropertyIdTag) {
             .@"mask-box-image-outset" => |*x| .{ "mask-box-image-outset", x.@"1" },
             .@"mask-box-image-repeat" => |*x| .{ "mask-box-image-repeat", x.@"1" },
             .@"color-scheme" => .{ "color-scheme", VendorPrefix{ .none = true } },
+            .@"view-transition-name" => .{ "view-transition-name", VendorPrefix{ .none = true } },
+            .@"view-transition-class" => .{ "view-transition-class", VendorPrefix{ .none = true } },
+            .@"view-transition-group" => .{ "view-transition-group", VendorPrefix{ .none = true } },
             .all => .{ "all", VendorPrefix{ .none = true } },
             .unparsed => |*unparsed| brk: {
                 var prefix = unparsed.property_id.prefix();
@@ -7034,6 +7174,8 @@ pub const Property = union(PropertyIdTag) {
             .@"transition-delay" => |*value| value[0].toCss(dest),
             .@"transition-timing-function" => |*value| value[0].toCss(dest),
             .transition => |*value| value[0].toCss(dest),
+            .@"animation-name" => |*value| value[0].toCss(dest),
+            .animation => |*value| value[0].toCss(dest),
             .transform => |*value| value[0].toCss(dest),
             .@"transform-origin" => |*value| value[0].toCss(dest),
             .@"transform-style" => |*value| value[0].toCss(dest),
@@ -7077,6 +7219,9 @@ pub const Property = union(PropertyIdTag) {
             .@"mask-box-image-outset" => |*value| value[0].toCss(dest),
             .@"mask-box-image-repeat" => |*value| value[0].toCss(dest),
             .@"color-scheme" => |*value| value.toCss(dest),
+            .@"view-transition-name" => |*value| value.toCss(dest),
+            .@"view-transition-class" => |*value| value.toCss(dest),
+            .@"view-transition-group" => |*value| value.toCss(dest),
             .all => |*keyword| keyword.toCss(dest),
             .unparsed => |*unparsed| unparsed.value.toCss(dest, false),
             .custom => |*c| c.value.toCss(dest, c.name == .custom),
@@ -7160,7 +7305,7 @@ pub const Property = union(PropertyIdTag) {
     }
 
     pub fn eql(lhs: *const Property, rhs: *const Property) bool {
-        if (@intFromEnum(lhs.*) != @intFromEnum(rhs.*)) return false;
+        if (@backingInt(lhs.*) != @backingInt(rhs.*)) return false;
         return switch (lhs.*) {
             .@"background-color" => |*v| css.generic.eql(CssColor, v, &rhs.@"background-color"),
             .@"background-image" => |*v| css.generic.eql(SmallList(Image, 1), v, &rhs.@"background-image"),
@@ -7365,6 +7510,8 @@ pub const Property = union(PropertyIdTag) {
             .@"transition-delay" => |*v| css.generic.eql(SmallList(Time, 1), &v[0], &rhs.@"transition-delay"[0]) and (v[1] == rhs.@"transition-delay"[1]),
             .@"transition-timing-function" => |*v| css.generic.eql(SmallList(EasingFunction, 1), &v[0], &rhs.@"transition-timing-function"[0]) and (v[1] == rhs.@"transition-timing-function"[1]),
             .transition => |*v| css.generic.eql(SmallList(Transition, 1), &v[0], &rhs.transition[0]) and (v[1] == rhs.transition[1]),
+            .@"animation-name" => |*v| css.generic.eql(SmallList(AnimationName, 1), &v[0], &rhs.@"animation-name"[0]) and (v[1] == rhs.@"animation-name"[1]),
+            .animation => |*v| css.generic.eql(SmallList(Animation, 1), &v[0], &rhs.animation[0]) and (v[1] == rhs.animation[1]),
             .transform => |*v| css.generic.eql(TransformList, &v[0], &rhs.transform[0]) and (v[1] == rhs.transform[1]),
             .@"transform-origin" => |*v| css.generic.eql(Position, &v[0], &rhs.@"transform-origin"[0]) and (v[1] == rhs.@"transform-origin"[1]),
             .@"transform-style" => |*v| css.generic.eql(TransformStyle, &v[0], &rhs.@"transform-style"[0]) and (v[1] == rhs.@"transform-style"[1]),
@@ -7408,6 +7555,9 @@ pub const Property = union(PropertyIdTag) {
             .@"mask-box-image-outset" => |*v| css.generic.eql(Rect(LengthOrNumber), &v[0], &rhs.@"mask-box-image-outset"[0]) and (v[1] == rhs.@"mask-box-image-outset"[1]),
             .@"mask-box-image-repeat" => |*v| css.generic.eql(BorderImageRepeat, &v[0], &rhs.@"mask-box-image-repeat"[0]) and (v[1] == rhs.@"mask-box-image-repeat"[1]),
             .@"color-scheme" => |*v| css.generic.eql(ColorScheme, v, &rhs.@"color-scheme"),
+            .@"view-transition-name" => |*v| css.generic.eql(ViewTransitionName, v, &rhs.@"view-transition-name"),
+            .@"view-transition-class" => |*v| css.generic.eql(NoneOrCustomIdentList, v, &rhs.@"view-transition-class"),
+            .@"view-transition-group" => |*v| css.generic.eql(ViewTransitionGroup, v, &rhs.@"view-transition-group"),
             .unparsed => |*u| u.eql(&rhs.unparsed),
             .all => true,
             .custom => |*c| c.eql(&rhs.custom),
@@ -7618,6 +7768,8 @@ pub const PropertyId = union(PropertyIdTag) {
     @"transition-delay": VendorPrefix,
     @"transition-timing-function": VendorPrefix,
     transition: VendorPrefix,
+    @"animation-name": VendorPrefix,
+    animation: VendorPrefix,
     transform: VendorPrefix,
     @"transform-origin": VendorPrefix,
     @"transform-style": VendorPrefix,
@@ -7661,6 +7813,9 @@ pub const PropertyId = union(PropertyIdTag) {
     @"mask-box-image-outset": VendorPrefix,
     @"mask-box-image-repeat": VendorPrefix,
     @"color-scheme",
+    @"view-transition-name",
+    @"view-transition-class",
+    @"view-transition-group",
     all,
     unparsed,
     custom: CustomPropertyName,
@@ -7882,6 +8037,8 @@ pub const PropertyId = union(PropertyIdTag) {
             .@"transition-delay" => |p| p,
             .@"transition-timing-function" => |p| p,
             .transition => |p| p,
+            .@"animation-name" => |p| p,
+            .animation => |p| p,
             .transform => |p| p,
             .@"transform-origin" => |p| p,
             .@"transform-style" => |p| p,
@@ -7925,12 +8082,15 @@ pub const PropertyId = union(PropertyIdTag) {
             .@"mask-box-image-outset" => |p| p,
             .@"mask-box-image-repeat" => |p| p,
             .@"color-scheme" => .empty,
+            .@"view-transition-name" => .empty,
+            .@"view-transition-class" => .empty,
+            .@"view-transition-group" => .empty,
             .all, .custom, .unparsed => .empty,
         };
     }
 
     pub fn fromNameAndPrefix(name1: []const u8, pre: VendorPrefix) ?PropertyId {
-        const Enum = enum { @"background-color", @"background-image", @"background-position-x", @"background-position-y", @"background-position", @"background-size", @"background-repeat", @"background-attachment", @"background-clip", @"background-origin", background, @"box-shadow", opacity, color, display, visibility, width, height, @"min-width", @"min-height", @"max-width", @"max-height", @"block-size", @"inline-size", @"min-block-size", @"min-inline-size", @"max-block-size", @"max-inline-size", @"box-sizing", @"aspect-ratio", overflow, @"overflow-x", @"overflow-y", @"text-overflow", position, top, bottom, left, right, @"inset-block-start", @"inset-block-end", @"inset-inline-start", @"inset-inline-end", @"inset-block", @"inset-inline", inset, @"border-spacing", @"border-top-color", @"border-bottom-color", @"border-left-color", @"border-right-color", @"border-block-start-color", @"border-block-end-color", @"border-inline-start-color", @"border-inline-end-color", @"border-top-style", @"border-bottom-style", @"border-left-style", @"border-right-style", @"border-block-start-style", @"border-block-end-style", @"border-inline-start-style", @"border-inline-end-style", @"border-top-width", @"border-bottom-width", @"border-left-width", @"border-right-width", @"border-block-start-width", @"border-block-end-width", @"border-inline-start-width", @"border-inline-end-width", @"border-top-left-radius", @"border-top-right-radius", @"border-bottom-left-radius", @"border-bottom-right-radius", @"border-start-start-radius", @"border-start-end-radius", @"border-end-start-radius", @"border-end-end-radius", @"border-radius", @"border-image-source", @"border-image-outset", @"border-image-repeat", @"border-image-width", @"border-image-slice", @"border-image", @"border-color", @"border-style", @"border-width", @"border-block-color", @"border-block-style", @"border-block-width", @"border-inline-color", @"border-inline-style", @"border-inline-width", border, @"border-top", @"border-bottom", @"border-left", @"border-right", @"border-block", @"border-block-start", @"border-block-end", @"border-inline", @"border-inline-start", @"border-inline-end", outline, @"outline-color", @"outline-style", @"outline-width", @"flex-direction", @"flex-wrap", @"flex-flow", @"flex-grow", @"flex-shrink", @"flex-basis", flex, order, @"align-content", @"justify-content", @"place-content", @"align-self", @"justify-self", @"place-self", @"align-items", @"justify-items", @"place-items", @"row-gap", @"column-gap", gap, @"box-orient", @"box-direction", @"box-ordinal-group", @"box-align", @"box-flex", @"box-flex-group", @"box-pack", @"box-lines", @"flex-pack", @"flex-order", @"flex-align", @"flex-item-align", @"flex-line-pack", @"flex-positive", @"flex-negative", @"flex-preferred-size", @"margin-top", @"margin-bottom", @"margin-left", @"margin-right", @"margin-block-start", @"margin-block-end", @"margin-inline-start", @"margin-inline-end", @"margin-block", @"margin-inline", margin, @"padding-top", @"padding-bottom", @"padding-left", @"padding-right", @"padding-block-start", @"padding-block-end", @"padding-inline-start", @"padding-inline-end", @"padding-block", @"padding-inline", padding, @"scroll-margin-top", @"scroll-margin-bottom", @"scroll-margin-left", @"scroll-margin-right", @"scroll-margin-block-start", @"scroll-margin-block-end", @"scroll-margin-inline-start", @"scroll-margin-inline-end", @"scroll-margin-block", @"scroll-margin-inline", @"scroll-margin", @"scroll-padding-top", @"scroll-padding-bottom", @"scroll-padding-left", @"scroll-padding-right", @"scroll-padding-block-start", @"scroll-padding-block-end", @"scroll-padding-inline-start", @"scroll-padding-inline-end", @"scroll-padding-block", @"scroll-padding-inline", @"scroll-padding", @"font-weight", @"font-size", @"font-stretch", @"font-family", @"font-style", @"font-variant-caps", @"line-height", font, @"transition-property", @"transition-duration", @"transition-delay", @"transition-timing-function", transition, transform, @"transform-origin", @"transform-style", @"transform-box", @"backface-visibility", perspective, @"perspective-origin", translate, rotate, scale, @"text-decoration-color", @"text-emphasis-color", @"text-shadow", direction, composes, @"mask-image", @"mask-mode", @"mask-repeat", @"mask-position-x", @"mask-position-y", @"mask-position", @"mask-clip", @"mask-origin", @"mask-size", @"mask-composite", @"mask-type", mask, @"mask-border-source", @"mask-border-mode", @"mask-border-slice", @"mask-border-width", @"mask-border-outset", @"mask-border-repeat", @"mask-border", @"-webkit-mask-composite", @"mask-source-type", @"mask-box-image", @"mask-box-image-source", @"mask-box-image-slice", @"mask-box-image-width", @"mask-box-image-outset", @"mask-box-image-repeat", @"color-scheme" };
+        const Enum = enum { @"background-color", @"background-image", @"background-position-x", @"background-position-y", @"background-position", @"background-size", @"background-repeat", @"background-attachment", @"background-clip", @"background-origin", background, @"box-shadow", opacity, color, display, visibility, width, height, @"min-width", @"min-height", @"max-width", @"max-height", @"block-size", @"inline-size", @"min-block-size", @"min-inline-size", @"max-block-size", @"max-inline-size", @"box-sizing", @"aspect-ratio", overflow, @"overflow-x", @"overflow-y", @"text-overflow", position, top, bottom, left, right, @"inset-block-start", @"inset-block-end", @"inset-inline-start", @"inset-inline-end", @"inset-block", @"inset-inline", inset, @"border-spacing", @"border-top-color", @"border-bottom-color", @"border-left-color", @"border-right-color", @"border-block-start-color", @"border-block-end-color", @"border-inline-start-color", @"border-inline-end-color", @"border-top-style", @"border-bottom-style", @"border-left-style", @"border-right-style", @"border-block-start-style", @"border-block-end-style", @"border-inline-start-style", @"border-inline-end-style", @"border-top-width", @"border-bottom-width", @"border-left-width", @"border-right-width", @"border-block-start-width", @"border-block-end-width", @"border-inline-start-width", @"border-inline-end-width", @"border-top-left-radius", @"border-top-right-radius", @"border-bottom-left-radius", @"border-bottom-right-radius", @"border-start-start-radius", @"border-start-end-radius", @"border-end-start-radius", @"border-end-end-radius", @"border-radius", @"border-image-source", @"border-image-outset", @"border-image-repeat", @"border-image-width", @"border-image-slice", @"border-image", @"border-color", @"border-style", @"border-width", @"border-block-color", @"border-block-style", @"border-block-width", @"border-inline-color", @"border-inline-style", @"border-inline-width", border, @"border-top", @"border-bottom", @"border-left", @"border-right", @"border-block", @"border-block-start", @"border-block-end", @"border-inline", @"border-inline-start", @"border-inline-end", outline, @"outline-color", @"outline-style", @"outline-width", @"flex-direction", @"flex-wrap", @"flex-flow", @"flex-grow", @"flex-shrink", @"flex-basis", flex, order, @"align-content", @"justify-content", @"place-content", @"align-self", @"justify-self", @"place-self", @"align-items", @"justify-items", @"place-items", @"row-gap", @"column-gap", gap, @"box-orient", @"box-direction", @"box-ordinal-group", @"box-align", @"box-flex", @"box-flex-group", @"box-pack", @"box-lines", @"flex-pack", @"flex-order", @"flex-align", @"flex-item-align", @"flex-line-pack", @"flex-positive", @"flex-negative", @"flex-preferred-size", @"margin-top", @"margin-bottom", @"margin-left", @"margin-right", @"margin-block-start", @"margin-block-end", @"margin-inline-start", @"margin-inline-end", @"margin-block", @"margin-inline", margin, @"padding-top", @"padding-bottom", @"padding-left", @"padding-right", @"padding-block-start", @"padding-block-end", @"padding-inline-start", @"padding-inline-end", @"padding-block", @"padding-inline", padding, @"scroll-margin-top", @"scroll-margin-bottom", @"scroll-margin-left", @"scroll-margin-right", @"scroll-margin-block-start", @"scroll-margin-block-end", @"scroll-margin-inline-start", @"scroll-margin-inline-end", @"scroll-margin-block", @"scroll-margin-inline", @"scroll-margin", @"scroll-padding-top", @"scroll-padding-bottom", @"scroll-padding-left", @"scroll-padding-right", @"scroll-padding-block-start", @"scroll-padding-block-end", @"scroll-padding-inline-start", @"scroll-padding-inline-end", @"scroll-padding-block", @"scroll-padding-inline", @"scroll-padding", @"font-weight", @"font-size", @"font-stretch", @"font-family", @"font-style", @"font-variant-caps", @"line-height", font, @"transition-property", @"transition-duration", @"transition-delay", @"transition-timing-function", transition, @"animation-name", animation, transform, @"transform-origin", @"transform-style", @"transform-box", @"backface-visibility", perspective, @"perspective-origin", translate, rotate, scale, @"text-decoration-color", @"text-emphasis-color", @"text-shadow", direction, composes, @"mask-image", @"mask-mode", @"mask-repeat", @"mask-position-x", @"mask-position-y", @"mask-position", @"mask-clip", @"mask-origin", @"mask-size", @"mask-composite", @"mask-type", mask, @"mask-border-source", @"mask-border-mode", @"mask-border-slice", @"mask-border-width", @"mask-border-outset", @"mask-border-repeat", @"mask-border", @"-webkit-mask-composite", @"mask-source-type", @"mask-box-image", @"mask-box-image-source", @"mask-box-image-slice", @"mask-box-image-width", @"mask-box-image-outset", @"mask-box-image-repeat", @"color-scheme", @"view-transition-name", @"view-transition-class", @"view-transition-group" };
         const Map = comptime bun.ComptimeEnumMap(Enum);
         if (Map.getASCIIICaseInsensitive(name1)) |prop| {
             switch (prop) {
@@ -8746,6 +8906,14 @@ pub const PropertyId = union(PropertyIdTag) {
                     const allowed_prefixes = VendorPrefix{ .none = true, .webkit = true, .moz = true, .ms = true };
                     if (bits.contains(VendorPrefix, allowed_prefixes, pre)) return .{ .transition = pre };
                 },
+                .@"animation-name" => {
+                    const allowed_prefixes = VendorPrefix{ .none = true, .webkit = true, .moz = true, .o = true, .ms = true };
+                    if (bits.contains(VendorPrefix, allowed_prefixes, pre)) return .{ .@"animation-name" = pre };
+                },
+                .animation => {
+                    const allowed_prefixes = VendorPrefix{ .none = true, .webkit = true, .moz = true, .o = true, .ms = true };
+                    if (bits.contains(VendorPrefix, allowed_prefixes, pre)) return .{ .animation = pre };
+                },
                 .transform => {
                     const allowed_prefixes = VendorPrefix{ .none = true, .webkit = true, .moz = true, .ms = true, .o = true };
                     if (bits.contains(VendorPrefix, allowed_prefixes, pre)) return .{ .transform = pre };
@@ -8917,6 +9085,18 @@ pub const PropertyId = union(PropertyIdTag) {
                 .@"color-scheme" => {
                     const allowed_prefixes = VendorPrefix{ .none = true };
                     if (bits.contains(VendorPrefix, allowed_prefixes, pre)) return .@"color-scheme";
+                },
+                .@"view-transition-name" => {
+                    const allowed_prefixes = VendorPrefix{ .none = true };
+                    if (bits.contains(VendorPrefix, allowed_prefixes, pre)) return .@"view-transition-name";
+                },
+                .@"view-transition-class" => {
+                    const allowed_prefixes = VendorPrefix{ .none = true };
+                    if (bits.contains(VendorPrefix, allowed_prefixes, pre)) return .@"view-transition-class";
+                },
+                .@"view-transition-group" => {
+                    const allowed_prefixes = VendorPrefix{ .none = true };
+                    if (bits.contains(VendorPrefix, allowed_prefixes, pre)) return .@"view-transition-group";
                 },
             }
         }
@@ -9129,6 +9309,8 @@ pub const PropertyId = union(PropertyIdTag) {
             .@"transition-delay" => .{ .@"transition-delay" = pre },
             .@"transition-timing-function" => .{ .@"transition-timing-function" = pre },
             .transition => .{ .transition = pre },
+            .@"animation-name" => .{ .@"animation-name" = pre },
+            .animation => .{ .animation = pre },
             .transform => .{ .transform = pre },
             .@"transform-origin" => .{ .@"transform-origin" = pre },
             .@"transform-style" => .{ .@"transform-style" = pre },
@@ -9172,6 +9354,9 @@ pub const PropertyId = union(PropertyIdTag) {
             .@"mask-box-image-outset" => .{ .@"mask-box-image-outset" = pre },
             .@"mask-box-image-repeat" => .{ .@"mask-box-image-repeat" = pre },
             .@"color-scheme" => .@"color-scheme",
+            .@"view-transition-name" => .@"view-transition-name",
+            .@"view-transition-class" => .@"view-transition-class",
+            .@"view-transition-group" => .@"view-transition-group",
             else => this.*,
         };
     }
@@ -9193,10 +9378,10 @@ pub const PropertyId = union(PropertyIdTag) {
     }
 
     pub fn eql(lhs: *const PropertyId, rhs: *const PropertyId) bool {
-        if (@intFromEnum(lhs.*) != @intFromEnum(rhs.*)) return false;
+        if (@backingInt(lhs.*) != @backingInt(rhs.*)) return false;
         const enum_fields = comptime bun.meta.EnumFields(PropertyId);
         inline for (enum_fields, bun.meta.fieldsOf(PropertyId)) |enum_field, union_field| {
-            if (enum_field.value == @intFromEnum(lhs.*)) {
+            if (enum_field.value == @backingInt(lhs.*)) {
                 if (comptime union_field.type == css.VendorPrefix) {
                     return @field(lhs, union_field.name) == @field(rhs, union_field.name);
                 } else {
@@ -9208,7 +9393,7 @@ pub const PropertyId = union(PropertyIdTag) {
     }
 
     pub fn hash(this: *const PropertyId, hasher: *std.hash.Wyhash) void {
-        const tag = @intFromEnum(this.*);
+        const tag = @backingInt(this.*);
         hasher.update(std.mem.asBytes(&tag));
     }
 
@@ -9498,6 +9683,14 @@ pub const PropertyId = union(PropertyIdTag) {
                 x.* = targets.prefixes(x.*, Feature.transition);
             },
 
+            .@"animation-name" => |*x| {
+                x.* = targets.prefixes(x.*, Feature.animation_name);
+            },
+
+            .animation => |*x| {
+                x.* = targets.prefixes(x.*, Feature.animation);
+            },
+
             .transform => |*x| {
                 x.* = targets.prefixes(x.*, Feature.transform);
             },
@@ -9586,6 +9779,9 @@ pub const PropertyId = union(PropertyIdTag) {
             .@"mask-box-image-outset" => {},
             .@"mask-box-image-repeat" => {},
             .@"color-scheme" => {},
+            .@"view-transition-name" => {},
+            .@"view-transition-class" => {},
+            .@"view-transition-group" => {},
             else => {},
         }
     }
@@ -9794,6 +9990,8 @@ pub const PropertyIdTag = enum(u16) {
     @"transition-delay",
     @"transition-timing-function",
     transition,
+    @"animation-name",
+    animation,
     transform,
     @"transform-origin",
     @"transform-style",
@@ -9837,6 +10035,9 @@ pub const PropertyIdTag = enum(u16) {
     @"mask-box-image-outset",
     @"mask-box-image-repeat",
     @"color-scheme",
+    @"view-transition-name",
+    @"view-transition-class",
+    @"view-transition-group",
     all,
     unparsed,
     custom,
@@ -10048,6 +10249,8 @@ pub const PropertyIdTag = enum(u16) {
             .@"transition-delay" => true,
             .@"transition-timing-function" => true,
             .transition => true,
+            .@"animation-name" => true,
+            .animation => true,
             .transform => true,
             .@"transform-origin" => true,
             .@"transform-style" => true,
@@ -10091,6 +10294,9 @@ pub const PropertyIdTag = enum(u16) {
             .@"mask-box-image-outset" => true,
             .@"mask-box-image-repeat" => true,
             .@"color-scheme" => false,
+            .@"view-transition-name" => false,
+            .@"view-transition-class" => false,
+            .@"view-transition-group" => false,
             .unparsed => false,
             .custom => false,
             .all => false,
@@ -10304,6 +10510,8 @@ pub const PropertyIdTag = enum(u16) {
             .@"transition-delay" => SmallList(Time, 1),
             .@"transition-timing-function" => SmallList(EasingFunction, 1),
             .transition => SmallList(Transition, 1),
+            .@"animation-name" => SmallList(AnimationName, 1),
+            .animation => SmallList(Animation, 1),
             .transform => TransformList,
             .@"transform-origin" => Position,
             .@"transform-style" => TransformStyle,
@@ -10347,6 +10555,9 @@ pub const PropertyIdTag = enum(u16) {
             .@"mask-box-image-outset" => Rect(LengthOrNumber),
             .@"mask-box-image-repeat" => BorderImageRepeat,
             .@"color-scheme" => ColorScheme,
+            .@"view-transition-name" => ViewTransitionName,
+            .@"view-transition-class" => NoneOrCustomIdentList,
+            .@"view-transition-group" => ViewTransitionGroup,
             .all => CSSWideKeyword,
             .unparsed => UnparsedProperty,
             .custom => CustomProperty,

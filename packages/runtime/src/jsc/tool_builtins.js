@@ -103,12 +103,6 @@
     error.code = code;
     throw error;
   }
-  const nativeSha256 = globalThis.__home_tool_sha256;
-  delete globalThis.__home_tool_sha256;
-  const nativeCryptoHash = globalThis.__home_tool_crypto_hash;
-  const nativeCryptoHmac = globalThis.__home_tool_crypto_hmac;
-  const nativeCryptoPbkdf2 = globalThis.__home_tool_crypto_pbkdf2;
-  const nativeCryptoHkdf = globalThis.__home_tool_crypto_hkdf;
   const nativeCryptoTimingSafeEqual = globalThis.__home_tool_crypto_timing_safe_equal;
   const nativeCryptoAesGcm = globalThis.__home_tool_crypto_aes_gcm;
   const nativeCryptoAesKw = globalThis.__home_tool_crypto_aes_kw;
@@ -119,10 +113,6 @@
   const nativeCryptoPasswordVerify = globalThis.__home_tool_crypto_password_verify;
   const nativeCryptoEcdsa = globalThis.__home_tool_crypto_ecdsa;
   const nativeCryptoScrypt = globalThis.__home_tool_crypto_scrypt;
-  delete globalThis.__home_tool_crypto_hash;
-  delete globalThis.__home_tool_crypto_hmac;
-  delete globalThis.__home_tool_crypto_pbkdf2;
-  delete globalThis.__home_tool_crypto_hkdf;
   delete globalThis.__home_tool_crypto_timing_safe_equal;
   delete globalThis.__home_tool_crypto_aes_gcm;
   delete globalThis.__home_tool_crypto_aes_kw;
@@ -133,52 +123,6 @@
   delete globalThis.__home_tool_crypto_password_verify;
   delete globalThis.__home_tool_crypto_ecdsa;
   delete globalThis.__home_tool_crypto_scrypt;
-  const hashStates = new WeakMap();
-  function hashOptions(options) {
-    if (options === undefined || options === null) return;
-    if (typeof options !== 'object' ||
-      (Object.getPrototypeOf(options) !== null && Object.getPrototypeOf(options) !== Object.prototype) ||
-      Reflect.ownKeys(options).length !== 0)
-      unsupported('Home createHash supports default synchronous SHA-256 options only');
-  }
-  function hashState(hash) {
-    const state = hashStates.get(hash);
-    if (!state) nodeArgumentError('ERR_INVALID_THIS', 'Invalid Hash receiver');
-    if (state.finalized) {
-      const error = new Error('Digest already called');
-      error.code = 'ERR_CRYPTO_HASH_FINALIZED';
-      throw error;
-    }
-    return state;
-  }
-  const hashPrototype = {
-    update: function(data, inputEncoding) {
-      const state = hashState(this);
-      let bytes;
-      if (typeof data === 'string') bytes = bufferApi.Buffer.from(data, inputEncoding);
-      else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      else nodeArgumentError('ERR_INVALID_ARG_TYPE', 'Hash update requires a string or ArrayBuffer view');
-      if (nativeSha256(1, state.bytes, bytes) !== true) throw new Error('Native SHA-256 update failed');
-      return this;
-    },
-    digest: function(encoding) {
-      const state = hashState(this);
-      const bytes = nativeSha256(2, state.bytes);
-      if (!(bytes instanceof Uint8Array)) throw new Error('Native SHA-256 digest failed');
-      state.finalized = true;
-      state.bytes = null;
-      const result = bufferApi.Buffer.from(bytes);
-      if (typeof encoding !== 'string' || encoding === '' || encoding === 'buffer') return result;
-      return result.toString(encoding);
-    },
-    copy: function(options) {
-      const state = hashState(this);
-      hashOptions(options);
-      const hash = Object.create(hashPrototype);
-      hashStates.set(hash, { bytes: new Uint8Array(state.bytes), finalized: false });
-      return hash;
-    },
-  };
   const cryptoApi = {
     randomUUID: function(options) {
       // https://nodejs.org/api/crypto.html#cryptorandomuuidoptions
@@ -201,19 +145,6 @@
         result += hex[bytes[index] >> 4] + hex[bytes[index] & 15];
       }
       return result;
-    },
-    // https://nodejs.org/api/crypto.html#hashupdatedata-inputencoding
-    // Native state consumes each update immediately; input mutation and copy()
-    // cannot alter another digest. Stream/XOF/other algorithms stay unsupported.
-    createHash: function(algorithm, options) {
-      if (typeof algorithm !== 'string') nodeArgumentError('ERR_INVALID_ARG_TYPE', 'Hash algorithm must be a string');
-      if (algorithm.toLowerCase() !== 'sha256') unsupported('Home createHash currently implements SHA-256 only');
-      hashOptions(options);
-      const bytes = nativeSha256(0);
-      if (!(bytes instanceof Uint8Array)) throw new Error('Native SHA-256 initialization failed');
-      const hash = Object.create(hashPrototype);
-      hashStates.set(hash, { bytes, finalized: false });
-      return hash;
     },
     randomBytes: function(size, callback) {
       // https://nodejs.org/api/crypto.html#cryptorandombytessize-callback
@@ -630,66 +561,61 @@
   }
   fs.appendFileSync = appendFile;
   fs.writeFileSync = writeFile;
-  const STAT_NANOS_SYM = Symbol.for('home.fs.statNanos');
-  function defineInstantAccessor(target, name, ns) {
-    Object.defineProperty(target, name, {
-      configurable: true,
-      enumerable: false,
-      get() {
-        if (typeof globalThis.Temporal === 'object' && globalThis.Temporal && typeof globalThis.Temporal.Instant === 'function') {
-          return globalThis.Temporal.Instant.fromEpochNanoseconds(ns);
-        }
-        return undefined;
-      },
-    });
-  }
-  function statResult(result, asBigInt) {
-    const kind = result.kind;
-    delete result.kind;
-    delete result.identity;
-    const atimeNs = typeof result._atimeNs === 'string' ? BigInt(result._atimeNs) : BigInt(Math.trunc((result.atimeMs || 0) * 1e6));
-    const mtimeNs = typeof result._mtimeNs === 'string' ? BigInt(result._mtimeNs) : BigInt(Math.trunc((result.mtimeMs || 0) * 1e6));
-    const ctimeNs = typeof result._ctimeNs === 'string' ? BigInt(result._ctimeNs) : BigInt(Math.trunc((result.ctimeMs || 0) * 1e6));
-    const birthtimeNs = typeof result._birthtimeNs === 'string' ? BigInt(result._birthtimeNs) : BigInt(Math.trunc((result.birthtimeMs || 0) * 1e6));
-    delete result._atimeNs;
-    delete result._mtimeNs;
-    delete result._ctimeNs;
-    delete result._birthtimeNs;
-    if (asBigInt) {
-      for (const k of ['dev', 'mode', 'size', 'ino', 'nlink', 'uid', 'gid', 'blksize', 'blocks']) {
-        if (typeof result[k] === 'number' && Number.isFinite(result[k])) result[k] = BigInt(Math.trunc(result[k]));
-      }
-      result.atimeNs = atimeNs;
-      result.mtimeNs = mtimeNs;
-      result.ctimeNs = ctimeNs;
-      result.birthtimeNs = birthtimeNs;
-      result.atimeMs = atimeNs / 1000000n;
-      result.mtimeMs = mtimeNs / 1000000n;
-      result.ctimeMs = ctimeNs / 1000000n;
-      result.birthtimeMs = birthtimeNs / 1000000n;
+  // Stats keep their numbers as own properties; the predicates, the dates and
+  // Node's Temporal instants live on the prototype, as in Node and Bun.
+  const FILE_TYPE = 0o170000;
+  const typeBits = { file: 0o100000, directory: 0o040000, sym_link: 0o120000, block_device: 0o060000, character_device: 0o020000, named_pipe: 0o010000, unix_domain_socket: 0o140000 };
+  const statNanos = new WeakMap();
+  function defineStatsPrototype(prototype) {
+    const add = (name, descriptor) => Object.defineProperty(prototype, name, { configurable: true, enumerable: true, ...descriptor });
+    for (const [name, kind] of [['isBlockDevice', 'block_device'], ['isCharacterDevice', 'character_device'], ['isDirectory', 'directory'], ['isFIFO', 'named_pipe'], ['isFile', 'file'], ['isSocket', 'unix_domain_socket'], ['isSymbolicLink', 'sym_link']]) {
+      const bits = typeBits[kind];
+      add(name, { value: { [name]() { return (Number(this.mode) & FILE_TYPE) === bits; } }[name], writable: true });
     }
-    Object.defineProperty(result, STAT_NANOS_SYM, {
-      value: { atimeNs, mtimeNs, ctimeNs, birthtimeNs },
-      enumerable: false,
-      configurable: true,
-    });
-    result.isFile = function() { return kind === 'file'; };
-    result.isDirectory = function() { return kind === 'directory'; };
-    result.isSymbolicLink = function() { return kind === 'sym_link'; };
-    result.isBlockDevice = function() { return kind === 'block_device'; };
-    result.isCharacterDevice = function() { return kind === 'character_device'; };
-    result.isFIFO = function() { return kind === 'named_pipe'; };
-    result.isSocket = function() { return kind === 'unix_domain_socket'; };
-    const nsToDate = (ns) => new Date(Number(ns / 1000000n));
-    result.mtime = nsToDate(mtimeNs);
-    result.ctime = nsToDate(ctimeNs);
-    result.atime = nsToDate(atimeNs);
-    result.birthtime = nsToDate(birthtimeNs);
-    defineInstantAccessor(result, 'atimeInstant', atimeNs);
-    defineInstantAccessor(result, 'mtimeInstant', mtimeNs);
-    defineInstantAccessor(result, 'ctimeInstant', ctimeNs);
-    defineInstantAccessor(result, 'birthtimeInstant', birthtimeNs);
-    return result;
+    for (const name of ['atime', 'mtime', 'ctime', 'birthtime']) {
+      const keep = (stats, value) => {
+        Object.defineProperty(stats, name, { value, writable: true, enumerable: true, configurable: true });
+        return value;
+      };
+      add(name, {
+        get() { return keep(this, new Date(Number(this[`${name}Ms`]))); },
+        set(value) { keep(this, value); },
+      });
+      add(`${name}Instant`, {
+        enumerable: false,
+        get() {
+          const times = statNanos.get(this);
+          return times && globalThis.Temporal && globalThis.Temporal.Instant ? globalThis.Temporal.Instant.fromEpochNanoseconds(times[name]) : undefined;
+        },
+      });
+    }
+  }
+  function Stats(...args) {
+    if (!new.target) return new Stats(...args);
+    const [dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs] = args;
+    Object.assign(this, { dev, ino, mode, nlink, uid, gid, rdev, size, blksize, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs });
+  }
+  function BigIntStats(...args) { Object.assign(this, Reflect.construct(Stats, args)); }
+  defineStatsPrototype(Stats.prototype);
+  defineStatsPrototype(BigIntStats.prototype);
+  function statResult(result, asBigInt) {
+    const nanos = {};
+    for (const name of ['atime', 'mtime', 'ctime', 'birthtime']) {
+      const exact = result[`_${name}Ns`];
+      nanos[name] = typeof exact === 'string' ? BigInt(exact) : BigInt(Math.trunc((result[`${name}Ms`] || 0) * 1e6));
+    }
+    const mode = result.mode & FILE_TYPE ? result.mode : result.mode | (typeBits[result.kind] || 0);
+    const numbers = [result.dev, mode, result.nlink, result.uid, result.gid, result.rdev, result.blksize, result.ino, result.size, result.blocks];
+    const times = ['atime', 'mtime', 'ctime', 'birthtime'];
+    let stats;
+    if (asBigInt) {
+      stats = new BigIntStats(...numbers.map(value => BigInt(Math.trunc(value || 0))), ...times.map(name => nanos[name] / 1000000n));
+      for (const name of times) stats[`${name}Ns`] = nanos[name];
+    } else {
+      stats = new Stats(...numbers, ...times.map(name => result[`${name}Ms`]));
+    }
+    statNanos.set(stats, nanos);
+    return stats;
   }
   function parseUnixTime(value) {
     let secFloat;
@@ -991,10 +917,7 @@
     rm: async function(path, options) {
       removePath(path, options);
     },
-    stat: async function(path, options) {
-      fsOptions(options, []);
-      return statResult(fsOperation('stat', path, false, false));
-    },
+    stat: async function(path, options) { return fs.statSync(path, options); },
   };
   fs.promises = fsPromises;
   function invalidReferrer() {
@@ -1532,8 +1455,10 @@
   const streamsApi = streamsFactory(eventsApi, bufferApi.Buffer);
   const zlibFactory = globalThis.__home_tool_zlib_factory;
   delete globalThis.__home_tool_zlib_factory;
-  const nativeGzip = globalThis.__home_tool_gzip;
-  delete globalThis.__home_tool_gzip;
+  const digestFactory = globalThis.__home_tool_digest_factory;
+  delete globalThis.__home_tool_digest_factory;
+  const dataFormatsFactory = globalThis.__home_tool_data_formats_factory;
+  delete globalThis.__home_tool_data_formats_factory;
   const nativeIsatty = globalThis.__home_tool_isatty;
   delete globalThis.__home_tool_isatty;
   const ttyApi = {
@@ -1604,7 +1529,61 @@
   delete globalThis.__home_tool_get_async_context;
   delete globalThis.__home_tool_swap_async_context;
   const { timerInfo, ...timers } = timerFactory(timerSchedule, timerControl, immediateSchedule, getAsyncContext, swapAsyncContext);
-  const zlibApi = zlibFactory(nativeGzip, bufferApi.Buffer, streamsApi.Transform, timers.setImmediate);
+  const inspectFactory = globalThis.__home_tool_inspect_factory;
+  delete globalThis.__home_tool_inspect_factory;
+  const inspection = inspectFactory(globalThis.__home_tool_inspect_node_port, globalThis.__home_tool_inspect_bun_port);
+  delete globalThis.__home_tool_inspect_node_port;
+  delete globalThis.__home_tool_inspect_bun_port;
+  const utilTypes = inspection.types;
+  const compression = zlibFactory({
+    Buffer: bufferApi.Buffer,
+    kMaxLength: bufferApi.kMaxLength,
+    streams: streamsApi,
+    setImmediate: timers.setImmediate,
+    nextTick: globalThis.process.nextTick,
+    types: utilTypes,
+  });
+  const zlibApi = compression.zlib;
+  if (compression.CompressionStream) {
+    for (const name of ['CompressionStream', 'DecompressionStream'])
+      Object.defineProperty(globalThis, name, { value: compression[name], writable: true, enumerable: false, configurable: true });
+  }
+  let nativeBlobBytes = globalThis.__home_tool_blob_bytes;
+  const blobFactory = globalThis.__home_tool_blob_factory;
+  delete globalThis.__home_tool_blob_factory;
+  // The desktop host on Windows brings its own.
+  if ((globalThis.__home_tool_test_mode === true || globalThis.__home_tool_app_mode === true) && process.platform !== 'win32' && typeof globalThis.Blob === 'function') {
+    const blobs = blobFactory({
+      fs,
+      Buffer: bufferApi.Buffer,
+      process: globalThis.process,
+      types: utilTypes,
+      nativeBytes: nativeBlobBytes,
+      urlPath: url => urlApi.fileURLToPath(url),
+      dirname: path => posixPath.dirname(path),
+      received(value) {
+        if (value === undefined || value === null) return ` Received ${value}`;
+        if (typeof value === 'object' && value.constructor && value.constructor.name) return ` Received an instance of ${value.constructor.name}`;
+        return ` Received ${typeof value === 'function' ? `function ${value.name}` : `type ${typeof value} (${builtins.util.inspect(value)})`}`;
+      },
+    });
+    nativeBlobBytes = value => blobs.blobBytes(value) || null;
+    inspection.hooks.fileRef = blobs.fileRef;
+    blobs.isDisturbed = inspection.isDisturbed;
+    globalThis.__home_tool_blob_bytes = nativeBlobBytes;
+    globalThis.__home_tool_blobs = blobs;
+  }
+  const digests = digestFactory({
+    Buffer: bufferApi.Buffer,
+    Transform: streamsApi.Transform,
+    inspect: (value, options) => builtins.util.inspect(value, options),
+    types: utilTypes,
+    setImmediate: timers.setImmediate,
+    randomBytes: size => cryptoApi.randomBytes(size),
+    timingSafeEqual: (a, b) => cryptoApi.timingSafeEqual(a, b),
+    blobBytes: value => nativeBlobBytes(value) || undefined,
+  });
+  Object.assign(cryptoApi, digests.crypto);
   const scheduleFilesystemTask = timers.setTimeout;
   globalThis.setTimeout = timers.setTimeout;
   globalThis.clearTimeout = timers.clearTimeout;
@@ -1628,12 +1607,6 @@
   builtins['node:stream'] = streamsApi;
   builtins['stream/promises'] = streamsApi.promises;
   builtins['node:stream/promises'] = streamsApi.promises;
-  const inspectFactory = globalThis.__home_tool_inspect_factory;
-  delete globalThis.__home_tool_inspect_factory;
-  const inspection = inspectFactory(globalThis.__home_tool_inspect_node_port, globalThis.__home_tool_inspect_bun_port);
-  delete globalThis.__home_tool_inspect_node_port;
-  delete globalThis.__home_tool_inspect_bun_port;
-  const utilTypes = inspection.types;
   const formatters = inspection.create({
     isatty: ttyApi.isatty,
     env: process.env,
@@ -1861,7 +1834,7 @@
   const sqliteNative = globalThis.__home_tool_sqlite;
   delete globalThis.__home_tool_sqlite_factory;
   delete globalThis.__home_tool_sqlite;
-  builtins['bun:sqlite'] = sqliteFactory(sqliteNative, bufferApi.Buffer);
+  builtins['bun:sqlite'] = sqliteFactory(sqliteNative, bufferApi.Buffer, utilTypes);
   const functionMocksFactory = globalThis.__home_tool_function_mocks_factory;
   delete globalThis.__home_tool_function_mocks_factory;
   builtins['bun:test'] = typeof functionMocksFactory === 'function' ? functionMocksFactory() : {};
@@ -1872,6 +1845,8 @@
   builtins.util = utilApi;
   builtins.zlib = zlibApi;
   builtins['node:zlib'] = zlibApi;
+  builtins['zlib/iter'] = compression.iter;
+  builtins['node:zlib/iter'] = compression.iter;
   builtins['node:util'] = utilApi;
   builtins['util/types'] = utilTypes;
   builtins['node:util/types'] = utilTypes;
@@ -1957,6 +1932,12 @@
     return result.bytesWritten;
   }
   const bunApi = { write, spawn: spawnFactory(nativeChild, timers), markdown: markdownApi, Glob: globFactory(nativeGlob), YAML: { parse: Home.parseYAML }, file: fileFactory(fsOperation, bufferApi.Buffer) };
+  if (globalThis.__home_tool_blobs) {
+    const { file, write: writeBlob, stdin, stdout, stderr } = globalThis.__home_tool_blobs;
+    bunApi.file = file;
+    bunApi.write = writeBlob;
+    for (const [name, get] of Object.entries({ stdin, stdout, stderr })) Object.defineProperty(bunApi, name, { get, enumerable: true, configurable: true });
+  }
   Object.defineProperty(bunApi, 'env', { value: process.env, enumerable: true });
   Object.defineProperty(bunApi, 'argv', { value: process.argv, writable: true, enumerable: true, configurable: false });
   const nodeExtrasFactory = globalThis.__home_tool_node_extras_factory;
@@ -1975,10 +1956,6 @@
     eventsApi,
     childProcess,
     nativeRandomBytes,
-    nativeHash: nativeCryptoHash,
-    nativeHmac: nativeCryptoHmac,
-    nativePbkdf2: nativeCryptoPbkdf2,
-    nativeHkdf: nativeCryptoHkdf,
     nativeTimingSafeEqual: nativeCryptoTimingSafeEqual,
     nativeAesGcm: nativeCryptoAesGcm,
     nativeAesKw: nativeCryptoAesKw,
@@ -1987,14 +1964,20 @@
     nativeX25519: nativeCryptoX25519,
     nativeEcdsa: nativeCryptoEcdsa,
     nativeScrypt: nativeCryptoScrypt,
+    types: utilTypes,
   });
   const bunExtrasFactory = globalThis.__home_tool_bun_extras_factory;
   delete globalThis.__home_tool_bun_extras_factory;
   bunExtrasFactory({
     bunApi,
+    types: utilTypes,
     Buffer: bufferApi.Buffer,
     cryptoApi,
     zlibApi,
+    compression: compression.bun,
+    digests: digests.bun,
+    dataFormats: dataFormatsFactory(),
+    blobBytes: nativeBlobBytes,
     urlApi,
     posixPath,
     childProcess,
@@ -2051,7 +2034,14 @@
   if (isTestMode) {
     let fullBunTest = null;
     if (typeof bunTestFactory === 'function') {
-      fullBunTest = bunTestFactory(builtins['bun:test'], nodeExtras.isDeepEqual, nodeExtras.isDeepStrictEqual, nodeExtras.inspectValue);
+      fullBunTest = bunTestFactory(builtins['bun:test'], {
+        types: utilTypes,
+        hooks: inspection.hooks,
+        inspect: formatters.bun.inspect,
+        promiseState: formatters.promiseState,
+        weakSize: formatters.weakSize,
+        enableColors: formatters.enableColors,
+      });
       runTestsFn = fullBunTest.__runAllTests;
       const nodeTestApi = fullBunTest.__nodeTest;
       delete fullBunTest.__runAllTests;
@@ -2074,7 +2064,7 @@
       builtins.net.setDefaultAutoSelectFamilyAttemptTimeout = v => { autoSelectTimeout = Number(v); };
     }
     bunApi.jest = function jest(_path) { return fullBunTest; };
-    bunApi.gc = function gc(_sync) { return memoryApi.gc(); };
+    bunApi.gc = function gc(sync) { return sync ? memoryApi.gc() : memoryApi.requestGC(timers.setImmediate); };
     bunApi.unsafe = {
       arrayBufferToString(buf) { return bufferApi.Buffer.from(buf).toString('utf8'); },
     };
@@ -2434,7 +2424,7 @@
         if (val === null || val === undefined) return 8;
         if (typeof val === 'string') return 24 + val.length * 2;
         if (ArrayBuffer.isView(val)) return 64 + val.byteLength;
-        if (val instanceof ArrayBuffer) return 32 + val.byteLength;
+        if (utilTypes.isArrayBuffer(val)) return 32 + val.byteLength;
         return 64;
       },
       serialize(value, options) {
@@ -2471,15 +2461,12 @@
     }
   }
   if (isTestMode || isAppMode) {
-    const savedChildSpawnSync = childProcess.spawnSync;
     const EventEmitterCls = eventsApi.EventEmitter;
     globalThis.__home_tool_test_post_app_host = function postAppHost() {
+      Object.assign(inspection.hooks, globalThis.__home_tool_waiting);
+      delete globalThis.__home_tool_waiting;
       const rawHttpApi = globalThis.__home_app_http_raw || null;
       if (rawHttpApi) delete globalThis.__home_app_http_raw;
-      // Preserve spec-tested native child_process.spawnSync
-      if (typeof savedChildSpawnSync === 'function') {
-        childProcess.spawnSync = savedChildSpawnSync;
-      }
       // Attach Bun stream convenience methods (.text, .json, .bytes, .arrayBuffer, .blob)
       // onto app_host's streaming proc.stdout / proc.stderr objects.
       function attachStreamHelpers(s) {
@@ -2831,7 +2818,16 @@
                 err.code = 'EADDRINUSE';
                 throw err;
               }
-              this._srv = { port: actualPort, hostname, stop() { rawHttpApi.stop(); } };
+              let rawStopped = false;
+              this._srv = {
+                port: actualPort,
+                hostname,
+                stop() {
+                  if (rawStopped) return;
+                  rawStopped = true;
+                  rawHttpApi.stop(actualPort);
+                },
+              };
             } else {
               this._srv = bunApi.serve({
                 port,
@@ -3144,15 +3140,44 @@
       installNetDgram(builtins);
     }
   }
+  // These build on the finished runtime, so they follow the app host when there
+  // is one. All of it runs before user code.
+  const apiExtrasFactory = globalThis.__home_tool_api_extras_factory;
+  delete globalThis.__home_tool_api_extras_factory;
+  const archiveFactory = globalThis.__home_tool_archive_factory;
+  delete globalThis.__home_tool_archive_factory;
+  const installApiExtras = () => apiExtrasFactory({
+    archiveFactory,
+    blobBytes: nativeBlobBytes,
+    ...nodeExtras.crypto,
+    builtins,
+    bunApi: globalThis.Bun,
+    cryptoApi,
+    fs,
+    Stats,
+    zeroStats: asBigInt => statResult({ dev: 0, mode: 0, nlink: 0, uid: 0, gid: 0, rdev: 0, blksize: 0, ino: 0, size: 0, blocks: 0, atimeMs: 0, mtimeMs: 0, ctimeMs: 0, birthtimeMs: 0 }, asBigInt),
+    unixTime: parseUnixTime,
+    Buffer: bufferApi.Buffer,
+    types: utilTypes,
+    digests,
+    fillRandom(view) {
+      if (view.length > 0 && !nativeRandomBytes(view)) throw new Error('Native crypto entropy source failed');
+    },
+    timingSafeEqual: nativeCryptoTimingSafeEqual,
+  });
   // Put Bun's custom inspectors on the web classes, again once the app host has
-  // replaced some of them. Both run before user code.
+  // replaced some of them.
   formatters.bun.installCustomInspectors();
   const postAppHost = globalThis.__home_tool_test_post_app_host;
   if (postAppHost) {
     globalThis.__home_tool_test_post_app_host = function() {
       postAppHost();
+      installApiExtras();
       formatters.bun.installCustomInspectors();
     };
+  } else {
+    installApiExtras();
   }
+  if (!postAppHost) delete globalThis.__home_tool_blobs;
   globalThis.__home_tool_builtins = builtins;
 })();

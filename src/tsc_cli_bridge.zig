@@ -171,10 +171,38 @@ export fn home_tsc_transpile_cjs(
     return 0;
 }
 
+/// Separates a specifier from its `type` import attribute in what this bridge
+/// emits. The module loader and the bundler split it off again: one file may
+/// import the same path both as text and as a module.
+const import_type_marker = "#home:type=";
+
+fn markTypedImports(compilation: anytype) !void {
+    for (compilation.hir.import_payloads.items) |*payload| try markTypedImport(compilation, payload);
+    for (compilation.hir.export_payloads.items) |*payload| try markTypedImport(compilation, payload);
+}
+
+fn markTypedImport(compilation: anytype, payload: anytype) !void {
+    const kind = compilation.interner.get(payload.attribute_type orelse return);
+    if (kind.len == 0) return;
+    const module = try std.fmt.allocPrint(c_alloc, "{s}" ++ import_type_marker ++ "{s}", .{ compilation.interner.get(payload.module), kind });
+    defer c_alloc.free(module);
+    if (payload.raw_module) |raw| {
+        const authored = try std.fmt.allocPrint(c_alloc, "{s}" ++ import_type_marker ++ "{s}", .{ compilation.interner.get(raw), kind });
+        defer c_alloc.free(authored);
+        payload.raw_module = try compilation.interner.intern(authored);
+    }
+    payload.module = try compilation.interner.intern(module);
+}
+
 fn hasTopLevelAwait(hir: *const hir_mod.Hir) bool {
     for (hir.kinds.items, 0..) |kind, index| {
         const node: hir_mod.NodeId = @intCast(index);
-        if (kind != .await_expr and !(kind == .for_of_stmt and hir_mod.forInOf(hir, node).is_await)) continue;
+        switch (kind) {
+            .await_expr => {},
+            .for_of_stmt => if (!hir_mod.forInOf(hir, node).is_await) continue,
+            .const_decl => if (!hir_mod.varDeclOf(hir, node).is_await_using) continue,
+            else => continue,
+        }
         var child = node;
         var parent = hir.parentOf(child);
         var in_function = false;
@@ -198,6 +226,78 @@ fn hasTopLevelAwait(hir: *const hir_mod.Hir) bool {
     return false;
 }
 
+/// How JSX is lowered, as a tsconfig.json or a build option chose it.
+pub const JsxOptions = extern struct {
+    runtime: enum(u8) { classic, automatic, automatic_dev, _ } = .automatic_dev,
+    factory_ptr: ?[*]const u8 = null,
+    factory_len: usize = 0,
+    fragment_ptr: ?[*]const u8 = null,
+    fragment_len: usize = 0,
+    source_ptr: ?[*]const u8 = null,
+    source_len: usize = 0,
+};
+
+/// Applies the settings and then the pragmas in the comments a file opens with:
+/// `@jsxRuntime`, `@jsxImportSource`, `@jsx` and `@jsxFrag`. As in Bun, the last
+/// two say nothing about which runtime is used.
+fn applyJsxOptions(source: []const u8, jsx: ?*const JsxOptions, emit: *ts_emit.Options) void {
+    if (jsx) |settings| {
+        emit.jsx_runtime = switch (settings.runtime) {
+            .classic => .classic,
+            .automatic => .automatic,
+            else => .automatic_dev,
+        };
+        if (settings.factory_ptr) |p| emit.jsx_factory = p[0..settings.factory_len];
+        if (settings.fragment_ptr) |p| emit.jsx_fragment_factory = p[0..settings.fragment_len];
+        if (settings.source_ptr) |p| emit.jsx_import_source = p[0..settings.source_len];
+    }
+    var i: usize = if (std.mem.startsWith(u8, source, "\xEF\xBB\xBF")) 3 else 0;
+    if (std.mem.startsWith(u8, source[i..], "#!")) i = std.mem.indexOfScalarPos(u8, source, i, '\n') orelse return;
+    while (i < source.len) {
+        if (std.ascii.isWhitespace(source[i])) {
+            i += 1;
+            continue;
+        }
+        const rest = source[i..];
+        const end = if (std.mem.startsWith(u8, rest, "//"))
+            std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len
+        else if (std.mem.startsWith(u8, rest, "/*"))
+            (std.mem.indexOfPos(u8, rest, 2, "*/") orelse return) + 2
+        else
+            return;
+        applyJsxPragmas(rest[0..end], emit);
+        i += end;
+    }
+}
+
+fn applyJsxPragmas(comment: []const u8, emit: *ts_emit.Options) void {
+    var words = std.mem.tokenizeAny(u8, comment, " \t\r\n*");
+    while (words.next()) |word| {
+        const pragma = std.meta.stringToEnum(enum { @"@jsxRuntime", @"@jsxImportSource", @"@jsx", @"@jsxFrag" }, word) orelse continue;
+        const value = words.next() orelse return;
+        switch (pragma) {
+            .@"@jsxRuntime" => if (std.mem.eql(u8, value, "classic")) {
+                emit.jsx_runtime = .classic;
+            } else if (std.mem.eql(u8, value, "automatic") and emit.jsx_runtime == .classic) {
+                emit.jsx_runtime = .automatic;
+            },
+            .@"@jsxImportSource" => emit.jsx_import_source = value,
+            .@"@jsx" => emit.jsx_factory = value,
+            .@"@jsxFrag" => emit.jsx_fragment_factory = value,
+        }
+    }
+}
+
+/// The modules an automatic JSX runtime makes a file import, runtime first.
+fn appendJsxImports(compilation: anytype, emit: ts_emit.Options, arena: std.mem.Allocator, imports: *std.ArrayListUnmanaged([]const u8)) !bool {
+    const needs = ts_emit.jsxImports(&compilation.hir, &compilation.interner, emit);
+    if (!needs.runtime) return false;
+    const name = if (emit.jsx_runtime == .automatic_dev) "/jsx-dev-runtime" else "/jsx-runtime";
+    try imports.append(c_alloc, try std.mem.concat(arena, u8, &.{ emit.jsx_import_source, name }));
+    if (needs.create_element) try imports.append(c_alloc, emit.jsx_import_source);
+    return true;
+}
+
 pub const TranspileModuleOut = extern struct {
     emitted_ptr: ?[*]u8 = null,
     emitted_len: usize = 0,
@@ -213,6 +313,11 @@ pub const TranspileModuleOut = extern struct {
     eval_deps_len: usize = 0,
     static_imports_ptr: ?[*]u8 = null,
     static_imports_len: usize = 0,
+    mappings_ptr: ?[*]u8 = null,
+    mappings_len: usize = 0,
+    /// For a syntax error, JSON with `message`, `line` and `column`.
+    error_ptr: ?[*]u8 = null,
+    error_len: usize = 0,
     is_esm: u8 = 0,
     top_await: u8 = 0,
 };
@@ -261,17 +366,45 @@ fn isCommonJsPath(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".cjs") or std.mem.endsWith(u8, path, ".cts");
 }
 
+/// Whether a file mentions what only CommonJS modules have.
+fn usesCommonJs(compilation: anytype) bool {
+    const hir = &compilation.hir;
+    for (hir.kinds.items, 0..) |kind, index| switch (kind) {
+        .identifier => {
+            const name = compilation.interner.get(hir_mod.identifierOf(hir, @intCast(index)).name);
+            for ([_][]const u8{ "module", "exports", "require" }) |each| if (std.mem.eql(u8, name, each)) return true;
+        },
+        .export_decl => if (hir_mod.exportOf(hir, @intCast(index)).is_export_equals) return true,
+        .import_decl => if (hir_mod.importOf(hir, @intCast(index)).is_require_equals) return true,
+        else => {},
+    };
+    return false;
+}
+
+fn syntaxErrorJson(source: []const u8, pos: usize, message: []const u8) ![]u8 {
+    const before = source[0..@min(pos, source.len)];
+    const line_start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |newline| newline + 1 else 0;
+    return std.json.Stringify.valueAlloc(c_alloc, .{
+        .message = message,
+        .line = std.mem.count(u8, before, "\n") + 1,
+        .column = before.len - line_start + 1,
+    }, .{});
+}
+
 export fn home_tsc_transpile_module(
     src_ptr: [*]const u8,
     src_len: usize,
     path_ptr: [*]const u8,
     path_len: usize,
+    jsx: ?*const JsxOptions,
     out: *TranspileModuleOut,
 ) callconv(.c) c_int {
     out.* = .{};
     const source = src_ptr[0..src_len];
     const path = path_ptr[0..path_len];
-    const is_tsx = std.mem.endsWith(u8, path, ".tsx") or std.mem.endsWith(u8, path, ".jsx");
+    // As in Bun, `.js` files may contain JSX while `.mjs` and `.cjs` may not.
+    const is_tsx = std.mem.endsWith(u8, path, ".tsx") or std.mem.endsWith(u8, path, ".jsx") or std.mem.endsWith(u8, path, ".js");
+    const typescript = isTypeScriptPath(path);
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
@@ -281,13 +414,19 @@ export fn home_tsc_transpile_module(
         .importer_path = path,
         .emit = .{ .module_kind = .commonjs },
     };
+    applyJsxOptions(source, jsx, &options.emit);
     var compilation = ts_driver.prepareSource(c_alloc, source, options) catch return 1;
     defer {
         compilation.deinit();
         c_alloc.destroy(compilation);
     }
+    markTypedImports(compilation) catch return 1;
+    dropImports(compilation, options.emit, typescript) catch return 1;
+    var arena = std.heap.ArenaAllocator.init(c_alloc);
+    defer arena.deinit();
     var imports: std.ArrayListUnmanaged([]const u8) = .empty;
     defer imports.deinit(c_alloc);
+    const has_jsx_runtime = appendJsxImports(compilation, options.emit, arena.allocator(), &imports) catch return 1;
     const top_await = hasTopLevelAwait(&compilation.hir);
     const extension = std.fs.path.extension(path);
     var is_esm = std.mem.eql(u8, extension, ".mjs") or std.mem.eql(u8, extension, ".mts") or
@@ -308,15 +447,21 @@ export fn home_tsc_transpile_module(
             }
         }
     }
+    // Bun imports the runtime, which makes a module of a file that is nothing
+    // else yet. A CommonJS file requires the runtime itself.
+    if (has_jsx_runtime and !isCommonJsPath(path) and !usesCommonJs(compilation)) is_esm = true;
+    if (has_jsx_runtime and !is_esm) imports.clearRetainingCapacity();
     const static_json = std.json.Stringify.valueAlloc(c_alloc, imports.items, .{}) catch return 1;
     errdefer c_alloc.free(static_json);
 
     if (compilation.has_syntactic_parse_diagnostics) {
         for (compilation.diagnostics.items) |diagnostic| {
-            if (diagnostic.is_syntactic) {
-                std.debug.print("{s}:{d}: {s} (TS{d})\n", .{ path, diagnostic.pos, diagnostic.message, diagnostic.code });
-                break;
-            }
+            if (!diagnostic.is_syntactic) continue;
+            const text = syntaxErrorJson(source, diagnostic.pos, diagnostic.message) catch return 1;
+            c_alloc.free(static_json);
+            out.error_ptr = text.ptr;
+            out.error_len = text.len;
+            return 1;
         }
     }
 
@@ -390,8 +535,17 @@ export fn home_tsc_transpile_module(
         }
     }
 
+    // For the positions in stack traces.
+    var source_map = ts_emit.SourceMap.init(c_alloc, "");
+    defer source_map.deinit();
+    options.emit.source_map = &source_map;
+    options.emit.source_map_src_idx = source_map.addSource("", null) catch return 1;
+
     const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch return 1;
+    const mappings = source_map.toMappings() catch return 1;
     out.* = .{
+        .mappings_ptr = mappings.ptr,
+        .mappings_len = mappings.len,
         .emitted_ptr = emitted.ptr,
         .emitted_len = emitted.len,
         .meta_ptr = meta_binding.ptr,
@@ -419,7 +573,7 @@ export fn home_tsc_transpile_esm_source(
     out_ptr: *?[*]u8,
     out_len: *usize,
 ) callconv(.c) c_int {
-    return home_tsc_transpile_esm_source_ex(src_ptr, src_len, 0, out_ptr, out_len);
+    return home_tsc_transpile_esm_source_ex(src_ptr, src_len, 0, 0, null, out_ptr, out_len);
 }
 
 /// Returns: 0 = ok (source in out), 1 = syntax error (message in out), 2 = error (error name in out).
@@ -427,13 +581,31 @@ export fn home_tsc_transpile_esm_source_ex(
     src_ptr: [*]const u8,
     src_len: usize,
     is_tsx: u8,
+    trim_unused: u8,
+    jsx: ?*const JsxOptions,
     out_ptr: *?[*]u8,
     out_len: *usize,
 ) callconv(.c) c_int {
+    return transpileSource(src_ptr[0..src_len], is_tsx != 0, trim_unused != 0, jsx, false, out_ptr, out_len);
+}
+
+/// Lists what a module asks for and offers, as JSON, for `Bun.Transpiler`.
+/// Returns as `home_tsc_transpile_esm_source_ex` does.
+export fn home_tsc_scan_source(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    is_tsx: u8,
+    trim_unused: u8,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int {
+    return transpileSource(src_ptr[0..src_len], is_tsx != 0, trim_unused != 0, null, true, out_ptr, out_len);
+}
+
+fn transpileSource(source: []const u8, tsx: bool, trim_unused: bool, jsx: ?*const JsxOptions, scan: bool, out_ptr: *?[*]u8, out_len: *usize) c_int {
     out_ptr.* = null;
     out_len.* = 0;
-    const tsx = is_tsx != 0;
-    const options: ts_driver.CompileOptions = .{
+    var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
         .module_goal = true,
@@ -444,7 +616,8 @@ export fn home_tsc_transpile_esm_source_ex(
         .no_lib = true,
         .emit = .{ .module_kind = .esm, .es_target = .esnext },
     };
-    const compilation = ts_driver.prepareSource(c_alloc, src_ptr[0..src_len], options) catch |err| {
+    applyJsxOptions(source, jsx, &options.emit);
+    const compilation = ts_driver.prepareSource(c_alloc, source, options) catch |err| {
         const msg = c_alloc.dupe(u8, @errorName(err)) catch return 2;
         out_ptr.* = msg.ptr;
         out_len.* = msg.len;
@@ -461,7 +634,8 @@ export fn home_tsc_transpile_esm_source_ex(
         out_len.* = message.len;
         return 1;
     }
-    const emitted = ts_driver.emitPreparedSource(compilation, options.emit) catch |err| {
+    dropImports(compilation, options.emit, trim_unused) catch return 2;
+    const emitted = (if (scan) scanModule(compilation) else ts_driver.emitPreparedSource(compilation, options.emit)) catch |err| {
         const msg = c_alloc.dupe(u8, @errorName(err)) catch return 2;
         out_ptr.* = msg.ptr;
         out_len.* = msg.len;
@@ -470,6 +644,135 @@ export fn home_tsc_transpile_esm_source_ex(
     out_ptr.* = emitted.ptr;
     out_len.* = emitted.len;
     return 0;
+}
+
+/// TypeScript files, whose unused imports Bun leaves out.
+fn isTypeScriptPath(path: []const u8) bool {
+    const extension = std.fs.path.extension(path);
+    for ([_][]const u8{ ".ts", ".tsx", ".mts", ".cts" }) |each| if (std.mem.eql(u8, extension, each)) return true;
+    return false;
+}
+
+fn dropImports(compilation: anytype, emit: ts_emit.Options, unused: bool) !void {
+    ts_emit.import_uses.dropTypes(&compilation.hir, compilation.root);
+    if (unused) try ts_emit.import_uses.dropUnused(c_alloc, &compilation.hir, &compilation.interner, compilation.root, emit);
+}
+
+const ScannedRequest = struct {
+    path: []const u8,
+    kind: enum { @"import-statement", @"require-call", @"require-resolve", @"dynamic-import" },
+    pos: u32,
+    /// Inside `if (false)`.
+    dead: bool = false,
+    /// Not written as a plain string, as in `import(a ? 'b' : 'c')`.
+    computed: bool = false,
+
+    fn before(_: void, a: ScannedRequest, b: ScannedRequest) bool {
+        return a.pos < b.pos;
+    }
+};
+
+fn scanModule(compilation: anytype) ![]u8 {
+    const hir = &compilation.hir;
+    var requests: std.ArrayListUnmanaged(ScannedRequest) = .empty;
+    defer requests.deinit(c_alloc);
+    var exports: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer exports.deinit(c_alloc);
+    var has_jsx = false;
+    if (compilation.root != hir_mod.none_node_id) {
+        for (hir_mod.blockStmts(hir, compilation.root)) |statement| switch (hir.kindOf(statement)) {
+            .import_decl => {
+                const imp = hir_mod.importOf(hir, statement);
+                if (imp.is_type_only or imp.import_equals != hir_mod.none_node_id) continue;
+                const named = hir_mod.importNamed(hir, statement);
+                // `import { type A } from 'a'` asks for nothing.
+                var values = named.len == 0 or imp.default_binding != hir_mod.none_node_id or imp.namespace_binding != hir_mod.none_node_id;
+                for (named) |node| values = values or !hir_mod.importSpecifierOf(hir, node).is_type_only;
+                if (!values) continue;
+                try requests.append(c_alloc, .{
+                    .path = compilation.interner.get(imp.module),
+                    .kind = if (imp.is_require_equals) .@"require-call" else .@"import-statement",
+                    .pos = hir.spanOf(statement).start,
+                });
+            },
+            .export_decl => {
+                const ex = hir_mod.exportOf(hir, statement);
+                if (ex.is_type_only or ex.is_export_equals) continue;
+                const target = compilation.interner.get(ex.module);
+                if (target.len != 0) try requests.append(c_alloc, .{ .path = target, .kind = .@"import-statement", .pos = hir.spanOf(statement).start });
+                try appendExportNames(compilation, statement, ex, &exports);
+            },
+            else => {},
+        };
+    }
+    for (hir.kinds.items, 0..) |kind, index| {
+        const node: hir_mod.NodeId = @intCast(index);
+        switch (kind) {
+            .jsx_element, .jsx_self_closing, .jsx_fragment => has_jsx = true,
+            .call_expr => {
+                const args = hir_mod.callArgs(hir, node);
+                const request = requestKind(hir, &compilation.interner, hir_mod.callOf(hir, node).callee) orelse continue;
+                if (args.len == 0) continue;
+                try appendScanned(compilation, &requests, args[0], .{ .path = "", .kind = request, .pos = hir.spanOf(node).start, .dead = isDeadCode(hir, node) });
+            },
+            else => {},
+        }
+    }
+    std.mem.sort(ScannedRequest, requests.items, {}, ScannedRequest.before);
+    return std.json.Stringify.valueAlloc(c_alloc, .{ .requests = requests.items, .exports = exports.items, .jsx = has_jsx }, .{}) catch error.OutOfMemory;
+}
+
+fn requestKind(hir: *const hir_mod.Hir, interner: anytype, callee: hir_mod.NodeId) ?@FieldType(ScannedRequest, "kind") {
+    if (callee == hir_mod.none_node_id) return null;
+    switch (hir.kindOf(callee)) {
+        .identifier => {
+            const name = interner.get(hir_mod.identifierOf(hir, callee).name);
+            if (std.mem.eql(u8, name, "import")) return .@"dynamic-import";
+            return if (std.mem.eql(u8, name, "require")) .@"require-call" else null;
+        },
+        .member_access => {
+            const member = hir_mod.memberOf(hir, callee);
+            if (!std.mem.eql(u8, interner.get(member.name), "resolve") or hir.kindOf(member.object) != .identifier) return null;
+            return if (std.mem.eql(u8, interner.get(hir_mod.identifierOf(hir, member.object).name), "require")) .@"require-resolve" else null;
+        },
+        else => return null,
+    }
+}
+
+fn appendScanned(compilation: anytype, requests: *std.ArrayListUnmanaged(ScannedRequest), target: hir_mod.NodeId, request: ScannedRequest) !void {
+    const hir = &compilation.hir;
+    var found = request;
+    switch (hir.kindOf(target)) {
+        .literal_string => found.path = compilation.interner.get(hir_mod.literalStringOf(hir, target).value),
+        .template_literal => {
+            const texts = hir_mod.templateLiteralTexts(hir, target);
+            if (hir_mod.templateLiteralExprs(hir, target).len != 0 or texts.len != 1) return;
+            found.path = compilation.interner.get(hir_mod.literalStringOf(hir, texts[0]).value);
+        },
+        .conditional => {
+            const branches = hir_mod.conditionalOf(hir, target);
+            found.computed = true;
+            try appendScanned(compilation, requests, branches.then_branch, found);
+            return appendScanned(compilation, requests, branches.else_branch, found);
+        },
+        else => return,
+    }
+    try requests.append(c_alloc, found);
+}
+
+fn isDeadCode(hir: *const hir_mod.Hir, node: hir_mod.NodeId) bool {
+    var child = node;
+    var parent = hir.parentOf(child);
+    while (parent != hir_mod.none_node_id) : ({
+        child = parent;
+        parent = hir.parentOf(parent);
+    }) {
+        if (hir.kindOf(parent) != .if_stmt) continue;
+        const branches = hir_mod.ifOf(hir, parent);
+        if (hir.kindOf(branches.cond) != .literal_bool) continue;
+        if (child == if (hir_mod.literalBoolOf(hir, branches.cond)) branches.else_branch else branches.then_branch) return true;
+    }
+    return false;
 }
 
 pub const TranspileBundleModuleOut = extern struct {
@@ -507,6 +810,91 @@ fn appendUniqueString(list: *std.ArrayListUnmanaged([]const u8), item: []const u
         if (std.mem.eql(u8, existing, item)) return;
     }
     try list.append(c_alloc, item);
+}
+
+/// `export * from "module"`
+fn exportsEverything(compilation: anytype, ex: hir_mod.ExportPayload) bool {
+    return !ex.is_default and ex.decl == hir_mod.none_node_id and ex.is_namespace and
+        compilation.interner.get(ex.namespace_alias).len == 0;
+}
+
+/// Every name an export statement gives a value to. Types have none.
+fn appendExportNames(compilation: anytype, statement: hir_mod.NodeId, ex: hir_mod.ExportPayload, names: *std.ArrayListUnmanaged([]const u8)) !void {
+    const hir = &compilation.hir;
+    const interner = &compilation.interner;
+    if (ex.is_type_only) return;
+    if (ex.is_default) {
+        if (ex.decl != hir_mod.none_node_id and hir.kindOf(ex.decl) == .interface_decl) return;
+        return appendUniqueString(names, "default");
+    }
+    if (ex.decl != hir_mod.none_node_id) return appendDeclaredNames(hir, interner, ex.decl, names);
+    if (ex.is_namespace) {
+        const alias = interner.get(ex.namespace_alias);
+        if (alias.len > 0) try appendUniqueString(names, alias);
+        return;
+    }
+    for (hir_mod.exportNamed(hir, statement)) |spec| {
+        if (hir.kindOf(spec) != .import_specifier) continue;
+        const specifier = hir_mod.importSpecifierOf(hir, spec);
+        if (!specifier.is_type_only) try appendUniqueString(names, interner.get(specifier.local));
+    }
+}
+
+fn appendDeclaredNames(hir: *const hir_mod.Hir, interner: anytype, decl: hir_mod.NodeId, names: *std.ArrayListUnmanaged([]const u8)) !void {
+    switch (hir.kindOf(decl)) {
+        .fn_decl => {
+            const f = hir_mod.fnDeclOf(hir, decl);
+            if (f.body != hir_mod.none_node_id) try appendBoundNames(hir, interner, f.name, names);
+        },
+        .class_decl => try appendBoundNames(hir, interner, hir_mod.classOf(hir, decl).name, names),
+        .enum_decl => try appendBoundNames(hir, interner, hir_mod.enumOf(hir, decl).name, names),
+        .namespace_decl => {
+            const ns = hir_mod.namespaceOf(hir, decl);
+            if (!namespaceHasValues(hir, decl) or ns.name == hir_mod.none_node_id or hir.kindOf(ns.name) != .identifier) return;
+            const full = interner.get(hir_mod.identifierOf(hir, ns.name).name);
+            try appendUniqueString(names, if (std.mem.indexOfScalar(u8, full, '.')) |dot| full[0..dot] else full);
+        },
+        .var_decl, .let_decl, .const_decl => {
+            const v = hir_mod.varDeclOf(hir, decl);
+            if (!v.is_ambient) try appendBoundNames(hir, interner, v.name, names);
+        },
+        else => {},
+    }
+}
+
+/// A namespace of nothing but types leaves nothing behind.
+fn namespaceHasValues(hir: *const hir_mod.Hir, node: hir_mod.NodeId) bool {
+    const ns = hir_mod.namespaceOf(hir, node);
+    if (ns.is_ambient or ns.is_string_named) return false;
+    for (hir_mod.namespaceBody(hir, node)) |each| {
+        const statement = if (hir.kindOf(each) == .export_decl) blk: {
+            const ex = hir_mod.exportOf(hir, each);
+            if (ex.is_type_only) continue;
+            if (ex.decl == hir_mod.none_node_id) return true;
+            break :blk ex.decl;
+        } else each;
+        switch (hir.kindOf(statement)) {
+            .interface_decl, .type_alias_decl => {},
+            .namespace_decl => if (namespaceHasValues(hir, statement)) return true,
+            else => return true,
+        }
+    }
+    return false;
+}
+
+/// The names in a binding: `a`, or all of those in `{ a, b: [c, ...d] }`.
+fn appendBoundNames(hir: *const hir_mod.Hir, interner: anytype, binding: hir_mod.NodeId, names: *std.ArrayListUnmanaged([]const u8)) !void {
+    if (binding == hir_mod.none_node_id) return;
+    switch (hir.kindOf(binding)) {
+        .identifier => try appendUniqueString(names, interner.get(hir_mod.identifierOf(hir, binding).name)),
+        .object_pattern, .array_pattern => for (hir_mod.patternElements(hir, binding)) |element| {
+            if (element == hir_mod.none_node_id or hir.kindOf(element) != .parameter) continue;
+            const parameter = hir_mod.parameterOf(hir, element);
+            if (parameter.flags.is_computed_binding_key or parameter.flags.is_rename_binding_key) continue;
+            try appendBoundNames(hir, interner, parameter.name, names);
+        },
+        else => {},
+    }
 }
 
 /// A `require()`/`import()` request with a literal specifier. `handled` is
@@ -575,12 +963,14 @@ export fn home_tsc_transpile_bundle_module(
     path_len: usize,
     is_tsx: u8,
     want_mappings: u8,
+    jsx: ?*const JsxOptions,
     out: *TranspileBundleModuleOut,
 ) callconv(.c) c_int {
     out.* = .{};
     const source = src_ptr[0..src_len];
     const path = path_ptr[0..path_len];
     const tsx = is_tsx != 0 or std.mem.endsWith(u8, path, ".tsx") or std.mem.endsWith(u8, path, ".jsx");
+    const typescript = isTypeScriptPath(path);
     var options: ts_driver.CompileOptions = .{
         .continue_on_error = false,
         .report_jsdoc_diagnostics = false,
@@ -590,6 +980,7 @@ export fn home_tsc_transpile_bundle_module(
         .importer_path = path,
         .emit = .{ .module_kind = .commonjs },
     };
+    applyJsxOptions(source, jsx, &options.emit);
     var compilation = ts_driver.prepareSource(c_alloc, source, options) catch |err| {
         if (c_alloc.dupe(u8, @errorName(err))) |msg| {
             out.error_ptr = msg.ptr;
@@ -613,8 +1004,13 @@ export fn home_tsc_transpile_bundle_module(
         }
     }
 
+    markTypedImports(compilation) catch return 1;
+    dropImports(compilation, options.emit, typescript) catch return 1;
+    var arena = std.heap.ArenaAllocator.init(c_alloc);
+    defer arena.deinit();
     var imports: std.ArrayListUnmanaged([]const u8) = .empty;
     defer imports.deinit(c_alloc);
+    const has_jsx_runtime = appendJsxImports(compilation, options.emit, arena.allocator(), &imports) catch return 1;
     var export_names: std.ArrayListUnmanaged([]const u8) = .empty;
     defer export_names.deinit(c_alloc);
     var star_exports: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -644,65 +1040,8 @@ export fn home_tsc_transpile_bundle_module(
                 const target = compilation.interner.get(ex.module);
                 if (target.len != 0) imports.append(c_alloc, target) catch return 1;
 
-                if (ex.is_default) {
-                    appendUniqueString(&export_names, "default") catch return 1;
-                    continue;
-                }
-                if (ex.decl != hir_mod.none_node_id) {
-                    const dk = compilation.hir.kindOf(ex.decl);
-                    switch (dk) {
-                        .interface_decl, .type_alias_decl => {},
-                        .fn_decl => {
-                            const f = hir_mod.fnDeclOf(&compilation.hir, ex.decl);
-                            if (f.body != hir_mod.none_node_id and f.name != hir_mod.none_node_id and compilation.hir.kindOf(f.name) == .identifier) {
-                                appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, f.name).name)) catch return 1;
-                            }
-                        },
-                        .class_decl => {
-                            const c = hir_mod.classOf(&compilation.hir, ex.decl);
-                            if (c.name != hir_mod.none_node_id and compilation.hir.kindOf(c.name) == .identifier) {
-                                appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, c.name).name)) catch return 1;
-                            }
-                        },
-                        .enum_decl => {
-                            const e = hir_mod.enumOf(&compilation.hir, ex.decl);
-                            if (e.name != hir_mod.none_node_id and compilation.hir.kindOf(e.name) == .identifier) {
-                                appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, e.name).name)) catch return 1;
-                            }
-                        },
-                        .namespace_decl => {
-                            const ns = hir_mod.namespaceOf(&compilation.hir, ex.decl);
-                            if (!ns.is_ambient and !ns.is_string_named and ns.name != hir_mod.none_node_id and compilation.hir.kindOf(ns.name) == .identifier) {
-                                const full = compilation.interner.get(hir_mod.identifierOf(&compilation.hir, ns.name).name);
-                                const root_seg = if (std.mem.indexOfScalar(u8, full, '.')) |dot| full[0..dot] else full;
-                                appendUniqueString(&export_names, root_seg) catch return 1;
-                            }
-                        },
-                        .var_decl, .let_decl, .const_decl => {
-                            const v = hir_mod.varDeclOf(&compilation.hir, ex.decl);
-                            if (!v.is_ambient and v.name != hir_mod.none_node_id and compilation.hir.kindOf(v.name) == .identifier) {
-                                appendUniqueString(&export_names, compilation.interner.get(hir_mod.identifierOf(&compilation.hir, v.name).name)) catch return 1;
-                            }
-                        },
-                        else => {},
-                    }
-                    continue;
-                }
-                if (ex.is_namespace) {
-                    const alias = compilation.interner.get(ex.namespace_alias);
-                    if (alias.len > 0) {
-                        appendUniqueString(&export_names, alias) catch return 1;
-                    } else if (target.len > 0) {
-                        appendUniqueString(&star_exports, target) catch return 1;
-                    }
-                    continue;
-                }
-                for (hir_mod.exportNamed(&compilation.hir, statement)) |spec| {
-                    if (compilation.hir.kindOf(spec) != .import_specifier) continue;
-                    const sp = hir_mod.importSpecifierOf(&compilation.hir, spec);
-                    if (sp.is_type_only) continue;
-                    appendUniqueString(&export_names, compilation.interner.get(sp.local)) catch return 1;
-                }
+                appendExportNames(compilation, statement, ex, &export_names) catch return 1;
+                if (exportsEverything(compilation, ex)) appendUniqueString(&star_exports, target) catch return 1;
             }
         }
     }
@@ -713,6 +1052,11 @@ export fn home_tsc_transpile_bundle_module(
     defer dynamic_imports.deinit(c_alloc);
     var requires: std.ArrayListUnmanaged(BundleRequest) = .empty;
     defer requires.deinit(c_alloc);
+    if (has_jsx_runtime and !isCommonJsPath(path) and !usesCommonJs(compilation)) is_esm = true;
+    if (has_jsx_runtime and !is_esm) {
+        for (imports.items) |specifier| appendBundleRequest(&requires, .{ .specifier = specifier, .handled = false }) catch return 1;
+        imports.clearRetainingCapacity();
+    }
     for (compilation.hir.kinds.items, 0..) |kind, index| {
         if (kind != .call_expr) continue;
         const node: hir_mod.NodeId = @intCast(index);

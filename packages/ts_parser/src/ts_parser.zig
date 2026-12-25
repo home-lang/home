@@ -408,6 +408,8 @@ pub const Parser = struct {
     /// script as a call. Runtimes evaluate entry files as modules, where
     /// `await` is always the operator.
     module_goal: bool,
+    /// `type` of the import attributes parsed last, if any.
+    last_import_attribute_type: ?hir_mod.StringId = null,
     top_level_module_syntax_indicator: bool,
     top_level_export_indicator: bool,
     in_top_level_module_binding_decl: bool,
@@ -9634,8 +9636,8 @@ pub const Parser = struct {
             const mod_tok = self.advance();
             try self.reportAmbientRelativeModuleIfNeededAt(mod_tok, start.span.start, start.line);
             // Optional import attributes: `with { type: "json" }` (TS 5.3+)
-            // or legacy `assert { type: "json" }` — parsed and discarded.
-            try self.skipImportAttributesClause();
+            // or legacy `assert { type: "json" }`.
+            try self.parseImportAttributesClause();
             try self.consumeStatementTerminator();
             const mod_id = try self.internStringLiteral(mod_tok);
             const import_node = try self.builder.addImport(
@@ -9649,6 +9651,7 @@ pub const Parser = struct {
             );
             self.hir.import_payloads.items[self.hir.payloads.items[import_node]].module_specifier_pos = mod_tok.span.start;
             self.hir.import_payloads.items[self.hir.payloads.items[import_node]].module_specifier_end = mod_tok.span.end;
+            self.hir.import_payloads.items[self.hir.payloads.items[import_node]].attribute_type = self.last_import_attribute_type;
             try self.cookImportSpecifier(import_node);
             return import_node;
         }
@@ -9895,8 +9898,9 @@ pub const Parser = struct {
             break :blk synth;
         };
         // Optional import attributes: `with { type: "json" }` (TS 5.3+)
-        // or legacy `assert { type: "json" }` — parsed and discarded.
-        try self.skipImportAttributesClause();
+        // or legacy `assert { type: "json" }`.
+        try self.parseImportAttributesClause();
+        const attribute_type = self.last_import_attribute_type;
         if (!recovered_comma_from_tail and !recovered_invalid_star_module) try self.consumeStatementTerminator();
         try self.reportAmbientRelativeModuleIfNeededAt(mod_tok, start.span.start, start.line);
         const mod_id = if (mod_tok.span.start == mod_tok.span.end)
@@ -9921,6 +9925,7 @@ pub const Parser = struct {
             null
         else
             mod_tok.span.end;
+        self.hir.import_payloads.items[self.hir.payloads.items[import_node]].attribute_type = attribute_type;
         try self.cookImportSpecifier(import_node);
         if (is_deferred) {
             const payload = &self.hir.import_payloads.items[self.hir.payloads.items[import_node]];
@@ -9991,9 +9996,10 @@ pub const Parser = struct {
     /// specifier or in a re-export's `from`. Accepts:
     ///   * `with { type: "json", name: "foo" }` — TS 5.3+ syntax
     ///   * `assert { type: "json" }` — legacy (deprecated) syntax
-    /// Both are parsed for compatibility and discarded — v0 does not
-    /// store the attribute payload on the HIR import node.
-    fn skipImportAttributesClause(self: *Parser) ParseError!void {
+    /// Only `type` is kept, in `last_import_attribute_type`: callers store it
+    /// on the node they build from the declaration.
+    fn parseImportAttributesClause(self: *Parser) ParseError!void {
+        self.last_import_attribute_type = null;
         const k = self.peek().kind;
         const is_with = k == .kw_with;
         const is_assert = k == .identifier and std.mem.eql(
@@ -10044,6 +10050,7 @@ pub const Parser = struct {
         while (self.peek().kind != .close_brace and self.peek().kind != .eof) {
             // key: identifier-like or string literal
             const key_kind = self.peek().kind;
+            const key_tok = self.peek();
             if (key_kind == .string_literal) {
                 _ = self.advance();
             } else if (key_kind == .identifier or key_kind.isKeyword()) {
@@ -10061,14 +10068,16 @@ pub const Parser = struct {
             // value: must be a string-literal expression per spec. tsc
             // parses any assignment expression for the value and reports
             // TS2858 in the checker when it isn't a plain string literal
-            // (`import * as x from "m" with { field: 0 }`). Home discards
-            // the attribute payload, so the parser is the faithful
+            // (`import * as x from "m" with { field: 0 }`). Home keeps only
+            // `type`, so the parser is the faithful
             // emission point. Anchored at the value-expression start,
             // matching `importAssertionNonstring`/`importAttributes6`.
             const val_tok = self.peek();
             const val_node = try self.parseAssignmentExpression();
             if (self.hir.kindOf(val_node) != .literal_string) {
                 try self.reportCodeAt(val_tok.span.start, val_tok.line, 2858, "Import attribute values must be string literal expressions.");
+            } else if (std.mem.eql(u8, std.mem.trim(u8, self.source[key_tok.span.start..key_tok.span.end], "'\""), "type")) {
+                self.last_import_attribute_type = hir_mod.literalStringOf(self.hir, val_node).value;
             }
             if (!self.match(.comma)) break;
         }
@@ -10557,7 +10566,7 @@ pub const Parser = struct {
                 module_tok_line = mod_tok.line;
                 has_module_specifier = true;
                 try self.reportAmbientRelativeModuleIfNeededAt(mod_tok, start.span.start, start.line);
-                try self.skipImportAttributesClause();
+                try self.parseImportAttributesClause();
             }
             if (!has_module_specifier) {
                 for (string_literal_local_exports.items) |tok| {
@@ -10595,6 +10604,7 @@ pub const Parser = struct {
                 const payload = &self.hir.export_payloads.items[self.hir.payloads.items[export_node]];
                 payload.module_specifier_pos = module_tok_start;
                 payload.module_specifier_end = module_tok_end;
+                payload.attribute_type = self.last_import_attribute_type;
                 try self.cookModuleSpecifier(&payload.module, &payload.raw_module);
             }
             return export_node;
@@ -10624,7 +10634,7 @@ pub const Parser = struct {
             _ = try self.expect(.kw_from, "'from' after 'export *'");
             const mod_tok = try self.expect(.string_literal, "module specifier");
             try self.reportAmbientRelativeModuleIfNeededAt(mod_tok, start.span.start, start.line);
-            try self.skipImportAttributesClause();
+            try self.parseImportAttributesClause();
             try self.consumeStatementTerminator();
             const mod_id = try self.internStringLiteral(mod_tok);
             const end_pos = self.tokens[self.cursor - 1].span.end;
@@ -10650,6 +10660,7 @@ pub const Parser = struct {
             const payload = &self.hir.export_payloads.items[self.hir.payloads.items[export_node]];
             payload.module_specifier_pos = mod_tok.span.start;
             payload.module_specifier_end = mod_tok.span.end;
+            payload.attribute_type = self.last_import_attribute_type;
             try self.cookModuleSpecifier(&payload.module, &payload.raw_module);
             return export_node;
         }
@@ -11633,7 +11644,8 @@ pub const Parser = struct {
         } else if (inside_function and self.async_function_depth == 0) {
             try self.reportCodeAt(start.span.start, start.line, 2852, "'await using' statements are only allowed within async functions and at the top levels of modules.");
         } else if (!inside_function and !file_is_module and self.namespace_depth == 0) {
-            try self.reportCodeAt(start.span.start, start.line, 2853, "'await using' statements are only allowed at the top level of a file when that file is a module, but this file has no imports or exports. Consider adding an empty 'export {}' to make this file a module.");
+            // The checker's to say: the file may run as a module all the same.
+            try self.reportGrammarCodeAt(start.span.start, start.line, 2853, "'await using' statements are only allowed at the top level of a file when that file is a module, but this file has no imports or exports. Consider adding an empty 'export {}' to make this file a module.");
         }
     }
 
@@ -16727,6 +16739,62 @@ pub const Parser = struct {
         return null;
     }
 
+    const SpeculativeArrowCheckpoint = struct {
+        cursor: u32,
+        pending_type_angle: u8,
+        pending_type_angle_kind: TokenKind,
+        pending_type_angle_pos: u32,
+        pending_type_angle_line: u32,
+        pending_type_angle_flags: TokenFlags,
+        pending_type_eq: bool,
+        pending_type_eq_pos: u32,
+        pending_type_eq_line: u32,
+        pending_type_eq_flags: TokenFlags,
+        diag_len: usize,
+        ts2463_len: usize,
+        ts2842_len: usize,
+        brand_len: usize,
+        var_let_len: usize,
+
+        fn capture(p: *const Parser) @This() {
+            return .{
+                .cursor = p.cursor,
+                .pending_type_angle = p.pending_type_angle,
+                .pending_type_angle_kind = p.pending_type_angle_kind,
+                .pending_type_angle_pos = p.pending_type_angle_pos,
+                .pending_type_angle_line = p.pending_type_angle_line,
+                .pending_type_angle_flags = p.pending_type_angle_flags,
+                .pending_type_eq = p.pending_type_eq,
+                .pending_type_eq_pos = p.pending_type_eq_pos,
+                .pending_type_eq_line = p.pending_type_eq_line,
+                .pending_type_eq_flags = p.pending_type_eq_flags,
+                .diag_len = p.diagnostics.items.len,
+                .ts2463_len = p.pending_ts2463_indices.items.len,
+                .ts2842_len = p.pending_ts2842_indices.items.len,
+                .brand_len = p.pending_outside_private_brand_diag_indices.items.len,
+                .var_let_len = p.pending_var_let_strict_positions.items.len,
+            };
+        }
+
+        fn restore(cp: @This(), p: *Parser) void {
+            p.cursor = cp.cursor;
+            p.pending_type_angle = cp.pending_type_angle;
+            p.pending_type_angle_kind = cp.pending_type_angle_kind;
+            p.pending_type_angle_pos = cp.pending_type_angle_pos;
+            p.pending_type_angle_line = cp.pending_type_angle_line;
+            p.pending_type_angle_flags = cp.pending_type_angle_flags;
+            p.pending_type_eq = cp.pending_type_eq;
+            p.pending_type_eq_pos = cp.pending_type_eq_pos;
+            p.pending_type_eq_line = cp.pending_type_eq_line;
+            p.pending_type_eq_flags = cp.pending_type_eq_flags;
+            p.diagnostics.items.len = cp.diag_len;
+            p.pending_ts2463_indices.items.len = cp.ts2463_len;
+            p.pending_ts2842_indices.items.len = cp.ts2842_len;
+            p.pending_outside_private_brand_diag_indices.items.len = cp.brand_len;
+            p.pending_var_let_strict_positions.items.len = cp.var_let_len;
+        }
+    };
+
     /// Speculatively parse `(…)` as arrow params. If it doesn't look
     /// like an arrow (no `=>` after the close-paren / typed return),
     /// rewinds and returns null.
@@ -16736,8 +16804,7 @@ pub const Parser = struct {
         is_async: bool,
         type_params: []const NodeId,
     ) ParseError!?NodeId {
-        const before_paren = self.cursor;
-        const diag_checkpoint_at_paren = self.diagnostics.items.len;
+        const paren_checkpoint = SpeculativeArrowCheckpoint.capture(self);
         // Find the matching `)`.
         const after_paren_idx = self.findMatchingParenEnd(self.cursor) orelse return null;
         // After `)`, we expect either `=>` (untyped return), `:` then
@@ -16745,6 +16812,7 @@ pub const Parser = struct {
         // `(...a: T[]) {}` where the arrow is missing.
         if (after_paren_idx >= self.tokens.len) return null;
         const after_kind = self.tokens[after_paren_idx].kind;
+        const speculative_conditional_colon = self.disallow_arrow_return_type and after_kind == .colon;
         // A compound assignment cannot be the first formal parameter. In a
         // ternary arm, a comparison after the colon may resemble an unclosed
         // type argument and make recovery scan ahead to a later loop body.
@@ -16822,17 +16890,35 @@ pub const Parser = struct {
         if (is_async) self.async_function_depth += 1;
         const params = self.parseParameterList() catch |err| {
             if (is_async) self.async_function_depth -= 1;
+            if (speculative_conditional_colon and err != error.OutOfMemory) {
+                paren_checkpoint.restore(self);
+                return null;
+            }
             return err;
         };
         if (is_async) self.async_function_depth -= 1;
         defer self.gpa.free(params);
+        if (speculative_conditional_colon and (self.diagnostics.items.len > paren_checkpoint.diag_len or self.peek().kind != .colon)) {
+            paren_checkpoint.restore(self);
+            return null;
+        }
 
         // Optional return-type annotation. Use the predicate-aware
         // parser so `(x): x is T => ...` works.
         var return_type: NodeId = hir_mod.none_node_id;
         const has_return_colon = self.peek().kind == .colon;
         if (self.match(.colon)) {
-            return_type = try self.parseReturnTypeAnnotation(params);
+            return_type = self.parseReturnTypeAnnotation(params) catch |err| {
+                if (speculative_conditional_colon and err != error.OutOfMemory) {
+                    paren_checkpoint.restore(self);
+                    return null;
+                }
+                return err;
+            };
+            if (speculative_conditional_colon and (self.diagnostics.items.len > paren_checkpoint.diag_len or self.peek().kind != .arrow)) {
+                paren_checkpoint.restore(self);
+                return null;
+            }
         }
         if (self.peek().kind == .arrow and self.peek().flags.preceded_by_newline) {
             const arrow_tok = self.peek();
@@ -16866,7 +16952,15 @@ pub const Parser = struct {
             if (is_async) self.async_function_depth -= 1;
         }
         const body_start = if (body == hir_mod.none_node_id) self.peek().span.start else self.hir.spanOf(body).start;
-        if (body == hir_mod.none_node_id) body = try self.parseArrowBody();
+        if (body == hir_mod.none_node_id) {
+            body = self.parseArrowBody() catch |err| {
+                if (speculative_conditional_colon and err != error.OutOfMemory) {
+                    paren_checkpoint.restore(self);
+                    return null;
+                }
+                return err;
+            };
+        }
         if (recover_numeric_param) try self.reportNumericArrowRecoveryBodyDiagnostics(body);
         // TS parity (parserArrowFunctionExpression8/9/10/11/12): when
         // we're inside the `true` branch of a conditional expression
@@ -16876,8 +16970,7 @@ pub const Parser = struct {
         // surrounding parse treat `(...)` as a parenthesized
         // expression so the ternary's own `:` is matched.
         if (self.disallow_arrow_return_type and has_return_colon and self.peek().kind != .colon) {
-            self.cursor = before_paren;
-            self.diagnostics.items.len = diag_checkpoint_at_paren;
+            paren_checkpoint.restore(self);
             return null;
         }
         const sp: Span = .{ .start = start_tok.span.start, .end = self.hir.spanOf(body).end };
@@ -25361,6 +25454,25 @@ test "parser: ternary then-branch doesn't gobble outer ':' into typed arrow" {
     // No parser diagnostics should be emitted: TS only flags the
     // unresolved `x` at the checker layer.
     try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+}
+
+test "parser: ternary parenthesized expr followed by ': () => ...' rewinds cleanly" {
+    const cases = [_][]const u8{
+        "const f = cond ? (1) : () => 2;",
+        "const f = cond ? (a) : () => 2;",
+        "const f = cond ? (a, b) : (x) => x + 1;",
+        "const f = cond ? ((a = new Set(x)), (id) => a.has(id)) : () => x;",
+        "const f = cond ? (a) : (b) => b ? 1 : 2;",
+        "const f = cond ? (y): () => number => () => y : z;",
+    };
+    for (cases) |src| {
+        var s = try newTestSetup(src);
+        defer destroyTestSetup(s);
+        const root = try s.parser.parseSourceFile();
+        const stmts = hir_mod.blockStmts(&s.hir, root);
+        try T.expectEqual(@as(usize, 1), stmts.len);
+        try T.expectEqual(@as(usize, 0), s.parser.diagnostics.items.len);
+    }
 }
 
 test "parser: switch case parenthesized conditional is not missing-arrow recovery" {

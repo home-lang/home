@@ -483,7 +483,7 @@ describe('Bun.build()', () => {
         expect(text).toStartWith('@import "https://example.test/f.css";')
         expect(text).toContain('data:image/svg+xml;base64,')
         expect(text).toContain('"url(q.png)"')
-        expect(text).toMatch(/url\("\.\/big-[0-9a-f]{8}\.png\?v=1"\)/)
+        expect(text).toMatch(minify ? /url\(\.\/big-[0-9a-z]{8}\.png\?v=1\)/ : /url\("\.\/big-[0-9a-z]{8}\.png\?v=1"\)/)
         expect(text.indexOf('.cc')).toBeLessThan(text.indexOf('.z'))
         expect(text.indexOf('.z')).toBeLessThan(text.indexOf('.a'))
         const asset = res.outputs[res.outputs.length - 1]
@@ -507,7 +507,7 @@ describe('Bun.build()', () => {
     try {
       const res = await Bun.build({ entrypoints: [path.join(dir, 'a.ts')], outdir: path.join(dir, 'out'), target: 'bun', naming: { entry: 'd/[name].[ext]', asset: 'as/[name]-[hash].[ext]' } })
       const [url, ...rest] = (await import(path.join(dir, 'out/d/a.js'))).default
-      expect(url).toMatch(/^\.\.\/as\/x-[0-9a-f]{8}\.bin$/)
+      expect(url).toMatch(/^\.\.\/as\/x-[0-9a-z]{8}\.bin$/)
       expect(rest).toEqual(['T', 5, 5, '//s', 7])
       expect([...fs.readFileSync(path.join(dir, 'out/d', url))]).toEqual([0, 255, 128])
       const cdn = await Bun.build({ entrypoints: [path.join(dir, 'a.ts')], publicPath: 'https://cdn.example.test/' })

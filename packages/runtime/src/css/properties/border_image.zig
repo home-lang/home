@@ -337,20 +337,12 @@ pub const BorderImageSlice = struct {
     fill: bool,
 
     pub fn parse(input: *css.Parser) css.Result(BorderImageSlice) {
-        var fill = switch (input.expectIdentMatching("fill")) {
-            .err => false,
-            .result => true,
-        };
+        var fill = input.tryParse(css.Parser.expectIdentMatching, .{"fill"}).isOk();
         const offsets = switch (Rect(NumberOrPercentage).parse(input)) {
             .err => |e| return .{ .err = e },
             .result => |v| v,
         };
-        if (!fill) {
-            fill = switch (input.expectIdentMatching("fill")) {
-                .err => false,
-                .result => true,
-            };
-        }
+        if (!fill) fill = input.tryParse(css.Parser.expectIdentMatching, .{"fill"}).isOk();
         return .{ .result = BorderImageSlice{ .offsets = offsets, .fill = fill } };
     }
 

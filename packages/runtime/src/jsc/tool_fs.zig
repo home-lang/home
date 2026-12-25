@@ -890,6 +890,10 @@ fn populateStatObject(c: *types.JSContextRef, object: *types.JSObject, stat: Des
     set(c, object, "kind", text(c, @tagName(kind)));
     set(c, object, "dev", api.JSValueMakeNumber(c, dev_num));
     set(c, object, "mode", api.JSValueMakeNumber(c, @floatFromInt(stat.mode)));
+    set(c, object, "rdev", api.JSValueMakeNumber(c, if (native_linux)
+        @floatFromInt((@as(u64, stat.rdev_major) << 20) | @as(u64, stat.rdev_minor))
+    else
+        @floatFromInt(stat.rdev)));
     set(c, object, "size", api.JSValueMakeNumber(c, @floatFromInt(stat.size)));
     set(c, object, "ino", api.JSValueMakeNumber(c, @floatFromInt(stat.ino)));
     set(c, object, "nlink", api.JSValueMakeNumber(c, @floatFromInt(stat.nlink)));
@@ -937,7 +941,7 @@ fn dirOpen(
     const path_z = allocator.dupeSentinel(u8, path, 0) catch return failure(c, object, error.OutOfMemory);
     defer allocator.free(path_z);
     const dir = std.c.opendir(path_z.ptr) orelse {
-        return nativeFailure(c, object, @enumFromInt(std.c._errno().*), "opendir");
+        return nativeFailure(c, object, @fromBackingInt(@intCast(std.c._errno().*)), "opendir");
     };
     const handle = host.owned_dirs.adopt(dir) catch return failure(c, object, error.OutOfMemory);
     set(c, object, "handle", api.JSValueMakeNumber(c, @floatFromInt(handle)));
@@ -969,7 +973,7 @@ fn dirRead(
         std.c._errno().* = 0;
         const ent = std.c.readdir(dir) orelse {
             const errno_val = std.c._errno().*;
-            if (errno_val != 0) return nativeFailure(c, object, @enumFromInt(errno_val), "readdir");
+            if (errno_val != 0) return nativeFailure(c, object, @fromBackingInt(@intCast(errno_val)), "readdir");
             set(c, object, "eof", api.JSValueMakeBoolean(c, true));
             return @ptrCast(object);
         };
@@ -1114,10 +1118,10 @@ fn readdirRaw(
         defer allocator.free(dir_path_z);
 
         const dir = std.c.opendir(dir_path_z.ptr) orelse {
-            const err_e: std.posix.E = @enumFromInt(std.c._errno().*);
-            if (q_idx == 0) return nativeFailure(c, object, err_e, "scandir");
-            // In recursive mode, skip unreadable or vanished subdirectories rather than leaking FDs
-            if (err_e == .NOENT or err_e == .NOTDIR) continue;
+            const err_e: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+            // Bun skips entries that vanished, turned out not to be directories
+            // or are not permitted, and fails the whole call for the rest.
+            if (q_idx != 0 and (err_e == .NOENT or err_e == .NOTDIR or err_e == .PERM)) continue;
             return nativeFailure(c, object, err_e, "scandir");
         };
 
@@ -1133,7 +1137,7 @@ fn readdirRaw(
                 std.c._errno().* = 0;
                 const ent = std.c.readdir(dir) orelse {
                     const errno_val = std.c._errno().*;
-                    if (errno_val != 0) return nativeFailure(c, object, @enumFromInt(errno_val), "readdir");
+                    if (errno_val != 0) return nativeFailure(c, object, @fromBackingInt(@intCast(errno_val)), "readdir");
                     break;
                 };
                 const name_slice = std.mem.sliceTo(&ent.name, 0);
@@ -1167,7 +1171,8 @@ fn readdirRaw(
                 appendHex(&out, allocator, name_slice) catch return failure(c, object, error.OutOfMemory);
                 out.append(allocator, '\n') catch return failure(c, object, error.OutOfMemory);
 
-                if (recursive and kind_ch == 'd') {
+                // A symlink may name a directory; opening it later decides.
+                if (recursive and (kind_ch == 'd' or kind_ch == 'l')) {
                     const next_rel = if (rel.len == 0)
                         allocator.dupe(u8, name_slice) catch return failure(c, object, error.OutOfMemory)
                     else blk: {

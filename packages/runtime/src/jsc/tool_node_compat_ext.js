@@ -4,10 +4,27 @@
 globalThis.__home_tool_install_compat_ext = function(builtins) {
   'use strict';
   const Buffer = globalThis.Buffer;
+  const { isArrayBuffer, isSharedArrayBuffer } = builtins['util/types'];
   const { EventEmitter } = builtins.events;
   const stream = builtins.stream;
   const { Readable, Writable, Duplex, Transform, PassThrough } = stream;
 
+  /** Prints errors that nobody caught the way Bun does. */
+  function installUncaughtReport() {
+    const { process } = globalThis;
+    const uncaught = process.__homeUncaught;
+    if (!uncaught) return;
+    const { inspect, version } = globalThis.Bun;
+    uncaught.report = error => {
+      const { stderr } = process;
+      const colors = Boolean(stderr.isTTY) && !process.env.NO_COLOR;
+      const isError = Error.isError ? Error.isError(error) : error instanceof Error;
+      const isObject = error !== null && (typeof error === 'object' || typeof error === 'function');
+      const text = isError ? inspect(error, { colors }).trimEnd() : `error${isObject ? '' : `: ${String(error)}`}\n${typeof error === 'string' ? error : inspect(error, { colors })}`;
+      stderr.write(`${text}\n`);
+      return `\nHome (Bun v${version}, ${process.platform === 'darwin' ? 'macOS' : process.platform} ${process.arch})\n`;
+    };
+  }
   function nodeErr(code, message, Ctor = Error) {
     const e = new Ctor(message);
     e.code = code;
@@ -428,6 +445,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       [-48, ['EADDRINUSE', 'address already in use']],
       [-54, ['ECONNRESET', 'connection reset by peer']],
       [-60, ['ETIMEDOUT', 'connection timed out']],
+      [-62, ['ELOOP', 'too many symbolic links encountered']],
+      [-63, ['ENAMETOOLONG', 'name too long']],
       [-61, ['ECONNREFUSED', 'connection refused']],
     ]);
     if (typeof util.getSystemErrorMap !== 'function') {
@@ -482,316 +501,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // ---- 4. node:zlib streaming classes + unzip + crc32 + option validation ----
-  if (builtins.zlib) {
-    const zlib = builtins.zlib;
-    const origGzipSync = zlib.gzipSync;
-    const origGunzipSync = zlib.gunzipSync;
-    const origDeflateSync = zlib.deflateSync;
-    const origInflateSync = zlib.inflateSync;
-    const origDeflateRawSync = zlib.deflateRawSync;
-    const origInflateRawSync = zlib.inflateRawSync;
-
-    function fmtZlibReceived(val) {
-      if (val === null) return 'null';
-      if (val === undefined) return 'undefined';
-      if (typeof val === 'string') return `type string ('${val}')`;
-      if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') return `type ${typeof val} (${String(val)})`;
-      if (typeof val === 'symbol') return `type symbol (${val.toString()})`;
-      if (typeof val === 'function') return `function ${val.name || ''}`;
-      return `an instance of ${val && val.constructor && val.constructor.name || 'Object'}`;
-    }
-
-    function validateZlibOpts(opts, isInflate) {
-      if (opts === undefined || opts === null || typeof opts !== 'object') return {};
-      if (opts.chunkSize !== undefined) {
-        if (typeof opts.chunkSize !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.chunkSize" property must be of type number. Received ${fmtZlibReceived(opts.chunkSize)}`, TypeError);
-        if (!Number.isFinite(opts.chunkSize)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.chunkSize" is out of range. It must be a finite number. Received ${opts.chunkSize}`, RangeError);
-        if (opts.chunkSize < 64) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.chunkSize" is out of range. It must be >= 64. Received ${opts.chunkSize}`, RangeError);
-      }
-      if (opts.windowBits !== undefined) {
-        if (typeof opts.windowBits !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.windowBits" property must be of type number. Received ${fmtZlibReceived(opts.windowBits)}`, TypeError);
-        if (!Number.isFinite(opts.windowBits)) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.windowBits" is out of range. It must be a finite number. Received ${opts.windowBits}`, RangeError);
-        const minW = isInflate ? 0 : 8;
-        if ((isInflate ? (opts.windowBits !== 0 && (opts.windowBits < 8 || opts.windowBits > 15)) : (opts.windowBits < minW || opts.windowBits > 15))) {
-          throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.windowBits" is out of range. It must be >= ${minW} and <= 15. Received ${opts.windowBits}`, RangeError);
-        }
-      }
-      if (opts.level !== undefined) {
-        if (typeof opts.level !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.level" property must be of type number. Received ${fmtZlibReceived(opts.level)}`, TypeError);
-        if (!Number.isFinite(opts.level) || opts.level < -1 || opts.level > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.level" is out of range. It must be >= -1 and <= 9. Received ${opts.level}`, RangeError);
-      }
-      if (opts.memLevel !== undefined) {
-        if (typeof opts.memLevel !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.memLevel" property must be of type number. Received ${fmtZlibReceived(opts.memLevel)}`, TypeError);
-        if (!Number.isFinite(opts.memLevel) || opts.memLevel < 1 || opts.memLevel > 9) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.memLevel" is out of range. It must be >= 1 and <= 9. Received ${opts.memLevel}`, RangeError);
-      }
-      if (opts.strategy !== undefined) {
-        if (typeof opts.strategy !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.strategy" property must be of type number. Received ${fmtZlibReceived(opts.strategy)}`, TypeError);
-        if (!Number.isFinite(opts.strategy) || opts.strategy < 0 || opts.strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.strategy" is out of range. Received ${opts.strategy}`, RangeError);
-      }
-      if (opts.flush !== undefined) {
-        if (typeof opts.flush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.flush" property must be of type number. Received ${fmtZlibReceived(opts.flush)}`, TypeError);
-        if (!Number.isFinite(opts.flush) || opts.flush < 0 || opts.flush > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.flush" is out of range. Received ${opts.flush}`, RangeError);
-      }
-      if (opts.finishFlush !== undefined) {
-        if (typeof opts.finishFlush !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.finishFlush" property must be of type number. Received ${fmtZlibReceived(opts.finishFlush)}`, TypeError);
-        if (!Number.isFinite(opts.finishFlush) || opts.finishFlush < 0 || opts.finishFlush > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.finishFlush" is out of range. Received ${opts.finishFlush}`, RangeError);
-      }
-      if (opts.dictionary !== undefined && !ArrayBuffer.isView(opts.dictionary) && !(opts.dictionary instanceof ArrayBuffer)) {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.dictionary" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received ${fmtZlibReceived(opts.dictionary)}`, TypeError);
-      }
-      if (opts.maxOutputLength !== undefined) {
-        if (typeof opts.maxOutputLength !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "options.maxOutputLength" property must be of type number. Received ${fmtZlibReceived(opts.maxOutputLength)}`, TypeError);
-        if (!Number.isFinite(opts.maxOutputLength) || opts.maxOutputLength < 0) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "options.maxOutputLength" is out of range. Received ${opts.maxOutputLength}`, RangeError);
-      }
-      return opts;
-    }
-
-    function toZlibInput(input) {
-      if (Buffer.isBuffer(input)) return input;
-      if (ArrayBuffer.isView(input)) return Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-      if (input instanceof ArrayBuffer) return Buffer.from(input);
-      if (typeof input === 'string') return Buffer.from(input, 'utf8');
-      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer.', TypeError);
-    }
-
-    function applyMaxOutput(buf, opts) {
-      if (opts && typeof opts.maxOutputLength === 'number' && buf.byteLength > opts.maxOutputLength) {
-        throw nodeErr('ERR_BUFFER_TOO_LARGE', `Cannot create a Buffer larger than ${opts.maxOutputLength} bytes`, RangeError);
-      }
-      return opts && opts.info ? { buffer: buf, engine: {} } : buf;
-    }
-
-    function wrapSync(origFn) {
-      return function(input, opts) {
-        const o = validateZlibOpts(opts);
-        const buf = toZlibInput(input);
-        const res = origFn(buf);
-        return applyMaxOutput(res, o);
-      };
-    }
-
-    zlib.gzipSync = wrapSync(origGzipSync);
-    zlib.gunzipSync = wrapSync(origGunzipSync);
-    zlib.deflateSync = wrapSync(origDeflateSync);
-    zlib.inflateSync = wrapSync(origInflateSync);
-    zlib.deflateRawSync = wrapSync(origDeflateRawSync);
-    zlib.inflateRawSync = wrapSync(origInflateRawSync);
-    zlib.unzipSync = function unzipSync(input, opts) {
-      const o = validateZlibOpts(opts);
-      const buf = toZlibInput(input);
-      const isGzip = buf.byteLength >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
-      const res = isGzip ? origGunzipSync(buf) : origInflateSync(buf);
-      return applyMaxOutput(res, o);
-    };
-
-    function wrapAsync(syncFn) {
-      return function(input, optsOrCb, maybeCb) {
-        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
-        const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
-        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-        queueMicrotask(() => {
-          try { cb(null, syncFn(input, opts)); } catch (err) { cb(err); }
-        });
-      };
-    }
-    zlib.gzip = wrapAsync(zlib.gzipSync);
-    zlib.gunzip = wrapAsync(zlib.gunzipSync);
-    zlib.deflate = wrapAsync(zlib.deflateSync);
-    zlib.inflate = wrapAsync(zlib.inflateSync);
-    zlib.deflateRaw = wrapAsync(zlib.deflateRawSync);
-    zlib.inflateRaw = wrapAsync(zlib.inflateRawSync);
-    zlib.unzip = wrapAsync(zlib.unzipSync);
-
-    function ZlibBase(syncFn, opts, isInflate) {
-      if (!(this instanceof ZlibBase)) return new ZlibBase(syncFn, opts, isInflate);
-      const o = validateZlibOpts(opts, isInflate);
-      Transform.call(this, o.highWaterMark !== undefined ? { highWaterMark: o.highWaterMark } : undefined);
-      this._zlibSyncFn = syncFn;
-      this._zlibOpts = o;
-      this._zlibChunks = [];
-      this._handle = {};
-      this.bytesWritten = 0;
-      this.bytesRead = 0;
-    }
-    Object.setPrototypeOf(ZlibBase.prototype, Transform.prototype);
-    Object.setPrototypeOf(ZlibBase, Transform);
-    ZlibBase.prototype._destroy = function _destroy(err, cb) {
-      this._handle = null;
-      this._zlibChunks = [];
-      cb(err);
-    };
-    ZlibBase.prototype._transform = function _transform(chunk, _enc, cb) {
-      if (this.destroyed) { cb(); return; }
-      try {
-        const b = toZlibInput(chunk);
-        this.bytesWritten += b.byteLength;
-        this._zlibChunks.push(b);
-        cb();
-      } catch (err) {
-        cb(err);
-      }
-    };
-    ZlibBase.prototype._flush = function _flush(cb) {
-      if (this.destroyed) { cb(); return; }
-      try {
-        const all = this._zlibChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._zlibChunks);
-        this._zlibChunks = [];
-        const out = this._zlibSyncFn(all, { ...this._zlibOpts, info: false });
-        this.bytesRead = out.byteLength;
-        if (out.byteLength > 0) this.push(out);
-        cb();
-      } catch (err) {
-        cb(err);
-      }
-    };
-    ZlibBase.prototype.flush = function flush(kind, cb) {
-      if (typeof kind === 'function') { cb = kind; kind = 3; }
-      if (kind !== undefined) {
-        if (typeof kind !== 'number') throw nodeErr('ERR_INVALID_ARG_TYPE', `The "kind" argument must be of type number. Received ${fmtZlibReceived(kind)}`, TypeError);
-        if (!Number.isFinite(kind) || kind < 0 || kind > 5) throw nodeErr('ERR_OUT_OF_RANGE', `The value of "kind" is out of range. Received ${kind}`, RangeError);
-      }
-      if (typeof cb === 'function') queueMicrotask(() => cb());
-    };
-    ZlibBase.prototype.params = function params(level, strategy, cb) {
-      if (typeof level !== 'number' || level < -1 || level > 9) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "level" is out of range.', RangeError);
-      if (typeof strategy !== 'number' || strategy < 0 || strategy > 4) throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "strategy" is out of range.', RangeError);
-      if (typeof cb === 'function') queueMicrotask(() => cb());
-    };
-    ZlibBase.prototype.reset = function reset() {
-      this._zlibChunks = [];
-    };
-    ZlibBase.prototype.close = function close(cb) {
-      this.destroy();
-      if (typeof cb === 'function') queueMicrotask(() => cb());
-    };
-
-    function makeZlibCtor(name, syncFn, isInflate) {
-      function Ctor(o) {
-        if (!(this instanceof Ctor)) return new Ctor(o);
-        ZlibBase.call(this, syncFn, o, isInflate);
-      }
-      Object.defineProperty(Ctor, 'name', { value: name });
-      Object.setPrototypeOf(Ctor.prototype, ZlibBase.prototype);
-      Object.setPrototypeOf(Ctor, ZlibBase);
-      return Ctor;
-    }
-
-    const Gzip = makeZlibCtor('Gzip', zlib.gzipSync, false);
-    const Gunzip = makeZlibCtor('Gunzip', zlib.gunzipSync, true);
-    const Deflate = makeZlibCtor('Deflate', zlib.deflateSync, false);
-    const Inflate = makeZlibCtor('Inflate', zlib.inflateSync, true);
-    const DeflateRaw = makeZlibCtor('DeflateRaw', zlib.deflateRawSync, false);
-    const InflateRaw = makeZlibCtor('InflateRaw', zlib.inflateRawSync, true);
-    const Unzip = makeZlibCtor('Unzip', zlib.unzipSync, true);
-
-    zlib.ZlibBase = ZlibBase;
-    zlib.Zlib = ZlibBase;
-    zlib.Gzip = Gzip;
-    zlib.Gunzip = Gunzip;
-    zlib.Deflate = Deflate;
-    zlib.Inflate = Inflate;
-    zlib.DeflateRaw = DeflateRaw;
-    zlib.InflateRaw = InflateRaw;
-    zlib.Unzip = Unzip;
-    zlib.createGzip = (o) => new Gzip(o);
-    zlib.createGunzip = (o) => new Gunzip(o);
-    zlib.createDeflate = (o) => new Deflate(o);
-    zlib.createInflate = (o) => new Inflate(o);
-    zlib.createDeflateRaw = (o) => new DeflateRaw(o);
-    zlib.createInflateRaw = (o) => new InflateRaw(o);
-    zlib.createUnzip = (o) => new Unzip(o);
-
-    const zlibConstants = Object.freeze(Object.assign({
-      Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5,
-      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3,
-      Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
-      Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
-      Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
-      Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
-      Z_MIN_CHUNK: 64, Z_MAX_CHUNK: Infinity, Z_DEFAULT_CHUNK: 16384,
-      Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
-      Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
-      DEFLATE: 1, INFLATE: 2, GZIP: 3, GUNZIP: 4, DEFLATERAW: 5, INFLATERAW: 6, UNZIP: 7,
-      BROTLI_DECODE: 8, BROTLI_ENCODE: 9,
-      BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2, BROTLI_OPERATION_EMIT_METADATA: 3,
-      BROTLI_PARAM_MODE: 0, BROTLI_PARAM_QUALITY: 1, BROTLI_PARAM_LGWIN: 2, BROTLI_PARAM_LGBLOCK: 3,
-      BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: 4, BROTLI_PARAM_SIZE_HINT: 5,
-      BROTLI_PARAM_LARGE_WINDOW: 6, BROTLI_PARAM_NPOSTFIX: 7, BROTLI_PARAM_NDIRECT: 8,
-      BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION: 0, BROTLI_DECODER_PARAM_LARGE_WINDOW: 1,
-      BROTLI_DEFAULT_QUALITY: 11, BROTLI_MIN_QUALITY: 0, BROTLI_MAX_QUALITY: 11,
-      BROTLI_DEFAULT_WINDOW: 22, BROTLI_MIN_WINDOW_BITS: 10, BROTLI_MAX_WINDOW_BITS: 24,
-      BROTLI_MODE_GENERIC: 0, BROTLI_MODE_TEXT: 1, BROTLI_MODE_FONT: 2,
-    }, zlib.constants || {}));
-    Object.defineProperty(zlib, 'constants', { value: zlibConstants, writable: false, configurable: false, enumerable: true });
-    const zlibCodes = Object.freeze({
-      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3,
-      Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
-      '0': 'Z_OK', '1': 'Z_STREAM_END', '2': 'Z_NEED_DICT', '-1': 'Z_ERRNO', '-2': 'Z_STREAM_ERROR',
-      '-3': 'Z_DATA_ERROR', '-4': 'Z_MEM_ERROR', '-5': 'Z_BUF_ERROR', '-6': 'Z_VERSION_ERROR',
-    });
-    Object.defineProperty(zlib, 'codes', { value: zlibCodes, writable: false, configurable: false, enumerable: true });
-
-    // IEEE 802.3 CRC-32 (Node 22+ zlib.crc32)
-    const crcTable = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let j = 0; j < 8; j++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-      crcTable[i] = c >>> 0;
-    }
-    zlib.crc32 = function crc32(data, value = 0) {
-      if (typeof value !== 'number') {
-        throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "value" argument must be of type number.', TypeError);
-      }
-      if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-        throw nodeErr('ERR_OUT_OF_RANGE', 'The value of "value" is out of range. It must be >= 0 and <= 4294967295.', RangeError);
-      }
-      const buf = toZlibInput(data);
-      let crc = (value ^ 0xffffffff) >>> 0;
-      for (let i = 0; i < buf.byteLength; i++) {
-        crc = (crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
-      }
-      return (crc ^ 0xffffffff) >>> 0;
-    };
-  }
-
-  // ---- 5. Web CompressionStream/DecompressionStream, stream/web, _stream_*, stream/iter ----
-  if (typeof globalThis.CompressionStream !== 'function' && builtins.zlib && typeof globalThis.TransformStream === 'function') {
-    const FORMATS = {
-      gzip: [() => builtins.zlib.gzipSync, () => builtins.zlib.gunzipSync],
-      deflate: [() => builtins.zlib.deflateSync, () => builtins.zlib.inflateSync],
-      'deflate-raw': [() => builtins.zlib.deflateRawSync, () => builtins.zlib.inflateRawSync],
-    };
-    globalThis.CompressionStream = class CompressionStream extends globalThis.TransformStream {
-      constructor(format) {
-        const entry = FORMATS[format];
-        if (!entry) throw new TypeError(`Unsupported compression format: ${format}`);
-        const chunks = [];
-        super({
-          transform(chunk) { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); },
-          flush(controller) {
-            const out = entry[0]()(Buffer.concat(chunks));
-            controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
-          },
-        });
-      }
-    };
-    globalThis.DecompressionStream = class DecompressionStream extends globalThis.TransformStream {
-      constructor(format) {
-        const entry = FORMATS[format];
-        if (!entry) throw new TypeError(`Unsupported decompression format: ${format}`);
-        const chunks = [];
-        super({
-          transform(chunk) { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); },
-          flush(controller) {
-            const out = entry[1]()(Buffer.concat(chunks));
-            controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
-          },
-        });
-      }
-    };
-  }
-
+  // ---- 5. stream/web, _stream_*, stream/iter ----
   const streamWeb = {
     ReadableStream: globalThis.ReadableStream,
     WritableStream: globalThis.WritableStream,
@@ -829,7 +539,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   if (typeof stream.isReadable !== 'function') stream.isReadable = (s) => Boolean(s && !s.destroyed && !s.readableEnded);
   if (typeof stream.isWritable !== 'function') stream.isWritable = (s) => Boolean(s && !s.destroyed && !s.writableEnded);
   if (typeof stream.isDestroyed !== 'function') stream.isDestroyed = (s) => Boolean(s && s.destroyed);
-  if (typeof stream.isDisturbed !== 'function') stream.isDisturbed = (s) => Boolean(s && s.readableDidRead);
+  if (typeof stream.isDisturbed !== 'function') {
+    const { isDisturbed } = globalThis.__home_tool_blobs || {};
+    stream.isDisturbed = s => Boolean(s && (s.readableDidRead || s.readableAborted || (isDisturbed && isDisturbed(s))));
+  }
 
   // Node 24/25 `node:stream/iter` async-iterable batch stream module
   if (!builtins['stream/iter']) {
@@ -842,7 +555,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (val instanceof Uint8Array) return val;
       if (typeof val === 'string') return encoder.encode(val);
       if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-      if (val instanceof ArrayBuffer) return new Uint8Array(val);
+      if (isArrayBuffer(val)) return new Uint8Array(val);
       throw nodeErr('ERR_INVALID_ARG_TYPE', 'Expected string, Uint8Array, ArrayBufferView, or ArrayBuffer.', TypeError);
     }
 
@@ -853,7 +566,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     async function* from(source) {
       if (source === null || source === undefined) return;
-      if (typeof source === 'string' || source instanceof Uint8Array || ArrayBuffer.isView(source) || source instanceof ArrayBuffer) {
+      if (typeof source === 'string' || source instanceof Uint8Array || ArrayBuffer.isView(source) || isArrayBuffer(source)) {
         yield [chunkToU8(source)];
         return;
       }
@@ -878,7 +591,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
     function* fromSync(source) {
       if (source === null || source === undefined) return;
-      if (typeof source === 'string' || source instanceof Uint8Array || ArrayBuffer.isView(source) || source instanceof ArrayBuffer) {
+      if (typeof source === 'string' || source instanceof Uint8Array || ArrayBuffer.isView(source) || isArrayBuffer(source)) {
         yield [chunkToU8(source)];
         return;
       }
@@ -1380,45 +1093,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
       return { data, opts: cleaned };
     };
-    const STAT_NANOS_SYM = Symbol.for('home.fs.statNanos');
-    const toBigIntStats = (st) => {
-      if (!st || typeof st !== 'object') return st;
-      if (typeof st.atimeNs === 'bigint') return st;
-      const bi = Object.create(Object.getPrototypeOf(st));
-      for (const k of Object.keys(st)) {
-        const v = st[k];
-        if (typeof v === 'number' && Number.isFinite(v)) bi[k] = BigInt(Math.trunc(v));
-        else bi[k] = v;
-      }
-      const exact = st[STAT_NANOS_SYM];
-      if (exact) {
-        bi.atimeNs = exact.atimeNs;
-        bi.mtimeNs = exact.mtimeNs;
-        bi.ctimeNs = exact.ctimeNs;
-        bi.birthtimeNs = exact.birthtimeNs;
-        bi.atimeMs = exact.atimeNs / 1000000n;
-        bi.mtimeMs = exact.mtimeNs / 1000000n;
-        bi.ctimeMs = exact.ctimeNs / 1000000n;
-        bi.birthtimeMs = exact.birthtimeNs / 1000000n;
-        for (const [prop, ns] of [['atimeInstant', exact.atimeNs], ['mtimeInstant', exact.mtimeNs], ['ctimeInstant', exact.ctimeNs], ['birthtimeInstant', exact.birthtimeNs]]) {
-          Object.defineProperty(bi, prop, {
-            configurable: true,
-            enumerable: false,
-            get() {
-              return globalThis.Temporal && globalThis.Temporal.Instant
-                ? globalThis.Temporal.Instant.fromEpochNanoseconds(ns)
-                : undefined;
-            },
-          });
-        }
-      } else {
-        if (typeof st.atimeMs === 'number') bi.atimeNs = BigInt(Math.trunc(st.atimeMs * 1e6));
-        if (typeof st.mtimeMs === 'number') bi.mtimeNs = BigInt(Math.trunc(st.mtimeMs * 1e6));
-        if (typeof st.ctimeMs === 'number') bi.ctimeNs = BigInt(Math.trunc(st.ctimeMs * 1e6));
-        if (typeof st.birthtimeMs === 'number') bi.birthtimeNs = BigInt(Math.trunc(st.birthtimeMs * 1e6));
-      }
-      return bi;
-    };
     const preserveProps = (wrapped, orig) => {
       Object.assign(wrapped, orig);
       for (const sym of Object.getOwnPropertySymbols(orig)) wrapped[sym] = orig[sym];
@@ -1529,48 +1203,19 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       }
     }
 
-    // Wrap statSync / lstatSync / stat / lstat / promises.stat / promises.lstat for URL/Buffer path + `{ bigint: true }`
-    for (const name of ['statSync', 'lstatSync']) {
-      if (typeof fs[name] === 'function') {
-        const orig = fs[name];
-        fs[name] = preserveProps(function(p, opts) {
-          const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
-          const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
-          const res = orig.call(this, toPath(p), clean);
-          return wantBig ? toBigIntStats(res) : res;
-        }, orig);
-      }
-    }
+    // stat and lstat take URL and Buffer paths; the callback forms report what the sync ones throw.
     for (const name of ['stat', 'lstat']) {
-      if (typeof fs[name] === 'function') {
-        const orig = fs[name];
-        fs[name] = preserveProps(function(p, opts, cb) {
-          if (typeof opts === 'function') { cb = opts; opts = undefined; }
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-          const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
-          const clean = wantBig ? Object.assign({}, opts, { bigint: false }) : opts;
-          return orig.call(this, toPath(p), clean, (err, st) => {
-            if (err) return cb(err);
-            cb(null, wantBig ? toBigIntStats(st) : st);
-          });
-        }, orig);
-      }
+      const sync = fs[`${name}Sync`];
+      if (typeof sync !== 'function') continue;
+      fs[`${name}Sync`] = preserveProps(function(p, opts) { return sync.call(this, toPath(p), opts); }, sync);
+      if (typeof fs[name] !== 'function') continue;
+      const orig = fs[name];
+      fs[name] = preserveProps(function(p, opts, cb) {
+        if (typeof opts === 'function') { cb = opts; opts = undefined; }
+        if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
+        return orig.call(this, toPath(p), opts, cb);
+      }, orig);
     }
-    if (fs.promises) {
-      for (const name of ['stat', 'lstat']) {
-        if (typeof fs.promises[name] === 'function') {
-          const orig = fs.promises[name];
-          fs.promises[name] = async function(p, opts) {
-            const wantBig = Boolean(opts && typeof opts === 'object' && opts.bigint);
-            const clean = opts && typeof opts === 'object' ? Object.assign({}, opts, { bigint: false }) : undefined;
-            if (clean && 'throwIfNoEntry' in clean) delete clean.throwIfNoEntry;
-            const res = await orig.call(this, toPath(p), name === 'stat' ? undefined : clean);
-            return wantBig ? toBigIntStats(res) : res;
-          };
-        }
-      }
-    }
-
     // Wrap openSync for URL/Buffer path + numeric flags
     if (typeof fs.openSync === 'function') {
       const origOpenSync = fs.openSync;
@@ -1632,7 +1277,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       if (!res || res.error) {
         const code = (res && res.error) || 'EIO';
         const syscall = (res && res.syscall) || 'scandir';
-        const err = new Error(`${code}: ${syscall} '${pathStr}'`);
+        const detail = res && res.errno < 0 ? builtins.util.getSystemErrorMessage(res.errno) : '';
+        const err = new Error(`${code}: ${detail ? `${detail}, ` : ''}${syscall} '${pathStr}'`);
+        if (res && res.errno !== undefined) err.errno = res.errno;
         err.code = code;
         err.syscall = syscall;
         err.path = pathStr;
@@ -1963,7 +1610,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const port = Number(u.port) || (u.protocol === 'wss:' ? 443 : 80);
         const host = u.hostname || '127.0.0.1';
         const key = crypto.randomBytes(16).toString('base64');
-        const sock = net.connect(port, host);
+        // As in Bun, `tls` comes with the other options.
+        const tlsGiven = protocols !== null && typeof protocols === 'object' && !Array.isArray(protocols) && typeof protocols.tls === 'object' ? protocols.tls : {};
+        const sock = u.protocol === 'wss:'
+          ? builtins.tls.connect({ servername: net.isIP(host) ? '' : host, ALPNProtocols: ['http/1.1'], ...tlsGiven, port, host })
+          : net.connect(port, host);
         this._sock = sock;
         let upgraded = false;
         let buf = Buffer.alloc(0);
@@ -2008,7 +1659,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (idx === -1) return;
             const head = buf.subarray(0, idx).toString('utf8');
             buf = buf.subarray(idx + 4);
-            if (!head.startsWith('HTTP/1.1 101')) {
+            const accept = /^sec-websocket-accept:[ \t]*(\S+)[ \t]*$/im.exec(head);
+            const expected = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+            if (!head.startsWith('HTTP/1.1 101') || accept === null || accept[1] !== expected) {
               runInWsScope(() => this._fail(new Error('WebSocket handshake failed')));
               return;
             }
@@ -2124,7 +1777,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           this._sendFrame(0x1, Buffer.from(data, 'utf8'));
         } else if (ArrayBuffer.isView(data)) {
           this._sendFrame(0x2, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
-        } else if (data instanceof ArrayBuffer) {
+        } else if (isArrayBuffer(data)) {
           this._sendFrame(0x2, Buffer.from(data));
         } else {
           this._sendFrame(0x1, Buffer.from(String(data), 'utf8'));
@@ -2567,7 +2220,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               } else if (ArrayBuffer.isView(data)) {
                 const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
                 frame = encodeServerWsFrame(0x2, b);
-              } else if (data instanceof ArrayBuffer) {
+              } else if (isArrayBuffer(data)) {
                 frame = encodeServerWsFrame(0x2, Buffer.from(data));
               } else {
                 const b = Buffer.from(String(data), 'utf8');
@@ -2579,7 +2232,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             sendText(str) { return ws.send(String(str)); },
             sendBinary(bytes) {
               if (closed || ws.readyState !== 1 || sock.destroyed) return 0;
-              const b = bytes instanceof ArrayBuffer ? Buffer.from(bytes) : (ArrayBuffer.isView(bytes) ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : Buffer.from(String(bytes)));
+              const b = isArrayBuffer(bytes) ? Buffer.from(bytes) : (ArrayBuffer.isView(bytes) ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : Buffer.from(String(bytes)));
               const frame = encodeServerWsFrame(0x2, b);
               sock.write(frame);
               return frame.byteLength;
@@ -2716,6 +2369,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
 
     const wrappedServe = function serve(options) {
+      const wanted = options && typeof options === 'object' ? options.tls : undefined;
+      if (Array.isArray(wanted) ? wanted.length > 0 : wanted && (typeof wanted !== 'object' || wanted.key || wanted.cert || wanted.keyFile || wanted.certFile)) {
+        // Answering in plain text would hide it.
+        throw nodeErr('ERR_METHOD_NOT_IMPLEMENTED', 'Bun.serve({ tls }) is not implemented in Home yet');
+      }
       if (options && typeof options === 'object' && options.websocket) {
         return serveWithWebSocket(options);
       }
@@ -3018,7 +2676,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let u8;
         if (input instanceof Uint8Array) u8 = input;
         else if (ArrayBuffer.isView(input)) u8 = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-        else if (input instanceof ArrayBuffer) u8 = new Uint8Array(input);
+        else if (isArrayBuffer(input)) u8 = new Uint8Array(input);
         else throw new TypeError('The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.');
         if (this.encoding === 'windows-1252') {
           let out = '';
@@ -3059,268 +2717,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     globalThis.Request = WrappedRequest;
   }
 
-  // ---- 13. Bun.file().slice/stream/stat/delete, Bun.Transpiler defaults, Bun.$.Shell ----
+  // ---- 13. Bun.$.Shell ----
   if (globalThis.Bun) {
-    if (typeof globalThis.Bun.file === 'function') {
-      const origBunFile = globalThis.Bun.file;
-      function makeSlicedBlob(fileObj, start, end, type) {
-        return {
-          get size() {
-            const total = fileObj.size || 0;
-            const s = start < 0 ? Math.max(total + start, 0) : Math.min(start || 0, total);
-            const e = end === undefined ? total : (end < 0 ? Math.max(total + end, 0) : Math.min(end, total));
-            return Math.max(0, e - s);
-          },
-          type: type || fileObj.type || '',
-          async bytes() {
-            const all = await fileObj.bytes();
-            return all.subarray(start, end);
-          },
-          async arrayBuffer() {
-            const b = await this.bytes();
-            return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
-          },
-          async text() {
-            return new TextDecoder().decode(await this.bytes());
-          },
-          async json() {
-            return JSON.parse(await this.text());
-          },
-          slice(s2, e2, t2) {
-            const total = fileObj.size || 0;
-            const baseS = start < 0 ? Math.max(total + start, 0) : Math.min(start || 0, total);
-            const baseE = end === undefined ? total : (end < 0 ? Math.max(total + end, 0) : Math.min(end, total));
-            const subLen = Math.max(0, baseE - baseS);
-            const ns = baseS + (s2 < 0 ? Math.max(subLen + s2, 0) : Math.min(s2 || 0, subLen));
-            const ne = e2 === undefined ? baseE : baseS + (e2 < 0 ? Math.max(subLen + e2, 0) : Math.min(e2, subLen));
-            return makeSlicedBlob(fileObj, ns, ne, t2 || type);
-          },
-          stream() {
-            const self = this;
-            return new globalThis.ReadableStream({
-              async start(c) {
-                const b = await self.bytes();
-                if (b.byteLength > 0) c.enqueue(b);
-                c.close();
-              },
-            });
-          },
-        };
-      }
-      function normalizeCompatFilePath(target) {
-        if (typeof target === 'string') return target;
-        if (target && typeof target === 'object') {
-          if (typeof target.__homeFilePath === 'string') return target.__homeFilePath;
-          if ((typeof URL === 'function' && target instanceof URL) ||
-              (typeof target.href === 'string' && typeof target.protocol === 'string' && typeof target.pathname === 'string')) {
-            if (target.protocol !== 'file:') {
-              throw new TypeError('URL must be a non-empty "file:" path');
-            }
-            if (builtins.url && typeof builtins.url.fileURLToPath === 'function') {
-              return builtins.url.fileURLToPath(target);
-            }
-            return decodeURIComponent(target.pathname);
-          }
-          if (ArrayBuffer.isView(target)) {
-            return Buffer.from(target.buffer, target.byteOffset, target.byteLength).toString('utf8');
-          }
-          if (target instanceof ArrayBuffer) {
-            return Buffer.from(target).toString('utf8');
-          }
-        }
-        return String(target);
-      }
-      globalThis.Bun.file = function bunFileCompat(path, opts) {
-        if (typeof path === 'number' && builtins.fs) {
-          const fd = path;
-          const fsApi = builtins.fs;
-          const customType = (opts && typeof opts === 'object' && typeof opts.type === 'string') ? opts.type : 'application/octet-stream';
-          const readAllFd = () => {
-            const chunks = [];
-            let total = 0;
-            const bufSize = 16384;
-            while (true) {
-              const chunk = Buffer.alloc(bufSize);
-              const n = fsApi.readSync(fd, chunk, 0, bufSize, null);
-              if (!n || n <= 0) break;
-              chunks.push(n === bufSize ? chunk : Buffer.from(chunk.subarray(0, n)));
-              total += n;
-            }
-            const out = new Uint8Array(total);
-            let off = 0;
-            for (const c of chunks) { out.set(c, off); off += c.byteLength; }
-            return out;
-          };
-          const fdFile = {
-            get size() {
-              try { return Number(fsApi.fstatSync(fd).size) || 0; } catch { return 0; }
-            },
-            type: customType,
-            name: '',
-            async exists() {
-              try { fsApi.fstatSync(fd); return true; } catch { return false; }
-            },
-            async bytes() { return readAllFd(); },
-            async arrayBuffer() {
-              const b = readAllFd();
-              return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
-            },
-            async text() {
-              return Buffer.from(readAllFd()).toString('utf8');
-            },
-            async json() {
-              return JSON.parse(await this.text());
-            },
-            slice(start = 0, end = undefined, type = '') {
-              return makeSlicedBlob(fdFile, start, end, type);
-            },
-            stream() {
-              return new globalThis.ReadableStream({
-                async start(c) {
-                  const b = readAllFd();
-                  if (b.byteLength > 0) c.enqueue(b);
-                  c.close();
-                },
-              });
-            },
-            async stat() { return fsApi.fstatSync(fd); },
-          };
-          return fdFile;
-        }
-        const normalizedPath = normalizeCompatFilePath(path);
-        const f = origBunFile(normalizedPath, opts);
-        if (f && typeof f === 'object') {
-          if (opts && typeof opts === 'object' && typeof opts.type === 'string') {
-            try { Object.defineProperty(f, 'type', { value: opts.type, configurable: true, enumerable: true, writable: true }); } catch {}
-          } else if (typeof f.type === 'string' && f.type.includes('; charset=')) {
-            const normalized = f.type.replace('; charset=', ';charset=');
-            try { Object.defineProperty(f, 'type', { value: normalized, configurable: true, enumerable: true, writable: true }); } catch {}
-          }
-          if (typeof f.slice !== 'function') {
-            f.slice = function slice(start = 0, end = undefined, type = '') {
-              return makeSlicedBlob(f, start, end, type);
-            };
-          }
-          if (typeof f.stream !== 'function') {
-            f.stream = function streamFn() {
-              return new globalThis.ReadableStream({
-                async start(c) {
-                  const b = await f.bytes();
-                  if (b.byteLength > 0) c.enqueue(b);
-                  c.close();
-                },
-              });
-            };
-          }
-          if (typeof f.stat !== 'function' && builtins.fs) {
-            f.stat = async () => builtins.fs.statSync(normalizedPath);
-          }
-          if (typeof f.unlink !== 'function' && builtins.fs) {
-            f.unlink = async () => builtins.fs.unlinkSync(normalizedPath);
-            f.delete = f.unlink;
-          }
-        }
-        return f;
-      };
-      if (typeof globalThis.Bun.write === 'function') {
-        const origBunWrite = globalThis.Bun.write;
-        globalThis.Bun.write = function bunWriteCompat(dest, data, opts) {
-          if (dest && typeof dest === 'object' &&
-              ((typeof URL === 'function' && dest instanceof URL) ||
-               (typeof dest.href === 'string' && typeof dest.protocol === 'string' && typeof dest.pathname === 'string'))) {
-            dest = normalizeCompatFilePath(dest);
-          }
-          return origBunWrite.call(this, dest, data, opts);
-        };
-      }
-    }
-
-    function makeCompatTranspiler(OrigTranspiler) {
-      const kTransformEx = Symbol.for('home.internal.transpileEsm');
-      const transformEx = OrigTranspiler && typeof OrigTranspiler[kTransformEx] === 'function'
-        ? OrigTranspiler[kTransformEx]
-        : null;
-      if (transformEx) {
-        try { delete OrigTranspiler[kTransformEx]; } catch {}
-      }
-      const VALID_LOADERS = new Set(['js', 'jsx', 'ts', 'tsx']);
-      return class Transpiler {
-        constructor(options = {}) {
-          if (options === null || typeof options !== 'object' || Array.isArray(options)) {
-            throw new TypeError('Transpiler requires an options object');
-          }
-          const ldr = options.loader || 'ts';
-          if (!VALID_LOADERS.has(ldr)) {
-            throw new TypeError(`Unsupported Transpiler loader: ${String(ldr)}`);
-          }
-          this._loader = ldr;
-          this._target = options.target || 'browser';
-          this._define = options.define && typeof options.define === 'object' ? Object.entries(options.define) : null;
-          this._inner = new OrigTranspiler({ loader: 'ts' });
-        }
-        transformSync(code, loader) {
-          if (typeof code !== 'string') throw new TypeError('Transpiler source must be a string');
-          const effectiveLoader = loader !== undefined ? loader : this._loader;
-          if (!VALID_LOADERS.has(effectiveLoader)) {
-            throw new TypeError(`Unsupported Transpiler loader: ${String(effectiveLoader)}`);
-          }
-          let input = code;
-          if (this._define && this._define.length > 0) {
-            for (let i = 0; i < this._define.length; i++) {
-              const key = this._define[i][0];
-              const val = this._define[i][1];
-              const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              input = input.replace(new RegExp(`(?<![A-Za-z0-9_$.])${esc}(?![A-Za-z0-9_$])`, 'g'), val);
-            }
-          }
-          const isTsx = effectiveLoader === 'tsx' || effectiveLoader === 'jsx';
-          if (transformEx) return transformEx(input, isTsx);
-          return this._inner.transformSync(input, 'ts');
-        }
-        async transform(code, loader) {
-          return this.transformSync(code, loader);
-        }
-        scanImports(code) {
-          const s = String(code);
-          const out = [];
-          const re = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)|import\(\s*['"]([^'"]+)['"]\s*\)/g;
-          let m;
-          while ((m = re.exec(s)) !== null) {
-            if (m[1]) out.push({ path: m[1], kind: 'import-statement' });
-            else if (m[2]) out.push({ path: m[2], kind: 'require-call' });
-            else if (m[3]) out.push({ path: m[3], kind: 'dynamic-import' });
-          }
-          return out;
-        }
-        scan(code) {
-          const s = typeof code === 'string'
-            ? code
-            : (ArrayBuffer.isView(code) ? Buffer.from(code.buffer, code.byteOffset, code.byteLength).toString('utf8') : String(code));
-          this.transformSync(s);
-          const imports = this.scanImports(s);
-          const exports = [];
-          const expRe = /export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/g;
-          let m;
-          while ((m = expRe.exec(s)) !== null) exports.push(m[1]);
-          return { imports, exports };
-        }
-      };
-    }
-
-    if (typeof globalThis.Bun.Transpiler === 'function') {
-      globalThis.Bun.Transpiler = makeCompatTranspiler(globalThis.Bun.Transpiler);
-    } else {
-      let wrappedTranspiler;
-      Object.defineProperty(globalThis.Bun, 'Transpiler', {
-        configurable: true,
-        enumerable: true,
-        get() { return wrappedTranspiler; },
-        set(orig) {
-          wrappedTranspiler = typeof orig === 'function' ? makeCompatTranspiler(orig) : orig;
-        },
-      });
-    }
-
     if (typeof globalThis.Bun.$ === 'function' && typeof globalThis.Bun.$.Shell !== 'function') {
       globalThis.Bun.$.Shell = class Shell {
         constructor() {
@@ -3738,7 +3136,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
               throw makeDataCloneErr('Cannot transfer a FileHandle with pending I/O');
             }
             fhTransferSet.add(item);
-          } else if (item instanceof ArrayBuffer) {
+          } else if (isArrayBuffer(item)) {
             abTransferSet.add(item);
           } else if (item instanceof WorkerMessagePort) {
             // MessagePort transfer accepted
@@ -3774,7 +3172,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (v instanceof Date) return new Date(v.getTime());
         if (v instanceof RegExp) return new RegExp(v.source, v.flags);
-        if (v instanceof ArrayBuffer) {
+        if (isArrayBuffer(v)) {
           const copy = v.slice(0);
           visited.set(v, copy);
           return copy;
@@ -4153,7 +3551,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             if (item._closed || item._nativeFd < 0) throw makeDataCloneErr('Cannot transfer a closed FileHandle');
             if (item._activeOps > 0) throw makeDataCloneErr('Cannot transfer a FileHandle with pending I/O');
             fhSet.add(item);
-          } else if (item instanceof ArrayBuffer) {
+          } else if (isArrayBuffer(item)) {
             abSet.add(item);
           } else if (item && typeof item === 'object' && typeof item.postMessage === 'function') {
             // MessagePort transfer accepted
@@ -4181,7 +3579,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         }
         if (v instanceof Date) return new Date(v.getTime());
         if (v instanceof RegExp) return new RegExp(v.source, v.flags);
-        if (v instanceof ArrayBuffer) { const c = v.slice(0); visited.set(v, c); return c; }
+        if (isArrayBuffer(v)) { const c = v.slice(0); visited.set(v, c); return c; }
         if (ArrayBuffer.isView(v)) {
           const bc = cloneVal(v.buffer);
           const vw = v instanceof Buffer ? Buffer.from(bc, v.byteOffset, v.byteLength) : new v.constructor(bc, v.byteOffset, v.byteLength / (v.BYTES_PER_ELEMENT || 1));
@@ -4919,44 +4317,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     builtins['node:readline/promises'] = readlinePromises;
   }
 
-  // node:zlib/iter transforms for node:stream/iter
-  if (builtins.zlib && !builtins['zlib/iter']) {
-    const z = builtins.zlib;
-    function makeZlibIterTransform(syncFn) {
-      return function(options) {
-        const chunks = [];
-        return {
-          transform(batch) {
-            if (batch === null) {
-              const all = chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks);
-              chunks.length = 0;
-              const out = syncFn(all, options);
-              return out.byteLength > 0 ? [new Uint8Array(out.buffer, out.byteOffset, out.byteLength)] : null;
-            }
-            for (const c of batch) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-            return null;
-          },
-        };
-      };
-    }
-    const zlibIter = {
-      compressGzip: makeZlibIterTransform((b, o) => z.gzipSync(b, o)),
-      decompressGzip: makeZlibIterTransform((b, o) => z.gunzipSync(b, o)),
-      compressDeflate: makeZlibIterTransform((b, o) => z.deflateSync(b, o)),
-      decompressDeflate: makeZlibIterTransform((b, o) => z.inflateSync(b, o)),
-      compressDeflateRaw: makeZlibIterTransform((b, o) => z.deflateRawSync(b, o)),
-      decompressDeflateRaw: makeZlibIterTransform((b, o) => z.inflateRawSync(b, o)),
-      gzip: makeZlibIterTransform((b, o) => z.gzipSync(b, o)),
-      gunzip: makeZlibIterTransform((b, o) => z.gunzipSync(b, o)),
-      deflate: makeZlibIterTransform((b, o) => z.deflateSync(b, o)),
-      inflate: makeZlibIterTransform((b, o) => z.inflateSync(b, o)),
-      deflateRaw: makeZlibIterTransform((b, o) => z.deflateRawSync(b, o)),
-      inflateRaw: makeZlibIterTransform((b, o) => z.inflateRawSync(b, o)),
-    };
-    builtins['zlib/iter'] = zlibIter;
-    builtins['node:zlib/iter'] = zlibIter;
-  }
-
   // url.resolveObject
   if (builtins.url && typeof builtins.url.resolveObject !== 'function' && typeof builtins.url.resolve === 'function') {
     builtins.url.resolveObject = function resolveObject(source, relative) {
@@ -5083,7 +4443,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         let v;
         if (chunk instanceof Uint8Array) v = chunk;
         else if (ArrayBuffer.isView(chunk)) v = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        else if (chunk instanceof ArrayBuffer) v = new Uint8Array(chunk);
+        else if (isArrayBuffer(chunk)) v = new Uint8Array(chunk);
         else throw new TypeError('chunk must be an ArrayBuffer or ArrayBufferView');
         views.push(v);
         total += v.byteLength;
@@ -5102,124 +4462,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     bunTarget.concatArrayBuffers = concatArrayBuffers;
     if (builtins.bun && typeof builtins.bun === 'object') builtins.bun.concatArrayBuffers = concatArrayBuffers;
 
-    // Bun.CSRF (HMAC-based signed tokens with expiresIn, maxAge, encoding, algorithm, sessionId)
-    if (!bunTarget.CSRF && builtins.crypto) {
-      const crypto = builtins.crypto;
-      const defaultSecret = crypto.randomBytes(32).toString('hex');
-      const ALG_TO_HMAC = {
-        'blake2b256': 'sha256',
-        'blake2b512': 'sha512',
-        'sha256': 'sha256',
-        'sha384': 'sha384',
-        'sha512': 'sha512',
-        'sha512-256': 'sha256',
-      };
-      const VALID_ENCODINGS = new Set(['base64url', 'base64', 'hex']);
-      function signPayload(secret, algName, payloadBuf) {
-        const hmacAlg = ALG_TO_HMAC[algName] || 'sha256';
-        return crypto.createHmac(hmacAlg, `${secret}\0${algName}`).update(payloadBuf).digest();
-      }
-      function encodeBuf(buf, enc) {
-        if (enc === 'hex') return buf.toString('hex');
-        if (enc === 'base64') return buf.toString('base64');
-        return buf.toString('base64url');
-      }
-      function decodeStrict(token, enc) {
-        if (enc === 'hex') {
-          if (token.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(token)) return null;
-          return Buffer.from(token, 'hex');
-        }
-        if (enc === 'base64') {
-          if (!/^[A-Za-z0-9+/]+={0,2}$/.test(token)) return null;
-          return Buffer.from(token, 'base64');
-        }
-        if (!/^[A-Za-z0-9_-]+$/.test(token)) return null;
-        return Buffer.from(token, 'base64url');
-      }
-      const CSRF = {
-        generate(secret, options) {
-          if (secret !== undefined && typeof secret === 'object' && secret !== null && options === undefined) {
-            options = secret;
-            secret = options.secret;
-          }
-          const opts = options && typeof options === 'object' ? options : {};
-          const effSecret = secret === undefined ? defaultSecret : secret;
-          if (typeof effSecret !== 'string' || effSecret.length === 0) {
-            throw new TypeError('CSRF secret must be a non-empty string');
-          }
-          const encoding = opts.encoding !== undefined ? String(opts.encoding) : 'base64url';
-          if (!VALID_ENCODINGS.has(encoding)) throw new TypeError(`Invalid CSRF encoding: ${encoding}`);
-          const algorithm = opts.algorithm !== undefined ? String(opts.algorithm) : 'blake2b256';
-          if (!(algorithm in ALG_TO_HMAC)) throw new TypeError(`Invalid CSRF algorithm: ${algorithm}`);
-          const expiresIn = opts.expiresIn !== undefined ? Number(opts.expiresIn) : 24 * 60 * 60 * 1000;
-          if (!Number.isFinite(expiresIn) || expiresIn < 0) throw new RangeError('Invalid expiresIn');
-          let sessionId = '';
-          let hasSession = 0;
-          if (opts.sessionId !== undefined) {
-            if (typeof opts.sessionId !== 'string' || opts.sessionId.length === 0) {
-              throw new TypeError('CSRF sessionId must be a non-empty string');
-            }
-            sessionId = opts.sessionId;
-            hasSession = 1;
-          }
-          const now = Date.now();
-          const exp = now + Math.floor(expiresIn);
-          const nonce = crypto.randomBytes(16);
-          const meta = Buffer.alloc(17);
-          meta[0] = hasSession;
-          meta.writeDoubleBE(now, 1);
-          meta.writeDoubleBE(exp, 9);
-          const payload = Buffer.concat([meta, nonce]);
-          const sigInput = hasSession ? Buffer.concat([payload, Buffer.from('\0' + sessionId, 'utf8')]) : payload;
-          const sig = signPayload(effSecret, algorithm, sigInput);
-          return encodeBuf(Buffer.concat([payload, sig]), encoding);
-        },
-        verify(token, options) {
-          if (typeof token !== 'string' || token.length === 0) {
-            throw new TypeError('CSRF token must be a non-empty string');
-          }
-          const opts = options && typeof options === 'object' ? options : {};
-          const effSecret = opts.secret === undefined ? defaultSecret : opts.secret;
-          if (typeof effSecret !== 'string' || effSecret.length === 0) {
-            throw new TypeError('CSRF secret must be a non-empty string');
-          }
-          const encoding = opts.encoding !== undefined ? String(opts.encoding) : 'base64url';
-          if (!VALID_ENCODINGS.has(encoding)) throw new TypeError(`Invalid CSRF encoding: ${encoding}`);
-          const algorithm = opts.algorithm !== undefined ? String(opts.algorithm) : 'blake2b256';
-          if (!(algorithm in ALG_TO_HMAC)) throw new TypeError(`Invalid CSRF algorithm: ${algorithm}`);
-          let sessionId = '';
-          let hasSession = 0;
-          if (opts.sessionId !== undefined) {
-            if (typeof opts.sessionId !== 'string' || opts.sessionId.length === 0) {
-              throw new TypeError('CSRF sessionId must be a non-empty string');
-            }
-            sessionId = opts.sessionId;
-            hasSession = 1;
-          }
-          const raw = decodeStrict(token, encoding);
-          if (!raw || raw.byteLength < 33 + 32) return false;
-          const payload = raw.subarray(0, 33);
-          const sig = raw.subarray(33);
-          const tokenHasSession = payload[0];
-          if (tokenHasSession !== hasSession) return false;
-          const sigInput = hasSession ? Buffer.concat([payload, Buffer.from('\0' + sessionId, 'utf8')]) : payload;
-          const expected = signPayload(effSecret, algorithm, sigInput);
-          if (sig.byteLength !== expected.byteLength) return false;
-          if (!crypto.timingSafeEqual(sig, expected)) return false;
-          const issuedAt = payload.readDoubleBE(1);
-          const expAt = payload.readDoubleBE(9);
-          const now = Date.now();
-          if (now > expAt) return false;
-          if (opts.maxAge !== undefined) {
-            const maxAge = Number(opts.maxAge);
-            if (!Number.isFinite(maxAge) || now - issuedAt > maxAge) return false;
-          }
-          return true;
-        },
-      };
-      bunTarget.CSRF = CSRF;
-      if (builtins.bun && typeof builtins.bun === 'object') builtins.bun.CSRF = CSRF;
-    }
   }
 
   // DOMException options object ({ name, cause }) & standard error constants
@@ -6188,7 +5430,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           u8 = new TextEncoder().encode(chunk);
         } else if (ArrayBuffer.isView(chunk)) {
           u8 = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        } else if (chunk instanceof ArrayBuffer) {
+        } else if (isArrayBuffer(chunk)) {
           u8 = new Uint8Array(chunk);
         } else {
           u8 = new TextEncoder().encode(String(chunk));
@@ -7564,7 +6806,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         this.emit('close');
       }
     }
-    fsMod.FSWatcher = FSWatcher;
     fsMod.watch = function watch(filename, options, listener) {
       if (typeof options === 'function') { listener = options; options = {}; }
       else if (typeof options === 'string') { options = { encoding: options }; }
@@ -7635,63 +6876,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         return fsMod.statfsSync(targetPath, options);
       };
     }
-  }
-
-  // Support Writable stream / fd descriptors in child_process.spawnSync stdio
-  if (builtins.child_process && typeof builtins.child_process.spawnSync === 'function') {
-    const origSpawnSync = builtins.child_process.spawnSync;
-    builtins.child_process.spawnSync = function spawnSync(command, args, options) {
-      let effArgs = args;
-      let effOpts = options;
-      if (effArgs !== undefined && effArgs !== null && !Array.isArray(effArgs) && typeof effArgs === 'object') {
-        effOpts = effArgs;
-        effArgs = undefined;
-      }
-      if (effOpts && typeof effOpts === 'object') {
-        const isExecStdin = command === globalThis.process.execPath && (!effArgs || effArgs.length === 0) && typeof effOpts.input === 'string';
-        const hasStreamStdio = Array.isArray(effOpts.stdio) && (
-          (effOpts.stdio[1] && typeof effOpts.stdio[1] === 'object' && typeof effOpts.stdio[1].write === 'function') ||
-          (effOpts.stdio[2] && typeof effOpts.stdio[2] === 'object' && typeof effOpts.stdio[2].write === 'function')
-        );
-        if (isExecStdin || hasStreamStdio) {
-          const callArgs = isExecStdin ? ['eval', effOpts.input] : (effArgs || []);
-          let callOpts = effOpts;
-          let stdoutTarget = null;
-          let stderrTarget = null;
-          if (hasStreamStdio) {
-            const patchedStdio = effOpts.stdio.slice();
-            if (effOpts.stdio[1] && typeof effOpts.stdio[1] === 'object' && typeof effOpts.stdio[1].write === 'function') {
-              stdoutTarget = effOpts.stdio[1];
-              patchedStdio[1] = 'pipe';
-            }
-            if (effOpts.stdio[2] && typeof effOpts.stdio[2] === 'object' && typeof effOpts.stdio[2].write === 'function') {
-              stderrTarget = effOpts.stdio[2];
-              patchedStdio[2] = 'pipe';
-            }
-            callOpts = Object.assign({}, effOpts, { stdio: patchedStdio });
-          }
-          const res = origSpawnSync.call(this, command, callArgs, callOpts);
-          if (stdoutTarget && res && res.stdout && res.stdout.length > 0) {
-            if (typeof stdoutTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
-              builtins.fs.writeSync(stdoutTarget.fd, res.stdout);
-            } else {
-              stdoutTarget.write(res.stdout);
-            }
-            res.stdout = null;
-          }
-          if (stderrTarget && res && res.stderr && res.stderr.length > 0) {
-            if (typeof stderrTarget.fd === 'number' && builtins.fs && typeof builtins.fs.writeSync === 'function') {
-              builtins.fs.writeSync(stderrTarget.fd, res.stderr);
-            } else {
-              stderrTarget.write(res.stderr);
-            }
-            res.stderr = null;
-          }
-          return res;
-        }
-      }
-      return origSpawnSync.apply(this, arguments);
-    };
   }
 
   // ---- 22. Batch 22: Full Node path.win32/posix, util.MIMEType/MIMEParams, util.aborted/promisify, bun:internal-for-testing ----
@@ -8770,6 +7954,42 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         osMod.constants.priority = priorityConsts;
       } catch {
         osMod.constants = Object.assign({}, osMod.constants, { priority: priorityConsts });
+      }
+    }
+    if (!osMod.constants.signals) {
+      const plat = typeof osMod.platform === 'function'
+        ? osMod.platform()
+        : (globalThis.process ? globalThis.process.platform : 'linux');
+      const signalConsts = Object.freeze(
+        plat === 'win32'
+          ? {
+              SIGHUP: 1, SIGINT: 2, SIGILL: 4, SIGABRT: 22, SIGFPE: 8,
+              SIGKILL: 9, SIGSEGV: 11, SIGTERM: 15, SIGBREAK: 21, SIGWINCH: 28,
+            }
+          : plat === 'darwin'
+            ? {
+                SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5,
+                SIGABRT: 6, SIGIOT: 6, SIGBUS: 10, SIGFPE: 8, SIGKILL: 9,
+                SIGUSR1: 30, SIGSEGV: 11, SIGUSR2: 31, SIGPIPE: 13, SIGALRM: 14,
+                SIGTERM: 15, SIGCHLD: 20, SIGCONT: 19, SIGSTOP: 17, SIGTSTP: 18,
+                SIGTTIN: 21, SIGTTOU: 22, SIGURG: 16, SIGXCPU: 24, SIGXFSZ: 25,
+                SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 23, SIGINFO: 29,
+                SIGSYS: 12,
+              }
+            : {
+                SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5,
+                SIGABRT: 6, SIGIOT: 6, SIGBUS: 7, SIGFPE: 8, SIGKILL: 9,
+                SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14,
+                SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19,
+                SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22, SIGURG: 23, SIGXCPU: 24,
+                SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGIO: 29,
+                SIGPOLL: 29, SIGPWR: 30, SIGSYS: 31, SIGUNUSED: 31,
+              }
+      );
+      try {
+        osMod.constants.signals = signalConsts;
+      } catch {
+        osMod.constants = Object.assign({}, osMod.constants, { signals: signalConsts });
       }
     }
     const processPriorities = new Map();
@@ -9879,7 +9099,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             const stream = Boolean(opts && opts.stream);
             const chunk = (input === undefined || input === null)
               ? Buffer.alloc(0)
-              : (input instanceof ArrayBuffer ? Buffer.from(input) : Buffer.from(input.buffer, input.byteOffset, input.byteLength));
+              : (isArrayBuffer(input) ? Buffer.from(input) : Buffer.from(input.buffer, input.byteOffset, input.byteLength));
             const combined = this._pending.length > 0 ? Buffer.concat([this._pending, chunk]) : chunk;
             this._pending = Buffer.alloc(0);
             if (this.encoding === 'utf-8' || this.encoding === 'utf8') {
@@ -10540,7 +9760,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
 
     const chunkToBytes = (chunk) => {
-      if (chunk instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && chunk instanceof SharedArrayBuffer)) {
+      if (isArrayBuffer(chunk) || isSharedArrayBuffer(chunk)) {
         if (chunk.detached || chunk._homeDetached || chunk.byteLength === 0) return new Uint8Array(0);
         return new Uint8Array(chunk);
       }
@@ -10605,7 +9825,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         const list = Array.isArray(transfer) ? transfer : (transfer && Array.isArray(transfer.transfer) ? transfer.transfer : null);
         if (list) {
           for (const item of list) {
-            if (item instanceof ArrayBuffer) {
+            if (isArrayBuffer(item)) {
               try { Object.defineProperty(item, '_homeDetached', { value: true, configurable: true }); } catch {}
               if (typeof item.transfer === 'function') {
                 try { item.transfer(); } catch {}
@@ -11418,12 +10638,9 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     };
   }
 
-  // 27d. ReadableStream body consumers (.blob/.text/.json/.arrayBuffer/.bytes) & Response consumed body tracking
+  // 27d. ReadableStream body consumers (.blob/.text/.json/.arrayBuffer/.bytes)
   const consumeStreamBytes = async (rs) => {
-    if (rs._homeBodyConsumed || rs.locked || (rs._homeOwnerResp && rs._homeOwnerResp._homeBodyConsumed)) {
-      throw nodeErr('ERR_BODY_ALREADY_USED', 'Body already used', TypeError);
-    }
-    rs._homeBodyConsumed = true;
+    if (rs.locked || stream.isDisturbed(rs)) throw nodeErr('ERR_BODY_ALREADY_USED', 'Body already used', TypeError);
     const reader = rs.getReader();
     const chunks = [];
     let total = 0;
@@ -11455,38 +10672,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof obj.blob !== 'function') obj.blob = async function blob() { return new globalThis.Blob([await consumeStreamBytes(this)]); };
     return obj;
   };
-  if (typeof globalThis.Response === 'function' && globalThis.Response.prototype) {
-    const respProto = globalThis.Response.prototype;
-    const origBodyDesc = Object.getOwnPropertyDescriptor(respProto, 'body');
-    if (origBodyDesc && typeof origBodyDesc.get === 'function') {
-      Object.defineProperty(respProto, 'body', {
-        configurable: true,
-        enumerable: true,
-        get() {
-          if (this._homeCachedBody !== undefined) return this._homeCachedBody;
-          const b = origBodyDesc.get.call(this);
-          if (b && typeof b === 'object') {
-            b._homeOwnerResp = this;
-            attachBodyConsumers(b);
-          }
-          this._homeCachedBody = b;
-          return b;
-        },
-      });
-    }
-    for (const m of ['arrayBuffer', 'text', 'json', 'blob', 'bytes']) {
-      const origM = respProto[m];
-      if (typeof origM === 'function') {
-        respProto[m] = function() {
-          this._homeBodyConsumed = true;
-          if (this._homeCachedBody && typeof this._homeCachedBody === 'object') {
-            this._homeCachedBody._homeBodyConsumed = true;
-          }
-          return origM.apply(this, arguments);
-        };
-      }
-    }
-  }
   if (typeof globalThis.ReadableStream === 'function' && globalThis.ReadableStream.prototype) {
     attachBodyConsumers(globalThis.ReadableStream.prototype);
   }
@@ -11726,10 +10911,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
 
   if (globalThis.Bun && typeof globalThis.Bun.indexOfLine !== 'function') {
     const indexOfLine = function indexOfLine(buffer, offset = 0) {
-      if (!buffer || (!ArrayBuffer.isView(buffer) && !(buffer instanceof ArrayBuffer))) {
+      if (!buffer || (!ArrayBuffer.isView(buffer) && !isArrayBuffer(buffer))) {
         throw new TypeError('Expected a TypedArray or ArrayBuffer');
       }
-      const bytes = buffer instanceof ArrayBuffer
+      const bytes = isArrayBuffer(buffer)
         ? new Uint8Array(buffer)
         : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
       let start = Number(offset);
@@ -11773,220 +10958,8 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (!builtins._http_incoming) builtins._http_incoming = builtins['node:_http_incoming'] = { IncomingMessage: builtins.http.IncomingMessage };
     if (!builtins._http_outgoing) builtins._http_outgoing = builtins['node:_http_outgoing'] = { OutgoingMessage: builtins.http.OutgoingMessage };
   }
-  // Native TLS SecureContext ownership/validation (#532) & ALPNProtocols negotiation (#875)
-  {
-    const netBase = builtins.net || {};
-    const TLS_VERSION_RANK = { 'TLSv1': 1, 'TLSv1.1': 2, 'TLSv1.2': 3, 'TLSv1.3': 4 };
-
-    function parseAlpnProtocols(input) {
-      if (input === undefined || input === null) return [];
-      if (Array.isArray(input)) {
-        const out = [];
-        for (const item of input) {
-          if (typeof item === 'string') { if (item.length > 0) out.push(item); }
-          else if (Buffer.isBuffer(item) || ArrayBuffer.isView(item)) {
-            const b = Buffer.from(item.buffer, item.byteOffset, item.byteLength);
-            if (b.length > 0) out.push(b.toString('utf8'));
-          }
-        }
-        return out;
-      }
-      if (Buffer.isBuffer(input) || ArrayBuffer.isView(input)) {
-        const b = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-        const out = [];
-        let i = 0;
-        while (i < b.length) {
-          const len = b[i++];
-          if (len === 0 || i + len > b.length) break;
-          out.push(b.subarray(i, i + len).toString('utf8'));
-          i += len;
-        }
-        return out;
-      }
-      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "ALPNProtocols" option must be an Array, TypedArray, or DataView.', TypeError);
-    }
-
-    function negotiateAlpn(serverProtos, clientProtos) {
-      if (!serverProtos.length || !clientProtos.length) return false;
-      for (const sp of serverProtos) {
-        if (clientProtos.includes(sp)) return sp;
-      }
-      return false;
-    }
-
-    function clonePemList(val, fieldName) {
-      if (val === undefined || val === null) return [];
-      const arr = Array.isArray(val) ? val : [val];
-      const out = [];
-      for (const item of arr) {
-        if (typeof item === 'string') {
-          if (item.trim().length > 0 && !item.includes('-----BEGIN ')) {
-            throw nodeErr('ERR_OSSL_PEM_NO_START_LINE', `Invalid PEM format for ${fieldName}`);
-          }
-          out.push(Buffer.from(item, 'utf8'));
-        } else if (Buffer.isBuffer(item) || ArrayBuffer.isView(item)) {
-          const copy = Buffer.allocUnsafe(item.byteLength);
-          copy.set(new Uint8Array(item.buffer, item.byteOffset, item.byteLength));
-          out.push(copy);
-        } else if (item && typeof item === 'object' && item.pem) {
-          out.push(Buffer.from(String(item.pem), 'utf8'));
-        } else {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', `The "${fieldName}" option must be a string, Buffer, or Array.`, TypeError);
-        }
-      }
-      return out;
-    }
-
-    class SecureContext {
-      constructor(opts = {}) {
-        if (opts !== undefined && (typeof opts !== 'object' || opts === null)) {
-          throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "options" argument must be of type object.', TypeError);
-        }
-        const minVersion = opts.minVersion || 'TLSv1.2';
-        const maxVersion = opts.maxVersion || 'TLSv1.3';
-        if (!(minVersion in TLS_VERSION_RANK)) {
-          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid minVersion: ${minVersion}`, TypeError);
-        }
-        if (!(maxVersion in TLS_VERSION_RANK)) {
-          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `Invalid maxVersion: ${maxVersion}`, TypeError);
-        }
-        if (TLS_VERSION_RANK[minVersion] > TLS_VERSION_RANK[maxVersion]) {
-          throw nodeErr('ERR_TLS_INVALID_PROTOCOL_VERSION', `minVersion (${minVersion}) cannot be greater than maxVersion (${maxVersion})`, TypeError);
-        }
-        this.minVersion = minVersion;
-        this.maxVersion = maxVersion;
-        this.ca = clonePemList(opts.ca, 'ca');
-        this.cert = clonePemList(opts.cert, 'cert');
-        this.key = clonePemList(opts.key, 'key');
-        this.ciphers = opts.ciphers ? String(opts.ciphers) : 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256';
-        this.alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
-        this.context = this;
-      }
-    }
-
-    function createSecureContext(opts = {}) {
-      return new SecureContext(opts);
-    }
-
-    class TLSSocket extends (netBase.Socket || EventEmitter) {
-      constructor(socket, opts = {}) {
-        super();
-        this.encrypted = true;
-        this.authorized = opts.rejectUnauthorized === false ? true : Boolean(opts.authorized !== false);
-        this.authorizationError = null;
-        this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
-        this.alpnProtocol = opts.alpnProtocol !== undefined ? opts.alpnProtocol : false;
-        this.servername = opts.servername || opts.host || null;
-        this._tlsVersion = this.secureContext.maxVersion;
-        this._underlying = socket || null;
-      }
-      getProtocol() { return this._tlsVersion; }
-      getCipher() { return { name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: this._tlsVersion }; }
-      getPeerCertificate() { return { subject: { CN: this.servername || 'localhost' }, valid_from: 'Jan 1 00:00:00 2020 GMT', valid_to: 'Dec 31 23:59:59 2035 GMT' }; }
-    }
-
-    const tlsServerRegistry = new Map(); // port -> { alpnProtocols, secureContext }
-
-    class TLSServer extends (netBase.Server || EventEmitter) {
-      constructor(opts = {}, listener) {
-        if (typeof opts === 'function') { listener = opts; opts = {}; }
-        super();
-        this._tlsOptions = opts || {};
-        this.secureContext = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
-        this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
-        if (typeof listener === 'function') this.on('secureConnection', listener);
-        this.on('listening', () => {
-          const addr = typeof this.address === 'function' ? this.address() : null;
-          if (addr && addr.port) tlsServerRegistry.set(addr.port, { alpnProtocols: this._alpnProtocols, secureContext: this.secureContext });
-        });
-        this.on('close', () => {
-          const addr = typeof this.address === 'function' ? this.address() : null;
-          if (addr && addr.port) tlsServerRegistry.delete(addr.port);
-        });
-        this.on('connection', (rawSock) => {
-          rawSock.encrypted = true;
-          rawSock.authorized = true;
-          rawSock.secureContext = this.secureContext;
-          rawSock.getProtocol = () => this.secureContext.maxVersion;
-          rawSock.getCipher = () => ({ name: 'TLS_AES_256_GCM_SHA384', version: this.secureContext.maxVersion });
-          const serverProtos = this._alpnProtocols;
-          const clientProtos = rawSock._clientAlpn || [];
-          rawSock.alpnProtocol = negotiateAlpn(serverProtos, clientProtos) || (serverProtos[0] || false);
-          this.emit('secureConnection', rawSock);
-        });
-      }
-      setSecureContext(opts = {}) {
-        this.secureContext = createSecureContext(opts);
-        if (opts.ALPNProtocols !== undefined) this._alpnProtocols = parseAlpnProtocols(opts.ALPNProtocols);
-        const addr = typeof this.address === 'function' ? this.address() : null;
-        if (addr && addr.port) tlsServerRegistry.set(addr.port, { alpnProtocols: this._alpnProtocols, secureContext: this.secureContext });
-      }
-    }
-
-    function tlsConnect(...args) {
-      let opts = {};
-      let cb;
-      if (typeof args[0] === 'object' && args[0] !== null) {
-        opts = args[0];
-        if (typeof args[1] === 'function') cb = args[1];
-      } else {
-        opts = { port: Number(args[0]) };
-        if (typeof args[1] === 'string') { opts.host = args[1]; if (typeof args[2] === 'function') cb = args[2]; }
-        else if (typeof args[1] === 'function') cb = args[1];
-      }
-      const sc = opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts);
-      const clientAlpn = parseAlpnProtocols(opts.ALPNProtocols);
-      const sock = typeof netBase.connect === 'function' ? netBase.connect({ port: opts.port, host: opts.host || '127.0.0.1', localAddress: opts.localAddress, localPort: opts.localPort }) : new TLSSocket();
-      sock.encrypted = true;
-      sock.authorized = true;
-      sock.secureContext = sc;
-      sock.getProtocol = () => sc.maxVersion;
-      const peerMeta = tlsServerRegistry.get(Number(opts.port));
-      sock.alpnProtocol = peerMeta ? negotiateAlpn(peerMeta.alpnProtocols, clientAlpn) : (clientAlpn[0] || false);
-      if (typeof cb === 'function') sock.once('secureConnect', cb);
-      sock.once('connect', () => sock.emit('secureConnect'));
-      return sock;
-    }
-
-    const tlsMod = {
-      TLSSocket,
-      Server: TLSServer,
-      SecureContext,
-      createSecureContext,
-      connect: tlsConnect,
-      createServer(opts, cb) { return new TLSServer(opts, cb); },
-      getCiphers() { return ['tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256', 'tls_aes_128_gcm_sha256']; },
-      rootCertificates: Object.freeze([]),
-      DEFAULT_MIN_VERSION: 'TLSv1.2',
-      DEFAULT_MAX_VERSION: 'TLSv1.3',
-      _parseAlpnProtocols: parseAlpnProtocols,
-      _negotiateAlpn: negotiateAlpn,
-    };
-    builtins.tls = builtins['node:tls'] = tlsMod;
-    builtins._tls_common = builtins['node:_tls_common'] = { createSecureContext };
-    builtins._tls_wrap = builtins['node:_tls_wrap'] = { TLSSocket, Server: TLSServer, connect: tlsConnect, createServer: tlsMod.createServer };
-
-    // Forward ALPNProtocols on node:https Server (#875)
-    if (builtins.http) {
-      const httpBase = builtins.http;
-      const httpsMod = Object.assign({}, httpBase, {
-        createServer(opts, listener) {
-          if (typeof opts === 'function') { listener = opts; opts = {}; }
-          const sc = opts && opts.secureContext instanceof SecureContext ? opts.secureContext : createSecureContext(opts || {});
-          const alpn = parseAlpnProtocols(opts && opts.ALPNProtocols);
-          const srv = httpBase.createServer(listener);
-          srv.secureContext = sc;
-          srv.alpnProtocols = alpn;
-          srv.setSecureContext = (nextOpts = {}) => {
-            srv.secureContext = createSecureContext(nextOpts);
-            if (nextOpts.ALPNProtocols !== undefined) srv.alpnProtocols = parseAlpnProtocols(nextOpts.ALPNProtocols);
-          };
-          return srv;
-        },
-      });
-      builtins.https = builtins['node:https'] = httpsMod;
-    }
-  }
+  if (globalThis.__home_tool_install_tls) globalThis.__home_tool_install_tls(builtins);
+  delete globalThis.__home_tool_install_tls;
 
   // Real RFC 7540 HTTP/2 wire framing over node:net (#420, #421, #422, #423, #533, #867, #254, #592)
   {
@@ -12642,6 +11615,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           ? (opts.ALPNProtocols ? builtins.tls._parseAlpnProtocols(opts.ALPNProtocols) : (this._allowHTTP1 ? ['h2', 'http/1.1'] : ['h2']))
           : ['h2c'];
         if (typeof onRequest === 'function') this.on('request', onRequest);
+        if (isSecure) this.listen = () => { throw nodeErr('ERR_METHOD_NOT_IMPLEMENTED', 'http2.createSecureServer() is not implemented in Home yet'); };
 
         this.on('connection', (sock) => {
           const startH2 = (initialChunk) => {
@@ -12727,8 +11701,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const u = typeof authority === 'string' ? new URL(authority) : authority;
       const host = u.hostname || '127.0.0.1';
       const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
-      const sock = netMod.connect({ port, host, localAddress: opts.localAddress, localPort: opts.localPort });
-      sock.alpnProtocol = u.protocol === 'https:' ? 'h2' : 'h2c';
+      let sock;
+      if (u.protocol === 'https:') {
+        sock = builtins.tls.connect({ servername: netMod.isIP(host) ? '' : host, ...opts, ALPNProtocols: ['h2'], port, host });
+        sock.prependOnceListener('secureConnect', () => {
+          if (sock.alpnProtocol !== 'h2') sock.destroy(nodeErr('ERR_HTTP2_ERROR', 'The server did not agree to HTTP/2'));
+        });
+      }
+      else {
+        sock = netMod.connect({ port, host, localAddress: opts.localAddress, localPort: opts.localPort });
+        sock.alpnProtocol = 'h2c';
+      }
       const session = new Http2Session(HTTP2_CONSTANTS.NGHTTP2_SESSION_CLIENT, sock, opts);
       if (typeof listener === 'function') session.once('connect', listener);
       return session;
@@ -13145,6 +12128,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (globalThis.process.versions && !globalThis.process.versions.bun && globalThis.Bun.version) {
       try { globalThis.process.versions.bun = globalThis.Bun.version; } catch {}
     }
+    installUncaughtReport();
     if (globalThis.process.revision === undefined && globalThis.Bun.revision !== undefined) {
       try { globalThis.process.revision = globalThis.Bun.revision; } catch {}
     }
@@ -13271,215 +12255,6 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       BUBBLING_PHASE: { value: 3, enumerable: true, configurable: true },
     });
     globalThis.CustomEvent = CustomEvent;
-  }
-
-  // Phase 5: Brotli codec + pinned error-code mapping (#513), async zlib buffer pinning (#516),
-  // and ReadableStream direct-reader cancellation / tee hardening (#858, #512).
-  if (builtins.zlib) {
-    const zlib = builtins.zlib;
-    const BROTLI_ERRORS = {
-      UNEXPECTED_EOF: { code: 'ERR_BROTLI_DECODER_ERROR_UNREACHABLE', errno: -1, msg: 'Decompression failed: unexpected end of Brotli stream' },
-      INVALID_HEADER: { code: 'ERR_BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS', errno: -10, msg: 'Decompression failed: invalid Brotli stream header' },
-      INVALID_METABLOCK: { code: 'ERR_BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE', errno: -1, msg: 'Decompression failed: invalid Brotli metablock' },
-      EXCESS_OUTPUT: { code: 'ERR_BUFFER_TOO_LARGE', errno: -2, msg: 'Cannot create a Buffer larger than maxOutputLength' },
-    };
-
-    function makeBrotliErr(kind) {
-      const info = BROTLI_ERRORS[kind] || BROTLI_ERRORS.INVALID_METABLOCK;
-      const err = new Error(info.msg);
-      err.code = info.code;
-      err.errno = info.errno;
-      return err;
-    }
-
-    // Minimal RFC 7932 Brotli framing (uncompressed metablocks) with exact format/EOF error mapping
-    function brotliEncodeUncompressed(raw) {
-      const src = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-      if (src.length === 0) {
-        // WBITS=16 (0b0), ISLAST=1, ISLASTEMPTY=1 -> 0b011 = 0x06? Exact RFC 7932 empty stream is 0x3b? Actually:
-        // Bit 0: WBITS=16 (0), Bit 1: ISLAST=1, Bit 2: ISLASTEMPTY=1 -> 0b110 = 0x06!
-        return Buffer.from([0x06]);
-      }
-      // Header byte + chunked uncompressed metablocks (RFC 7932 §9.2):
-      // Emit WBITS=16 (1 bit: 0), then per block up to 65535 bytes:
-      // ISLAST (1 bit), MNIBBLES=00 (2 bits => 4 nibbles = 16-bit MLEN-1), MLEN-1 (16 bits),
-      // ISUNCOMPRESSED=1 (1 bit) -> align to byte boundary -> literal bytes.
-      const bits = [];
-      const pushBits = (val, n) => { for (let i = 0; i < n; i++) bits.push((val >> i) & 1); };
-      const flushBytes = () => {
-        const out = [];
-        for (let i = 0; i < bits.length; i += 8) {
-          let b = 0;
-          for (let j = 0; j < 8 && i + j < bits.length; j++) b |= (bits[i + j] << j);
-          out.push(b);
-        }
-        bits.length = 0;
-        return Buffer.from(out);
-      };
-      const parts = [];
-      pushBits(0, 1); // WBITS = 16
-      let off = 0;
-      while (off < src.length) {
-        const chunkLen = Math.min(65535, src.length - off);
-        const isLast = (off + chunkLen) >= src.length;
-        pushBits(isLast ? 1 : 0, 1); // ISLAST
-        if (isLast) pushBits(0, 1); // ISLASTEMPTY = 0
-        pushBits(0, 2); // MNIBBLES = 4 nibbles
-        pushBits(chunkLen - 1, 16); // MLEN - 1
-        if (!isLast) pushBits(1, 1); // ISUNCOMPRESSED = 1 (RFC 7932 §9.2 only present if ISLAST == 0)
-        else {
-          // For ISLAST == 1, RFC 7932 only allows ISUNCOMPRESSED when ISLAST == 0, so emit non-last uncompressed block + empty last block!
-          bits.length = 0;
-          if (off === 0) pushBits(0, 1); // WBITS = 16
-          pushBits(0, 1); // ISLAST = 0
-          pushBits(0, 2); // MNIBBLES = 4
-          pushBits(chunkLen - 1, 16); // MLEN - 1
-          pushBits(1, 1); // ISUNCOMPRESSED = 1
-          while (bits.length % 8 !== 0) bits.push(0);
-          parts.push(flushBytes());
-          parts.push(src.subarray(off, off + chunkLen));
-          // Trailing empty last metablock: ISLAST=1, ISLASTEMPTY=1
-          pushBits(1, 1);
-          pushBits(1, 1);
-          parts.push(flushBytes());
-          off += chunkLen;
-          break;
-        }
-        while (bits.length % 8 !== 0) bits.push(0);
-        parts.push(flushBytes());
-        parts.push(src.subarray(off, off + chunkLen));
-        off += chunkLen;
-      }
-      return Buffer.concat(parts);
-    }
-
-    function brotliDecodeUncompressed(input, opts = {}) {
-      const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
-      if (buf.length === 0) throw makeBrotliErr('UNEXPECTED_EOF');
-      const maxOut = (opts && typeof opts.maxOutputLength === 'number') ? opts.maxOutputLength : Infinity;
-      let bitPos = 0;
-      const totalBits = buf.length * 8;
-      const readBits = (n) => {
-        if (bitPos + n > totalBits) throw makeBrotliErr('UNEXPECTED_EOF');
-        let v = 0;
-        for (let i = 0; i < n; i++) {
-          const byteIdx = bitPos >> 3;
-          const bitIdx = bitPos & 7;
-          v |= ((buf[byteIdx] >> bitIdx) & 1) << i;
-          bitPos++;
-        }
-        return v;
-      };
-      // Parse WBITS (RFC 7932 §9.1)
-      const w0 = readBits(1);
-      if (w0 !== 0) {
-        const w3 = readBits(3);
-        if (w3 === 0) {
-          const w3b = readBits(3);
-          if (w3b === 1) throw makeBrotliErr('INVALID_HEADER');
-        }
-      }
-      const chunks = [];
-      let totalLen = 0;
-      while (true) {
-        const isLast = readBits(1);
-        if (isLast) {
-          const isLastEmpty = readBits(1);
-          if (isLastEmpty) break;
-        }
-        const mNibblesCode = readBits(2);
-        if (mNibblesCode === 3) throw makeBrotliErr('INVALID_METABLOCK');
-        const mNibbles = mNibblesCode + 4;
-        const mLen = readBits(mNibbles * 4) + 1;
-        if (isLast) throw makeBrotliErr('INVALID_METABLOCK');
-        const isUncompressed = readBits(1);
-        if (!isUncompressed) throw makeBrotliErr('INVALID_METABLOCK');
-        const rem = bitPos & 7;
-        if (rem !== 0) {
-          const pad = readBits(8 - rem);
-          if (pad !== 0) throw makeBrotliErr('INVALID_METABLOCK');
-        }
-        const byteOff = bitPos >> 3;
-        if (byteOff + mLen > buf.length) throw makeBrotliErr('UNEXPECTED_EOF');
-        totalLen += mLen;
-        if (totalLen > maxOut) throw makeBrotliErr('EXCESS_OUTPUT');
-        chunks.push(buf.subarray(byteOff, byteOff + mLen));
-        bitPos += mLen * 8;
-      }
-      return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
-    }
-
-    function snapshotBytes(input) {
-      if (typeof input === 'string') return Buffer.from(input, 'utf8');
-      if (input instanceof ArrayBuffer) return Buffer.from(new Uint8Array(input).slice());
-      if (ArrayBuffer.isView(input)) return Buffer.from(new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice());
-      throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "buffer" argument must be of type string or an instance of Buffer, TypedArray, or DataView.', TypeError);
-    }
-
-    zlib.brotliCompressSync = function brotliCompressSync(input, _opts) {
-      return brotliEncodeUncompressed(snapshotBytes(input));
-    };
-    zlib.brotliDecompressSync = function brotliDecompressSync(input, opts) {
-      return brotliDecodeUncompressed(snapshotBytes(input), opts);
-    };
-    // #516: Pin async input buffers immediately (copy synchronously before yielding) so caller mutation never races!
-    for (const [asyncName, syncName] of [
-      ['gzip', 'gzipSync'], ['gunzip', 'gunzipSync'],
-      ['deflate', 'deflateSync'], ['inflate', 'inflateSync'],
-      ['deflateRaw', 'deflateRawSync'], ['inflateRaw', 'inflateRawSync'],
-      ['brotliCompress', 'brotliCompressSync'], ['brotliDecompress', 'brotliDecompressSync'],
-    ]) {
-      if (typeof zlib[syncName] === 'function') {
-        const syncFn = zlib[syncName];
-        zlib[asyncName] = function pinnedAsyncZlib(input, optsOrCb, maybeCb) {
-          const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb;
-          const opts = typeof optsOrCb === 'function' ? undefined : optsOrCb;
-          if (typeof cb !== 'function') throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "callback" argument must be of type function.', TypeError);
-          const pinned = snapshotBytes(input);
-          setImmediate(() => {
-            try { cb(null, syncFn(pinned, opts)); }
-            catch (err) { cb(err); }
-          });
-        };
-      }
-    }
-    if (builtins.stream && typeof builtins.stream.Transform === 'function') {
-      const Transform = builtins.stream.Transform;
-      const makeBrotliStream = (syncFn, opts) => {
-        const chunks = [];
-        return new Transform({
-          transform(chunk, _enc, cb) { chunks.push(snapshotBytes(chunk)); cb(); },
-          flush(cb) {
-            try {
-              const out = syncFn(Buffer.concat(chunks), opts);
-              if (out.length > 0) this.push(out);
-              cb();
-            } catch (err) { cb(err); }
-          },
-        });
-      };
-      zlib.createBrotliCompress = (opts) => makeBrotliStream(zlib.brotliCompressSync, opts);
-      zlib.createBrotliDecompress = (opts) => makeBrotliStream(zlib.brotliDecompressSync, opts);
-    }
-    const brotliConsts = {
-      BROTLI_OPERATION_PROCESS: 0,
-      BROTLI_OPERATION_FLUSH: 1,
-      BROTLI_OPERATION_FINISH: 2,
-      BROTLI_OPERATION_EMIT_METADATA: 3,
-      BROTLI_DECODER_RESULT_ERROR: 0,
-      BROTLI_DECODER_RESULT_SUCCESS: 1,
-      BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT: 2,
-      BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT: 3,
-      BROTLI_DECODER_ERROR_FORMAT_EXUBERANT_NIBBLE: -1,
-      BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS: -10,
-    };
-    if (!zlib.constants) {
-      zlib.constants = brotliConsts;
-    } else if (!Object.isFrozen(zlib.constants)) {
-      Object.assign(zlib.constants, brotliConsts);
-    } else {
-      try { zlib.constants = Object.freeze(Object.assign({}, zlib.constants, brotliConsts)); } catch {}
-    }
   }
 
   // #858 & #512: Ensure ReadableStream.prototype.tee and direct-reader cancel(reason) conform strictly

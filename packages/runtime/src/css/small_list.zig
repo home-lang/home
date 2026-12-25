@@ -305,7 +305,7 @@ pub fn SmallList(comptime T: type, comptime N: comptime_int) type {
                         // dummy non-alloced color to avoid deep cloning the real one since we will replace it
                         new_shadow.color = .current_color;
                         new_shadow = new_shadow.deepClone(allocator);
-                        new_shadow.color = shadow.color.toRGB(allocator).?;
+                        new_shadow.color = shadow.color.toRGB(allocator) orelse shadow.color.deepClone(allocator);
                         rgb.appendAssumeCapacity(new_shadow);
                     }
                     res.append(allocator, rgb);
@@ -318,7 +318,7 @@ pub fn SmallList(comptime T: type, comptime N: comptime_int) type {
                         // dummy non-alloced color to avoid deep cloning the real one since we will replace it
                         new_shadow.color = .current_color;
                         new_shadow = new_shadow.deepClone(allocator);
-                        new_shadow.color = shadow.color.toP3(allocator).?;
+                        new_shadow.color = shadow.color.toP3(allocator) orelse shadow.color.deepClone(allocator);
                         p3.appendAssumeCapacity(new_shadow);
                     }
                     res.append(allocator, p3);
@@ -326,7 +326,7 @@ pub fn SmallList(comptime T: type, comptime N: comptime_int) type {
 
                 if (fallbacks.lab) {
                     for (this.slice_mut()) |*shadow| {
-                        const out = shadow.color.toLAB(allocator).?;
+                        const out = shadow.color.toLAB(allocator) orelse continue;
                         shadow.color.deinit(allocator);
                         shadow.color = out;
                     }
@@ -667,97 +667,12 @@ const PrintErr = css.PrintErr;
 const Printer = css.Printer;
 const Result = css.Result;
 
-const generic = struct {
-    pub fn parseFor(comptime T: type) fn (*Parser) Result(T) {
-        return T.parse;
-    }
-
-    pub fn deepClone(comptime T: type, value: *const T, allocator: Allocator) T {
-        if (comptime @hasDecl(T, "deepClone")) return value.deepClone(allocator);
-        return value.*;
-    }
-
-    pub fn eql(comptime T: type, lhs: *const T, rhs: *const T) bool {
-        if (comptime @hasDecl(T, "eql")) return lhs.eql(rhs);
-        return std.meta.eql(lhs.*, rhs.*);
-    }
-
-    pub fn hash(comptime T: type, value: *const T, hasher: anytype) void {
-        if (comptime @hasDecl(T, "hash")) return value.hash(hasher);
-        std.hash.autoHash(hasher, value.*);
-    }
-};
-
-fn voidWrap(comptime T: type, comptime func: *const fn (*Parser) Result(T)) *const fn (void, *Parser) Result(T) {
-    return struct {
-        fn parse(_: void, input: *Parser) Result(T) {
-            return func(input);
-        }
-    }.parse;
-}
+const generic = css.generic;
+const voidWrap = css.voidWrap;
 
 const TextShadow = css.css_properties.text.TextShadow;
 
-const bun = struct {
-    pub const assert = std.debug.assert;
-    pub const debugAssert = std.debug.assert;
-
-    pub fn handleOom(result: anytype) @typeInfo(@TypeOf(result)).error_union.payload {
-        return result catch unreachable;
-    }
-
-    pub const bits = struct {
-        pub fn insert(comptime T: type, dest: *T, value: T) void {
-            const Int = @typeInfo(T).@"struct".backing_integer.?;
-            dest.* = @bitCast(@as(Int, @bitCast(dest.*)) | @as(Int, @bitCast(value)));
-        }
-
-        pub fn contains(comptime T: type, haystack: T, needle: T) bool {
-            const Int = @typeInfo(T).@"struct".backing_integer.?;
-            const haystack_bits: Int = @bitCast(haystack);
-            const needle_bits: Int = @bitCast(needle);
-            return (haystack_bits & needle_bits) == needle_bits;
-        }
-    };
-
-    pub fn BabyList(comptime T: type) type {
-        return struct {
-            ptr: [*]T = undefined,
-            len: u32 = 0,
-            cap: u32 = 0,
-
-            pub fn append(this: *@This(), allocator: Allocator, value: T) !void {
-                if (this.len == this.cap) {
-                    const new_cap: u32 = if (this.cap == 0) 8 else this.cap +| this.cap / 2 + 8;
-                    const new_items = try allocator.alloc(T, new_cap);
-                    if (this.cap > 0) {
-                        @memcpy(new_items[0..this.len], this.ptr[0..this.len]);
-                        allocator.free(this.ptr[0..this.cap]);
-                    }
-                    this.ptr = new_items.ptr;
-                    this.cap = new_cap;
-                }
-                this.ptr[this.len] = value;
-                this.len += 1;
-            }
-
-            pub fn pop(this: *@This()) ?T {
-                if (this.len == 0) return null;
-                this.len -= 1;
-                return this.ptr[this.len];
-            }
-
-            pub fn slice(this: *const @This()) []T {
-                return this.ptr[0..this.len];
-            }
-
-            pub fn deinit(this: *@This(), allocator: Allocator) void {
-                if (this.cap > 0) allocator.free(this.ptr[0..this.cap]);
-                this.* = .{};
-            }
-        };
-    }
-};
+const bun = @import("bun");
 
 test "SmallList keeps values inline up to inline capacity" {
     var list = SmallList(u32, 2){};

@@ -33,6 +33,8 @@ const JSGlobalObject = types.JSGlobalObject;
 
 extern "c" fn socket(domain: c_uint, sock_type: c_uint, protocol: c_uint) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn socketpair(domain: c_uint, sock_type: c_uint, protocol: c_uint, ends: *[2]c_int) c_int;
+extern "c" fn wait4(pid: c.pid_t, status: *c_int, options: c_int, usage: ?*c.rusage) c.pid_t;
 extern "c" fn getloadavg(loadavg: [*]f64, nelem: c_int) c_int;
 extern "c" fn gethostname(name: [*]u8, namelen: usize) c_int;
 extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
@@ -278,6 +280,9 @@ fn errnoName(e: std.posix.E) []const u8 {
         .NOTEMPTY => "ENOTEMPTY",
         .LOOP => "ELOOP",
         .OPNOTSUPP => "EOPNOTSUPP",
+        .NOEXEC => "ENOEXEC",
+        .@"2BIG" => "E2BIG",
+        .TXTBSY => "ETXTBSY",
         else => "EIO",
     };
 }
@@ -324,6 +329,7 @@ fn writeAllFd(fd: c_int, data: []const u8) bool {
 // Concurrent HTTP/1.1 Server
 // ---------------------------------------------------------------------------
 
+const MAX_HTTP_SERVERS = 16;
 const MAX_HTTP_CONNS = 64;
 const MAX_PIPE_FDS = 128;
 const MAX_HEADER_BYTES = 64 * 1024;
@@ -337,9 +343,17 @@ const HttpConnState = enum {
     streaming,
 };
 
+const HttpServer = struct {
+    fd: c_int = -1,
+    port: u16 = 0,
+    handler: ?*JSObject = null,
+    handler_raw: ?*JSObject = null,
+};
+
 const HttpConn = struct {
     state: HttpConnState = .free,
     fd: c_int = -1,
+    server_idx: usize = 0,
     req_id: u64 = 0,
     read_buf: std.ArrayListUnmanaged(u8) = .empty,
     header_end: ?usize = null,
@@ -463,6 +477,7 @@ const FetchSlot = struct {
     decompress: bool = true,
     // Response outputs (written by worker before state=2, read & freed by main thread)
     status: u16 = 0,
+    redirected: bool = false,
     final_url: []u8 = &.{},
     resp_headers_json: []u8 = &.{},
     resp_body: ?[]u8 = null,
@@ -545,48 +560,77 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         } else |_| {}
     }
 
-    const method = std.meta.stringToEnum(std.http.Method, slot.req_method) orelse .GET;
-    const uri = try std.Uri.parse(slot.req_url);
+    var method = std.meta.stringToEnum(std.http.Method, slot.req_method) orelse .GET;
+    var uri = try std.Uri.parse(slot.req_url);
 
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
 
-    const redirect_behavior: std.http.Client.Request.RedirectBehavior = if (slot.follow_redirects and slot.req_body == null)
-        @enumFromInt(@as(u16, 10))
-    else
-        .unhandled;
+    var payload: []const u8 = slot.req_body orelse &.{};
+    var redirects: usize = 0;
+    // Redirects are followed here because the client's own handling of
+    // response heads refuses encodings it cannot decode, such as Brotli.
+    var req: std.http.Client.Request = undefined;
+    var head: ResponseHead = undefined;
+    while (true) {
+        req = try client.request(method, uri, .{
+            .redirect_behavior = .unhandled,
+            .headers = std_headers,
+            .extra_headers = extra_headers.items,
+            .keep_alive = false,
+        });
+        errdefer req.deinit();
+        if (method.requestHasBody()) {
+            req.transfer_encoding = .{ .content_length = payload.len };
+            var body_stream = try req.sendBodyUnflushed(&.{});
+            if (payload.len > 0) try body_stream.writer.writeAll(payload);
+            try body_stream.end();
+            if (req.connection) |conn| try conn.flush();
+        } else {
+            try req.sendBodiless();
+        }
+        head = try .receive(arena, &req);
+        const location = head.location orelse break;
+        if (!slot.follow_redirects) break;
+        if (redirects == max_redirects) return error.TooManyRedirects;
+        redirects += 1;
 
-    var req = try client.request(method, uri, .{
-        .redirect_behavior = redirect_behavior,
-        .headers = std_headers,
-        .extra_headers = extra_headers.items,
-        .keep_alive = false,
-    });
+        // Room for the location merged with the current path.
+        var buffer = try arena.alloc(u8, location.len + slot.req_url.len + 16 * 1024);
+        @memcpy(buffer[0..location.len], location);
+        const next = uri.resolveInPlace(location.len, &buffer) catch return error.InvalidRedirectURL;
+        if (!std.ascii.eqlIgnoreCase(next.scheme, "http") and !std.ascii.eqlIgnoreCase(next.scheme, "https")) return error.UnsupportedRedirectProtocol;
+        if (!try sameOrigin(arena, uri, next)) {
+            std_headers.authorization = .default;
+            std_headers.host = .default;
+            dropHeaders(&extra_headers, &.{ "cookie", "proxy-authorization" });
+        }
+        const status = @backingInt(head.parsed.status);
+        if ((status == 303 and method != .GET and method != .HEAD) or ((status == 301 or status == 302) and method == .POST)) {
+            method = .GET;
+            payload = &.{};
+            std_headers.content_type = .default;
+            dropHeaders(&extra_headers, &.{ "content-encoding", "content-language", "content-location" });
+        }
+        uri = next;
+        req.deinit();
+    }
     defer req.deinit();
 
-    if (slot.req_body) |payload| {
-        req.transfer_encoding = .{ .content_length = payload.len };
-        var body_stream = try req.sendBodyUnflushed(&.{});
-        try body_stream.writer.writeAll(payload);
-        try body_stream.end();
-        if (req.connection) |conn| try conn.flush();
-    } else {
-        try req.sendBodiless();
-    }
-
-    const redirect_buf = try arena.alloc(u8, 16 * 1024);
-    var response = try req.receiveHead(redirect_buf);
-
-    slot.status = @intFromEnum(response.head.status);
-    slot.final_url = try allocator.dupe(u8, slot.req_url);
+    slot.status = @intCast(@backingInt(head.parsed.status));
+    slot.redirected = redirects > 0;
+    slot.final_url = if (redirects > 0)
+        try std.fmt.allocPrint(allocator, "{f}", .{uri.fmt(.{ .scheme = true, .authority = true, .path = true, .query = true })})
+    else
+        try allocator.dupe(u8, slot.req_url);
 
     // Serialize response headers as JSON array [[k, v], ...]
     // Strip stale wire content-encoding / content-length when fetch() auto-decompresses the body.
-    const will_decompress = slot.decompress and response.head.content_encoding != .identity and method != .HEAD and slot.status != 204 and slot.status != 304;
+    const will_decompress = slot.decompress and head.encoding != .identity and method != .HEAD and slot.status != 204 and slot.status != 304;
     var hdr_json: std.ArrayListUnmanaged(u8) = .empty;
     defer hdr_json.deinit(allocator);
     try hdr_json.append(allocator, '[');
-    var it = response.head.iterateHeaders();
+    var it = std.http.HeaderIterator.init(head.bytes);
     var first = true;
     var content_length: ?u64 = null;
     while (it.next()) |h| {
@@ -615,16 +659,17 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
     var transfer_buf: [8192]u8 = undefined;
     var decompress_state: std.http.Decompress = undefined;
     const reader = if (slot.decompress) blk: {
-        const decompress_buf: []u8 = switch (response.head.content_encoding) {
-            .identity => &.{},
-            .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len),
+        const decompress_buf: []u8 = switch (head.encoding) {
+            .identity, .compress => &.{},
+            .zstd => try arena.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max),
             .deflate, .gzip => try arena.alloc(u8, std.compress.flate.max_window_len),
-            .compress => return error.UnsupportedCompressionMethod,
         };
-        break :blk response.readerDecompressing(&transfer_buf, &decompress_state, decompress_buf);
-    } else response.reader(&transfer_buf);
+        break :blk req.reader.bodyReaderDecompressing(&transfer_buf, head.parsed.transfer_encoding, head.parsed.content_length, head.encoding, &decompress_state, decompress_buf);
+    } else req.reader.bodyReader(&transfer_buf, head.parsed.transfer_encoding, head.parsed.content_length);
 
-    const use_temp_file = slot.stream_to_file or (content_length != null and content_length.? > FETCH_DISK_THRESHOLD);
+    // The JavaScript side decodes Brotli, from memory.
+    const use_temp_file = !(head.brotli and slot.decompress) and
+        (slot.stream_to_file or (content_length != null and content_length.? > FETCH_DISK_THRESHOLD));
     if (use_temp_file) {
         const tmp_dir = if (c.getenv("TMPDIR")) |p| std.mem.span(p) else "/tmp";
         const trimmed_tmp = std.mem.trimEnd(u8, tmp_dir, "/");
@@ -642,7 +687,7 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         var chunk_buf: [64 * 1024]u8 = undefined;
         while (true) {
             const n = reader.readSliceShort(&chunk_buf) catch |err| switch (err) {
-                error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+                error.ReadFailed => return req.reader.body_err orelse error.ReadFailed,
             };
             if (n == 0) break;
             if (!writeAllFd(fd, chunk_buf[0..n])) return error.TempFileWriteFailed;
@@ -652,10 +697,85 @@ fn runFetchJob(allocator: std.mem.Allocator, slot: *FetchSlot) !void {
         var body_writer = std.Io.Writer.Allocating.init(allocator);
         defer body_writer.deinit();
         _ = reader.streamRemaining(&body_writer.writer) catch |err| switch (err) {
-            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+            error.ReadFailed => return req.reader.body_err orelse error.ReadFailed,
             else => |e| return e,
         };
         slot.resp_body = try allocator.dupe(u8, body_writer.written());
+    }
+}
+
+/// As in Bun.
+const max_redirects = 127;
+
+const ResponseHead = struct {
+    /// As it arrived.
+    bytes: []const u8,
+    parsed: std.http.Client.Response.Head,
+    encoding: std.http.ContentEncoding,
+    brotli: bool,
+    /// Where a redirect leads to.
+    location: ?[]const u8,
+
+    fn receive(arena: std.mem.Allocator, req: *std.http.Client.Request) !ResponseHead {
+        req.connection.?.closing = true;
+        while (true) {
+            const bytes = try arena.dupe(u8, try req.reader.receiveHead());
+            // The parser fails on encodings it does not know, so it does not see any.
+            const visible = try arena.dupe(u8, bytes);
+            var names = std.mem.indexOf(u8, visible, "\r\n");
+            while (names) |line| : (names = std.mem.indexOfPos(u8, visible, line + 2, "\r\n")) {
+                if (std.ascii.startsWithIgnoreCase(visible[line + 2 ..], "content-encoding")) visible[line + 2] = 'x';
+            }
+            var head: ResponseHead = .{
+                .bytes = bytes,
+                .parsed = try .parse(visible),
+                .encoding = .identity,
+                .brotli = false,
+                .location = null,
+            };
+            // More follows after these, except when the protocol changes.
+            if (head.parsed.status.class() == .informational and head.parsed.status != .switching_protocols) continue;
+            head.encoding = head.parsed.content_encoding;
+            var headers = std.http.HeaderIterator.init(bytes);
+            while (headers.next()) |header| {
+                if (!std.ascii.eqlIgnoreCase(header.name, "content-encoding")) continue;
+                const name = std.mem.trim(u8, header.value, " \t");
+                head.brotli = std.ascii.eqlIgnoreCase(name, "br");
+                // The body of an encoding nobody here knows is left as it is.
+                head.encoding = if (std.ascii.eqlIgnoreCase(name, "gzip") or std.ascii.eqlIgnoreCase(name, "x-gzip"))
+                    .gzip
+                else if (std.ascii.eqlIgnoreCase(name, "deflate"))
+                    .deflate
+                else if (std.ascii.eqlIgnoreCase(name, "zstd"))
+                    .zstd
+                else
+                    .identity;
+            }
+            switch (@backingInt(head.parsed.status)) {
+                301, 302, 303, 307, 308 => head.location = head.parsed.location,
+                else => {},
+            }
+            return head;
+        }
+    }
+};
+
+fn sameOrigin(arena: std.mem.Allocator, a: std.Uri, b: std.Uri) !bool {
+    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+    const default: u16 = if (std.ascii.eqlIgnoreCase(a.scheme, "https")) 443 else 80;
+    if ((a.port orelse default) != (b.port orelse default)) return false;
+    const hosts = [2]std.Uri.Component{ a.host orelse return false, b.host orelse return false };
+    return std.ascii.eqlIgnoreCase(try hosts[0].toRawMaybeAlloc(arena), try hosts[1].toRawMaybeAlloc(arena));
+}
+
+fn dropHeaders(headers: *std.ArrayListUnmanaged(std.http.Header), names: []const []const u8) void {
+    var index: usize = 0;
+    next: while (index < headers.items.len) {
+        for (names) |name| if (std.ascii.eqlIgnoreCase(headers.items[index].name, name)) {
+            _ = headers.orderedRemove(index);
+            continue :next;
+        };
+        index += 1;
     }
 }
 
@@ -689,17 +809,21 @@ pub const Host = struct {
     allocator: std.mem.Allocator,
     ctx: *JSContextRef,
     previous: ?*Host = null,
-    // HTTP server
-    listen_fd: c_int = -1,
-    listen_port: u16 = 0,
-    http_handler: ?*JSObject = null,
-    http_handler_raw: ?*JSObject = null,
+    // HTTP servers (supports concurrent Bun.serve / node:http.createServer listeners)
+    servers: [MAX_HTTP_SERVERS]HttpServer = @splat(.{}),
     conns: [MAX_HTTP_CONNS]HttpConn = @splat(.{}),
     next_req_id: u64 = 1,
     // Event-loop tick hook registered by tool_app_host.js
     event_tick_fn: ?*JSObject = null,
+    /// What `runEventLoop` drives, for a wait inside a call from JavaScript.
+    loop_timers: ?*timers_mod.Loop = null,
+    loop_handler: ?*JSValue = null,
+    /// Ends the waits in progress, whose promises then stay pending.
+    stop_waiting: bool = false,
     // Kernel-polled async child pipe read FDs (zero busy-wait)
     pipe_fds: [MAX_PIPE_FDS]c_int = @splat(-1),
+    /// Descriptors with queued output that the system would not take yet.
+    blocked_fds: [MAX_PIPE_FDS]c_int = @splat(-1),
     // Quiescent GC bookkeeping (safe to run between turns when no JS frame is active)
     gc_work_ops: u32 = 0,
     gc_requested: bool = false,
@@ -717,24 +841,23 @@ pub const Host = struct {
         };
     }
 
-    fn registerPipeFd(self: *Host, fd: c_int) void {
+    fn addFd(list: *[MAX_PIPE_FDS]c_int, fd: c_int) void {
+        if (fd < 0 or std.mem.indexOfScalar(c_int, list, fd) != null) return;
+        if (std.mem.indexOfScalar(c_int, list, -1)) |free| list[free] = fd;
+    }
+
+    fn removeFd(list: *[MAX_PIPE_FDS]c_int, fd: c_int) void {
         if (fd < 0) return;
-        for (&self.pipe_fds) |*slot| {
-            if (slot.* == fd) return;
-        }
-        for (&self.pipe_fds) |*slot| {
-            if (slot.* < 0) {
-                slot.* = fd;
-                return;
-            }
-        }
+        if (std.mem.indexOfScalar(c_int, list, fd)) |index| list[index] = -1;
+    }
+
+    fn registerPipeFd(self: *Host, fd: c_int) void {
+        addFd(&self.pipe_fds, fd);
     }
 
     fn unregisterPipeFd(self: *Host, fd: c_int) void {
-        if (fd < 0) return;
-        for (&self.pipe_fds) |*slot| {
-            if (slot.* == fd) slot.* = -1;
-        }
+        removeFd(&self.pipe_fds, fd);
+        removeFd(&self.blocked_fds, fd);
     }
 
     pub fn install(self: *Host, global: *JSGlobalObject, full_app_mode: bool) void {
@@ -760,12 +883,14 @@ pub const Host = struct {
 
         // Async process spawn, pipes, detached spawn, POSIX signals
         callback.registerCallback(self.ctx, global, "__home_app_spawn_async", spawnAsyncNative);
-        callback.registerCallback(self.ctx, global, "__home_app_spawn_detached", spawnDetachedNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fd_adopt", fdAdoptNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fd_watch", fdWatchNative);
         callback.registerCallback(self.ctx, global, "__home_app_waitpid", waitpidNative);
         callback.registerCallback(self.ctx, global, "__home_app_kill", killNative);
         callback.registerCallback(self.ctx, global, "__home_app_fd_read_into", fdReadIntoNative);
         callback.registerCallback(self.ctx, global, "__home_app_fd_write_from", fdWriteFromNative);
         callback.registerCallback(self.ctx, global, "__home_app_fd_close", fdCloseNative);
+        callback.registerCallback(self.ctx, global, "__home_app_fd_poll", fdPollNative);
         callback.registerCallback(self.ctx, global, "__home_app_take_signals", takeSignalsNative);
 
         // Zero-copy filesystem & OS primitives
@@ -796,6 +921,8 @@ pub const Host = struct {
         callback.registerCallback(self.ctx, global, "__home_app_gc", gcRequestNative);
         callback.registerCallback(self.ctx, global, "__home_app_set_event_tick", setEventTickNative);
         callback.registerCallback(self.ctx, global, "__home_app_quiesce_test_loop", quiesceTestLoopNative);
+        callback.registerCallback(self.ctx, global, "__home_app_wait_for_promise", waitForPromiseNative);
+        callback.registerCallback(self.ctx, global, "__home_app_stop_waiting", stopWaitingNative);
 
         // Flag controlling whether Bun.file / Bun.spawn keep home-tool's
         // strict bounded contract or unlock full app-runtime mode.
@@ -804,7 +931,7 @@ pub const Host = struct {
         const res = evaluate.evaluateUtf8Detailed(
             self.allocator,
             self.ctx,
-            @import("minified_js").tool_app_host,
+            @import("minified_js").tool_subprocess ++ "\n;\n" ++ @import("minified_js").tool_app_host,
             null,
             1,
         ) catch return;
@@ -825,25 +952,48 @@ pub const Host = struct {
         if (active == self) active = self.previous;
     }
 
+    fn stopServerSlot(self: *Host, idx: usize) void {
+        const srv = &self.servers[idx];
+        if (srv.fd >= 0) {
+            _ = c.close(srv.fd);
+            srv.fd = -1;
+            srv.port = 0;
+        }
+        if (srv.handler) |h| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(h));
+            srv.handler = null;
+        }
+        if (srv.handler_raw) |h| {
+            api.JSValueUnprotect(self.ctx, @ptrCast(h));
+            srv.handler_raw = null;
+        }
+        for (&self.conns) |*conn| {
+            if (conn.state != .free and conn.server_idx == idx) conn.reset(self.allocator);
+        }
+    }
+
+    pub fn stopServerPort(self: *Host, port: u16) void {
+        for (self.servers, 0..) |srv, idx| {
+            if (srv.fd >= 0 and srv.port == port) {
+                self.stopServerSlot(idx);
+                return;
+            }
+        }
+    }
+
     pub fn stopServer(self: *Host) void {
-        if (self.listen_fd >= 0) {
-            _ = c.close(self.listen_fd);
-            self.listen_fd = -1;
-            self.listen_port = 0;
-        }
-        if (self.http_handler) |h| {
-            api.JSValueUnprotect(self.ctx, @ptrCast(h));
-            self.http_handler = null;
-        }
-        if (self.http_handler_raw) |h| {
-            api.JSValueUnprotect(self.ctx, @ptrCast(h));
-            self.http_handler_raw = null;
+        for (0..self.servers.len) |idx| {
+            if (self.servers[idx].fd >= 0 or self.servers[idx].handler != null or self.servers[idx].handler_raw != null) {
+                self.stopServerSlot(idx);
+            }
         }
         for (&self.conns) |*conn| conn.reset(self.allocator);
     }
 
     pub fn hasActiveServer(self: *const Host) bool {
-        if (self.listen_fd >= 0) return true;
+        for (self.servers) |srv| {
+            if (srv.fd >= 0) return true;
+        }
         for (&self.conns) |*conn| {
             if (conn.state != .free) return true;
         }
@@ -858,40 +1008,43 @@ pub const Host = struct {
     }
 
     fn acceptConnections(self: *Host) bool {
-        if (self.listen_fd < 0) return false;
         var accepted_any = false;
-        while (true) {
-            var addr: c.sockaddr.in = undefined;
-            var addr_len: c.socklen_t = @sizeOf(c.sockaddr.in);
-            const fd = c.accept(self.listen_fd, @ptrCast(&addr), &addr_len);
-            if (fd < 0) break;
-            setNonBlocking(fd);
-            const nodelay_one: c_int = 1;
-            _ = c.setsockopt(fd, 6, 1, &nodelay_one, @sizeOf(c_int)); // IPPROTO_TCP, TCP_NODELAY
-            var placed = false;
-            for (&self.conns) |*conn| {
-                if (conn.state == .free) {
-                    conn.state = .reading;
-                    conn.fd = fd;
-                    conn.req_id = self.next_req_id;
-                    self.next_req_id += 1;
-                    conn.read_buf.clearRetainingCapacity();
-                    conn.header_end = null;
-                    conn.content_length = 0;
-                    const ip_bytes: [4]u8 = @bitCast(addr.addr);
-                    const formatted_ip = std.fmt.bufPrint(&conn.remote_ip_buf, "{d}.{d}.{d}.{d}", .{ ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3] }) catch "";
-                    conn.remote_ip_len = formatted_ip.len;
-                    conn.remote_port = std.mem.bigToNative(u16, addr.port);
-                    conn.last_activity_ms = nowMs();
-                    conn.is_head = false;
-                    placed = true;
-                    accepted_any = true;
-                    break;
+        for (self.servers, 0..) |srv, srv_idx| {
+            if (srv.fd < 0) continue;
+            while (true) {
+                var addr: c.sockaddr.in = undefined;
+                var addr_len: c.socklen_t = @sizeOf(c.sockaddr.in);
+                const fd = c.accept(srv.fd, @ptrCast(&addr), &addr_len);
+                if (fd < 0) break;
+                setNonBlocking(fd);
+                const nodelay_one: c_int = 1;
+                _ = c.setsockopt(fd, 6, 1, &nodelay_one, @sizeOf(c_int)); // IPPROTO_TCP, TCP_NODELAY
+                var placed = false;
+                for (&self.conns) |*conn| {
+                    if (conn.state == .free) {
+                        conn.state = .reading;
+                        conn.fd = fd;
+                        conn.server_idx = srv_idx;
+                        conn.req_id = self.next_req_id;
+                        self.next_req_id += 1;
+                        conn.read_buf.clearRetainingCapacity();
+                        conn.header_end = null;
+                        conn.content_length = 0;
+                        const ip_bytes: [4]u8 = @bitCast(addr.addr);
+                        const formatted_ip = std.fmt.bufPrint(&conn.remote_ip_buf, "{d}.{d}.{d}.{d}", .{ ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3] }) catch "";
+                        conn.remote_ip_len = formatted_ip.len;
+                        conn.remote_port = std.mem.bigToNative(u16, addr.port);
+                        conn.last_activity_ms = nowMs();
+                        conn.is_head = false;
+                        placed = true;
+                        accepted_any = true;
+                        break;
+                    }
                 }
-            }
-            if (!placed) {
-                _ = writeAllFd(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                _ = c.close(fd);
+                if (!placed) {
+                    _ = writeAllFd(fd, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    _ = c.close(fd);
+                }
             }
         }
         return accepted_any;
@@ -976,9 +1129,15 @@ pub const Host = struct {
         const body_end = @min(conn.read_buf.items.len, hend + conn.content_length);
         const body_bytes = conn.read_buf.items[hend..body_end];
 
+        const srv = if (conn.server_idx < self.servers.len) &self.servers[conn.server_idx] else {
+            _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            conn.reset(self.allocator);
+            return;
+        };
+
         // Fast raw HTTP dispatch path for node:http.createServer: skips JSON header
         // serialization, full_url allocation, and Web Request/Response wrapper overhead.
-        if (self.http_handler_raw) |raw_handler| {
+        if (srv.handler_raw) |raw_handler| {
             const first_crlf = std.mem.indexOf(u8, header_block, "\r\n");
             const req_line = if (first_crlf) |idx| header_block[0..idx] else header_block;
             const raw_headers = if (first_crlf) |idx| header_block[idx + 2 ..] else "";
@@ -1013,7 +1172,7 @@ pub const Host = struct {
             return;
         }
 
-        const handler = self.http_handler orelse {
+        const handler = srv.handler orelse {
             _ = writeAllFd(conn.fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             conn.reset(self.allocator);
             return;
@@ -1104,13 +1263,50 @@ pub const Host = struct {
         };
     }
 
+    /// Whether something may still happen after the event loop has ended.
+    pub fn hasWork(self: *Host, timers: *timers_mod.Loop, uncaught_handler: *JSValue) !bool {
+        if (self.force_quiesce) return false;
+        if (timers.hasReferences() or self.hasActiveServer() or hasActiveFetches()) return true;
+        const tick = try self.callEventTick(uncaught_handler);
+        return tick.active or tick.worked;
+    }
+
     /// Unified event loop for both `home-app` and `home-tool`:
     /// drives timers, microtasks, HTTP server, async pipes, background fetches,
     /// and POSIX signals until no referenced handle remains.
     pub fn runEventLoop(self: *Host, timers: *timers_mod.Loop, uncaught_handler: *JSValue) !?[]u8 {
+        return self.runLoop(timers, uncaught_handler, null);
+    }
+
+    /// Turn the loop until `promise` settles, as Bun's `waitForPromise` does.
+    /// It may stay pending: when nothing is left that could settle it, or when
+    /// the test that waits has run out of time.
+    fn waitForPromise(self: *Host, promise: *JSValue) !?[]u8 {
+        const timers = self.loop_timers orelse return null;
+        const handler = self.loop_handler orelse return null;
+        api.JSValueProtect(self.ctx, promise);
+        defer api.JSValueUnprotect(self.ctx, promise);
+        const host_active = timers.host_active;
+        timers.nested += 1;
+        defer {
+            timers.nested -= 1;
+            timers.host_active = host_active;
+            if (timers.nested == 0) self.stop_waiting = false;
+        }
+        return self.runLoop(timers, handler, promise);
+    }
+
+    fn isWaitOver(self: *Host, promise: *JSValue) bool {
+        var result: ?*JSValue = null;
+        return self.stop_waiting or ZJSPromiseGetState(self.ctx, promise, &result) != 0;
+    }
+
+    fn runLoop(self: *Host, timers: *timers_mod.Loop, uncaught_handler: *JSValue, until: ?*JSValue) !?[]u8 {
         var idle_iters: u32 = 0;
         var need_initial_checkpoint = true;
         while (true) {
+            const scope = timers_mod.HandleScope.open(self.ctx);
+            defer scope.close();
             var did_work = false;
             var js_already_drained = false;
 
@@ -1118,6 +1314,9 @@ pub const Host = struct {
             const tstep = try timers.stepOnceFast(uncaught_handler, need_initial_checkpoint);
             need_initial_checkpoint = false;
             if (tstep.diagnostic) |diag| return diag;
+            if (until) |promise| {
+                if (self.isWaitOver(promise)) return null;
+            }
             if (tstep.progressed) {
                 did_work = true;
                 js_already_drained = true;
@@ -1132,6 +1331,7 @@ pub const Host = struct {
 
             // 3. JS event tick (sockets, pipes, async children, background fetches, POSIX signals)
             const tick = try self.callEventTick(uncaught_handler);
+            timers.host_active = tick.active or self.hasActiveServer() or hasActiveFetches();
             if (tick.worked) {
                 did_work = true;
                 js_already_drained = true;
@@ -1142,12 +1342,15 @@ pub const Host = struct {
             //    returning, so when JS just ran we only need the fast rejection check!
             if (did_work) {
                 self.gc_work_ops +|= 1;
-                if (js_already_drained) {
+                if (js_already_drained and until == null) {
                     if (try timers.checkpointRejectionsOnly(uncaught_handler)) |diag| return diag;
                 } else {
                     if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
                 }
                 if (self.force_quiesce) return null;
+                if (until) |promise| {
+                    if (self.isWaitOver(promise)) return null;
+                }
                 idle_iters = 0;
                 continue;
             }
@@ -1155,7 +1358,7 @@ pub const Host = struct {
             // 4b. Quiescent garbage collection: safe because no JS frame is on
             //     the stack here. Reclaims per-request / per-scan allocations
             //     so long-running desktop agents stay at a flat memory footprint.
-            if (self.gc_requested or self.gc_work_ops >= 32) {
+            if (until == null and (self.gc_requested or self.gc_work_ops >= 32)) {
                 const now = nowMs();
                 const elapsed = now - self.last_gc_ms;
                 if (self.gc_requested or (self.gc_work_ops >= 32 and elapsed >= 500) or elapsed >= 2500) {
@@ -1171,7 +1374,7 @@ pub const Host = struct {
                 if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
                 return null;
             }
-            const keep_alive = timers.hasReferences() or self.hasActiveServer() or tick.active or hasActiveFetches();
+            const keep_alive = timers.hasReferences() or timers.host_active;
             if (!keep_alive) {
                 // One final microtask drain before exiting
                 if (try timers.checkpoint(uncaught_handler)) |diag| return diag;
@@ -1186,15 +1389,17 @@ pub const Host = struct {
             //    HTTP sockets, active child pipe read FDs, and the signal/fetch
             //    wake self-pipe are all kernel-monitored so wakeups are instant
             //    with ~0% idle CPU.
-            var pfds: [2 + MAX_HTTP_CONNS + MAX_PIPE_FDS + tool_sockets.MAX_TRACKED_POLL_FDS]c.pollfd = undefined;
+            var pfds: [1 + MAX_HTTP_SERVERS + MAX_HTTP_CONNS + 2 * MAX_PIPE_FDS + tool_sockets.MAX_TRACKED_POLL_FDS]c.pollfd = undefined;
             var nfds: usize = 0;
             if (g_wake_pipe[0] >= 0) {
                 pfds[nfds] = .{ .fd = g_wake_pipe[0], .events = c.POLL.IN, .revents = 0 };
                 nfds += 1;
             }
-            if (self.listen_fd >= 0) {
-                pfds[nfds] = .{ .fd = self.listen_fd, .events = c.POLL.IN, .revents = 0 };
-                nfds += 1;
+            for (self.servers) |srv| {
+                if (srv.fd >= 0) {
+                    pfds[nfds] = .{ .fd = srv.fd, .events = c.POLL.IN, .revents = 0 };
+                    nfds += 1;
+                }
             }
             for (&self.conns) |*conn| {
                 if ((conn.state == .reading or conn.state == .streaming) and conn.fd >= 0) {
@@ -1205,6 +1410,12 @@ pub const Host = struct {
             for (self.pipe_fds) |pfd| {
                 if (pfd >= 0) {
                     pfds[nfds] = .{ .fd = pfd, .events = c.POLL.IN, .revents = 0 };
+                    nfds += 1;
+                }
+            }
+            for (self.blocked_fds) |fd| {
+                if (fd >= 0) {
+                    pfds[nfds] = .{ .fd = fd, .events = c.POLL.OUT, .revents = 0 };
                     nfds += 1;
                 }
             }
@@ -1269,8 +1480,14 @@ fn httpServeImpl(ctx: ?*JSContextRef, argc: usize, argv: [*c]const ?*JSValue, is
     const handler_obj = api.JSValueToObject(cx, argv[2], null) orelse return api.JSValueMakeNull(cx);
     if (!api.JSObjectIsFunction(cx, handler_obj)) return api.JSValueMakeNull(cx);
 
-    // Close any previous server on this host
-    host.stopServer();
+    var free_slot: ?usize = null;
+    for (host.servers, 0..) |srv, idx| {
+        if (srv.fd < 0) {
+            free_slot = idx;
+            break;
+        }
+    }
+    const slot_idx = free_slot orelse return api.JSValueMakeNull(cx);
 
     const fd = socket(c.AF.INET, c.SOCK.STREAM, 0);
     if (fd < 0) return api.JSValueMakeNull(cx);
@@ -1299,13 +1516,12 @@ fn httpServeImpl(ctx: ?*JSContextRef, argc: usize, argv: [*c]const ?*JSValue, is
     }
 
     api.JSValueProtect(cx, @ptrCast(handler_obj));
-    host.listen_fd = fd;
-    host.listen_port = actual_port;
-    if (is_raw) {
-        host.http_handler_raw = handler_obj;
-    } else {
-        host.http_handler = handler_obj;
-    }
+    host.servers[slot_idx] = .{
+        .fd = fd,
+        .port = actual_port,
+        .handler = if (is_raw) null else handler_obj,
+        .handler_raw = if (is_raw) handler_obj else null,
+    };
 
     return api.JSValueMakeNumber(cx, @floatFromInt(actual_port));
 }
@@ -1879,9 +2095,18 @@ fn tcpListenCloseNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc:
     return api.JSValueMakeUndefined(cx);
 }
 
-fn httpStopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+fn httpStopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    if (currentHost(cx)) |host| host.stopServer();
+    if (currentHost(cx)) |host| {
+        if (argc >= 1 and argv[0] != null and !api.JSValueIsUndefined(cx, argv[0].?) and !api.JSValueIsNull(cx, argv[0].?)) {
+            const p = api.JSValueToNumber(cx, argv[0].?, null);
+            if (std.math.isFinite(p) and p >= 1 and p <= 65535) {
+                host.stopServerPort(@intFromFloat(p));
+                return api.JSValueMakeUndefined(cx);
+            }
+        }
+        host.stopServer();
+    }
     return api.JSValueMakeUndefined(cx);
 }
 
@@ -1947,6 +2172,7 @@ fn fetchStartNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usi
     slot.follow_redirects = follow_redirects;
     slot.decompress = decompress_opt;
     slot.status = 0;
+    slot.redirected = false;
     slot.final_url = &.{};
     slot.resp_headers_json = &.{};
     slot.resp_body = null;
@@ -1984,6 +2210,7 @@ fn fetchPollNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
             } else {
                 setObjProp(cx, obj, "status", api.JSValueMakeNumber(cx, @floatFromInt(slot.status)));
                 setObjProp(cx, obj, "url", makeJsString(cx, slot.final_url));
+                setObjProp(cx, obj, "redirected", api.JSValueMakeBoolean(cx, slot.redirected));
                 setObjProp(cx, obj, "headersJson", makeJsString(cx, slot.resp_headers_json));
                 if (slot.resp_file_path) |fp| {
                     setObjProp(cx, obj, "bodyFile", makeJsString(cx, fp));
@@ -2013,307 +2240,230 @@ fn fetchPollNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usiz
 // Native Callbacks — Async Process Spawn, Pipes, Detached Spawn, Signals
 // ---------------------------------------------------------------------------
 
-fn parseArgvAndEnv(
-    arena: std.mem.Allocator,
-    argv_json: []const u8,
-    opts_json: []const u8,
-) !struct {
-    argv: [][*:0]const u8,
+// What a child finds at one of its descriptors.
+const StdioSlot = struct {
+    mode: enum { pipe, ignore, inherit, ipc, fd },
+    /// The descriptor to duplicate, for `.fd`.
+    source: c_int = -1,
+    /// The two ends of a pipe or socket pair, owned until the child runs.
+    parent_end: c_int = -1,
+    child_end: c_int = -1,
+
+    fn parse(value: std.json.Value) ?StdioSlot {
+        return switch (value) {
+            .integer => |fd| .{ .mode = .fd, .source = std.math.cast(c_int, fd) orelse return null },
+            .string => |name| .{ .mode = std.meta.stringToEnum(@FieldType(StdioSlot, "mode"), name) orelse return null },
+            else => null,
+        };
+    }
+
+    fn open(slot: *StdioSlot, index: usize) bool {
+        if (slot.mode != .pipe and slot.mode != .ipc) return true;
+        var ends = [2]c_int{ -1, -1 };
+        // Descriptors past stderr carry data in both directions.
+        const rc = if (index > 2) socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends) else c.pipe(&ends);
+        if (rc != 0) return false;
+        for (ends) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        slot.child_end = if (index == 0) ends[0] else ends[1];
+        slot.parent_end = if (index == 0) ends[1] else ends[0];
+        return true;
+    }
+
+    fn close(slot: *StdioSlot) void {
+        if (slot.child_end >= 0) _ = c.close(slot.child_end);
+        if (slot.parent_end >= 0) _ = c.close(slot.parent_end);
+        slot.child_end = -1;
+        slot.parent_end = -1;
+    }
+};
+
+const SpawnRequest = struct {
+    file: [:0]const u8,
+    argv: [:null]const ?[*:0]const u8,
+    env: ?[:null]const ?[*:0]const u8,
     cwd: ?[:0]const u8,
-    stdin_mode: []const u8,
-    stdout_mode: []const u8,
-    stderr_mode: []const u8,
     detached: bool,
-    env_pairs: ?[][*:0]const u8,
-} {
-    const parsed_argv = try std.json.parseFromSlice(std.json.Value, arena, argv_json, .{});
-    if (parsed_argv.value != .array or parsed_argv.value.array.items.len == 0) return error.InvalidArgv;
-    const items = parsed_argv.value.array.items;
-    var argv_ptrs = try arena.alloc([*:0]const u8, items.len + 1);
-    for (items, 0..) |item, i| {
-        if (item != .string) return error.InvalidArgv;
-        const z = try arena.dupeSentinel(u8, item.string, 0);
-        argv_ptrs[i] = z.ptr;
+    uid: ?u32,
+    gid: ?u32,
+    stdio: []StdioSlot,
+
+    fn parse(arena: std.mem.Allocator, argv_json: []const u8, opts_json: []const u8) !SpawnRequest {
+        const Options = struct {
+            file: ?[]const u8 = null,
+            cwd: ?[]const u8 = null,
+            env: ?[]const []const u8 = null,
+            detached: bool = false,
+            uid: ?u32 = null,
+            gid: ?u32 = null,
+            stdio: []const std.json.Value,
+        };
+        const args = try std.json.parseFromSliceLeaky([]const []const u8, arena, argv_json, .{});
+        const options = try std.json.parseFromSliceLeaky(Options, arena, opts_json, .{ .ignore_unknown_fields = true });
+        if (args.len == 0 or options.stdio.len < 3) return error.InvalidArgv;
+        const stdio = try arena.alloc(StdioSlot, options.stdio.len);
+        for (stdio, options.stdio) |*slot, value| slot.* = StdioSlot.parse(value) orelse return error.InvalidStdio;
+        return .{
+            .file = try arena.dupeSentinel(u8, options.file orelse args[0], 0),
+            .argv = try cStrings(arena, args),
+            .env = if (options.env) |pairs| try cStrings(arena, pairs) else null,
+            .cwd = if (options.cwd) |path| try arena.dupeSentinel(u8, path, 0) else null,
+            .detached = options.detached,
+            .uid = options.uid,
+            .gid = options.gid,
+            .stdio = stdio,
+        };
     }
 
-    var cwd: ?[:0]const u8 = null;
-    var stdin_mode: []const u8 = "ignore";
-    var stdout_mode: []const u8 = "pipe";
-    var stderr_mode: []const u8 = "pipe";
-    var detached = false;
-    var env_pairs: ?[][*:0]const u8 = null;
-
-    if (opts_json.len > 2) {
-        if (std.json.parseFromSlice(std.json.Value, arena, opts_json, .{})) |po| {
-            if (po.value == .object) {
-                if (po.value.object.get("cwd")) |v| {
-                    if (v == .string and v.string.len > 0) cwd = try arena.dupeSentinel(u8, v.string, 0);
-                }
-                if (po.value.object.get("stdin")) |v| {
-                    if (v == .string) stdin_mode = v.string;
-                }
-                if (po.value.object.get("stdout")) |v| {
-                    if (v == .string) stdout_mode = v.string;
-                }
-                if (po.value.object.get("stderr")) |v| {
-                    if (v == .string) stderr_mode = v.string;
-                }
-                if (po.value.object.get("detached")) |v| {
-                    if (v == .bool) detached = v.bool;
-                }
-                if (po.value.object.get("env")) |v| {
-                    if (v == .object) {
-                        var list: std.ArrayListUnmanaged([*:0]const u8) = .empty;
-                        var it = v.object.iterator();
-                        while (it.next()) |entry| {
-                            if (entry.value_ptr.* != .string) continue;
-                            const pair = try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.*.string }, 0);
-                            try list.append(arena, pair.ptr);
-                        }
-                        env_pairs = list.items;
-                    }
-                }
-            }
-        } else |_| {}
+    fn cStrings(arena: std.mem.Allocator, items: []const []const u8) ![:null]const ?[*:0]const u8 {
+        const out = try arena.allocSentinel(?[*:0]const u8, items.len, null);
+        for (out, items) |*slot, item| slot.* = (try arena.dupeSentinel(u8, item, 0)).ptr;
+        return out;
     }
 
-    return .{
-        .argv = argv_ptrs[0..items.len],
-        .cwd = cwd,
-        .stdin_mode = stdin_mode,
-        .stdout_mode = stdout_mode,
-        .stderr_mode = stderr_mode,
-        .detached = detached,
-        .env_pairs = env_pairs,
-    };
-}
+    const Failure = extern struct { errno: c_int, in_cwd: c_int };
 
+    /// Runs in the child. Only async-signal-safe calls are allowed here: other
+    /// threads of the parent may have held locks when it was copied.
+    fn exec(request: *const SpawnRequest, report_fd: c_int) noreturn {
+        if (request.detached) _ = c.setsid();
+        const dft = c.Sigaction{ .handler = .{ .handler = c.SIG.DFL }, .mask = emptySigset(), .flags = 0 };
+        for ([_]c.SIG{ .PIPE, .INT, .TERM, .HUP, .USR1, .USR2, .CHLD }) |sig| _ = c.sigaction(sig, &dft, null);
+        const unblocked = emptySigset();
+        _ = c.sigprocmask(c.SIG.SETMASK, &unblocked, null);
+
+        // A source may sit at a number another slot is about to take, so every
+        // source first moves above all slots.
+        const count: c_int = @intCast(request.stdio.len);
+        const report = c.fcntl(report_fd, c.F.DUPFD_CLOEXEC, count);
+        for (request.stdio) |*slot| {
+            const from = switch (slot.mode) {
+                .pipe, .ipc => slot.child_end,
+                .fd => slot.source,
+                .ignore => c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(c_uint, 0)),
+                .inherit => continue,
+            };
+            slot.child_end = c.fcntl(from, c.F.DUPFD_CLOEXEC, count);
+            if (slot.child_end < 0) fail(report, false);
+        }
+        for (request.stdio, 0..) |*slot, index| {
+            const target: c_int = @intCast(index);
+            if (slot.mode == .inherit) {
+                _ = c.fcntl(target, c.F.SETFD, @as(c_int, 0));
+            } else if (c.dup2(slot.child_end, target) < 0) fail(report, false);
+        }
+        // Sockets, files and pipes of this process are not the child's.
+        var fd = count;
+        while (fd < 1024) : (fd += 1) _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+
+        if (request.gid) |gid| if (c.setgid(@intCast(gid)) != 0) fail(report, false);
+        if (request.uid) |uid| if (c.setuid(@intCast(uid)) != 0) fail(report, false);
+        if (request.cwd) |path| if (c.chdir(path.ptr) != 0) fail(report, true);
+        if (request.env) |env| c.environ = @ptrCast(@constCast(env.ptr));
+        _ = execvp(request.file.ptr, request.argv.ptr);
+        fail(report, false);
+    }
+
+    fn fail(report: c_int, in_cwd: bool) noreturn {
+        const failure: Failure = .{ .errno = c._errno().*, .in_cwd = @intFromBool(in_cwd) };
+        _ = c.write(report, @ptrCast(&failure), @sizeOf(Failure));
+        c._exit(127);
+    }
+};
+
+/// Starts a process. Returns `{ pid, fds }`, where `fds` holds this process's
+/// end of every pipe (-1 for the others), or `{ code, errno, inCwd }`.
 fn spawnAsyncNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    if (argc < 1) return api.JSValueMakeNull(cx);
+    if (argc < 2) return api.JSValueMakeNull(cx);
     var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const argv_json = valueToUtf8(arena, cx, argv[0]) orelse return api.JSValueMakeNull(cx);
-    const opts_json = if (argc >= 2 and argv[1] != null) (valueToUtf8(arena, cx, argv[1]) orelse "{}") else "{}";
+    const opts_json = valueToUtf8(arena, cx, argv[1]) orelse return api.JSValueMakeNull(cx);
+    const request = SpawnRequest.parse(arena, argv_json, opts_json) catch return spawnFailure(cx, .INVAL, false);
 
-    const spec = parseArgvAndEnv(arena, argv_json, opts_json) catch return api.JSValueMakeNull(cx);
-
-    var stdin_pipe = [2]c_int{ -1, -1 };
-    var stdout_pipe = [2]c_int{ -1, -1 };
-    var stderr_pipe = [2]c_int{ -1, -1 };
-
-    const pipe_stdin = std.mem.eql(u8, spec.stdin_mode, "pipe");
-    const pipe_stdout = std.mem.eql(u8, spec.stdout_mode, "pipe");
-    const pipe_stderr = std.mem.eql(u8, spec.stderr_mode, "pipe");
-
-    if (pipe_stdin and c.pipe(&stdin_pipe) != 0) return api.JSValueMakeNull(cx);
-    if (pipe_stdin) {
-        _ = c.fcntl(stdin_pipe[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-        _ = c.fcntl(stdin_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    var report = [2]c_int{ -1, -1 };
+    if (c.pipe(&report) != 0) return spawnFailure(cx, @fromBackingInt(@intCast(c._errno().*)), false);
+    for (report) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+    for (request.stdio, 0..) |*slot, index| {
+        if (slot.open(index)) continue;
+        const errno: std.posix.E = @fromBackingInt(@intCast(c._errno().*));
+        for (request.stdio) |*opened| opened.close();
+        for (report) |fd| _ = c.close(fd);
+        return spawnFailure(cx, errno, false);
     }
-    if (pipe_stdout and c.pipe(&stdout_pipe) != 0) {
-        if (stdin_pipe[0] >= 0) {
-            _ = c.close(stdin_pipe[0]);
-            _ = c.close(stdin_pipe[1]);
-        }
-        return api.JSValueMakeNull(cx);
-    }
-    if (pipe_stdout) {
-        _ = c.fcntl(stdout_pipe[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-        _ = c.fcntl(stdout_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-    }
-    if (pipe_stderr and c.pipe(&stderr_pipe) != 0) {
-        if (stdin_pipe[0] >= 0) {
-            _ = c.close(stdin_pipe[0]);
-            _ = c.close(stdin_pipe[1]);
-        }
-        if (stdout_pipe[0] >= 0) {
-            _ = c.close(stdout_pipe[0]);
-            _ = c.close(stdout_pipe[1]);
-        }
-        return api.JSValueMakeNull(cx);
-    }
-    if (pipe_stderr) {
-        _ = c.fcntl(stderr_pipe[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-        _ = c.fcntl(stderr_pipe[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-    }
-
-    // Build null-terminated argv array
-    const c_argv = arena.allocSentinel(?[*:0]const u8, spec.argv.len, null) catch return api.JSValueMakeNull(cx);
-    for (spec.argv, 0..) |p, i| c_argv[i] = p;
 
     const pid = c.fork();
-    if (pid < 0) {
-        if (stdin_pipe[0] >= 0) {
-            _ = c.close(stdin_pipe[0]);
-            _ = c.close(stdin_pipe[1]);
+    if (pid == 0) request.exec(report[1]);
+    const fork_errno: std.posix.E = @fromBackingInt(@intCast(c._errno().*));
+    _ = c.close(report[1]);
+    var failure: SpawnRequest.Failure = .{ .errno = 0, .in_cwd = 0 };
+    if (pid > 0) {
+        // Ends at once when the program starts: its copy closes on exec.
+        while (true) {
+            const n = c.read(report[0], @ptrCast(&failure), @sizeOf(SpawnRequest.Failure));
+            if (n < 0 and std.posix.errno(n) == .INTR) continue;
+            break;
         }
-        if (stdout_pipe[0] >= 0) {
-            _ = c.close(stdout_pipe[0]);
-            _ = c.close(stdout_pipe[1]);
-        }
-        if (stderr_pipe[0] >= 0) {
-            _ = c.close(stderr_pipe[0]);
-            _ = c.close(stderr_pipe[1]);
-        }
-        return api.JSValueMakeNull(cx);
     }
-
-    if (pid == 0) {
-        // Child process
-        if (spec.detached) _ = c.setsid();
-        var dft = c.Sigaction{ .handler = .{ .handler = c.SIG.DFL }, .mask = emptySigset(), .flags = 0 };
-        _ = c.sigaction(c.SIG.PIPE, &dft, null);
-        _ = c.sigaction(c.SIG.INT, &dft, null);
-        _ = c.sigaction(c.SIG.TERM, &dft, null);
-        _ = c.sigaction(c.SIG.HUP, &dft, null);
-
-        if (pipe_stdin) {
-            _ = c.dup2(stdin_pipe[0], 0);
-            _ = c.close(stdin_pipe[0]);
-            _ = c.close(stdin_pipe[1]);
-        } else if (std.mem.eql(u8, spec.stdin_mode, "ignore")) {
-            const devnull = c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-            if (devnull >= 0) {
-                _ = c.dup2(devnull, 0);
-                _ = c.close(devnull);
-            }
-        }
-        if (pipe_stdout) {
-            _ = c.dup2(stdout_pipe[1], 1);
-            _ = c.close(stdout_pipe[0]);
-            _ = c.close(stdout_pipe[1]);
-        } else if (std.mem.eql(u8, spec.stdout_mode, "ignore")) {
-            const devnull = c.open("/dev/null", .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
-            if (devnull >= 0) {
-                _ = c.dup2(devnull, 1);
-                _ = c.close(devnull);
-            }
-        }
-        if (pipe_stderr) {
-            _ = c.dup2(stderr_pipe[1], 2);
-            _ = c.close(stderr_pipe[0]);
-            _ = c.close(stderr_pipe[1]);
-        } else if (std.mem.eql(u8, spec.stderr_mode, "ignore")) {
-            const devnull = c.open("/dev/null", .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
-            if (devnull >= 0) {
-                _ = c.dup2(devnull, 2);
-                _ = c.close(devnull);
-            }
-        }
-
-        if (spec.cwd) |cwd_z| {
-            if (c.chdir(cwd_z.ptr) != 0) c._exit(127);
-        }
-        if (spec.env_pairs) |pairs| {
-            const c_env = arena.allocSentinel(?[*:0]const u8, pairs.len, null) catch c._exit(127);
-            for (pairs, 0..) |p, i| c_env[i] = p;
-            c.environ = @ptrCast(c_env.ptr);
-        }
-        _ = execvp(spec.argv[0], c_argv.ptr);
-        c._exit(127);
-    }
-
-    // Parent process
-    var parent_stdin: c_int = -1;
-    var parent_stdout: c_int = -1;
-    var parent_stderr: c_int = -1;
-    if (pipe_stdin) {
-        _ = c.close(stdin_pipe[0]);
-        parent_stdin = stdin_pipe[1];
-        setNonBlocking(parent_stdin);
-    }
-    if (pipe_stdout) {
-        _ = c.close(stdout_pipe[1]);
-        parent_stdout = stdout_pipe[0];
-        setNonBlocking(parent_stdout);
-        if (currentHost(cx)) |host| host.registerPipeFd(parent_stdout);
-    }
-    if (pipe_stderr) {
-        _ = c.close(stderr_pipe[1]);
-        parent_stderr = stderr_pipe[0];
-        setNonBlocking(parent_stderr);
-        if (currentHost(cx)) |host| host.registerPipeFd(parent_stderr);
+    _ = c.close(report[0]);
+    if (pid < 0 or failure.errno != 0) {
+        for (request.stdio) |*slot| slot.close();
+        if (pid < 0) return spawnFailure(cx, fork_errno, false);
+        var status: c_int = 0;
+        while (c.waitpid(pid, &status, 0) < 0 and @as(std.posix.E, @fromBackingInt(@intCast(c._errno().*))) == .INTR) {}
+        return spawnFailure(cx, @fromBackingInt(@intCast(failure.errno)), failure.in_cwd != 0);
     }
 
     const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
     setObjProp(cx, obj, "pid", api.JSValueMakeNumber(cx, @floatFromInt(pid)));
-    setObjProp(cx, obj, "stdinFd", api.JSValueMakeNumber(cx, @floatFromInt(parent_stdin)));
-    setObjProp(cx, obj, "stdoutFd", api.JSValueMakeNumber(cx, @floatFromInt(parent_stdout)));
-    setObjProp(cx, obj, "stderrFd", api.JSValueMakeNumber(cx, @floatFromInt(parent_stderr)));
+    const ends = arena.alloc(?*JSValue, request.stdio.len) catch return api.JSValueMakeNull(cx);
+    for (request.stdio, ends, 0..) |*slot, *end, index| {
+        if (slot.child_end >= 0) _ = c.close(slot.child_end);
+        if (slot.parent_end >= 0) {
+            setNonBlocking(slot.parent_end);
+            if (index > 0) if (currentHost(cx)) |host| host.registerPipeFd(slot.parent_end);
+        }
+        end.* = api.JSValueMakeNumber(cx, @floatFromInt(slot.parent_end));
+    }
+    setObjProp(cx, obj, "fds", @ptrCast(api.JSObjectMakeArray(cx, ends.len, @ptrCast(ends.ptr), null)));
     return @ptrCast(obj);
 }
 
-fn spawnDetachedNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+fn spawnFailure(cx: *JSContextRef, errno: std.posix.E, in_cwd: bool) ?*JSValue {
+    const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
+    const name = api.JSStringCreateWithUTF8CString(@ptrCast(errnoName(errno).ptr));
+    defer if (name) |text| api.JSStringRelease(text);
+    setObjProp(cx, obj, "code", api.JSValueMakeString(cx, name));
+    setObjProp(cx, obj, "errno", api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@backingInt(errno)))));
+    setObjProp(cx, obj, "inCwd", api.JSValueMakeBoolean(cx, in_cwd));
+    return @ptrCast(obj);
+}
+
+/// Chooses what wakes the event loop: `watch(fd, readable, writable)`.
+fn fdWatchNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
     const cx = ctx orelse return null;
-    if (argc < 1) return api.JSValueMakeNumber(cx, -1);
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    if (argc < 3) return api.JSValueMakeUndefined(cx);
+    const host = currentHost(cx) orelse return api.JSValueMakeUndefined(cx);
+    const fd: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
+    if (api.JSValueToBoolean(cx, argv[1])) Host.addFd(&host.pipe_fds, fd) else Host.removeFd(&host.pipe_fds, fd);
+    if (api.JSValueToBoolean(cx, argv[2])) Host.addFd(&host.blocked_fds, fd) else Host.removeFd(&host.blocked_fds, fd);
+    return api.JSValueMakeUndefined(cx);
+}
 
-    const argv_json = valueToUtf8(arena, cx, argv[0]) orelse return api.JSValueMakeNumber(cx, -1);
-    const opts_json = if (argc >= 2 and argv[1] != null) (valueToUtf8(arena, cx, argv[1]) orelse "{}") else "{}";
-    const spec = parseArgvAndEnv(arena, argv_json, opts_json) catch return api.JSValueMakeNumber(cx, -1);
-
-    const c_argv = arena.allocSentinel(?[*:0]const u8, spec.argv.len, null) catch return api.JSValueMakeNumber(cx, -1);
-    for (spec.argv, 0..) |p, i| c_argv[i] = p;
-
-    var pid_pipe = [2]c_int{ -1, -1 };
-    if (c.pipe(&pid_pipe) != 0) return api.JSValueMakeNumber(cx, -1);
-
-    const pid1 = c.fork();
-    if (pid1 < 0) {
-        _ = c.close(pid_pipe[0]);
-        _ = c.close(pid_pipe[1]);
-        return api.JSValueMakeNumber(cx, -1);
-    }
-    if (pid1 == 0) {
-        _ = c.close(pid_pipe[0]);
-        _ = c.setsid();
-        const pid2 = c.fork();
-        if (pid2 < 0) {
-            _ = c.close(pid_pipe[1]);
-            c._exit(1);
-        }
-        if (pid2 > 0) {
-            var pval: i32 = @intCast(pid2);
-            _ = c.write(pid_pipe[1], @ptrCast(&pval), @sizeOf(i32));
-            _ = c.close(pid_pipe[1]);
-            c._exit(0);
-        }
-        _ = c.close(pid_pipe[1]);
-        var dft = c.Sigaction{ .handler = .{ .handler = c.SIG.DFL }, .mask = emptySigset(), .flags = 0 };
-        _ = c.sigaction(c.SIG.PIPE, &dft, null);
-        _ = c.sigaction(c.SIG.INT, &dft, null);
-        _ = c.sigaction(c.SIG.TERM, &dft, null);
-        _ = c.sigaction(c.SIG.HUP, &dft, null);
-
-        const devnull = c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(c_uint, 0));
-        if (devnull >= 0) {
-            _ = c.dup2(devnull, 0);
-            _ = c.dup2(devnull, 1);
-            _ = c.dup2(devnull, 2);
-            if (devnull > 2) _ = c.close(devnull);
-        }
-        if (spec.cwd) |cwd_z| _ = c.chdir(cwd_z.ptr);
-        if (spec.env_pairs) |pairs| {
-            const c_env = arena.allocSentinel(?[*:0]const u8, pairs.len, null) catch c._exit(127);
-            for (pairs, 0..) |p, i| c_env[i] = p;
-            c.environ = @ptrCast(c_env.ptr);
-        }
-        _ = execvp(spec.argv[0], c_argv.ptr);
-        c._exit(127);
-    }
-
-    _ = c.close(pid_pipe[1]);
-    var child_pid: i32 = -1;
-    _ = c.read(pid_pipe[0], @ptrCast(&child_pid), @sizeOf(i32));
-    _ = c.close(pid_pipe[0]);
-    var status: c_int = 0;
-    _ = c.waitpid(pid1, &status, 0);
-    return api.JSValueMakeNumber(cx, @floatFromInt(child_pid));
+/// Takes over an inherited descriptor for the event loop. Returns whether it is
+/// open.
+fn fdAdoptNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (argc < 1) return api.JSValueMakeBoolean(cx, false);
+    const number = api.JSValueToNumber(cx, argv[0], null);
+    if (!(number >= 0 and number <= std.math.maxInt(c_int))) return api.JSValueMakeBoolean(cx, false);
+    const fd: c_int = @intFromFloat(number);
+    if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return api.JSValueMakeBoolean(cx, false);
+    setNonBlocking(fd);
+    if (currentHost(cx)) |host| host.registerPipeFd(fd);
+    return api.JSValueMakeBoolean(cx, true);
 }
 
 fn waitpidNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
@@ -2323,7 +2473,9 @@ fn waitpidNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize,
     const nohang = argc >= 2 and argv[1] != null and api.JSValueToBoolean(cx, argv[1]);
     var status: c_int = 0;
     const flags: c_int = if (nohang) c.W.NOHANG else 0;
-    const rc = c.waitpid(pid, &status, flags);
+    var usage: c.rusage = std.mem.zeroes(c.rusage);
+    var rc = wait4(pid, &status, flags, &usage);
+    while (rc < 0 and std.posix.errno(rc) == .INTR) rc = wait4(pid, &status, flags, &usage);
     if (rc == 0) return api.JSValueMakeNull(cx); // still running
     const obj = api.JSObjectMake(cx, null, null) orelse return api.JSValueMakeNull(cx);
     if (rc < 0) {
@@ -2339,10 +2491,20 @@ fn waitpidNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize,
     } else if (c.W.IFSIGNALED(ustatus)) {
         const sig = c.W.TERMSIG(ustatus);
         setObjProp(cx, obj, "exitCode", api.JSValueMakeNull(cx));
-        setObjProp(cx, obj, "signalNumber", api.JSValueMakeNumber(cx, @floatFromInt(@intFromEnum(sig))));
+        setObjProp(cx, obj, "signalNumber", api.JSValueMakeNumber(cx, @floatFromInt(@backingInt(sig))));
     } else {
         setObjProp(cx, obj, "exitCode", api.JSValueMakeNumber(cx, 1));
     }
+    const number = struct {
+        fn of(context: *JSContextRef, object: *JSObject, key: [:0]const u8, value: anytype) void {
+            setObjProp(context, object, key, api.JSValueMakeNumber(context, @floatFromInt(value)));
+        }
+    }.of;
+    number(cx, obj, "userTime", @as(i64, usage.utime.sec) * std.time.us_per_s + usage.utime.usec);
+    number(cx, obj, "systemTime", @as(i64, usage.stime.sec) * std.time.us_per_s + usage.stime.usec);
+    // Bytes on macOS, KiB elsewhere, as the system reports it.
+    inline for (.{ "maxrss", "nvcsw", "nivcsw", "msgsnd", "msgrcv", "inblock", "oublock", "nsignals", "nswap" }) |field|
+        number(cx, obj, field, @field(usage, field));
     return @ptrCast(obj);
 }
 
@@ -2351,9 +2513,9 @@ fn killNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, ar
     if (argc < 2) return api.JSValueMakeNumber(cx, -1);
     const pid: c.pid_t = @intFromFloat(api.JSValueToNumber(cx, argv[0], null));
     const sig: c_int = @intFromFloat(api.JSValueToNumber(cx, argv[1], null));
-    const rc = c.kill(pid, @enumFromInt(sig));
+    const rc = c.kill(pid, @fromBackingInt(@intCast(sig)));
     if (rc == 0) return api.JSValueMakeNumber(cx, 0);
-    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@intFromEnum(std.posix.errno(rc)))));
+    return api.JSValueMakeNumber(cx, -@as(f64, @floatFromInt(@backingInt(std.posix.errno(rc)))));
 }
 
 fn fdReadIntoNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
@@ -2386,6 +2548,30 @@ fn fdWriteFromNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: us
     const err = std.posix.errno(n);
     if (err == .AGAIN or err == .INTR) return api.JSValueMakeNumber(cx, -1);
     return api.JSValueMakeNumber(cx, -2);
+}
+
+/// Waits for some descriptors without running the event loop:
+/// `poll(fds, events, count, milliseconds)`, where events are 1 to read and 2
+/// to write, and tell afterwards which of the descriptors can go on. Negative
+/// milliseconds wait for as long as it takes.
+fn fdPollNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const failed = api.JSValueMakeNumber(cx, -1);
+    if (argc < 4) return failed;
+    const fds = getTypedArraySlice(cx, argv[0]) orelse return failed;
+    const events = getTypedArraySlice(cx, argv[1]) orelse return failed;
+    var polled: [8]c.pollfd = undefined;
+    const count: usize = @intFromFloat(@max(0, api.JSValueToNumber(cx, argv[2], null)));
+    if (count > polled.len or count > events.len or count * @sizeOf(c_int) > fds.len) return failed;
+    for (polled[0..count], 0..) |*entry, index| {
+        const wanted: i16 = if (events[index] == 2) c.POLL.OUT else c.POLL.IN;
+        entry.* = .{ .fd = std.mem.bytesToValue(c_int, fds[index * @sizeOf(c_int) ..][0..@sizeOf(c_int)]), .events = wanted, .revents = 0 };
+    }
+    const timeout: c_int = @intFromFloat(std.math.clamp(api.JSValueToNumber(cx, argv[3], null), -1, std.math.maxInt(c_int)));
+    const ready = c.poll(&polled, @intCast(count), timeout);
+    // An interrupted wait has nothing ready; the caller tries again.
+    for (polled[0..count], events[0..count]) |entry, *event| event.* = @intFromBool(ready > 0 and entry.revents != 0);
+    return api.JSValueMakeNumber(cx, @floatFromInt(@max(ready, 0)));
 }
 
 fn fdCloseNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
@@ -3186,6 +3372,40 @@ fn setEventTickNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: u
     api.JSValueProtect(cx, @ptrCast(fn_obj));
     host.event_tick_fn = fn_obj;
     return api.JSValueMakeBoolean(cx, true);
+}
+
+extern "c" fn ZJSPromiseGetState(?*JSContextRef, ?*JSValue, ?*?*JSValue) c_int;
+
+fn throwMessage(ctx: *JSContextRef, exception: api.ExceptionRef, message: []const u8) void {
+    if (exception == null) return;
+    const text = makeJsString(ctx, message) orelse return;
+    const arguments = [_]?*JSValue{text};
+    exception.* = @ptrCast(api.JSObjectMakeError(ctx, 1, &arguments, null) orelse return);
+}
+
+fn waitForPromiseNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, argc: usize, argv: [*c]const ?*JSValue, exception: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    const host = currentHost(cx) orelse return api.JSValueMakeUndefined(cx);
+    if (argc < 1) return api.JSValueMakeUndefined(cx);
+    const promise = argv[0] orelse return api.JSValueMakeUndefined(cx);
+    const failure = host.waitForPromise(promise) catch |err| {
+        throwMessage(cx, exception, @errorName(err));
+        return null;
+    };
+    if (failure) |message| {
+        defer host.allocator.free(message);
+        throwMessage(cx, exception, message);
+        return null;
+    }
+    return api.JSValueMakeUndefined(cx);
+}
+
+fn stopWaitingNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {
+    const cx = ctx orelse return null;
+    if (currentHost(cx)) |host| {
+        if (host.loop_timers) |timers| host.stop_waiting = timers.nested != 0;
+    }
+    return api.JSValueMakeUndefined(cx);
 }
 
 fn quiesceTestLoopNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, _: usize, _: [*c]const ?*JSValue, _: api.ExceptionRef) callconv(.c) ?*JSValue {

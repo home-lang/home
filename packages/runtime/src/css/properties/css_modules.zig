@@ -97,6 +97,7 @@ pub const Specifier = union(enum) {
     }
 
     pub fn parse(input: *css.Parser) css.Result(Specifier) {
+        input.skipWhitespace();
         const start_position = input.position();
         if (input.tryParse(css.Parser.expectUrlOrString, .{}).asValue()) |file| {
             const import_record_index = switch (input.addImportRecord(file, start_position, .composes)) {

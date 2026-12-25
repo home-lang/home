@@ -13,6 +13,8 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
   const setAdd = Set.prototype.add;
   const arrayFrom = Array.from, isArray = Array.isArray;
   const bufferFrom = Buffer.from, isBuffer = Buffer.isBuffer;
+  const writeText = Buffer.prototype.write, readText = Buffer.prototype.toString;
+  const testPattern = RegExp.prototype.test, wideText = /[^\x00-\xff]/;
   const Bytes = Uint8Array;
   const View = DataView;
   const writeDouble = View.prototype.setFloat64, readDouble = View.prototype.getFloat64;
@@ -97,8 +99,7 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     function double(n) { reserve(8); apply(writeDouble, new View(bytes.buffer), [used, n, true]); used += 8; }
     function raw(data) { reserve(data.length); bytes.set(data, used); used += data.length; }
     function string(s) {
-      let wide = false;
-      for (let i = 0; i < s.length; ++i) if (s.charCodeAt(i) > 255) { wide = true; break; }
+      const wide = apply(testPattern, wideText, [s]);
       bound(s.length * (wide ? 2 : 1));
       // V8 requires the raw UTF-16 payload to start at an even offset.
       const size = s.length * (wide ? 2 : 1);
@@ -106,7 +107,7 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
       while (n >= 128) { ++width; n = Math.floor(n / 128); }
       if (wide && (used + 1 + width) % 2) byte(0);
       byte(wide ? 99 : 34); uint(size); reserve(size);
-      for (let i = 0; i < s.length; ++i) { const c = s.charCodeAt(i); bytes[used++] = c & 255; if (wide) bytes[used++] = c >>> 8; }
+      used += apply(writeText, apply(bufferFrom, Buffer, [bytes.buffer, bytes.byteOffset, bytes.byteLength]), [s, used, size, wide ? 'utf16le' : 'latin1']);
     }
     function bigint(n) {
       const negative = n < 0n; if (negative) n = -n;
@@ -235,13 +236,9 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     function ref(value) { refs.push(value); return value; }
     function string(size, wide) {
       need(size); if (wide && size % 2) malformed();
-      const pieces = [];
-      for (let end = at + size; at < end;) {
-        const chunk = [];
-        while (chunk.length < 4096 && at < end) { let c = bytes[at++]; if (wide) c |= bytes[at++] << 8; chunk.push(c); }
-        pieces.push(String.fromCharCode(...chunk));
-      }
-      return pieces.join('');
+      const view = apply(bufferFrom, Buffer, [bytes.buffer, bytes.byteOffset + at, size]);
+      at += size;
+      return apply(readText, view, [wide ? 'utf16le' : 'latin1']);
     }
     function bigint() {
       const flags = uint(), size = flags >>> 1; need(size);

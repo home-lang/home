@@ -881,6 +881,11 @@ pub fn build(b: *std.Build) void {
         tool_glob_support_pkg.addImport("bun", tool_glob_support_pkg);
         const tool_glob_matcher_pkg = createPackage(b, "packages/runtime/src/glob/matcher.zig", target, optimize, zig_test_framework);
         tool_glob_matcher_pkg.addImport("home", tool_glob_support_pkg);
+        const tool_css_pkg = createPackage(b, "packages/runtime/src/tool_css.zig", target, optimize, zig_test_framework);
+        tool_css_pkg.addImport("home", tool_css_pkg);
+        tool_css_pkg.addImport("bun", tool_css_pkg);
+        tool_css_pkg.addImport("tool_glob_support", tool_glob_support_pkg);
+        tool_css_pkg.link_libc = true;
         const tool_markdown_parser_pkg = createPackage(b, "packages/runtime/src/tool_markdown_parser.zig", target, optimize, zig_test_framework);
         tool_markdown_parser_pkg.addImport("bun", tool_compat_pkg);
         const tool_sqlite_native_pkg = createPackage(b, "packages/database/src/sqlite.zig", target, optimize, zig_test_framework);
@@ -905,6 +910,13 @@ pub fn build(b: *std.Build) void {
             const tool_errno_mod = tool_errno_c.createModule();
             tool_errno_mod_opt = tool_errno_mod;
             tool_runtime_pkg.addImport("tool_errno_native", tool_errno_mod);
+            // node:zlib runs on the same libraries as Bun's.
+            if (target.result.os.tag == .macos)
+                if (target.result.cpu.arch == b.graph.host.result.cpu.arch) tool_runtime_pkg.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
+            if (b.graph.environ_map.get("HOME")) |home_dir|
+                if (target.result.cpu.arch == b.graph.host.result.cpu.arch) tool_runtime_pkg.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ home_dir, ".local", "lib" }) });
+            for ([_][]const u8{ "z", "brotlidec", "brotlienc", "zstd" }) |library|
+                tool_runtime_pkg.linkSystemLibrary(library, .{});
         } else {
             tool_runtime_pkg.linkSystemLibrary("ws2_32", .{});
             tool_runtime_pkg.linkSystemLibrary("crypt32", .{});
@@ -914,6 +926,7 @@ pub fn build(b: *std.Build) void {
         tool_runtime_pkg.addImport("bun", tool_compat_pkg);
         tool_runtime_pkg.addImport("tool_glob_matcher", tool_glob_matcher_pkg);
         tool_runtime_pkg.addImport("tool_markdown_parser", tool_markdown_parser_pkg);
+        tool_runtime_pkg.addImport("tool_css", tool_css_pkg);
         tool_runtime_pkg.addImport("build_options", tool_build_options_module);
         tool_runtime_pkg.addImport("tsconfig", tsconfig_pkg);
         tool_runtime_pkg.addImport("ts_resolver", ts_resolver_pkg);
@@ -946,8 +959,13 @@ pub fn build(b: *std.Build) void {
             "packages/runtime/src/jsc/tool_tty.js",
             "packages/runtime/src/jsc/tool_streams.js",
             "packages/runtime/src/jsc/tool_zlib.js",
+            "packages/runtime/src/jsc/tool_digest.js",
+            "packages/runtime/src/jsc/tool_data_formats.js",
+            "packages/runtime/src/jsc/tool_api_extras.js",
+            "packages/runtime/src/jsc/tool_archive.js",
             "packages/runtime/src/jsc/tool_glob.js",
             "packages/runtime/src/jsc/tool_file.js",
+            "packages/runtime/src/jsc/tool_blob.js",
             "packages/runtime/src/jsc/tool_async_hooks.js",
             "packages/runtime/src/jsc/tool_performance.js",
             "packages/runtime/src/jsc/tool_markdown.js",
@@ -968,11 +986,17 @@ pub fn build(b: *std.Build) void {
             "packages/runtime/src/jsc/tool_parse_args.js",
             "packages/runtime/src/jsc/tool_node_extras.js",
             "packages/runtime/src/jsc/tool_bun_extras.js",
+            "packages/runtime/src/jsc/tool_test_runner.js",
+            "packages/runtime/src/jsc/tool_snapshots.js",
+            "packages/runtime/src/jsc/tool_text_diff.js",
+            "packages/runtime/src/jsc/tool_expect.js",
             "packages/runtime/src/jsc/tool_bun_test.js",
             "packages/runtime/src/jsc/tool_net_dgram.js",
             "packages/runtime/src/jsc/tool_http_wire.js",
+            "packages/runtime/src/jsc/tool_tls.js",
             "packages/runtime/src/jsc/tool_node_compat_ext.js",
             "packages/runtime/src/jsc/tool_builtins.js",
+            "packages/runtime/src/jsc/tool_subprocess.js",
             "packages/runtime/src/jsc/tool_app_host.js",
             "packages/runtime/src/jsc/tool_app_host_win.js",
         };
@@ -1469,6 +1493,10 @@ pub fn build(b: *std.Build) void {
         run_home_tool_file_buffer.addArgs(&.{ "run-profile", "bun_file_buffer_independent.mjs" });
         run_home_tool_file_buffer.expectStdOutEqual("OK file reads independent of public Buffer methods\n");
         home_runtime_smoke_step.dependOn(&run_home_tool_file_buffer.step);
+        const css_tests = b.addTest(.{ .root_module = tool_css_pkg });
+        const run_css_tests = b.addRunArtifact(css_tests);
+        home_runtime_smoke_step.dependOn(&run_css_tests.step);
+        b.step("home-tool-css-test", "Test the stylesheet parser's support code and linker").dependOn(&run_css_tests.step);
         const markdown_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("packages/runtime/test/tool_markdown.zig"),
             .target = target,
@@ -2806,7 +2834,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .macos) {
         const hb_io = std.Io.Threaded.global_single_threaded.io();
         if (std.Io.Dir.cwd().access(hb_io, "/opt/homebrew/lib", .{})) |_| {
-            home_rt_pkg.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
+            if (target.result.cpu.arch == b.graph.host.result.cpu.arch) home_rt_pkg.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
         } else |_| {}
     }
     // Also search `$HOME/.local/{lib,include}` for the native deps
@@ -2814,7 +2842,7 @@ pub fn build(b: *std.Build) void {
     // them there (build from source → `--prefix=$HOME/.local`); a
     // missing path is harmless to the linker. Keeps the build portable.
     if (b.graph.environ_map.get("HOME")) |home_dir| {
-        home_rt_pkg.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ home_dir, ".local", "lib" }) });
+        if (target.result.cpu.arch == b.graph.host.result.cpu.arch) home_rt_pkg.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ home_dir, ".local", "lib" }) });
         home_rt_pkg.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ home_dir, ".local", "include" }) });
     }
     home_rt_pkg.linkSystemLibrary("z", .{});

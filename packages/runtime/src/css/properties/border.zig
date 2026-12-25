@@ -585,57 +585,58 @@ const BorderProperty = packed struct(u32) {
     @"inline-end-style": bool = false,
     __unused: u8 = 0,
 
-    const @"border-top-color" = BorderProperty{ .@"top-color" = true };
-    const @"border-bottom-color" = BorderProperty{ .@"bottom-color" = true };
-    const @"border-left-color" = BorderProperty{ .@"left-color" = true };
-    const @"border-right-color" = BorderProperty{ .@"right-color" = true };
-    const @"border-block-start-color" = BorderProperty{ .@"block-start-color" = true };
-    const @"border-block-end-color" = BorderProperty{ .@"block-end-color" = true };
-    const @"border-inline-start-color" = BorderProperty{ .@"inline-start-color" = true };
-    const @"border-inline-end-color" = BorderProperty{ .@"inline-end-color" = true };
-    const @"border-top-width" = BorderProperty{ .@"top-width" = true };
-    const @"border-bottom-width" = BorderProperty{ .@"bottom-width" = true };
-    const @"border-left-width" = BorderProperty{ .@"left-width" = true };
-    const @"border-right-width" = BorderProperty{ .@"right-width" = true };
-    const @"border-block-start-width" = BorderProperty{ .@"block-start-width" = true };
-    const @"border-block-end-width" = BorderProperty{ .@"block-end-width" = true };
-    const @"border-inline-start-width" = BorderProperty{ .@"inline-start-width" = true };
-    const @"border-inline-end-width" = BorderProperty{ .@"inline-end-width" = true };
-    const @"border-top-style" = BorderProperty{ .@"top-style" = true };
-    const @"border-bottom-style" = BorderProperty{ .@"bottom-style" = true };
-    const @"border-left-style" = BorderProperty{ .@"left-style" = true };
-    const @"border-right-style" = BorderProperty{ .@"right-style" = true };
-    const @"border-block-start-style" = BorderProperty{ .@"block-start-style" = true };
-    const @"border-block-end-style" = BorderProperty{ .@"block-end-style" = true };
-    const @"border-inline-start-style" = BorderProperty{ .@"inline-start-style" = true };
-    const @"border-inline-end-style" = BorderProperty{ .@"inline-end-style" = true };
+    // `tryFromPropertyId` finds these with `@hasDecl`, which only sees public ones.
+    pub const @"border-top-color" = BorderProperty{ .@"top-color" = true };
+    pub const @"border-bottom-color" = BorderProperty{ .@"bottom-color" = true };
+    pub const @"border-left-color" = BorderProperty{ .@"left-color" = true };
+    pub const @"border-right-color" = BorderProperty{ .@"right-color" = true };
+    pub const @"border-block-start-color" = BorderProperty{ .@"block-start-color" = true };
+    pub const @"border-block-end-color" = BorderProperty{ .@"block-end-color" = true };
+    pub const @"border-inline-start-color" = BorderProperty{ .@"inline-start-color" = true };
+    pub const @"border-inline-end-color" = BorderProperty{ .@"inline-end-color" = true };
+    pub const @"border-top-width" = BorderProperty{ .@"top-width" = true };
+    pub const @"border-bottom-width" = BorderProperty{ .@"bottom-width" = true };
+    pub const @"border-left-width" = BorderProperty{ .@"left-width" = true };
+    pub const @"border-right-width" = BorderProperty{ .@"right-width" = true };
+    pub const @"border-block-start-width" = BorderProperty{ .@"block-start-width" = true };
+    pub const @"border-block-end-width" = BorderProperty{ .@"block-end-width" = true };
+    pub const @"border-inline-start-width" = BorderProperty{ .@"inline-start-width" = true };
+    pub const @"border-inline-end-width" = BorderProperty{ .@"inline-end-width" = true };
+    pub const @"border-top-style" = BorderProperty{ .@"top-style" = true };
+    pub const @"border-bottom-style" = BorderProperty{ .@"bottom-style" = true };
+    pub const @"border-left-style" = BorderProperty{ .@"left-style" = true };
+    pub const @"border-right-style" = BorderProperty{ .@"right-style" = true };
+    pub const @"border-block-start-style" = BorderProperty{ .@"block-start-style" = true };
+    pub const @"border-block-end-style" = BorderProperty{ .@"block-end-style" = true };
+    pub const @"border-inline-start-style" = BorderProperty{ .@"inline-start-style" = true };
+    pub const @"border-inline-end-style" = BorderProperty{ .@"inline-end-style" = true };
 
-    const @"border-block-color" = BorderProperty{ .@"block-start-color" = true, .@"block-end-color" = true };
-    const @"border-inline-color" = BorderProperty{ .@"inline-start-color" = true, .@"inline-end-color" = true };
-    const @"border-block-width" = BorderProperty{ .@"block-start-width" = true, .@"block-end-width" = true };
-    const @"border-inline-width" = BorderProperty{ .@"inline-start-width" = true, .@"inline-end-width" = true };
-    const @"border-block-style" = BorderProperty{ .@"block-start-style" = true, .@"block-end-style" = true };
-    const @"border-inline-style" = BorderProperty{ .@"inline-start-style" = true, .@"inline-end-style" = true };
-    const @"border-top" = BorderProperty{ .@"top-color" = true, .@"top-width" = true, .@"top-style" = true };
-    const @"border-bottom" = BorderProperty{ .@"bottom-color" = true, .@"bottom-width" = true, .@"bottom-style" = true };
-    const @"border-left" = BorderProperty{ .@"left-color" = true, .@"left-width" = true, .@"left-style" = true };
-    const @"border-right" = BorderProperty{ .@"right-color" = true, .@"right-width" = true, .@"right-style" = true };
-    const @"border-block-start" = BorderProperty{ .@"block-start-color" = true, .@"block-start-width" = true, .@"block-start-style" = true };
-    const @"border-block-end" = BorderProperty{ .@"block-end-color" = true, .@"block-end-width" = true, .@"block-end-style" = true };
-    const @"border-inline-start" = BorderProperty{ .@"inline-start-color" = true, .@"inline-start-width" = true, .@"inline-start-style" = true };
-    const @"border-inline-end" = BorderProperty{ .@"inline-end-color" = true, .@"inline-end-width" = true, .@"inline-end-style" = true };
-    const @"border-block" = BorderProperty{ .@"block-start-color" = true, .@"block-end-color" = true, .@"block-start-width" = true, .@"block-end-width" = true, .@"block-start-style" = true, .@"block-end-style" = true };
-    const @"border-inline" = BorderProperty{ .@"inline-start-color" = true, .@"inline-end-color" = true, .@"inline-start-width" = true, .@"inline-end-width" = true, .@"inline-start-style" = true, .@"inline-end-style" = true };
-    const @"border-width" = BorderProperty{ .@"left-width" = true, .@"right-width" = true, .@"top-width" = true, .@"bottom-width" = true };
-    const @"border-style" = BorderProperty{ .@"left-style" = true, .@"right-style" = true, .@"top-style" = true, .@"bottom-style" = true };
-    const @"border-color" = BorderProperty{ .@"left-color" = true, .@"right-color" = true, .@"top-color" = true, .@"bottom-color" = true };
-    const border = BorderProperty{ .@"left-width" = true, .@"right-width" = true, .@"top-width" = true, .@"bottom-width" = true, .@"left-style" = true, .@"right-style" = true, .@"top-style" = true, .@"bottom-style" = true, .@"left-color" = true, .@"right-color" = true, .@"top-color" = true, .@"bottom-color" = true };
+    pub const @"border-block-color" = BorderProperty{ .@"block-start-color" = true, .@"block-end-color" = true };
+    pub const @"border-inline-color" = BorderProperty{ .@"inline-start-color" = true, .@"inline-end-color" = true };
+    pub const @"border-block-width" = BorderProperty{ .@"block-start-width" = true, .@"block-end-width" = true };
+    pub const @"border-inline-width" = BorderProperty{ .@"inline-start-width" = true, .@"inline-end-width" = true };
+    pub const @"border-block-style" = BorderProperty{ .@"block-start-style" = true, .@"block-end-style" = true };
+    pub const @"border-inline-style" = BorderProperty{ .@"inline-start-style" = true, .@"inline-end-style" = true };
+    pub const @"border-top" = BorderProperty{ .@"top-color" = true, .@"top-width" = true, .@"top-style" = true };
+    pub const @"border-bottom" = BorderProperty{ .@"bottom-color" = true, .@"bottom-width" = true, .@"bottom-style" = true };
+    pub const @"border-left" = BorderProperty{ .@"left-color" = true, .@"left-width" = true, .@"left-style" = true };
+    pub const @"border-right" = BorderProperty{ .@"right-color" = true, .@"right-width" = true, .@"right-style" = true };
+    pub const @"border-block-start" = BorderProperty{ .@"block-start-color" = true, .@"block-start-width" = true, .@"block-start-style" = true };
+    pub const @"border-block-end" = BorderProperty{ .@"block-end-color" = true, .@"block-end-width" = true, .@"block-end-style" = true };
+    pub const @"border-inline-start" = BorderProperty{ .@"inline-start-color" = true, .@"inline-start-width" = true, .@"inline-start-style" = true };
+    pub const @"border-inline-end" = BorderProperty{ .@"inline-end-color" = true, .@"inline-end-width" = true, .@"inline-end-style" = true };
+    pub const @"border-block" = BorderProperty{ .@"block-start-color" = true, .@"block-end-color" = true, .@"block-start-width" = true, .@"block-end-width" = true, .@"block-start-style" = true, .@"block-end-style" = true };
+    pub const @"border-inline" = BorderProperty{ .@"inline-start-color" = true, .@"inline-end-color" = true, .@"inline-start-width" = true, .@"inline-end-width" = true, .@"inline-start-style" = true, .@"inline-end-style" = true };
+    pub const @"border-width" = BorderProperty{ .@"left-width" = true, .@"right-width" = true, .@"top-width" = true, .@"bottom-width" = true };
+    pub const @"border-style" = BorderProperty{ .@"left-style" = true, .@"right-style" = true, .@"top-style" = true, .@"bottom-style" = true };
+    pub const @"border-color" = BorderProperty{ .@"left-color" = true, .@"right-color" = true, .@"top-color" = true, .@"bottom-color" = true };
+    pub const border = BorderProperty{ .@"left-width" = true, .@"right-width" = true, .@"top-width" = true, .@"bottom-width" = true, .@"left-style" = true, .@"right-style" = true, .@"top-style" = true, .@"bottom-style" = true, .@"left-color" = true, .@"right-color" = true, .@"top-color" = true, .@"bottom-color" = true };
 
     pub fn tryFromPropertyId(property_id: css.PropertyIdTag) ?@This() {
         @setEvalBranchQuota(10000);
         const fields = comptime bun.meta.EnumFields(css.PropertyIdTag);
         inline for (fields) |field| {
-            if (field.value == @intFromEnum(property_id)) {
+            if (field.value == @backingInt(property_id)) {
                 if (comptime std.mem.startsWith(u8, field.name, "border") and @hasDecl(@This(), field.name)) {
                     return @field(@This(), field.name);
                 }

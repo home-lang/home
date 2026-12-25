@@ -1,34 +1,4 @@
-const css_stub = @import("./css_parser_stub.zig");
-
-pub const css = struct {
-    pub const Error = css_stub.Error;
-    pub const Location = css_stub.Location;
-
-    pub const SourceLocation = struct {
-        line: u32,
-        column: u32,
-
-        pub fn newCustomError(this: SourceLocation, err: ParserError) ParseError(ParserError) {
-            return .{
-                .kind = .{ .custom = err },
-                .location = this,
-            };
-        }
-    };
-
-    pub const Token = union(enum) {
-        ident: []const u8,
-        delim: u8,
-
-        pub fn format(this: @This(), writer: *std.Io.Writer) !void {
-            switch (this) {
-                .ident => |ident| try writer.print("{s}", .{ident}),
-                .delim => |delim| try writer.print("{c}", .{delim}),
-            }
-        }
-    };
-};
-
+pub const css = @import("./css_parser.zig");
 pub const css_values = @import("./values/values.zig");
 pub const Error = css.Error;
 const Location = css.Location;
@@ -226,6 +196,9 @@ pub const PrinterErrorKind = union(enum) {
     /// Substituting parent selectors for `&` exceeded the bounded expansion
     /// budget while compiling CSS nesting for the configured targets.
     maximum_nesting_expansion,
+    /// Style rules with several vendor prefixes are printed once per prefix. Nested,
+    /// they multiply; the output of the repeated passes exceeded the limit.
+    maximum_vendor_prefix_expansion,
     no_import_records,
 
     pub fn format(this: @This(), writer: *std.Io.Writer) !void {
@@ -236,6 +209,7 @@ pub const PrinterErrorKind = union(enum) {
             .invalid_composes_selector => writer.writeAll("The 'composes' property can only be used with a simple class selector"),
             .invalid_css_modules_pattern_in_grid => writer.writeAll("CSS modules pattern must end with '[local]' when used in CSS grid"),
             .maximum_nesting_expansion => writer.writeAll("Maximum nesting expansion exceeded when compiling CSS nesting for the configured targets"),
+            .maximum_vendor_prefix_expansion => writer.writeAll("Maximum vendor-prefix expansion exceeded when serializing deeply nested vendor-prefixed selectors"),
             .no_import_records => writer.writeAll("No import records found"),
         };
     }

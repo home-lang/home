@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const MAX_SELECTOR_EXPANSION: u32 = 65_536;
 pub const MAX_NESTING_EXPANSIONS: u32 = 65_536;
+pub const MAX_PREFIX_EXPANSION_BYTES: usize = 64 << 20;
 
 /// Charge the selector fan-out of one nested rule. Returns false once the
 /// stylesheet-wide limit has been exceeded.

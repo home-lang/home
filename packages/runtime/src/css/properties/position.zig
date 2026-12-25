@@ -1,7 +1,3 @@
-// Copied from bun/src/css/properties/position.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Minimal real parser/printer surface for the generated properties table.
-
 pub const css = @import("../css_parser.zig");
 
 const Printer = css.Printer;
@@ -23,31 +19,53 @@ pub const Position = union(enum) {
     pub fn parse(input: *css.Parser) css.Result(Position) {
         const location = input.currentSourceLocation();
         const ident = switch (input.expectIdent()) {
-            .result => |value| value,
             .err => |e| return .{ .err = e },
+            .result => |v| v,
         };
 
-        if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "static")) return .{ .result = .static };
-        if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "relative")) return .{ .result = .relative };
-        if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "absolute")) return .{ .result = .absolute };
-        if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "sticky")) return .{ .result = .{ .sticky = css.VendorPrefix.NONE } };
-        if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "-webkit-sticky")) return .{ .result = .{ .sticky = css.VendorPrefix.WEBKIT } };
-        if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "fixed")) return .{ .result = .fixed };
+        const PositionKeyword = enum {
+            static,
+            relative,
+            absolute,
+            fixed,
+            sticky,
+            @"-webkit-sticky",
+        };
 
-        return .{ .err = location.newUnexpectedTokenError(.{ .ident = ident }) };
+        const keyword_map = bun.ComptimeStringMap(PositionKeyword, .{
+            .{ "static", .static },
+            .{ "relative", .relative },
+            .{ "absolute", .absolute },
+            .{ "fixed", .fixed },
+            .{ "sticky", .sticky },
+            .{ "-webkit-sticky", .@"-webkit-sticky" },
+        });
+
+        const keyword = keyword_map.get(ident) orelse {
+            return .{ .err = location.newUnexpectedTokenError(.{ .ident = ident }) };
+        };
+
+        return .{ .result = switch (keyword) {
+            .static => .static,
+            .relative => .relative,
+            .absolute => .absolute,
+            .fixed => .fixed,
+            .sticky => .{ .sticky = css.VendorPrefix{ .none = true } },
+            .@"-webkit-sticky" => .{ .sticky = css.VendorPrefix{ .webkit = true } },
+        } };
     }
 
-    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
-        switch (this.*) {
-            .static => try dest.writeStr("static"),
-            .relative => try dest.writeStr("relative"),
-            .absolute => try dest.writeStr("absolute"),
-            .sticky => |*prefix| {
+    pub fn toCss(this: *const Position, dest: *css.Printer) css.PrintErr!void {
+        return switch (this.*) {
+            .static => dest.writeStr("static"),
+            .relative => dest.writeStr("relative"),
+            .absolute => dest.writeStr("absolute"),
+            .fixed => dest.writeStr("fixed"),
+            .sticky => |prefix| {
                 try prefix.toCss(dest);
-                try dest.writeStr("sticky");
+                return dest.writeStr("sticky");
             },
-            .fixed => try dest.writeStr("fixed"),
-        }
+        };
     }
 
     pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
@@ -58,6 +76,10 @@ pub const Position = union(enum) {
         return css.implementDeepClone(@This(), this, allocator);
     }
 };
+
+const bun = @import("bun");
+const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 test "Position.static is a tag-only variant" {
     const p: Position = .static;
@@ -90,7 +112,3 @@ test "Position.eql compares matching variants" {
     try std.testing.expect(a.eql(&b));
     try std.testing.expect(!a.eql(&c));
 }
-
-const std = @import("std");
-const Allocator = std.mem.Allocator;
-const bun = @import("bun");

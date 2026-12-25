@@ -1,29 +1,45 @@
-// Copied from bun/src/css/rules/layer.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Imports rewritten: @import("../css_parser.zig") → @import("../css_parser_stub.zig").
-//
-// Strategy-B port over the stub. `LayerName` carries a
-// `SmallList([]const u8, 1)` (resolved via the stub); body methods (`parse`,
-// `toCss`, `hash`, `format`, `HashMap`, `cloneWithImportRecords`) reach for
-// `bun.strings.eql` / `bun.BabyList(bun.ImportRecord)` / `css.SmallList.append`
-// / `css.serializer.serializeIdentifier` — all gone behind the stub or the
-// upstream `bun` namespace, so they are stripped here. Pure-data shape
-// (`v: SmallList(...)`) + `eql` over slices + `deepClone` are kept; `eql`
-// uses raw `std.mem.eql` on each part instead of `bun.strings.eql`.
-//
-// `LayerBlockRule(R)` keeps `name: ?LayerName`, `rules: CssRuleList(R)`, `loc`;
-// `toCss` strips (Printer methods trip `@compileError`). `LayerStatementRule`
-// keeps `names: SmallList(LayerName, 1)` + `loc`; `toCss` stripped as well.
-
 pub const css = @import("../css_parser.zig");
-const Location = @import("./rules.zig").Location;
-const CssRuleList = @import("./rules.zig").CssRuleList;
-const SmallList = @import("../small_list.zig").SmallList;
+const Printer = css.Printer;
+const PrintErr = css.PrintErr;
+const Location = css.css_rules.Location;
+const Result = css.Result;
 
 /// Stored as a list of strings as dot notation can be used
-/// to create sublayers.
+/// to create sublayers
 pub const LayerName = struct {
-    v: SmallList([]const u8, 1) = .{},
+    v: css.SmallList([]const u8, 1) = .{},
+
+    pub fn HashMap(comptime V: type) type {
+        return std.ArrayHashMapUnmanaged(LayerName, V, struct {
+            pub fn hash(_: @This(), key: LayerName) u32 {
+                var hasher = std.hash.Wyhash.init(0);
+                for (key.v.items) |part| {
+                    hasher.update(part);
+                }
+                return hasher.final();
+            }
+
+            pub fn eql(_: @This(), a: LayerName, b: LayerName, _: usize) bool {
+                if (a.v.len != b.v.len) return false;
+                for (a.v.items, 0..) |part, i| {
+                    if (!bun.strings.eql(part, b.v.items[i])) return false;
+                }
+                return true;
+            }
+        }, false);
+    }
+
+    pub fn hash(this: *const LayerName, hasher: anytype) void {
+        return css.implementHash(@This(), this, hasher);
+    }
+
+    pub fn cloneWithImportRecords(
+        this: *const @This(),
+        allocator: std.mem.Allocator,
+        _: *bun.BabyList(bun.ImportRecord),
+    ) @This() {
+        return LayerName{ .v = this.v.deepClone(allocator) };
+    }
 
     pub fn deepClone(this: *const LayerName, allocator: std.mem.Allocator) LayerName {
         return LayerName{
@@ -34,89 +50,118 @@ pub const LayerName = struct {
     pub fn eql(lhs: *const LayerName, rhs: *const LayerName) bool {
         if (lhs.v.len() != rhs.v.len()) return false;
         for (lhs.v.slice(), rhs.v.slice()) |l, r| {
-            if (!std.mem.eql(u8, l, r)) return false;
+            if (!bun.strings.eql(l, r)) return false;
         }
         return true;
     }
 
-    pub fn format(this: *const LayerName, writer: *std.Io.Writer) !void {
-        for (this.v.slice(), 0..) |name, i| {
-            if (i > 0) try writer.writeByte('.');
-            try writer.writeAll(name);
-        }
-    }
-
-    pub fn toCss(this: *const LayerName, dest: anytype) !void {
-        for (this.v.slice(), 0..) |name, i| {
-            if (i > 0) try dest.writeChar('.');
-            try dest.writeStr(name);
-        }
-    }
-
-    pub fn cloneWithImportRecords(this: *const LayerName, allocator: std.mem.Allocator, _: anytype) LayerName {
-        return this.deepClone(allocator);
-    }
-
-    pub fn parse(input: *css.Parser) css.Result(LayerName) {
+    pub fn parse(input: *css.Parser) Result(LayerName) {
         var parts: css.SmallList([]const u8, 1) = .{};
         const ident = switch (input.expectIdent()) {
             .result => |v| v,
             .err => |e| return .{ .err = e },
         };
-        parts.append(input.allocator(), ident);
-
-        const Fn = struct {
-            pub fn tryParseFn(i: *css.Parser) css.Result([]const u8) {
-                {
-                    const start_location = i.currentSourceLocation();
-                    const tok = switch (i.nextIncludingWhitespace()) {
-                        .err => |e| return .{ .err = e },
-                        .result => |vvv| vvv,
-                    };
-                    if (!(tok.* == .delim and tok.delim == '.')) {
-                        return .{ .err = start_location.newBasicUnexpectedTokenError(tok.*) };
-                    }
-                }
-                const start_location = i.currentSourceLocation();
-                const tok = switch (i.nextIncludingWhitespace()) {
-                    .err => |e| return .{ .err = e },
-                    .result => |vvv| vvv,
-                };
-                if (tok.* == .ident) {
-                    return .{ .result = tok.ident };
-                }
-                return .{ .err = start_location.newBasicUnexpectedTokenError(tok.*) };
-            }
-        };
+        parts.append(
+            input.allocator(),
+            ident,
+        );
 
         while (true) {
-            const name = switch (input.tryParse(Fn.tryParseFn, .{})) {
-                .err => break,
-                .result => |vvv| vvv,
-            };
-            parts.append(input.allocator(), name);
-        }
+            const Fn = struct {
+                pub fn tryParseFn(
+                    i: *css.Parser,
+                ) Result([]const u8) {
+                    const name = name: {
+                        out: {
+                            const start_location = i.currentSourceLocation();
+                            const tok = switch (i.nextIncludingWhitespace()) {
+                                .err => |e| return .{ .err = e },
+                                .result => |vvv| vvv,
+                            };
+                            if (tok.* == .delim and tok.delim == '.') {
+                                break :out;
+                            }
+                            return .{ .err = start_location.newBasicUnexpectedTokenError(tok.*) };
+                        }
 
-        return .{ .result = LayerName{ .v = parts } };
+                        const start_location = i.currentSourceLocation();
+                        const tok = switch (i.nextIncludingWhitespace()) {
+                            .err => |e| return .{ .err = e },
+                            .result => |vvv| vvv,
+                        };
+                        if (tok.* == .ident) {
+                            break :name tok.ident;
+                        }
+                        return .{ .err = start_location.newBasicUnexpectedTokenError(tok.*) };
+                    };
+                    return .{ .result = name };
+                }
+            };
+
+            while (true) {
+                const name = switch (input.tryParse(Fn.tryParseFn, .{})) {
+                    .err => break,
+                    .result => |vvv| vvv,
+                };
+                parts.append(
+                    input.allocator(),
+                    name,
+                );
+            }
+
+            return .{ .result = LayerName{ .v = parts } };
+        }
+    }
+
+    pub fn toCss(this: *const LayerName, dest: *css.Printer) css.PrintErr!void {
+        var first = true;
+        for (this.v.slice()) |name| {
+            if (first) {
+                first = false;
+            } else {
+                try dest.writeChar('.');
+            }
+
+            css.serializer.serializeIdentifier(name, dest) catch return dest.addFmtError();
+        }
+    }
+
+    pub fn format(this: *const LayerName, writer: *std.Io.Writer) !void {
+        var first = true;
+        for (this.v.slice()) |name| {
+            if (first) {
+                first = false;
+            } else {
+                try writer.writeAll(".");
+            }
+            try writer.writeAll(name);
+        }
     }
 };
 
 /// A [@layer block](https://drafts.csswg.org/css-cascade-5/#layer-block) rule.
 pub fn LayerBlockRule(comptime R: type) type {
     return struct {
-        /// The name of the layer to declare, or null to declare an anonymous layer.
+        /// PERF: null pointer optimizaiton, nullable
+        /// The name of the layer to declare, or `None` to declare an anonymous layer.
         name: ?LayerName,
         /// The rules within the `@layer` rule.
-        rules: CssRuleList(R),
+        rules: css.CssRuleList(R),
         /// The location of the rule in the source file.
         loc: Location,
 
-        pub fn toCss(this: *const @This(), dest: anytype) !void {
+        const This = @This();
+
+        pub fn toCss(this: *const This, dest: *Printer) PrintErr!void {
+            // #[cfg(feature = "sourcemap")]
+            // dest.add_mapping(self.loc);
+
             try dest.writeStr("@layer");
             if (this.name) |*name| {
                 try dest.writeChar(' ');
                 try name.toCss(dest);
             }
+
             try dest.whitespace();
             try dest.writeChar('{');
             dest.indent();
@@ -127,7 +172,7 @@ pub fn LayerBlockRule(comptime R: type) type {
             try dest.writeChar('}');
         }
 
-        pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) This {
             return css.implementDeepClone(@This(), this, allocator);
         }
     };
@@ -138,30 +183,31 @@ pub fn LayerBlockRule(comptime R: type) type {
 /// See also [LayerBlockRule](LayerBlockRule).
 pub const LayerStatementRule = struct {
     /// The layer names to declare.
-    names: SmallList(LayerName, 1),
+    names: bun.css.SmallList(LayerName, 1),
     /// The location of the rule in the source file.
     loc: Location,
 
-    pub fn toCss(this: *const @This(), dest: anytype) !void {
+    const This = @This();
+
+    pub fn toCss(this: *const This, dest: *Printer) PrintErr!void {
+        // #[cfg(feature = "sourcemap")]
+        // dest.add_mapping(self.loc);
         if (this.names.len() > 0) {
             try dest.writeStr("@layer ");
-            for (this.names.slice(), 0..) |*name, i| {
-                if (i > 0) {
-                    try dest.writeChar(',');
-                    try dest.whitespace();
-                }
-                try name.toCss(dest);
-            }
+            try css.to_css.fromList(LayerName, this.names.slice(), dest);
             try dest.writeChar(';');
         } else {
             try dest.writeStr("@layer;");
         }
     }
 
-    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) This {
         return css.implementDeepClone(@This(), this, allocator);
     }
 };
+
+const bun = @import("bun");
+const std = @import("std");
 
 test "LayerName default has zero parts" {
     const n = LayerName{};
@@ -169,15 +215,15 @@ test "LayerName default has zero parts" {
 }
 
 test "LayerName.eql compares part by part" {
-    const a = LayerName{ .v = SmallList([]const u8, 1).initInlined(&.{"foo"}) };
-    const b = LayerName{ .v = SmallList([]const u8, 1).initInlined(&.{"foo"}) };
-    const c = LayerName{ .v = SmallList([]const u8, 1).initInlined(&.{"bar"}) };
+    const a = LayerName{ .v = css.SmallList([]const u8, 1).initInlined(&.{"foo"}) };
+    const b = LayerName{ .v = css.SmallList([]const u8, 1).initInlined(&.{"foo"}) };
+    const c = LayerName{ .v = css.SmallList([]const u8, 1).initInlined(&.{"bar"}) };
     try std.testing.expect(LayerName.eql(&a, &b));
     try std.testing.expect(!LayerName.eql(&a, &c));
 }
 
 test "LayerName.eql returns false for different lengths" {
-    const a = LayerName{ .v = SmallList([]const u8, 1).initInlined(&.{"x"}) };
+    const a = LayerName{ .v = css.SmallList([]const u8, 1).initInlined(&.{"x"}) };
     var b = LayerName{};
     b.v.append(std.testing.allocator, "x");
     b.v.append(std.testing.allocator, "y");
@@ -214,5 +260,3 @@ test "LayerStatementRule has names + loc" {
     try std.testing.expectEqual(@as(usize, 0), r.names.len());
     try std.testing.expectEqual(@as(u32, 8), r.loc.line);
 }
-
-const std = @import("std");

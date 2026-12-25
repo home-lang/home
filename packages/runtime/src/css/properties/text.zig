@@ -1,36 +1,12 @@
-// Copied from bun/src/css/properties/text.zig at upstream SHA
-// fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-//
-// Strategy: route the `css` import at `css_parser_stub.zig`. The pure-data
-// shapes (`TextTransform`, `TextTransformOther`, `Spacing`, `TextIndent`,
-// `TextDecorationLine`, `TextDecorationThickness`, `TextEmphasisPosition`,
-// `TextShadow` field shape, `TextSizeAdjust`, `Direction`) reference
-// `css_values.length.{LengthValue, LengthPercentage}`, `css_values.color.CssColor`,
-// and `css_values.percentage.Percentage` — all available in the stub.
-//
-// The enum-property aliases (`TextTransformCase`, `WhiteSpace`, `WordBreak`,
-// `LineBreak`, `Hyphens`, `OverflowWrap`, `TextAlign`, `TextAlignLast`,
-// `TextJustify`, `TextDecorationStyle`, `TextDecoration`,
-// `TextDecorationSkipInk`, `TextEmphasisStyle`, `TextEmphasis`,
-// `TextEmphasisPositionVertical`, `TextEmphasisPositionHorizontal`,
-// `UnicodeBidi`, `BoxDecorationBreak`) feed `css.todo_stuff.depth` into the
-// stub's `DefineEnumProperty`, matching upstream's parked-on-syntax shape.
-//
-// The `TextShadow.parse / toCss / isCompatible / eql / deepClone` methods
-// upstream reach for `Length.parse`, `CssColor.parse`, `Length.zero`,
-// `dest.writeChar`, `css.implementEql`, `css.implementDeepClone`,
-// `css.targets.Browsers` — all of which trip `@compileError` under the
-// stub. Per the stub policy (mirrors svg.zig / shape.zig / resolution.zig)
-// the method bodies are dropped so the pure-data shape compiles. JSC
-// bridge omitted — there's no JSC surface in this file upstream.
+pub const css = @import("../css_parser.zig");
 
-pub const css = @import("../css_parser_stub.zig");
-const real_css = @import("../css_parser.zig");
+const Printer = css.Printer;
+const PrintErr = css.PrintErr;
 
-const LengthPercentage = real_css.css_values.length.LengthPercentage;
-const CssColor = real_css.css_values.color.CssColor;
-const Length = real_css.css_values.length.LengthValue;
-const Percentage = real_css.css_values.percentage.Percentage;
+const LengthPercentage = css.css_values.length.LengthPercentage;
+const CssColor = css.css_values.color.CssColor;
+const Length = css.css_values.length.LengthValue;
+const Percentage = css.css_values.percentage.Percentage;
 
 /// A value for the [text-transform](https://www.w3.org/TR/2021/CRD-css-text-3-20210422/#text-transform-property) property.
 pub const TextTransform = struct {
@@ -45,7 +21,7 @@ pub const TextTransformOther = packed struct(u8) {
     full_width: bool = false,
     /// Converts all small Kana characters to the equivalent full-size Kana.
     full_size_kana: bool = false,
-    _padding: u6 = 0,
+    __unused: u6 = 0,
 };
 
 /// Defines how text case should be transformed in the
@@ -111,7 +87,7 @@ pub const TextDecorationLine = packed struct(u8) {
     spelling_error: bool = false,
     /// The text is decorated as a grammar error.
     grammar_error: bool = false,
-    _padding: u2 = 0,
+    __unused: u2 = 0,
 };
 
 /// A value for the [text-decoration-style](https://www.w3.org/TR/2020/WD-css-text-decor-4-20200506/#text-decoration-style-property) property.
@@ -172,18 +148,94 @@ pub const TextShadow = struct {
     /// The spread distance of the text shadow.
     spread: Length, // added in Level 4 spec
 
-    pub fn parse(input: *real_css.Parser) real_css.Result(TextShadow) {
-        return .{ .err = input.newCustomError(real_css.ParserError.invalid_value) };
+    pub fn parse(input: *css.Parser) css.Result(@This()) {
+        var color: ?CssColor = null;
+        const Lengths = struct { Length, Length, Length, Length };
+        var lengths: ?Lengths = null;
+
+        while (true) {
+            if (lengths == null) {
+                const value = input.tryParse(struct {
+                    pub fn parseFn(i: *css.Parser) css.Result(Lengths) {
+                        const horizontal = switch (Length.parse(i)) {
+                            .result => |v| v,
+                            .err => |e| return .{ .err = e },
+                        };
+                        const vertical = switch (Length.parse(i)) {
+                            .result => |v| v,
+                            .err => |e| return .{ .err = e },
+                        };
+                        const blur = i.tryParse(Length.parse, .{}).asValue() orelse Length.zero();
+                        const spread = i.tryParse(Length.parse, .{}).asValue() orelse Length.zero();
+                        return .{ .result = .{ horizontal, vertical, blur, spread } };
+                    }
+                }.parseFn, .{});
+
+                if (value.asValue()) |v| {
+                    lengths = v;
+                    continue;
+                }
+            }
+
+            if (color == null) {
+                if (input.tryParse(CssColor.parse, .{}).asValue()) |value| {
+                    color = value;
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        const l = lengths orelse return .{ .err = input.newError(.qualified_rule_invalid) };
+        return .{
+            .result = .{
+                .color = color orelse CssColor.current_color,
+                .x_offset = l[0],
+                .y_offset = l[1],
+                .blur = l[2],
+                .spread = l[3],
+            },
+        };
     }
 
-    pub fn toCss(_: *const @This(), _: *real_css.Printer) real_css.PrintErr!void {}
+    pub fn toCss(this: *const @This(), dest: *css.Printer) css.PrintErr!void {
+        try this.x_offset.toCss(dest);
+        try dest.writeChar(' ');
+        try this.y_offset.toCss(dest);
 
-    pub fn isCompatible(_: *const @This(), _: real_css.targets.Browsers) bool {
-        return true;
+        if (!this.blur.eql(&Length.zero()) or !this.spread.eql(&Length.zero())) {
+            try dest.writeChar(' ');
+            try this.blur.toCss(dest);
+
+            if (!this.spread.eql(&Length.zero())) {
+                try dest.writeChar(' ');
+                try this.spread.toCss(dest);
+            }
+        }
+
+        if (!this.color.eql(&CssColor{ .current_color = {} })) {
+            try dest.writeChar(' ');
+            try this.color.toCss(dest);
+        }
+
+        return;
     }
 
-    pub fn deepClone(this: *const @This(), _: std.mem.Allocator) @This() {
-        return this.*;
+    pub fn isCompatible(this: *const @This(), browsers: css.targets.Browsers) bool {
+        return this.color.isCompatible(browsers) and
+            this.x_offset.isCompatible(browsers) and
+            this.y_offset.isCompatible(browsers) and
+            this.blur.isCompatible(browsers) and
+            this.spread.isCompatible(browsers);
+    }
+
+    pub fn eql(this: *const @This(), other: *const @This()) bool {
+        return css.implementEql(@This(), this, other);
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
     }
 };
 
@@ -204,8 +256,9 @@ pub const Direction = enum {
     /// This value sets inline base direction (bidi directionality) to line-right-to-line-left.
     rtl,
 
-    const css_impl = real_css.DefineEnumProperty(@This());
+    const css_impl = css.DefineEnumProperty(@This());
     pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
     pub const parse = css_impl.parse;
     pub const toCss = css_impl.toCss;
     pub const deepClone = css_impl.deepClone;
@@ -216,6 +269,9 @@ pub const UnicodeBidi = css.DefineEnumProperty(@compileError(css.todo_stuff.dept
 
 /// A value for the [box-decoration-break](https://www.w3.org/TR/css-break-3/#break-decoration) property.
 pub const BoxDecorationBreak = css.DefineEnumProperty(@compileError(css.todo_stuff.depth));
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 test "TextTransformOther packs into a single byte" {
     const std_local = @import("std");
@@ -250,6 +306,3 @@ test "Spacing tagged union supports normal + length" {
     }
     _ = std_local;
 }
-
-const std = @import("std");
-const Allocator = std.mem.Allocator;

@@ -73,7 +73,7 @@ pub const FontFaceProperty = union(enum) {
             .font_stretch => |value| Helpers.writeProperty(dest, "font-stretch", value, false),
             .unicode_range => |value| Helpers.writeProperty(dest, "unicode-range", value, true),
             .custom => |custom| {
-                try dest.writeStr(this.custom.name.asStr());
+                try this.custom.name.toCss(dest);
                 try dest.delim(':', false);
                 return custom.value.toCss(dest, true);
             },
@@ -407,7 +407,7 @@ pub const FontFormat = union(enum) {
             .embedded_opentype => try dest.writeStr("embedded-opentype"),
             .collection => try dest.writeStr("collection"),
             .svg => try dest.writeStr("svg"),
-            .string => try dest.writeStr(this.string),
+            .string => css.serializer.serializeString(this.string, dest) catch return dest.addFmtError(),
         }
     }
 

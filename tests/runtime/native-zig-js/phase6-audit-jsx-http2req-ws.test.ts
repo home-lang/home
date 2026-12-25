@@ -118,6 +118,8 @@ describe('Phase 6 native zig-js completion: Audit (#720, #721), JSX build pipeli
     try {
       const entry = path.join(dir, 'App.tsx');
       const outFile = path.join(dir, 'dist', 'App.bundle.js');
+      // The app brings its own React.createElement.
+      fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{ "compilerOptions": { "jsx": "react" } }');
       fs.writeFileSync(entry, `
         interface Props { title: string }
         const React = {

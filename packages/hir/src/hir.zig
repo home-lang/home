@@ -693,6 +693,9 @@ pub const ImportPayload = struct {
     /// module specifier instead of rediscovering it from statement text.
     module_specifier_pos: ?u32 = null,
     module_specifier_end: ?u32 = null,
+    /// The `type` import attribute (`with { type: "text" }`), which picks how
+    /// a runtime or bundler loads the target.
+    attribute_type: ?StringId = null,
     /// `none_node_id` if no default-import binding (`import x from "m"`).
     default_binding: NodeId,
     /// `none_node_id` if no namespace import (`import * as ns from "m"`).
@@ -739,6 +742,9 @@ pub const ExportPayload = struct {
     /// Exact module token range, including authored quotes and escapes.
     module_specifier_pos: ?u32 = null,
     module_specifier_end: ?u32 = null,
+    /// The `type` import attribute (`with { type: "text" }`), which picks how
+    /// a runtime or bundler loads the target.
+    attribute_type: ?StringId = null,
     is_type_only: bool,
     is_default: bool,
     /// `export * from "m"` / `export * as ns from "m"`. When set,

@@ -1,13 +1,6 @@
-// Copied from bun/src/css/rules/unknown.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Imports rewritten:
-//   @import("../css_parser.zig")     → @import("../css_parser_stub.zig")
-//   @import("../values/values.zig")  → dropped (re-exports unused inside this leaf)
-// `Error = css.Error` is not referenced inside this leaf; dropping the alias
-// keeps the stub surface minimal. TokenList + Location resolve via the stub;
-// Printer methods trip `@compileError` until css_parser ports.
-
-pub const css = @import("../css_parser_stub.zig");
+pub const css = @import("../css_parser.zig");
+pub const css_values = @import("../values/values.zig");
+pub const Error = css.Error;
 const Printer = css.Printer;
 const PrintErr = css.PrintErr;
 
@@ -29,7 +22,7 @@ pub const UnknownAtRule = struct {
         // dest.add_mapping(self.loc);
 
         try dest.writeChar('@');
-        try dest.writeStr(this.name);
+        css.serializer.serializeIdentifier(this.name, dest) catch return dest.addFmtError();
 
         if (this.prelude.v.items.len > 0) {
             try dest.writeChar(' ');
@@ -54,6 +47,9 @@ pub const UnknownAtRule = struct {
         return css.implementDeepClone(@This(), this, allocator);
     }
 };
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 test "UnknownAtRule holds raw token data" {
     const rule = UnknownAtRule{
@@ -86,6 +82,3 @@ test "UnknownAtRule.deepClone preserves shape" {
     const cloned = rule.deepClone(std.testing.allocator);
     try std.testing.expectEqualStrings(rule.name, cloned.name);
 }
-
-const std = @import("std");
-const Allocator = std.mem.Allocator;

@@ -961,21 +961,6 @@ pub const Translate = union(enum) {
         return;
     }
 
-    pub fn toTransform(this: *const @This(), allocator: std.mem.Allocator) Transform {
-        return switch (this.*) {
-            .none => .{ .translate_3d = .{
-                .x = LengthPercentage.zero(),
-                .y = LengthPercentage.zero(),
-                .z = Length.zero(),
-            } },
-            .xyz => |xyz| .{ .translate_3d = .{
-                .x = xyz.x.deepClone(allocator),
-                .y = xyz.y.deepClone(allocator),
-                .z = xyz.z.deepClone(allocator),
-            } },
-        };
-    }
-
     pub fn eql(this: *const @This(), other: *const @This()) bool {
         return css.implementEql(@This(), this, other);
     }
@@ -1084,16 +1069,6 @@ pub const Rotate = struct {
         try this.angle.toCss(dest);
     }
 
-    /// Converts the rotation to a transform function.
-    pub fn toTransform(this: *const @This(), allocator: std.mem.Allocator) Transform {
-        return .{ .rotate_3d = .{
-            .x = this.x,
-            .y = this.y,
-            .z = this.z,
-            .angle = this.angle.deepClone(allocator),
-        } };
-    }
-
     pub fn eql(this: *const @This(), other: *const @This()) bool {
         return css.implementEql(@This(), this, other);
     }
@@ -1162,21 +1137,6 @@ pub const Scale = union(enum) {
         }
     }
 
-    pub fn toTransform(this: *const @This(), allocator: std.mem.Allocator) Transform {
-        return switch (this.*) {
-            .none => .{ .scale_3d = .{
-                .x = .{ .number = 1.0 },
-                .y = .{ .number = 1.0 },
-                .z = .{ .number = 1.0 },
-            } },
-            .xyz => |xyz| .{ .scale_3d = .{
-                .x = xyz.x.deepClone(allocator),
-                .y = xyz.y.deepClone(allocator),
-                .z = xyz.z.deepClone(allocator),
-            } },
-        };
-    }
-
     pub fn eql(this: *const @This(), other: *const @This()) bool {
         return css.implementEql(@This(), this, other);
     }
@@ -1199,14 +1159,12 @@ pub const TransformHandler = struct {
         dest: *css.DeclarationList,
         context: *css.PropertyHandlerContext,
     ) bool {
+        // `translate`, `rotate` and `scale` cascade independently of `transform`. Keeping them apart
+        // stops declaration order from changing how they compose or reset.
         const individualProperty = struct {
             fn individualProperty(self: *TransformHandler, allocator: std.mem.Allocator, comptime field: []const u8, val: anytype) void {
-                if (self.transform) |*transform| {
-                    bun.handleOom(transform.*[0].v.append(allocator, val.toTransform(allocator)));
-                } else {
-                    @field(self, field) = val.deepClone(allocator);
-                    self.has_any = true;
-                }
+                @field(self, field) = val.deepClone(allocator);
+                self.has_any = true;
             }
         }.individualProperty;
         const allocator = context.allocator;
@@ -1231,10 +1189,6 @@ pub const TransformHandler = struct {
                     this.transform = .{ transform_val.deepClone(allocator), vp };
                     this.has_any = true;
                 }
-
-                this.translate = null;
-                this.rotate = null;
-                this.scale = null;
             },
             .translate => |val| individualProperty(this, allocator, "translate", val),
             .rotate => |val| individualProperty(this, allocator, "rotate", val),

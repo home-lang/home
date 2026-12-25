@@ -78,6 +78,14 @@ const CalcUnit = enum {
     tan,
 
     pub const Map = bun.ComptimeEnumMap(CalcUnit);
+
+    /// Whether the arguments parse the same way whatever type the surrounding `calc()` has.
+    fn argParseIsTypeIndependent(unit: CalcUnit) bool {
+        return switch (unit) {
+            .sin, .cos, .tan, .asin, .acos, .atan, .atan2, .pow, .log, .sqrt, .exp => true,
+            else => false,
+        };
+    }
 };
 
 /// A mathematical expression used within the `calc()` function.
@@ -415,7 +423,7 @@ pub fn Calc(comptime V: type) type {
                     } };
                 },
                 .clamp => {
-                    const ClosureResult = struct { ?This, This, ?This };
+                    const ClosureResult = struct { This, This, This };
                     const Closure = struct {
                         ctx: @TypeOf(ctx),
 
@@ -444,7 +452,7 @@ pub fn Calc(comptime V: type) type {
                     var closure = Closure{
                         .ctx = ctx,
                     };
-                    var min, var center, var max = switch (input.parseNestedBlock(
+                    const min, var center, const max = switch (input.parseNestedBlock(
                         ClosureResult,
                         &closure,
                         Closure.parseNestedBlock,
@@ -453,69 +461,27 @@ pub fn Calc(comptime V: type) type {
                         .err => |e| return .{ .err = e },
                     };
 
-                    // According to the spec, the minimum should "win" over the maximum if they are in the wrong order.
-                    const cmp = if (max != null and max.? == .value and center == .value)
-                        css.generic.partialCmp(V, center.value, max.?.value)
-                    else
-                        null;
-
-                    // If center is known to be greater than the maximum, replace it with maximum and remove the max argument.
-                    // Otherwise, if center is known to be less than the maximum, remove the max argument.
-                    if (cmp) |cmp_val| {
-                        if (cmp_val == std.math.Order.gt) {
-                            const val = max.?;
-                            center = val;
-                            max = null;
-                        } else {
-                            min = null;
-                        }
-                    }
-
-                    const switch_val: u8 = (@as(u8, @intFromBool(min != null)) << 1) | (@as(u8, @intFromBool(min != null)));
-                    // switch (min, max)
-                    return .{ .result = switch (switch_val) {
-                        0b00 => center,
-                        0b10 => This{
+                    // The minimum wins over a smaller maximum, so the maximum is applied first.
+                    const center_vs_max = partialCmpArgs(&center, &max) orelse return .{
+                        .result = This{
                             .function = bun.create(
                                 input.allocator(),
                                 MathFunction(V),
-                                MathFunction(V){
-                                    .max = arr2(
-                                        input.allocator(),
-                                        min.?,
-                                        center,
-                                    ),
-                                },
+                                MathFunction(V){ .clamp = .{ .min = min, .center = center, .max = max } },
                             ),
                         },
-                        0b01 => This{
+                    };
+                    if (center_vs_max == .gt) center = max;
+                    const center_vs_min = partialCmpArgs(&center, &min) orelse return .{
+                        .result = This{
                             .function = bun.create(
                                 input.allocator(),
                                 MathFunction(V),
-                                MathFunction(V){
-                                    .min = arr2(
-                                        input.allocator(),
-                                        max.?,
-                                        center,
-                                    ),
-                                },
+                                MathFunction(V){ .max = arr2(input.allocator(), min, center) },
                             ),
                         },
-                        0b11 => This{
-                            .function = bun.create(
-                                input.allocator(),
-                                MathFunction(V),
-                                MathFunction(V){
-                                    .clamp = .{
-                                        .min = min.?,
-                                        .center = center,
-                                        .max = max.?,
-                                    },
-                                },
-                            ),
-                        },
-                        else => unreachable,
-                    } };
+                    };
+                    return .{ .result = if (center_vs_min == .lt) min else center };
                 },
                 .round => {
                     const Closure = struct {
@@ -869,6 +835,12 @@ pub fn Calc(comptime V: type) type {
             return .{ .result = val };
         }
 
+        /// Orders two values when their units allow it.
+        fn partialCmpArgs(a: *const This, b: *const This) ?std.math.Order {
+            if (a.* != .value or b.* != .value) return null;
+            return css.generic.partialCmp(V, a.value, b.value);
+        }
+
         pub fn parseSum(
             input: *css.Parser,
             ctx: anytype,
@@ -988,15 +960,30 @@ pub fn Calc(comptime V: type) type {
             comptime parse_ident: *const fn (@TypeOf(ctx), []const u8) ?This,
         ) Result(This) {
             // Parse nested calc() and other math functions.
-            if (input.tryParse(This.parse, .{}).asValue()) |_calc| {
-                const calc: This = _calc;
-                switch (calc) {
+            switch (input.tryParse(This.parse, .{})) {
+                .result => |calc| switch (calc) {
                     .function => |f| return switch (f.*) {
                         .calc => |c| .{ .result = c },
                         else => .{ .result = .{ .function = f } },
                     },
                     else => return .{ .result = calc },
-                }
+                },
+                .err => |e| {
+                    // A math function can only be parsed by `This.parse`. If that failed, none of
+                    // the alternatives below can succeed either: the value parser would enter the
+                    // same block again, which makes deeply nested invalid arguments exponentially
+                    // slow to reject.
+                    const start = input.state();
+                    const failed_unit: ?CalcUnit = switch (input.next()) {
+                        .result => |tok| if (tok.* == .function) CalcUnit.Map.getAnyCase(tok.function) else null,
+                        .err => null,
+                    };
+                    input.reset(&start);
+                    if (failed_unit) |unit| {
+                        if (unit.argParseIsTypeIndependent()) input.noteMathFnParseFailure();
+                        return .{ .err = e };
+                    }
+                },
             }
 
             if (input.tryParse(css.Parser.expectParenthesisBlock, .{}).isOk()) {
@@ -1140,16 +1127,34 @@ pub fn Calc(comptime V: type) type {
 
             // atan2 supports arguments of any <number>, <dimension>, or <percentage>, even ones that wouldn't
             // normally be supported by V. The only requirement is that the arguments be of the same type.
-            // Try parsing with each type, and return the first one that parses successfully.
+            // Angles and numbers share a first attempt; when that fails inside a nested math function which
+            // fails for every type, trying the other types would be exponential in the nesting depth.
+            const angle_ident = struct {
+                fn parse(c: Ctx, name: []const u8) ?Calc(Angle) {
+                    const v = parse_ident(c, name) orelse return null;
+                    return if (v == .number) .{ .number = v.number } else null;
+                }
+            }.parse;
+            const before_args = input.state();
+            const failures_before = input.mathFnParseFailures();
+            const failed = switch (Calc(Angle).parseSum(input, ctx, angle_ident)) {
+                .result => |a| second: {
+                    if (input.expectComma().asErr()) |e| return .{ .err = e };
+                    switch (Calc(Angle).parseSum(input, ctx, angle_ident)) {
+                        .result => |b| return Calc(Angle).atan2Of(input, a, b),
+                        .err => |e| break :second e,
+                    }
+                },
+                .err => |e| e,
+            };
+            if (input.mathFnParseFailures() != failures_before) return .{ .err = failed };
+            input.reset(&before_args);
+
             if (tryParseAtan2Args(Ctx, Length, input, ctx).asValue()) |v| {
                 return .{ .result = v };
             }
 
             if (tryParseAtan2Args(Ctx, Percentage, input, ctx).asValue()) |v| {
-                return .{ .result = v };
-            }
-
-            if (tryParseAtan2Args(Ctx, Angle, input, ctx).asValue()) |v| {
                 return .{ .result = v };
             }
 
@@ -1197,6 +1202,10 @@ pub fn Calc(comptime V: type) type {
                 .err => |e| return .{ .err = e },
             };
 
+            return This.atan2Of(input, a, b);
+        }
+
+        fn atan2Of(input: *css.Parser, a: This, b: This) Result(Angle) {
             if (a == .value and b == .value) {
                 const Fn = struct {
                     pub fn opToFn(_: void, x: f32, y: f32) Angle {

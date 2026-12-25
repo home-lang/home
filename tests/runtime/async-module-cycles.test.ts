@@ -40,6 +40,39 @@ describe('ECMA-262 async module cycle evaluation', () => {
     }
   })
 
+  test('links a dynamic import to the suspended modules that wait for it', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'home-async-cycle-causal-'))
+    try {
+      const write = (name: string, lines: string[]) => fs.writeFileSync(path.join(dir, name), lines.join('\n'))
+      write('order.ts', ['export const events: string[] = []'])
+      // `user` depends on `base` directly and through `wrapper`, which waits for
+      // `base` too, while the body of `base` waits for `user`.
+      write('base.ts', [
+        'import { events } from "./order"',
+        'import { load } from "./load"',
+        'export const early = 1',
+        'export const loaded = await load("./user")',
+        'events.push("base")',
+      ])
+      write('load.ts', [
+        'export async function load(name: string) {',
+        '  await new Promise(resolve => setTimeout(resolve, 2))',
+        '  return (await import(name)).default',
+        '}',
+      ])
+      write('wrapper.ts', ['import { events } from "./order"', 'import { early } from "./base"', 'export const wrapped = () => early', 'events.push("wrapper")'])
+      write('user.ts', ['import { events } from "./order"', 'import { early } from "./base"', 'import "./wrapper"', 'events.push("user")', 'export default early + 1'])
+      write('main.ts', ['import { loaded } from "./base"', 'import { wrapped } from "./wrapper"', 'export { events } from "./order"', 'export const result = [loaded, wrapped()]'])
+
+      const main = await import(pathToFileURL(path.join(dir, 'main.ts')).href)
+      expect(main.result).toEqual([2, 1])
+      expect(main.events).toEqual(['user', 'base', 'wrapper'])
+    }
+    finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test('evaluates mutual top-level await cycle in ECMA-262 post-order without deadlock', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'home-async-cycle-mutual-'))
     try {

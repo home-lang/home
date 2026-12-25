@@ -286,8 +286,8 @@ pub fn load(allocator: std.mem.Allocator, options: Options) !void {
     }
 
     for (map.entries.items[inherited..]) |entry| {
-        const key = try map.arena.dupeZ(u8, entry.key);
-        const value = try map.arena.dupeZ(u8, entry.value);
+        const key = try map.arena.dupeSentinel(u8, entry.key, 0);
+        const value = try map.arena.dupeSentinel(u8, entry.value, 0);
         if (setenv(key, value, 0) != 0) return error.OutOfMemory;
     }
 }

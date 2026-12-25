@@ -16,6 +16,8 @@
     return Boolean(builtins && Object.prototype.hasOwnProperty.call(builtins, 'node:http'));
   }
   function resolveNative(specifier, parent, lookupOnly, importMode) {
+    // What a plugin module imports resolves from the working directory.
+    if (parent && pluginModules.has(parent)) parent = pathApi.join(process.cwd(), '[plugin].ts');
     const result = rawResolve(specifier, parent, lookupOnly, !!importMode, conditions, isCompatMode(), tsconfigOverride);
     if (result && result.error) throw moduleError(result.code, `Cannot resolve ${specifier} from ${parent}: ${result.error}`);
     return result;
@@ -139,16 +141,24 @@
       throw moduleError('ERR_HOME_UNSUPPORTED', 'Custom CommonJS resolution options are not implemented');
     }
     if (isBuiltin(request)) return request;
+    const plugged = resolveWithPlugins(request, parentPath(parent));
+    if (plugged !== undefined) return plugged;
     const resolved = resolveNative(request, parentPath(parent), true);
-    if (resolved === null) throw moduleError('MODULE_NOT_FOUND', `cannot resolve module ${request} from ${parentPath(parent)}`);
+    if (resolved === null) throw notFound(request, parentPath(parent), 'require');
     return resolved.path;
   };
   builtins.module = builtins['node:module'] = Module;
   let mainModule = null;
   const records = Object.create(null);
   const builtinRecords = Object.create(null);
+  // Builtin bindings back to the exports object they were taken from.
+  const bindingSources = new WeakMap();
+  function sourceOf(value) {
+    return value !== null && typeof value === 'object' && bindingSources.get(value) || value;
+  }
   // Preserve emitted ESM identity while adapting genuine CommonJS values.
   const importDefault = globalThis.__importDefault = function(value) {
+    value = sourceOf(value);
     return value && value.__esModule ? value : { default: value };
   };
   const processEventMethods = new Set([
@@ -169,7 +179,7 @@
     return member;
   }
   const importStar = globalThis.__importStar = function(value) {
-    if (value && value.__esModule) return value;
+    if (value && value.__esModule && !bindingSources.has(value)) return value;
     const namespace = {};
     if (value !== null && value !== undefined) Object.keys(Object(value)).forEach(function(key) {
       if (key === 'default') return;
@@ -181,8 +191,59 @@
       }
       Object.defineProperty(namespace, key, descriptor);
     });
-    Object.defineProperty(namespace, 'default', { enumerable: true, value: value });
+    Object.defineProperty(namespace, 'default', { enumerable: true, value: sourceOf(value) });
     return namespace;
+  };
+  // ES modules see a builtin's exports as they were when it was first imported,
+  // until module.syncBuiltinESMExports() refreshes them: assigning to a property
+  // of the CommonJS object does not rebind an import. Accessors are read once,
+  // on first use, so importing a module does not initialize what goes unused.
+  const builtinBindings = new Map();
+  function syncBindings(bindings, exports) {
+    for (const key of Reflect.ownKeys(bindings)) {
+      if (!Object.prototype.hasOwnProperty.call(exports, key)) delete bindings[key];
+    }
+    for (const key of Reflect.ownKeys(exports)) {
+      const descriptor = Object.getOwnPropertyDescriptor(exports, key);
+      if (!descriptor) continue;
+      if (!descriptor.get) {
+        Object.defineProperty(bindings, key, { value: descriptor.value, enumerable: descriptor.enumerable, configurable: true });
+        continue;
+      }
+      Object.defineProperty(bindings, key, {
+        enumerable: descriptor.enumerable,
+        configurable: true,
+        get: function() {
+          const value = exports[key];
+          Object.defineProperty(bindings, key, { value, enumerable: descriptor.enumerable, configurable: true });
+          return value;
+        },
+      });
+    }
+    // Emitted code tests `__esModule` to find the default export, which for a
+    // builtin is the exports object itself.
+    Object.defineProperty(bindings, '__esModule', { value: true, configurable: true });
+    Object.defineProperty(bindings, 'default', { value: exports, configurable: true });
+  }
+  function bindingsFor(exports) {
+    if (exports === null || (typeof exports !== 'object' && typeof exports !== 'function')) return exports;
+    // process methods are bound per read and its state is live by design.
+    if (exports.__esModule || exports === globalThis.process) return exports;
+    let bindings = builtinBindings.get(exports);
+    if (!bindings) {
+      bindings = Object.create(exports);
+      builtinBindings.set(exports, bindings);
+      bindingSources.set(bindings, exports);
+      syncBindings(bindings, exports);
+    }
+    return bindings;
+  }
+  function refreshBindings(exports) {
+    const bindings = builtinBindings.get(exports);
+    if (bindings) syncBindings(bindings, exports);
+  }
+  Module.syncBuiltinESMExports = function syncBuiltinESMExports() {
+    builtinBindings.forEach(function(bindings, exports) { syncBindings(bindings, exports); });
   };
   function fileURL(path) {
     return `file://${path.split('/').map(encodeURIComponent).join('/')}`;
@@ -205,11 +266,343 @@
   }
   function moduleError(code, message) {
     const error = new Error(message);
-    error.code = code;
+    Object.defineProperty(error, 'code', { value: code, writable: true, configurable: true });
     return error;
   }
+  /** The error for a module that is not there, in the words of whoever asked for it. */
+  function notFound(specifier, from, asked) {
+    if (asked === 'require') return moduleError('MODULE_NOT_FOUND', `Cannot find module '${specifier}'${from ? `\nRequire stack:\n- ${from}` : ''}`);
+    const name = /^(?:@[^/]+\/)?[^/]+/.exec(specifier);
+    const what = /^\.{0,2}(?:\/|$)/.test(specifier) || name === null ? `module '${specifier}'` : `package '${name[0]}'`;
+    return moduleError('ERR_MODULE_NOT_FOUND', `Cannot find ${what}${!from ? '' : asked === 'static' ? ` from '${from}'` : ` imported from ${from}`}`);
+  }
+  /** What a file that does not parse throws. It names the place, as a frame would. */
+  function syntaxError(payload) {
+    const { message, line, column } = JSON.parse(payload.syntaxError);
+    const error = new SyntaxError(message);
+    Object.defineProperty(error, 'stack', { value: `SyntaxError: ${message}\n    at ${payload.path}:${line}:${column}`, writable: true, configurable: true });
+    return error;
+  }
+  function isDataURL(specifier) {
+    return typeof specifier === 'string' && specifier.slice(0, 5).toLowerCase() === 'data:';
+  }
+  // https://fetch.spec.whatwg.org/#data-url-processor
+  function dataURLText(url) {
+    const comma = url.indexOf(',');
+    if (comma === -1) throw moduleError('ERR_INVALID_URL', `Invalid data: URL: ${url.slice(0, 80)}`);
+    const parameters = url.slice(5, comma).split(';').map(function(part) { return part.trim().toLowerCase(); });
+    const encoded = Buffer.from(url.slice(comma + 1));
+    const bytes = Buffer.alloc(encoded.length);
+    let length = 0;
+    for (let i = 0; i < encoded.length; i++) {
+      const digits = encoded[i] === 0x25 ? encoded.toString('latin1', i + 1, i + 3) : '';
+      if (/^[0-9a-f]{2}$/i.test(digits)) {
+        bytes[length++] = parseInt(digits, 16);
+        i += 2;
+      } else bytes[length++] = encoded[i];
+    }
+    const body = bytes.subarray(0, length);
+    const base64 = parameters.length > 1 && parameters[parameters.length - 1] === 'base64';
+    return { type: parameters[0], text: base64 ? Buffer.from(body.toString('latin1'), 'base64').toString() : body.toString() };
+  }
+  function dataModule(url) {
+    const { type, text } = dataURLText(url);
+    if (type === 'application/json') return { path: url, format: 'json', source: text, esModule: false };
+    const payload = rawTranspileVirtual(text, pathApi.join(process.cwd(), '[data].ts'));
+    if (payload === null) throw new SyntaxError(`Cannot parse the module ${url.slice(0, 80)}`);
+    if (payload.syntaxError) throw syntaxError({ syntaxError: payload.syntaxError, path: url.slice(0, 80) });
+    payload.path = url;
+    return payload;
+  }
+  // ---- Files that are not JavaScript ----
+  // `with { type }` reaches the loader joined to the specifier, because one
+  // file may import the same path both as text and as a module.
+  const TYPE_MARKER = '#home:type=';
+  const SCRIPT_EXTENSIONS = new Set(['', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts']);
+  const DATA_LOADERS = {
+    '.json': 'json', '.jsonc': 'jsonc', '.json5': 'json5', '.toml': 'toml', '.yaml': 'yaml', '.yml': 'yaml',
+    '.txt': 'text', '.md': 'md', '.css': 'css', '.html': 'html', '.node': 'napi',
+  };
+  const DATA_PARSERS = {
+    jsonc: function(text) { return globalThis.Bun.JSONC.parse(text); },
+    json5: function(text) { return globalThis.Bun.JSON5.parse(text); },
+    toml: function(text) { return globalThis.Bun.TOML.parse(text); },
+    yaml: function(text) { return globalThis.Bun.YAML.parse(text); },
+  };
+  function inferLoader(path) {
+    const extension = pathApi.extname(path).toLowerCase();
+    if (SCRIPT_EXTENSIONS.has(extension)) return 'script';
+    if (extension === '.json' && /^(?:tsconfig|jsconfig)(?:\..*)?\.json$/.test(pathApi.basename(path))) return 'jsonc';
+    return DATA_LOADERS[extension] || 'file';
+  }
+  /** The loader a `type` attribute asks for, or undefined for the usual one. */
+  function requestedLoader(path, type) {
+    if (type === undefined) return undefined;
+    const loader = type === 'js' || type === 'jsx' || type === 'ts' || type === 'tsx' ? 'script' : type;
+    const known = loader === 'script' || loader === 'text' || loader === 'file' || Object.values(DATA_LOADERS).includes(loader);
+    return known && loader !== inferLoader(path) ? loader : undefined;
+  }
+  class HTMLBundle {
+    #index;
+    constructor(index) { this.#index = index; }
+    get index() { return this.#index; }
+  }
+  Object.defineProperty(HTMLBundle.prototype, Symbol.toStringTag, { value: 'HTMLBundle', configurable: true });
+  Object.defineProperty(HTMLBundle.prototype, Symbol.for('nodejs.util.inspect.custom'), {
+    // eslint-disable-next-line pickier/no-unused-vars
+    value(depth, options, inspect) { return `HTMLBundle ${inspect({ index: this.index }, options)}`; },
+    configurable: true,
+  });
+  function exportsPayload(path, exports) {
+    return { path: path, format: 'object', exports: exports, esModule: true, source: '', staticImports: '[]' };
+  }
+  function dataPayload(path, loader, text) {
+    if (loader === 'text') return exportsPayload(path, { default: text });
+    if (loader === 'md') return exportsPayload(path, { default: globalThis.Bun.markdown.html(text) });
+    if (loader === 'json') return { path: path, format: 'json', source: text, esModule: false };
+    return { path: path, format: 'value', value: DATA_PARSERS[loader](text.replace(/^\uFEFF/, '')), esModule: false };
+  }
+  function filePayload(path, loader, importMode) {
+    // An unknown extension is an asset to import, and a script to require().
+    if (loader === 'json' && pathApi.extname(path).toLowerCase() !== '.json') return dataPayload(path, loader, builtins['node:fs'].readFileSync(path, 'utf8'));
+    if (loader === 'script' || loader === 'json' || loader === 'napi' || (loader === 'file' && !importMode)) return resolveNative(path, '');
+    if (loader === 'file') return exportsPayload(path, { default: path });
+    if (loader === 'css') return { path: path, format: 'value', value: {}, esModule: false };
+    if (loader === 'html') return { path: path, format: 'value', value: new HTMLBundle(path), esModule: false };
+    return dataPayload(path, loader, builtins['node:fs'].readFileSync(path, 'utf8'));
+  }
+
+  // ---- Bun.plugin ----
+  // After Bun's src/jsc/bindings/BunPlugin.cpp and bundler_jsc/PluginRunner.zig.
+  const PLUGIN_LOADERS = new Set(['js', 'jsx', 'object', 'ts', 'tsx', 'toml', 'yaml', 'json', 'md']);
+  const resolvers = new Map();
+  const loaders = new Map();
+  const virtualModules = new Map();
+  const pluginModules = new Set();
+  // Loads whose plugin has not answered yet, or answered after its importer gave up waiting.
+  const pendingLoads = new Map();
+  class PendingLoad extends Error {
+    constructor(path, settled) {
+      super(`Module is still loading: ${path}`);
+      this.path = path;
+      this.settled = settled;
+    }
+  }
+  function splitNamespace(specifier) {
+    const colon = specifier.indexOf(':');
+    if (colon === -1 || (colon === 1 && process.platform === 'win32' && /^[a-z]:[\\/]/i.test(specifier))) return ['', specifier];
+    const namespace = specifier.slice(0, colon);
+    return [namespace === 'file' ? '' : namespace, specifier.slice(colon + 1)];
+  }
+  function couldBePlugin(specifier) {
+    const extension = specifier.slice(specifier.lastIndexOf('.') + 1);
+    if (extension.length < specifier.length && /^[a-z\u0080-\uffff]/i.test(extension)) return true;
+    return !pathApi.isAbsolute(specifier) && specifier.includes(':');
+  }
+  function matching(registry, namespace, path) {
+    return (registry.get(namespace) || []).filter(function(entry) {
+      entry.filter.lastIndex = 0;
+      return entry.filter.test(path);
+    });
+  }
+  /** A path or `namespace:path` chosen by a plugin, or undefined to resolve as usual. */
+  function resolveWithPlugins(specifier, importer) {
+    if (virtualModules.has(specifier)) return specifier;
+    if ((resolvers.size === 0 && loaders.size === 0) || !couldBePlugin(specifier)) return undefined;
+    const [namespace, path] = splitNamespace(specifier);
+    for (const entry of matching(resolvers, namespace, path)) {
+      let result = entry.callback({ path: path, importer: importer || '' });
+      if (result instanceof Promise) {
+        const status = globalThis.Bun.peek.status(result);
+        if (status === 'pending') throw new TypeError("onResolve() doesn't support pending promises yet");
+        result = globalThis.Bun.peek(result);
+        if (status === 'rejected') throw result;
+      }
+      if (result === undefined || result === null) continue;
+      if (typeof result !== 'object' && typeof result !== 'function') throw new TypeError('onResolve() expects an object returned');
+      const target = result.path;
+      if (target === undefined || target === null) break;
+      if (typeof target !== 'string') throw new Error('Expected "path" to be a string in onResolve plugin');
+      if (target === '') throw new Error('Expected "path" to be a non-empty string in onResolve plugin');
+      if (target === '.' || target === '..' || target === '...' || target === ' ') throw new Error('"path" is invalid in onResolve plugin');
+      const into = result.namespace;
+      if (into !== undefined && typeof into !== 'string') throw new Error('Expected "namespace" to be a string');
+      return into === undefined || into === '' || into === 'file' ? target : `${into}:${target}`;
+    }
+    return namespace !== '' && loaders.has(namespace) ? specifier : undefined;
+  }
+  function pluginPayload(path, result) {
+    let loader = result.loader;
+    if (loader === undefined || loader === null) loader = inferLoader(path) === 'script' ? (/\.tsx?$|\.[mc]ts$/.exec(path) || ['.js'])[0].replace(/^\.[mc]?/, '') : inferLoader(path);
+    loader = `${loader}`;
+    if (loader === 'object') {
+      const exports = result.exports;
+      if (exports === null || (typeof exports !== 'object' && typeof exports !== 'function')) throw new TypeError('"object" loader must return an "exports" object');
+      return exportsPayload(path, exports);
+    }
+    if (loader === 'file' || (result.loader === undefined && !PLUGIN_LOADERS.has(loader))) loader = 'js';
+    if (!PLUGIN_LOADERS.has(loader)) throw new Error('Expected loader to be one of "js", "jsx", "object", "ts", "tsx", "toml", "yaml", "json", or "md"');
+    const contents = result.contents;
+    if (typeof contents !== 'string' && !ArrayBuffer.isView(contents)) throw new Error('Expected "contents" to be a string or an ArrayBufferView');
+    const text = typeof contents === 'string' ? contents : Buffer.from(contents.buffer, contents.byteOffset, contents.byteLength).toString();
+    if (loader === 'json' || loader === 'toml' || loader === 'yaml' || loader === 'md') return dataPayload(path, loader, text);
+    const payload = rawTranspileVirtual(text, pathApi.isAbsolute(path) ? `${path}.${loader}` : pathApi.join(process.cwd(), `[plugin].${loader}`));
+    if (payload === null) throw new SyntaxError(`Cannot parse the module ${path}`);
+    if (payload.syntaxError) throw syntaxError({ syntaxError: payload.syntaxError, path: path });
+    payload.path = path;
+    return payload;
+  }
+  /** What a plugin loads for this path, or undefined when none claims it. */
+  function loadWithPlugins(path) {
+    const pending = pendingLoads.get(path);
+    if (pending) {
+      if (!pending.done) throw new PendingLoad(path, pending.settled);
+      pendingLoads.delete(path);
+      if (pending.failed) throw pending.error;
+      return pending.payload;
+    }
+    let result;
+    let complaint = 'onLoad() expects an object returned';
+    if (virtualModules.has(path)) {
+      complaint = 'virtual module expects an object returned';
+      result = virtualModules.get(path)();
+    }
+    else {
+      if (loaders.size === 0 || !couldBePlugin(path)) return undefined;
+      const [namespace, name] = splitNamespace(path);
+      const entry = matching(loaders, namespace, name)[0];
+      if (!entry) return undefined;
+      result = entry.callback({ path: name });
+    }
+    const accept = function(value) {
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) throw new TypeError(complaint);
+      return pluginPayload(path, value);
+    };
+    if (result instanceof Promise) {
+      const status = globalThis.Bun.peek.status(result);
+      if (status !== 'fulfilled') {
+        const load = { done: false, failed: false };
+        load.settled = result.then(accept).then(function(payload) {
+          load.done = true;
+          load.payload = payload;
+        }, function(error) {
+          load.done = load.failed = true;
+          load.error = error;
+        });
+        pendingLoads.set(path, load);
+        throw new PendingLoad(path, load.settled);
+      }
+      result = globalThis.Bun.peek(result);
+    }
+    return accept(result);
+  }
+  function plugin(definition) {
+    if (arguments.length < 1) throw new TypeError('plugin needs at least one argument (an object)');
+    if (definition === null || (typeof definition !== 'object' && typeof definition !== 'function')) throw new TypeError('plugin needs an object as first argument');
+    const setup = definition.setup;
+    if (typeof setup !== 'function') throw new TypeError('plugin needs a setup() function');
+    if (definition.target) {
+      const target = `${definition.target}`;
+      if (target !== 'node' && target !== 'bun' && target !== 'browser') throw new TypeError("plugin target must be one of 'node', 'bun' or 'browser'");
+    }
+    const append = function(registry, method, options, callback, count) {
+      if (count < 2) throw new Error(`${method}() requires at least 2 arguments`);
+      const filter = options !== null && typeof options === 'object' ? options.filter : undefined;
+      if (!(filter instanceof RegExp)) throw new Error(`${method}() expects first argument to be an object with a filter RegExp`);
+      const namespace = typeof options.namespace === 'string' ? options.namespace : '';
+      if (namespace !== '' && !/^[/@a-zA-Z0-9_-]+$/.test(namespace)) throw new Error('namespace can only contain letters, numbers, dashes, or underscores');
+      if (typeof callback !== 'function') throw new Error(`${method}() expects second argument to be a function`);
+      const key = namespace === 'file' ? '' : namespace;
+      if (!registry.has(key)) registry.set(key, []);
+      registry.get(key).push({ filter: new RegExp(filter.source, filter.flags), callback: callback });
+    };
+    const builder = {
+      target: 'bun',
+      onLoad: function onLoad(options) {
+        append(loaders, 'onLoad', options, arguments[1], arguments.length);
+        return this;
+      },
+      onResolve: function onResolve(options) {
+        append(resolvers, 'onResolve', options, arguments[1], arguments.length);
+        return this;
+      },
+      module: function module(id) {
+        const callback = arguments[1];
+        if (arguments.length < 2) throw new Error('module() needs 2 arguments: a module ID and a function to call');
+        if (typeof id !== 'string') throw new Error('module() expects first argument to be a string for the module ID');
+        if (typeof callback !== 'function') throw new Error('module() expects second argument to be a function');
+        if (id === '') throw new Error('virtual module cannot be blank');
+        if (isBuiltin(id)) throw new Error(`module() cannot be used to override builtin module "${id}"`);
+        if (id.startsWith('.')) throw new Error('virtual module cannot start with "."');
+        virtualModules.set(id, callback);
+        // A replaced module is loaded again by its next importer.
+        delete records[id];
+        delete Module._cache[id];
+        return this;
+      },
+    };
+    const result = setup.call(undefined, builder);
+    return result instanceof Promise ? result : undefined;
+  }
+  plugin.clearAll = function clearAll() {
+    resolvers.clear();
+    loaders.clear();
+    virtualModules.clear();
+  };
+  if (isCompatMode() && globalThis.Bun) globalThis.Bun.plugin = plugin;
+
   const mockedRecords = Object.create(null);
-  function link(specifier, parentPath, importMode, urlSuffix) {
+  let suspendedRecords = 0;
+  /** Links what is left of a record's static imports. A plugin that has not answered suspends it. */
+  function linkDependencies(record) {
+    if (record.linking) return;
+    record.linking = true;
+    if (record.suspended) {
+      record.suspended = false;
+      suspendedRecords--;
+    }
+    try {
+      const requests = JSON.parse(record.payload.staticImports || '[]');
+      while (record.dependencies.length < requests.length) {
+        const request = requests[record.dependencies.length];
+        const dependency = link(request, record.payload.path, true);
+        record.dependencies.push({ request: request, record: dependency });
+      }
+    }
+    catch (error) {
+      if (error instanceof PendingLoad) {
+        record.suspended = true;
+        suspendedRecords++;
+      }
+      else {
+        // Failed linkage must stay failed; a later import cannot evaluate an
+        // incomplete graph and accidentally report success.
+        record.state = 'failed';
+        record.error = error;
+      }
+      throw error;
+    }
+    finally {
+      record.linking = false;
+    }
+  }
+  /** Completes suspended records anywhere below the root, which cycles can hide from link(). */
+  function completeLinks(root) {
+    if (suspendedRecords === 0) return;
+    const reachable = new Set([root]);
+    for (const record of reachable) {
+      if (record.builtin || !record.dependencies) continue;
+      if (record.suspended) linkDependencies(record);
+      record.dependencies.forEach(function(edge) { reachable.add(edge.record); });
+    }
+  }
+  function link(specifier, parentPath, importMode, urlSuffix, resolvedAlready, asked) {
+    let type;
+    const marker = typeof specifier === 'string' ? specifier.lastIndexOf(TYPE_MARKER) : -1;
+    if (marker !== -1) {
+      type = specifier.slice(marker + TYPE_MARKER.length);
+      specifier = specifier.slice(0, marker);
+    }
     if (Object.prototype.hasOwnProperty.call(mockedRecords, specifier)) {
       return mockedRecords[specifier];
     }
@@ -228,10 +621,14 @@
       if (!builtinRecords[key]) builtinRecords[key] = { builtin: true, exports: builtins[specifier] };
       return builtinRecords[key];
     }
-    const resolved = resolveNative(specifier, parentPath || '', true, importMode);
-    if (resolved === null) throw moduleError(importMode ? 'ERR_MODULE_NOT_FOUND' : 'MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${parentPath}`);
+    const inline = isDataURL(specifier);
+    const plugged = inline ? undefined : resolvedAlready ? specifier : resolveWithPlugins(specifier, parentPath);
+    const resolved = inline ? { path: specifier } : plugged !== undefined ? { path: plugged } : resolveNative(specifier, parentPath || '', true, importMode);
+    if (resolved === null) throw notFound(specifier, parentPath, asked || (importMode ? 'static' : 'require'));
+    if (plugged !== undefined && isBuiltin(plugged)) return link(plugged, parentPath, importMode, undefined, undefined, asked);
     const suffix = urlSuffix || '';
-    const cacheKey = suffix ? `${resolved.path}${suffix}` : resolved.path;
+    const loader = inline ? undefined : requestedLoader(resolved.path, type);
+    const cacheKey = `${resolved.path}${suffix}${loader === undefined ? '' : `\0${loader}`}`;
     if (Object.prototype.hasOwnProperty.call(records, cacheKey)) {
       if (isCompatMode()) {
         const existing = records[cacheKey];
@@ -239,28 +636,25 @@
           delete records[cacheKey];
         }
       }
-      if (Object.prototype.hasOwnProperty.call(records, cacheKey)) return records[cacheKey];
+      if (Object.prototype.hasOwnProperty.call(records, cacheKey)) {
+        if (records[cacheKey].suspended) linkDependencies(records[cacheKey]);
+        return records[cacheKey];
+      }
     }
-    const payload = resolveNative(resolved.path, '');
-    if (payload === null) throw new Error(`cannot emit module ${resolved.path}`);
+    let payload = inline ? dataModule(specifier) : loadWithPlugins(resolved.path);
+    if (payload === undefined && !pathApi.isAbsolute(resolved.path)) throw notFound(specifier, parentPath, asked || (importMode ? 'static' : 'require'));
+    if (payload !== undefined && !pathApi.isAbsolute(resolved.path)) pluginModules.add(resolved.path);
+    if (payload === undefined) payload = filePayload(resolved.path, loader || (entryPath === resolved.path ? 'script' : inferLoader(resolved.path)), importMode);
+    if (payload === null) throw new Error(`Cannot load ${resolved.path}`);
+    if (payload.syntaxError) throw syntaxError(payload);
     const record = { payload: payload, cacheKey: cacheKey, urlSuffix: suffix, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
     records[cacheKey] = record;
-    try {
-      JSON.parse(payload.staticImports || '[]').forEach(function(request) {
-        record.dependencies.push({ request: request, record: link(request, payload.path, true) });
-      });
-    }
-    catch (error) {
-      // Failed linkage must stay failed; a later import cannot evaluate an
-      // incomplete graph and accidentally report success.
-      record.state = 'failed';
-      record.error = error;
-      throw error;
-    }
+    linkDependencies(record);
     return record;
   }
-  function graph(specifier, parentPath, importMode, urlSuffix) {
-    const root = link(specifier, parentPath, importMode, urlSuffix);
+  function graph(specifier, parentPath, importMode, urlSuffix, resolvedAlready) {
+    const root = link(specifier, parentPath, importMode, urlSuffix, resolvedAlready, importMode ? 'import' : 'require');
+    completeLinks(root);
     let changed = true;
     // Async evaluation propagates through static ESM edges, including cycles.
     // This fixed point never executes module bodies.
@@ -278,6 +672,26 @@
     }
     return root;
   }
+  /** The linked graph, or a promise for it while plugins are still loading parts. */
+  function graphWhenLoaded(specifier, parentPath, importMode, urlSuffix) {
+    try {
+      return graph(specifier, parentPath, importMode, urlSuffix);
+    }
+    catch (error) {
+      if (!(error instanceof PendingLoad)) throw error;
+      return error.settled.then(function() {
+        return graphWhenLoaded(specifier, parentPath, importMode, urlSuffix);
+      });
+    }
+  }
+  /** The value require() returns: a plugin's `__esModule` object stands for its default. */
+  function requiredExports(module, record) {
+    const payload = record && record.payload;
+    if (payload && payload.format === 'object' && payload.exports.__esModule && payload.exports.default !== undefined) return payload.exports.default;
+    const exports = module.exports;
+    if (payload && payload.esModule && Object.prototype.hasOwnProperty.call(exports, 'module.exports')) return exports['module.exports'];
+    return exports;
+  }
   let instantiatingGraph = false;
   function prepare(record, asMain, parent) {
     const payload = record.payload;
@@ -288,21 +702,24 @@
     record.module = module;
     Module._cache[record.cacheKey || payload.path] = module;
     if (asMain) mainModule = module;
-    const slash = payload.path.lastIndexOf('/');
-    const directory = slash < 0 ? '.' : payload.path.slice(0, slash);
+    const virtual = pluginModules.has(payload.path);
+    const location = virtual ? `/${payload.path}` : payload.path;
+    const slash = location.lastIndexOf('/');
+    const directory = slash < 0 ? '.' : location.slice(0, slash);
     const localRequire = makeRequire(module);
     const metadata = Object.create(null);
-    metadata.url = fileURL(payload.path) + (record.urlSuffix || '');
-    metadata.path = payload.path;
+    metadata.url = isDataURL(payload.path) ? payload.path : virtual ? `file://${location}` : fileURL(payload.path) + (record.urlSuffix || '');
+    metadata.path = location;
     metadata.dir = directory;
-    metadata.file = payload.path.slice(slash + 1);
+    metadata.file = location.slice(slash + 1);
     metadata.dirname = directory;
-    metadata.filename = payload.path;
+    metadata.filename = location;
     metadata.env = process.env;
     metadata.main = !!asMain;
     metadata.require = localRequire;
     metadata.resolve = function resolve(specifier, parent) {
       let request = moduleId(specifier);
+      if (isDataURL(request)) return request;
       if (isBuiltin(request)) {
         if (request.startsWith('node:') || request.startsWith('bun:')) return request;
         return isBuiltin(`node:${request}`) ? `node:${request}` : request;
@@ -340,9 +757,11 @@
         urlSuffix = request.slice(cut);
         request = request.slice(0, cut);
       }
-      const resolved = resolveNative(request, basePath, true, true);
+      const plugged = resolveWithPlugins(request, basePath);
+      if (plugged !== undefined && !pathApi.isAbsolute(plugged)) return plugged;
+      const resolved = plugged !== undefined ? { path: plugged } : resolveNative(request, basePath, true, true);
       if (resolved === null) {
-        throw moduleError('ERR_MODULE_NOT_FOUND', `cannot resolve module ${specifier} from ${basePath}`);
+        throw notFound(specifier, basePath, 'resolve');
       }
       return fileURL(resolved.path) + urlSuffix;
     };
@@ -352,7 +771,7 @@
       });
       if (!edge) throw moduleError('ERR_HOME_MODULE_LINK', `Unlinked static import ${request}`);
       const dependency = edge.record;
-      if (dependency.builtin) return dependency.exports;
+      if (dependency.builtin) return bindingsFor(dependency.exports);
       if (dependency.state === 'failed') throw dependency.error;
       if (dependency.asynchronous && dependency.state !== 'evaluated' && !dependency.executingBody) {
         if (!isCompatMode() || (dependency.state !== 'evaluating' && dependency.state !== 'evaluating-async')) {
@@ -371,6 +790,7 @@
     function dynamicImport(specifier, options) {
       let request;
       let urlSuffix = '';
+      let attributeType;
       const callerAncestry = evalAncestry ? evalAncestry.getStore() : null;
       const compatMode = isCompatMode();
       try {
@@ -386,14 +806,7 @@
             if (attr === null || typeof attr !== 'object') {
               throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
             }
-            const keys = Object.keys(attr);
-            for (let i = 0; i < keys.length; i++) {
-              if (keys[i] !== 'type' || attr.type !== 'json') {
-                throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
-              }
-            }
-          } else if (Object.keys(options).length > 0) {
-            throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic import attributes are not implemented');
+            if (attr.type !== undefined) attributeType = `${attr.type}`;
           }
         }
         if (request.slice(0, 5).toLowerCase() === 'file:') {
@@ -423,14 +836,29 @@
       // Defer linkage and evaluation until after the current execution turn.
       // The static graph and explicit source require() remain independent.
       return Promise.resolve().then(function() {
-        const root = graph(request, payload.path, true, urlSuffix);
-        if (!compatMode && !root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
-        return evaluateAsync(root, false, [], callerAncestry);
+        if (attributeType !== undefined) request += TYPE_MARKER + attributeType;
+        const evaluate = function(root) {
+          if (!compatMode && !root.builtin && root.payload.format === 'json') throw moduleError('ERR_HOME_UNSUPPORTED_IMPORT', 'Dynamic JSON imports require attribute support');
+          return evaluateAsync(root, false, [], callerAncestry);
+        };
+        const root = graphWhenLoaded(request, payload.path, true, urlSuffix);
+        return root instanceof Promise ? root.then(evaluate) : evaluate(root);
       }).then(namespaceFor);
     }
     record.execute = function(evalDepsFn) {
       if (payload.format === 'json') {
         module.exports = JSON.parse(payload.source);
+        return;
+      }
+      if (payload.format === 'value') {
+        module.exports = payload.value;
+        return;
+      }
+      if (payload.format === 'object') {
+        // A copy, as Bun makes: later changes to the plugin's object stay its own.
+        Object.keys(payload.exports).forEach(function(name) {
+          if (name !== '__esModule') module.exports[name] = payload.exports[name];
+        });
         return;
       }
       // The import accessor is separate from explicit source require(): only
@@ -781,9 +1209,33 @@
       }
     }
   }
+  // Run a module body so that dynamic imports it starts, directly or through
+  // functions it calls, know which bodies are suspended waiting for them.
+  function executeWithAncestry(module) {
+    if (!evalAncestry) return module.execute();
+    const ancestry = new Set(evalAncestry.getStore() || []);
+    ancestry.add(module);
+    return evalAncestry.run(ancestry, function() { return module.execute(); });
+  }
+  // Whether waiting for `module` would wait for a body in `ancestry`, which is
+  // itself waiting for this import. Bun links to such a module as it stands.
+  function awaitsAncestor(module, ancestry) {
+    if (!ancestry || ancestry.size === 0) return false;
+    const seen = new Set();
+    const pending = [module];
+    while (pending.length > 0) {
+      const current = pending.pop();
+      if (current.builtin || seen.has(current)) continue;
+      seen.add(current);
+      if (current.state === 'evaluated' || current.state === 'failed') continue;
+      if (ancestry.has(current)) return true;
+      for (let i = 0; i < current.dependencies.length; i++) pending.push(current.dependencies[i].record);
+    }
+    return false;
+  }
   function executeAsyncModule(module) {
     try {
-      const result = module.execute();
+      const result = executeWithAncestry(module);
       Promise.resolve(result).then(function() {
         asyncModuleExecutionFulfilled(module);
       }, function(error) {
@@ -793,7 +1245,7 @@
       asyncModuleExecutionRejected(module, error);
     }
   }
-  function innerModuleEvaluation(module, stack, index, asMain) {
+  function innerModuleEvaluation(module, stack, index, asMain, ancestry) {
     if (module.builtin) return index;
     if (module.state === 'evaluated') return index;
     if (module.state === 'failed') throw module.error;
@@ -814,7 +1266,7 @@
     for (let i = 0; i < module.dependencies.length; i++) {
       const dep = module.dependencies[i].record;
       if (dep.builtin) continue;
-      index = innerModuleEvaluation(dep, stack, index, false);
+      index = innerModuleEvaluation(dep, stack, index, false, ancestry);
       if (dep.state === 'evaluating') {
         module.dfsAncestorIndex = Math.min(module.dfsAncestorIndex, dep.dfsAncestorIndex);
         if (dep.asyncEvaluation > 0 && dep.asyncParentModules.indexOf(module) === -1) {
@@ -824,7 +1276,7 @@
       } else {
         const depRoot = dep.cycleRoot || dep;
         if (depRoot.state === 'failed') throw depRoot.error;
-        if (depRoot.state === 'evaluating-async' && depRoot.asyncParentModules.indexOf(module) === -1) {
+        if (depRoot.state === 'evaluating-async' && depRoot.asyncParentModules.indexOf(module) === -1 && !awaitsAncestor(dep, ancestry)) {
           depRoot.asyncParentModules.push(module);
           module.pendingAsyncDependencies += 1;
         }
@@ -856,7 +1308,7 @@
     }
     return index;
   }
-  function evaluateAsyncGraph(root, asMain) {
+  function evaluateAsyncGraph(root, asMain, ancestry) {
     if (root.builtin || !root.asynchronous) return Promise.resolve(evaluateSync(root, asMain));
     if (root.state === 'failed') return Promise.reject(root.error);
     if (root.state === 'evaluated') return Promise.resolve(root);
@@ -870,7 +1322,7 @@
     root.topLevelCapability = capability;
     const stack = [];
     try {
-      innerModuleEvaluation(root, stack, 0, asMain);
+      innerModuleEvaluation(root, stack, 0, asMain, ancestry);
       if (root.state === 'evaluated') {
         resolveCapability(capability, root);
       } else if (root.state === 'failed') {
@@ -891,7 +1343,7 @@
   }
   function evaluateAsync(record, asMain, ancestors, causalAncestry) {
     if (record.builtin || !record.asynchronous) return Promise.resolve(evaluateSync(record, asMain));
-    if (isCompatMode()) return evaluateAsyncGraph(record, asMain);
+    if (isCompatMode()) return evaluateAsyncGraph(record, asMain, causalAncestry);
     if (record.state === 'failed') return Promise.reject(record.error);
     if (record.state === 'evaluated') return Promise.resolve(record);
     if (ancestors.indexOf(record) !== -1) return Promise.reject(moduleError('ERR_HOME_ASYNC_MODULE_CYCLE', `Async module cycles are not implemented: ${record.payload.path}`));
@@ -954,15 +1406,18 @@
   }
   function namespaceFor(record) {
     if (record.namespace) return record.namespace;
-    const exports = record.builtin ? record.exports : record.module.exports;
+    const exports = record.builtin ? bindingsFor(record.exports) : record.module.exports;
     const esm = !record.builtin && record.payload.esModule;
     const namespace = Object.create(null);
-    const names = (exports !== null && (typeof exports === 'object' || typeof exports === 'function') ? Object.keys(exports) : []).filter(function(name) {
+    // Data that is not an object has no names of its own to import.
+    const data = !record.builtin && (record.payload.format === 'json' || record.payload.format === 'value');
+    const named = exports !== null && (typeof exports === 'object' || typeof exports === 'function') && !(data && Array.isArray(exports));
+    const names = (named ? Object.keys(exports) : []).filter(function(name) {
       return esm ? name !== '__esModule' : name !== 'default';
     });
     if (!esm) names.push('default');
     names.sort().forEach(function(name) {
-      if (!esm && name === 'default') Object.defineProperty(namespace, name, { enumerable: true, value: exports });
+      if (!esm && name === 'default') Object.defineProperty(namespace, name, { enumerable: true, value: sourceOf(exports) });
       else Object.defineProperty(namespace, name, { enumerable: true, get: function() {
         return namespaceMember(exports, name);
       } });
@@ -989,27 +1444,42 @@
     const cached = Module._cache[filename];
     if (cached) {
       attachChild(parent, cached);
-      return cached.exports;
+      return requiredExports(cached, known);
     }
     // CommonJS cache eviction means the next load reads and compiles the
     // current file, including a retry after a throwing or rewritten module.
     // ESM linkage/error identity remains owned by its separate module record.
     if (known && !known.payload.esModule) delete records[filename];
-    const record = evaluateSync(graph(filename, parentPath(parent)), asMain, parent);
-    return record.builtin ? record.exports : record.module.exports;
+    let root;
+    try {
+      root = graph(filename, parentPath(parent), false, '', !pathApi.isAbsolute(filename));
+    }
+    catch (error) {
+      if (!(error instanceof PendingLoad)) throw error;
+      throw new TypeError(`require() async module "${error.path}" is unsupported. use "await import()" instead.`);
+    }
+    const record = evaluateSync(root, asMain, parent);
+    return record.builtin ? record.exports : requiredExports(record.module, record);
   }
-  Home.startModule = function(specifier) {
+  // The entry runs as a script whatever its extension.
+  let entryPath;
+  Home.startModule = function(specifier, preload) {
     let state = 'pending';
     let failure;
     let settledPromise = null;
-    const root = graph(String(specifier), '', true);
-    if (!root.asynchronous) {
-      evaluateSync(root, true);
+    const asMain = !preload;
+    if (asMain) entryPath = String(specifier);
+    const root = graphWhenLoaded(String(specifier), '', true);
+    if (!(root instanceof Promise) && !root.asynchronous) {
+      evaluateSync(root, asMain);
       state = 'fulfilled';
       settledPromise = Promise.resolve();
     }
     else {
-      settledPromise = evaluateAsync(root, true, [], null).then(function() {
+      const evaluated = root instanceof Promise
+        ? root.then(function(linked) { return evaluateAsync(linked, asMain, [], null); })
+        : evaluateAsync(root, asMain, [], null);
+      settledPromise = evaluated.then(function() {
         state = 'fulfilled';
       }, function(error) {
         state = 'rejected';
@@ -1025,11 +1495,57 @@
     check.promise = settledPromise;
     return check;
   };
+  /** Starts a program. What it throws is uncaught, so it goes where those errors go. */
+  Home.runProgram = function(start) {
+    let done = false;
+    let check;
+    const failed = function(error) {
+      done = true;
+      const { raise } = globalThis.process.__homeUncaught;
+      // Bun loads a module through a promise, and says so to the listeners.
+      raise(error, 'uncaughtException', undefined, records[entryPath] && records[entryPath].payload.esModule ? 'unhandledRejection' : 'uncaughtException');
+    };
+    try { check = start(); }
+    catch (error) {
+      failed(error);
+      return function() {};
+    }
+    check.promise.then(function() { check(); }).catch(failed);
+    return function() { if (!done) check(); };
+  };
+  /** Runs each preload to completion, in order, and then the program. */
+  Home.startProgram = function(entry, preloads) {
+    let index = 0;
+    let current;
+    let failure;
+    const next = function() {
+      while (index < preloads.length) {
+        const check = Home.startModule(preloads[index++], true);
+        current = check;
+        let settled = true;
+        try { check(); }
+        catch { settled = false; }
+        if (!settled) return check.promise.then(function() { check(); return next(); });
+      }
+      current = Home.startModule(entry);
+      return current.promise;
+    };
+    const promise = Promise.resolve(next()).catch(function(error) {
+      failure = { error: error };
+    });
+    const check = function() {
+      if (failure) throw failure.error;
+      current();
+    };
+    check.promise = promise.then(check);
+    check.promise.catch(function() {});
+    return check;
+  };
   Home.resolveModule = function(specifier, parentPath) {
     specifier = String(specifier);
     if (isBuiltin(specifier)) return specifier;
     const resolved = resolveNative(String(specifier), String(parentPath || ''), true);
-    if (resolved === null) throw new Error(`cannot resolve module ${specifier}`);
+    if (resolved === null) throw notFound(specifier, parentPath, 'resolve');
     return resolved.path;
   };
   Home.resolveSync = function(specifier, root) {
@@ -1050,6 +1566,8 @@
     } else if (typeof process !== 'undefined' && typeof process.cwd === 'function') {
       parent = pathApi.join(process.cwd(), '__home_resolve__.js');
     }
+    const plugged = resolveWithPlugins(specifier, parent);
+    if (plugged !== undefined) return plugged;
     let resolved = null;
     try { resolved = resolveNative(specifier, parent, true, true); } catch (e) {
       try { resolved = resolveNative(specifier, parent, true, false); } catch { throw e; }
@@ -1058,7 +1576,7 @@
       resolved = resolveNative(specifier, parent, true, false);
     }
     if (resolved === null) {
-      throw moduleError('ERR_MODULE_NOT_FOUND', `Cannot resolve "${specifier}" from "${root || ''}"`);
+      throw notFound(specifier, root === undefined || root === null ? '' : String(root), 'resolve');
     }
     return resolved.path;
   };
@@ -1066,24 +1584,18 @@
     if (typeof rawTranspileVirtual !== 'function') throw new Error('Virtual module transpiler unavailable');
     const vpath = String(virtualPath || pathApi.join(process.cwd(), '[eval].ts'));
     const payload = rawTranspileVirtual(String(source), vpath);
-    if (payload === null) throw new Error(`cannot emit eval module ${vpath}`);
+    if (payload === null) throw new Error(`Cannot load ${vpath}`);
+    if (payload.syntaxError) throw syntaxError(payload);
     const record = { payload: payload, dependencies: [], asynchronous: !!(payload.esModule && payload.topLevelAwait), state: 'linked' };
     records[vpath] = record;
-    try {
-      JSON.parse(payload.staticImports || '[]').forEach(function(request) {
-        record.dependencies.push({ request: request, record: link(request, payload.path, true) });
-      });
-    } catch (error) {
-      record.state = 'failed';
-      record.error = error;
-      throw error;
-    }
+    entryPath = vpath;
+    linkDependencies(record);
     let changed = true;
     while (changed) {
       changed = false;
       Object.keys(records).forEach(function(path) {
         const rec = records[path];
-        if (!rec.asynchronous && rec.dependencies.some(function(edge) { return edge.record.asynchronous; })) {
+        if (!rec.asynchronous && rec.dependencies.some(edge => edge.record.asynchronous)) {
           rec.asynchronous = true;
           changed = true;
         }
@@ -1091,21 +1603,24 @@
     }
     let state = 'pending';
     let failure;
+    let promise = Promise.resolve();
     if (!record.asynchronous) {
       evaluateSync(record, true);
       state = 'fulfilled';
     } else {
-      evaluateAsync(record, true, []).then(function() {
+      promise = evaluateAsync(record, true, []).then(function() {
         state = 'fulfilled';
       }, function(error) {
         state = 'rejected';
         failure = error;
       });
     }
-    return function() {
+    const check = function() {
       if (state === 'rejected') throw failure;
       if (state !== 'fulfilled') throw moduleError('ERR_HOME_UNSETTLED_MODULE', `Module evaluation is still pending: ${vpath}`);
     };
+    check.promise = promise;
+    return check;
   };
   Home.createRequire = function(parentPath) {
     if (typeof parentPath !== 'string' || parentPath.charAt(0) !== '/' || parentPath.indexOf('\0') !== -1) throw new TypeError('Home require referrer must be an absolute POSIX filename');
@@ -1180,10 +1695,12 @@
       const origDescs = Object.getOwnPropertyDescriptors(target);
       const applyVal = (val) => {
         applyMockExportsInPlace(target, val, false);
+        refreshBindings(target);
         if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
       };
       const clear = () => {
         restoreMockDescriptors(target, origDescs);
+        refreshBindings(target);
         if (builtinRecords[bare]) delete builtinRecords[bare].namespace;
       };
       const handle = { clear, [disposeSym]: clear };

@@ -1,7 +1,3 @@
-// Copied from bun/src/css/values/ratio.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Uses the real parser surface; this leaf's parse/toCss bodies are self-contained.
-
 pub const css = @import("../css_parser.zig");
 const Result = css.Result;
 const Printer = css.Printer;
@@ -42,14 +38,11 @@ pub const Ratio = struct {
         return .{ .result = Ratio{ .numerator = first, .denominator = second } };
     }
 
-    pub fn toCss(this: *const @This(), dest: anytype) PrintErr!void {
-        var buf: [64]u8 = undefined;
-        const numerator = std.fmt.bufPrint(&buf, "{d}", .{this.numerator}) catch return dest.addFmtError();
-        try dest.writeStr(numerator);
+    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
+        try CSSNumberFns.toCss(&this.numerator, dest);
         if (this.denominator != 1.0) {
             try dest.delim('/', true);
-            const denominator = std.fmt.bufPrint(&buf, "{d}", .{this.denominator}) catch return dest.addFmtError();
-            try dest.writeStr(denominator);
+            try CSSNumberFns.toCss(&this.denominator, dest);
         }
     }
 
@@ -58,9 +51,11 @@ pub const Ratio = struct {
     }
 
     pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
-        return lhs.numerator == rhs.numerator and lhs.denominator == rhs.denominator;
+        return css.implementEql(@This(), lhs, rhs);
     }
 };
+
+const std = @import("std");
 
 test "Ratio holds numerator/denominator" {
     const r = Ratio{ .numerator = 16, .denominator = 9 };
@@ -82,5 +77,3 @@ test "Ratio.eql compares numerator and denominator" {
     try std.testing.expect(a.eql(&b));
     try std.testing.expect(!a.eql(&c));
 }
-
-const std = @import("std");

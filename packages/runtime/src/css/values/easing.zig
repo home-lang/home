@@ -1,17 +1,11 @@
-// Copied from bun/src/css/values/easing.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Minimal real parser/printer surface for transition timing functions.
-
 pub const css = @import("../css_parser.zig");
-
+const Result = css.Result;
 const Printer = css.Printer;
 const PrintErr = css.PrintErr;
-
 const CSSNumber = css.css_values.number.CSSNumber;
 const CSSNumberFns = css.css_values.number.CSSNumberFns;
+const CSSInteger = css.css_values.number.CSSInteger;
 const CSSIntegerFns = css.css_values.number.CSSIntegerFns;
-/// Upstream `CSSInteger` is `i32`; alias locally.
-pub const CSSInteger = i32;
 
 /// A CSS [easing function](https://www.w3.org/TR/css-easing-1/#easing-functions).
 pub const EasingFunction = union(enum) {
@@ -39,6 +33,8 @@ pub const EasingFunction = union(enum) {
         pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
             return css.implementEql(@This(), lhs, rhs);
         }
+
+        pub fn __generateDeepClone() void {}
     },
     /// A step easing function.
     steps: struct {
@@ -50,26 +46,48 @@ pub const EasingFunction = union(enum) {
         pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
             return css.implementEql(@This(), lhs, rhs);
         }
+
+        pub fn __generateDeepClone() void {}
     },
 
-    pub fn parse(input: *css.Parser) css.Result(EasingFunction) {
-        const location = input.currentSourceLocation();
-        if (input.tryParse(css.Parser.expectIdent, .{}).asValue()) |ident| {
-            if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "linear")) return .{ .result = .linear };
-            if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "ease")) return .{ .result = .ease };
-            if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "ease-in")) return .{ .result = .ease_in };
-            if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "ease-out")) return .{ .result = .ease_out };
-            if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "ease-in-out")) return .{ .result = .ease_in_out };
-            if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "step-start")) return .{ .result = .{ .steps = .{ .count = 1, .position = .start } } };
-            if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "step-end")) return .{ .result = .{ .steps = .{ .count = 1, .position = .end } } };
-            return .{ .err = location.newUnexpectedTokenError(.{ .ident = ident }) };
-        }
-
-        return EasingFunction.parseFunction(input);
+    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
+        return css.implementEql(@This(), lhs, rhs);
     }
 
-    pub fn parseFunction(input: *css.Parser) css.Result(EasingFunction) {
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+
+    const Map = bun.ComptimeEnumMap(enum {
+        linear,
+        ease,
+        @"ease-in",
+        @"ease-out",
+        @"ease-in-out",
+        @"step-start",
+        @"step-end",
+    });
+
+    pub fn parse(input: *css.Parser) Result(EasingFunction) {
         const location = input.currentSourceLocation();
+        if (input.tryParse(struct {
+            fn parse(i: *css.Parser) Result([]const u8) {
+                return i.expectIdent();
+            }
+        }.parse, .{}).asValue()) |ident| {
+            const keyword = if (Map.getASCIIICaseInsensitive(ident)) |e| switch (e) {
+                .linear => EasingFunction.linear,
+                .ease => EasingFunction.ease,
+                .@"ease-in" => EasingFunction.ease_in,
+                .@"ease-out" => EasingFunction.ease_out,
+                .@"ease-in-out" => EasingFunction.ease_in_out,
+                .@"step-start" => EasingFunction{ .steps = .{ .count = 1, .position = .start } },
+                .@"step-end" => EasingFunction{ .steps = .{ .count = 1, .position = .end } },
+            } else return .{ .err = location.newUnexpectedTokenError(.{ .ident = ident }) };
+
+            return .{ .result = keyword };
+        }
+
         const function = switch (input.expectFunction()) {
             .result => |vv| vv,
             .err => |e| return .{ .err = e },
@@ -79,7 +97,10 @@ pub const EasingFunction = union(enum) {
             EasingFunction,
             &Closure{ .loc = location, .function = function },
             struct {
-                fn parse(closure: *const Closure, i: *css.Parser) css.Result(EasingFunction) {
+                fn parse(
+                    closure: *const Closure,
+                    i: *css.Parser,
+                ) Result(EasingFunction) {
                     if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(closure.function, "cubic-bezier")) {
                         const x1 = switch (CSSNumberFns.parse(i)) {
                             .result => |vv| vv,
@@ -107,7 +128,7 @@ pub const EasingFunction = union(enum) {
                             .err => |e| return .{ .err = e },
                         };
                         const position = i.tryParse(struct {
-                            fn parse(p: *css.Parser) css.Result(StepPosition) {
+                            fn parse(p: *css.Parser) Result(StepPosition) {
                                 if (p.expectComma().asErr()) |e| return .{ .err = e };
                                 return StepPosition.parse(p);
                             }
@@ -121,7 +142,7 @@ pub const EasingFunction = union(enum) {
         );
     }
 
-    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
+    pub fn toCss(this: *const EasingFunction, dest: *css.Printer) css.PrintErr!void {
         return switch (this.*) {
             .linear => try dest.writeStr("linear"),
             .ease => try dest.writeStr("ease"),
@@ -131,11 +152,26 @@ pub const EasingFunction = union(enum) {
             else => {
                 if (this.isEase()) {
                     return dest.writeStr("ease");
-                } else if (this.* == .cubic_bezier and this.cubic_bezier.eql(&.{ .x1 = 0.42, .y1 = 0.0, .x2 = 1.0, .y2 = 1.0 })) {
+                } else if (this.* == .cubic_bezier and this.cubic_bezier.eql(&.{
+                    .x1 = 0.42,
+                    .y1 = 0.0,
+                    .x2 = 1.0,
+                    .y2 = 1.0,
+                })) {
                     return dest.writeStr("ease-in");
-                } else if (this.* == .cubic_bezier and this.cubic_bezier.eql(&.{ .x1 = 0.0, .y1 = 0.0, .x2 = 0.58, .y2 = 1.0 })) {
+                } else if (this.* == .cubic_bezier and this.cubic_bezier.eql(&.{
+                    .x1 = 0.0,
+                    .y1 = 0.0,
+                    .x2 = 0.58,
+                    .y2 = 1.0,
+                })) {
                     return dest.writeStr("ease-out");
-                } else if (this.* == .cubic_bezier and this.cubic_bezier.eql(&.{ .x1 = 0.42, .y1 = 0.0, .x2 = 0.58, .y2 = 1.0 })) {
+                } else if (this.* == .cubic_bezier and this.cubic_bezier.eql(&.{
+                    .x1 = 0.42,
+                    .y1 = 0.0,
+                    .x2 = 0.58,
+                    .y2 = 1.0,
+                })) {
                     return dest.writeStr("ease-in-out");
                 }
 
@@ -169,7 +205,13 @@ pub const EasingFunction = union(enum) {
         };
     }
 
-    pub fn isEase(this: *const @This()) bool {
+    /// Returns whether the given string is a valid easing function name.
+    pub fn isIdent(s: []const u8) bool {
+        return Map.getASCIIICaseInsensitive(s) != null;
+    }
+
+    /// Returns whether the easing function is equivalent to the `ease` keyword.
+    pub fn isEase(this: *const EasingFunction) bool {
         return this.* == .ease or
             (this.* == .cubic_bezier and this.cubic_bezier.eql(&.{
                 .x1 = 0.25,
@@ -177,14 +219,6 @@ pub const EasingFunction = union(enum) {
                 .x2 = 0.25,
                 .y2 = 1.0,
             }));
-    }
-
-    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
-        return css.implementEql(@This(), lhs, rhs);
-    }
-
-    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
-        return css.implementDeepClone(@This(), this, allocator);
     }
 };
 
@@ -210,7 +244,7 @@ pub const StepPosition = enum {
         @"jump-end",
     });
 
-    pub fn parse(input: *css.Parser) css.Result(StepPosition) {
+    pub fn parse(input: *css.Parser) Result(StepPosition) {
         const location = input.currentSourceLocation();
         const ident = switch (input.expectIdent()) {
             .result => |vv| vv,
@@ -232,6 +266,9 @@ pub const StepPosition = enum {
         return .end;
     }
 };
+
+const bun = @import("bun");
+const std = @import("std");
 
 test "EasingFunction tags include the five keyword shortcuts" {
     const a: EasingFunction = .linear;
@@ -266,6 +303,3 @@ test "EasingFunction.steps default position is end" {
     const s = EasingFunction{ .steps = .{ .count = 1 } };
     try std.testing.expect(s.steps.position == .end);
 }
-
-const std = @import("std");
-const bun = @import("bun");

@@ -23361,13 +23361,12 @@ pub const Checker = struct {
                         false
                 else
                     false;
+                const valueless_return_t = self.valuelessBlockBodyReturnType(f.body);
                 const inferred_raw: TypeId = if (ret_types.items.len == 0)
-                    (if (contextual_implicit_undefined)
+                    (if (contextual_implicit_undefined and valueless_return_t != types.Primitive.never)
                         types.Primitive.undefined_t
-                    else if (self.statementDefinitelyExits(f.body))
-                        types.Primitive.never
                     else
-                        types.Primitive.void_t)
+                        valueless_return_t)
                 else if (ret_types.items.len == 1)
                     (if (contextual_implicit_undefined and ret_types.items[0] == types.Primitive.void_t)
                         types.Primitive.undefined_t
@@ -35565,7 +35564,7 @@ pub const Checker = struct {
             defer ret_types.deinit(self.gpa);
             try self.collectReturnTypes(f.body, &ret_types);
             break :blk if (ret_types.items.len == 0)
-                types.Primitive.void_t
+                self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
                 ret_types.items[0]
             else
@@ -37420,6 +37419,16 @@ pub const Checker = struct {
             },
             else => false,
         };
+    }
+
+    /// Return type of a block body that returns no value. Mirrors tsgo's
+    /// `checkAndAggregateReturnExpressionTypes`: `never` when the end is
+    /// unreachable and there is no bare `return;`, otherwise `void`.
+    fn valuelessBlockBodyReturnType(self: *Checker, body: NodeId) TypeId {
+        return if (self.statementDefinitelyExits(body) and !self.fnBodyHasBareReturn(body))
+            types.Primitive.never
+        else
+            types.Primitive.void_t;
     }
 
     fn collectReturnTypes(
@@ -45879,6 +45888,13 @@ pub const Checker = struct {
         interface_instantiation_memo_2: std.AutoHashMapUnmanaged(u128, TypeId) = .empty,
         interface_instantiation_memo_3: std.AutoHashMapUnmanaged(InterfaceMemo3Key, TypeId) = .empty,
         closed_no_free_tp: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
+        /// `distributeDiscriminatedIntersection` results. An intersection that
+        /// does not reduce maps to itself.
+        discriminated_intersections: std.AutoHashMapUnmanaged(TypeId, TypeId) = .empty,
+        /// Arms of a distributed intersection that narrowing has worked on.
+        /// Ruling out the last one leaves `never`, while an intersection that
+        /// never had alternatives is not narrowed.
+        discriminated_arms: std.AutoHashMapUnmanaged(TypeId, void) = .empty,
         narrow_scope_has_special: std.ArrayListUnmanaged(bool) = .empty,
         active_member_narrow_count: usize = 0,
         hir_has_uninit_let_or_var: bool = false,
@@ -45942,6 +45958,8 @@ pub const Checker = struct {
             self.interface_instantiation_memo_2.deinit(gpa);
             self.interface_instantiation_memo_3.deinit(gpa);
             self.closed_no_free_tp.deinit(gpa);
+            self.discriminated_intersections.deinit(gpa);
+            self.discriminated_arms.deinit(gpa);
             self.narrow_scope_has_special.deinit(gpa);
             self.jsx_intrinsic_props_cache.deinit(gpa);
             self.jsdoc_fn_body_cache.deinit(gpa);
@@ -93284,7 +93302,8 @@ pub const Checker = struct {
         const homomorphic_source: ?TypeId = blk: {
             if (self.hir.kindOf(m.constraint) != .keyof_type) break :blk null;
             const k = hir_mod.keyofTypeOf(self.hir, m.constraint);
-            const operand = self.resolveGenericType(self.lowererLowerWithTypeParams(k.operand) catch break :blk null) catch break :blk null;
+            const unreduced = self.resolveGenericType(self.lowererLowerWithTypeParams(k.operand) catch break :blk null) catch break :blk null;
+            const operand = try self.reduceNeverIntersectionsForAssignability(unreduced);
             if (operand < self.interner.pool.typeCount()) {
                 const flags = self.interner.pool.flagsOf(operand);
                 if (flags.is_object_type or flags.is_intersection or flags.is_union or flags.is_tuple) break :blk operand;
@@ -94099,6 +94118,8 @@ pub const Checker = struct {
             return types.Primitive.never;
         }
         if (operand >= self.interner.pool.typeCount()) return types.Primitive.never;
+        const reduced = try self.reduceNeverIntersectionsForAssignability(operand);
+        if (reduced != operand) return self.keyofTypeFromOperand(reduced);
         // A non-remapped mapped type keeps its declared key domain through
         // optional and readonly operators, including while still generic.
         if (self.interner.mappedPayloadOrNull(operand)) |mapped| return mapped.constraint;
@@ -97777,6 +97798,9 @@ pub const Checker = struct {
             return self.interner.internUnion(vals.items) catch null;
         }
         if (flags.is_intersection) {
+            if (self.distributeDiscriminatedIntersection(source_t) catch null) |reduced| {
+                return self.objectPropertyTypeByName(reduced, key_name);
+            }
             var vals: std.ArrayListUnmanaged(TypeId) = .empty;
             defer vals.deinit(self.gpa);
             var saw_unknown = false;
@@ -97939,9 +97963,11 @@ pub const Checker = struct {
         if (!self.interner.pool.flagsOf(target).is_object_type) return null;
         const length_id = self.string_interner.intern("length") catch return null;
         const length_t = self.interner.objectMember(target, length_id) orelse return null;
+        if (length_t >= self.interner.pool.typeCount()) return null;
         const flags = self.interner.pool.flagsOf(length_t);
         if (!flags.is_literal or !flags.is_number) return null;
-        return switch (self.interner.literalOf(length_t)) {
+        const lit = self.interner.literalOfOrNull(length_t) orelse return null;
+        return switch (lit) {
             .number_lit => |bits| blk: {
                 const v: f64 = @bitCast(bits);
                 if (v < 0 or v != @floor(v)) break :blk null;
@@ -115378,6 +115404,10 @@ pub const Checker = struct {
             return self.interner.internUnion(resolved_slice) catch return error.OutOfMemory;
         }
         if (flags.is_intersection) {
+            if (try self.distributeDiscriminatedIntersection(obj_t)) |reduced| {
+                if (reduced == types.Primitive.never) return null;
+                return self.lookupObjectMember(reduced, name);
+            }
             // As above, recursive lookup can intern a result and invalidate a
             // slice borrowed from `member_pool`.
             const members = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(obj_t));
@@ -117827,6 +117857,12 @@ pub const Checker = struct {
         // `intersectionMembers` slice (DANGLING_SLICE_AUDIT_2026-05-19.md).
         const members = self.gpa.dupe(TypeId, self.interner.intersectionMembers(t)) catch return null;
         defer self.gpa.free(members);
+        return self.intersectionPartsNeverReduction(members);
+    }
+
+    /// `intersectionNeverReduction` for constituents that are not interned as
+    /// an intersection. `members` must not borrow from the interner.
+    fn intersectionPartsNeverReduction(self: *Checker, members: []const TypeId) ?NeverIntersectionReduction {
         if (members.len < 2) return null;
 
         // (1) Conflicting-discriminant (TS18031). Walk each object
@@ -117871,12 +117907,9 @@ pub const Checker = struct {
     }
 
     /// tsc `isDiscriminantWithNeverType` for property `name` across
-    /// intersection constituents `members`. The property reduces the
-    /// intersection to `never` when it is present (non-optional) in 2+
-    /// object constituents, its constituent types are NON-UNIFORM, at
-    /// least one is a literal, none is already `never`, and the
-    /// intersection of those constituent types is itself `never`
-    /// (i.e. the types are pairwise mutually non-assignable).
+    /// intersection constituents `members`: the property is required in at
+    /// least one constituent, its types are NON-UNIFORM, at least one is a
+    /// literal type, none is `never`, and their intersection is `never`.
     fn propertyReducesIntersectionToNever(
         self: *Checker,
         members: []const TypeId,
@@ -117884,48 +117917,335 @@ pub const Checker = struct {
     ) bool {
         var constituent_types: std.ArrayListUnmanaged(TypeId) = .empty;
         defer constituent_types.deinit(self.gpa);
+        // The values the property can still have after each constituent.
+        var remaining: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer remaining.deinit(self.gpa);
         var saw_discriminant = false;
+        var saw_required = false;
         for (members) |m| {
             if (m >= self.interner.pool.typeCount()) continue;
             if (!self.interner.pool.flagsOf(m).is_object_type) continue;
             const info = self.interner.objectMemberInfo(m, name) orelse continue;
-            // An optional constituent property suppresses the reduction
-            // (tsc requires `SymbolFlagsOptional == 0`).
-            if (info.is_optional) return false;
             const pt = info.type;
-            // A constituent property already typed `never` disqualifies
-            // (tsc's `CheckFlagsHasNeverType` exclusion).
-            if (pt == types.Primitive.never) return false;
-            if (pt == types.Primitive.any or pt == types.Primitive.unknown) return false;
-            const property_flags = self.interner.pool.flagsOf(pt);
-            if (property_flags.is_literal or property_flags.is_boolean) saw_discriminant = true;
+            if (pt == types.Primitive.never or pt == types.Primitive.any) return false;
+            if (!info.is_optional) saw_required = true;
+            if (self.typeIsLiteralDiscriminant(pt)) saw_discriminant = true;
             constituent_types.append(self.gpa, pt) catch return false;
+
+            var values: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer values.deinit(self.gpa);
+            self.appendDiscriminantValues(pt, &values) catch return false;
+            if (info.is_optional and self.strict_flags.strict_null_checks) {
+                self.appendUniqueTypeId(&values, types.Primitive.undefined_t) catch return false;
+            }
+            if (constituent_types.items.len == 1) {
+                std.mem.swap(std.ArrayListUnmanaged(TypeId), &remaining, &values);
+                continue;
+            }
+            if (remaining.items.len * values.items.len > max_discriminant_comparisons) return false;
+            var overlap: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer overlap.deinit(self.gpa);
+            for (remaining.items) |left| {
+                for (values.items) |right| {
+                    if (self.discriminantValuesAreDisjoint(left, right)) continue;
+                    const narrower = if (left == types.Primitive.unknown or
+                        (!self.typeIsUnit(left) and self.typeIsLiteralDiscriminant(right))) right else left;
+                    self.appendUniqueTypeId(&overlap, narrower) catch return false;
+                }
+            }
+            std.mem.swap(std.ArrayListUnmanaged(TypeId), &remaining, &overlap);
         }
-        if (constituent_types.items.len < 2) return false;
-        if (!saw_discriminant) return false;
+        if (constituent_types.items.len < 2 or !saw_discriminant or !saw_required) return false;
+        if (remaining.items.len != 0) return false;
         // Uniform constituent types do not reduce (tsc's NonUniform).
-        var uniform = true;
-        for (constituent_types.items[1..]) |ct| {
-            if (ct != constituent_types.items[0]) {
-                uniform = false;
-                break;
+        for (constituent_types.items[1..]) |ct| if (ct != constituent_types.items[0]) return true;
+        return false;
+    }
+
+    const max_discriminant_comparisons = 1 << 16;
+
+    /// tsc's `isUnitType`: a literal, an enum member, a unique symbol, `null`
+    /// or `undefined`.
+    fn typeIsUnit(self: *Checker, t: TypeId) bool {
+        if (t == types.Primitive.null_t or t == types.Primitive.undefined_t or
+            t == types.Primitive.true_lit or t == types.Primitive.false_lit) return true;
+        if (t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_union or flags.is_intersection or flags.is_template_literal) return false;
+        return flags.is_literal or flags.is_unique_symbol;
+    }
+
+    /// tsc's `isLiteralType || isPatternLiteralType`, the types that make a
+    /// property a discriminant.
+    fn typeIsLiteralDiscriminant(self: *Checker, t: TypeId) bool {
+        if (t == types.Primitive.boolean_t or self.typeIsUnit(t)) return true;
+        if (t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_union) {
+            for (self.interner.unionMembers(t)) |member| {
+                if (member != types.Primitive.boolean_t and !self.typeIsUnit(member)) return false;
+            }
+            return true;
+        }
+        return flags.is_template_literal and !flags.is_intersection;
+    }
+
+    fn appendDiscriminantValues(self: *Checker, t: TypeId, out: *std.ArrayListUnmanaged(TypeId)) CheckError!void {
+        if (t == types.Primitive.boolean_t) {
+            try self.appendUniqueTypeId(out, types.Primitive.true_lit);
+            try self.appendUniqueTypeId(out, types.Primitive.false_lit);
+            return;
+        }
+        if (t < self.interner.pool.typeCount() and self.interner.pool.flagsOf(t).is_union) {
+            // Unions are flat, and this walk interns nothing.
+            for (self.interner.unionMembers(t)) |member| {
+                if (member == types.Primitive.boolean_t) {
+                    try self.appendDiscriminantValues(member, out);
+                } else {
+                    try out.append(self.gpa, member);
+                }
+            }
+            return;
+        }
+        try self.appendUniqueTypeId(out, t);
+    }
+
+    const DiscriminantDomain = enum {
+        string,
+        number,
+        bigint,
+        boolean,
+        symbol,
+        null_t,
+        undefined_t,
+        void_t,
+        object_keyword,
+        structured,
+    };
+
+    /// The value domain of a non-union type, or null for a type whose values
+    /// are not known, such as an instantiable type.
+    fn discriminantDomain(self: *Checker, t: TypeId) ?DiscriminantDomain {
+        switch (t) {
+            types.Primitive.true_lit, types.Primitive.false_lit, types.Primitive.boolean_t => return .boolean,
+            types.Primitive.null_t => return .null_t,
+            types.Primitive.undefined_t => return .undefined_t,
+            types.Primitive.void_t => return .void_t,
+            types.Primitive.object_t => return .object_keyword,
+            else => {},
+        }
+        if (t >= self.interner.pool.typeCount()) return null;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_union or flags.is_intersection or flags.is_type_parameter) return null;
+        if (flags.is_string or flags.is_template_literal or flags.is_string_mapping) return .string;
+        if (flags.is_number) return .number;
+        if (flags.is_bigint) return .bigint;
+        if (flags.is_boolean) return .boolean;
+        if (flags.is_symbol or flags.is_unique_symbol) return .symbol;
+        if (flags.is_object_type or flags.is_signature or flags.is_tuple) return .structured;
+        return null;
+    }
+
+    /// Whether the intersection of two non-union types is `never`, as tsc's
+    /// `getIntersectionType` decides it. Unknown cases count as overlapping.
+    fn discriminantValuesAreDisjoint(self: *Checker, a: TypeId, b: TypeId) bool {
+        if (a == b) return false;
+        for ([_][2]TypeId{ .{ a, b }, .{ b, a } }) |pair| {
+            if (pair[0] >= self.interner.pool.typeCount()) return false;
+            const flags = self.interner.pool.flagsOf(pair[0]);
+            if (flags.is_union) return false;
+            if (flags.is_intersection) {
+                // The template check below can grow the member pool.
+                const members = self.gpa.dupe(TypeId, self.interner.intersectionMembers(pair[0])) catch return false;
+                defer self.gpa.free(members);
+                for (members) |member| {
+                    if (self.discriminantValuesAreDisjoint(member, pair[1])) return true;
+                }
+                return false;
+            }
+            if (self.interner.isDirectTypeParameter(pair[0])) {
+                // `T & "b"` is `never` when T's constraint is made of
+                // primitives and none of them overlaps `"b"`.
+                if (self.interner.isDirectTypeParameter(pair[1])) return false;
+                const constraint = self.typeParameterBaseConstraint(pair[0]) orelse return false;
+                if (constraint == pair[0]) return false;
+                var values: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer values.deinit(self.gpa);
+                self.appendDiscriminantValues(constraint, &values) catch return false;
+                for (values.items) |value| {
+                    const domain = self.discriminantDomain(value) orelse return false;
+                    if (domain == .structured or !self.discriminantValuesAreDisjoint(value, pair[1])) return false;
+                }
+                return values.items.len != 0;
             }
         }
-        if (uniform) return false;
-        // The intersection of the constituent types must itself be
-        // `never`: every distinct pair must be mutually non-assignable in
-        // both directions (so neither narrows to the other and the
-        // intersected type collapses). Mirrors the existing
-        // `intersectionHasDisjointSharedProperty` overlap test.
-        for (constituent_types.items, 0..) |x, xi| {
-            for (constituent_types.items[xi + 1 ..]) |y| {
-                if (x == y) continue;
-                const xy = self.heritageAssignable(x, y) catch true;
-                const yx = self.heritageAssignable(y, x) catch true;
-                if (xy or yx) return false;
+        const a_domain = self.discriminantDomain(a) orelse return false;
+        const b_domain = self.discriminantDomain(b) orelse return false;
+        if (a_domain == b_domain) {
+            const a_unit = self.typeIsUnit(a);
+            const b_unit = self.typeIsUnit(b);
+            if (a_unit and b_unit) {
+                // Two members of one enum with the same value are one type.
+                const a_enum = self.interner.enumLiteralInfo(a) orelse return true;
+                const b_enum = self.interner.enumLiteralInfo(b) orelse return true;
+                if (a_enum.enum_name != b_enum.enum_name) return true;
+                const a_value = self.interner.literalOfOrNull(a) orelse return false;
+                const b_value = self.interner.literalOfOrNull(b) orelse return false;
+                return !std.meta.eql(a_value, b_value);
+            }
+            for ([_][2]TypeId{ .{ a, b }, .{ b, a } }) |pair| {
+                if (!self.interner.pool.flagsOf(pair[1]).is_template_literal) continue;
+                const literal = self.interner.literalOfOrNull(pair[0]) orelse continue;
+                if (literal != .string_lit) continue;
+                return !(self.stringLiteralAssignableToType(literal.string_lit, pair[1]) catch true);
+            }
+            return false;
+        }
+        for ([_][2]DiscriminantDomain{ .{ a_domain, b_domain }, .{ b_domain, a_domain } }) |pair| {
+            switch (pair[0]) {
+                .null_t, .undefined_t, .void_t => {
+                    if (pair[0] == .void_t and pair[1] == .undefined_t) return false;
+                    if (pair[0] == .undefined_t and pair[1] == .void_t) return false;
+                    return self.strict_flags.strict_null_checks;
+                },
+                else => {},
             }
         }
-        return true;
+        // An object type can brand a primitive: `string & { tag: 1 }`.
+        return a_domain != .structured and b_domain != .structured;
+    }
+
+    /// tsgo keeps `{ k: T } & (A | B)` as the union `{ k: T } & A | { k: T } & B`,
+    /// and `getReducedType` then drops each arm whose discriminants conflict.
+    /// Home keeps the intersection, so this distributes it on demand. Returns
+    /// the reduced type, or null when no arm drops out.
+    fn distributeDiscriminatedIntersection(self: *Checker, t: TypeId) CheckError!?TypeId {
+        if (t < types.Primitive.first_dynamic or t >= self.interner.pool.typeCount()) return null;
+        const flags = self.interner.pool.flagsOf(t);
+        if (!flags.is_intersection or flags.is_union) return null;
+        if (self.perf_caches.discriminated_intersections.get(t)) |cached| return if (cached == t) null else cached;
+        const defer_before = self.instantiation_defer_events;
+        const reduced = try self.distributeDiscriminatedIntersectionUncached(t, 0);
+        if (defer_before == self.instantiation_defer_events and !self.type_instantiation_overflow) {
+            try self.perf_caches.discriminated_intersections.put(self.gpa, t, reduced orelse t);
+        }
+        return reduced;
+    }
+
+    fn distributeDiscriminatedIntersectionUncached(self: *Checker, t: TypeId, depth: u8) CheckError!?TypeId {
+        if (depth >= 4) return null;
+        const resolved = try self.resolveGenericType(t);
+        if (resolved >= self.interner.pool.typeCount()) return null;
+        const flags = self.interner.pool.flagsOf(resolved);
+        if (!flags.is_intersection or flags.is_union) return null;
+        const members = try self.gpa.dupe(TypeId, self.interner.intersectionMembers(resolved));
+        defer self.gpa.free(members);
+
+        // Each row is one arm of the distribution so far, with `members.len`
+        // columns. Pruning after every union keeps the product small.
+        var rows: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer rows.deinit(self.gpa);
+        try rows.appendSlice(self.gpa, members);
+        var parts: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer parts.deinit(self.gpa);
+        var changed = false;
+        for (members, 0..) |member, column| {
+            if (!self.unionDiscriminatesIntersection(members, column)) continue;
+            const variants = try self.gpa.dupe(TypeId, self.interner.unionMembers(member));
+            defer self.gpa.free(variants);
+            if (rows.items.len / members.len * variants.len > max_discriminated_arms) return null;
+            var next: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer next.deinit(self.gpa);
+            var row_start: usize = 0;
+            while (row_start < rows.items.len) : (row_start += members.len) {
+                const row = rows.items[row_start..][0..members.len];
+                for (variants) |variant| {
+                    row[column] = variant;
+                    try self.collectIntersectionParts(row, &parts);
+                    if (self.intersectionPartsNeverReduction(parts.items) != null) {
+                        changed = true;
+                        continue;
+                    }
+                    try next.appendSlice(self.gpa, row);
+                }
+            }
+            std.mem.swap(std.ArrayListUnmanaged(TypeId), &rows, &next);
+        }
+        if (!changed) return null;
+
+        var arms: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer arms.deinit(self.gpa);
+        var row_start: usize = 0;
+        while (row_start < rows.items.len) : (row_start += members.len) {
+            try self.collectIntersectionParts(rows.items[row_start..][0..members.len], &parts);
+            const arm = self.interner.internIntersection(parts.items) catch return error.OutOfMemory;
+            const reduced = (try self.distributeDiscriminatedIntersectionUncached(arm, depth + 1)) orelse arm;
+            if (reduced != types.Primitive.never) try self.appendUniqueTypeId(&arms, reduced);
+        }
+        return switch (arms.items.len) {
+            0 => types.Primitive.never,
+            1 => arms.items[0],
+            else => self.interner.internUnion(arms.items) catch return error.OutOfMemory,
+        };
+    }
+
+    const max_discriminated_arms = 1 << 12;
+
+    /// Replace `out` with the constituents of `row`, nested intersections
+    /// flattened.
+    fn collectIntersectionParts(self: *Checker, row: []const TypeId, out: *std.ArrayListUnmanaged(TypeId)) CheckError!void {
+        out.clearRetainingCapacity();
+        for (row) |part| {
+            const flags = self.interner.pool.flagsOf(part);
+            if (flags.is_intersection and !flags.is_union) {
+                for (self.interner.intersectionMembers(part)) |nested| try out.append(self.gpa, nested);
+            } else {
+                try out.append(self.gpa, part);
+            }
+        }
+    }
+
+    /// Whether `members[column]` is a union with a variant that shares a
+    /// literal-typed property with another constituent, so that distributing
+    /// over it can rule out an arm.
+    fn unionDiscriminatesIntersection(self: *Checker, members: []const TypeId, column: usize) bool {
+        const union_t = members[column];
+        if (union_t >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(union_t).is_union) return false;
+        for (self.interner.unionMembers(union_t)) |variant| {
+            if (self.variantDiscriminatesIntersection(variant, members, column)) return true;
+        }
+        return false;
+    }
+
+    fn variantDiscriminatesIntersection(self: *Checker, variant: TypeId, members: []const TypeId, column: usize) bool {
+        const flags = self.interner.pool.flagsOf(variant);
+        if (flags.is_union) return false;
+        if (flags.is_intersection) {
+            for (self.interner.intersectionMembers(variant)) |part| {
+                if (self.variantDiscriminatesIntersection(part, members, column)) return true;
+            }
+            return false;
+        }
+        for (self.interner.objectMembers(variant)) |property| {
+            const literal = self.typeIsLiteralDiscriminant(property.type);
+            for (members, 0..) |other, i| {
+                if (i != column and self.constituentHasDiscriminant(other, property.name, literal, 0)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether `t` declares `name`, with a literal type unless `any_type`.
+    fn constituentHasDiscriminant(self: *Checker, t: TypeId, name: hir_mod.StringId, any_type: bool, depth: u8) bool {
+        if (depth >= 4 or t >= self.interner.pool.typeCount()) return false;
+        const flags = self.interner.pool.flagsOf(t);
+        if (flags.is_union or flags.is_intersection) {
+            const members = if (flags.is_union) self.interner.unionMembers(t) else self.interner.intersectionMembers(t);
+            for (members) |member| if (self.constituentHasDiscriminant(member, name, any_type, depth + 1)) return true;
+            return false;
+        }
+        const property = self.interner.objectMemberInfo(t, name) orelse return false;
+        return any_type or self.typeIsLiteralDiscriminant(property.type);
     }
 
     /// tsc `isConflictingPrivateProperty`: a synthetic intersection
@@ -129706,7 +130026,12 @@ pub const Checker = struct {
                 // narrowing/index lookups so the diagnostic fires
                 // even when the resolved type is identical inside
                 // and outside the class.
-                const access_obj_t = self.typeParameterBaseConstraint(obj_t) orelse obj_t;
+                const apparent_obj_t = self.typeParameterBaseConstraint(obj_t) orelse obj_t;
+                const access_obj_t = (try self.distributeDiscriminatedIntersection(apparent_obj_t)) orelse apparent_obj_t;
+                if (access_obj_t == types.Primitive.never) {
+                    try self.reportPropertyDoesNotExistOnType(node, m.name, access_obj_t);
+                    break :blk try self.recordUnmodeledAny(node);
+                }
                 const missing_access_obj_t = if (obj_t < self.interner.pool.typeCount() and
                     self.interner.pool.flagsOf(obj_t).is_type_parameter and
                     self.hir.kindOf(m.object) != .call_expr)
@@ -137322,7 +137647,7 @@ pub const Checker = struct {
                     try self.appendUniqueTypeId(&return_types, expression_t);
                 }
                 const return_t = switch (return_types.items.len) {
-                    0 => types.Primitive.void_t,
+                    0 => self.valuelessBlockBodyReturnType(f.body),
                     1 => return_types.items[0],
                     else => self.interner.internUnion(return_types.items) catch return error.OutOfMemory,
                 };
@@ -152711,7 +153036,16 @@ pub const Checker = struct {
             const disc_t = self.interner.objectMember(static_t, prop_name) orelse return;
             if (!self.isUnitDiscriminantType(disc_t)) return;
         }
-        if (is_intersection and !is_union) {
+        if (is_intersection and !is_union and !self.perf_caches.discriminated_arms.contains(static_t)) {
+            if (try self.distributeDiscriminatedIntersection(static_t)) |reduced| {
+                // Only a union has arms left to rule out. tsc leaves
+                // `(A | B) & { kind: "a" }`, already just A, as it is.
+                if (reduced >= self.interner.pool.typeCount() or !self.interner.pool.flagsOf(reduced).is_union) return;
+                for (self.interner.unionMembers(reduced)) |arm| {
+                    try self.perf_caches.discriminated_arms.put(self.gpa, arm, {});
+                }
+                return self.applyDiscriminatedNarrowByType(obj_name, reduced, prop_name, lit_t, positive);
+            }
             if (try self.narrowIntersectionByDiscriminant(static_t, prop_name, lit_t, positive)) |narrowed| {
                 try self.recordNarrow(obj_name, narrowed);
             }
@@ -172347,8 +172681,7 @@ pub const Checker = struct {
                 defer return_expressions.deinit(self.gpa);
                 try self.collectReturnExpressions(function.body, &return_expressions);
                 if (return_expressions.items.len == 0) {
-                    if (self.statementDefinitelyExits(function.body)) return true;
-                    return try self.checkerAssignableTo(types.Primitive.void_t, target_return);
+                    return try self.checkerAssignableTo(self.valuelessBlockBodyReturnType(function.body), target_return);
                 }
                 for (return_expressions.items) |return_expression| {
                     var return_t = self.hir.typeOf(return_expression);
@@ -184385,7 +184718,7 @@ pub const Checker = struct {
         const flags = self.interner.pool.flagsOf(original);
         if (!flags.is_keyof or flags.is_union or flags.is_intersection) return types.Primitive.none;
         const k = self.interner.pool.keyof_payloads.items[self.interner.pool.payloadOf(original)];
-        return self.substituteType(k.operand, subs);
+        return self.reduceNeverIntersectionsForAssignability(try self.substituteType(k.operand, subs));
     }
 
     fn mappedTemplateKeyTypeParameter(self: *Checker, template: TypeId) TypeId {
@@ -196521,6 +196854,10 @@ pub const Checker = struct {
     ) CheckError!?TypeId {
         const expanded_object = try self.resolveGenericType(object_t);
         if (expanded_object != object_t) return self.resolveObjectIndexedAccessTypeWithOptions(expanded_object, index_t, options);
+        if (try self.distributeDiscriminatedIntersection(object_t)) |reduced| {
+            if (reduced == types.Primitive.never) return types.Primitive.never;
+            return self.resolveObjectIndexedAccessTypeWithOptions(reduced, index_t, options);
+        }
         const obj = (try self.nonNullableIntersectionConstraint(object_t)) orelse
             self.typeParameterConstraint(object_t) orelse
             object_t;
@@ -199345,7 +199682,7 @@ pub const Checker = struct {
             defer ret_types.deinit(self.gpa);
             try self.collectReturnTypes(f.body, &ret_types);
             ret_t = if (ret_types.items.len == 0)
-                types.Primitive.void_t
+                self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
                 ret_types.items[0]
             else
@@ -199514,7 +199851,7 @@ pub const Checker = struct {
                 defer ret_types.deinit(self.gpa);
                 try self.collectReturnTypes(f.body, &ret_types);
                 break :blk if (ret_types.items.len == 0)
-                    types.Primitive.void_t
+                    self.valuelessBlockBodyReturnType(f.body)
                 else if (ret_types.items.len == 1)
                     ret_types.items[0]
                 else
@@ -199572,7 +199909,7 @@ pub const Checker = struct {
             defer ret_types.deinit(self.gpa);
             try self.collectReturnTypes(f.body, &ret_types);
             ret_t = if (ret_types.items.len == 0)
-                types.Primitive.void_t
+                self.valuelessBlockBodyReturnType(f.body)
             else if (ret_types.items.len == 1)
                 ret_types.items[0]
             else
@@ -212165,7 +212502,9 @@ pub const Checker = struct {
             var reduced_members: std.ArrayListUnmanaged(TypeId) = .empty;
             defer reduced_members.deinit(self.gpa);
             var changed = false;
-            for (self.interner.unionMembers(t)) |member| {
+            const members = try self.gpa.dupe(TypeId, self.interner.unionMembers(t));
+            defer self.gpa.free(members);
+            for (members) |member| {
                 const reduced = try self.reduceNeverIntersectionsForAssignability(member);
                 if (reduced != member) changed = true;
                 if (reduced == types.Primitive.never) {
@@ -212181,7 +212520,10 @@ pub const Checker = struct {
                 else => self.interner.internUnion(reduced_members.items) catch return error.OutOfMemory,
             };
         }
-        if (flags.is_intersection and self.intersectionReducesToNeverForAssignability(t)) return types.Primitive.never;
+        if (flags.is_intersection) {
+            if (self.intersectionReducesToNeverForAssignability(t)) return types.Primitive.never;
+            if (try self.distributeDiscriminatedIntersection(t)) |reduced| return reduced;
+        }
         return t;
     }
 
@@ -249945,6 +250287,32 @@ test "checker: throw-only block-bodied arrow infers never" {
     for (s.checker.diagnostics.items) |d| {
         try T.expect(d.code != TsCodes.argument_type_mismatch);
     }
+}
+
+test "checker: callback bodies without return values infer never only when the end is unreachable" {
+    const s = try newSetup(
+        \\declare function plain(cb: () => string): void;
+        \\declare function contextual(cb: (e: any) => string): void;
+        \\declare function infer<R = never>(cb?: ((e: any) => R | { v: R }) | undefined | null): R;
+        \\plain(() => { throw 1; });
+        \\contextual((e) => { throw e; });
+        \\contextual(function (e) { throw e; });
+        \\contextual((e) => { if (e) { throw e; } else { throw 1; } });
+        \\const inferred: string = infer((e) => { throw e; });
+        \\plain(() => { return; });
+        \\contextual((e) => { if (e) return; throw e; });
+        \\contextual((e) => { if (e) throw e; });
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true });
+    try s.checker.checkSourceFile(s.root);
+    var mismatches: usize = 0;
+    for (s.checker.diagnostics.items) |d| {
+        try T.expectEqual(TsCodes.argument_type_mismatch, d.code);
+        try T.expect(std.mem.indexOf(u8, d.message, "=> void' is not assignable") != null);
+        mismatches += 1;
+    }
+    try T.expectEqual(@as(usize, 3), mismatches);
 }
 
 test "checker: noUncheckedIndexedAccess widens arr[i] with undefined" {
@@ -303094,6 +303462,149 @@ test "checker: never-intersection private reduction needs the property in multip
     defer destroySetup(s);
     try s.checker.checkSourceFile(s.root);
     try T.expectEqual(@as(usize, 0), checkerCountChainCode(s, TsCodes.intersection_reduced_never_private));
+}
+
+/// Check `source` and require exactly the diagnostics in `expected`, each
+/// written as `line:code`.
+fn expectDiscriminantReduction(source: []const u8, expected: []const []const u8) !void {
+    const s = try newSetup(source);
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true });
+    try s.checker.checkSourceFile(s.root);
+    var actual: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (actual.items) |text| T.allocator.free(text);
+        actual.deinit(T.allocator);
+    }
+    for (s.checker.diagnostics.items) |d| {
+        const pos = d.pos orelse s.hir.spanOf(d.node).start;
+        const line = 1 + std.mem.count(u8, source[0..pos], "\n");
+        try actual.append(T.allocator, try std.fmt.allocPrint(T.allocator, "{d}:{d}", .{ line, d.code }));
+    }
+    errdefer for (s.checker.diagnostics.items) |d| std.debug.print("TS{d}: {s}\n", .{ d.code, d.message });
+    try T.expectEqual(expected.len, actual.items.len);
+    for (expected, actual.items) |want, got| try T.expectEqualStrings(want, got);
+}
+
+test "checker: an enum discriminant reduces a generic intersection for property access" {
+    try expectDiscriminantReduction(
+        \\enum Kind { A, B }
+        \\type Gen<T extends Kind> = { v: T } & ({ v: Kind.A; a: string } | { v: Kind.B; b: number });
+        \\declare const x: Gen<Kind.A>;
+        \\const ok: string = x.a;
+        \\const wrong: number = x.a;
+        \\x.b;
+        \\const element: string = x["a"];
+        \\const { a } = x;
+        \\const destructured: string = a;
+        \\const indexed: Gen<Kind.B>["b"] = 1;
+        \\declare const open: Gen<Kind>;
+        \\open.a;
+    , &.{ "5:2322", "6:2339", "12:2339" });
+}
+
+test "checker: a string literal discriminant reduces a generic intersection for property access" {
+    try expectDiscriminantReduction(
+        \\type Gen<T extends string> = { kind: T } & ({ kind: "a"; a: number } | { kind: "b"; b: number } | { kind: "c"; a: string });
+        \\declare const one: Gen<"a">;
+        \\const n: number = one.a;
+        \\one.b;
+        \\declare const two: Gen<"a" | "c">;
+        \\const u: string | number = two.a;
+        \\const narrow: number = two.a;
+        \\two.b;
+        \\declare const none: Gen<"z">;
+        \\none.kind;
+        \\function f<T extends "a">(x: { kind: T } & ({ kind: "a"; a: number } | { kind: "b"; b: number })) { x.a; }
+        \\function g<T extends string>(x: { kind: T } & ({ kind: "a"; a: number } | { kind: "b"; b: number })) { x.a; }
+    , &.{ "4:2339", "7:2322", "8:2339", "10:2339", "12:2339" });
+}
+
+test "checker: keyof reads the reduced discriminated intersection" {
+    try expectDiscriminantReduction(
+        \\enum Kind { A, B }
+        \\type ByEnum<T extends Kind> = { v: T } & ({ v: Kind.A; a: string } | { v: Kind.B; b: string });
+        \\const e1: keyof ByEnum<Kind.A> = "a";
+        \\const e2: keyof ByEnum<Kind.A> = "v";
+        \\const e3: keyof ByEnum<Kind.A> = "b";
+        \\type ByString<T extends string> = { kind: T } & ({ kind: "a"; a: 1 } | { kind: "b"; b: 1 });
+        \\const s1: keyof ByString<"b"> = "b";
+        \\const s2: keyof ByString<"b"> = "a";
+        \\const s3: keyof ({ kind: "a" } & ({ kind: "a"; a: 1 } | { kind: "b"; b: 1 })) = "a";
+        \\const s4: keyof ByString<"a" | "b"> = "a";
+    , &.{ "5:2322", "8:2322", "10:2322" });
+}
+
+test "checker: a mapped type takes its keys from the reduced discriminated intersection" {
+    try expectDiscriminantReduction(
+        \\enum Kind { A, B }
+        \\type ByEnum<T extends Kind> = { v: T } & ({ v: Kind.A; a: string } | { v: Kind.B; b: string });
+        \\type MapEnum<T extends Kind> = { [P in keyof ByEnum<T>]: number };
+        \\const e1: MapEnum<Kind.A> = { v: 1, a: 2 };
+        \\const e2: MapEnum<Kind.A> = { v: 1, a: 2, b: 3 };
+        \\declare let ea: MapEnum<Kind.A>;
+        \\declare let eb: MapEnum<Kind.B>;
+        \\ea = eb;
+        \\type ByString<T extends string> = { kind: T } & ({ kind: "a"; a: 1 } | { kind: "b"; b: 1 });
+        \\type MapString<T extends string> = { [P in keyof ByString<T>]: P };
+        \\declare const s1: MapString<"b">;
+        \\s1.b;
+        \\s1.a;
+        \\type Direct = { [P in keyof ({ kind: "a" } & ({ kind: "a"; a: 1 } | { kind: "b"; b: 1 }))]: 1 };
+        \\declare const d: Direct;
+        \\d.a;
+        \\d.b;
+    , &.{ "5:2353", "8:2741", "13:2339", "17:2339" });
+}
+
+test "checker: discriminant narrowing starts from the reduced intersection" {
+    try expectDiscriminantReduction(
+        \\type Value = { type: "number"; value: number } | { type: "string"; value: string } | { type: "boolean"; value: boolean };
+        \\function one(x: Value & { type: "number" }) {
+        \\  if (x.type === "number") { const a: number = x.value; } else { const b: number = x.value; }
+        \\  switch (x.type) { case "number": x.value.toFixed(); break; default: x.value; }
+        \\}
+        \\function two(x: Value & { type: "number" | "string" }) {
+        \\  if (x.type === "number") { const a: number = x.value; } else { const b: string = x.value; }
+        \\  if (x.type === "number") { const a: string = x.value; }
+        \\  if (x.type !== "number") { const a: number = x.value; }
+        \\}
+        \\function exhaustive(x: Value & { type: "number" | "string" }) {
+        \\  switch (x.type) { case "number": break; case "string": break; default: { const n: never = x; } }
+        \\  if (x.type === "number") {} else if (x.type === "string") { const s: string = x.value; } else { const n: never = x; }
+        \\  switch (x.type) { case "number": break; default: { const n: never = x; } }
+        \\}
+        \\function fixed(x: { type: "number"; value: number } & { extra: 1 }) {
+        \\  if (x.type === "number") {} else { x.value; }
+        \\}
+    , &.{ "8:2322", "9:2322", "14:2322" });
+}
+
+test "checker: only conflicting unit types reduce a discriminated intersection" {
+    // Each expectation is the answer of tsc 5.9.3.
+    try expectDiscriminantReduction(
+        \\type Overlap = { k: "a" | "b" } & ({ k: "b" | "c"; x: 1 } | { k: "d"; y: 1 });
+        \\declare const overlap: Overlap; overlap.x;
+        \\type Branded = { k: "a" } & ({ k: { z: 1 }; x: 1 } | { k: "b"; y: 1 });
+        \\declare const branded: Branded; branded.x;
+        \\type Optional = { k: "a" } & ({ k?: "b"; x: 1 } | { k?: "a"; y: 1 });
+        \\declare const optional: Optional; optional.y;
+        \\type AllOptional = { k?: "a" } & ({ k?: "b"; x: 1 } | { k?: "a"; y: 1 });
+        \\declare const allOptional: AllOptional; allOptional.y;
+        \\type Bool = { ok: true } & ({ ok: true; v: 1 } | { ok: false; e: 1 });
+        \\declare const bool: Bool; bool.v;
+        \\type Nullish = { t: null } & ({ t: null; v: 1 } | { t: undefined; e: 1 });
+        \\declare const nullish: Nullish; nullish.v;
+        \\type NoLiteral = { t: string } & ({ t: string; v: 1 } | { t: number; e: 1 });
+        \\declare const noLiteral: NoLiteral; noLiteral.v;
+        \\type Two = { a: 1; b: 1 } & ({ a: 1; x: 1 } | { a: 2; y: 1 }) & ({ b: 1; p: 1 } | { b: 2; q: 1 });
+        \\declare const two: Two; two.x; two.p;
+        \\type Nested = { c: { d: 1 } } & ({ c: { d: 1 }; x: 1 } | { c: { d: 2 }; y: 1 });
+        \\declare const nested: Nested; nested.x;
+        \\type Pattern = { t: `x${string}` } & ({ t: "xa"; v: 1 } | { t: "ya"; e: 1 });
+        \\declare const pattern: Pattern; pattern.v;
+        \\pattern.e;
+    , &.{ "8:2339", "14:2339", "18:2339", "21:2339" });
 }
 
 // =============================================================================

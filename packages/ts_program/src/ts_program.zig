@@ -28248,6 +28248,68 @@ test "Program: Promise augmentation preserves awaited values across declaration 
     }
 }
 
+test "Program: a promise callback that always throws infers never" {
+    const promise =
+        \\interface PromiseLike<T> { then<TResult1 = T, TResult2 = never>(onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null, onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | undefined | null): PromiseLike<TResult1 | TResult2>; }
+        \\export interface Task<T> {
+        \\  value: T;
+        \\  then<TResult1 = T, TResult2 = never>(onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | undefined | null, onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | undefined | null): Task<TResult1 | TResult2>;
+        \\  catch<TResult = never>(onrejected?: ((reason: any) => TResult | PromiseLike<TResult>) | undefined | null): Task<T | TResult>;
+        \\}
+        \\export declare const task: Task<number>;
+        \\export declare const promise: Promise<number>;
+        \\
+    ;
+    const Case = struct { body: []const u8, codes: []const u32 };
+    const cases = [_]Case{
+        .{ .body = "const ok: number = task.catch((err) => { throw err; }).value;", .codes = &.{} },
+        .{ .body = "const ok: number = task.catch(function (err) { throw err; }).value;", .codes = &.{} },
+        .{ .body = "async function f() { const ok: number = await promise.then((v) => v, (err) => { throw err; }); }", .codes = &.{} },
+        .{ .body = "async function f() { const ok: string = await promise.then((v) => { throw v; }); }", .codes = &.{} },
+        .{ .body = "async function f() { const ok: number = await promise.catch((err) => { throw err; }); }", .codes = &.{} },
+        // A reachable end or a bare `return;` still contributes `void`.
+        .{ .body = "const bad: number = task.catch((err) => { if (err) throw err; }).value;", .codes = &.{2322} },
+        .{ .body = "const bad: number = task.catch((err) => { if (err) return; throw err; }).value;", .codes = &.{2322} },
+    };
+    for ([_]bool{ true, false }) |two_files| {
+        for (cases) |case| {
+            const main = try std.mem.concat(T.allocator, u8, &.{
+                if (two_files) "import { task, promise } from './dep';\n" else promise,
+                case.body,
+            });
+            defer T.allocator.free(main);
+            var vfs = ts_resolver.VirtualFs.init(T.allocator);
+            defer vfs.deinit();
+            try vfs.addFile("/dep.ts", promise);
+            try vfs.addFile("/main.ts", main);
+            var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+            defer resolver.deinit();
+            var program = Program.init(T.allocator, &resolver);
+            defer program.deinit();
+            var exports = SourceExportResolver{
+                .resolver = &resolver,
+                .program = &program,
+                .arena = std.heap.ArenaAllocator.init(T.allocator),
+            };
+            defer exports.arena.deinit();
+            if (two_files) _ = try program.add("/dep.ts", promise);
+            const main_id = try program.add("/main.ts", main);
+            try program.compileAll(.{
+                .no_emit = true,
+                .strict = true,
+                .external_resolver = .{ .ptr = &exports, .vtable = &SourceExportResolver.vtable },
+            });
+            const diagnostics = program.fileById(main_id).compilation.?.diagnostics.items;
+            errdefer {
+                std.debug.print("two_files={}: {s}\n", .{ two_files, case.body });
+                for (diagnostics) |d| std.debug.print("  TS{d}: {s}\n", .{ d.code, d.message });
+            }
+            try T.expectEqual(case.codes.len, diagnostics.len);
+            for (case.codes, diagnostics) |code, d| try T.expectEqual(code, d.code);
+        }
+    }
+}
+
 test "Program: constrained conditional callback contexts and deferred relations (#997)" {
     const globals_source = "interface Array<T>{} interface Boolean{} interface CallableFunction{} interface Function{} interface IArguments{} interface NewableFunction{} interface Number{} interface Object{} interface RegExp{} interface String{} interface Promise<T>{} interface PromiseConstructor{} interface SymbolConstructor{}\n";
     const Case = struct {

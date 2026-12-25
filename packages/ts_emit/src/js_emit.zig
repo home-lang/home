@@ -29,6 +29,8 @@ const hir_mod = @import("hir");
 const string_interner = @import("string_interner");
 const string_literal = @import("ts_checker").string_literal;
 const js_identifiers = @import("js_identifiers");
+const jsx_text = @import("jsx_text.zig");
+pub const import_uses = @import("import_uses.zig");
 
 pub const Hir = hir_mod.Hir;
 pub const NodeId = hir_mod.NodeId;
@@ -187,6 +189,8 @@ pub const Options = struct {
     /// Fragment expression for classic mode (matches tsc's
     /// `jsxFragmentFactory`, default `"React.Fragment"`).
     jsx_fragment_factory: []const u8 = "React.Fragment",
+    /// Package the automatic runtimes come from (tsc's `jsxImportSource`).
+    jsx_import_source: []const u8 = "react",
     /// ES target — selects which downlevel transforms apply.
     es_target: EsTarget = .esnext,
     /// Module emit format. `esm` (default) keeps `import`/`export`;
@@ -401,6 +405,23 @@ const LiveImportBinding = struct {
     imported: ?[]const u8,
 };
 
+/// Sets which of the names in `uses` the output would refer to. Printing knows
+/// about scopes and leaves types out, so this prints the file and discards it.
+pub fn countImportUses(gpa: std.mem.Allocator, hir: *const Hir, interner: *const string_interner.Interner, root: NodeId, options: Options, uses: *import_uses.Uses) !void {
+    var settings = options;
+    settings.module_kind = .commonjs;
+    settings.live_cjs_imports = false;
+    settings.commonjs_import_binding = null;
+    settings.commonjs_eval_deps_binding = null;
+    settings.source_map = null;
+    var printer = Printer.init(gpa, hir, interner, settings);
+    defer printer.deinit();
+    printer.uses = uses;
+    var names = uses.keyIterator();
+    while (names.next()) |name| try printer.live_imports.put(gpa, name.*, .{ .ns_temp = "_", .imported = "_" });
+    try printer.printSourceFile(root);
+}
+
 pub const Printer = struct {
     gpa: std.mem.Allocator,
     hir: *const Hir,
@@ -445,6 +466,9 @@ pub const Printer = struct {
     /// True when the previous token-output ended with a position where
     /// inserting a newline would alter ASI semantics.
     pending_break: bool,
+    /// Keeps the names of the JSX runtime apart from the file's own.
+    jsx_suffix: [12]u8 = undefined,
+    jsx_suffix_len: usize = 0,
     /// Generated-line of the next byte we'll write (0-based).
     gen_line: u32,
     /// Generated-column of the next byte we'll write (0-based).
@@ -545,6 +569,8 @@ pub const Printer = struct {
     shadow_counts: std.AutoHashMapUnmanaged(StringId, u32) = .empty,
     /// Flat undo stack of shadowed `StringId`s pushed by enclosing scopes.
     shadow_stack: std.ArrayListUnmanaged(StringId) = .empty,
+    /// Set to find out which imports are needed; see `countImportUses`.
+    uses: ?*import_uses.Uses = null,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -608,7 +634,11 @@ pub const Printer = struct {
         if (self.shadow_counts.get(name)) |cnt| {
             if (cnt > 0) return null;
         }
-        return self.live_imports.get(name);
+        const binding = self.live_imports.get(name) orelse return null;
+        if (self.uses) |uses| {
+            if (uses.getPtr(name)) |used| used.* = true;
+        }
+        return binding;
     }
 
     fn writeLiveImportRef(self: *Printer, binding: LiveImportBinding) !void {
@@ -1179,21 +1209,6 @@ pub const Printer = struct {
             try self.write("import { __assign, __asyncDelegator, __asyncGenerator, __asyncValues, __await, __awaiter, __decorate, __esDecorate, __extends, __generator, __metadata, __param, __importDefault, __importStar, __rest, __runInitializers, __values } from \"tslib\";");
             try self.write(self.options.newline);
         }
-        // §4.A.10 — auto-import the runtime helpers when the file
-        // uses any JSX *and* the runtime mode is automatic. The
-        // imports land before any user-level statement so they're
-        // visible to the lowered JSX expressions below.
-        const needs_auto_jsx_import = (self.options.jsx_runtime == .automatic or
-            self.options.jsx_runtime == .automatic_dev) and
-            anyJsxIn(self.hir, root);
-        if (needs_auto_jsx_import) {
-            const helpers: []const u8 = if (self.options.jsx_runtime == .automatic_dev)
-                "import { jsxDEV as _jsxDEV, Fragment as _Fragment } from \"react/jsx-dev-runtime\";"
-            else
-                "import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from \"react/jsx-runtime\";";
-            try self.write(helpers);
-            try self.write(self.options.newline);
-        }
         // ECMA-262 Source Text Module InitializeEnvironment initializes import
         // bindings before module code, regardless of declaration position.
         // This host has already evaluated the static dependencies. Ordinary
@@ -1201,7 +1216,11 @@ pub const Printer = struct {
         const initialize_host_imports = self.options.module_kind == .commonjs and
             (self.options.commonjs_import_binding != null or self.options.live_cjs_imports);
         var first_statement: usize = 0;
-        if (initialize_host_imports) {
+        // §4.A.10 — the automatic JSX runtime is imported ahead of the file's
+        // own imports, so it is there for every lowered element below.
+        const jsx_runtime = self.usesJsxRuntime();
+        if (jsx_runtime) try self.chooseJsxSuffix();
+        if (initialize_host_imports or jsx_runtime) {
             // Preserve a source directive prologue ahead of the binding prelude.
             while (first_statement < stmts.len and self.hir.kindOf(stmts[first_statement]) == .literal_string) : (first_statement += 1) {
                 try self.emitLeadingJsDoc(stmts[first_statement]);
@@ -1212,10 +1231,12 @@ pub const Printer = struct {
             // exported top-level FunctionDeclarations and re-export bindings
             // before any dependency body executes so cyclic importers observe
             // live function exports (including through `export *` / named re-exports).
-            if (self.hoistsCjsFunctionExports()) {
+            if (initialize_host_imports and self.hoistsCjsFunctionExports()) {
                 try self.emitHoistedCjsPrelude(stmts[first_statement..], self.options.commonjs_eval_deps_binding);
             }
-            for (stmts[first_statement..]) |stmt| {
+            if (jsx_runtime) try self.printJsxRuntimeImports();
+            const host_imports: []const NodeId = if (initialize_host_imports) stmts[first_statement..] else &.{};
+            for (host_imports) |stmt| {
                 if (self.hir.kindOf(stmt) != .import_decl) continue;
                 const imp = hir_mod.importOf(self.hir, stmt);
                 if (imp.is_type_only or imp.is_require_equals) continue;
@@ -1872,8 +1893,8 @@ pub const Printer = struct {
 
     fn printVarDecl(self: *Printer, node: NodeId) anyerror!void {
         const kind = self.hir.kindOf(node);
-        const kw = self.varDeclKeyword(kind);
         const v = hir_mod.varDeclOf(self.hir, node);
+        const kw = self.varDeclKeyword(kind, v);
         // Destructuring binding: `const { a } = obj` / `const [x] = arr`.
         // Destructuring is ES2015 syntax — at ES2015+ keep it NATIVE (as
         // tsc / Bun's printer do). Only below ES2015 (ES5/ES3) do we lower
@@ -1911,7 +1932,12 @@ pub const Printer = struct {
         try self.writeSemi();
     }
 
-    fn varDeclKeyword(self: *const Printer, kind: hir_mod.NodeKind) []const u8 {
+    fn varDeclKeyword(self: *const Printer, kind: hir_mod.NodeKind, v: hir_mod.VarDeclPayload) []const u8 {
+        // The disposal at the end of the scope is part of what these mean.
+        if (self.options.es_target != .es5) {
+            if (v.is_await_using) return "await using";
+            if (v.is_using) return "using";
+        }
         // ES5 has no block-scoped declarations — collapse `let`/`const`
         // to `var`. Block-scoping rewrites for shadowed names are
         // deferred; v0 trusts user code not to rely on TDZ.
@@ -1934,11 +1960,11 @@ pub const Printer = struct {
         if (self.options.es_target == .es5 and v.name != hir_mod.none_node_id and include_init) {
             const nk = self.hir.kindOf(v.name);
             if (nk == .object_pattern or nk == .array_pattern) {
-                try self.printDestructuringVarDeclHeader(self.varDeclKeyword(kind), v.name, v.init);
+                try self.printDestructuringVarDeclHeader(self.varDeclKeyword(kind, v), v.name, v.init);
                 return;
             }
         }
-        try self.write(self.varDeclKeyword(kind));
+        try self.write(self.varDeclKeyword(kind, v));
         try self.write(" ");
         if (v.name != hir_mod.none_node_id) try self.printBindingName(v.name);
         if (include_init and v.init != hir_mod.none_node_id) {
@@ -8790,6 +8816,7 @@ pub const Printer = struct {
         const imp = hir_mod.importOf(self.hir, node);
         // Type-only imports erase entirely.
         if (imp.is_type_only) return;
+        if (self.uses != null and !imp.is_require_equals) return;
         // `import name = require("m")` → `const name = require("m");`
         // (the require form, regardless of module kind).
         if (imp.is_require_equals and imp.default_binding != hir_mod.none_node_id) {
@@ -8817,7 +8844,8 @@ pub const Printer = struct {
             try self.printExpression(imp.namespace_binding);
             any_local = true;
         }
-        const named = hir_mod.importNamed(self.hir, node);
+        const named = try self.valueSpecifiers(hir_mod.importNamed(self.hir, node));
+        defer self.gpa.free(named);
         if (named.len > 0) {
             if (any_local) try self.write(", ");
             try self.write("{ ");
@@ -8853,6 +8881,16 @@ pub const Printer = struct {
         try self.writeSemi();
     }
 
+    /// `import { type A, b }` only binds `b`.
+    fn valueSpecifiers(self: *Printer, named: []const NodeId) ![]NodeId {
+        var kept: std.ArrayListUnmanaged(NodeId) = .empty;
+        errdefer kept.deinit(self.gpa);
+        for (named) |node| {
+            if (self.hir.kindOf(node) == .import_specifier and !hir_mod.importSpecifierOf(self.hir, node).is_type_only) try kept.append(self.gpa, node);
+        }
+        return kept.toOwnedSlice(self.gpa);
+    }
+
     fn printStaticImport(self: *Printer, module: []const u8) !void {
         try self.write(self.options.commonjs_import_binding orelse "require");
         try self.write("(\"");
@@ -8867,7 +8905,8 @@ pub const Printer = struct {
 
     fn printImportCjs(self: *Printer, node: NodeId, imp: hir_mod.ImportPayload) !void {
         const module_str = self.interner.get(imp.raw_module orelse imp.module);
-        const named = hir_mod.importNamed(self.hir, node);
+        const named = try self.valueSpecifiers(hir_mod.importNamed(self.hir, node));
+        defer self.gpa.free(named);
         const has_default = imp.default_binding != hir_mod.none_node_id;
         const has_namespace = imp.namespace_binding != hir_mod.none_node_id;
         const has_named = named.len > 0;
@@ -9098,7 +9137,8 @@ pub const Printer = struct {
             try self.writeSemi();
             return;
         }
-        const named = hir_mod.exportNamed(self.hir, node);
+        const named = try self.valueSpecifiers(hir_mod.exportNamed(self.hir, node));
+        defer self.gpa.free(named);
         try self.write("{ ");
         for (named, 0..) |spec, i| {
             if (i > 0) try self.write(", ");
@@ -9623,6 +9663,7 @@ pub const Printer = struct {
         for (hir_mod.exportNamed(self.hir, stmt)) |spec| {
             if (self.hir.kindOf(spec) != .import_specifier) continue;
             const sp = hir_mod.importSpecifierOf(self.hir, spec);
+            if (sp.is_type_only) continue;
             try self.printCjsExportGetterStart(self.interner.get(sp.local));
             try self.printStaticImport(re_export_module);
             try self.write("[");
@@ -9673,7 +9714,7 @@ pub const Printer = struct {
             for (hir_mod.exportNamed(self.hir, stmt)) |spec| {
                 if (self.hir.kindOf(spec) != .import_specifier) continue;
                 const sp = hir_mod.importSpecifierOf(self.hir, spec);
-                if (!top_fn_names.contains(sp.imported)) continue;
+                if (sp.is_type_only or !top_fn_names.contains(sp.imported)) continue;
                 has_hoisted_fn = true;
                 try self.printCjsExportGetterStart(self.interner.get(sp.local));
                 try self.write(self.interner.get(sp.imported));
@@ -9770,7 +9811,8 @@ pub const Printer = struct {
             return;
         }
         // `export { a, b as c } [from "m"]`.
-        const named = hir_mod.exportNamed(self.hir, node);
+        const named = try self.valueSpecifiers(hir_mod.exportNamed(self.hir, node));
+        defer self.gpa.free(named);
         if (re_export_module.len > 0) {
             // Read through the source binding on access. An assignment would
             // snapshot it and would throw over a prior star's getter in strict
@@ -9974,9 +10016,8 @@ pub const Printer = struct {
     /// - `.classic`: `<jsx_factory>(tag, props, ...children)`. The
     ///   factory is emitted verbatim (default `React.createElement`,
     ///   matching tsc's `jsxFactory`).
-    /// - `.automatic`: `_jsx(tag, props)` or `_jsxs(tag, props)` (key
-    ///   in props if present). Caller must arrange the import of
-    ///   `_jsx` / `_jsxs` from `react/jsx-runtime`.
+    /// - `.automatic`: `_jsx(tag, props, key)` or, with several children,
+    ///   `_jsxs(tag, props, key)`, imported from `<jsx_import_source>/jsx-runtime`.
     /// - `.automatic_dev`: same as `.automatic` but use `_jsxDEV`.
     /// - `.preserve`: copy the original JSX bytes through unchanged
     ///   (requires `setSource`); falls back to classic when source
@@ -9985,23 +10026,40 @@ pub const Printer = struct {
         switch (self.options.jsx_runtime) {
             .classic => try self.printJsxElementClassic(node),
             .preserve => try self.printJsxPreserve(node),
-            .automatic => try self.printJsxElementAutomatic(node, "_jsx", "_jsxs"),
-            .automatic_dev => try self.printJsxElementAutomatic(node, "_jsxDEV", "_jsxDEV"),
+            .automatic, .automatic_dev => try self.printJsxElementAutomatic(node),
         }
     }
 
     fn printJsxElementClassic(self: *Printer, node: NodeId) anyerror!void {
         const el = hir_mod.jsxElementOf(self.hir, node);
-        try self.write(self.options.jsx_factory);
+        try self.printJsxClassicCall(el.tag, hir_mod.jsxAttrs(self.hir, node), hir_mod.jsxChildren(self.hir, node));
+    }
+
+    /// `factory(tag, props, ...children)`. The automatic runtimes need it too,
+    /// where a `key` follows a spread that may bring one of its own.
+    fn printJsxClassicCall(self: *Printer, tag: ?NodeId, attrs: []const NodeId, children: []const NodeId) anyerror!void {
+        const automatic = self.usesJsxRuntime();
+        if (automatic) try self.writeJsxHelper("createElement") else try self.writeJsxFactory(self.options.jsx_factory);
         try self.write("(");
-        try self.writeJsxTag(el.tag);
+        if (tag) |name| {
+            try self.writeJsxTag(name);
+        } else if (automatic) {
+            try self.writeJsxHelper("Fragment");
+        } else {
+            try self.writeJsxFactory(self.options.jsx_fragment_factory);
+        }
         try self.write(", ");
-        const attrs = hir_mod.jsxAttrs(self.hir, node);
-        try self.writePropsObject(attrs);
-        const children = hir_mod.jsxChildren(self.hir, node);
-        for (children) |c| {
+        if (attrs.len == 0) try self.write("null") else {
+            try self.write("{ ");
+            _ = try self.printJsxAttrs(attrs, false);
+            try self.write(" }");
+        }
+        for (children, 0..) |child, index| {
+            var text: std.ArrayListUnmanaged(u8) = .empty;
+            defer text.deinit(self.gpa);
+            if (!try self.jsxChildCounts(children, index, &text)) continue;
             try self.write(", ");
-            try self.printExpression(c);
+            try self.printJsxChild(child, text.items);
         }
         try self.write(")");
     }
@@ -10022,115 +10080,237 @@ pub const Printer = struct {
         try self.printJsxElementClassic(node);
     }
 
-    fn printJsxElementAutomatic(self: *Printer, node: NodeId, single_name: []const u8, multi_name: []const u8) anyerror!void {
+    fn printJsxElementAutomatic(self: *Printer, node: NodeId) anyerror!void {
         const el = hir_mod.jsxElementOf(self.hir, node);
-        const children = hir_mod.jsxChildren(self.hir, node);
-        const is_dev = self.options.jsx_runtime == .automatic_dev;
-        const fn_name = if (children.len > 1) multi_name else single_name;
-        try self.write(fn_name);
-        try self.write("(");
-        try self.writeJsxTag(el.tag);
-        try self.write(", ");
-        // Automatic runtime: props is `{ ...attrs, children: ... }`.
         const attrs = hir_mod.jsxAttrs(self.hir, node);
-        try self.write("{ ");
-        var first = true;
-        for (attrs) |a| {
-            if (!first) try self.write(", ");
-            first = false;
-            switch (self.hir.kindOf(a)) {
-                .jsx_attribute => {
-                    const ap = hir_mod.jsxAttributeOf(self.hir, a);
-                    try self.write(self.interner.get(ap.name));
-                    try self.write(": ");
-                    if (ap.value == hir_mod.none_node_id) {
-                        try self.write("true");
-                    } else if (self.hir.kindOf(ap.value) == .jsx_expression) {
-                        const ex = hir_mod.jsxExpressionOf(self.hir, ap.value);
-                        try self.printExpression(ex.expression);
-                    } else {
-                        try self.printExpression(ap.value);
-                    }
-                },
-                .jsx_spread_attribute => {
-                    const sp = hir_mod.jsxSpreadAttributeOf(self.hir, a);
-                    try self.write("...");
-                    try self.printExpression(sp.expression);
-                },
-                else => {},
-            }
+        const children = hir_mod.jsxChildren(self.hir, node);
+        if (jsxKeyFollowsSpread(self.hir, self.interner, attrs)) return self.printJsxClassicCall(el.tag, attrs, children);
+        try self.printJsxRuntimeCall(el.tag, attrs, children);
+    }
+
+    /// `jsx(tag, props, key)`, `jsxs(...)` for several children, or
+    /// `jsxDEV(tag, props, key, isStaticChildren, source, self)`.
+    fn printJsxRuntimeCall(self: *Printer, tag: ?NodeId, attrs: []const NodeId, children: []const NodeId) anyerror!void {
+        const is_dev = self.options.jsx_runtime == .automatic_dev;
+        var count: usize = 0;
+        var has_spread = false;
+        for (children, 0..) |child, index| {
+            var text: std.ArrayListUnmanaged(u8) = .empty;
+            defer text.deinit(self.gpa);
+            if (!try self.jsxChildCounts(children, index, &text)) continue;
+            count += 1;
+            if (self.isJsxSpreadChild(child)) has_spread = true;
         }
-        if (children.len > 0) {
+        const several = count > 1 or has_spread;
+        try self.writeJsxHelper(if (is_dev) "jsxDEV" else if (several) "jsxs" else "jsx");
+        try self.write("(");
+        if (tag) |name| try self.writeJsxTag(name) else try self.writeJsxHelper("Fragment");
+        try self.write(", { ");
+        var first = !try self.printJsxAttrs(attrs, true);
+        if (count > 0) {
             if (!first) try self.write(", ");
             try self.write("children: ");
-            if (children.len == 1) {
-                try self.printExpression(children[0]);
-            } else {
-                try self.write("[");
-                for (children, 0..) |c, i| {
-                    if (i > 0) try self.write(", ");
-                    try self.printExpression(c);
-                }
-                try self.write("]");
+            if (several) try self.write("[");
+            first = true;
+            for (children, 0..) |child, index| {
+                var text: std.ArrayListUnmanaged(u8) = .empty;
+                defer text.deinit(self.gpa);
+                if (!try self.jsxChildCounts(children, index, &text)) continue;
+                if (!first) try self.write(", ");
+                first = false;
+                try self.printJsxChild(child, text.items);
             }
+            if (several) try self.write("]");
         }
         try self.write(" }");
-        // Dev runtime threads extra args:
-        // `_jsxDEV(tag, props, key, isStaticChildren, source, self)`.
-        // v0 emits placeholder source info `{}`.
-        if (is_dev) {
-            try self.write(", undefined, ");
-            try self.write(if (children.len > 1) "true" else "false");
-            try self.write(", {}, this");
-        }
+        const key = self.jsxKey(attrs);
+        if (key) |attr| {
+            try self.write(", ");
+            try self.printJsxAttrValue(attr);
+        } else if (is_dev) try self.write(", undefined");
+        if (is_dev) try self.write(if (several) ", true, undefined, this" else ", false, undefined, this");
         try self.write(")");
+    }
+
+    /// `React.createElement`, where `React` may be an import.
+    fn writeJsxFactory(self: *Printer, factory: []const u8) !void {
+        const start = std.mem.indexOfScalar(u8, factory, '.') orelse factory.len;
+        if (self.interner.lookup(factory[0..start])) |name| {
+            if (self.lookupLiveImport(name)) |binding| {
+                try self.writeLiveImportRef(binding);
+                return self.write(factory[start..]);
+            }
+        }
+        try self.write(factory);
+    }
+
+    fn usesJsxRuntime(self: *const Printer) bool {
+        return usesAutomaticJsx(self.options) and anyJsxIn(self.hir, 1);
+    }
+
+    /// The last `key`, when no spread comes before one.
+    fn jsxKey(self: *const Printer, attrs: []const NodeId) ?NodeId {
+        var key: ?NodeId = null;
+        for (attrs) |attr| {
+            if (jsxAttrIsKey(self.hir, self.interner, attr)) key = attr;
+        }
+        return key;
+    }
+
+    /// tsc numbers the helpers it adds when the file has names like them.
+    fn chooseJsxSuffix(self: *Printer) !void {
+        var attempt: usize = 0;
+        self.jsx_suffix_len = 0;
+        search: while (true) : (attempt += 1) {
+            if (attempt > 0) self.jsx_suffix_len = (try std.fmt.bufPrint(&self.jsx_suffix, "_{d}", .{attempt})).len;
+            for ([_][]const u8{ "_jsx", "_jsxs", "_jsxDEV", "_Fragment", "_createElement", "_jsx_runtime", "_jsx_classic" }) |base| {
+                var name: [40]u8 = undefined;
+                const candidate = try std.fmt.bufPrint(&name, "{s}{s}", .{ base, self.jsxSuffix() });
+                if (self.interner.lookup(candidate) != null) continue :search;
+            }
+            return;
+        }
+    }
+
+    fn jsxSuffix(self: *const Printer) []const u8 {
+        return self.jsx_suffix[0..self.jsx_suffix_len];
+    }
+
+    /// CommonJS output reads the helpers off the module when they are called,
+    /// as it does for any other import.
+    fn writeJsxHelper(self: *Printer, name: []const u8) !void {
+        if (self.options.module_kind != .commonjs) {
+            try self.write("_");
+            try self.write(name);
+            return self.write(self.jsxSuffix());
+        }
+        const fragment = std.mem.eql(u8, name, "Fragment");
+        if (!fragment) try self.write("(0, ");
+        try self.write(if (std.mem.eql(u8, name, "createElement")) "_jsx_classic" else "_jsx_runtime");
+        try self.write(self.jsxSuffix());
+        try self.write(".");
+        try self.write(name);
+        if (!fragment) try self.write(")");
+    }
+
+    fn printJsxRuntimeImports(self: *Printer) !void {
+        const is_dev = self.options.jsx_runtime == .automatic_dev;
+        const source = self.options.jsx_import_source;
+        const runtime = try std.mem.concat(self.gpa, u8, &.{ source, if (is_dev) "/jsx-dev-runtime" else "/jsx-runtime" });
+        defer self.gpa.free(runtime);
+        const helpers: []const []const u8 = if (is_dev) &.{ "jsxDEV", "Fragment" } else &.{ "jsx", "jsxs", "Fragment" };
+        try self.printJsxRuntimeImport("_jsx_runtime", helpers, runtime);
+        if (jsxImports(self.hir, self.interner, self.options).create_element) try self.printJsxRuntimeImport("_jsx_classic", &.{"createElement"}, source);
+    }
+
+    fn printJsxRuntimeImport(self: *Printer, namespace: []const u8, helpers: []const []const u8, module: []const u8) !void {
+        if (self.options.module_kind == .commonjs) {
+            try self.write("const ");
+            try self.write(namespace);
+            try self.write(self.jsxSuffix());
+            try self.write(" = ");
+            try self.printStaticImport(module);
+        } else {
+            try self.write("import { ");
+            for (helpers, 0..) |helper, i| {
+                if (i > 0) try self.write(", ");
+                try self.write(helper);
+                try self.write(" as ");
+                try self.writeJsxHelper(helper);
+            }
+            try self.write(" } from ");
+            try self.printCookedString(module, false);
+        }
+        try self.write(";");
+        try self.write(self.options.newline);
     }
 
     fn writeJsxTag(self: *Printer, tag: NodeId) anyerror!void {
         if (self.hir.kindOf(tag) == .identifier) {
-            const id = hir_mod.identifierOf(self.hir, tag);
-            const name = self.interner.get(id.name);
-            if (name.len > 0 and name[0] >= 'a' and name[0] <= 'z') {
-                try self.write("\"");
-                try self.write(name);
-                try self.write("\"");
-                return;
-            }
+            const name = self.interner.get(hir_mod.identifierOf(self.hir, tag).name);
+            // `<div>`, `<my-element>` and `<svg:path>` are element names;
+            // `<Component>` and `<this>` are values.
+            const intrinsic = name.len > 0 and !std.mem.eql(u8, name, "this") and
+                (std.ascii.isLower(name[0]) or std.mem.indexOfAny(u8, name, "-:") != null);
+            if (intrinsic) return self.printCookedString(name, false);
         }
         try self.printExpression(tag);
     }
 
-    fn writePropsObject(self: *Printer, attrs: []const NodeId) anyerror!void {
-        if (attrs.len == 0) {
-            try self.write("null");
-            return;
-        }
-        try self.write("{ ");
-        for (attrs, 0..) |a, i| {
-            if (i > 0) try self.write(", ");
-            switch (self.hir.kindOf(a)) {
+    /// Prints attributes as object properties and says whether there were any.
+    /// The automatic runtimes take `key` apart from the others.
+    fn printJsxAttrs(self: *Printer, attrs: []const NodeId, without_key: bool) anyerror!bool {
+        var any = false;
+        for (attrs) |attr| {
+            if (without_key and jsxAttrIsKey(self.hir, self.interner, attr)) continue;
+            if (any) try self.write(", ");
+            any = true;
+            switch (self.hir.kindOf(attr)) {
                 .jsx_attribute => {
-                    const ap = hir_mod.jsxAttributeOf(self.hir, a);
-                    try self.write(self.interner.get(ap.name));
+                    const name = self.interner.get(hir_mod.jsxAttributeOf(self.hir, attr).name);
+                    if (std.mem.indexOfAny(u8, name, "-:") != null) try self.printCookedString(name, false) else try self.write(name);
                     try self.write(": ");
-                    if (ap.value == hir_mod.none_node_id) {
-                        try self.write("true");
-                    } else if (self.hir.kindOf(ap.value) == .jsx_expression) {
-                        const ex = hir_mod.jsxExpressionOf(self.hir, ap.value);
-                        try self.printExpression(ex.expression);
-                    } else {
-                        try self.printExpression(ap.value);
-                    }
+                    try self.printJsxAttrValue(attr);
                 },
                 .jsx_spread_attribute => {
-                    const sp = hir_mod.jsxSpreadAttributeOf(self.hir, a);
                     try self.write("...");
-                    try self.printExpression(sp.expression);
+                    try self.printExpr(hir_mod.jsxSpreadAttributeOf(self.hir, attr).expression, .comma);
                 },
                 else => {},
             }
         }
-        try self.write(" }");
+        return any;
+    }
+
+    fn printJsxAttrValue(self: *Printer, attr: NodeId) anyerror!void {
+        const value = hir_mod.jsxAttributeOf(self.hir, attr).value;
+        if (value == hir_mod.none_node_id) return self.write("true");
+        switch (self.hir.kindOf(value)) {
+            .jsx_expression => try self.printExpr(hir_mod.jsxExpressionOf(self.hir, value).expression, .comma),
+            .literal_string => {
+                var text: std.ArrayListUnmanaged(u8) = .empty;
+                defer text.deinit(self.gpa);
+                try jsx_text.appendDecoded(self.gpa, self.interner.get(hir_mod.literalStringOf(self.hir, value).value), &text);
+                try self.printCookedString(text.items, false);
+            },
+            else => try self.printExpression(value),
+        }
+    }
+
+    /// Whether a child is passed on: indentation and `{}` are not. The value of
+    /// a text child is left in `text`. The parser splits text at its outer
+    /// spaces; its first part stands for all of it.
+    fn jsxChildCounts(self: *Printer, children: []const NodeId, index: usize, text: *std.ArrayListUnmanaged(u8)) !bool {
+        const child = children[index];
+        switch (self.hir.kindOf(child)) {
+            .literal_string => {
+                if (index > 0 and self.hir.kindOf(children[index - 1]) == .literal_string) return false;
+                var raw: std.ArrayListUnmanaged(u8) = .empty;
+                defer raw.deinit(self.gpa);
+                for (children[index..]) |part| {
+                    if (self.hir.kindOf(part) != .literal_string) break;
+                    try raw.appendSlice(self.gpa, self.interner.get(hir_mod.literalStringOf(self.hir, part).value));
+                }
+                try jsx_text.appendText(self.gpa, raw.items, text);
+                return text.items.len > 0;
+            },
+            .jsx_expression => return hir_mod.jsxExpressionOf(self.hir, child).expression != hir_mod.none_node_id,
+            else => return true,
+        }
+    }
+
+    fn isJsxSpreadChild(self: *const Printer, child: NodeId) bool {
+        if (self.hir.kindOf(child) != .jsx_expression) return false;
+        const expression = hir_mod.jsxExpressionOf(self.hir, child).expression;
+        return expression != hir_mod.none_node_id and self.hir.kindOf(expression) == .spread;
+    }
+
+    fn printJsxChild(self: *Printer, child: NodeId, text: []const u8) anyerror!void {
+        switch (self.hir.kindOf(child)) {
+            .literal_string => try self.printCookedString(text, false),
+            .jsx_expression => try self.printExpr(hir_mod.jsxExpressionOf(self.hir, child).expression, .comma),
+            else => try self.printExpression(child),
+        }
     }
 
     fn printJsxFragment(self: *Printer, node: NodeId) anyerror!void {
@@ -10148,36 +10328,12 @@ pub const Printer = struct {
                 }
                 try self.printJsxFragmentClassic(node);
             },
-            .automatic, .automatic_dev => {
-                const is_dev = self.options.jsx_runtime == .automatic_dev;
-                const fn_name: []const u8 = if (is_dev) "_jsxDEV" else "_jsxs";
-                try self.write(fn_name);
-                try self.write("(_Fragment, { children: [");
-                const children = hir_mod.jsxFragmentChildren(self.hir, node);
-                for (children, 0..) |c, i| {
-                    if (i > 0) try self.write(", ");
-                    try self.printExpression(c);
-                }
-                try self.write("] }");
-                if (is_dev) {
-                    try self.write(", undefined, true, {}, this");
-                }
-                try self.write(")");
-            },
+            .automatic, .automatic_dev => try self.printJsxRuntimeCall(null, &.{}, hir_mod.jsxFragmentChildren(self.hir, node)),
         }
     }
 
     fn printJsxFragmentClassic(self: *Printer, node: NodeId) anyerror!void {
-        try self.write(self.options.jsx_factory);
-        try self.write("(");
-        try self.write(self.options.jsx_fragment_factory);
-        try self.write(", null");
-        const children = hir_mod.jsxFragmentChildren(self.hir, node);
-        for (children) |c| {
-            try self.write(", ");
-            try self.printExpression(c);
-        }
-        try self.write(")");
+        try self.printJsxClassicCall(null, &.{}, hir_mod.jsxFragmentChildren(self.hir, node));
     }
 
     fn printJsxExpression(self: *Printer, node: NodeId) anyerror!void {
@@ -10868,7 +11024,11 @@ pub const Printer = struct {
             try string_literal.appendCookedStringText(self.gpa, raw, &buf);
             break :blk buf.items;
         } else raw;
+        try self.printCookedString(cooked, allow_template);
+    }
 
+    /// Prints a string literal for a value that has no escapes left in it.
+    fn printCookedString(self: *Printer, cooked: []const u8, allow_template: bool) !void {
         const q = bestQuoteChar(cooked, allow_template);
         try self.write(&[_]u8{q});
         var i: usize = 0;
@@ -11900,6 +12060,50 @@ fn anyJsxIn(hir: *const Hir, root: NodeId) bool {
     return false;
 }
 
+fn usesAutomaticJsx(options: Options) bool {
+    return options.jsx_runtime == .automatic or options.jsx_runtime == .automatic_dev;
+}
+
+fn jsxAttrIsKey(hir: *const Hir, interner: *const string_interner.Interner, attr: NodeId) bool {
+    return hir.kindOf(attr) == .jsx_attribute and
+        std.mem.eql(u8, interner.get(hir_mod.jsxAttributeOf(hir, attr).name), "key");
+}
+
+fn jsxKeyFollowsSpread(hir: *const Hir, interner: *const string_interner.Interner, attrs: []const NodeId) bool {
+    var spread = false;
+    for (attrs) |attr| {
+        if (hir.kindOf(attr) == .jsx_spread_attribute) spread = true;
+        if (spread and jsxAttrIsKey(hir, interner, attr)) return true;
+    }
+    return false;
+}
+
+pub const JsxImports = struct {
+    /// `<source>/jsx-runtime` or `<source>/jsx-dev-runtime`.
+    runtime: bool = false,
+    /// `<source>` itself: some element has to go through `createElement`.
+    create_element: bool = false,
+};
+
+/// What the JSX in a file makes its output import. Hosts that link modules
+/// ahead of running them have to know.
+pub fn jsxImports(hir: *const Hir, interner: *const string_interner.Interner, options: Options) JsxImports {
+    var needs: JsxImports = .{};
+    if (!usesAutomaticJsx(options)) return needs;
+    var node: NodeId = 1;
+    while (node < hir.nodeCount()) : (node += 1) {
+        switch (hir.kindOf(node)) {
+            .jsx_fragment => needs.runtime = true,
+            .jsx_element, .jsx_self_closing => {
+                needs.runtime = true;
+                if (jsxKeyFollowsSpread(hir, interner, hir_mod.jsxAttrs(hir, node))) needs.create_element = true;
+            },
+            else => {},
+        }
+    }
+    return needs;
+}
+
 /// Return the StringId of the bound name for a top-level
 /// declaration (function / class / enum / let / const). Returns null
 /// when the decl has no bindable name (e.g. anonymous function
@@ -12558,7 +12762,7 @@ test "emit: jsx automatic_dev emits placeholder source info args" {
     defer T.allocator.free(out);
     // Signature: `_jsxDEV(tag, props, key, isStaticChildren, source, self)`.
     try T.expect(std.mem.indexOf(u8, out, "_jsxDEV(Foo, ") != null);
-    try T.expect(std.mem.indexOf(u8, out, ", undefined, false, {}, this)") != null);
+    try T.expect(std.mem.indexOf(u8, out, ", undefined, false, undefined, this)") != null);
 }
 
 test "emit: jsx automatic_dev injects react/jsx-dev-runtime import" {
@@ -12573,6 +12777,44 @@ test "emit: jsx automatic injects react/jsx-runtime import" {
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "import { jsx as _jsx") != null);
     try T.expect(std.mem.indexOf(u8, out, "from \"react/jsx-runtime\"") != null);
+}
+
+fn expectJsx(source: []const u8, opts: Options, expected: []const u8) !void {
+    const out = try emitJsx(source, opts);
+    defer T.allocator.free(out);
+    if (std.mem.indexOf(u8, out, expected) == null) {
+        std.debug.print("expected {s} in:\n{s}\n", .{ expected, out });
+        return error.TestExpectedEqual;
+    }
+}
+
+test "emit: jsx names, text and attribute strings" {
+    const auto: Options = .{ .jsx_runtime = .automatic };
+    try expectJsx("let v = <my-el data-x=\"it&apos;s\" xlink:href='\"' b />;", auto, "_jsx(\"my-el\", { \"data-x\": \"it's\", \"xlink:href\": '\"', b: true })");
+    try expectJsx("let v = <p>\n  one\n  two&nbsp;{x}\n</p>;", auto, "_jsxs(\"p\", { children: [\"one two\u{a0}\", x] })");
+    try expectJsx("let v = <p>{/* nothing */}{x}</p>;", auto, "_jsx(\"p\", { children: x })");
+    try expectJsx("let v = <p>  one   two  </p>;", auto, "_jsx(\"p\", { children: \"  one   two  \" })");
+    try expectJsx("let v = <p>{x} tail</p>;", auto, "_jsxs(\"p\", { children: [x, \" tail\"] })");
+    try expectJsx("let v = <p>{...x}</p>;", auto, "_jsxs(\"p\", { children: [...x] })");
+    try expectJsx("let v = <a.b />;", auto, "_jsx(a.b, {  })");
+    try expectJsx("let v = <p>\n  {x}\n</p>;", .{}, "React.createElement(\"p\", null, x)");
+}
+
+test "emit: jsx key goes to its own argument" {
+    const auto: Options = .{ .jsx_runtime = .automatic };
+    try expectJsx("let v = <p key={1} a={2}>{x}</p>;", auto, "_jsx(\"p\", { a: 2, children: x }, 1)");
+    try expectJsx("let v = <p {...s} key={1}>{x}</p>;", auto, "_createElement(\"p\", { ...s, key: 1 }, x)");
+    try expectJsx("let v = <p {...s} key={1}>{x}</p>;", auto, "import { createElement as _createElement } from \"react\";");
+    try expectJsx("let v = <p key=\"k\" />;", .{ .jsx_runtime = .automatic_dev }, "_jsxDEV(\"p\", {  }, \"k\", false, undefined, this)");
+}
+
+test "emit: jsx runtime source, collisions and commonjs" {
+    try expectJsx("let v = <></>;", .{ .jsx_runtime = .automatic, .jsx_import_source = "@stacksjs/stx" }, "from \"@stacksjs/stx/jsx-runtime\"");
+    try expectJsx("let _jsx = 1, v = <p />;", .{ .jsx_runtime = .automatic }, "_jsx_1(\"p\", {  })");
+    try expectJsx("\"use client\"; let v = <p />;", .{ .jsx_runtime = .automatic }, "\"use client\";\nimport { jsx");
+    const cjs: Options = .{ .jsx_runtime = .automatic, .module_kind = .commonjs };
+    try expectJsx("let v = <></>;", cjs, "const _jsx_runtime = require(\"react/jsx-runtime\");");
+    try expectJsx("let v = <></>;", cjs, "(0, _jsx_runtime.jsx)(_jsx_runtime.Fragment, {  })");
 }
 
 test "emit: jsx classic does not inject auto-import" {
@@ -16084,6 +16326,90 @@ fn emitWithOpts(source: []const u8, opts: Options) ![]u8 {
     s.printer.setSource(source);
     try s.printer.printSourceFile(s.root);
     return T.allocator.dupe(u8, s.printer.out.items);
+}
+
+/// Emits a TypeScript file the way it runs, without the imports it only has for
+/// their types.
+fn expectTrimmed(source: []const u8, expected: []const u8) !void {
+    const s = try T.allocator.create(TestSetup);
+    defer T.allocator.destroy(s);
+    s.interner = try string_interner.Interner.init(T.allocator);
+    defer s.interner.deinit();
+    s.hir = try hir_mod.Hir.init(T.allocator);
+    defer s.hir.deinit();
+    s.scanner = ts_lexer.Scanner.init(T.allocator, source);
+    defer s.scanner.deinit(T.allocator);
+    s.tokens = try s.scanner.tokenize(T.allocator);
+    defer s.tokens.deinit(T.allocator);
+    s.parser = ts_parser.Parser.init(T.allocator, &s.hir, &s.interner, source, s.tokens.items);
+    s.parser.is_tsx = true;
+    defer s.parser.deinit();
+    s.root = try s.parser.parseSourceFile();
+    import_uses.dropTypes(&s.hir, s.root);
+    try import_uses.dropUnused(T.allocator, &s.hir, &s.interner, s.root, .{});
+    s.printer = Printer.init(T.allocator, &s.hir, &s.interner, .{});
+    defer s.printer.deinit();
+    s.printer.setSource(source);
+    try s.printer.printSourceFile(s.root);
+    try T.expectEqualStrings(expected, s.printer.out.items);
+}
+
+test "emit: imports without a use as a value are dropped" {
+    const cases = [_][2][]const u8{
+        .{ "import { A } from './a'; let x: A;", "let x;" },
+        .{ "import { A, b } from './a'; b(); let x: A;", "import { b } from \"./a\";\nb();\nlet x;" },
+        .{ "import d, { b } from './a'; b();", "import { b } from \"./a\";\nb();" },
+        .{ "import d, { b } from './a'; d();", "import d from \"./a\";\nd();" },
+        .{ "import * as ns from './a'; let x: ns.T;", "let x;" },
+        .{ "import * as ns from './a'; ns.f();", "import * as ns from \"./a\";\nns.f();" },
+        .{ "import './a'; f();", "import \"./a\";\nf();" },
+        .{ "import { a } from './a'; let x: typeof a.b;", "let x;" },
+        .{ "import { I } from './a'; class C implements I {}", "class C {\n}" },
+        .{ "import { B } from './a'; class C extends B {}", "import { B } from \"./a\";\nclass C extends B {\n}" },
+        .{ "import { a } from './a'; export { a };", "import { a } from \"./a\";\nexport { a };" },
+        .{ "import { a } from './a'; export type { a };", "" },
+        .{ "import { a } from './a'; if (false) a;", "import { a } from \"./a\";\nif (false)\n  a;" },
+        .{ "import { a } from './a'; x.a; ({ a: 1 });", "x.a;\n({ a: 1 });" },
+        .{ "import { a } from './a'; ({ a });", "import { a } from \"./a\";\n({ a });" },
+        // Only its scopes tell whether a name that is declared twice is used.
+        .{ "import { a } from './a'; function f(a) { return a; }", "function f(a) {\n  return a;\n}" },
+        .{ "import { a } from './a'; function f(a) { return a; } a();", "import { a } from \"./a\";\nfunction f(a) {\n  return a;\n}\na();" },
+        .{ "import React from 'react'; let x = <p />;", "import React from \"react\";\nlet x = React.createElement(\"p\", null);" },
+    };
+    for (cases) |case| expectTrimmed(case[0], case[1]) catch |err| {
+        std.debug.print("in: {s}\n", .{case[0]});
+        return err;
+    };
+}
+
+test "emit: specifiers that are types are not bound" {
+    const cases = [_][2][]const u8{
+        .{ "import { type A, b } from './a'; b();", "import { b } from \"./a\";\nb();" },
+        .{ "import d, { type A } from './a'; d();", "import d from \"./a\";\nd();" },
+        .{ "import { type A } from './a'; f();", "f();" },
+        .{ "export { type A, b } from './a';", "export { b } from \"./a\";" },
+        .{ "export { type A } from './a'; f();", "f();" },
+    };
+    for (cases) |case| expectTrimmed(case[0], case[1]) catch |err| {
+        std.debug.print("in: {s}\n", .{case[0]});
+        return err;
+    };
+}
+
+test "emit: using declarations keep their keyword" {
+    const cases = [_][2][]const u8{
+        .{ "{ using a = f(), b = g(); }", "using a = f();\n  using b = g();" },
+        .{ "async function f() { await using a = g(); }", "await using a = g();" },
+        .{ "for (using a of b) c(a);", "for (using a of b)" },
+        .{ "async function f() { for (await using a of b) c(a); }", "for (await using a of b)" },
+    };
+    for (cases) |case| {
+        const out = try emitWithOpts(case[0], .{ .es_target = .esnext });
+        defer T.allocator.free(out);
+        if (std.mem.indexOf(u8, out, case[1]) != null) continue;
+        std.debug.print("expected {s} in:\n{s}\n", .{ case[1], out });
+        return error.TestExpectedEqual;
+    }
 }
 
 test "emit: nullish-coalescing lowers under es2019" {

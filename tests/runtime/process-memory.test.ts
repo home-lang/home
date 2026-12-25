@@ -18,7 +18,7 @@ describe('memory is measured', () => {
     expect(held[5]).toBe(1)
   })
 
-  test('the heap grows with live objects and shrinks after a collection', () => {
+  test('the heap grows with live objects and shrinks after a collection', async () => {
     Bun.gc(true)
     const empty = jsc.heapSize()
     let held: object[] | null = Array.from({ length: 100_000 }, (_, i) => ({ i, text: `item ${i}` }))
@@ -26,7 +26,9 @@ describe('memory is measured', () => {
     expect(full).toBeGreaterThan(empty + MB)
     expect(held.length).toBe(100_000)
     held = null
-    ;(() => new Array(1000).fill(0).map(i => ({ i })))()
+    // The stack is scanned conservatively, so leave the frames that built the
+    // objects before collecting them.
+    await new Promise(resolve => setTimeout(resolve, 1))
     expect(jsc.fullGC()).toBeLessThan(full)
   })
 
@@ -115,4 +117,17 @@ describe('structured serialization', () => {
       for (const value of [() => 1, Symbol('s'), Promise.resolve(), new WeakMap()]) expect(() => clone(value)).toThrow()
     })
   }
+})
+
+test('Bun.gc() asks for a collection, and Bun.gc(true) waits for one', async () => {
+  const collected: number[] = []
+  const registry = new FinalizationRegistry<number>((id) => collected.push(id))
+  ;(() => {
+    for (let i = 0; i < 100; i++) registry.register({ i }, i)
+  })()
+  const started = performance.now()
+  for (let i = 0; i < 2000; i++) expect(typeof Bun.gc()).toBe('number')
+  expect(performance.now() - started).toBeLessThan(2000)
+  for (let i = 0; i < 20 && collected.length < 50; i++) await Bun.sleep(10)
+  expect(collected.length).toBeGreaterThanOrEqual(50)
 })

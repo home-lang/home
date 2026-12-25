@@ -24,7 +24,8 @@ pub const PageSelector = struct {
             const state = input.state();
             if (switch (input.nextIncludingWhitespace()) {
                 .result => |tok| tok.* == .colon,
-                .err => |e| return .{ .err = e },
+                // The selector can end the prelude.
+                .err => false,
             }) {
                 pseudo_classes.append(
                     input.allocator(),
@@ -55,7 +56,7 @@ pub const PageSelector = struct {
 
     pub fn toCss(this: *const This, dest: *Printer) PrintErr!void {
         if (this.name) |name| {
-            try dest.writeStr(name);
+            css.serializer.serializeIdentifier(name, dest) catch return dest.addFmtError();
         }
 
         for (this.pseudo_classes.items) |*pseudo| {
@@ -142,7 +143,7 @@ pub const PageRule = struct {
         if (this.selectors.items.len >= 1) {
             const firstsel = &this.selectors.items[0];
             // Space is only required if the first selector has a name.
-            if (!dest.minify and firstsel.name != null) {
+            if (firstsel.name != null) {
                 try dest.writeChar(' ');
             }
             var first = true;

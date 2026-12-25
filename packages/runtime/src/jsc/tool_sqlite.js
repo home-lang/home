@@ -1,6 +1,7 @@
 // Real SQLite statements and connections are owned by the native context host.
-globalThis.__home_tool_sqlite_factory = function(native, Buffer) {
+globalThis.__home_tool_sqlite_factory = function(native, Buffer, types) {
   'use strict';
+  const { isArrayBuffer } = types;
   const parse = JSON.parse;
   const stringify = JSON.stringify;
   const dbs = new WeakMap();
@@ -55,12 +56,12 @@ globalThis.__home_tool_sqlite_factory = function(native, Buffer) {
       return { kind: Number.isSafeInteger(value) && !Object.is(value, -0) ? 'integer' : 'real', value: Object.is(value, -0) ? '-0' : String(value) };
     }
     if (ArrayBuffer.isView(value)) return { kind: 'blob', value: hex(value) };
-    if (value instanceof ArrayBuffer) return { kind: 'blob', value: hex(new bytes(value)) };
+    if (isArrayBuffer(value)) return { kind: 'blob', value: hex(new bytes(value)) };
     throw new TypeError('SQLite can only bind strings, numbers, bigints, booleans, null and binary views');
   }
   function bindings(args, strict, safe) {
     if (!args.length) return { specified: false };
-    if (args.length === 1 && args[0] !== null && typeof args[0] === 'object' && !ArrayBuffer.isView(args[0]) && !(args[0] instanceof ArrayBuffer) && !Array.isArray(args[0])) {
+    if (args.length === 1 && args[0] !== null && typeof args[0] === 'object' && !ArrayBuffer.isView(args[0]) && !isArrayBuffer(args[0]) && !Array.isArray(args[0])) {
       return { specified: true, strict: strict, named: Object.keys(args[0]).map(name => ({ name: name, value: cell(args[0][name], safe) })) };
     }
     const values = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;

@@ -415,12 +415,18 @@ const install_glue =
     \\    return [Number(ns / 1000000000n), Number(ns % 1000000000n)];
     \\  }
     \\  hrtime.bigint = function() { return nowNs(); };
-    \\  function uncaughtTick(error, origin, rejectedPromise) {
+    \\  // What the complete host adds: `capture` takes errors for a test runner,
+    \\  // and `report` prints one and returns what follows the exit listeners.
+    \\  var uncaught = { capture: null, report: null, raise: uncaughtTick };
+    \\  function uncaughtTick(error, origin, rejectedPromise, shownOrigin) {
     \\    var p = globalThis.process;
     \\    if (origin === undefined) origin = "uncaughtException";
+    \\    if (shownOrigin === undefined) shownOrigin = origin;
+    \\    if (uncaught.capture !== null && uncaught.capture(error)) return;
+    \\    var thrown = error;
     \\    if (origin === "unhandledRejection") {
     \\      try { if (p.emit("unhandledRejection", error, rejectedPromise)) return; }
-    \\      catch (handlerError) { error = handlerError; origin = "uncaughtException"; }
+    \\      catch (handlerError) { error = thrown = handlerError; origin = shownOrigin = "uncaughtException"; }
     \\      if (origin === "unhandledRejection" && !(error instanceof Error)) {
     \\        var text;
     \\        try { text = String(error); } catch (ignored) { text = "<unprintable rejection>"; }
@@ -431,16 +437,20 @@ const install_glue =
     \\    }
     \\    var code = 1;
     \\    try {
-    \\      p.emit("uncaughtExceptionMonitor", error, origin);
-    \\      if (p.emit("uncaughtException", error, origin)) return;
+    \\      p.emit("uncaughtExceptionMonitor", error, shownOrigin);
+    \\      if (p.emit("uncaughtException", error, shownOrigin)) return;
     \\    } catch (handlerError) {
-    \\      error = handlerError;
+    \\      error = thrown = handlerError;
     \\      code = 7;
     \\    }
     \\    // A rejected scheduling Promise is not an uncaught callback report.
     \\    // Terminate through the captured native function so later ticks cannot
     \\    // run and a missing JS rejection hook cannot turn this into exit zero.
-    \\    try { errWriteFn("Uncaught " + origin + ": " + String(error) + "\n"); } catch (ignored) { void ignored; }
+    \\    var ending = "";
+    \\    try {
+    \\      if (uncaught.report !== null) ending = uncaught.report(thrown);
+    \\      else errWriteFn("Uncaught " + origin + ": " + String(error) + "\n");
+    \\    } catch (ignored) { try { errWriteFn("Uncaught " + origin + "\n"); } catch (again) { void again; } }
     \\    try {
     \\      if (code !== 7) {
     \\        p.exitCode = code;
@@ -448,6 +458,7 @@ const install_glue =
     \\        try { p.emit("exit", code); } catch (ignored) { void ignored; }
     \\        var requested = Number(p.exitCode);
     \\        if (Number.isFinite(requested)) code = Math.trunc(requested) & 255;
+    \\        if (ending) errWriteFn(ending);
     \\      }
     \\    } finally { exitFn(code); }
     \\  }
@@ -523,6 +534,7 @@ const install_glue =
     \\    stdout: { write: function(s) { return outWriteFn(String(s)); }, isTTY: false, fd: 1 },
     \\    stderr: { write: function(s) { return errWriteFn(String(s)); }, isTTY: false, fd: 2 },
     \\  };
+    \\  Object.defineProperty(globalThis.process, "__homeUncaught", { value: uncaught });
     \\  // process is an EventEmitter (process.on('exit'|'uncaughtException'|...)).
     \\  // Self-contained so it works in realms without node:events installed.
     \\  (function() {
@@ -546,6 +558,12 @@ const install_glue =
     \\    p.getMaxListeners = function() { return 10; };
     \\  })();
 ++ @embedFile("process_warnings.js") ++
+    \\  // The engine has no one to report a failed job to, so report it here.
+    \\  var enqueueJob = globalThis.queueMicrotask;
+    \\  Object.defineProperty(globalThis, "queueMicrotask", { writable: true, enumerable: true, configurable: true, value: function queueMicrotask(callback) {
+    \\    if (typeof callback !== "function") { var error = new TypeError("The \"callback\" argument must be of type function."); error.code = "ERR_INVALID_ARG_TYPE"; throw error; }
+    \\    enqueueJob(function() { try { callback(); } catch (error) { uncaughtTick(error); } });
+    \\  } });
     \\  delete globalThis.__home_process_argv;
     \\  delete globalThis.__home_process_env;
     \\  delete globalThis.__home_process_static_info;

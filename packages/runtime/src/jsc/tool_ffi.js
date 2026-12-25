@@ -20,6 +20,7 @@
 
   const builtins = globalThis.__home_tool_builtins;
   if (!builtins || typeof rawDlopen !== 'function') return;
+  const { isArrayBuffer, isSharedArrayBuffer } = builtins['util/types'];
 
   function unsupported(message) {
     const err = new Error(message);
@@ -70,7 +71,7 @@
   const suffix = platform === 'darwin' ? 'dylib' : platform === 'win32' ? 'dll' : 'so';
 
   function asTypedView(data) {
-    if (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer)) {
+    if (isArrayBuffer(data) || isSharedArrayBuffer(data)) {
       return new Uint8Array(data);
     }
     if (ArrayBuffer.isView(data)) {
@@ -158,7 +159,7 @@
   function prepareArgValue(v, code) {
     if (typeof v === 'bigint') return v.toString(10);
     if (code === FFIType.ptr || code === FFIType.buffer || code === FFIType.cstring) {
-      if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer)) {
+      if (isArrayBuffer(v) || isSharedArrayBuffer(v)) {
         return new Uint8Array(v);
       }
       if (v instanceof DataView) {

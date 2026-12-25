@@ -1,13 +1,4 @@
-// Copied from bun/src/css/properties/effects.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Imports rewritten: @import("../css_parser.zig") → @import("../css_parser_stub.zig").
-// Wave-9 (2026-05-18) port — `effects.zig` is a pure-data leaf describing
-// `filter` / `backdrop-filter` values. There are no method bodies. Type
-// references (`CssColor`, `LengthValue`, `NumberOrPercentage`, `Angle`, `Url`)
-// resolve against the stub's new wave-9 surface; no parse / toCss / handler
-// methods exist here so nothing in this file traps `@compileError`.
-
-pub const css = @import("../css_parser_stub.zig");
+pub const css = @import("../css_parser.zig");
 
 const SmallList = css.SmallList;
 
@@ -64,6 +55,8 @@ pub const DropShadow = struct {
     blur: Length,
 };
 
+const std = @import("std");
+
 test "DropShadow holds CssColor + three Lengths" {
     const ds = DropShadow{
         .color = .current_color,
@@ -87,5 +80,3 @@ test "FilterList.none is a valid tag" {
     const list: FilterList = .none;
     try std.testing.expect(list == .none);
 }
-
-const std = @import("std");

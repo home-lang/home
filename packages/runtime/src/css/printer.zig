@@ -103,7 +103,7 @@ pub const Printer = struct {
         .line = 0,
         .column = 1,
     },
-    indent_amt: u8 = 0,
+    indent_amt: u32 = 0,
     line: u32 = 0,
     col: u32 = 0,
     minify: bool,
@@ -122,6 +122,11 @@ pub const Printer = struct {
     /// the current rule prelude. Reset before each prelude and bounded by the
     /// selector serializer.
     nesting_expansions: u32 = 0,
+    /// Bytes written by the repeated passes of rules that are printed once per vendor prefix.
+    prefix_expansion_bytes: usize = 0,
+    /// Set in every pass but the last of a rule that is printed once per vendor prefix: nested
+    /// rules with prefixes of their own print the same in each pass, so only the last has them.
+    skip_prefixed_nested_rules: bool = false,
     scratchbuf: std.array_list.Managed(u8),
     error_kind: ?css.PrinterError = null,
     import_info: ?ImportInfo = null,
@@ -174,6 +179,11 @@ pub const Printer = struct {
             if (this.loc.source_index < sources.items.len) return sources.items[this.loc.source_index];
         }
         return "unknown.css";
+    }
+
+    /// The number of bytes written so far.
+    pub fn bytesWritten(this: *const This) usize {
+        return getWrittenAmt(this.dest);
     }
 
     /// Returns whether the indent level is greater than one.
@@ -349,6 +359,17 @@ pub const Printer = struct {
         return;
     }
 
+    /// Writes text that may span lines, such as a slice of the source.
+    pub fn writeBytes(this: *This, s: []const u8) PrintErr!void {
+        if (std.mem.lastIndexOfScalar(u8, s, '\n')) |last_newline| {
+            this.line += @intCast(std.mem.count(u8, s, "\n"));
+            this.col = @intCast(s.len - last_newline - 1);
+        } else {
+            this.col += @intCast(s.len);
+        }
+        this.dest.writeAll(s) catch return this.addFmtError();
+    }
+
     /// Writes a formatted string to the underlying destination.
     ///
     /// NOTE: Is is assumed that the formatted string does not contain any newline characters.
@@ -375,6 +396,14 @@ pub const Printer = struct {
                 const ref = ident.asRef().?;
                 const symbol = this.symbols.get(ref) orelse return this.addFmtError();
                 return css.serializer.serializeIdentifier(symbol.original_name, this) catch return this.addFmtError();
+            }
+        }
+
+        // Without precomputed names, a local name is scoped the same way as any other identifier.
+        if (this.local_names == null) {
+            if (ident.asRef()) |ref| {
+                const symbol = this.symbols.getConst(this.symbols.follow(ref)) orelse return this.addFmtError();
+                return this.writeIdent(symbol.original_name, true);
             }
         }
 
@@ -532,12 +561,12 @@ pub const Printer = struct {
 
     /// Increases the current indent level.
     pub fn indent(this: *This) void {
-        this.indent_amt += 2;
+        this.indent_amt +|= 2;
     }
 
     /// Decreases the current indent level.
     pub fn dedent(this: *This) void {
-        this.indent_amt -= 2;
+        this.indent_amt -|= 2;
     }
 
     const INDENTS: []const []const u8 = indents: {

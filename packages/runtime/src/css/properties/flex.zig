@@ -1,23 +1,536 @@
-// Copied from bun/src/css/properties/flex.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Minimal real parser/printer surface for the generated properties table.
-
 pub const css = @import("../css_parser.zig");
 
 const Printer = css.Printer;
 const PrintErr = css.PrintErr;
 
-const CSSNumber = css.css_values.number.CSSNumber;
+const Property = css.Property;
+const PropertyId = css.PropertyId;
+
 const CSSNumberFns = css.css_values.number.CSSNumberFns;
 const LengthPercentage = css.css_values.length.LengthPercentage;
+const CSSNumber = css.css_values.number.CSSNumber;
 const LengthPercentageOrAuto = css.css_values.length.LengthPercentageOrAuto;
+const Length = css.css_values.length.LengthValue;
+const CSSInteger = css.css_values.number.CSSInteger;
+
+const isFlex2009 = css.prefixes.Feature.isFlex2009;
 
 const VendorPrefix = css.VendorPrefix;
 
-const Property = css.css_properties.Property;
-const PropertyId = css.css_properties.PropertyId;
-const isFlex2009 = css.prefixes.Feature.isFlex2009;
+/// A value for the [flex-direction](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#propdef-flex-direction) property.
+/// A value for the [flex-direction](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#propdef-flex-direction) property.
+pub const FlexDirection = enum {
+    /// Flex items are laid out in a row.
+    row,
+    /// Flex items are laid out in a row, and reversed.
+    @"row-reverse",
+    /// Flex items are laid out in a column.
+    column,
+    /// Flex items are laid out in a column, and reversed.
+    @"column-reverse",
 
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+
+    pub fn default() FlexDirection {
+        return .row;
+    }
+
+    pub fn to2009(this: *const FlexDirection) struct { BoxOrient, BoxDirection } {
+        return switch (this.*) {
+            .row => .{ .horizontal, .normal },
+            .column => .{ .vertical, .normal },
+            .@"row-reverse" => .{ .horizontal, .reverse },
+            .@"column-reverse" => .{ .vertical, .reverse },
+        };
+    }
+};
+
+/// A value for the [flex-wrap](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#flex-wrap-property) property.
+/// A value for the [flex-wrap](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#flex-wrap-property) property.
+pub const FlexWrap = enum {
+    /// The flex items do not wrap.
+    nowrap,
+    /// The flex items wrap.
+    wrap,
+    /// The flex items wrap, in reverse.
+    @"wrap-reverse",
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+
+    pub fn default() FlexWrap {
+        return .nowrap;
+    }
+
+    pub fn fromStandard(this: *const FlexWrap) ?FlexWrap {
+        return this;
+    }
+};
+
+/// A value for the [flex-flow](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#flex-flow-property) shorthand property.
+pub const FlexFlow = struct {
+    /// The direction that flex items flow.
+    direction: FlexDirection,
+    /// How the flex items wrap.
+    wrap: FlexWrap,
+
+    // (old using name space) css.DefineShorthand(@This(), css.PropertyIdTag.@"flex-flow", PropertyFieldMap);
+
+    pub const PropertyFieldMap = .{
+        .direction = css.PropertyIdTag.@"flex-direction",
+        .wrap = css.PropertyIdTag.@"flex-wrap",
+    };
+
+    pub const VendorPrefixMap = .{
+        .direction = true,
+        .wrap = true,
+    };
+
+    pub fn parse(input: *css.Parser) css.Result(@This()) {
+        var direction: ?FlexDirection = null;
+        var wrap: ?FlexWrap = null;
+
+        while (true) {
+            if (direction == null) {
+                if (input.tryParse(FlexDirection.parse, .{}).asValue()) |value| {
+                    direction = value;
+                    continue;
+                }
+            }
+            if (wrap == null) {
+                if (input.tryParse(FlexWrap.parse, .{}).asValue()) |value| {
+                    wrap = value;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        return .{
+            .result = FlexFlow{
+                .direction = direction orelse FlexDirection.row,
+                .wrap = wrap orelse FlexWrap.nowrap,
+            },
+        };
+    }
+
+    pub fn toCss(this: *const FlexFlow, dest: *css.Printer) css.PrintErr!void {
+        var needs_space = false;
+        if (!this.direction.eql(&FlexDirection.default()) or this.wrap.eql(&FlexWrap.default())) {
+            try this.direction.toCss(dest);
+            needs_space = true;
+        }
+
+        if (!this.wrap.eql(&FlexWrap.default())) {
+            if (needs_space) {
+                try dest.writeStr(" ");
+            }
+            try this.wrap.toCss(dest);
+        }
+
+        return;
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+
+    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
+        return css.implementEql(@This(), lhs, rhs);
+    }
+};
+
+/// A value for the [flex](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#flex-property) shorthand property.
+/// A value for the [flex](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#flex-property) shorthand property.
+pub const Flex = struct {
+    /// The flex grow factor.
+    grow: CSSNumber,
+    /// The flex shrink factor.
+    shrink: CSSNumber,
+    /// The flex basis.
+    basis: LengthPercentageOrAuto,
+
+    // (old using name space) css.DefineShorthand(@This(), css.PropertyIdTag.flex, PropertyFieldMap);
+
+    pub const PropertyFieldMap = .{
+        .grow = css.PropertyIdTag.@"flex-grow",
+        .shrink = css.PropertyIdTag.@"flex-shrink",
+        .basis = css.PropertyIdTag.@"flex-basis",
+    };
+
+    pub const VendorPrefixMap = .{
+        .grow = true,
+        .shrink = true,
+        .basis = true,
+    };
+
+    pub fn parse(input: *css.Parser) css.Result(@This()) {
+        if (input.tryParse(css.Parser.expectIdentMatching, .{"none"}).isOk()) {
+            return .{
+                .result = .{
+                    .grow = 0.0,
+                    .shrink = 0.0,
+                    .basis = LengthPercentageOrAuto.auto,
+                },
+            };
+        }
+
+        var grow: ?CSSNumber = null;
+        var shrink: ?CSSNumber = null;
+        var basis: ?LengthPercentageOrAuto = null;
+
+        while (true) {
+            if (grow == null) {
+                if (input.tryParse(CSSNumberFns.parse, .{}).asValue()) |value| {
+                    grow = value;
+                    shrink = input.tryParse(CSSNumberFns.parse, .{}).asValue();
+                    continue;
+                }
+            }
+
+            if (basis == null) {
+                if (input.tryParse(LengthPercentageOrAuto.parse, .{}).asValue()) |value| {
+                    basis = value;
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        return .{
+            .result = .{
+                .grow = grow orelse 1.0,
+                .shrink = shrink orelse 1.0,
+                .basis = basis orelse LengthPercentageOrAuto{ .length = LengthPercentage{ .percentage = .{ .v = 0.0 } } },
+            },
+        };
+    }
+
+    pub fn toCss(this: *const Flex, dest: *css.Printer) css.PrintErr!void {
+        if (this.grow == 0.0 and this.shrink == 0.0 and this.basis == .auto) {
+            try dest.writeStr("none");
+            return;
+        }
+
+        const ZeroKind = enum {
+            NonZero,
+            Length,
+            Percentage,
+        };
+
+        // If the basis is unitless 0, we must write all three components to disambiguate.
+        // If the basis is 0%, we can omit the basis.
+        const basis_kind = switch (this.basis) {
+            .length => |lp| brk: {
+                if (lp == .dimension and lp.dimension.isZero()) break :brk ZeroKind.Length;
+                if (lp == .percentage and lp.percentage.isZero()) break :brk ZeroKind.Percentage;
+                break :brk ZeroKind.NonZero;
+            },
+            else => ZeroKind.NonZero,
+        };
+
+        if (this.grow != 1.0 or this.shrink != 1.0 or basis_kind != .NonZero) {
+            try CSSNumberFns.toCss(&this.grow, dest);
+            if (this.shrink != 1.0 or basis_kind == .Length) {
+                try dest.writeStr(" ");
+                try CSSNumberFns.toCss(&this.shrink, dest);
+            }
+        }
+
+        if (basis_kind != .Percentage) {
+            if (this.grow != 1.0 or this.shrink != 1.0 or basis_kind == .Length) {
+                try dest.writeStr(" ");
+            }
+            try this.basis.toCss(dest);
+        }
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+
+    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
+        return css.implementEql(@This(), lhs, rhs);
+    }
+};
+
+/// A value for the legacy (prefixed) [box-orient](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#orientation) property.
+/// Partially equivalent to `flex-direction` in the standard syntax.
+/// A value for the legacy (prefixed) [box-orient](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#orientation) property.
+/// Partially equivalent to `flex-direction` in the standard syntax.
+pub const BoxOrient = enum {
+    /// Items are laid out horizontally.
+    horizontal,
+    /// Items are laid out vertically.
+    vertical,
+    /// Items are laid out along the inline axis, according to the writing direction.
+    @"inline-axis",
+    /// Items are laid out along the block axis, according to the writing direction.
+    @"block-axis",
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+};
+
+/// A value for the legacy (prefixed) [box-direction](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#displayorder) property.
+/// Partially equivalent to the `flex-direction` property in the standard syntax.
+pub const BoxDirection = enum {
+    /// Items flow in the natural direction.
+    normal,
+    /// Items flow in the reverse direction.
+    reverse,
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+};
+
+pub const FlexAlign = BoxAlign;
+
+/// A value for the legacy (prefixed) [box-align](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#alignment) property.
+/// Equivalent to the `align-items` property in the standard syntax.
+/// A value for the legacy (prefixed) [box-align](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#alignment) property.
+/// Equivalent to the `align-items` property in the standard syntax.
+pub const BoxAlign = enum {
+    /// Items are aligned to the start.
+    start,
+    /// Items are aligned to the end.
+    end,
+    /// Items are centered.
+    center,
+    /// Items are aligned to the baseline.
+    baseline,
+    /// Items are stretched.
+    stretch,
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+
+    pub fn fromStandard(@"align": *const css.css_properties.@"align".AlignItems) ?BoxAlign {
+        return switch (@"align".*) {
+            .self_position => |sp| if (sp.overflow == null) switch (sp.value) {
+                .start, .@"flex-start" => .start,
+                .end, .@"flex-end" => .end,
+                .center => .center,
+                else => null,
+            } else null,
+            .stretch => .stretch,
+            else => null,
+        };
+    }
+};
+
+/// A value for the legacy (prefixed) [box-pack](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#packing) property.
+/// Equivalent to the `justify-content` property in the standard syntax.
+/// A value for the legacy (prefixed) [box-pack](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#packing) property.
+/// Equivalent to the `justify-content` property in the standard syntax.
+pub const BoxPack = enum {
+    /// Items are justified to the start.
+    start,
+    /// Items are justified to the end.
+    end,
+    /// Items are centered.
+    center,
+    /// Items are justified to the start and end.
+    justify,
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+
+    pub fn fromStandard(justify: *const css.css_properties.@"align".JustifyContent) ?BoxPack {
+        return switch (justify.*) {
+            .content_distribution => |cd| switch (cd) {
+                .@"space-between" => .justify,
+                else => null,
+            },
+            .content_position => |cp| if (cp.overflow == null) switch (cp.value) {
+                .start, .@"flex-start" => .start,
+                .end, .@"flex-end" => .end,
+                .center => .center,
+            } else null,
+            else => null,
+        };
+    }
+};
+
+/// A value for the legacy (prefixed) [box-lines](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#multiple) property.
+/// Equivalent to the `flex-wrap` property in the standard syntax.
+/// A value for the legacy (prefixed) [box-lines](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#multiple) property.
+/// Equivalent to the `flex-wrap` property in the standard syntax.
+pub const BoxLines = enum {
+    /// Items are laid out in a single line.
+    single,
+    /// Items may wrap into multiple lines.
+    multiple,
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+
+    pub fn fromStandard(wrap: *const FlexWrap) ?BoxLines {
+        return switch (wrap.*) {
+            .nowrap => .single,
+            .wrap => .multiple,
+            else => null,
+        };
+    }
+};
+
+// Old flex (2012): https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/
+/// A value for the legacy (prefixed) [flex-pack](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-pack) property.
+/// Equivalent to the `justify-content` property in the standard syntax.
+/// A value for the legacy (prefixed) [flex-pack](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-pack) property.
+/// Equivalent to the `justify-content` property in the standard syntax.
+pub const FlexPack = enum {
+    /// Items are justified to the start.
+    start,
+    /// Items are justified to the end.
+    end,
+    /// Items are centered.
+    center,
+    /// Items are justified to the start and end.
+    justify,
+    /// Items are distributed evenly, with half size spaces on either end.
+    distribute,
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+
+    pub fn fromStandard(justify: *const css.css_properties.@"align".JustifyContent) ?FlexPack {
+        return switch (justify.*) {
+            .content_distribution => |cd| switch (cd) {
+                .@"space-between" => .justify,
+                .@"space-around" => .distribute,
+                else => null,
+            },
+            .content_position => |cp| if (cp.overflow == null) switch (cp.value) {
+                .start, .@"flex-start" => .start,
+                .end, .@"flex-end" => .end,
+                .center => .center,
+            } else null,
+            else => null,
+        };
+    }
+};
+
+/// A value for the legacy (prefixed) [flex-item-align](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-align) property.
+/// Equivalent to the `align-self` property in the standard syntax.
+/// A value for the legacy (prefixed) [flex-item-align](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-align) property.
+/// Equivalent to the `align-self` property in the standard syntax.
+pub const FlexItemAlign = enum {
+    /// Equivalent to the value of `flex-align`.
+    auto,
+    /// The item is aligned to the start.
+    start,
+    /// The item is aligned to the end.
+    end,
+    /// The item is centered.
+    center,
+    /// The item is aligned to the baseline.
+    baseline,
+    /// The item is stretched.
+    stretch,
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+
+    pub fn fromStandard(justify: *const css.css_properties.@"align".AlignSelf) ?FlexItemAlign {
+        return switch (justify.*) {
+            .auto => .auto,
+            .stretch => .stretch,
+            .self_position => |sp| if (sp.overflow == null) switch (sp.value) {
+                .start, .@"flex-start" => .start,
+                .end, .@"flex-end" => .end,
+                .center => .center,
+                else => null,
+            } else null,
+            else => null,
+        };
+    }
+};
+
+/// A value for the legacy (prefixed) [flex-line-pack](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-line-pack) property.
+/// Equivalent to the `align-content` property in the standard syntax.
+/// A value for the legacy (prefixed) [flex-line-pack](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-line-pack) property.
+/// Equivalent to the `align-content` property in the standard syntax.
+pub const FlexLinePack = enum {
+    /// Content is aligned to the start.
+    start,
+    /// Content is aligned to the end.
+    end,
+    /// Content is centered.
+    center,
+    /// Content is justified.
+    justify,
+    /// Content is distributed evenly, with half size spaces on either end.
+    distribute,
+    /// Content is stretched.
+    stretch,
+
+    const css_impl = css.DefineEnumProperty(@This());
+    pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
+    pub const parse = css_impl.parse;
+    pub const toCss = css_impl.toCss;
+    pub const deepClone = css_impl.deepClone;
+
+    pub fn fromStandard(justify: *const css.css_properties.@"align".AlignContent) ?FlexLinePack {
+        return switch (justify.*) {
+            .content_distribution => |cd| switch (cd) {
+                .@"space-between" => .justify,
+                .@"space-around" => .distribute,
+                .stretch => .stretch,
+                else => null,
+            },
+            .content_position => |cp| if (cp.overflow == null) switch (cp.value) {
+                .start, .@"flex-start" => .start,
+                .end, .@"flex-end" => .end,
+                .center => .center,
+            } else null,
+            else => null,
+        };
+    }
+};
+
+pub const BoxOrdinalGroup = CSSInteger;
+
+// A handler for flex-related properties that manages both standard and legacy vendor prefixed values.
 pub const FlexHandler = struct {
     /// The flex-direction property value and vendor prefix
     direction: ?struct { FlexDirection, VendorPrefix } = null,
@@ -399,6 +912,9 @@ pub const FlexHandler = struct {
                     val,
                     prefix,
                 })) catch |err| bun.handleOom(err);
+            } else {
+                // css.generic.eql(comptime T: type, lhs: *const T, rhs: *const T)
+                // css.generic.deinit(@TypeOf(val), &val, ctx.allocator);
             }
         }
     }
@@ -428,462 +944,9 @@ pub const FlexHandler = struct {
     }
 };
 
-/// Upstream `CSSInteger` is `i32`; the stub doesn't surface it yet so we
-/// alias locally to keep the typedef accurate.
-pub const CSSInteger = i32;
-
-/// A value for the [flex-direction](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#propdef-flex-direction) property.
-pub const FlexDirection = enum {
-    /// Flex items are laid out in a row.
-    row,
-    /// Flex items are laid out in a row, and reversed.
-    @"row-reverse",
-    /// Flex items are laid out in a column.
-    column,
-    /// Flex items are laid out in a column, and reversed.
-    @"column-reverse",
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn default() FlexDirection {
-        return .row;
-    }
-
-    pub fn to2009(this: *const FlexDirection) struct { BoxOrient, BoxDirection } {
-        return switch (this.*) {
-            .row => .{ .horizontal, .normal },
-            .column => .{ .vertical, .normal },
-            .@"row-reverse" => .{ .horizontal, .reverse },
-            .@"column-reverse" => .{ .vertical, .reverse },
-        };
-    }
-};
-
-/// A value for the [flex-wrap](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#flex-wrap-property) property.
-pub const FlexWrap = enum {
-    /// The flex items do not wrap.
-    nowrap,
-    /// The flex items wrap.
-    wrap,
-    /// The flex items wrap, in reverse.
-    @"wrap-reverse",
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn default() FlexWrap {
-        return .nowrap;
-    }
-
-    pub fn fromStandard(this: *const FlexWrap) ?FlexWrap {
-        return this.*;
-    }
-};
-
-/// A value for the [flex-flow](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#flex-flow-property) shorthand property.
-pub const FlexFlow = struct {
-    /// The direction that flex items flow.
-    direction: FlexDirection,
-    /// How the flex items wrap.
-    wrap: FlexWrap,
-
-    pub const PropertyFieldMap = .{
-        .direction = "flex-direction",
-        .wrap = "flex-wrap",
-    };
-
-    pub const VendorPrefixMap = .{
-        .direction = true,
-        .wrap = true,
-    };
-
-    pub fn parse(input: *css.Parser) css.Result(FlexFlow) {
-        var direction: ?FlexDirection = null;
-        var wrap: ?FlexWrap = null;
-        var parsed_any = false;
-
-        while (true) {
-            if (direction == null) {
-                if (input.tryParse(FlexDirection.parse, .{}).asValue()) |value| {
-                    direction = value;
-                    parsed_any = true;
-                    continue;
-                }
-            }
-            if (wrap == null) {
-                if (input.tryParse(FlexWrap.parse, .{}).asValue()) |value| {
-                    wrap = value;
-                    parsed_any = true;
-                    continue;
-                }
-            }
-            break;
-        }
-
-        if (!parsed_any) return .{ .err = input.newCustomError(css.ParserError.invalid_value) };
-        return .{ .result = .{
-            .direction = direction orelse FlexDirection.default(),
-            .wrap = wrap orelse FlexWrap.default(),
-        } };
-    }
-
-    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
-        var needs_space = false;
-        if (!this.direction.eql(&FlexDirection.default()) or this.wrap.eql(&FlexWrap.default())) {
-            try this.direction.toCss(dest);
-            needs_space = true;
-        }
-
-        if (!this.wrap.eql(&FlexWrap.default())) {
-            if (needs_space) {
-                try dest.writeStr(" ");
-            }
-            try this.wrap.toCss(dest);
-        }
-    }
-
-    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
-        return css.implementDeepClone(@This(), this, allocator);
-    }
-
-    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
-        return css.implementEql(@This(), lhs, rhs);
-    }
-};
-
-/// A value for the [flex](https://www.w3.org/TR/2018/CR-css-flexbox-1-20181119/#flex-property) shorthand property.
-pub const Flex = struct {
-    /// The flex grow factor.
-    grow: CSSNumber,
-    /// The flex shrink factor.
-    shrink: CSSNumber,
-    /// The flex basis.
-    basis: LengthPercentageOrAuto,
-
-    pub const PropertyFieldMap = .{
-        .grow = "flex-grow",
-        .shrink = "flex-shrink",
-        .basis = "flex-basis",
-    };
-
-    pub const VendorPrefixMap = .{
-        .grow = true,
-        .shrink = true,
-        .basis = true,
-    };
-
-    pub fn parse(input: *css.Parser) css.Result(Flex) {
-        if (input.tryParse(css.Parser.expectIdentMatching, .{"none"}).isOk()) {
-            return .{ .result = .{
-                .grow = 0.0,
-                .shrink = 0.0,
-                .basis = LengthPercentageOrAuto.auto,
-            } };
-        }
-
-        var grow: ?CSSNumber = null;
-        var shrink: ?CSSNumber = null;
-        var basis: ?LengthPercentageOrAuto = null;
-
-        while (true) {
-            if (grow == null) {
-                if (input.tryParse(CSSNumberFns.parse, .{}).asValue()) |value| {
-                    grow = value;
-                    shrink = input.tryParse(CSSNumberFns.parse, .{}).asValue();
-                    continue;
-                }
-            }
-
-            if (basis == null) {
-                if (input.tryParse(LengthPercentageOrAuto.parse, .{}).asValue()) |value| {
-                    basis = value;
-                    continue;
-                }
-            }
-
-            break;
-        }
-
-        return .{ .result = .{
-            .grow = grow orelse 1.0,
-            .shrink = shrink orelse 1.0,
-            .basis = basis orelse LengthPercentageOrAuto{ .length = LengthPercentage{ .percentage = .{ .v = 0.0 } } },
-        } };
-    }
-
-    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
-        if (this.grow == 0.0 and this.shrink == 0.0 and this.basis == .auto) {
-            try dest.writeStr("none");
-            return;
-        }
-
-        const ZeroKind = enum {
-            NonZero,
-            Length,
-            Percentage,
-        };
-
-        // If the basis is unitless 0, we must write all three components to disambiguate.
-        // If the basis is 0%, we can omit the basis.
-        const basis_kind = switch (this.basis) {
-            .length => |lp| brk: {
-                if (lp == .dimension and lp.dimension.isZero()) break :brk ZeroKind.Length;
-                if (lp == .percentage and lp.percentage.isZero()) break :brk ZeroKind.Percentage;
-                break :brk ZeroKind.NonZero;
-            },
-            else => ZeroKind.NonZero,
-        };
-
-        if (this.grow != 1.0 or this.shrink != 1.0 or basis_kind != .NonZero) {
-            try CSSNumberFns.toCss(&this.grow, dest);
-            if (this.shrink != 1.0 or basis_kind == .Length) {
-                try dest.writeStr(" ");
-                try CSSNumberFns.toCss(&this.shrink, dest);
-            }
-        }
-
-        if (basis_kind != .Percentage) {
-            if (this.grow != 1.0 or this.shrink != 1.0 or basis_kind == .Length) {
-                try dest.writeStr(" ");
-            }
-            try this.basis.toCss(dest);
-        }
-    }
-
-    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
-        return css.implementDeepClone(@This(), this, allocator);
-    }
-
-    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
-        return css.implementEql(@This(), lhs, rhs);
-    }
-};
-
-/// A value for the legacy (prefixed) [box-orient](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#orientation) property.
-pub const BoxOrient = enum {
-    horizontal,
-    vertical,
-    @"inline-axis",
-    @"block-axis",
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn fromStandard(_: anytype) ?BoxAlign {
-        return null;
-    }
-};
-
-/// A value for the legacy (prefixed) [box-direction](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#displayorder) property.
-pub const BoxDirection = enum {
-    normal,
-    reverse,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn fromStandard(_: anytype) ?BoxPack {
-        return null;
-    }
-};
-
-pub const FlexAlign = BoxAlign;
-
-/// A value for the legacy (prefixed) [box-align](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#alignment) property.
-pub const BoxAlign = enum {
-    start,
-    end,
-    center,
-    baseline,
-    stretch,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn fromStandard(@"align": *const css.css_properties.@"align".AlignItems) ?BoxAlign {
-        return switch (@"align".*) {
-            .self_position => |sp| if (sp.overflow == null) switch (sp.value) {
-                .start, .@"flex-start" => .start,
-                .end, .@"flex-end" => .end,
-                .center => .center,
-                else => null,
-            } else null,
-            .stretch => .stretch,
-            else => null,
-        };
-    }
-};
-
-/// A value for the legacy (prefixed) [box-pack](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#packing) property.
-pub const BoxPack = enum {
-    start,
-    end,
-    center,
-    justify,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn fromStandard(justify: *const css.css_properties.@"align".JustifyContent) ?BoxPack {
-        return switch (justify.*) {
-            .content_distribution => |cd| switch (cd) {
-                .@"space-between" => .justify,
-                else => null,
-            },
-            .content_position => |cp| if (cp.overflow == null) switch (cp.value) {
-                .start, .@"flex-start" => .start,
-                .end, .@"flex-end" => .end,
-                .center => .center,
-            } else null,
-            else => null,
-        };
-    }
-};
-
-/// A value for the legacy (prefixed) [box-lines](https://www.w3.org/TR/2009/WD-css3-flexbox-20090723/#multiple) property.
-pub const BoxLines = enum {
-    single,
-    multiple,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn fromStandard(wrap: *const FlexWrap) ?BoxLines {
-        return switch (wrap.*) {
-            .nowrap => .single,
-            .wrap => .multiple,
-            else => null,
-        };
-    }
-};
-
-/// A value for the legacy (prefixed) [flex-pack](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-pack) property.
-pub const FlexPack = enum {
-    start,
-    end,
-    center,
-    justify,
-    distribute,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn fromStandard(justify: *const css.css_properties.@"align".JustifyContent) ?FlexPack {
-        return switch (justify.*) {
-            .content_distribution => |cd| switch (cd) {
-                .@"space-between" => .justify,
-                .@"space-around" => .distribute,
-                else => null,
-            },
-            .content_position => |cp| if (cp.overflow == null) switch (cp.value) {
-                .start, .@"flex-start" => .start,
-                .end, .@"flex-end" => .end,
-                .center => .center,
-            } else null,
-            else => null,
-        };
-    }
-};
-
-/// A value for the legacy (prefixed) [flex-item-align](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-align) property.
-pub const FlexItemAlign = enum {
-    auto,
-    start,
-    end,
-    center,
-    baseline,
-    stretch,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn fromStandard(justify: *const css.css_properties.@"align".AlignSelf) ?FlexItemAlign {
-        return switch (justify.*) {
-            .auto => .auto,
-            .stretch => .stretch,
-            .self_position => |sp| if (sp.overflow == null) switch (sp.value) {
-                .start, .@"flex-start" => .start,
-                .end, .@"flex-end" => .end,
-                .center => .center,
-                else => null,
-            } else null,
-            else => null,
-        };
-    }
-};
-
-/// A value for the legacy (prefixed) [flex-line-pack](https://www.w3.org/TR/2012/WD-css3-flexbox-20120322/#flex-line-pack) property.
-pub const FlexLinePack = enum {
-    start,
-    end,
-    center,
-    justify,
-    distribute,
-    stretch,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn fromStandard(justify: *const css.css_properties.@"align".AlignContent) ?FlexLinePack {
-        return switch (justify.*) {
-            .content_distribution => |cd| switch (cd) {
-                .@"space-between" => .justify,
-                .@"space-around" => .distribute,
-                .stretch => .stretch,
-                else => null,
-            },
-            .content_position => |cp| if (cp.overflow == null) switch (cp.value) {
-                .start, .@"flex-start" => .start,
-                .end, .@"flex-end" => .end,
-                .center => .center,
-            } else null,
-            else => null,
-        };
-    }
-};
-
-pub const BoxOrdinalGroup = CSSInteger;
+const bun = @import("bun");
+const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 test "FlexDirection default is row" {
     try std.testing.expect(FlexDirection.default() == .row);
@@ -919,9 +982,6 @@ test "BoxOrdinalGroup is CSSInteger (= i32)" {
     try std.testing.expectEqual(@as(i32, 7), v);
 }
 
-test "FlexFlow.PropertyFieldMap exposes legacy keys" {
-    try std.testing.expectEqualStrings("flex-direction", FlexFlow.PropertyFieldMap.direction);
+test "FlexFlow.PropertyFieldMap names the longhand of each field" {
+    try std.testing.expectEqual(css.PropertyIdTag.@"flex-direction", FlexFlow.PropertyFieldMap.direction);
 }
-
-const std = @import("std");
-const bun = @import("bun");

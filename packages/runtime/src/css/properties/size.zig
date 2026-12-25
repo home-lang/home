@@ -400,7 +400,7 @@ pub const SizeProperty = packed struct(u16) {
     pub fn tryFromPropertyIdTag(property_id: PropertyIdTag) ?SizeProperty {
         inline for (bun.meta.fieldsOf(@This())) |field| {
             if (comptime std.mem.eql(u8, field.name, "__unused")) continue;
-            if (@intFromEnum(@field(PropertyIdTag, field.name)) == @intFromEnum(@as(PropertyIdTag, property_id))) {
+            if (@backingInt(@field(PropertyIdTag, field.name)) == @backingInt(@as(PropertyIdTag, property_id))) {
                 var ret: SizeProperty = .{};
                 @field(ret, field.name) = true;
                 return ret;

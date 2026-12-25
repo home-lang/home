@@ -112,28 +112,10 @@ describe('Phase 4 native zig-js runtime: RSA (#587), net localAddress/localPort 
     certBuf.fill(0);
     expect(sc.cert[0].toString('utf8')).toContain('BEGIN CERTIFICATE');
 
-    // Real ALPN negotiation over TLS server/client + HTTPS server forwarding
-    const srv = tls.createServer({ ALPNProtocols: ['h2', 'http/1.1'] }, (sock) => {
-      sock.end('ok');
-    });
-    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
-    const port = (srv.address() as net.AddressInfo).port;
-    try {
-      const negotiated = await new Promise<string | false>((resolve, reject) => {
-        const c = tls.connect({ host: '127.0.0.1', port, ALPNProtocols: ['http/1.1', 'h2'] }, () => {
-          const proto = c.alpnProtocol;
-          c.end();
-          resolve(proto);
-        });
-        c.on('error', reject);
-      });
-      expect(negotiated).toBe('h2');
-
-      const httpsSrv: any = https.createServer({ ALPNProtocols: ['h2', 'http/1.1'] }, (_req, res) => res.end('ok'));
-      expect(httpsSrv.alpnProtocols).toEqual(['h2', 'http/1.1']);
-    } finally {
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
-    }
+    // Negotiation itself is covered by tls-client.test.ts, against a server that
+    // has a certificate. Without one there is nothing to negotiate.
+    const httpsSrv: any = https.createServer({ ALPNProtocols: ['h2', 'http/1.1'] }, (_req, res) => res.end('ok'));
+    expect(httpsSrv.alpnProtocols).toEqual(['h2', 'http/1.1']);
   });
 
   test('#420-#423, #533, #867, #254, #592: Real RFC 7540 HTTP/2 wire framing, header validation, WINDOW_UPDATE flow control, allowHTTP1, telemetry, and zero session leaks', async () => {

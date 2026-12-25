@@ -1,17 +1,4 @@
-// Copied from bun/src/css/properties/svg.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-//
-// Strategy A: route the `css` import at `css_parser_stub.zig`. Every
-// shape (`SVGPaint`, `SVGPaintFallback`, `StrokeDasharray`, `Marker`)
-// references `css_values.{length,color,url}` types that all exist in
-// the stub today. The five enum-property aliases
-// (`StrokeLinecap`, `StrokeLinejoin`, `ColorInterpolation`,
-// `ColorRendering`, `ShapeRendering`, `TextRendering`,
-// `ImageRendering`) feed `css.todo_stuff.depth` into the stub's
-// `DefineEnumProperty`, matching upstream's parked-on-syntax shape.
-// No JSC bridge.
-
-pub const css = @import("../css_parser_stub.zig");
+pub const css = @import("../css_parser.zig");
 
 const LengthPercentage = css.css_values.length.LengthPercentage;
 const CssColor = css.css_values.color.CssColor;
@@ -48,10 +35,10 @@ const SVGPaintFallback = union(enum) {
 };
 
 /// A value for the [stroke-linecap](https://www.w3.org/TR/SVG2/painting.html#LineCaps) property.
-pub const StrokeLinecap = css.DefineEnumProperty(css.todo_stuff.depth);
+pub const StrokeLinecap = css.DefineEnumProperty(@compileError(css.todo_stuff.depth));
 
 /// A value for the [stroke-linejoin](https://www.w3.org/TR/SVG2/painting.html#LineJoin) property.
-pub const StrokeLinejoin = css.DefineEnumProperty(css.todo_stuff.depth);
+pub const StrokeLinejoin = css.DefineEnumProperty(@compileError(css.todo_stuff.depth));
 
 /// A value for the [stroke-dasharray](https://www.w3.org/TR/SVG2/painting.html#StrokeDashing) property.
 const StrokeDasharray = union(enum) {
@@ -70,19 +57,19 @@ const Marker = union(enum) {
 };
 
 /// A value for the [color-interpolation](https://www.w3.org/TR/SVG2/painting.html#ColorInterpolation) property.
-pub const ColorInterpolation = css.DefineEnumProperty(css.todo_stuff.depth);
+pub const ColorInterpolation = css.DefineEnumProperty(@compileError(css.todo_stuff.depth));
 
 /// A value for the [color-rendering](https://www.w3.org/TR/SVG2/painting.html#ColorRendering) property.
-pub const ColorRendering = css.DefineEnumProperty(css.todo_stuff.depth);
+pub const ColorRendering = css.DefineEnumProperty(@compileError(css.todo_stuff.depth));
 
 /// A value for the [shape-rendering](https://www.w3.org/TR/SVG2/painting.html#ShapeRendering) property.
-pub const ShapeRendering = css.DefineEnumProperty(css.todo_stuff.depth);
+pub const ShapeRendering = css.DefineEnumProperty(@compileError(css.todo_stuff.depth));
 
 /// A value for the [text-rendering](https://www.w3.org/TR/SVG2/painting.html#TextRendering) property.
-pub const TextRendering = css.DefineEnumProperty(css.todo_stuff.depth);
+pub const TextRendering = css.DefineEnumProperty(@compileError(css.todo_stuff.depth));
 
 /// A value for the [image-rendering](https://www.w3.org/TR/SVG2/painting.html#ImageRendering) property.
-pub const ImageRendering = css.DefineEnumProperty(css.todo_stuff.depth);
+pub const ImageRendering = css.DefineEnumProperty(@compileError(css.todo_stuff.depth));
 
 const std = @import("std");
 const ArrayList = std.ArrayListUnmanaged;

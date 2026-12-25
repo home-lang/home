@@ -296,7 +296,7 @@ pub const LengthValue = union(enum) {
 
     pub fn isZero(this: *const LengthValue) bool {
         inline for (comptime bun.meta.EnumFields(@This())) |field| {
-            if (@intFromEnum(this.*) == field.value) {
+            if (@backingInt(this.*) == field.value) {
                 return @field(this, field.name) == 0.0;
             }
         }
@@ -328,7 +328,7 @@ pub const LengthValue = union(enum) {
 
     pub inline fn eql(this: *const @This(), other: *const @This()) bool {
         inline for (comptime bun.meta.EnumFields(@This())) |field| {
-            if (field.value == @intFromEnum(this.*) and field.value == @intFromEnum(other.*)) {
+            if (field.value == @backingInt(this.*) and field.value == @backingInt(other.*)) {
                 return @field(this, field.name) == @field(other, field.name);
             }
         }
@@ -352,7 +352,7 @@ pub const LengthValue = union(enum) {
     pub fn sign(this: *const @This()) f32 {
         const enum_fields = bun.meta.fieldsOf(@typeInfo(@This()).@"union".tag_type.?);
         inline for (bun.meta.fieldsOf(@This()), 0..) |field, i| {
-            if (enum_fields[i].value == @intFromEnum(this.*)) {
+            if (enum_fields[i].value == @backingInt(this.*)) {
                 return css.signfns.signF32(@field(this, field.name));
             }
         }
@@ -376,7 +376,7 @@ pub const LengthValue = union(enum) {
     pub fn toUnitValue(this: *const @This()) struct { CSSNumber, []const u8 } {
         const enum_fields = bun.meta.fieldsOf(@typeInfo(@This()).@"union".tag_type.?);
         inline for (bun.meta.fieldsOf(@This()), 0..) |field, i| {
-            if (enum_fields[i].value == @intFromEnum(this.*)) {
+            if (enum_fields[i].value == @backingInt(this.*)) {
                 return .{ @field(this, field.name), field.name };
             }
         }
@@ -385,7 +385,7 @@ pub const LengthValue = union(enum) {
 
     pub fn map(this: *const @This(), comptime map_fn: *const fn (f32) f32) LengthValue {
         inline for (comptime bun.meta.EnumFields(@This())) |field| {
-            if (field.value == @intFromEnum(this.*)) {
+            if (field.value == @backingInt(this.*)) {
                 return @unionInit(LengthValue, field.name, map_fn(@field(this, field.name)));
             }
         }
@@ -395,7 +395,7 @@ pub const LengthValue = union(enum) {
     pub fn mulF32(this: @This(), _: Allocator, other: f32) LengthValue {
         const fields = comptime bun.meta.EnumFields(@This());
         inline for (fields) |field| {
-            if (field.value == @intFromEnum(this)) {
+            if (field.value == @backingInt(this)) {
                 return @unionInit(LengthValue, field.name, @field(this, field.name) * other);
             }
         }
@@ -407,9 +407,9 @@ pub const LengthValue = union(enum) {
     }
 
     pub fn partialCmp(this: *const LengthValue, other: *const LengthValue) ?std.math.Order {
-        if (@intFromEnum(this.*) == @intFromEnum(other.*)) {
+        if (@backingInt(this.*) == @backingInt(other.*)) {
             inline for (comptime bun.meta.EnumFields(LengthValue)) |field| {
-                if (field.value == @intFromEnum(this.*)) {
+                if (field.value == @backingInt(this.*)) {
                     const a = @field(this, field.name);
                     const b = @field(other, field.name);
                     return css.generic.partialCmpF32(&a, &b);
@@ -432,9 +432,9 @@ pub const LengthValue = union(enum) {
         ctx: anytype,
         comptime op_fn: *const fn (@TypeOf(ctx), a: f32, b: f32) f32,
     ) ?LengthValue {
-        if (@intFromEnum(this.*) == @intFromEnum(other.*)) {
+        if (@backingInt(this.*) == @backingInt(other.*)) {
             inline for (comptime bun.meta.EnumFields(LengthValue)) |field| {
-                if (field.value == @intFromEnum(this.*)) {
+                if (field.value == @backingInt(this.*)) {
                     const a = @field(this, field.name);
                     const b = @field(other, field.name);
                     return @unionInit(LengthValue, field.name, op_fn(ctx, a, b));
@@ -458,9 +458,9 @@ pub const LengthValue = union(enum) {
         ctx: anytype,
         comptime op_fn: *const fn (@TypeOf(ctx), a: f32, b: f32) R,
     ) ?R {
-        if (@intFromEnum(this.*) == @intFromEnum(other.*)) {
+        if (@backingInt(this.*) == @backingInt(other.*)) {
             inline for (comptime bun.meta.EnumFields(LengthValue)) |field| {
-                if (field.value == @intFromEnum(this.*)) {
+                if (field.value == @backingInt(this.*)) {
                     const a = @field(this, field.name);
                     const b = @field(other, field.name);
                     return op_fn(ctx, a, b);
@@ -482,9 +482,9 @@ pub const LengthValue = union(enum) {
     }
 
     pub fn tryAdd(this: *const LengthValue, _: std.mem.Allocator, rhs: *const LengthValue) ?LengthValue {
-        if (@intFromEnum(this.*) == @intFromEnum(rhs.*)) {
+        if (@backingInt(this.*) == @backingInt(rhs.*)) {
             inline for (comptime bun.meta.EnumFields(LengthValue)) |field| {
-                if (field.value == @intFromEnum(this.*)) {
+                if (field.value == @backingInt(this.*)) {
                     return @unionInit(LengthValue, field.name, @field(this, field.name) + @field(rhs, field.name));
                 }
             }
@@ -500,7 +500,7 @@ pub const LengthValue = union(enum) {
 
     pub fn isCompatible(this: *const @This(), browsers: css.targets.Browsers) bool {
         inline for (comptime bun.meta.EnumFields(LengthValue)) |field| {
-            if (field.value == @intFromEnum(this.*)) {
+            if (field.value == @backingInt(this.*)) {
                 if (comptime @TypeOf(@field(FeatureMap, field.name)) == css.compat.Feature) {
                     const feature = @field(FeatureMap, field.name);
                     return css.compat.Feature.isCompatible(feature, browsers);

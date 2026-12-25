@@ -113,7 +113,7 @@ pub const Background = struct {
 
         if (clip == null) {
             if (origin) |o| {
-                clip = @as(BackgroundClip, @enumFromInt(@intFromEnum(o)));
+                clip = @as(BackgroundClip, @fromBackingInt(@intCast(@backingInt(o))));
             }
         }
 
@@ -179,7 +179,7 @@ pub const Background = struct {
             has_output = true;
         }
 
-        if ((output_padding_box and !this.clip.eqlOrigin(&BackgroundOrigin.@"border-box")) or
+        if ((output_padding_box and !this.clip.eqlOrigin(&this.origin)) or
             !this.clip.eqlOrigin(&BackgroundOrigin.@"border-box"))
         {
             if (has_output) try dest.writeStr(" ");
@@ -601,8 +601,8 @@ pub const BackgroundHandler = struct {
     attachments: ?css.SmallList(BackgroundAttachment, 1) = null,
     origins: ?css.SmallList(BackgroundOrigin, 1) = null,
     clips: ?struct { css.SmallList(BackgroundClip, 1), VendorPrefix } = null,
-    decls: ArrayList(Property) = undefined,
-    flushed_properties: BackgroundProperty = undefined,
+    decls: ArrayList(Property) = .empty,
+    flushed_properties: BackgroundProperty = .{},
     has_any: bool = false,
 
     pub fn handleProperty(

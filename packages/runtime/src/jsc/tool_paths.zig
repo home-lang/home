@@ -68,6 +68,47 @@ const Disk = struct {
     }
 };
 
+/// The JSX part of a tsconfig.json. Strings belong to the caller's arena.
+pub const Jsx = struct {
+    mode: ?tsconfig.Jsx = null,
+    factory: ?[]const u8 = null,
+    fragment: ?[]const u8 = null,
+    import_source: ?[]const u8 = null,
+};
+
+/// Reads the tsconfig.json in `directory`, or with `nearest` in the closest
+/// directory above it that has one. An invalid config decides nothing here:
+/// path aliases are what reports it.
+pub fn jsxSettings(allocator: std.mem.Allocator, arena: std.mem.Allocator, directory: []const u8, nearest: bool, tsconfig_override: []const u8) Jsx {
+    return findJsxSettings(allocator, arena, directory, nearest, tsconfig_override) catch .{};
+}
+
+fn findJsxSettings(allocator: std.mem.Allocator, arena: std.mem.Allocator, start: []const u8, nearest: bool, tsconfig_override: []const u8) !Jsx {
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    var disk: Disk = .{};
+    var directory: []const u8 = try std.fs.path.resolvePosix(arena, &.{ cwd, start });
+    const path = if (tsconfig_override.len > 0)
+        try std.fs.path.resolvePosix(arena, &.{ cwd, tsconfig_override })
+    else while (true) {
+        const candidate = try std.fs.path.join(arena, &.{ directory, "tsconfig.json" });
+        if (Disk.fileExists(&disk, candidate)) break candidate;
+        if (!nearest) return .{};
+        const next = std.fs.path.dirname(directory) orelse return .{};
+        if (std.mem.eql(u8, next, directory)) return .{};
+        directory = next;
+    };
+    if (!Disk.fileExists(&disk, path)) return .{};
+    const result = try config_graph.resolve(allocator, arena, disk.fs(), path);
+    if (result.failure != null) return .{};
+    const options = (result.config orelse return .{}).compiler_options;
+    return .{
+        .mode = options.jsx,
+        .factory = options.jsx_factory,
+        .fragment = options.jsx_fragment_factory,
+        .import_source = options.jsx_import_source,
+    };
+}
+
 pub fn resolve(
     allocator: std.mem.Allocator,
     specifier: []const u8,
@@ -111,6 +152,11 @@ pub fn resolveWithOverride(
     }
 }
 
+fn isInsideNodeModules(path: []const u8) bool {
+    return std.mem.indexOf(u8, path, "/node_modules/") != null or
+        std.mem.indexOf(u8, path, "\\node_modules\\") != null;
+}
+
 fn resolveFromConfigPath(
     allocator: std.mem.Allocator,
     temporary: std.mem.Allocator,
@@ -123,6 +169,11 @@ fn resolveFromConfigPath(
     const result = try config_graph.resolve(allocator, temporary, disk.fs(), path);
     if (result.failure) |failure| {
         if (disk.invalid_source) return error.InvalidRuntimeConfig;
+        // Published packages inside node_modules often ship a tsconfig.json
+        // extending a dev-only shared config (e.g. "@ljharb/tsconfig") that is
+        // not installed in consumers. Fall through to normal package lookup
+        // instead of aborting runtime module resolution.
+        if (failure.kind == .missing and isInsideNodeModules(path)) return null;
         const message = try config_graph.formatFailure(temporary, failure);
         std.debug.print("home-tool tsconfig: {s}\n", .{message});
         return error.InvalidRuntimeConfig;

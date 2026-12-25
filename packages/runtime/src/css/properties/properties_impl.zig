@@ -26,7 +26,11 @@ pub const property_id_mixin = struct {
                     try dest.delim(',', false);
                 }
                 try prefix.toCss(dest);
-                try dest.writeStr(name);
+                if (this.* == .custom) {
+                    css.serializer.serializeIdentifier(name, dest) catch return dest.addFmtError();
+                } else {
+                    try dest.writeStr(name);
+                }
             }
         }
     }

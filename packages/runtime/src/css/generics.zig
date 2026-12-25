@@ -41,7 +41,7 @@ pub inline fn implementDeepClone(comptime T: type, this: *const T, allocator: Al
         .@"union" => {
             const enum_fields = comptime bun.meta.EnumFields(T);
             inline for (enum_fields, tyinfo.@"union".field_types) |enum_field, union_field_type| {
-                if (@intFromEnum(this.*) == enum_field.value) {
+                if (@backingInt(this.*) == enum_field.value) {
                     if (comptime canTransitivelyImplementDeepClone(union_field_type) and @hasDecl(union_field_type, "__generateDeepClone")) {
                         return @unionInit(T, enum_field.name, implementDeepClone(union_field_type, &@field(this, enum_field.name), allocator));
                     }
@@ -68,6 +68,8 @@ pub inline fn implementDeepClone(comptime T: type, this: *const T, allocator: Al
 /// - Structs, Arrays, and Unions
 pub fn implementEql(comptime T: type, this: *const T, other: *const T) bool {
     const tyinfo = @typeInfo(T);
+    // Packed, but holds a pointer to its text: equal names need not have equal bits.
+    if (comptime T == IdentOrRef) return this.eql(other);
     if (comptime bun.meta.isSimpleEqlType(T)) {
         return this.* == other.*;
     }
@@ -80,8 +82,8 @@ pub fn implementEql(comptime T: type, this: *const T, other: *const T) bool {
     }
     if (comptime @typeInfo(T) == .optional) {
         const TT = std.meta.Child(T);
-        if (this.* != null and other.* != null) return implementEql(TT, &this.*.?, &other.*.?);
-        return false;
+        if (this.* == null or other.* == null) return this.* == null and other.* == null;
+        return implementEql(TT, &this.*.?, &other.*.?);
     }
     if (comptime T == VendorPrefix) {
         return VendorPrefix.eql(this.*, other.*);
@@ -117,10 +119,10 @@ pub fn implementEql(comptime T: type, this: *const T, other: *const T) bool {
         },
         .@"union" => {
             if (tyinfo.@"union".tag_type == null) @compileError("Unions must have a tag type");
-            if (@intFromEnum(this.*) != @intFromEnum(other.*)) return false;
+            if (@backingInt(this.*) != @backingInt(other.*)) return false;
             const enum_fields = comptime bun.meta.EnumFields(T);
             inline for (enum_fields, comptime std.meta.fieldTypes(T)) |enum_field, union_field_type| {
-                if (enum_field.value == @intFromEnum(this.*)) {
+                if (enum_field.value == @backingInt(this.*)) {
                     if (union_field_type != void) {
                         if (comptime canTransitivelyImplementEql(union_field_type) and @hasDecl(union_field_type, "__generateEql")) {
                             return implementEql(union_field_type, &@field(this, enum_field.name), &@field(other, enum_field.name));
@@ -140,8 +142,9 @@ pub fn implementEql(comptime T: type, this: *const T, other: *const T) bool {
 pub fn implementHash(comptime T: type, this: *const T, hasher: *std.hash.Wyhash) void {
     const tyinfo = @typeInfo(T);
     if (comptime T == void) return;
+    if (comptime T == IdentOrRef) return this.hash(hasher);
     if (comptime bun.meta.isSimpleEqlType(T)) {
-        return hasher.update(std.mem.asBytes(&this));
+        return hasher.update(std.mem.asBytes(this));
     }
     if (comptime bun.meta.looksLikeListContainerType(T)) |result| {
         const list = switch (result) {
@@ -195,14 +198,14 @@ pub fn implementHash(comptime T: type, this: *const T, hasher: *std.hash.Wyhash)
             return;
         },
         .@"enum" => {
-            bun.writeAnyToHasher(hasher, @intFromEnum(this.*));
+            bun.writeAnyToHasher(hasher, @backingInt(this.*));
         },
         .@"union" => {
             if (tyinfo.@"union".tag_type == null) @compileError("Unions must have a tag type");
-            bun.writeAnyToHasher(hasher, @intFromEnum(this.*));
+            bun.writeAnyToHasher(hasher, @backingInt(this.*));
             const enum_fields = comptime bun.meta.EnumFields(T);
             inline for (enum_fields, comptime std.meta.fieldTypes(T)) |enum_field, union_field_type| {
-                if (enum_field.value == @intFromEnum(this.*)) {
+                if (enum_field.value == @backingInt(this.*)) {
                     if (comptime hasHash(union_field_type)) {
                         hash(union_field_type, &@field(this, enum_field.name), hasher);
                     } else if (@hasDecl(union_field_type, "__generateHash") and @typeInfo(union_field_type) == .@"struct") {
@@ -405,6 +408,7 @@ pub inline fn eql(comptime T: type, lhs: *const T, rhs: *const T) bool {
         if (lhs.* != null and rhs.* != null) return eql(TT, &lhs.*.?, &rhs.*.?);
         return false;
     }
+    if (comptime T == IdentOrRef) return lhs.eql(rhs);
     if (comptime bun.meta.isSimpleEqlType(T)) {
         return lhs.* == rhs.*;
     }
@@ -609,6 +613,7 @@ pub fn hasHash(comptime T: type) bool {
 
 pub fn hash(comptime T: type, this: *const T, hasher: *std.hash.Wyhash) void {
     if (comptime T == void) return;
+    if (comptime T == IdentOrRef) return this.hash(hasher);
     const tyinfo = @typeInfo(T);
     if (comptime tyinfo == .pointer and T != []const u8) {
         const TT = std.meta.Child(T);
@@ -636,7 +641,7 @@ pub fn hash(comptime T: type, this: *const T, hasher: *std.hash.Wyhash) void {
         }
     }
     if (comptime bun.meta.isSimpleEqlType(T)) {
-        const bytes = std.mem.asBytes(&this);
+        const bytes = std.mem.asBytes(this);
         hasher.update(bytes);
         return;
     }
@@ -662,6 +667,7 @@ const ParserOptions = css.ParserOptions;
 const PrintErr = css.PrintErr;
 const Printer = css.Printer;
 const Result = css.Result;
+const IdentOrRef = css.css_values.ident.IdentOrRef;
 const VendorPrefix = css.VendorPrefix;
 const css_values = css.css_values;
 const Angle = css_values.angle.Angle;

@@ -20,6 +20,8 @@ const HeapStatistics = extern struct {
 };
 extern "c" fn ZJSContextGetHeapStatistics(ctx: ?*types.JSContextRef, statistics: *HeapStatistics) bool;
 extern "c" fn ZJSContextCreateHeapSnapshot(ctx: ?*types.JSContextRef) ?*types.JSString;
+extern "c" fn ZJSContextCreateProtectedTypeCounts(ctx: ?*types.JSContextRef) ?*types.JSString;
+extern "c" fn ZJSBlobCopyBytes(ctx: ?*types.JSContextRef, value: ?*types.JSValue, exception: api.ExceptionRef) ?*types.JSValue;
 extern "c" fn ZJSContextCollectGarbage(ctx: ?*types.JSContextRef) bool;
 
 const ProcessMemory = struct { rss: u64, commit: u64, peak_commit: u64 };
@@ -143,6 +145,22 @@ fn snapshotNative(ctx: ?*types.JSContextRef, _: ?*types.JSObject, _: ?*types.JSO
     return api.JSValueMakeString(c, json);
 }
 
+fn protectedNative(ctx: ?*types.JSContextRef, _: ?*types.JSObject, _: ?*types.JSObject, _: usize, _: [*c]const ?*types.JSValue, _: api.ExceptionRef) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (comptime !options.use_zig_js) return api.JSValueMakeNull(c);
+    const json = ZJSContextCreateProtectedTypeCounts(c) orelse return api.JSValueMakeNull(c);
+    defer api.JSStringRelease(json);
+    return api.JSValueMakeString(c, json);
+}
+
+/// A Blob's bytes as a new Uint8Array, or null for any other value.
+fn blobBytesNative(ctx: ?*types.JSContextRef, _: ?*types.JSObject, _: ?*types.JSObject, count: usize, args: [*c]const ?*types.JSValue, exception: api.ExceptionRef) callconv(.c) ?*types.JSValue {
+    const c = ctx orelse return null;
+    if (comptime !options.use_zig_js) return api.JSValueMakeNull(c);
+    if (count < 1) return api.JSValueMakeNull(c);
+    return ZJSBlobCopyBytes(c, args[0], exception) orelse api.JSValueMakeNull(c);
+}
+
 fn collectNative(ctx: ?*types.JSContextRef, _: ?*types.JSObject, _: ?*types.JSObject, _: usize, _: [*c]const ?*types.JSValue, _: api.ExceptionRef) callconv(.c) ?*types.JSValue {
     const c = ctx orelse return null;
     if (comptime !options.use_zig_js) return api.JSValueMakeBoolean(c, false);
@@ -155,6 +173,8 @@ pub fn install(ctx: *types.JSContextRef, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_memory_heap", heapNative);
     callback.registerCallback(ctx, global, "__home_tool_memory_snapshot", snapshotNative);
     callback.registerCallback(ctx, global, "__home_tool_memory_collect", collectNative);
+    callback.registerCallback(ctx, global, "__home_tool_memory_protected", protectedNative);
+    callback.registerCallback(ctx, global, "__home_tool_blob_bytes", blobBytesNative);
 }
 
 test "statm pages become bytes" {

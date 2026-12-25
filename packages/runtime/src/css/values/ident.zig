@@ -242,9 +242,7 @@ pub const IdentOrRef = packed struct(u128) {
         if (this.isIdent()) {
             hasher.update(this.asIdent().?.v);
         } else {
-            const slice: [*]const u64 = @ptrCast(this);
-            const slice_u8: [*]align(8) const u8 = @ptrCast(@alignCast(slice));
-            hasher.update(slice_u8[0..2]);
+            hasher.update(std.mem.asBytes(&this.__len));
         }
     }
 
@@ -264,6 +262,14 @@ pub const IdentOrRef = packed struct(u128) {
     }
 };
 
+/// The CSS-wide keywords and `default`, which are never custom idents.
+pub fn isReservedCustomIdent(ident: []const u8) bool {
+    inline for (.{ "initial", "inherit", "unset", "default", "revert", "revert-layer" }) |reserved| {
+        if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, reserved)) return true;
+    }
+    return false;
+}
+
 pub const CustomIdentFns = CustomIdent;
 pub const CustomIdent = struct {
     v: []const u8,
@@ -274,13 +280,7 @@ pub const CustomIdent = struct {
             .result => |vv| vv,
             .err => |e| return .{ .err = e },
         };
-        // css.todo_stuff.match_ignore_ascii_case
-        const valid = !(bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "initial") or
-            bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "inherit") or
-            bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "unset") or
-            bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "default") or
-            bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "revert") or
-            bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, "revert-layer"));
+        const valid = !isReservedCustomIdent(ident);
 
         if (!valid) return .{ .err = location.newUnexpectedTokenError(.{ .ident = ident }) };
         return .{ .result = .{ .v = ident } };
@@ -317,6 +317,43 @@ pub const CustomIdent = struct {
 
 /// A list of CSS [`<custom-ident>`](https://www.w3.org/TR/css-values-4/#custom-idents) values.
 pub const CustomIdentList = css.SmallList(CustomIdent, 1);
+
+/// `none | <custom-ident>+`: the `none` keyword, or a space-separated list of idents.
+pub const NoneOrCustomIdentList = union(enum) {
+    none,
+    idents: CustomIdentList,
+
+    pub fn parse(input: *css.Parser) Result(NoneOrCustomIdentList) {
+        var idents: CustomIdentList = .{};
+        while (input.tryParse(CustomIdent.parse, .{}).asValue()) |ident| {
+            if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident.v, "none")) {
+                if (idents.len() == 0) return .{ .result = .none };
+                return .{ .err = input.newCustomError(css.ParserError.invalid_value) };
+            }
+            idents.append(input.allocator(), ident);
+        }
+        if (idents.len() == 0) return .{ .err = input.newErrorForNextToken() };
+        return .{ .result = .{ .idents = idents } };
+    }
+
+    pub fn toCss(this: *const NoneOrCustomIdentList, dest: *Printer) PrintErr!void {
+        switch (this.*) {
+            .none => try dest.writeStr("none"),
+            .idents => |*idents| for (idents.slice(), 0..) |*ident, i| {
+                if (i > 0) try dest.writeChar(' ');
+                try ident.toCss(dest);
+            },
+        }
+    }
+
+    pub fn eql(lhs: *const NoneOrCustomIdentList, rhs: *const NoneOrCustomIdentList) bool {
+        return css.implementEql(NoneOrCustomIdentList, lhs, rhs);
+    }
+
+    pub fn deepClone(this: *const NoneOrCustomIdentList, allocator: std.mem.Allocator) NoneOrCustomIdentList {
+        return css.implementDeepClone(NoneOrCustomIdentList, this, allocator);
+    }
+};
 
 const bun = @import("bun");
 const std = @import("std");

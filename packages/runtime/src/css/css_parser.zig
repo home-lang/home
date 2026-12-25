@@ -229,18 +229,6 @@ pub const SourceLocation = struct {
     line: u32,
     column: u32,
 
-    pub fn toErrorLocation(this: SourceLocation) errors_.css.SourceLocation {
-        return .{ .line = this.line, .column = this.column };
-    }
-
-    pub fn toErrorToken(_: SourceLocation, token: Token) errors_.css.Token {
-        return switch (token) {
-            .ident => |ident| .{ .ident = ident },
-            .delim => |delim| .{ .delim = @truncate(delim) },
-            else => .{ .ident = @tagName(token) },
-        };
-    }
-
     pub fn toLoggerLocation(this: SourceLocation, file: []const u8) bun.logger.Location {
         return bun.logger.Location{
             .file = file,
@@ -252,16 +240,16 @@ pub const SourceLocation = struct {
     /// Create a new BasicParseError at this location for an unexpected token
     pub fn newBasicUnexpectedTokenError(this: SourceLocation, token: Token) ParseError(ParserError) {
         return BasicParseError.intoDefaultParseError(.{
-            .kind = .{ .unexpected_token = this.toErrorToken(token) },
-            .location = this.toErrorLocation(),
+            .kind = .{ .unexpected_token = token },
+            .location = this,
         });
     }
 
     /// Create a new ParseError at this location for an unexpected token
     pub fn newUnexpectedTokenError(this: SourceLocation, token: Token) ParseError(ParserError) {
         return ParseError(ParserError){
-            .kind = .{ .basic = .{ .unexpected_token = this.toErrorToken(token) } },
-            .location = this.toErrorLocation(),
+            .kind = .{ .basic = .{ .unexpected_token = token } },
+            .location = this,
         };
     }
 
@@ -269,15 +257,15 @@ pub const SourceLocation = struct {
         return switch (@TypeOf(err)) {
             ParserError => .{
                 .kind = .{ .custom = err },
-                .location = this.toErrorLocation(),
+                .location = this,
             },
             BasicParseError => .{
                 .kind = .{ .custom = BasicParseError.intoDefaultParseError(err) },
-                .location = this.toErrorLocation(),
+                .location = this,
             },
             selector.parser.SelectorParseErrorKind => .{
                 .kind = .{ .custom = selector.parser.SelectorParseErrorKind.intoDefaultParserError(err) },
-                .location = this.toErrorLocation(),
+                .location = this,
             },
             else => @compileError("TODO implement this for: " ++ @typeName(@TypeOf(err))),
         };
@@ -646,9 +634,9 @@ pub fn DeriveParse(comptime T: type) type {
             };
             if (Map.getCaseInsensitiveWithEql(ident, bun.strings.eqlComptimeIgnoreLen)) |matched| {
                 inline for (bun.meta.EnumFields(enum_actual_type)) |field| {
-                    if (field.value == @intFromEnum(matched)) {
+                    if (field.value == @backingInt(matched)) {
                         if (comptime is_union_enum) return .{ .result = @unionInit(T, field.name, void) };
-                        return .{ .result = @enumFromInt(field.value) };
+                        return .{ .result = @fromBackingInt(@intCast(field.value)) };
                     }
                 }
                 unreachable;
@@ -719,7 +707,7 @@ pub fn DeriveParse(comptime T: type) type {
                 if (comptime first_void_index < first_payload_index) {
                     if (input.tryParse(Parser.expectIdentMatching, .{void_field.name}).isOk()) {
                         if (comptime is_union_enum) return .{ .result = @unionInit(T, void_field.name, {}) };
-                        return .{ .result = @enumFromInt(void_field.value) };
+                        return .{ .result = @fromBackingInt(@intCast(void_field.value)) };
                     }
 
                     inline for (comptime metaFields(T)[first_payload_index .. first_payload_index + payload_count], first_payload_index..) |field, i| {
@@ -749,7 +737,7 @@ pub fn DeriveParse(comptime T: type) type {
                     // We can generate this as the last statements of the function, avoiding the `input.tryParse` routine above
                     if (input.expectIdentMatching(void_field.name).asErr()) |e| return .{ .err = e };
                     if (comptime is_union_enum) return .{ .result = @unionInit(T, void_field.name, {}) };
-                    return .{ .result = @enumFromInt(void_field.value) };
+                    return .{ .result = @fromBackingInt(@intCast(void_field.value)) };
                 }
             } else if (comptime first_void_index < first_payload_index) {
                 // Multiple fields declared before the payload fields, use tryParse
@@ -758,9 +746,9 @@ pub fn DeriveParse(comptime T: type) type {
                     if (Map.getCaseInsensitiveWithEql(ident, bun.strings.eqlComptimeIgnoreLen)) |matched| {
                         inline for (enum_fields, 0..) |field, idx| {
                             if (comptime idx >= first_void_index and idx < first_void_index + void_count) {
-                                if (field.value == @intFromEnum(matched)) {
+                                if (field.value == @backingInt(matched)) {
                                     if (comptime is_union_enum) return .{ .result = @unionInit(T, field.name, {}) };
-                                    return .{ .result = @enumFromInt(field.value) };
+                                    return .{ .result = @fromBackingInt(@intCast(field.value)) };
                                 }
                             }
                         }
@@ -801,9 +789,9 @@ pub fn DeriveParse(comptime T: type) type {
                 if (Map.getCaseInsensitiveWithEql(ident, bun.strings.eqlComptimeIgnoreLen)) |matched| {
                     inline for (enum_fields, 0..) |field, idx| {
                         if (comptime idx >= first_void_index and idx < first_void_index + void_count) {
-                            if (field.value == @intFromEnum(matched)) {
+                            if (field.value == @backingInt(matched)) {
                                 if (comptime is_union_enum) return .{ .result = @unionInit(T, field.name, {}) };
-                                return .{ .result = @enumFromInt(field.value) };
+                                return .{ .result = @fromBackingInt(@intCast(field.value)) };
                             }
                         }
                     }
@@ -858,7 +846,7 @@ pub fn DeriveToCss(comptime T: type) type {
         pub fn toCss(this: *const T, dest: *Printer) PrintErr!void {
             if (comptime is_enum_or_union_enum) {
                 inline for (comptime metaFields(T), 0..) |field, i| {
-                    if (@intFromEnum(this.*) == enum_fields[i].value) {
+                    if (@backingInt(this.*) == enum_fields[i].value) {
                         if (comptime tyinfo == .@"enum" or field.type == void) {
                             return dest.writeStr(enum_fields[i].name);
                         } else if (comptime generic.hasToCss(field.type)) {
@@ -901,7 +889,7 @@ pub fn DeriveToCss(comptime T: type) type {
 
 pub const enum_property_util = struct {
     pub fn asStr(comptime T: type, this: *const T) []const u8 {
-        const tag = @intFromEnum(this.*);
+        const tag = @backingInt(this.*);
         inline for (comptime bun.meta.EnumFields(T)) |field| {
             if (tag == field.value) return field.name;
         }
@@ -934,7 +922,7 @@ pub fn DefineEnumProperty(comptime T: type) type {
 
     return struct {
         pub fn eql(lhs: *const T, rhs: *const T) bool {
-            return @intFromEnum(lhs.*) == @intFromEnum(rhs.*);
+            return @backingInt(lhs.*) == @backingInt(rhs.*);
         }
 
         pub fn parse(input: *Parser) Result(T) {
@@ -946,7 +934,7 @@ pub fn DefineEnumProperty(comptime T: type) type {
 
             // todo_stuff.match_ignore_ascii_case
             inline for (fields) |field| {
-                if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, field.name)) return .{ .result = @enumFromInt(field.value) };
+                if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(ident, field.name)) return .{ .result = @fromBackingInt(@intCast(field.value)) };
             }
 
             return .{ .err = location.newUnexpectedTokenError(.{ .ident = ident }) };
@@ -961,7 +949,7 @@ pub fn DefineEnumProperty(comptime T: type) type {
         }
 
         pub fn hash(this: *const T, hasher: *std.hash.Wyhash) void {
-            const tag = @intFromEnum(this.*);
+            const tag = @backingInt(this.*);
             hasher.update(std.mem.asBytes(&tag));
         }
     };
@@ -982,7 +970,7 @@ pub fn DeriveValueType(comptime T: type, comptime ValueTypeMap: anytype) type {
     return struct {
         pub fn valueType(this: *const T) MediaFeatureType {
             inline for (comptime metaFields(T), 0..) |field, i| {
-                if (field.value == @intFromEnum(this.*)) {
+                if (field.value == @backingInt(this.*)) {
                     return field_values[i];
                 }
             }
@@ -1176,21 +1164,10 @@ fn parse_custom_at_rule_body(
     at_rule_parser: *T,
     is_nested: bool,
 ) Result(T.CustomAtRuleParser.AtRule) {
-    const result = switch (T.CustomAtRuleParser.parseBlock(at_rule_parser, prelude, start, input, options, is_nested)) {
-        .result => |vv| vv,
-        .err => |e| {
-            _ = e; // autofix
-            // match &err.kind {
-            //   ParseErrorKind::Basic(kind) => ParseError {
-            //     kind: ParseErrorKind::Basic(kind.clone()),
-            //     location: err.location,
-            //   },
-            //   _ => input.new_error(BasicParseErrorKind::AtRuleBodyInvalid),
-            // }
-            todo("This part here", .{});
-        },
+    return switch (T.CustomAtRuleParser.parseBlock(at_rule_parser, prelude, start, input, options, is_nested)) {
+        .result => |result| .{ .result = result },
+        .err => |e| .{ .err = if (e.kind == .basic) e else input.newError(BasicParseErrorKind.at_rule_body_invalid) },
     };
-    return .{ .result = result };
 }
 
 fn parse_qualified_rule(
@@ -1807,7 +1784,7 @@ pub fn TopLevelRuleParser(comptime AtRuleParserT: type) type {
                 if (Map.getASCIIICaseInsensitive(name)) |prelude| {
                     switch (prelude) {
                         .import => {
-                            if (@intFromEnum(this.state) > @intFromEnum(State.imports)) {
+                            if (@backingInt(this.state) > @backingInt(State.imports)) {
                                 return .{ .err = input.newCustomError(@as(ParserError, ParserError.unexpected_import_rule)) };
                             }
                             const url_str = switch (input.expectUrlOrString()) {
@@ -1858,7 +1835,7 @@ pub fn TopLevelRuleParser(comptime AtRuleParserT: type) type {
                             };
                         },
                         .namespace => {
-                            if (@intFromEnum(this.state) > @intFromEnum(State.namespaces)) {
+                            if (@backingInt(this.state) > @backingInt(State.namespaces)) {
                                 return .{ .err = input.newCustomError(ParserError{ .unexpected_namespace_rule = {} }) };
                             }
 
@@ -1966,7 +1943,7 @@ pub fn TopLevelRuleParser(comptime AtRuleParserT: type) type {
                             this.allocator,
                             .{
                                 .custom_media = css_rules.custom_media.CustomMediaRule{
-                                    .name = name.v,
+                                    .name = name,
                                     .query = query,
                                     .loc = .{ .source_index = loc.source_index, .line = loc.line, .column = loc.column },
                                 },
@@ -1975,7 +1952,7 @@ pub fn TopLevelRuleParser(comptime AtRuleParserT: type) type {
                         return .success;
                     },
                     .layer => {
-                        if (@intFromEnum(this.state) <= @intFromEnum(State.layers)) {
+                        if (@backingInt(this.state) <= @backingInt(State.layers)) {
                             this.state = .layers;
                         } else {
                             this.state = .body;
@@ -1989,7 +1966,7 @@ pub fn TopLevelRuleParser(comptime AtRuleParserT: type) type {
                         const name = prelude.unknown.name;
                         this.rules.v.append(this.allocator, .{ .unknown = UnknownAtRule{
                             .name = name,
-                            .prelude = .{},
+                            .prelude = prelude.unknown.tokens,
                             .block = null,
                             .loc = .{ .source_index = loc.source_index, .line = loc.line, .column = loc.column },
                         } }) catch |err| bun.handleOom(err);
@@ -2439,7 +2416,7 @@ pub fn NestedRuleParser(comptime T: type) type {
                     .viewport => {
                         this.rules.v.append(input.allocator(), .{
                             .viewport = css_rules.viewport.ViewportRule{
-                                .vendor_prefix = VendorPrefix{},
+                                .vendor_prefix = prelude.viewport,
                                 .declarations = switch (DeclarationBlock.parse(input, this.options)) {
                                     .err => |e| return .{ .err = e },
                                     .result => |v| v,
@@ -2586,13 +2563,10 @@ pub fn NestedRuleParser(comptime T: type) type {
                             .{
                                 .unknown = css_rules.unknown.UnknownAtRule{
                                     .name = prelude.unknown.name,
-                                    .prelude = .{},
-                                    .block = brk: {
-                                        _ = switch (TokenListFns.parse(input, this.options, 0)) {
-                                            .err => |e| return .{ .err = e },
-                                            .result => |v| v,
-                                        };
-                                        break :brk null;
+                                    .prelude = prelude.unknown.tokens,
+                                    .block = switch (TokenListFns.parse(input, this.options, 0)) {
+                                        .err => |e| return .{ .err = e },
+                                        .result => |v| v,
                                     },
                                     .loc = .{ .source_index = loc.source_index, .line = loc.line, .column = loc.column },
                                 },
@@ -2642,7 +2616,7 @@ pub fn NestedRuleParser(comptime T: type) type {
                             .{
                                 .unknown = css_rules.unknown.UnknownAtRule{
                                     .name = prelude.unknown.name,
-                                    .prelude = .{},
+                                    .prelude = prelude.unknown.tokens,
                                     .block = null,
                                     .loc = .{ .source_index = loc.source_index, .line = loc.line, .column = loc.column },
                                 },
@@ -2725,7 +2699,6 @@ pub fn NestedRuleParser(comptime T: type) type {
                     .result => |v| v,
                 };
                 const declarations: DeclarationBlock = result[0];
-                _ = result[1];
 
                 // We parsed a style rule with the `composes` property
                 //
@@ -2892,8 +2865,11 @@ pub fn NestedRuleParser(comptime T: type) type {
                     0,
                     .{
                         .style = StyleRule(T.CustomAtRuleParser.AtRule){
-                            .selectors = .{},
-                            .declarations = .{},
+                            .selectors = selector.parser.SelectorList.fromSelector(
+                                input.allocator(),
+                                selector.parser.Selector.fromComponent(input.allocator(), .nesting),
+                            ),
+                            .declarations = declarations,
                             .vendor_prefix = VendorPrefix{},
                             .rules = .{},
                             .loc = .{ .source_index = loc.source_index, .line = loc.line, .column = loc.column },
@@ -3131,7 +3107,7 @@ pub fn fillPropertyBitSet(allocator: Allocator, bitset: *PropertyBitset, block: 
             .composes => continue,
             else => @as(PropertyIdTag, prop.*),
         };
-        const int: u16 = @intFromEnum(tag);
+        const int: u16 = @backingInt(tag);
         bitset.set(int);
     }
     for (block.important_declarations.items) |*prop| {
@@ -3144,7 +3120,7 @@ pub fn fillPropertyBitSet(allocator: Allocator, bitset: *PropertyBitset, block: 
             .composes => continue,
             else => @as(PropertyIdTag, prop.*),
         };
-        const int: u16 = @intFromEnum(tag);
+        const int: u16 = @backingInt(tag);
         bitset.set(int);
     }
 }
@@ -3207,7 +3183,7 @@ pub fn StyleSheet(comptime AtRule: type) type {
 
                 for (this.rules.v.items) |*rule| {
                     if (rule.* == .custom_media) {
-                        bun.handleOom(custom_media.put(allocator, rule.custom_media.name, rule.custom_media.deepClone(allocator)));
+                        bun.handleOom(custom_media.put(allocator, rule.custom_media.name.v, rule.custom_media.deepClone(allocator)));
                     }
                 }
 
@@ -3934,7 +3910,9 @@ pub const Parser = struct {
 
     const Opts = packed struct(u8) {
         css_modules: bool = false,
-        __unused: u7 = 0,
+        /// Keep `url()` as plain tokens instead of references to resolve.
+        raw_url_tokens: bool = false,
+        __unused: u6 = 0,
     };
 
     pub fn addSymbolForName(this: *Parser, name: []const u8, tag: CssRef.Tag, loc: bun.logger.Loc) bun.bundle_v2.Ref {
@@ -3981,7 +3959,8 @@ pub const Parser = struct {
                 .kind = kind,
                 .range = bun.logger.Range{
                     .loc = bun.logger.Loc{ .start = @intCast(start_position) },
-                    .len = @intCast(url.len), // TODO: technically this is not correct because the url could be escaped
+                    // The whole token: `url` itself may have been unescaped.
+                    .len = @intCast(this.position() - start_position),
                 },
             }) catch |err| bun.handleOom(err);
             return .{ .result = idx };
@@ -4014,30 +3993,30 @@ pub const Parser = struct {
     pub fn newBasicError(this: *const Parser, kind: BasicParseErrorKind) BasicParseError {
         return BasicParseError{
             .kind = kind,
-            .location = this.currentSourceLocation().toErrorLocation(),
+            .location = this.currentSourceLocation(),
         };
     }
 
     pub fn newError(this: *const Parser, kind: BasicParseErrorKind) ParseError(ParserError) {
         return .{
             .kind = .{ .basic = kind },
-            .location = this.currentSourceLocation().toErrorLocation(),
+            .location = this.currentSourceLocation(),
         };
     }
 
     pub fn newUnexpectedTokenError(this: *const Parser, token: Token) ParseError(ParserError) {
         const loc = this.currentSourceLocation();
         return .{
-            .kind = .{ .basic = .{ .unexpected_token = loc.toErrorToken(token) } },
-            .location = loc.toErrorLocation(),
+            .kind = .{ .basic = .{ .unexpected_token = token } },
+            .location = loc,
         };
     }
 
     pub fn newBasicUnexpectedTokenError(this: *const Parser, token: Token) ParseError(ParserError) {
         const loc = this.currentSourceLocation();
         return BasicParseError.intoDefaultParseError(.{
-            .kind = .{ .unexpected_token = loc.toErrorToken(token) },
-            .location = loc.toErrorLocation(),
+            .kind = .{ .unexpected_token = token },
+            .location = loc,
         });
     }
 
@@ -4141,6 +4120,7 @@ pub const Parser = struct {
         const result = result: {
             const args = brk: {
                 var args: std.meta.ArgsTuple(@TypeOf(func)) = undefined;
+                if (comptime args.len != args_.len + 1) @compileError("tryParse: wrong number of arguments for " ++ @typeName(@TypeOf(func)));
                 args[0] = this;
 
                 inline for (args_, 1..) |a, i| {
@@ -4156,6 +4136,13 @@ pub const Parser = struct {
             this.reset(&start);
         }
         return result;
+    }
+
+    pub fn parseWithRawUrlTokens(this: *Parser, comptime func: anytype, args: anytype) bun.meta.ReturnOf(func) {
+        const saved = this.flags;
+        defer this.flags = saved;
+        this.flags.raw_url_tokens = true;
+        return this.tryParse(func, args);
     }
 
     pub inline fn tryParseImpl(this: *Parser, comptime Ret: type, comptime func: anytype, args: anytype) Ret {
@@ -4633,8 +4620,7 @@ pub const Parser = struct {
             .result => |t| t.*,
             .err => |e| return e,
         };
-        const loc = this.currentSourceLocation();
-        return this.newError(BasicParseErrorKind{ .unexpected_token = loc.toErrorToken(token) });
+        return this.newError(BasicParseErrorKind{ .unexpected_token = token });
     }
 };
 
@@ -6435,12 +6421,16 @@ pub const Token = union(TokenKind) {
                 try writer.writeAll("@");
                 try serializer.serializeIdentifier(this.at_keyword, writer);
             },
-            .unrestrictedhash, .idhash => |v| {
+            .unrestrictedhash => |v| {
                 try writer.writeAll("#");
                 try serializer.serializeName(v, writer);
             },
+            .idhash => |v| {
+                try writer.writeAll("#");
+                try serializer.serializeIdentifier(v, writer);
+            },
             .quoted_string => |x| {
-                try serializer.serializeName(x, writer);
+                try serializer.serializeString(x, writer);
             },
             .unquoted_url => |x| {
                 try writer.writeAll("url(");
@@ -6456,6 +6446,7 @@ pub const Token = union(TokenKind) {
             },
             .percentage => |p| {
                 try serializer.writeNumeric(p.unit_value * 100.0, p.int_value, p.has_sign, writer);
+                try writer.writeAll("%");
             },
             .dimension => |d| {
                 try serializer.writeNumeric(d.num.value, d.num.int_value, d.num.has_sign, writer);
@@ -6568,10 +6559,11 @@ pub const Token = union(TokenKind) {
                 }
                 return;
             },
-            .whitespace => |content| dest.writeStr(content),
+            // Raw text from the source can span lines.
+            .whitespace => |content| dest.writeBytes(content),
             .comment => |content| {
                 try dest.writeStr("/*");
-                try dest.writeStr(content);
+                try dest.writeBytes(content);
                 return dest.writeStr("*/");
             },
             .colon => dest.writeStr(":"),
@@ -6593,7 +6585,7 @@ pub const Token = union(TokenKind) {
             .open_curly => dest.writeStr("{"),
             .bad_url => |contents| {
                 try dest.writeStr("url(");
-                try dest.writeStr(contents);
+                try dest.writeBytes(contents);
                 return dest.writeChar(')');
             },
             .bad_string => |value| {
@@ -7340,6 +7332,12 @@ pub fn dtoa_short(buf: *[129]u8, value: f32, comptime precision: u8) !struct { [
     // render certain things wrong (see https://github.com/oven-sh/bun/issues/18064)
     //
     // We'll use 3.40282e38 which is approximately the largest finite number in 32-bit IEEE754 floating point
+    if (std.math.isNan(value)) {
+        // Only calc() yields NaN, and one that escapes a top-level calculation is zero.
+        // https://www.w3.org/TR/css-values-4/#calc-ieee
+        buf[0] = '0';
+        return .{ buf[0..1], null };
+    }
     if (std.math.isPositiveInf(value)) {
         buf[0.."3.40282e38".len].* = "3.40282e38".*;
         return .{ buf[0.."3.40282e38".len], null };
@@ -7347,10 +7345,6 @@ pub fn dtoa_short(buf: *[129]u8, value: f32, comptime precision: u8) !struct { [
         buf[0.."-3.40282e38".len].* = "-3.40282e38".*;
         return .{ buf[0.."-3.40282e38".len], null };
     }
-    // We shouldn't receive NaN here.
-    // NaN is not a valid CSS token and any inlined calculations from `calc()` we ensure
-    // are not NaN.
-    bun.debugAssert(!std.math.isNan(value));
     const str, const notation = dtoa_short_impl(buf, value, precision);
     return .{ str, notation };
 }

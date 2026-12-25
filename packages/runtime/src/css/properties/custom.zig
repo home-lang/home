@@ -133,6 +133,7 @@ pub const TokenList = struct {
                                                 try dest.writeChar(' ');
                                             }
                                         },
+                                        .substring_match => if (d == '/') try dest.writeChar(' '),
                                         else => {},
                                     },
                                     else => {},
@@ -308,8 +309,8 @@ pub const TokenList = struct {
                         const loc = state.sourceLocation();
                         return .{
                             .err = css.ParseError(css.ParserError){
-                                .kind = .{ .basic = .{ .unexpected_token = loc.toErrorToken(token.*) } },
-                                .location = loc.toErrorLocation(),
+                                .kind = .{ .basic = .{ .unexpected_token = token.* } },
+                                .location = loc,
                             },
                         };
                     }
@@ -403,7 +404,7 @@ pub const TokenList = struct {
                         ) catch unreachable;
                         last_is_delim = false;
                         last_is_whitespace = false;
-                    } else if (bun.strings.eql(f, "url")) {
+                    } else if (bun.strings.eql(f, "url") and !input.flags.raw_url_tokens) {
                         input.reset(&state);
                         tokens.append(
                             input.allocator(),
@@ -527,7 +528,7 @@ pub const TokenList = struct {
                     last_is_whitespace = false;
                     continue;
                 },
-                .unquoted_url => {
+                .unquoted_url => if (!input.flags.raw_url_tokens) {
                     input.reset(&state);
                     tokens.append(
                         input.allocator(),
@@ -613,8 +614,8 @@ pub const TokenList = struct {
             if (tok.isParseError()) {
                 return .{
                     .err = .{
-                        .kind = .{ .basic = .{ .unexpected_token = state.sourceLocation().toErrorToken(tok.*) } },
-                        .location = state.sourceLocation().toErrorLocation(),
+                        .kind = .{ .basic = .{ .unexpected_token = tok.* } },
+                        .location = state.sourceLocation(),
                     },
                 };
             }
@@ -853,6 +854,7 @@ pub const UnresolvedColor = union(enum) {
                     try css.to_css.integer(i32, Helper.conv(rgb.g), dest);
                     try dest.delim(',', false);
                     try css.to_css.integer(i32, Helper.conv(rgb.b), dest);
+                    try dest.delim(',', false);
                     try rgb.alpha.toCss(dest, is_custom_property);
                     try dest.writeChar(')');
                     return;
@@ -1000,6 +1002,16 @@ pub const UnresolvedColor = union(enum) {
                 options: *const css.ParserOptions,
                 parser: *ComponentParser,
                 pub fn parsefn(this: *@This(), input2: *css.Parser) Result(UnresolvedColor) {
+                    // Look for the comma first. Reading the first half as a token list only to fail
+                    // on a missing comma makes the caller read it again as a plain function, which
+                    // is exponential when light-dark() calls are nested.
+                    const start = input2.state();
+                    const found_comma = while (input2.next().asValue()) |tok| {
+                        if (tok.* == .comma) break true;
+                    } else false;
+                    input2.reset(&start);
+                    if (!found_comma) return .{ .err = input2.newError(.end_of_input) };
+
                     // errdefer doesn't fire on `return .{ .err = ... }` — Result(T) is a
                     // tagged union, not an error union. Clean up `light` inline.
                     var light = switch (input2.parseUntilBefore(css.Delimiters{ .comma = true }, TokenList, this, @This().parsefn2)) {

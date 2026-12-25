@@ -162,9 +162,9 @@ describe('Phase 5 native zig-js runtime: Streams/Request.clone (#858, #512, #701
         sampleTest,
       ]);
       expect(run.exitCode).toBe(0);
-      const stdout = run.stdout.toString();
-      expect(stdout).toContain('2 pass');
-      expect(stdout).toContain('1 filtered');
+      const report = run.stderr.toString();
+      expect(report).toContain(' 2 pass\n');
+      expect(report).toContain(' 2 filtered out\n');
       const xml = fs.readFileSync(junitOut, 'utf8');
       expect(xml).toContain('<?xml version="1.0" encoding="UTF-8"?>');
       expect(xml).toContain('<testsuite name=');

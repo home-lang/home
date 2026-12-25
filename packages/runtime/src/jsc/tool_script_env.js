@@ -166,6 +166,16 @@ const __homeScripts = (() => {
       || fail('could not find a shell to run the script with');
   };
 
+  // The channel to our parent is meant for what we run. It keeps its number.
+  const parentChannel = process.__homeParentChannel;
+  const inherited = env => {
+    if (!parentChannel || !/^\d+$/.test(parentChannel.number)) return { env, stdio: 'inherit' };
+    const number = Number(parentChannel.number);
+    const stdio = Array.from({ length: Math.max(3, number + 1) }, (_, index) => index < 3 ? 'inherit' : 'ignore');
+    stdio[number] = number;
+    return { env: Object.assign({}, env, { NODE_CHANNEL_FD: parentChannel.number, NODE_CHANNEL_SERIALIZATION_MODE: parentChannel.mode }), stdio };
+  };
+
   // End this process the way the child ended.
   const raise = signal => {
     process.kill(process.pid, signal);
@@ -178,8 +188,7 @@ const __homeScripts = (() => {
     if (!silent) console.error(`${paint('2;1', '$')} ${paint('1', command)}`);
     const result = cp.spawnSync(findShell(env.PATH, cwd), ['-c', command], {
       cwd,
-      env: Object.assign({}, env, { npm_lifecycle_event: name, npm_lifecycle_script: script }),
-      stdio: 'inherit',
+      ...inherited(Object.assign({}, env, { npm_lifecycle_event: name, npm_lifecycle_script: script })),
     });
     if (result.error) fail(`Failed to run script ${name} due to error ${result.error.message}`);
     if (result.signal) {
@@ -194,7 +203,7 @@ const __homeScripts = (() => {
 
   /// Replaces this process with `file`, as far as its exit is concerned.
   const runBinary = ({ file, args, cwd, env, silent, scriptName }) => {
-    const result = cp.spawnSync(file, args, { cwd, env, stdio: 'inherit' });
+    const result = cp.spawnSync(file, args, { cwd, ...inherited(env) });
     const label = path.basename(file);
     if (result.error) {
       fail(result.error.code === 'EACCES' || result.error.code === 'ENOENT' || result.error.code === 'ENOEXEC'

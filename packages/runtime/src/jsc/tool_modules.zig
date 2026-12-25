@@ -12,6 +12,7 @@ const standalone = @import("tool_standalone.zig");
 const extern_fns = @import("extern_fns.zig");
 const opaques = @import("opaques.zig");
 const package_exports = @import("tool_package_exports.zig");
+const source_positions = @import("tool_source_positions.zig");
 
 const TranspileModuleOut = extern struct {
     emitted_ptr: ?[*]u8 = null,
@@ -28,6 +29,10 @@ const TranspileModuleOut = extern struct {
     eval_deps_len: usize = 0,
     static_imports_ptr: ?[*]u8 = null,
     static_imports_len: usize = 0,
+    mappings_ptr: ?[*]u8 = null,
+    mappings_len: usize = 0,
+    error_ptr: ?[*]u8 = null,
+    error_len: usize = 0,
     is_esm: u8 = 0,
     top_await: u8 = 0,
 };
@@ -61,11 +66,39 @@ const TranspileBundleModuleOut = extern struct {
     top_await: u8 = 0,
 };
 
+const JsxOptions = extern struct {
+    runtime: enum(u8) { classic, automatic, automatic_dev, _ } = .automatic_dev,
+    factory_ptr: ?[*]const u8 = null,
+    factory_len: usize = 0,
+    fragment_ptr: ?[*]const u8 = null,
+    fragment_len: usize = 0,
+    source_ptr: ?[*]const u8 = null,
+    source_len: usize = 0,
+
+    fn init(runtime: @FieldType(JsxOptions, "runtime"), factory: ?[]const u8, fragment: ?[]const u8, source: ?[]const u8) JsxOptions {
+        var options: JsxOptions = .{ .runtime = runtime };
+        if (factory) |text| {
+            options.factory_ptr = text.ptr;
+            options.factory_len = text.len;
+        }
+        if (fragment) |text| {
+            options.fragment_ptr = text.ptr;
+            options.fragment_len = text.len;
+        }
+        if (source) |text| {
+            options.source_ptr = text.ptr;
+            options.source_len = text.len;
+        }
+        return options;
+    }
+};
+
 extern fn home_tsc_transpile_module(
     src_ptr: [*]const u8,
     src_len: usize,
     path_ptr: [*]const u8,
     path_len: usize,
+    jsx: ?*const JsxOptions,
     out: *TranspileModuleOut,
 ) callconv(.c) c_int;
 extern fn home_tsc_transpile_bundle_module(
@@ -75,12 +108,23 @@ extern fn home_tsc_transpile_bundle_module(
     path_len: usize,
     is_tsx: u8,
     want_mappings: u8,
+    jsx: ?*const JsxOptions,
     out: *TranspileBundleModuleOut,
 ) callconv(.c) c_int;
 extern fn home_tsc_transpile_esm_source_ex(
     src_ptr: [*]const u8,
     src_len: usize,
     is_tsx: u8,
+    trim_unused: u8,
+    jsx: ?*const JsxOptions,
+    out_ptr: *?[*]u8,
+    out_len: *usize,
+) callconv(.c) c_int;
+extern fn home_tsc_scan_source(
+    src_ptr: [*]const u8,
+    src_len: usize,
+    is_tsx: u8,
+    trim_unused: u8,
     out_ptr: *?[*]u8,
     out_len: *usize,
 ) callconv(.c) c_int;
@@ -382,7 +426,66 @@ fn resolveModule(allocator: std.mem.Allocator, specifier: []const u8, parent_pat
     return resolvePackage(allocator, specifier, parent_dir, mode, conditions);
 }
 
-fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, meta_binding: *?[]u8, module_binding: *?[]u8, import_binding: *?[]u8, dynamic_binding: *?[]u8, eval_deps_binding: *?[]u8, is_esm: *bool, top_await: *bool, static_imports: *?[]u8) ?[]u8 {
+/// Every JSX element has one of these; most scripts have neither.
+fn mayContainJsx(source: []const u8) bool {
+    return std.mem.indexOf(u8, source, "/>") != null or std.mem.indexOf(u8, source, "</") != null;
+}
+
+/// Set once, before any module is loaded.
+var g_tsconfig_override: []const u8 = "";
+var g_runtime_jsx: JsxOptions = .{};
+var g_runtime_jsx_state: std.atomic.Value(u8) = .init(0);
+
+/// As in Bun, one tsconfig.json decides for everything a process runs: the one
+/// in the directory it was started in.
+fn runtimeJsx() *const JsxOptions {
+    if (g_runtime_jsx_state.cmpxchgStrong(0, 1, .acquire, .acquire)) |state| {
+        if (state != 2) while (g_runtime_jsx_state.load(.acquire) != 2) std.atomic.spinLoopHint();
+        return &g_runtime_jsx;
+    }
+    // Lives as long as the process does.
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    const settings = @import("tool_paths.zig").jsxSettings(std.heap.smp_allocator, arena.allocator(), ".", false, g_tsconfig_override);
+    const production = if (std.c.getenv("NODE_ENV")) |value| std.mem.eql(u8, std.mem.span(value), "production") else false;
+    g_runtime_jsx = .init(switch (settings.mode orelse .react_jsxdev) {
+        .react => .classic,
+        .react_jsx => .automatic,
+        else => if (production) .automatic else .automatic_dev,
+    }, settings.factory, settings.fragment, settings.import_source);
+    g_runtime_jsx_state.store(2, .release);
+    return &g_runtime_jsx;
+}
+
+/// What a build or `new Bun.Transpiler()` says about JSX itself.
+const JsxChoice = struct {
+    runtime: ?[]const u8 = null,
+    factory: ?[]const u8 = null,
+    fragment: ?[]const u8 = null,
+    importSource: ?[]const u8 = null,
+    production: bool = false,
+};
+
+/// The options for one file. With a `path`, what the closest tsconfig.json says
+/// comes before what `json` does, as in Bun.
+fn chosenJsx(arena: std.mem.Allocator, json: []const u8, path: ?[]const u8) JsxOptions {
+    const choice = if (json.len == 0) JsxChoice{} else std.json.parseFromSliceLeaky(JsxChoice, arena, json, .{ .ignore_unknown_fields = true }) catch JsxChoice{};
+    const Settings = @import("tool_paths.zig").Jsx;
+    const settings: Settings = if (path) |file|
+        @import("tool_paths.zig").jsxSettings(std.heap.smp_allocator, arena, std.fs.path.dirname(file) orelse ".", true, g_tsconfig_override)
+    else
+        .{};
+    const classic = if (settings.mode) |mode| mode == .react else if (choice.runtime) |name| std.mem.eql(u8, name, "classic") else false;
+    return .init(
+        if (classic) .classic else if (choice.production) .automatic else .automatic_dev,
+        settings.factory orelse choice.factory,
+        settings.fragment orelse choice.fragment,
+        settings.import_source orelse choice.importSource,
+    );
+}
+
+/// Null when nothing could be emitted, with the reason in `failure` if the
+/// source is at fault.
+fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8, failure: *?[]u8, meta_binding: *?[]u8, module_binding: *?[]u8, import_binding: *?[]u8, dynamic_binding: *?[]u8, eval_deps_binding: *?[]u8, is_esm: *bool, top_await: *bool, static_imports: *?[]u8) ?[]u8 {
     meta_binding.* = null;
     module_binding.* = null;
     import_binding.* = null;
@@ -394,9 +497,14 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
     if (std.mem.eql(u8, std.fs.path.extension(path), ".json"))
         return allocator.dupe(u8, source) catch null;
     var out: TranspileModuleOut = .{};
-    if (home_tsc_transpile_module(source.ptr, source.len, path.ptr, path.len, &out) != 0) return null;
+    if (home_tsc_transpile_module(source.ptr, source.len, path.ptr, path.len, if (mayContainJsx(source)) runtimeJsx() else null, &out) != 0) {
+        defer home_tsc_free_bytes(out.error_ptr, out.error_len);
+        if (out.error_ptr) |text| failure.* = allocator.dupe(u8, text[0..out.error_len]) catch null;
+        return null;
+    }
     defer {
         home_tsc_free_bytes(out.emitted_ptr, out.emitted_len);
+        home_tsc_free_bytes(out.mappings_ptr, out.mappings_len);
         home_tsc_free_bytes(out.meta_ptr, out.meta_len);
         home_tsc_free_bytes(out.module_ptr, out.module_len);
         home_tsc_free_bytes(out.import_ptr, out.import_len);
@@ -407,6 +515,8 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
     const emitted_p = out.emitted_ptr orelse return null;
     is_esm.* = out.is_esm != 0;
     top_await.* = out.top_await != 0;
+    // `evaluate` in tool_modules.js puts a header and, for a module, two more lines first.
+    if (out.mappings_ptr) |p| source_positions.remember(path, p[0..out.mappings_len], if (is_esm.*) 3 else 1);
     if (out.meta_ptr) |p| meta_binding.* = allocator.dupe(u8, p[0..out.meta_len]) catch return null;
     if (out.module_ptr) |p| module_binding.* = allocator.dupe(u8, p[0..out.module_len]) catch return null;
     if (out.import_ptr) |p| import_binding.* = allocator.dupe(u8, p[0..out.import_len]) catch return null;
@@ -414,6 +524,15 @@ fn emitModule(allocator: std.mem.Allocator, source: []const u8, path: []const u8
     if (out.eval_deps_ptr) |p| eval_deps_binding.* = allocator.dupe(u8, p[0..out.eval_deps_len]) catch return null;
     if (out.static_imports_ptr) |p| static_imports.* = allocator.dupe(u8, p[0..out.static_imports_len]) catch return null;
     return allocator.dupe(u8, emitted_p[0..out.emitted_len]) catch null;
+}
+
+/// What the loader makes a SyntaxError of, or null for any other failure.
+fn syntaxFailure(ctx: *JSContextRef, path: []const u8, failure: ?[]const u8) ?*JSValue {
+    const text = failure orelse return extern_fns.JSValueMakeNull(ctx);
+    const object = extern_fns.JSObjectMake(ctx, null, null) orelse return extern_fns.JSValueMakeNull(ctx);
+    setProperty(ctx, object, "path", stringValue(ctx, path));
+    setProperty(ctx, object, "syntaxError", stringValue(ctx, text));
+    return @ptrCast(object);
 }
 
 fn resolveModuleNative(
@@ -499,7 +618,9 @@ fn resolveModuleNative(
     defer if (static_imports) |json| allocator.free(json);
     defer if (meta_binding) |name| allocator.free(name);
     defer if (module_binding) |name| allocator.free(name);
-    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports) orelse return extern_fns.JSValueMakeNull(c);
+    var failure: ?[]u8 = null;
+    defer if (failure) |text| allocator.free(text);
+    const emitted = emitModule(allocator, source, path, &failure, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports) orelse return syntaxFailure(c, path, failure);
     defer allocator.free(emitted);
 
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
@@ -520,6 +641,13 @@ fn resolveModuleNative(
 // Parse/emit an in-memory TypeScript module without resolving imports, checking
 // types or executing its body. This is deliberately separate from emitModule's
 // CommonJS host linkage: callers need ordinary ESM output for generated code.
+/// The string at `index`, or nothing.
+fn optionalText(c: *JSContextRef, count: usize, args: [*c]const ?*JSValue, index: usize, allocator: std.mem.Allocator) []const u8 {
+    if (count <= index or args[index] == null or !extern_fns.JSValueIsString(c, args[index])) return "";
+    return valueToOwnedUtf8(c, args[index].?, allocator) orelse "";
+}
+
+/// `(source, isTsx, trimUnusedImports, jsx)` gives the module as JavaScript.
 fn transformTypeScriptNative(
     ctx: ?*JSContextRef,
     _: ?*JSObject,
@@ -528,16 +656,57 @@ fn transformTypeScriptNative(
     args: [*c]const ?*JSValue,
     _: extern_fns.ExceptionRef,
 ) callconv(.c) ?*JSValue {
+    return transformSource(ctx orelse return null, count, args, false);
+}
+
+/// `(request)` answers one stylesheet request; both are JSON (see
+/// `tool_css_link.zig`). Null means that the request itself was malformed.
+fn stylesheetNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
     const c = ctx orelse return null;
-    if (count < 1 or count > 2 or !extern_fns.JSValueIsString(c, args[0])) return extern_fns.JSValueMakeNull(c);
+    if (count < 1 or args[0] == null or !extern_fns.JSValueIsString(c, args[0])) return extern_fns.JSValueMakeNull(c);
     const allocator = std.heap.smp_allocator;
+    const request = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(request);
+    const answer = @import("tool_css").run(allocator, request) catch return extern_fns.JSValueMakeNull(c);
+    defer allocator.free(answer);
+    return stringValue(c, answer);
+}
+
+/// `(source, isTsx, trimUnusedImports)` gives its imports and exports as JSON.
+fn scanSourceNative(
+    ctx: ?*JSContextRef,
+    _: ?*JSObject,
+    _: ?*JSObject,
+    count: usize,
+    args: [*c]const ?*JSValue,
+    _: extern_fns.ExceptionRef,
+) callconv(.c) ?*JSValue {
+    return transformSource(ctx orelse return null, count, args, true);
+}
+
+fn transformSource(c: *JSContextRef, count: usize, args: [*c]const ?*JSValue, scan: bool) ?*JSValue {
+    if (count < 1 or args[0] == null or !extern_fns.JSValueIsString(c, args[0])) return extern_fns.JSValueMakeNull(c);
+    const allocator = std.heap.smp_allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     const source = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeNull(c);
     defer allocator.free(source);
-    const is_tsx: u8 = if (count == 2 and args[1] != null and extern_fns.JSValueToBoolean(c, args[1])) 1 else 0;
+    const is_tsx: u8 = if (count > 1 and args[1] != null and extern_fns.JSValueToBoolean(c, args[1])) 1 else 0;
+    const trim: u8 = if (count > 2 and args[2] != null and extern_fns.JSValueToBoolean(c, args[2])) 1 else 0;
     const result = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     var out_ptr: ?[*]u8 = null;
     var out_len: usize = 0;
-    const rc = home_tsc_transpile_esm_source_ex(source.ptr, source.len, is_tsx, &out_ptr, &out_len);
+    const rc = if (scan) home_tsc_scan_source(source.ptr, source.len, is_tsx, trim, &out_ptr, &out_len) else blk: {
+        const jsx = chosenJsx(arena.allocator(), optionalText(c, count, args, 3, arena.allocator()), null);
+        break :blk home_tsc_transpile_esm_source_ex(source.ptr, source.len, is_tsx, trim, &jsx, &out_ptr, &out_len);
+    };
     defer home_tsc_free_bytes(out_ptr, out_len);
     const out_slice: []const u8 = if (out_ptr) |p| p[0..out_len] else "";
     if (rc == 1) {
@@ -600,7 +769,9 @@ fn transpileVirtualModuleNative(
     var top_await = false;
     var static_imports: ?[]u8 = null;
     defer if (static_imports) |json| allocator.free(json);
-    const emitted = emitModule(allocator, source, path, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports) orelse return extern_fns.JSValueMakeNull(c);
+    var failure: ?[]u8 = null;
+    defer if (failure) |text| allocator.free(text);
+    const emitted = emitModule(allocator, source, path, &failure, &meta_binding, &module_binding, &import_binding, &dynamic_binding, &eval_deps_binding, &is_esm, &top_await, &static_imports) orelse return syntaxFailure(c, path, failure);
     defer allocator.free(emitted);
     const object = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
     setProperty(c, object, "path", stringValue(c, path));
@@ -635,8 +806,11 @@ fn transpileBundleModuleNative(
     const is_tsx: u8 = if (count > 2 and args[2] != null and extern_fns.JSValueToBoolean(c, args[2])) 1 else 0;
     const want_mappings: u8 = if (count > 3 and args[3] != null and extern_fns.JSValueToBoolean(c, args[3])) 1 else 0;
     const result = extern_fns.JSObjectMake(c, null, null) orelse return extern_fns.JSValueMakeNull(c);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const jsx: ?JsxOptions = if (is_tsx != 0 and mayContainJsx(source)) chosenJsx(arena.allocator(), optionalText(c, count, args, 4, arena.allocator()), path) else null;
     var out: TranspileBundleModuleOut = .{};
-    const rc = home_tsc_transpile_bundle_module(source.ptr, source.len, path.ptr, path.len, is_tsx, want_mappings, &out);
+    const rc = home_tsc_transpile_bundle_module(source.ptr, source.len, path.ptr, path.len, is_tsx, want_mappings, if (jsx) |*options| options else null, &out);
     defer {
         home_tsc_free_bytes(out.emitted_ptr, out.emitted_len);
         home_tsc_free_bytes(out.meta_ptr, out.meta_len);
@@ -705,6 +879,29 @@ fn packStandaloneNative(
     return extern_fns.JSValueMakeUndefined(c);
 }
 
+/// Browser versions of Node's modules, as Bun ships them. Regenerate with
+/// scripts/gen-node-fallbacks.mjs.
+const node_fallbacks = std.StaticStringMap([]const u8).initComptime(blk: {
+    const names = [_][]const u8{
+        "assert",         "buffer", "console", "constants", "crypto",  "domain",   "events",      "http",
+        "https",          "net",    "os",      "path",      "process", "punycode", "querystring", "stream",
+        "string_decoder", "sys",    "timers",  "tty",       "url",     "util",     "zlib",
+    };
+    var entries: [names.len]struct { []const u8, []const u8 } = undefined;
+    for (names, 0..) |name, i| entries[i] = .{ name, @embedFile("node_fallbacks/" ++ name ++ ".js") };
+    break :blk entries;
+});
+
+/// Source of the browser version of a Node module, or undefined without one.
+fn nodeFallbackNative(ctx: ?*JSContextRef, _: ?*JSObject, _: ?*JSObject, count: usize, args: [*c]const ?*JSValue, _: extern_fns.ExceptionRef) callconv(.c) ?*JSValue {
+    const c = ctx orelse return null;
+    if (count < 1) return extern_fns.JSValueMakeUndefined(c);
+    const allocator = std.heap.c_allocator;
+    const name = valueToOwnedUtf8(c, args[0].?, allocator) orelse return extern_fns.JSValueMakeUndefined(c);
+    defer allocator.free(name);
+    return stringValue(c, node_fallbacks.get(name) orelse return extern_fns.JSValueMakeUndefined(c));
+}
+
 const install_glue = @embedFile("tool_modules.js");
 const bundler_glue = @embedFile("tool_bundler.js");
 
@@ -717,7 +914,10 @@ pub fn installWithConditions(allocator: std.mem.Allocator, ctx: *JSContextRef, g
 }
 
 pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, global: *JSGlobalObject, conditions: []const []const u8, tsconfig_override: ?[]const u8) void {
+    source_positions.install(ctx);
     callback.registerCallback(ctx, global, "__home_tool_transform_ts", transformTypeScriptNative);
+    callback.registerCallback(ctx, global, "__home_tool_scan_source", scanSourceNative);
+    callback.registerCallback(ctx, global, "__home_tool_css", stylesheetNative);
     const transpiler = evaluate.evaluateUtf8Detailed(allocator, ctx, @embedFile("tool_transpiler.js"), "home:tool-transpiler-install", 1) catch return;
     defer transpiler.deinit(allocator);
     if (transpiler.exception != null) return;
@@ -725,12 +925,14 @@ pub fn installWithOptions(allocator: std.mem.Allocator, ctx: *JSContextRef, glob
     defer allocator.free(json);
     setProperty(ctx, @ptrCast(global), "__home_tool_conditions", stringValue(ctx, json));
     if (tsconfig_override) |override_path| {
+        g_tsconfig_override = override_path;
         setProperty(ctx, @ptrCast(global), "__home_tool_tsconfig_override", stringValue(ctx, override_path));
     }
     callback.registerCallback(ctx, global, "__home_tool_resolve_module", resolveModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_transpile_virtual_module", transpileVirtualModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_bundle_transpile", transpileBundleModuleNative);
     callback.registerCallback(ctx, global, "__home_tool_pack_standalone", packStandaloneNative);
+    callback.registerCallback(ctx, global, "__home_tool_node_fallback", nodeFallbackNative);
     if (comptime !@import("build_options").use_zig_js)
         callback.registerCallback(ctx, global, "__home_tool_evaluate_module", evaluateModuleNative);
     const result = evaluate.evaluateUtf8Detailed(allocator, ctx, install_glue, "home:tool-module-install", 1) catch return;

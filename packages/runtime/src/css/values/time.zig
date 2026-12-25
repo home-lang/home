@@ -1,35 +1,24 @@
-// Copied from bun/src/css/values/time.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Imports rewritten: @import("../css_parser.zig") → @import("../css_parser_stub.zig").
-//
-// Strategy-B port over the stub. `Time` is a pure-data tagged union
-// (seconds/milliseconds), so the data shape + the simple computed helpers
-// (`toMs` / `isZero` / `tryFromAngle` / `map`) survive. `parse`/`toCss`/`op`/
-// `opTo`/`mulF32`/`addInternal`/`intoCalc`/`partialCmp`/`tryFromToken` all
-// reach for `Calc(Time)`/`bun.strings.eql*`/`bun.create`/
-// `css.generic.partialCmpF32`/`CSSNumberFns.toCss` etc. (none of which are
-// ported) and are stripped here. The original `Tag` enum is retained.
-
 pub const css = @import("../css_parser.zig");
-const bun = @import("bun");
-
+const Result = css.Result;
 const Printer = css.Printer;
 const PrintErr = css.PrintErr;
-
-const number = @import("./number.zig");
-const CSSNumber = number.CSSNumber;
-const CSSNumberFns = number.CSSNumberFns;
-const Calc = @import("./calc.zig").Calc;
+const CSSNumber = css.css_values.number.CSSNumber;
+const CSSNumberFns = css.css_values.number.CSSNumberFns;
+const Calc = css.css_values.calc.Calc;
+const Angle = css.css_values.angle.Angle;
 
 /// A CSS [`<time>`](https://www.w3.org/TR/css-values-4/#time) value, in either
 /// seconds or milliseconds.
+///
+/// Time values may be explicit or computed by `calc()`, but are always stored and serialized
+/// as their computed value.
 pub const Time = union(Tag) {
     /// A time in seconds.
     seconds: CSSNumber,
     /// A time in milliseconds.
     milliseconds: CSSNumber,
 
-    pub const Tag = enum(u8) { seconds = 1, milliseconds = 2 };
+    const Tag = enum(u8) { seconds = 1, milliseconds = 2 };
 
     pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
         return css.implementDeepClone(@This(), this, allocator);
@@ -38,70 +27,24 @@ pub const Time = union(Tag) {
     pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
         return css.implementEql(@This(), lhs, rhs);
     }
-
-    /// Returns whether the value is zero.
-    pub fn isZero(this: *const Time) bool {
-        return switch (this.*) {
-            .seconds => |s| s == 0.0,
-            .milliseconds => |ms| ms == 0.0,
-        };
+    pub fn hash(this: *const @This(), hasher: *std.hash.Wyhash) void {
+        return css.implementHash(@This(), this, hasher);
     }
 
-    /// Returns the time in milliseconds.
-    pub fn toMs(this: *const Time) CSSNumber {
-        return switch (this.*) {
-            .seconds => |v| v * 1000.0,
-            .milliseconds => |v| v,
-        };
-    }
-
-    pub fn sign(this: *const Time) f32 {
-        const ms = this.toMs();
-        if (ms == 0.0) return 0.0;
-        return if (ms > 0.0) 1.0 else -1.0;
-    }
-
-    pub fn toCss(this: *const Time, dest: anytype) PrintErr!void {
-        // 0.1s is shorter than 100ms
-        // anything smaller is longer
-        switch (this.*) {
-            .seconds => |s| {
-                if (s > 0.0 and s < 0.1) {
-                    try CSSNumberFns.toCss(&(s * 1000.0), dest);
-                    try dest.writeStr("ms");
-                } else {
-                    try CSSNumberFns.toCss(&s, dest);
-                    try dest.writeChar('s');
-                }
+    pub fn parse(input: *css.Parser) Result(Time) {
+        switch (input.tryParse(Calc(Time).parse, .{})) {
+            .result => |vv| switch (vv) {
+                .value => |v| {
+                    const ret: Time = v.*;
+                    // redundant allocation
+                    var vvv = vv;
+                    vvv.deinit(input.allocator());
+                    return .{ .result = ret };
+                },
+                // Time is always compatible, so they will always compute to a value.
+                else => return .{ .err = input.newErrorForNextToken() },
             },
-            .milliseconds => |ms| {
-                if (ms == 0.0 or ms >= 100.0) {
-                    try CSSNumberFns.toCss(&(ms / 1000.0), dest);
-                    try dest.writeChar('s');
-                } else {
-                    try CSSNumberFns.toCss(&ms, dest);
-                    try dest.writeStr("ms");
-                }
-            },
-        }
-    }
-
-    pub fn tryFromAngle(_: anytype) ?@This() {
-        return null;
-    }
-
-    pub fn tryFromToken(_: anytype) @import("../css_parser.zig").Result(Time) {
-        return .{ .err = @import("../css_parser.zig").ParseError(@import("../css_parser.zig").ParserError){
-            .kind = .{ .custom = .{ .unexpected_value = .{ .expected = "time", .received = "token" } } },
-            .location = .{ .line = 0, .column = 0 },
-        } };
-    }
-
-    pub fn parse(input: *css.Parser) css.Result(Time) {
-        if (input.tryParse(Calc(Time).parse, .{}).asValue()) |calc_value| {
-            if (calc_value == .value) return .{ .result = calc_value.value.* };
-            // Time is always compatible, so they will always compute to a value.
-            return .{ .err = input.newErrorForNextToken() };
+            .err => {},
         }
 
         const location = input.currentSourceLocation();
@@ -123,42 +66,91 @@ pub const Time = union(Tag) {
         }
     }
 
-    pub fn mulF32(this: Time, _: std.mem.Allocator, other: f32) Time {
-        return switch (this) {
-            .seconds => |v| .{ .seconds = v * other },
-            .milliseconds => |v| .{ .milliseconds = v * other },
+    pub fn toCss(this: *const @This(), dest: *css.Printer) css.PrintErr!void {
+        // 0.1s is shorter than 100ms
+        // anything smaller is longer
+        switch (this.*) {
+            .seconds => |s| {
+                if (s > 0.0 and s < 0.1) {
+                    try CSSNumberFns.toCss(&(s * 1000.0), dest);
+                    try dest.writeStr("ms");
+                } else {
+                    try CSSNumberFns.toCss(&s, dest);
+                    try dest.writeStr("s");
+                }
+            },
+            .milliseconds => |ms| {
+                if (ms == 0.0 or ms >= 100.0) {
+                    try CSSNumberFns.toCss(&(ms / 1000.0), dest);
+                    try dest.writeStr("s");
+                } else {
+                    try CSSNumberFns.toCss(&ms, dest);
+                    try dest.writeStr("ms");
+                }
+            },
+        }
+    }
+
+    pub fn isZero(this: *const Time) bool {
+        return switch (this.*) {
+            .seconds => |s| s == 0.0,
+            .milliseconds => |ms| ms == 0.0,
         };
     }
 
-    pub fn addInternal(this: Time, _: std.mem.Allocator, other: Time) Time {
-        return .{ .milliseconds = this.toMs() + other.toMs() };
+    /// Returns the time in milliseconds.
+    pub fn toMs(this: *const Time) CSSNumber {
+        return switch (this.*) {
+            .seconds => |v| v * 1000.0,
+            .milliseconds => |v| v,
+        };
     }
 
-    pub fn intoCalc(this: Time, allocator: std.mem.Allocator) @import("./calc.zig").Calc(Time) {
-        return .{ .value = bun.create(allocator, Time, this) };
+    pub fn tryFromToken(token: *const css.Token) css.Maybe(Time, void) {
+        switch (token.*) {
+            .dimension => |*dim| {
+                // todo_stuff.match_ignore_ascii_case
+                if (bun.strings.eqlCaseInsensitiveASCIIICheckLength("s", dim.unit)) {
+                    return .{ .result = .{ .seconds = dim.num.value } };
+                } else if (bun.strings.eqlCaseInsensitiveASCIIICheckLength("ms", dim.unit)) {
+                    return .{ .result = .{ .milliseconds = dim.num.value } };
+                }
+            },
+            else => {},
+        }
+
+        return .{ .err = {} };
     }
 
-    pub fn tryOpTo(
-        lhs: *const Time,
-        rhs: *const Time,
-        comptime R: type,
-        ctx: anytype,
-        comptime op_fn: *const fn (@TypeOf(ctx), a: f32, b: f32) R,
-    ) ?R {
-        return op_fn(ctx, lhs.toMs(), rhs.toMs());
+    pub fn tryFromAngle(_: css.css_values.angle.Angle) ?@This() {
+        return null;
     }
 
-    pub fn tryOp(
-        lhs: *const Time,
-        rhs: *const Time,
-        ctx: anytype,
-        comptime op_fn: *const fn (@TypeOf(ctx), a: f32, b: f32) f32,
-    ) ?Time {
-        return .{ .milliseconds = op_fn(ctx, lhs.toMs(), rhs.toMs()) };
+    pub fn mulF32(this: @This(), _: std.mem.Allocator, other: f32) Time {
+        return switch (this) {
+            .seconds => .{ .seconds = this.seconds * other },
+            .milliseconds => .{ .milliseconds = this.milliseconds * other },
+        };
+    }
+
+    pub fn addInternal(this: Time, allocator: std.mem.Allocator, other: Time) Time {
+        return this.add(allocator, other);
+    }
+
+    pub fn intoCalc(this: Time, allocator: std.mem.Allocator) Calc(Time) {
+        return Calc(Time){ .value = bun.create(allocator, Time, this) };
+    }
+
+    pub fn add(this: @This(), _: std.mem.Allocator, other: @This()) Time {
+        return this.op(&other, {}, struct {
+            fn mul(_: void, a: f32, b: f32) f32 {
+                return a + b;
+            }
+        }.mul);
     }
 
     pub fn partialCmp(this: *const Time, other: *const Time) ?std.math.Order {
-        return std.math.order(this.toMs(), other.toMs());
+        return css.generic.partialCmpF32(&this.toMs(), &other.toMs());
     }
 
     pub fn map(this: *const @This(), comptime map_fn: *const fn (f32) f32) Time {
@@ -167,7 +159,60 @@ pub const Time = union(Tag) {
             .milliseconds => Time{ .milliseconds = map_fn(this.milliseconds) },
         };
     }
+
+    pub fn sign(this: *const Time) f32 {
+        return switch (this.*) {
+            .seconds => |v| CSSNumberFns.sign(&v),
+            .milliseconds => |v| CSSNumberFns.sign(&v),
+        };
+    }
+
+    pub fn op(
+        this: *const Time,
+        other: *const Time,
+        ctx: anytype,
+        comptime op_fn: *const fn (@TypeOf(ctx), a: f32, b: f32) f32,
+    ) Time {
+        const self_tag: u16 = @backingInt(this.*);
+        const other_tag: u16 = @backingInt(other.*);
+        const S: u16 = @backingInt(Tag.seconds);
+        const MS: u16 = @backingInt(Tag.milliseconds);
+
+        const switch_val: u16 = self_tag | (@as(u16, other_tag) << 8);
+        return switch (switch_val) {
+            S | (S << 8) => Time{ .seconds = op_fn(ctx, this.seconds, other.seconds) },
+            MS | (MS << 8) => Time{ .milliseconds = op_fn(ctx, this.milliseconds, other.milliseconds) },
+            S | (MS << 8) => Time{ .seconds = op_fn(ctx, this.seconds, other.milliseconds / 1000.0) },
+            MS | (S << 8) => Time{ .milliseconds = op_fn(ctx, this.milliseconds, other.seconds * 1000.0) },
+            else => unreachable,
+        };
+    }
+
+    pub fn opTo(
+        this: *const Time,
+        other: *const Time,
+        comptime R: type,
+        ctx: anytype,
+        comptime op_fn: *const fn (@TypeOf(ctx), a: f32, b: f32) R,
+    ) R {
+        const self_tag: u16 = @backingInt(this.*);
+        const other_tag: u16 = @backingInt(other.*);
+        const S: u16 = @backingInt(Tag.seconds);
+        const MS: u16 = @backingInt(Tag.milliseconds);
+
+        const switch_val: u16 = self_tag | (@as(u16, other_tag) << 8);
+        return switch (switch_val) {
+            S | (S << 8) => op_fn(ctx, this.seconds, other.seconds),
+            MS | (MS << 8) => op_fn(ctx, this.milliseconds, other.milliseconds),
+            S | (MS << 8) => op_fn(ctx, this.seconds, other.milliseconds / 1000.0),
+            MS | (S << 8) => op_fn(ctx, this.milliseconds, other.seconds * 1000.0),
+            else => unreachable,
+        };
+    }
 };
+
+const bun = @import("bun");
+const std = @import("std");
 
 test "Time variants carry an f32" {
     const a = Time{ .seconds = 1.5 };
@@ -193,8 +238,8 @@ test "Time.toMs normalises to milliseconds" {
 }
 
 test "Time.Tag values are pinned (seconds=1, milliseconds=2)" {
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Time.Tag.seconds));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(Time.Tag.milliseconds));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(Time.Tag.seconds));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(Time.Tag.milliseconds));
 }
 
 test "Time.map applies a function elementwise" {
@@ -205,5 +250,3 @@ test "Time.map applies a function elementwise" {
     }.doubl);
     try std.testing.expectEqual(@as(f32, 3.0), doubled.seconds);
 }
-
-const std = @import("std");

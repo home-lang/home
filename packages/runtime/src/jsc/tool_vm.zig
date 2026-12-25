@@ -198,6 +198,7 @@ fn vmCreateRealm(
     const sub_ctx = JSGlobalContextCreateInGroup(group, null) orelse return api.JSValueMakeNull(c);
     // Realms created for node:vm run the same trusted program as their creator.
     if (comptime @import("build_options").use_zig_js) api.ZJSContextSetStepBudget(sub_ctx, std.math.maxInt(u64));
+    @import("tool_source_positions.zig").install(sub_ctx);
     const sub_global = api.JSContextGetGlobalObject(sub_ctx) orelse {
         api.JSGlobalContextRelease(sub_ctx);
         return api.JSValueMakeNull(c);

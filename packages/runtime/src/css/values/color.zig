@@ -589,7 +589,7 @@ pub const CssColor = union(enum) {
     }
 
     pub fn eql(this: *const This, other: *const This) bool {
-        if (@intFromEnum(this.*) != @intFromEnum(other.*)) return false;
+        if (@backingInt(this.*) != @backingInt(other.*)) return false;
 
         return switch (this.*) {
             .current_color => true,
@@ -3617,6 +3617,7 @@ pub fn writePredefined(
 }
 
 extern "c" fn powf(f32, f32) f32;
+extern "c" fn cbrtf(f32) f32;
 
 pub fn gamSrgb(r: f32, g: f32, b: f32) struct { f32, f32, f32 } {
     // https://github.com/w3c/csswg-drafts/blob/fba005e2ce9bcac55b49e4aa19b87208b3a0631e/css-color-4/conversions.js#L31
@@ -4224,11 +4225,11 @@ const color_conversions = struct {
 
             // now compute f
 
-            const f0 = if (x > E) std.math.cbrt(x) else (K * x + 16.0) / 116.0;
+            const f0 = if (x > E) cbrtf(x) else (K * x + 16.0) / 116.0;
 
-            const f1 = if (y > E) std.math.cbrt(y) else (K * y + 16.0) / 116.0;
+            const f1 = if (y > E) cbrtf(y) else (K * y + 16.0) / 116.0;
 
-            const f2 = if (z > E) std.math.cbrt(z) else (K * z + 16.0) / 116.0;
+            const f2 = if (z > E) cbrtf(z) else (K * z + 16.0) / 116.0;
 
             const l = ((116.0 * f1) - 16.0) / 100.0;
             const a = 500.0 * (f0 - f1);
@@ -4485,11 +4486,10 @@ const color_conversions = struct {
                 -0.8086757660,
             };
 
-            const cbrt = std.math.cbrt;
 
             const xyz = _xyz.resolveMissing();
             const a1, const b1, const c1 = multiplyMatrix(&XYZ_TO_LMS, xyz.x, xyz.y, xyz.z);
-            const l, const a, const b = multiplyMatrix(&LMS_TO_OKLAB, cbrt(a1), cbrt(b1), cbrt(c1));
+            const l, const a, const b = multiplyMatrix(&LMS_TO_OKLAB, cbrtf(a1), cbrtf(b1), cbrtf(c1));
 
             return OKLAB{
                 .l = l,

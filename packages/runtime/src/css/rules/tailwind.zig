@@ -1,16 +1,4 @@
-// Copied from bun/src/css/rules/tailwind.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Imports rewritten:
-//   @import("../css_parser.zig")    → @import("../css_parser_stub.zig")
-//   @import("../values/values.zig") → kept (it's a real ported sibling)
-// `css.Error` lifts the stub `Error` placeholder. `TailwindAtRule` is pure
-// data (`style_name: TailwindStyleName`, `loc: css.Location`). The `toCss`
-// body uses `dest.writeStr`/`dest.whitespace` (stub-deferred); the
-// `enum_property_util` re-exports on `TailwindStyleName` resolve via the
-// stub (their bodies trip `@compileError`). Lazy analysis keeps the file
-// compiling.
-
-pub const css = @import("../css_parser_stub.zig");
+pub const css = @import("../css_parser.zig");
 pub const css_values = @import("../values/values.zig");
 pub const Error = css.Error;
 const Printer = css.Printer;
@@ -22,6 +10,13 @@ pub const TailwindAtRule = struct {
     style_name: TailwindStyleName,
     /// The location of the rule in the source file.
     loc: css.Location,
+
+    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
+        try dest.writeStr("@tailwind");
+        try dest.whitespace();
+        try this.style_name.toCss(dest);
+        try dest.writeChar(';');
+    }
 
     pub fn deepClone(this: *const @This(), _: std.mem.Allocator) @This() {
         return this.*;
@@ -44,7 +39,22 @@ pub const TailwindStyleName = enum {
     /// If omitted, Tailwind will append these classes to the very end of
     /// your stylesheet by default.
     variants,
+
+    pub fn asStr(this: *const @This()) []const u8 {
+        return css.enum_property_util.asStr(@This(), this);
+    }
+
+    pub fn parse(input: *css.Parser) css.Result(@This()) {
+        return css.enum_property_util.parse(@This(), input);
+    }
+
+    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
+        return css.enum_property_util.toCss(@This(), this, dest);
+    }
 };
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 test "TailwindStyleName has 4 tags" {
     try std.testing.expect(@as(TailwindStyleName, .base) == .base);
@@ -70,6 +80,3 @@ test "TailwindAtRule.deepClone preserves fields" {
     try std.testing.expect(cloned.style_name == .base);
     try std.testing.expectEqual(@as(u32, 2), cloned.loc.line);
 }
-
-const std = @import("std");
-const Allocator = std.mem.Allocator;

@@ -2286,6 +2286,12 @@ fn runJsLikeFile(allocator: std.mem.Allocator, file_path: []const u8, extra_args
         // else: unsupported (ESM) — fall through to bun delegation.
     }
 
+    // This binary has its own runtime, and no program runs in another one unnoticed.
+    if (comptime build_options.has_tool_runner) {
+        std.debug.print("{s}error:{s} cannot run {s} with these flags\n", .{ Color.Red.code(), Color.Reset.code(), file_path });
+        std.process.exit(1);
+    }
+
     // TODO(phase-12-2): Replace this delegation with the native Home runtime
     // once `packages/runtime/src/jsc/` is populated.
     const bun_path = findBunBinary() catch {
@@ -5214,12 +5220,11 @@ const TestOptions = struct {
 };
 
 fn isJsLikeTestProject(args: []const [:0]const u8) bool {
-    // Heuristic: presence of `package.json` in the cwd routes `home test`
-    // through the JS runtime so existing Bun test suites keep working.
-    // Home-native projects without package.json keep the Zig-backed runner.
-    if (Io.Dir.cwd().access(g_io, "package.json", .{})) |_| {
-        return true;
-    } else |_| {}
+    // `package.json` or `bunfig.toml` in the working directory make it a JS/TS
+    // project. Home projects have neither and keep the Zig-backed runner.
+    for ([_][]const u8{ "package.json", "bunfig.toml" }) |name| {
+        if (Io.Dir.cwd().access(g_io, name, .{})) |_| return true else |_| {}
+    }
     // Also route when an explicit JS/TS test file is named, even without a
     // package.json — e.g. a spawned `home test foo.test.js` in a temp dir
     // (Bun's own test fixtures do exactly this). `.js`/`.ts` belong to the
@@ -5229,7 +5234,46 @@ fn isJsLikeTestProject(args: []const [:0]const u8) bool {
         if (a.len == 0 or a[0] == '-') continue;
         if (isJsLikeCorpusFile(a)) return true;
     }
+    // Neither says so when the test files stand on their own.
+    var directory = Io.Dir.cwd().openDir(g_io, ".", .{ .iterate = true }) catch return false;
+    defer directory.close(g_io);
+    var budget: usize = 20_000;
+    return containsJsTest(directory, 0, &budget);
+}
+
+/// Whether a JS/TS test file is anywhere below `directory`, looking where
+/// `home test` would look.
+fn containsJsTest(directory: Io.Dir, depth: usize, budget: *usize) bool {
+    var iterator = directory.iterate();
+    while (iterator.next(g_io) catch null) |entry| {
+        if (budget.* == 0) return false;
+        budget.* -= 1;
+        switch (entry.kind) {
+            .file => if (isJsTestName(entry.name)) return true,
+            .directory => {
+                if (depth == 32 or entry.name[0] == '.' or std.ascii.eqlIgnoreCase(entry.name, "node_modules")) continue;
+                var child = directory.openDir(g_io, entry.name, .{ .iterate = true }) catch continue;
+                defer child.close(g_io);
+                if (containsJsTest(child, depth + 1, budget)) return true;
+            },
+            else => {},
+        }
+    }
     return false;
+}
+
+fn isJsTestName(name: []const u8) bool {
+    if (!isJsLikeCorpusFile(name)) return false;
+    const stem = name[0 .. name.len - std.fs.path.extension(name).len];
+    for ([_][]const u8{ ".test", "_test", ".spec", "_spec" }) |suffix| {
+        if (std.mem.endsWith(u8, stem, suffix)) return true;
+    }
+    return false;
+}
+
+test "JS test files are known by their names" {
+    for ([_][]const u8{ "a.test.ts", "a_test.js", "a.spec.tsx", "a_spec.mjs" }) |name| try std.testing.expect(isJsTestName(name));
+    for ([_][]const u8{ "a.ts", "test.ts", "a.test.home", "a.test.ts.snap" }) |name| try std.testing.expect(!isJsTestName(name));
 }
 
 fn argsForceHomeTestRunner(args: []const [:0]const u8) bool {
@@ -6625,6 +6669,10 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, command, "--config") or
             std.mem.startsWith(u8, command, "--config=") or
             std.mem.eql(u8, command, "--no-config") or
+            std.mem.eql(u8, command, "-r") or
+            std.mem.eql(u8, command, "--preload") or std.mem.startsWith(u8, command, "--preload=") or
+            std.mem.eql(u8, command, "--require") or std.mem.startsWith(u8, command, "--require=") or
+            std.mem.eql(u8, command, "--import") or std.mem.startsWith(u8, command, "--import=") or
             std.mem.startsWith(u8, command, "--max-old-space-size");
 
         if (is_js_ts_file or is_runtime_flag) {
@@ -6633,7 +6681,10 @@ pub fn main(init: std.process.Init) !void {
         }
         const is_script_flag = std.mem.eql(u8, command, "--bun") or std.mem.eql(u8, command, "-b") or
             std.mem.eql(u8, command, "--silent") or std.mem.eql(u8, command, "--if-present") or
-            std.mem.eql(u8, command, "--cwd") or std.mem.startsWith(u8, command, "--cwd=");
+            std.mem.eql(u8, command, "--no-install") or std.mem.eql(u8, command, "--verbose") or
+            std.mem.eql(u8, command, "--shell") or std.mem.startsWith(u8, command, "--shell=") or
+            std.mem.eql(u8, command, "--cwd") or std.mem.startsWith(u8, command, "--cwd=") or
+            std.mem.eql(u8, command, "-");
         if (is_script_flag) return tool_runner.runScriptCli(init, .auto, args[1..]);
         if (std.mem.eql(u8, command, "x")) return tool_runner.runScriptCli(init, .x, args[2..]);
         if (std.mem.eql(u8, command, "run") and args.len == 2) return tool_runner.runScriptCli(init, .run, &.{});
@@ -6645,6 +6696,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, command, "run") and args.len >= 3) {
             var target_is_home = false;
             for (args[2..]) |a| {
+                // What follows the program belongs to it.
+                if (isJsLikeCorpusFile(a)) break;
                 if (isHomeSourceFile(a)) {
                     target_is_home = true;
                     break;

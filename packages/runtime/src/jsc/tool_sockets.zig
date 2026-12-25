@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("extern_fns.zig");
 const opaques = @import("opaques.zig");
+const tool_tls = @import("tool_tls.zig");
 
 const c = std.c;
 const JSContextRef = opaques.JSContextRef;
@@ -597,7 +598,8 @@ fn sockWrite(
     const len: usize = @min(@as(usize, @intCast(@max(0, len_i))), rem);
     if (len == 0) return api.JSValueMakeNumber(cx, 0);
 
-    const bytes: [*]const u8 = @ptrCast(ptr);
+    // The pointer is that of the buffer, not of the view on it.
+    const bytes = @as([*]const u8, @ptrCast(ptr)) + api.JSObjectGetTypedArrayByteOffset(cx, obj, null);
     const n = c.send(fd, bytes + off, len, MSG_NOSIGNAL_FLAG);
     if (n >= 0) return api.JSValueMakeNumber(cx, @floatFromInt(n));
     const err = getErrno();
@@ -860,8 +862,14 @@ fn sockPoll(
     } else null;
 
     for (0..n_fds) |i| {
-        const ev: c_short = if (want_out_ptr != null and want_out_ptr.?[i] != 0) (POLLIN | POLLOUT) else POLLIN;
-        pfds[i] = .{ .fd = @intCast(fds_slice[i]), .events = ev, .revents = 0 };
+        const ev: c_short = switch (if (want_out_ptr) |want| want[i] else 0) {
+            0 => POLLIN,
+            1 => POLLIN | POLLOUT,
+            2 => POLLOUT,
+            else => 0,
+        };
+        // poll() skips a negative descriptor, where no events would still mean errors.
+        pfds[i] = .{ .fd = if (ev == 0) -1 else @intCast(fds_slice[i]), .events = ev, .revents = 0 };
     }
 
     const pr = poll(pfds.ptr, @intCast(n_fds), timeout_ms);
@@ -907,8 +915,13 @@ pub fn appendTrackedPollFds(pfds: []c.pollfd, start_idx: usize) usize {
         if (nfds >= pfds.len) break;
         const fd = tracked_fds[i];
         if (fd < 0) continue;
-        const ev: i16 = if (tracked_want_out[i] != 0) (c.POLL.IN | c.POLL.OUT) else c.POLL.IN;
-        pfds[nfds] = .{ .fd = fd, .events = ev, .revents = 0 };
+        const ev: i16 = switch (tracked_want_out[i]) {
+            0 => c.POLL.IN,
+            1 => c.POLL.IN | c.POLL.OUT,
+            2 => c.POLL.OUT,
+            else => 0,
+        };
+        pfds[nfds] = .{ .fd = if (ev == 0) -1 else fd, .events = ev, .revents = 0 };
         nfds += 1;
     }
     return nfds;
@@ -980,7 +993,7 @@ fn syncHostPoll(
     } else null;
     for (0..n_fds) |i| {
         tracked_fds[i] = @intCast(fds_slice[i]);
-        tracked_want_out[i] = if (want_out_ptr != null and want_out_ptr.?[i] != 0) 1 else 0;
+        tracked_want_out[i] = if (want_out_ptr) |want| want[i] else 0;
     }
     tracked_count = n_fds;
     has_cached_revents = false;
@@ -1104,7 +1117,7 @@ fn udpSendTo(
     const fam = argInt(cx, count, args, 6, 4);
 
     var dummy: u8 = 0;
-    const data_ptr: *const anyopaque = if (len > 0 and ptr != null) @ptrCast(@as([*]const u8, @ptrCast(ptr.?)) + off) else @ptrCast(&dummy);
+    const data_ptr: *const anyopaque = if (len > 0 and ptr != null) @ptrCast(@as([*]const u8, @ptrCast(ptr.?)) + api.JSObjectGetTypedArrayByteOffset(cx, obj, null) + off) else @ptrCast(&dummy);
 
     const n: isize = if (port_i > 0) blk: {
         const ep = parseEndpoint(host orelse (if (fam == 6) "::1" else "127.0.0.1"), @intCast(port_i), fam) orelse
@@ -1359,6 +1372,7 @@ pub fn install(ctx: *JSContextRef, global: *opaques.JSGlobalObject) void {
     setFn(ctx, host_obj, "dupFd", dupFd);
     setFn(ctx, host_obj, "sendFd", sendFd);
     setFn(ctx, host_obj, "recvFd", recvFd);
+    inline for (tool_tls.functions) |entry| setFn(ctx, host_obj, entry[0], entry[1]);
 
     const key = api.JSStringCreateWithUTF8CString("__home_tool_sockets") orelse return;
     defer api.JSStringRelease(key);

@@ -2,10 +2,11 @@
 globalThis.__home_tool_bun_extras_factory = function(deps) {
   'use strict';
   const {
-    bunApi, Buffer, cryptoApi, zlibApi, urlApi, posixPath, childProcess,
+    bunApi, Buffer, cryptoApi, zlibApi, compression, digests, dataFormats, blobBytes, urlApi, posixPath, childProcess,
     timers, isDeepStrictEqual, isDeepEqual, bunInspect, promiseState, fs, sqliteApi,
-    nativePasswordHash, nativePasswordVerify,
+    nativePasswordHash, nativePasswordVerify, types,
   } = deps;
+  const { isArrayBuffer, isSharedArrayBuffer } = types;
 
   bunApi.version = '1.4.4';
   bunApi.revision = 'home-zig-js';
@@ -110,114 +111,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     return width;
   };
 
-  // Fast non-cryptographic hashes (CRC32, Adler32, FNV-1a, Wyhash-style 64-bit)
-  const crcTable = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    crcTable[n] = c >>> 0;
-  }
-  function hashBytes(input) {
-    if (typeof input === 'string') return Buffer.from(input, 'utf8');
-    if (input instanceof ArrayBuffer) return new Uint8Array(input);
-    if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-    throw new TypeError('Bun.hash expects a string, ArrayBuffer, or TypedArray');
-  }
-  function crc32(input) {
-    const bytes = hashBytes(input);
-    let c = 0xffffffff;
-    for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-    return (c ^ 0xffffffff) >>> 0;
-  }
-  function adler32(input) {
-    const bytes = hashBytes(input);
-    let a = 1, b = 0;
-    for (let i = 0; i < bytes.length; i++) {
-      a = (a + bytes[i]) % 65521;
-      b = (b + a) % 65521;
-    }
-    return ((b << 16) | a) >>> 0;
-  }
-  function fnv1a32(input) {
-    const bytes = hashBytes(input);
-    let h = 0x811c9dc5;
-    for (let i = 0; i < bytes.length; i++) {
-      h ^= bytes[i];
-      h = Math.imul(h, 0x01000193) >>> 0;
-    }
-    return h >>> 0;
-  }
-  function fnv1a64(input, seed = 0n) {
-    const bytes = hashBytes(input);
-    let h = (0xcbf29ce484222325n ^ BigInt(seed)) & 0xffffffffffffffffn;
-    for (let i = 0; i < bytes.length; i++) {
-      h ^= BigInt(bytes[i]);
-      h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
-    }
-    return h;
-  }
-  function bunHash(input, seed = 0n) {
-    return fnv1a64(input, seed);
-  }
-  bunHash.crc32 = crc32;
-  bunHash.adler32 = adler32;
-  bunHash.wyhash = fnv1a64;
-  bunHash.xxHash32 = fnv1a32;
-  bunHash.xxHash64 = fnv1a64;
-  bunHash.cityHash32 = fnv1a32;
-  bunHash.cityHash64 = fnv1a64;
-  bunApi.hash = bunHash;
-
-  // Bun.CryptoHasher backed by native Zig std.crypto
-  bunApi.CryptoHasher = class CryptoHasher {
-    constructor(algorithm, hmacKey) {
-      this._alg = String(algorithm);
-      this._inner = hmacKey !== undefined ? cryptoApi.createHmac(this._alg, hmacKey) : cryptoApi.createHash(this._alg);
-    }
-    update(data, encoding) {
-      const input = (data instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && data instanceof SharedArrayBuffer))
-        ? new Uint8Array(data)
-        : data;
-      this._inner.update(input, encoding);
-      return this;
-    }
-    digest(encoding) {
-      if (encoding === undefined) return new Uint8Array(this._inner.digest());
-      if (encoding instanceof Uint8Array) {
-        const res = this._inner.digest();
-        encoding.set(res.subarray(0, encoding.length));
-        return encoding;
-      }
-      return this._inner.digest(encoding);
-    }
-    copy() {
-      const c = Object.create(CryptoHasher.prototype);
-      c._alg = this._alg;
-      c._inner = this._inner.copy();
-      return c;
-    }
-    static hash(algorithm, data, encoding) {
-      return new CryptoHasher(algorithm).update(data).digest(encoding);
-    }
-  };
-
-  // Compression helpers
-  bunApi.gzipSync = function gzipSync(data) {
-    return new Uint8Array(zlibApi.gzipSync(data));
-  };
-  bunApi.gunzipSync = function gunzipSync(data) {
-    return new Uint8Array(zlibApi.gunzipSync(data));
-  };
-  if (zlibApi.deflateRawSync) {
-    bunApi.deflateSync = function deflateSync(data) {
-      return new Uint8Array(zlibApi.deflateRawSync(data));
-    };
-  }
-  if (zlibApi.inflateRawSync) {
-    bunApi.inflateSync = function inflateSync(data) {
-      return new Uint8Array(zlibApi.inflateRawSync(data));
-    };
-  }
+  // Bun.hash, CryptoHasher, SHA256 and friends, CSRF, and the compression functions
+  Object.assign(bunApi, digests, compression);
 
   // Timing helpers
   bunApi.sleep = function sleep(ms) {
@@ -358,149 +253,33 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     },
   };
 
-  // Bun.JSON5
+  // Bun.JSON5, Bun.JSONC and Bun.TOML
+  function sourceText(input, message) {
+    if (typeof input === 'string') return input;
+    if (ArrayBuffer.isView(input)) return Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString('utf8');
+    if (isArrayBuffer(input) || isSharedArrayBuffer(input)) return Buffer.from(input).toString('utf8');
+    const bytes = input !== null && typeof input === 'object' ? blobBytes(input) : undefined;
+    if (bytes) return Buffer.from(bytes).toString('utf8');
+    if (input === undefined || input === null) {
+      const error = new TypeError(message);
+      error.code = 'ERR_INVALID_ARG_TYPE';
+      throw error;
+    }
+    return String(input);
+  }
   bunApi.JSON5 = {
     parse(input) {
-      const text = typeof input === 'string' ? input : Buffer.from(input).toString('utf8');
-      // Strip single-line and multi-line comments outside strings, quote unquoted keys, strip trailing commas
-      let out = '';
-      let i = 0;
-      const len = text.length;
-      while (i < len) {
-        const ch = text[i];
-        if (ch === '"' || ch === "'") {
-          const quote = ch;
-          out += '"';
-          i++;
-          while (i < len && text[i] !== quote) {
-            if (text[i] === '\\' && i + 1 < len) {
-              const nxt = text[i + 1];
-              if (nxt === '\n') { i += 2; continue; }
-              if (nxt === '\r' && text[i + 2] === '\n') { i += 3; continue; }
-              if (nxt === "'") { out += "'"; i += 2; continue; }
-              out += text[i] + nxt;
-              i += 2;
-            } else if (text[i] === '"' && quote === "'") {
-              out += '\\"';
-              i++;
-            } else {
-              out += text[i++];
-            }
-          }
-          out += '"';
-          i++;
-        } else if (ch === '/' && text[i + 1] === '/') {
-          while (i < len && text[i] !== '\n') i++;
-        } else if (ch === '/' && text[i + 1] === '*') {
-          i += 2;
-          while (i + 1 < len && !(text[i] === '*' && text[i + 1] === '/')) i++;
-          i += 2;
-        } else {
-          out += text[i++];
-        }
-      }
-      // Quote bare identifier keys and strip trailing commas
-      out = out.replace(/([{,]\s*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*:)/g, '$1"$2"$3');
-      out = out.replace(/,\s*([}\]])/g, '$1');
-      return JSON.parse(out);
+      if (input === undefined || input === null) throw new TypeError('Expected a string to parse');
+      return dataFormats.parseJSON5(sourceText(input));
     },
+    stringify(value, replacer, space) { return dataFormats.stringifyJSON5(value, replacer, space); },
   };
-
-  // Bun.TOML (practical TOML parser: tables, nested tables, arrays, strings, numbers, bools, inline tables)
+  bunApi.JSONC = {
+    parse(input) { return dataFormats.parseJSONC(sourceText(input, 'input must be a string')); },
+  };
   bunApi.TOML = {
-    parse(input) {
-      const text = typeof input === 'string' ? input : Buffer.from(input).toString('utf8');
-      const root = {};
-      let target = root;
-      function parseVal(raw) {
-        const s = raw.trim();
-        if (s === 'true') return true;
-        if (s === 'false') return false;
-        if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-          return s.startsWith('"') ? JSON.parse(s) : s.slice(1, -1);
-        }
-        if (s.startsWith('[') && s.endsWith(']')) {
-          const inner = s.slice(1, -1).trim();
-          if (!inner) return [];
-          const items = [];
-          let cur = '', depth = 0, inQ = null;
-          for (let i = 0; i < inner.length; i++) {
-            const c = inner[i];
-            if (inQ) {
-              cur += c;
-              if (c === '\\' && inQ === '"') { cur += inner[++i] || ''; }
-              else if (c === inQ) inQ = null;
-            } else if (c === '"' || c === "'") { inQ = c; cur += c; }
-            else if (c === '[' || c === '{') { depth++; cur += c; }
-            else if (c === ']' || c === '}') { depth--; cur += c; }
-            else if (c === ',' && depth === 0) { if (cur.trim()) items.push(parseVal(cur)); cur = ''; }
-            else cur += c;
-          }
-          if (cur.trim()) items.push(parseVal(cur));
-          return items;
-        }
-        if (s.startsWith('{') && s.endsWith('}')) {
-          const obj = {};
-          const inner = s.slice(1, -1).trim();
-          if (!inner) return obj;
-          for (const part of inner.split(',')) {
-            const eq = part.indexOf('=');
-            if (eq !== -1) obj[part.slice(0, eq).trim().replace(/^["']|["']$/g, '')] = parseVal(part.slice(eq + 1));
-          }
-          return obj;
-        }
-        const cleaned = s.replace(/_/g, '');
-        if (/^[+-]?\d+$/.test(cleaned)) return Number(cleaned);
-        if (/^[+-]?\d+\.\d+(?:[eE][+-]?\d+)?$/.test(cleaned)) return Number(cleaned);
-        return s;
-      }
-      for (const rawLine of text.split(/\r?\n/)) {
-        let line = '';
-        let inQ = null;
-        for (let i = 0; i < rawLine.length; i++) {
-          const c = rawLine[i];
-          if (inQ) {
-            line += c;
-            if (c === '\\' && inQ === '"') line += rawLine[++i] || '';
-            else if (c === inQ) inQ = null;
-          } else if (c === '"' || c === "'") { inQ = c; line += c; }
-          else if (c === '#') break;
-          else line += c;
-        }
-        line = line.trim();
-        if (!line) continue;
-        if (line.startsWith('[[') && line.endsWith(']]')) {
-          const path = line.slice(2, -2).trim().split('.').map(p => p.trim().replace(/^["']|["']$/g, ''));
-          let cur = root;
-          for (let i = 0; i < path.length - 1; i++) {
-            if (!cur[path[i]]) cur[path[i]] = {};
-            cur = cur[path[i]];
-          }
-          const last = path[path.length - 1];
-          if (!Array.isArray(cur[last])) cur[last] = [];
-          const entry = {};
-          cur[last].push(entry);
-          target = entry;
-          continue;
-        }
-        if (line.startsWith('[') && line.endsWith(']')) {
-          const path = line.slice(1, -1).trim().split('.').map(p => p.trim().replace(/^["']|["']$/g, ''));
-          let cur = root;
-          for (const seg of path) {
-            if (!cur[seg]) cur[seg] = {};
-            cur = cur[seg];
-          }
-          target = cur;
-          continue;
-        }
-        const eq = line.indexOf('=');
-        if (eq !== -1) {
-          const key = line.slice(0, eq).trim().replace(/^["']|["']$/g, '');
-          target[key] = parseVal(line.slice(eq + 1));
-        }
-      }
-      return root;
-    },
+    parse(input) { return dataFormats.parseTOML(sourceText(input, 'input must be a string, ArrayBuffer, ArrayBufferView or Blob')); },
+    stringify(value, replacer, space) { return dataFormats.stringifyTOML(value, replacer, space); },
   };
 
   // Bun.spawnSync backed by native child_process.spawnSync
@@ -531,7 +310,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     let total = 0;
     const views = [];
     for (const c of chunks) {
-      const v = c instanceof ArrayBuffer ? new Uint8Array(c) : new Uint8Array(c.buffer, c.byteOffset, c.byteLength);
+      const v = isArrayBuffer(c) ? new Uint8Array(c) : new Uint8Array(c.buffer, c.byteOffset, c.byteLength);
       views.push(v);
       total += v.byteLength;
     }
@@ -779,7 +558,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         this._chunks.push(new Uint8Array(b));
         return b.byteLength;
       }
-      if (chunk instanceof ArrayBuffer) {
+      if (isArrayBuffer(chunk)) {
         this._chunks.push(new Uint8Array(chunk.slice(0)));
         return chunk.byteLength;
       }
@@ -1600,8 +1379,8 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
       if (typeof input === 'string') {
         return rewriteHtmlString(input, elemHandlers, docHandlers);
       }
-      if (input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
-        const bytes = input instanceof ArrayBuffer ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      if (isArrayBuffer(input) || ArrayBuffer.isView(input)) {
+        const bytes = isArrayBuffer(input) ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
         const rewritten = rewriteHtmlString(Buffer.from(bytes).toString('utf8'), elemHandlers, docHandlers);
         return Buffer.from(rewritten, 'utf8');
       }
@@ -2195,6 +1974,9 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     async stat() {
       return this._client.stat(this.name, this._opts);
     }
+    async size() {
+      return this._client.size(this.name, this._opts);
+    }
     async delete() {
       return this._client.delete(this.name, this._opts);
     }
@@ -2270,13 +2052,36 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
     }
     file(key, opts) { return new S3File(this, key, opts); }
     async write(key, data, opts = {}) {
-      const bodyBuf = typeof data === 'string' ? Buffer.from(data, 'utf8') : (Buffer.isBuffer(data) ? data : Buffer.from(data));
+      let bodyBuf;
+      let inferredType = null;
+      if (typeof data === 'string') {
+        bodyBuf = Buffer.from(data, 'utf8');
+      } else if (Buffer.isBuffer(data)) {
+        bodyBuf = data;
+      } else if (data && typeof data === 'object' && typeof data.bytes === 'function') {
+        if (typeof data.type === 'string' && data.type.length > 0) inferredType = data.type;
+        const raw = await data.bytes();
+        bodyBuf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+      } else if (data && typeof data === 'object' && typeof data.arrayBuffer === 'function') {
+        if (typeof data.type === 'string' && data.type.length > 0) inferredType = data.type;
+        bodyBuf = Buffer.from(await data.arrayBuffer());
+      } else if (ArrayBuffer.isView(data)) {
+        bodyBuf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+      } else if (isArrayBuffer(data)) {
+        bodyBuf = Buffer.from(data);
+      } else {
+        bodyBuf = Buffer.from(data);
+      }
       const headers = {};
-      if (opts.type) headers['content-type'] = opts.type;
+      if (opts.type || inferredType) headers['content-type'] = opts.type || inferredType;
       if (opts.acl) headers['x-amz-acl'] = opts.acl;
       const resp = await this._request('PUT', key, { body: bodyBuf, headers, opts });
       if (!resp.ok) throw new S3Error(`S3 PUT ${key} failed with status ${resp.status}`, 'ERR_S3_REQUEST_FAILED', key, resp.status);
       return bodyBuf.byteLength;
+    }
+    async size(key, opts = {}) {
+      const info = await this.stat(key, opts);
+      return info.size;
     }
     async exists(key, opts = {}) {
       const resp = await this._request('HEAD', key, { opts });
@@ -2518,7 +2323,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
         this._width = width; this._height = height; this._rgba = rgba; this._format = 'raw';
         this._source = null;
       } else {
-        const bytes = input instanceof ArrayBuffer ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        const bytes = isArrayBuffer(input) ? new Uint8Array(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
         const info = inspectImageBuffer(bytes);
         this._width = info.width;
         this._height = info.height;
@@ -2593,7 +2398,7 @@ globalThis.__home_tool_bun_extras_factory = function(deps) {
   if (typeof nativePasswordHash === 'function' && typeof nativePasswordVerify === 'function') {
     function encodePwBytes(input) {
       if (typeof input === 'string') return new Uint8Array(Buffer.from(input, 'utf8'));
-      if (input instanceof ArrayBuffer) return new Uint8Array(input);
+      if (isArrayBuffer(input)) return new Uint8Array(input);
       if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       throw new TypeError('Password must be a string or BufferSource');
     }

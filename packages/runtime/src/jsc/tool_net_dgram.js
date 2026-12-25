@@ -9,6 +9,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   delete globalThis.__home_tool_sockets;
   globalThis.__home_tool_ipc_sockets = native;
 
+  const { isArrayBuffer } = builtins['util/types'];
   const { EventEmitter } = builtins.events;
   const { Duplex } = builtins.stream;
   const Buffer = globalThis.Buffer;
@@ -61,7 +62,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     if (Buffer.isBuffer(chunk)) return chunk;
     if (chunk instanceof Uint8Array) return chunk;
     if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+    if (isArrayBuffer(chunk)) return new Uint8Array(chunk);
     if (typeof chunk === 'string') return Buffer.from(chunk, encoding || 'utf8');
     throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "chunk" argument must be of type string or an instance of Buffer or Uint8Array.', TypeError);
   }
@@ -76,6 +77,11 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   let pollFds = new Int32Array(pollCap);
   let pollWantOut = new Uint8Array(pollCap);
   let pollRevents = new Uint8Array(pollCap);
+  // What the host polls between ticks. Apart from the arrays above, which every
+  // pump fills in: comparing with those never noticed that a socket had
+  // finished connecting, and the host woke for its writability without end.
+  let hostFds = new Int32Array(pollCap);
+  let hostWants = new Uint8Array(pollCap);
   let lastSyncedCount = -1;
   let hostFdsDirty = true;
 
@@ -85,15 +91,26 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       pollFds = new Int32Array(pollCap);
       pollWantOut = new Uint8Array(pollCap);
       pollRevents = new Uint8Array(pollCap);
+      hostFds = new Int32Array(pollCap);
+      hostWants = new Uint8Array(pollCap);
+      hostFdsDirty = true;
     }
   }
 
-  function syncHostFds(force) {
+  // What to wake for: 0 to read, 1 to read and write, 2 to write, 3 nothing.
+  // A socket at EOF, or paused with data waiting, is readable until that
+  // changes, so it does not ask to read.
+  function interestOf(entry) {
+    const writes = entry.wantOut();
+    if (entry.atEnd) return writes ? 2 : 3;
+    return writes ? 1 : 0;
+  }
+
+  function syncHostFds() {
     if (typeof native.syncHostPoll !== 'function') return;
     const n = registry.size;
-    if (!force && !hostFdsDirty && n === lastSyncedCount) return;
     if (n === 0) {
-      if (lastSyncedCount !== 0) native.syncHostPoll(pollFds, pollWantOut, 0);
+      if (lastSyncedCount !== 0) native.syncHostPoll(hostFds, hostWants, 0);
       lastSyncedCount = 0;
       hostFdsDirty = false;
       return;
@@ -102,17 +119,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     let idx = 0;
     let changed = hostFdsDirty || n !== lastSyncedCount;
     for (const entry of registry.values()) {
-      const fd = entry.fd;
-      const wo = entry.wantOut() ? 1 : 0;
-      if (pollFds[idx] !== fd || pollWantOut[idx] !== wo) changed = true;
-      pollFds[idx] = fd;
-      pollWantOut[idx] = wo;
+      const want = interestOf(entry);
+      if (hostFds[idx] !== entry.fd || hostWants[idx] !== want) {
+        changed = true;
+        hostFds[idx] = entry.fd;
+        hostWants[idx] = want;
+      }
       idx++;
     }
-    if (changed) {
-      native.syncHostPoll(pollFds, pollWantOut, n);
-      lastSyncedCount = n;
-    }
+    if (changed) native.syncHostPoll(hostFds, hostWants, n);
+    lastSyncedCount = n;
     hostFdsDirty = false;
   }
 
@@ -122,7 +138,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         clearInterval(pollTimer);
         pollTimer = null;
       }
-      syncHostFds(false);
+      syncHostFds();
       return;
     }
     if (registry.size === 0) {
@@ -164,7 +180,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   function scheduleBurst() {
     if (globalThis.__home_tool_net_host_integrated) {
       hostFdsDirty = true;
-      syncHostFds(false);
+      syncHostFds();
       return;
     }
     if (burstScheduled || registry.size === 0) return;
@@ -194,7 +210,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       for (const entry of registry.values()) {
         pollEntries[idx] = entry;
         pollFds[idx] = entry.fd;
-        pollWantOut[idx] = entry.wantOut() ? 1 : 0;
+        pollWantOut[idx] = interestOf(entry);
         idx++;
       }
       const revents = native.poll(pollFds, pollWantOut, 0, pollRevents, n);
@@ -222,7 +238,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       if (entry.refd) { anyRefd = true; break; }
     }
     if (globalThis.__home_tool_net_host_integrated) {
-      if (anyWork || hostFdsDirty || registry.size !== lastSyncedCount) syncHostFds(false);
+      syncHostFds();
     } else if (anyWork && registry.size > 0) {
       scheduleBurst();
     }
@@ -290,6 +306,16 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         else opts.signal.addEventListener('abort', onAbort, { once: true });
       }
     }
+
+    // Whether writes have to wait.
+    get _held() { return this.connecting; }
+    // The connection is there. A TLSSocket goes on from here.
+    _onConnected() {
+      this.emit('connect');
+      this.emit('ready');
+    }
+    // Why the other side stopped sending, if not because it was done.
+    _endError() { return null; }
 
     get destroyed() { return this._destroyed; }
     set destroyed(v) { this._destroyed = Boolean(v); }
@@ -361,7 +387,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         fd,
         kind: 'tcp',
         get refd() { return self._refd; },
-        wantOut: () => self.connecting || self._writeQueue.length > 0 || (self._wantEnd && !self._shutdownSent),
+        get atEnd() { return self._readableEnded || self._paused; },
+        wantOut: () => self.connecting || (!self._held && (self._writeQueue.length > 0 || (self._wantEnd && !self._shutdownSent))),
         onPoll: (mask) => self._handlePoll(mask),
       });
       this._resetTimeout();
@@ -391,8 +418,8 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (addrInfo.remoteFamily) this.remoteFamily = addrInfo.remoteFamily;
         }
         this._resetTimeout();
-        this.emit('connect');
-        this.emit('ready');
+        this._onConnected();
+        if (this._destroyed || this._held) return;
       }
 
       // 2. Flush pending writes
@@ -409,13 +436,18 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
           if (res === null) break; // EAGAIN
           if (typeof res === 'number') {
             if (res === 0) {
-              this._readableEnded = true;
-              this.emit('end');
-              if (!this.allowHalfOpen && !this._writableEnded) {
-                this.end();
-              } else if (this._writableFinished || !this.allowHalfOpen) {
-                this._closeNative(false);
+              const cut = this._endError();
+              if (cut !== null) {
+                this.destroy(cut);
+                break;
               }
+              this._readableEnded = true;
+              hostFdsDirty = true;
+              this.emit('end');
+              // Close once both directions are done; what is still queued to be
+              // written goes out first, and _flushWrites closes after it.
+              if (!this.allowHalfOpen && !this._writableEnded) this.end();
+              if (this._writableFinished) this._closeNative(false);
               break;
             } else {
               // Negative errno
@@ -456,7 +488,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     _flushWrites() {
-      if (this.destroyed || this._fd < 0 || this.connecting) return;
+      if (this.destroyed || this._fd < 0 || this._held) return;
       let flushedAny = false;
       while (this._writeQueue.length > 0) {
         const head = this._writeQueue[0];
@@ -563,8 +595,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         if (!this.connecting) {
           queueMicrotask(() => {
             if (!this.destroyed) {
-              this.emit('connect');
-              this.emit('ready');
+              this._onConnected();
               this._flushWrites();
             }
           });
@@ -578,33 +609,27 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const localAddr = opts.localAddress || '';
       const localPort = opts.localPort ? validatePort(opts.localPort, 'localPort', true) : 0;
 
-      const res = parseJson(native.tcpConnect(String(host), port, family, String(localAddr), localPort));
-      if (!res || res.errno !== undefined) {
-        const err = makeSysError(res ? res.code : 'ECONNREFUSED', 'connect', { address: String(host), port });
-        queueMicrotask(() => this.destroy(err));
-        return this;
-      }
-
-      if (opts.noDelay) native.setOpt(res.fd, 'noDelay', 1);
-      if (opts.keepAlive) native.setOpt(res.fd, 'keepAlive', 1);
-
-      // Keep connecting=true until the async connect microtask fires so
-      // synchronous writes right after net.connect() queue cleanly (Node semantics).
-      const alreadyConnected = !res.connecting;
+      // Node connects at the end of the turn: a socket destroyed before then
+      // never reaches the server, and options set until then still apply.
       this.connecting = true;
-      this._attachFd(res.fd, res);
-      if (alreadyConnected) {
-        queueMicrotask(() => {
-          if (!this._destroyed && this.connecting) {
-            this.connecting = false;
-            this.pending = false;
-            this.emit('connect');
-            this.emit('ready');
-            this._flushWrites();
-            scheduleBurst();
-          }
-        });
-      }
+      if (opts.noDelay) this._noDelay = true;
+      if (opts.keepAlive) this._keepAlive = true;
+      globalThis.process.nextTick(() => {
+        if (this._destroyed || !this.connecting) return;
+        const res = parseJson(native.tcpConnect(String(host), port, family, String(localAddr), localPort));
+        if (!res || res.errno !== undefined) {
+          this.destroy(makeSysError(res ? res.code : 'ECONNREFUSED', 'connect', { address: String(host), port }));
+          return;
+        }
+        if (this._noDelay !== undefined) native.setOpt(res.fd, 'noDelay', this._noDelay ? 1 : 0);
+        if (this._keepAlive !== undefined) native.setOpt(res.fd, 'keepAlive', this._keepAlive ? 1 : 0);
+        this._attachFd(res.fd, res);
+        if (res.connecting) return;
+        this.connecting = false;
+        this._onConnected();
+        this._flushWrites();
+        scheduleBurst();
+      });
       return this;
     }
 
@@ -663,7 +688,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       // Ultra-fast path for UTF-8 strings: encode into native thread-local scratch
       // and send() in one C-API call with zero JS Buffer allocation!
       if (typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8') &&
-          this._writeQueue.length === 0 && !this.connecting && this._fd >= 0 &&
+          this._writeQueue.length === 0 && !this._held && this._fd >= 0 &&
           typeof native.writeString === 'function') {
         if (chunk.length === 0) {
           if (typeof cb === 'function') cb(null);
@@ -695,7 +720,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       const buf = toBytes(chunk, encoding);
       // Fast path: write directly when socket is connected and queue is empty
       // (avoids queue allocation, array shift, and redundant host poll sync).
-      if (this._writeQueue.length === 0 && !this.connecting && this._fd >= 0) {
+      if (this._writeQueue.length === 0 && !this._held && this._fd >= 0) {
         const len = buf.byteLength;
         if (len === 0) {
           if (typeof cb === 'function') cb(null);
@@ -728,7 +753,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
         return false;
       }
       this._writeQueue.push({ buf, cb });
-      if (!this.connecting && this._fd >= 0) {
+      if (!this._held && this._fd >= 0) {
         this._flushWrites();
         if (this._writeQueue.length > 0) scheduleBurst();
       }
@@ -744,7 +769,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       }
       this._writableEnded = true;
       this._wantEnd = true;
-      if (!this.connecting && this._fd >= 0) {
+      if (!this._held && this._fd >= 0) {
         this._flushWrites();
         scheduleBurst();
       }
@@ -768,6 +793,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
 
     pause() {
       this._paused = true;
+      hostFdsDirty = true;
       return this;
     }
 
@@ -794,11 +820,13 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     }
 
     setNoDelay(noDelay = true) {
+      this._noDelay = Boolean(noDelay);
       if (this._fd >= 0) native.setOpt(this._fd, 'noDelay', noDelay ? 1 : 0);
       return this;
     }
 
     setKeepAlive(enable = false, _initialDelay = 0) {
+      this._keepAlive = Boolean(enable);
       if (this._fd >= 0) native.setOpt(this._fd, 'keepAlive', enable ? 1 : 0);
       return this;
     }
@@ -1056,10 +1084,20 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
   }
 
   function connect(...args) {
-    const sock = new NetSocket();
+    const sock = new NetSocket(args[0]);
     return sock.connect(...args);
   }
 
+  globalThis.__home_tool_net_internals = {
+    native,
+    // Hands over the descriptor, which the socket no longer polls or closes.
+    detach(socket) {
+      const fd = socket._fd;
+      unregisterFd(fd);
+      socket._fd = -1;
+      return fd;
+    },
+  };
   const netApi = builtins.net || {};
   netApi.Server = CallableNetServer;
   netApi.Socket = CallableNetSocket;
@@ -1462,6 +1500,7 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     globalThis.Bun.listen = function bunListen(opts) {
       if (!opts || typeof opts !== 'object') throw new TypeError('Bun.listen requires an options object');
       let handlers = opts.socket || {};
+      if (opts.tls) throw makeNodeError('ERR_METHOD_NOT_IMPLEMENTED', 'Bun.listen({ tls }) is not implemented in Home yet');
       const srv = new NetServer();
       const listenOpts = opts.unix ? { path: opts.unix } : { host: opts.hostname || '0.0.0.0', port: opts.port ?? 0 };
       srv.listen(listenOpts);
@@ -1487,12 +1526,23 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
       };
     };
 
+    // `tls` is true or options, where `serverName` may stand for `servername`.
+    function tlsOptions(opts) {
+      const given = typeof opts.tls === 'object' ? opts.tls : {};
+      return { host: opts.hostname, ...given, servername: given.servername ?? given.serverName, ALPNProtocols: given.ALPNProtocols ?? given.alpnProtocols };
+    }
+
     globalThis.Bun.connect = function bunConnect(opts) {
       return new Promise((resolve, reject) => {
         if (!opts || typeof opts !== 'object') { reject(new TypeError('Bun.connect requires an options object')); return; }
         const handlers = opts.socket || {};
-        const sock = new NetSocket();
+        const sock = opts.tls ? new builtins.tls.TLSSocket(null, tlsOptions(opts)) : new NetSocket();
         const w = wrapBunTcpSocket(sock, handlers, opts.data);
+        if (opts.tls) {
+          sock.once('secureConnect', () => {
+            if (typeof handlers.handshake === 'function') handlers.handshake(w, sock.authorized, sock.authorized ? null : new Error(sock.authorizationError));
+          });
+        }
         let settled = false;
         sock.once('connect', () => {
           settled = true;

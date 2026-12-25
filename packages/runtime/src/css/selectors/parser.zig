@@ -1055,6 +1055,8 @@ pub const SelectorParser = struct {
             @"view-transition-image-pair",
             @"view-transition-old",
             @"view-transition-new",
+            @"view-transition-group-children",
+            picker,
         };
 
         const Map = bun.ComptimeEnumMap(Enum);
@@ -1068,19 +1070,27 @@ pub const SelectorParser = struct {
                     .result => |a| bun.create(input.allocator(), Selector, a),
                     .err => |e| return .{ .err = e },
                 } } } },
-                .@"view-transition-group" => .{ .result = .{ .view_transition_group = .{ .part_name = switch (ViewTransitionPartName.parse(input)) {
+                .@"view-transition-group" => .{ .result = .{ .view_transition_group = .{ .part = switch (ViewTransitionPartSelector.parse(this, input)) {
                     .result => |a| a,
                     .err => |e| return .{ .err = e },
                 } } } },
-                .@"view-transition-image-pair" => .{ .result = .{ .view_transition_image_pair = .{ .part_name = switch (ViewTransitionPartName.parse(input)) {
+                .@"view-transition-image-pair" => .{ .result = .{ .view_transition_image_pair = .{ .part = switch (ViewTransitionPartSelector.parse(this, input)) {
                     .result => |a| a,
                     .err => |e| return .{ .err = e },
                 } } } },
-                .@"view-transition-old" => .{ .result = .{ .view_transition_old = .{ .part_name = switch (ViewTransitionPartName.parse(input)) {
+                .@"view-transition-old" => .{ .result = .{ .view_transition_old = .{ .part = switch (ViewTransitionPartSelector.parse(this, input)) {
                     .result => |a| a,
                     .err => |e| return .{ .err = e },
                 } } } },
-                .@"view-transition-new" => .{ .result = .{ .view_transition_new = .{ .part_name = switch (ViewTransitionPartName.parse(input)) {
+                .@"view-transition-new" => .{ .result = .{ .view_transition_new = .{ .part = switch (ViewTransitionPartSelector.parse(this, input)) {
+                    .result => |a| a,
+                    .err => |e| return .{ .err = e },
+                } } } },
+                .@"view-transition-group-children" => .{ .result = .{ .view_transition_group_children = .{ .part = switch (ViewTransitionPartSelector.parse(this, input)) {
+                    .result => |a| a,
+                    .err => |e| return .{ .err = e },
+                } } } },
+                .picker => .{ .result = .{ .picker_function = .{ .identifier = switch (css.css_values.ident.Ident.parse(input)) {
                     .result => |a| a,
                     .err => |e| return .{ .err = e },
                 } } } },
@@ -1364,6 +1374,9 @@ pub const SelectorParser = struct {
             .{ "-webkit-scrollbar-corner", PseudoElement{ .webkit_scrollbar = .corner } },
             .{ "-webkit-resizer", PseudoElement{ .webkit_scrollbar = .resizer } },
             .{ "view-transition", PseudoElement.view_transition },
+            .{ "details-content", PseudoElement.details_content },
+            .{ "picker-icon", PseudoElement.picker_icon },
+            .{ "checkmark", PseudoElement.checkmark },
         });
 
         const pseudo_element = Map.getCaseInsensitiveWithEql(name, bun.strings.eqlComptimeIgnoreLen) orelse brk: {
@@ -2298,13 +2311,13 @@ pub const SelectorParseErrorKind = union(enum) {
     pub fn intoSelectorError(this: SelectorParseErrorKind) css.SelectorError {
         return switch (this) {
             .invalid_state => .invalid_state,
-            .class_needs_ident => |token| .{ .class_needs_ident = toErrorToken(token) },
-            .pseudo_element_expected_ident => |token| .{ .pseudo_element_expected_ident = toErrorToken(token) },
+            .class_needs_ident => |token| .{ .class_needs_ident = token },
+            .pseudo_element_expected_ident => |token| .{ .pseudo_element_expected_ident = token },
             .unsupported_pseudo_class_or_element => |name| .{ .unsupported_pseudo_class_or_element = name },
-            .no_qualified_name_in_attribute_selector => |token| .{ .no_qualified_name_in_attribute_selector = toErrorToken(token) },
-            .unexpected_token_in_attribute_selector => |token| .{ .unexpected_token_in_attribute_selector = toErrorToken(token) },
-            .invalid_qual_name_in_attr => |token| .{ .invalid_qual_name_in_attr = toErrorToken(token) },
-            .expected_bar_in_attr => |token| .{ .expected_bar_in_attr = toErrorToken(token) },
+            .no_qualified_name_in_attribute_selector => |token| .{ .no_qualified_name_in_attribute_selector = token },
+            .unexpected_token_in_attribute_selector => |token| .{ .unexpected_token_in_attribute_selector = token },
+            .invalid_qual_name_in_attr => |token| .{ .invalid_qual_name_in_attr = token },
+            .expected_bar_in_attr => |token| .{ .expected_bar_in_attr = token },
             .empty_selector => .empty_selector,
             .dangling_combinator => .dangling_combinator,
             .invalid_pseudo_class_before_webkit_scrollbar => .invalid_pseudo_class_before_webkit_scrollbar,
@@ -2313,16 +2326,12 @@ pub const SelectorParseErrorKind = union(enum) {
             .missing_nesting_selector => .missing_nesting_selector,
             .missing_nesting_prefix => .missing_nesting_prefix,
             .expected_namespace => |name| .{ .expected_namespace = name },
-            .bad_value_in_attr => |token| .{ .bad_value_in_attr = toErrorToken(token) },
-            .explicit_namespace_unexpected_token => |token| .{ .explicit_namespace_unexpected_token = toErrorToken(token) },
+            .bad_value_in_attr => |token| .{ .bad_value_in_attr = token },
+            .explicit_namespace_unexpected_token => |token| .{ .explicit_namespace_unexpected_token = token },
             .unexpected_ident => |ident| .{ .unexpected_ident = ident },
-            .unexpected_selector_after_pseudo_element => |tok| .{ .unexpected_selector_after_pseudo_element = toErrorToken(tok) },
+            .unexpected_selector_after_pseudo_element => |tok| .{ .unexpected_selector_after_pseudo_element = tok },
             .ambiguous_css_module_class => |name| .{ .ambiguous_css_module_class = name },
         };
-    }
-
-    fn toErrorToken(token: css.Token) @import("../error.zig").css.Token {
-        return (css.SourceLocation{ .line = 0, .column = 0 }).toErrorToken(token);
     }
 };
 
@@ -2386,8 +2395,8 @@ pub const PseudoElement = union(enum) {
     view_transition,
     /// The [::view-transition-group()](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition-group-pt-name-selector) functional pseudo element.
     view_transition_group: struct {
-        /// A part name selector.
-        part_name: ViewTransitionPartName,
+        /// A part selector.
+        part: ViewTransitionPartSelector,
 
         pub fn __generateEql() void {}
         pub fn __generateDeepClone() void {}
@@ -2395,8 +2404,8 @@ pub const PseudoElement = union(enum) {
     },
     /// The [::view-transition-image-pair()](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition-image-pair-pt-name-selector) functional pseudo element.
     view_transition_image_pair: struct {
-        /// A part name selector.
-        part_name: ViewTransitionPartName,
+        /// A part selector.
+        part: ViewTransitionPartSelector,
 
         pub fn __generateEql() void {}
         pub fn __generateDeepClone() void {}
@@ -2404,8 +2413,8 @@ pub const PseudoElement = union(enum) {
     },
     /// The [::view-transition-old()](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition-old-pt-name-selector) functional pseudo element.
     view_transition_old: struct {
-        /// A part name selector.
-        part_name: ViewTransitionPartName,
+        /// A part selector.
+        part: ViewTransitionPartSelector,
 
         pub fn __generateEql() void {}
         pub fn __generateDeepClone() void {}
@@ -2413,8 +2422,32 @@ pub const PseudoElement = union(enum) {
     },
     /// The [::view-transition-new()](https://w3c.github.io/csswg-drafts/css-view-transitions-1/#view-transition-new-pt-name-selector) functional pseudo element.
     view_transition_new: struct {
-        /// A part name selector.
-        part_name: ViewTransitionPartName,
+        /// A part selector.
+        part: ViewTransitionPartSelector,
+
+        pub fn __generateEql() void {}
+        pub fn __generateDeepClone() void {}
+        pub fn __generateHash() void {}
+    },
+    /// The [::view-transition-group-children()](https://drafts.csswg.org/css-view-transitions-2/#::view-transition-group-children) functional pseudo element.
+    view_transition_group_children: struct {
+        /// A part selector.
+        part: ViewTransitionPartSelector,
+
+        pub fn __generateEql() void {}
+        pub fn __generateDeepClone() void {}
+        pub fn __generateHash() void {}
+    },
+    /// The [::details-content](https://drafts.csswg.org/css-pseudo-4/#details-content-pseudo) pseudo element.
+    details_content,
+    /// The [::picker-icon](https://drafts.csswg.org/css-forms-1/#picker-icon-pseudo) pseudo element.
+    picker_icon,
+    /// The [::checkmark](https://drafts.csswg.org/css-forms-1/#checkmark-pseudo) pseudo element.
+    checkmark,
+    /// The [::picker()](https://drafts.csswg.org/css-forms-1/#picker-pseudo) functional pseudo element.
+    picker_function: struct {
+        /// The identifier argument, e.g. `select` in `::picker(select)`.
+        identifier: css.css_values.ident.Ident,
 
         pub fn __generateEql() void {}
         pub fn __generateDeepClone() void {}
@@ -2513,7 +2546,7 @@ pub const PseudoElement = union(enum) {
 
     pub fn isViewTransition(this: *const PseudoElement) bool {
         return switch (this.*) {
-            .view_transition_group, .view_transition_image_pair, .view_transition_new, .view_transition_old => true,
+            .view_transition_group, .view_transition_image_pair, .view_transition_new, .view_transition_old, .view_transition_group_children => true,
             else => false,
         };
     }
@@ -2984,7 +3017,7 @@ pub fn parse_attribute_selector(comptime Impl: type, parser: *SelectorParser, in
         .result => |v| v,
         .err => |e| {
             if (e.kind == .basic and e.kind.basic == .unexpected_token) {
-                return .{ .err = e.location.newCustomError(.{ .selector_error = .{ .bad_value_in_attr = e.kind.basic.unexpected_token } }) };
+                return .{ .err = e.location.newCustomError(SelectorParseErrorKind.intoDefaultParserError(.{ .bad_value_in_attr = e.kind.basic.unexpected_token })) };
             }
             return .{
                 .err = .{
@@ -3603,17 +3636,11 @@ pub const ViewTransitionPartName = union(enum) {
     all,
     /// <custom-ident>
     name: css.css_values.ident.CustomIdent,
-    /// .<custom-ident>
-    class: css.css_values.ident.CustomIdent,
 
     pub fn toCss(this: *const @This(), dest: *css.Printer) css.PrintErr!void {
         return switch (this.*) {
             .all => try dest.writeStr("*"),
             .name => |name| try css.CustomIdentFns.toCss(&name, dest),
-            .class => |name| {
-                try dest.writeChar('.');
-                try css.CustomIdentFns.toCss(&name, dest);
-            },
         };
     }
 
@@ -3622,18 +3649,75 @@ pub const ViewTransitionPartName = union(enum) {
             return .{ .result = .all };
         }
 
-        // Try to parse a class selector (.<custom-ident>)
-        if (input.tryParse(css.Parser.expectDelim, .{'.'}).isOk()) {
-            return .{ .result = .{ .class = switch (css.css_values.ident.CustomIdent.parse(input)) {
-                .result => |v| v,
-                .err => |e| return .{ .err = e },
-            } } };
-        }
-
         return .{ .result = .{ .name = switch (css.css_values.ident.CustomIdent.parse(input)) {
             .result => |v| v,
             .err => |e| return .{ .err = e },
         } } };
+    }
+
+    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
+        return css.implementEql(@This(), lhs, rhs);
+    }
+
+    pub fn hash(this: *const @This(), hasher: *std.hash.Wyhash) void {
+        return css.implementHash(@This(), this, hasher);
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+};
+
+/// A [view transition part selector](https://w3c.github.io/csswg-drafts/css-view-transitions-2/#typedef-pt-name-and-class-selector).
+pub const ViewTransitionPartSelector = struct {
+    /// The view transition part name.
+    name: ?ViewTransitionPartName,
+    /// The view transition classes, each written as `.<custom-ident>`.
+    classes: css.SmallList(impl.Selectors.SelectorImpl.LocalIdentifier, 1),
+
+    pub fn toCss(this: *const @This(), dest: *css.Printer) css.PrintErr!void {
+        if (this.name) |*name| try name.toCss(dest);
+        for (this.classes.slice()) |class| {
+            try dest.writeChar('.');
+            try dest.writeIdentOrRef(class, dest.css_module != null);
+        }
+    }
+
+    pub fn parse(parser: *SelectorParser, input: *css.Parser) Result(@This()) {
+        input.skipWhitespace();
+        const name = input.tryParse(ViewTransitionPartName.parse, .{});
+
+        // White space is not allowed between the name and a class, or inside the classes.
+        var classes: css.SmallList(impl.Selectors.SelectorImpl.LocalIdentifier, 1) = .{};
+        while (true) {
+            const start = input.state();
+            const loc = input.position();
+            const is_dot = switch (input.nextIncludingWhitespace()) {
+                .result => |token| token.* == .delim and token.delim == '.',
+                .err => false,
+            };
+            if (!is_dot) {
+                input.reset(&start);
+                break;
+            }
+            const location = input.currentSourceLocation();
+            const token = switch (input.nextIncludingWhitespace()) {
+                .result => |token| token.*,
+                .err => |e| return .{ .err = e },
+            };
+            if (token != .ident) {
+                return .{ .err = location.newCustomError(SelectorParseErrorKind.intoDefaultParserError(.{ .class_needs_ident = token })) };
+            }
+            if (css.css_values.ident.isReservedCustomIdent(token.ident)) {
+                return .{ .err = location.newUnexpectedTokenError(token) };
+            }
+            classes.append(input.allocator(), parser.newLocalIdentifier(input, .CLASS, token.ident, loc));
+        }
+
+        return switch (name) {
+            .result => |value| .{ .result = .{ .name = value, .classes = classes } },
+            .err => |e| if (classes.len() == 0) .{ .err = e } else .{ .result = .{ .name = null, .classes = classes } },
+        };
     }
 
     pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {

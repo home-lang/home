@@ -1,9 +1,6 @@
-// Copied from bun/src/css/properties/box_shadow.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Minimal real parser/printer surface for the generated properties table.
-
 pub const css = @import("../css_parser.zig");
 
+const SmallList = css.SmallList;
 const Printer = css.Printer;
 const PrintErr = css.PrintErr;
 
@@ -11,10 +8,123 @@ const CssColor = css.css_values.color.CssColor;
 const Length = css.css_values.length.Length;
 
 const VendorPrefix = css.VendorPrefix;
-
-const Property = css.css_properties.Property;
-const SmallList = css.SmallList;
+const Property = css.Property;
 const Feature = css.prefixes.Feature;
+
+/// A value for the [box-shadow](https://drafts.csswg.org/css-backgrounds/#box-shadow) property.
+pub const BoxShadow = struct {
+    /// The color of the box shadow.
+    color: CssColor,
+    /// The x offset of the shadow.
+    x_offset: Length,
+    /// The y offset of the shadow.
+    y_offset: Length,
+    /// The blur radius of the shadow.
+    blur: Length,
+    /// The spread distance of the shadow.
+    spread: Length,
+    /// Whether the shadow is inset within the box.
+    inset: bool,
+
+    pub fn parse(input: *css.Parser) css.Result(@This()) {
+        var color: ?CssColor = null;
+        const Lengths = struct { x: Length, y: Length, blur: Length, spread: Length };
+        var lengths: ?Lengths = null;
+        var inset = false;
+
+        while (true) {
+            if (!inset) {
+                if (input.tryParse(css.Parser.expectIdentMatching, .{"inset"}).isOk()) {
+                    inset = true;
+                    continue;
+                }
+            }
+
+            if (lengths == null) {
+                const value = input.tryParse(struct {
+                    fn parse(p: *css.Parser) css.Result(Lengths) {
+                        const horizontal = switch (Length.parse(p)) {
+                            .result => |v| v,
+                            .err => |e| return .{ .err = e },
+                        };
+                        const vertical = switch (Length.parse(p)) {
+                            .result => |v| v,
+                            .err => |e| return .{ .err = e },
+                        };
+                        const blur = p.tryParse(Length.parse, .{}).asValue() orelse Length.zero();
+                        const spread = p.tryParse(Length.parse, .{}).asValue() orelse Length.zero();
+                        return .{ .result = .{ .x = horizontal, .y = vertical, .blur = blur, .spread = spread } };
+                    }
+                }.parse, .{});
+
+                if (value.isOk()) {
+                    lengths = value.result;
+                    continue;
+                }
+            }
+
+            if (color == null) {
+                if (input.tryParse(CssColor.parse, .{}).asValue()) |c| {
+                    color = c;
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        const final_lengths = lengths orelse return .{ .err = input.newError(.qualified_rule_invalid) };
+        return .{ .result = BoxShadow{
+            .color = color orelse CssColor{ .current_color = {} },
+            .x_offset = final_lengths.x,
+            .y_offset = final_lengths.y,
+            .blur = final_lengths.blur,
+            .spread = final_lengths.spread,
+            .inset = inset,
+        } };
+    }
+
+    pub fn toCss(this: *const @This(), dest: *css.Printer) css.PrintErr!void {
+        if (this.inset) {
+            try dest.writeStr("inset ");
+        }
+
+        try this.x_offset.toCss(dest);
+        try dest.writeChar(' ');
+        try this.y_offset.toCss(dest);
+
+        if (!this.blur.eql(&Length.zero()) or !this.spread.eql(&Length.zero())) {
+            try dest.writeChar(' ');
+            try this.blur.toCss(dest);
+
+            if (!this.spread.eql(&Length.zero())) {
+                try dest.writeChar(' ');
+                try this.spread.toCss(dest);
+            }
+        }
+
+        if (!this.color.eql(&CssColor{ .current_color = {} })) {
+            try dest.writeChar(' ');
+            try this.color.toCss(dest);
+        }
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+
+    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
+        return css.implementEql(@This(), lhs, rhs);
+    }
+
+    pub fn isCompatible(this: *const @This(), browsers: css.targets.Browsers) bool {
+        return this.color.isCompatible(browsers) and
+            this.x_offset.isCompatible(browsers) and
+            this.y_offset.isCompatible(browsers) and
+            this.blur.isCompatible(browsers) and
+            this.spread.isCompatible(browsers);
+    }
+};
 
 pub const BoxShadowHandler = struct {
     box_shadows: ?struct { SmallList(BoxShadow, 1), VendorPrefix } = null,
@@ -144,112 +254,9 @@ pub const BoxShadowHandler = struct {
     }
 };
 
-/// A value for the [box-shadow](https://drafts.csswg.org/css-backgrounds/#box-shadow) property.
-pub const BoxShadow = struct {
-    /// The color of the box shadow.
-    color: CssColor,
-    /// The x offset of the shadow.
-    x_offset: Length,
-    /// The y offset of the shadow.
-    y_offset: Length,
-    /// The blur radius of the shadow.
-    blur: Length,
-    /// The spread distance of the shadow.
-    spread: Length,
-    /// Whether the shadow is inset within the box.
-    inset: bool,
-
-    pub fn parse(input: *css.Parser) css.Result(BoxShadow) {
-        var color: ?CssColor = null;
-        var inset = false;
-
-        while (true) {
-            if (color == null) {
-                if (input.tryParse(CssColor.parse, .{}).asValue()) |value| {
-                    color = value;
-                    continue;
-                }
-            }
-            if (!inset and input.tryParse(css.Parser.expectIdentMatching, .{"inset"}).isOk()) {
-                inset = true;
-                continue;
-            }
-            break;
-        }
-
-        const x_offset = switch (Length.parse(input)) {
-            .result => |value| value,
-            .err => |e| return .{ .err = e },
-        };
-        const y_offset = switch (Length.parse(input)) {
-            .result => |value| value,
-            .err => |e| return .{ .err = e },
-        };
-        const blur = input.tryParse(Length.parse, .{}).unwrapOr(Length.zero());
-        const spread = input.tryParse(Length.parse, .{}).unwrapOr(Length.zero());
-
-        while (true) {
-            if (color == null) {
-                if (input.tryParse(CssColor.parse, .{}).asValue()) |value| {
-                    color = value;
-                    continue;
-                }
-            }
-            if (!inset and input.tryParse(css.Parser.expectIdentMatching, .{"inset"}).isOk()) {
-                inset = true;
-                continue;
-            }
-            break;
-        }
-
-        return .{ .result = .{
-            .color = color orelse CssColor.current_color,
-            .x_offset = x_offset,
-            .y_offset = y_offset,
-            .blur = blur,
-            .spread = spread,
-            .inset = inset,
-        } };
-    }
-
-    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
-        if (this.inset) {
-            try dest.writeStr("inset ");
-        }
-        try this.x_offset.toCss(dest);
-        try dest.writeChar(' ');
-        try this.y_offset.toCss(dest);
-        if (!this.blur.isZero() or !this.spread.isZero()) {
-            try dest.writeChar(' ');
-            try this.blur.toCss(dest);
-
-            if (!this.spread.isZero()) {
-                try dest.writeChar(' ');
-                try this.spread.toCss(dest);
-            }
-        }
-        if (this.color != .current_color) {
-            try dest.writeChar(' ');
-            try this.color.toCss(dest);
-        }
-    }
-
-    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
-        return css.implementDeepClone(@This(), this, allocator);
-    }
-
-    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
-        return css.implementEql(@This(), lhs, rhs);
-    }
-
-    pub fn isCompatible(this: *const @This(), browsers: css.targets.Browsers) bool {
-        return this.color.isCompatible(browsers) and
-            this.x_offset.isCompatible(browsers) and
-            this.y_offset.isCompatible(browsers) and
-            this.blur.isCompatible(browsers) and
-            this.spread.isCompatible(browsers);
-    }
-};
+const bun = @import("bun");
+const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 test "BoxShadow holds pure-data fields" {
     const s = BoxShadow{
@@ -289,6 +296,3 @@ test "BoxShadow.deepClone is a shallow copy" {
     try std.testing.expect(cloned.color == .current_color);
     try std.testing.expect(cloned.inset == s.inset);
 }
-
-const std = @import("std");
-const bun = @import("bun");

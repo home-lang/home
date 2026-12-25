@@ -82,6 +82,16 @@ pub fn CssRule(comptime Rule: type) type {
 
         const This = @This();
 
+        /// Whether a style rule around this one leaves it to its last vendor prefix pass. A rule
+        /// with prefixes of its own sets them itself, so it prints the same in every pass.
+        pub fn isDeferredToFinalPrefixPass(this: *const @This()) bool {
+            return switch (this.*) {
+                .style => |*rule| !rule.vendor_prefix.isEmpty(),
+                .nesting => |*rule| !rule.style.vendor_prefix.isEmpty(),
+                else => false,
+            };
+        }
+
         pub fn toCss(this: *const This, dest: *Printer) PrintErr!void {
             return switch (this.*) {
                 .media => |x| x.toCss(dest),
@@ -97,14 +107,14 @@ pub fn CssRule(comptime Rule: type) type {
                 .moz_document => |x| x.toCss(dest),
                 .nesting => |x| x.toCss(dest),
                 .viewport => |x| x.toCss(dest),
-                .custom_media => {},
+                .custom_media => |x| x.toCss(dest),
                 .layer_statement => |x| x.toCss(dest),
                 .layer_block => |x| x.toCss(dest),
                 .property => |x| x.toCss(dest),
                 .starting_style => |x| x.toCss(dest),
                 .container => |x| x.toCss(dest),
                 .scope => |x| x.toCss(dest),
-                .unknown => {},
+                .unknown => |x| x.toCss(dest),
                 .custom => |x| x.toCss(dest) catch return dest.addFmtError(),
                 .ignored => {},
             };
@@ -129,8 +139,8 @@ pub fn CssRuleList(comptime AtRule: type) type {
             // _ = layer_rules; // autofix
             // const property_rules: css.css_values.ident.DashedIdent.HashMap(usize) = .{};
             // _ = property_rules; // autofix
-            var style_rules = StyleRuleKey(AtRule).HashMap(usize){};
-            // _ = style_rules; // autofix
+            var style_rules: StyleRuleKeyMap(AtRule) = .{};
+            var merge: MergeState = .{};
             var rules = ArrayList(CssRule(AtRule)).empty;
 
             for (this.v.items) |*rule| {
@@ -208,7 +218,7 @@ pub fn CssRuleList(comptime AtRule: type) type {
                             }
                         }
 
-                        _ = try supp.minify(context, parent_is_unused);
+                        try supp.minify(context, parent_is_unused);
                         if (supp.rules.v.items.len == 0) continue;
                     },
                     .container => |*cont| try cont.rules.minify(context, parent_is_unused),
@@ -271,32 +281,40 @@ pub fn CssRuleList(comptime AtRule: type) type {
 
                         sty.updatePrefix(context);
 
+                        // The merge below moves the declarations out of `sty`, but the rules for the
+                        // incompatible selectors are built from them afterwards.
+                        const incompatible_decls: css.DeclarationBlock = if (incompatible.len() > 0)
+                            sty.declarations.deepClone(context.allocator)
+                        else
+                            .{};
+
                         // Attempt to merge the new rule with the last rule we added.
                         var merged = false;
-                        if (rules.items.len > 0 and rules.items[rules.items.len - 1] == .style) {
-                            const last_style_rule = &rules.items[rules.items.len - 1].style;
-                            if (mergeStyleRules(AtRule, sty, last_style_rule, context)) {
-                                // If that was successful, then the last rule has been updated to include the
-                                // selectors/declarations of the new rule. This might mean that we can merge it
-                                // with the previous rule, so continue trying while we have style rules available.
-                                while (rules.items.len >= 2) {
-                                    const len = rules.items.len;
-                                    var a, var b = bun.splitAtMut(CssRule(AtRule), rules.items, len - 1);
-                                    if (b[0] == .style and a[len - 2] == .style) {
-                                        if (mergeStyleRules(AtRule, &b[0].style, &a[len - 2].style, context)) {
-                                            // If we were able to merge the last rule into the previous one, remove the last.
-                                            const popped = rules.pop();
-                                            _ = popped; // autofix
-                                            // TODO: deinit?
-                                            // popped.deinit(contet.allocator);
-                                            continue;
-                                        }
-                                    }
-                                    // If we didn't see a style rule, or were unable to merge, stop.
-                                    break;
-                                }
-                                merged = true;
-                            }
+                        const had_pending = merge.pending_minify;
+                        if (rules.items.len > 0 and rules.items[rules.items.len - 1] == .style and
+                            mergeStyleRules(AtRule, sty, &rules.items[rules.items.len - 1].style, context, &merge.pending_minify))
+                        {
+                            // The last rule now has the selectors or declarations of the new one, so it may merge
+                            // with the rule before it. A declaration merge leaves that to the end of the run.
+                            if (!merge.pending_minify) cascadeMerge(AtRule, &rules, &style_rules, &merge, context);
+                            merged = true;
+                        }
+
+                        if (!merged and had_pending) {
+                            // The failed merge settled the declarations of the previous run. That can let its rule
+                            // merge with the one before, which in turn can start another declaration merge; settle
+                            // that as well before another rule goes on top.
+                            cascadeMerge(AtRule, &rules, &style_rules, &merge, context);
+                            flushPendingMerge(AtRule, &rules, &style_rules, &merge, context);
+                        }
+
+                        // Minifying the merged declarations again can stage more rules, which belong with this rule's.
+                        if (merge.pending_minify and (context.handler_context.supports.items.len > 0 or
+                            context.handler_context.ltr.items.len > 0 or
+                            context.handler_context.rtl.items.len > 0 or
+                            context.handler_context.dark.items.len > 0))
+                        {
+                            flushPendingMerge(AtRule, &rules, &style_rules, &merge, context);
                         }
 
                         // Create additional rules for logical properties, @supports overrides, and incompatible selectors.
@@ -318,7 +336,7 @@ pub fn CssRuleList(comptime AtRule: type) type {
                                 var clone: StyleRule = .{
                                     .selectors = list,
                                     .vendor_prefix = sty.vendor_prefix,
-                                    .declarations = sty.declarations.deepClone(context.allocator),
+                                    .declarations = incompatible_decls.deepClone(context.allocator),
                                     .rules = sty.rules.deepClone(context.allocator),
                                     .loc = sty.loc,
                                 };
@@ -373,23 +391,21 @@ pub fn CssRuleList(comptime AtRule: type) type {
                             // the same selectors and defines the same properties. If so, remove the
                             // earlier rule because this one completely overrides it.
                             if (has_no_rules) {
-                                const key = StyleRuleKey(AtRule).new(&rules, idx);
-                                if (idx > 0) {
-                                    if (style_rules.fetchSwapRemove(key)) |i_| {
-                                        const i = i_.value;
-                                        if (i < rules.items.len and rules.items[i] == .style) {
-                                            const other = &rules.items[i].style;
-                                            // Don't remove the rule if this is a CSS module and the other rule came from a different file.
-                                            if (!context.css_modules or source_index == other.loc.source_index) {
-                                                // Only mark the rule as ignored so we don't need to change all of the indices.
-                                                rules.items[i] = .ignored;
-                                            }
-                                        }
+                                const hash = rules.items[idx].style.hashKey();
+                                if (style_rules.removeDuplicate(rules.items, idx, hash)) |i| {
+                                    // Don't remove the rule if this is a CSS module and the other rule came from a different file.
+                                    if (!context.css_modules or source_index == rules.items[i].style.loc.source_index) {
+                                        // Only mark the rule as ignored so we don't need to change all of the indices.
+                                        rules.items[i] = .ignored;
                                     }
                                 }
-
-                                bun.handleOom(style_rules.put(context.allocator, key, idx));
+                                style_rules.insert(context.allocator, idx, hash);
                             }
+                        }
+
+                        // Appending anything below ends the current merge run.
+                        if (logical.items.len > 0 or supps.items.len > 0 or !incompatible_rules.isEmpty() or nested_rule != null) {
+                            flushPendingMerge(AtRule, &rules, &style_rules, &merge, context);
                         }
 
                         if (logical.items.len > 0) {
@@ -439,6 +455,8 @@ pub fn CssRuleList(comptime AtRule: type) type {
                     else => {},
                 }
 
+                // Appending another kind of rule ends the current merge run.
+                flushPendingMerge(AtRule, &rules, &style_rules, &merge, context);
                 bun.handleOom(rules.append(context.allocator, rule.*));
                 moved_rule = true;
 
@@ -447,10 +465,11 @@ pub fn CssRuleList(comptime AtRule: type) type {
                 // across such boundaries because the intervening at-rule may affect how
                 // the declarations are interpreted (e.g. @property defines a custom
                 // property that a :root rule above may set differently than one below).
-                style_rules.clearRetainingCapacity();
+                style_rules.clear();
             }
 
-            // MISSING SHIT HERE
+            // The last merge run may still have declarations to minify.
+            flushPendingMerge(AtRule, &rules, &style_rules, &merge, context);
 
             css.deepDeinit(CssRule(AtRule), context.allocator, &this.v);
             this.v = rules;
@@ -463,6 +482,9 @@ pub fn CssRuleList(comptime AtRule: type) type {
 
             for (this.v.items) |*rule| {
                 if (rule.* == .ignored) continue;
+
+                // The last prefix pass of the enclosing style rule prints these.
+                if (dest.skip_prefixed_nested_rules and rule.isDeferredToFinalPrefixPass()) continue;
 
                 // Skip @import rules if collecting dependencies.
                 if (rule.* == .import) {
@@ -528,59 +550,94 @@ pub const StyleContext = struct {
     parent: ?*const StyleContext,
 };
 
-/// A key to a StyleRule meant for use in a HashMap for quickly detecting duplicates.
-/// It stores a reference to a list and an index so it can access items without cloning
-/// even when the list is reallocated. A hash is also pre-computed for fast lookups.
-pub fn StyleRuleKey(comptime R: type) type {
+/// Finds earlier style rules with the same selectors and properties. Holds indices into the
+/// output list by `StyleRule.hashKey`; the list is passed in, since it moves as it grows.
+fn StyleRuleKeyMap(comptime R: type) type {
     return struct {
-        list: *const ArrayList(CssRule(R)),
-        index: usize,
-        // TODO: store in the hashmap by setting `store_hash` to true
-        hash: u64,
+        buckets: std.AutoHashMapUnmanaged(u64, ArrayList(usize)) = .empty,
+        /// Every key in index order. A rule that was merged into may no longer hash to its bucket.
+        keys: ArrayList(Key) = .empty,
 
         const This = @This();
+        const Key = struct { index: usize, hash: u64 };
 
-        pub fn HashMap(comptime V: type) type {
-            return std.ArrayHashMapUnmanaged(
-                StyleRuleKey(R),
-                V,
-                struct {
-                    pub fn hash(_: @This(), key: This) u32 {
-                        return @truncate(key.hash);
-                    }
-
-                    pub fn eql(_: @This(), a: This, b: This, _: usize) bool {
-                        return a.eql(&b);
-                    }
-                },
-                // TODO: make this true
-                false,
-            );
+        /// Removes and returns an earlier rule that the one at `index` overrides completely.
+        fn removeDuplicate(this: *This, rules: []const CssRule(R), index: usize, hash: u64) ?usize {
+            const bucket = this.buckets.getPtr(hash) orelse return null;
+            for (bucket.items, 0..) |other, pos| {
+                if (other < rules.len and rules[other] == .style and rules[index].style.isDuplicate(&rules[other].style)) {
+                    return bucket.swapRemove(pos);
+                }
+            }
+            return null;
         }
 
-        pub fn new(list: *const ArrayList(CssRule(R)), index: usize) This {
-            const rule = &list.items[index].style;
-            return This{
-                .list = list,
-                .index = index,
-                .hash = rule.hashKey(),
-            };
+        fn insert(this: *This, allocator: std.mem.Allocator, index: usize, hash: u64) void {
+            const entry = bun.handleOom(this.buckets.getOrPut(allocator, hash));
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            bun.handleOom(entry.value_ptr.append(allocator, index));
+            bun.handleOom(this.keys.append(allocator, .{ .index = index, .hash = hash }));
         }
 
-        pub fn eql(this: *const This, other: *const This) bool {
-            const rule = if (this.index < this.list.items.len and this.list.items[this.index] == .style)
-                &this.list.items[this.index].style
-            else
-                return false;
+        /// Forgets the rules from `len` on: they were popped, and others can take their slots.
+        fn truncate(this: *This, len: usize) void {
+            while (this.keys.items.len > 0 and this.keys.items[this.keys.items.len - 1].index >= len) {
+                const key = this.keys.pop().?;
+                const bucket = this.buckets.getPtr(key.hash) orelse continue;
+                if (std.mem.lastIndexOfScalar(usize, bucket.items, key.index)) |pos| _ = bucket.swapRemove(pos);
+            }
+        }
 
-            const other_rule = if (other.index < other.list.items.len and other.list.items[other.index] == .style)
-                &other.list.items[other.index].style
-            else
-                return false;
-
-            return rule.isDuplicate(other_rule);
+        fn clear(this: *This) void {
+            this.buckets.clearRetainingCapacity();
+            this.keys.clearRetainingCapacity();
         }
     };
+}
+
+/// A run of rules with the same selectors has its declarations joined first and minified
+/// once at the end; doing that after every merge is quadratic in the length of the run.
+const MergeState = struct {
+    /// The last rule in the output has joined declarations that were not minified yet.
+    pending_minify: bool = false,
+};
+
+fn flushPendingMerge(
+    comptime T: type,
+    rules: *ArrayList(CssRule(T)),
+    style_rules: *StyleRuleKeyMap(T),
+    state: *MergeState,
+    context: *MinifyContext,
+) void {
+    while (state.pending_minify) {
+        state.pending_minify = false;
+        rules.items[rules.items.len - 1].style.declarations.minify(
+            context.handler,
+            context.important_handler,
+            &context.handler_context,
+        );
+        cascadeMerge(T, rules, style_rules, state, context);
+    }
+}
+
+/// Merges the last rule into the one before it for as long as that works.
+fn cascadeMerge(
+    comptime T: type,
+    rules: *ArrayList(CssRule(T)),
+    style_rules: *StyleRuleKeyMap(T),
+    state: *MergeState,
+    context: *MinifyContext,
+) void {
+    bun.debugAssert(!state.pending_minify);
+    while (rules.items.len >= 2) {
+        const last = &rules.items[rules.items.len - 1];
+        const previous = &rules.items[rules.items.len - 2];
+        if (last.* != .style or previous.* != .style) return;
+        if (!mergeStyleRules(T, &last.style, &previous.style, context, &state.pending_minify)) return;
+        _ = rules.pop();
+        style_rules.truncate(rules.items.len);
+        if (state.pending_minify) return;
+    }
 }
 
 fn mergeStyleRules(
@@ -588,6 +645,7 @@ fn mergeStyleRules(
     sty: *style.StyleRule(T),
     last_style_rule: *style.StyleRule(T),
     context: *MinifyContext,
+    pending_minify: *bool,
 ) bool {
     // Merge declarations if the selectors are equivalent, and both are compatible with all targets.
     // Does not apply if css modules are enabled
@@ -610,13 +668,21 @@ fn mergeStyleRules(
         ) catch |err| bun.handleOom(err);
         sty.declarations.important_declarations.clearRetainingCapacity();
 
+        pending_minify.* = true;
+        return true;
+    }
+
+    // The comparison below needs the minified form.
+    if (pending_minify.*) {
+        pending_minify.* = false;
         last_style_rule.declarations.minify(
             context.handler,
             context.important_handler,
             &context.handler_context,
         );
-        return true;
-    } else if (sty.declarations.eql(&last_style_rule.declarations) and
+    }
+
+    if (sty.declarations.eql(&last_style_rule.declarations) and
         sty.rules.v.items.len == 0 and
         last_style_rule.rules.v.items.len == 0)
     {

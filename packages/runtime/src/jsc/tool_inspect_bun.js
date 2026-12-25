@@ -21,6 +21,7 @@
 //   kindOf(v)                 web class name ("Response", "Blob", ...) or ""
 //   bodyInfo(v)               { size, used, blob, stream } of a Request/Response
 //   fileRef(blob)             { path } or { fd } for Bun.file(), else undefined
+//   matcherOf(value)          { label, value? } for `expect.any()` and the like
 //   timerInfo(v)              { kind: "Timeout" | "Immediate", id, repeat }
 //   requestParams(req)        params of a Bun.serve route request
 //   errorFrames(err)          [{ name, url, line, column, type, isAsync }]
@@ -132,6 +133,7 @@
   const T_PROXY = 27;
   const T_REGEXP = 28;
   const T_DATE = 29;
+  const T_MATCHER = 30;
 
   const LEVEL_NORMAL = 0;
   const LEVEL_WARN = 1;
@@ -157,7 +159,12 @@
   const isObject = v => (typeof v === "object" && v !== null) || typeof v === "function";
   const isIdentifier = key => test(/^[A-Za-z_$][\w$]*$/, key);
   const isUTF16 = str => test(/[^\x00-\xff]/, str);
-  const isIndexKey = key => typeof key === "string" && test(/^(?:0|[1-9]\d{0,9})$/, key) && +key < 4294967295;
+  const isIndexKey = key => {
+    if (typeof key !== "string" || key === "" || key.length > 10) return false;
+    // Most keys start with a letter; skip the pattern for those.
+    const first = charCodeAt(key, 0);
+    return first >= 48 && first <= 57 && test(/^(?:0|[1-9]\d{0,9})$/, key) && +key < 4294967295;
+  };
 
   function escapeLatin1(char) {
     switch (char) {
@@ -254,11 +261,31 @@
       return "";
     }
   }
-  const isNativeFunction = fn => test(/\{\s*\[native code\]\s*\}\s*$/, sourceOf(fn));
+  // What a function's source says never changes, so it is only parsed once.
+  const weakGet = uncurryThis(globalThis.WeakMap.prototype.get);
+  const weakSet = uncurryThis(globalThis.WeakMap.prototype.set);
+  const sourceFacts = new globalThis.WeakMap();
+  function factsOf(fn) {
+    let facts = weakGet(sourceFacts, fn);
+    if (facts === undefined) {
+      const source = sourceOf(fn);
+      const match = regexpExec(/^(?:async\s+)?(?:class|function)\s*\*?\s*([\w$\u0080-\uffff]+)/, source);
+      facts = {
+        __proto__: null,
+        isNative: test(/\{\s*\[native code\]\s*\}\s*$/, source),
+        declared: match === null || match[1] === "extends" ? "" : match[1],
+      };
+      weakSet(sourceFacts, fn, facts);
+    }
+    return facts;
+  }
+  const isNativeFunction = fn => factsOf(fn).isNative;
 
+  // A mock function is native in Bun, and can be constructed.
+  const isMock = value => lookupValue(value, "_isMockFunction") === true;
   function isClass(value) {
     if (typeof value !== "function") return false;
-    if (value === Proxy) return true;
+    if (value === Proxy || isMock(value)) return true;
     const prototype = getOwn(value, "prototype");
     // Only classes and native constructors have a read-only `prototype`.
     if (prototype === undefined || prototype.writable !== false) return false;
@@ -273,13 +300,13 @@
     const native = host.functionName?.(fn);
     if (typeof native === "string") return native;
     // A declared name cannot be hidden by redefining the `name` property.
-    const match = regexpExec(/^(?:async\s+)?(?:class|function)\s*\*?\s*([\w$\u0080-\uffff]+)/, sourceOf(fn));
-    if (match !== null && match[1] !== "extends" && !isNativeFunction(fn)) return match[1];
+    const { declared, isNative } = factsOf(fn);
+    if (declared !== "" && !isNative) return declared;
     const name = getOwn(fn, "name")?.value;
-    if (typeof name !== "string") return match === null || match[1] === "extends" ? "" : match[1];
-    if (startsWith(name, "bound ") && isNativeFunction(fn)) return slice(name, 6);
+    if (typeof name !== "string") return declared;
+    if (startsWith(name, "bound ") && isNative) return slice(name, 6);
     // Symbol-keyed methods have no name of their own; accessors drop the prefix.
-    if (name[0] === "[" && !isNativeFunction(fn)) return "";
+    if (name[0] === "[" && !isNative) return "";
     if (test(/^[gs]et /, name)) return slice(name, 4);
     return name;
   }
@@ -561,11 +588,9 @@
     return custom;
   }
 
-  // Bun.file() returns a plain object with this property in tool_app_host.js.
+  const bodyFile = Symbol("file");
   function fileRef(value) {
-    if (host.fileRef) return host.fileRef(value);
-    const path = getOwn(value, "__homeFilePath")?.value;
-    return typeof path === "string" ? { path } : undefined;
+    return value[bodyFile] || (host.fileRef ? host.fileRef(value) : undefined);
   }
 
   let bufferPrototype;
@@ -579,6 +604,7 @@
   // ── tags ─────────────────────────────────────────────────────────────────
 
   let pendingCustom;
+  let pendingMatcher;
   let pendingKind = "";
   const isErrorInstance = value => (host.isErrorInstance ?? types.isNativeError)(value);
   const isStringLike = value => typeof value === "string" || (typeof value === "object" && value !== null && types.isStringObject(value));
@@ -603,6 +629,13 @@
     if (types.isProxy(value)) return host.proxyDetails?.(value) === null ? T_REVOKED_PROXY : T_PROXY;
 
     const isFunction = typeof value === "function";
+    if (!isFunction) {
+      const matcher = host.matcherOf?.(value);
+      if (matcher) {
+        pendingMatcher = matcher;
+        return T_MATCHER;
+      }
+    }
     const proto = getProto(value);
     if (!isFunction && fileRef(value) !== undefined && kindOf(value) !== "Response") {
       pendingKind = "Blob";
@@ -680,7 +713,7 @@
 
   // zig-js keeps the state of string, array and regexp iterators in
   // properties such as `__src` and `__i`.
-  const isInternalKey = key => typeof key === "string" && test(/^__(?:src|i|kind|re|str|g|u|done)$/, key);
+  const isInternalKey = key => typeof key === "string" && key[0] === "_" && test(/^__(?:src|i|kind|re|str|g|u|done)$/, key);
   const withoutInternalKeys = (key, value) => (isInternalKey(key) ? undefined : value);
 
   const ownKeys = value => host.ownKeys?.(value) ?? ownKeysOf(value);
@@ -757,6 +790,9 @@
     if (fast && keys.length === 0) {
       fast = false;
       const proto = getProto(object);
+      // `__proto__` keeps Object.prototype off the fast path, and the slow one
+      // stops there: a plain empty object has nothing to print.
+      if (proto === ObjectPrototype && hasOwn(proto, "__proto__")) return;
       if (proto !== null) {
         level = proto;
         keys = ownKeys(level);
@@ -1023,6 +1059,17 @@
           return this.printPrivate(value);
         case T_CUSTOM:
           return this.printCustom(value);
+        case T_MATCHER: {
+          // `expect.any(String)` and the like: a label, maybe with a value after it.
+          const matcher = pendingMatcher;
+          this.est += matcher.label.length;
+          this.out += matcher.label;
+          if ("value" in matcher) {
+            this.space();
+            this.formatValue(matcher.value);
+          }
+          return;
+        }
         case T_REVOKED_PROXY:
           this.est += 15;
           this.out += `${this.c.r}${this.c.cyan}<Revoked Proxy>${this.c.r}`;
@@ -1114,7 +1161,7 @@
 
     printClass(value) {
       const { c } = this;
-      const nameOfClass = fn => (isObject(fn.prototype) && kindOfPrototype(fn.prototype)) || nameOf(fn);
+      const nameOfClass = fn => isMock(fn) ? nameOf(fn) || "Mock" : (isObject(fn.prototype) && kindOfPrototype(fn.prototype)) || nameOf(fn);
       const name = nameOfClass(value);
       const proto = getProto(value);
       const parent = isClass(proto) ? nameOfClass(proto) : "";
@@ -1626,6 +1673,7 @@
       const fields = [];
       if (!ref && typeof blob.name === "string") push(fields, `name${c.d}:${c.r} ${c.green}"${blob.name}"${c.r}`);
       if (blob.type) push(fields, `type${c.d}:${c.r} ${c.green}"${blob.type}"${c.r}`);
+      if (ref && ref.start) push(fields, `offset${c.d}:${c.r} ${c.yellow}${ref.start}${c.r}\n`);
       if (isFile && blob.lastModified) push(fields, `lastModified${c.d}:${c.r} ${c.yellow}${blob.lastModified}${c.r}`);
       if (fields.length === 0) return;
       this.out += " {\n";
@@ -1918,7 +1966,7 @@
       for (let i = 0; i < lines.length; i++) {
         const isLast = i === lines.length - 1;
         const number = `${source.line - (lines.length - 1 - i)}`;
-        const text = replace(replace(lines[i], /^\n+|\n+$/g, ""), /[\t ]+$/, "");
+        const text = trimSourceLine(lines[i]);
         if (isLast && text === "") return;
         const shown = slice(text, 0, 1024);
         const isTruncated = shown.length !== text.length;
@@ -2151,9 +2199,8 @@
     const info = host.bodyInfo?.(value);
     if (info) return info;
     // Shape of the Request/Response classes in tool_app_host.js.
-    if (fileRef(value) !== undefined) {
-      return { blob: { __homeFilePath: fileRef(value).path, type: value.headers.get("content-type") } };
-    }
+    const path = getOwn(value, "__homeFilePath")?.value;
+    if (typeof path === "string") return { blob: { [bodyFile]: { path }, type: value.headers.get("content-type") } };
     const bytes = getOwn(value, "_bodyBytes")?.value;
     const stream = getOwn(value, "_bodyStream")?.value;
     if (bytes === undefined && stream === undefined) return {};
@@ -2210,9 +2257,35 @@
   }
 
   function parseLocation(text) {
-    const match = regexpExec(/^(.*?)(?::(\d+))?(?::(\d+))?$/, text);
-    if (match === null) return { url: text, line: 1, column: 1 };
-    return { url: match[1], line: match[2] === undefined ? 1 : +match[2], column: match[3] === undefined ? 1 : +match[3] };
+    // `url`, `url:line` or `url:line:column`. Every frame of every printed error
+    // comes through here, so this scans back over the digits by hand.
+    const last = numberStart(text, text.length);
+    if (last < 0) return { url: text, line: 1, column: 1 };
+    const number = +slice(text, last);
+    const before = numberStart(text, last - 1);
+    if (before < 0) return { url: slice(text, 0, last - 1), line: number, column: 1 };
+    return { url: slice(text, 0, before - 1), line: +slice(text, before, last - 1), column: number };
+  }
+
+  // Without newlines at either end, then without trailing tabs and spaces.
+  function trimSourceLine(line) {
+    let start = 0;
+    let end = line.length;
+    while (start < end && charCodeAt(line, start) === 10) start++;
+    while (end > start && charCodeAt(line, end - 1) === 10) end--;
+    while (end > start && (charCodeAt(line, end - 1) === 9 || charCodeAt(line, end - 1) === 32)) end--;
+    return slice(line, start, end);
+  }
+
+  // Where the digits of a `:digits` suffix of text[0, end) start, or -1.
+  function numberStart(text, end) {
+    let i = end;
+    while (i > 0) {
+      const code = charCodeAt(text, i - 1);
+      if (code < 48 || code > 57) break;
+      i--;
+    }
+    return i < end && i > 0 && charCodeAt(text, i - 1) === 58 ? i : -1;
   }
 
   // Reads `error.stack`. A string that no longer starts with the message was
@@ -2223,7 +2296,7 @@
     const frames = [];
     const first = indexOf(stack, "\n    at ");
     const header = first < 0 ? stack : slice(stack, 0, first);
-    const isCaptured = message === "" ? test(/Error$/, header) : endsWith(header, message);
+    const isCaptured = message === "" ? endsWith(header, "Error") : endsWith(header, message);
     let offset = indexOf(stack, "\n    at ");
     while (offset >= 0 && frames.length < 32) {
       const start = offset + 8;
@@ -2236,7 +2309,7 @@
       if (open < 0 || close < open) {
         if (line === "unknown") push(frames, { name: "", url: line, line: 1, column: 1 });
         else if (!isCaptured) break;
-        else if (test(/:\d+$/, line)) push(frames, { name: "", ...parseLocation(line) });
+        else if (numberStart(line, line.length) >= 0) push(frames, { name: "", ...parseLocation(line) });
         continue;
       }
       const frame = parseLocation(slice(line, open + 1, close));

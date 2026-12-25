@@ -737,13 +737,11 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
       const done = this._onFinished;
       this._onFinished = null;
       if (typeof done === 'function') done();
-      const ev = this._events;
-      if (ev && ((ev.finish && ev.finish.length > 0) || (ev.close && ev.close.length > 0))) {
-        queueMicrotask(() => {
-          this.emit('finish');
-          this.emit('close');
-        });
-      }
+      // Listeners may be added after end() returns, before the events fire.
+      queueMicrotask(() => {
+        this.emit('finish');
+        this.emit('close');
+      });
       return this;
     }
 
@@ -1376,17 +1374,21 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
         e.code = 'ERR_UNESCAPED_CHARACTERS';
         throw e;
       }
-      this.protocol = opts.protocol || 'http:';
-      if (this.protocol !== 'http:' && !opts.createConnection && !(opts.agent && opts.agent.protocol === this.protocol)) {
-        const e = new TypeError(`Protocol "${this.protocol}" not supported. Expected "http:"`);
+      // `node:https` brings its own.
+      const defaultAgent = opts._defaultAgent || globalAgent;
+      const expectedProtocol = (opts.agent && opts.agent.protocol) || defaultAgent.protocol;
+      const defaultPort = opts.defaultPort || (opts.agent && opts.agent.defaultPort) || defaultAgent.defaultPort;
+      this.protocol = opts.protocol || defaultAgent.protocol;
+      if (this.protocol !== expectedProtocol && !opts.createConnection) {
+        const e = new TypeError(`Protocol "${this.protocol}" not supported. Expected "${expectedProtocol}"`);
         e.code = 'ERR_INVALID_PROTOCOL';
         throw e;
       }
       this.host = opts.hostname || opts.host || 'localhost';
-      this._port = opts.port || opts.defaultPort || 80;
+      this._port = opts.port || defaultPort;
       this._socketPath = opts.socketPath;
-      this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || globalAgent);
-      this._createConnection = opts.createConnection || (this._agent ? this._agent.createConnection.bind(this._agent) : net.createConnection);
+      this._agent = (opts.agent === false || (opts.createConnection && opts.agent === undefined)) ? null : (opts.agent || defaultAgent);
+      this._createConnection = opts.createConnection || (this._agent || defaultAgent).createConnection.bind(this._agent || defaultAgent);
       this.reusedSocket = false;
       this.aborted = false;
       this._aborted = false;
@@ -1409,7 +1411,7 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
 
       const headersIsArray = Array.isArray(opts.headers);
       if (!headersIsArray && opts.setHost !== false && !opts.headers?.Host && !opts.headers?.host) {
-        const hostHeader = (this._port && this._port !== 80 && this._port !== 443) ? `${this.host}:${this._port}` : this.host;
+        const hostHeader = (this._port && Number(this._port) !== defaultPort) ? `${this.host}:${this._port}` : this.host;
         this._headers.set('host', { name: 'Host', value: hostHeader });
       }
       if (!headersIsArray && opts.auth && !opts.headers?.Authorization && !opts.headers?.authorization) {
@@ -1450,6 +1452,16 @@ globalThis.__home_tool_install_http_wire = function(builtins) {
             localAddress: opts.localAddress,
             localPort: opts.localPort,
           };
+      if (expectedProtocol === 'https:') {
+        const { path: _path, headers: _headers, agent: _agent, method: _method, auth: _auth, signal: _signal, socketPath: _socketPath, _defaultAgent, ...given } = opts;
+        Object.assign(connOpts, { ...given, ...connOpts });
+        // The certificate has to match the name that the request is for.
+        if (connOpts.servername === undefined) {
+          const requested = this.getHeader('host');
+          const name = typeof requested === 'string' ? requested.replace(/^\[([^\]]*)\].*$|:\d+$/, '$1') : '';
+          connOpts.servername = name && !net.isIP(name) ? name : (net.isIP(this.host) ? '' : this.host);
+        }
+      }
       this._connOpts = connOpts;
       this._agentKey = this._agent ? this._agent.getName(connOpts) : null;
       this._res = null;

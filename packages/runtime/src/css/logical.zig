@@ -36,9 +36,9 @@ test "PropertyCategory.default returns physical" {
 
 test "LogicalGroup enum tags are stable" {
     // Spot-check a few tags to lock the ordering against accidental reshuffles.
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(LogicalGroup.border_color));
-    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(LogicalGroup.border_radius));
-    try std.testing.expectEqual(@as(u8, 11), @intFromEnum(LogicalGroup.max_size));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(LogicalGroup.border_color));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(LogicalGroup.border_radius));
+    try std.testing.expectEqual(@as(u8, 11), @backingInt(LogicalGroup.max_size));
 }
 
 test "PropertyCategory has two variants" {

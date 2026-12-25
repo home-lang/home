@@ -19,6 +19,25 @@ fn now() !u64 {
     return @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec);
 }
 
+extern "c" fn ZJSContextDrainMicrotasks(ctx: ?*types.JSContextRef, exception: api.ExceptionRef) void;
+extern "c" fn ZJSHandleScopeOpen(ctx: ?*types.JSContextRef) ?*anyopaque;
+extern "c" fn ZJSHandleScopeClose(ctx: ?*types.JSContextRef, scope: ?*anyopaque) void;
+
+/// Bounds the value handles the event loop creates when it enters JavaScript.
+/// Native functions have a scope of their own.
+pub const HandleScope = struct {
+    ctx: *types.JSContextRef,
+    scope: ?*anyopaque,
+
+    pub fn open(ctx: *types.JSContextRef) HandleScope {
+        return .{ .ctx = ctx, .scope = if (comptime options.use_zig_js) ZJSHandleScopeOpen(ctx) else null };
+    }
+
+    pub fn close(self: HandleScope) void {
+        if (comptime options.use_zig_js) ZJSHandleScopeClose(self.ctx, self.scope);
+    }
+};
+
 const Kernel = struct {
     fd: c_int,
 
@@ -84,6 +103,11 @@ pub const Loop = struct {
     noop_fn: ?*types.JSObject = null,
     tasks: std.ArrayListUnmanaged(Task) = .empty,
     immediates: std.ArrayListUnmanaged(Task) = .empty,
+    /// Whether the outer loop has something else to wait for, such as a socket.
+    host_active: bool = false,
+    /// How many loops run inside a call from JavaScript, which leaves its jobs to
+    /// the outermost call unless they are run explicitly.
+    nested: u32 = 0,
     next_id: u64 = 1,
     previous: ?*Loop = null,
 
@@ -178,6 +202,9 @@ pub const Loop = struct {
         if (self.tasks.items.len == 0 and self.immediates.items.len == 0) {
             return .{ .progressed = false, .diagnostic = null, .next_wait_ms = null };
         }
+        // As in libuv, a turn happens only while something keeps the loop alive:
+        // immediates that are all unreferenced do not run on their own.
+        const alive = self.host_active or self.hasReferences();
         const timer_cutoff = self.next_id - 1;
         const phase_time = try now();
         while (self.earliestTimer(timer_cutoff, phase_time)) |index| {
@@ -193,7 +220,7 @@ pub const Loop = struct {
             if (try self.invoke(task.function, handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
             if (try self.checkpoint(handler)) |diagnostic| return .{ .progressed = true, .diagnostic = diagnostic };
         }
-        const immediate_cutoff = self.next_id - 1;
+        const immediate_cutoff = if (alive) self.next_id - 1 else 0;
         while (self.nextImmediate(immediate_cutoff)) |index| {
             const task = self.immediates.swapRemove(index);
             defer self.release(task);
@@ -235,7 +262,7 @@ pub const Loop = struct {
         return result;
     }
 
-    fn invoke(self: *Loop, function: *types.JSObject, handler: *types.JSValue) !?[]u8 {
+    pub fn invoke(self: *Loop, function: *types.JSObject, handler: *types.JSValue) !?[]u8 {
         var exception: ?*types.JSValue = null;
         const handler_argument = [_]?*types.JSValue{handler};
         const result = api.JSObjectCallAsFunction(self.ctx, function, null, 1, &handler_argument, &exception);
@@ -274,7 +301,9 @@ pub const Loop = struct {
             // runs drainHostMicrotasks() without lexing, parsing, compiling, or
             // allocating AST/bytecode into the realm arena on every event-loop tick.
             var exception: ?*types.JSValue = null;
-            if (self.ensureNoopFn()) |nf| {
+            if (self.nested != 0) {
+                ZJSContextDrainMicrotasks(self.ctx, &exception);
+            } else if (self.ensureNoopFn()) |nf| {
                 _ = api.JSObjectCallAsFunction(self.ctx, nf, null, 0, null, &exception);
             } else {
                 _ = api.ZJSEvaluateScriptUTF8(self.ctx, "", 0, null, null, 1, &exception);
@@ -291,6 +320,8 @@ pub const Loop = struct {
     pub fn drain(self: *Loop, handler: *types.JSValue) !?[]u8 {
         if (try self.checkpoint(handler)) |diagnostic| return diagnostic;
         while (self.hasReferences()) {
+            const scope = HandleScope.open(self.ctx);
+            defer scope.close();
             var progressed = false;
             // Freeze the timer phase so tasks registered during callbacks do
             // not recursively consume the same turn, including intervals.

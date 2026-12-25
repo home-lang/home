@@ -2668,7 +2668,7 @@
   streamMod.default = streamMod;
 
   const sqliteMod = typeof sqliteFactory === 'function' && typeof nativeSqlite === 'function'
-    ? sqliteFactory(nativeSqlite, Buffer)
+    ? sqliteFactory(nativeSqlite, Buffer, { isArrayBuffer: v => v instanceof ArrayBuffer })
     : { Database: class MissingSqlite { constructor() { throw new Error('bun:sqlite unavailable'); } } };
 
   const ffiMod = {

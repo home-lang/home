@@ -10,9 +10,20 @@
     process.exit(1);
   }
 
+  // Bun's layout: the source line, a caret, the message and the place.
+  function describe({ level, message, position }) {
+    const text = `${level === 'warning' ? 'warn' : level}: ${message}`;
+    if (!position || !position.file) return text;
+    const { file, line, column, lineText } = position;
+    const label = `${line} | `;
+    // A minified file can be a single line of any length.
+    const excerpt = lineText && column <= 160 ? `${label}${lineText.slice(0, 200)}\n${' '.repeat(label.length + Math.max(0, column - 1))}^\n` : '';
+    return `${excerpt}${text}\n    at ${file}${line > 0 ? `:${line}:${column}` : ''}`;
+  }
+
   const args = process.argv.slice(2);
   const entrypoints = [];
-  const options = { target: 'bun', minify: {}, external: [], conditions: [], define: {}, loader: {}, drop: [], naming: {}, throw: false };
+  const options = { target: 'browser', minify: {}, external: [], conditions: [], define: {}, loader: {}, drop: [], naming: {}, throw: false };
   const compile = {};
   let compiling = false;
   let bundling = true;
@@ -99,16 +110,37 @@
     options.minify = { whitespace: true, syntax: true, identifiers: true, keepNames: options.minify.keepNames };
   } else options.conditions.push('development');
 
+  // Without a link step references stay as written, and so do `@import`s.
+  function printStylesheet(entry, source) {
+    const label = path.relative(process.cwd(), path.resolve(entry)).replace(/\\/g, '/');
+    const file = { path: label, source, modules: label.length > '.module.css'.length && label.endsWith('.module.css') };
+    const ask = request => {
+      const answer = JSON.parse(globalThis.__home_tool_css(JSON.stringify({ target: options.target, files: [file], ...request })));
+      if (answer.errors.length > 0) fail(answer.errors.map(({ text, line, column }) => `${text}${typeof line === 'number' ? `\n    at ${label}:${line + 1}:${column}` : ''}`).join('\nerror: '));
+      return answer;
+    };
+    file.records = ask({ op: 'scan' }).records.map(({ url }) => ({ url }));
+    const { whitespace = false, syntax = false, identifiers = false } = options.minify;
+    return ask({ op: 'link', bare: true, roots: [0], minify_whitespace: whitespace, minify: whitespace || syntax || identifiers }).code;
+  }
+
   if (!bundling) {
     if (compiling) fail("'--no-bundle' cannot be used with '--compile'");
     if (entrypoints.length > 1 && !options.outdir) fail("'--no-bundle' with multiple entrypoints requires '--outdir'");
-    for (const entry of entrypoints) {
+    const absolute = entrypoints.map(entry => path.resolve(entry));
+    let root = options.root ? path.resolve(options.root) : path.dirname(absolute[0]);
+    while (!options.root && !absolute.every(entry => entry.startsWith(root.endsWith(path.sep) ? root : root + path.sep))) root = path.dirname(root);
+    for (const [index, entry] of entrypoints.entries()) {
       const ext = path.extname(entry);
-      const loader = options.loader[ext] || (ext === '.js' ? 'jsx' : ext.replace(/^\.[mc]?/, ''));
-      const transpiler = new Bun.Transpiler({ loader, target: options.target, define: options.define });
-      const code = transpiler.transformSync(fs.readFileSync(entry, 'utf8'));
+      const loader = options.loader[ext] || (ext === '.js' ? 'jsx' : ext.replace(/^\.(?:[mc](?=[jt]s$))?/, ''));
+      const isStylesheet = loader === 'css';
+      const source = fs.readFileSync(entry, 'utf8');
+      let code;
+      if (isStylesheet) code = printStylesheet(entry, source.replace(/^\uFEFF/, ''));
+      else code = new Bun.Transpiler({ loader, target: options.target, define: options.define }).transformSync(source);
       const text = [options.banner, code.replace(/\n?$/, ''), options.footer].filter(part => part !== undefined).join('\n') + '\n';
-      const destination = options.outdir ? path.join(options.outdir, `${path.parse(entry).name}.js`) : options.outfile;
+      const parsed = path.parse(path.relative(root, absolute[index]));
+      const destination = options.outdir ? path.join(options.outdir, parsed.dir, `${parsed.name}.${isStylesheet ? 'css' : 'js'}`) : options.outfile;
       if (!destination) {
         process.stdout.write(text);
         continue;
@@ -125,7 +157,6 @@
     if (entrypoints.length > 1) fail("'--compile' accepts a single entrypoint");
     if (formatSet && options.format !== 'esm' && options.format !== 'cjs') fail("'--compile' supports only the 'esm' and 'cjs' formats");
     options.compile = Object.assign(compile, outfile ? { outfile } : {});
-    if (!compile.target && options.target !== 'bun') fail(`'--compile' requires a 'bun' target, got '${options.target}'`);
     options.target = 'bun';
   } else if (outfile) {
     if (entrypoints.length > 1) fail('cannot use --outfile with multiple entrypoints; use --outdir');
@@ -134,7 +165,7 @@
   }
 
   const result = await Bun.build(Object.assign(options, { entrypoints }));
-  for (const log of result.logs) console.error(`${log.level === 'warning' ? 'warn' : log.level}: ${log.message}`);
+  if (result.logs.length > 0) console.error(result.logs.map(describe).join('\n\n'));
   if (!result.success) process.exit(1);
   if (!options.outdir && !compiling) {
     if (result.outputs.length > 1) fail('cannot write multiple output files without an output directory');

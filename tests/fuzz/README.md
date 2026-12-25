@@ -142,7 +142,7 @@ mismatched delimiters, oversized literals, keyword-as-identifier.
 
 ## CI
 
-- **Pull request runs (`.github/workflows/ci.yml`):** short fuzz
+- **Pull request runs (`.github/workflows/native.yml`):** short fuzz
 
   session — 60s per target, fails the PR only on actual crashes.
 

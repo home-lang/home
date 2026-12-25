@@ -3,26 +3,26 @@
 #
 # Runs Pantry-pinned `zig build test --summary all`, sums every "+- run test N pass (M total)"
 # line into a single pass-count, and compares it against the committed baseline
-# in docs/test-baseline.txt. Exits non-zero if current < baseline.
+# in docs/docs/test-baseline.txt. Exits non-zero if current < baseline.
 #
 # v0 strategy (intentionally simple):
 #   - Gate on the *total* passing-test count across the whole Pantry Zig `build test`
 #     umbrella, not on a conformance subset. When the conformance suite gets a
 #     dedicated Pantry Zig `build test-conformance` step, swap the command below and
 #     point the script at docs/conformance-baseline.txt.
-#   - The baseline is a single integer in docs/test-baseline.txt. To raise it
+#   - The baseline is a single integer in docs/docs/test-baseline.txt. To raise it
 #     after intentionally adding tests, commit a new value in that file in the
 #     same PR — reviewers will see the bump explicitly.
 #
 # Usage (local):
 #   ./scripts/check-test-count.sh
 #
-# Wired from .github/workflows/ci.yml as the `test-count-gate` job.
+# Wired from .github/workflows/native.yml as the `test-count-gate` job.
 
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-baseline_file="${repo_root}/docs/test-baseline.txt"
+baseline_file="${repo_root}/docs/docs/test-baseline.txt"
 log_file="${repo_root}/test-summary.log"
 count_file="${repo_root}/test-count.txt"
 expected_zig_version="0.17.0-dev.2163+89ff10d56"
@@ -72,7 +72,7 @@ echo "Pass count: current=${current} baseline=${baseline} (zig exit=${zig_exit})
 if [[ "${current}" -lt "${baseline}" ]]; then
   echo "::error::Test pass-count regressed: ${current} < baseline ${baseline}." >&2
   echo "If this regression is intentional (e.g. a flaky test removed), update" >&2
-  echo "docs/test-baseline.txt in the same PR with the new lower count." >&2
+  echo "docs/docs/test-baseline.txt in the same PR with the new lower count." >&2
   exit 1
 fi
 
@@ -88,5 +88,5 @@ fi
 
 if [[ "${current}" -gt "${baseline}" ]]; then
   echo "Note: pass count exceeds baseline by $((current - baseline)). Consider" \
-       "bumping docs/test-baseline.txt in a follow-up PR to lock in the gain."
+       "bumping docs/docs/test-baseline.txt in a follow-up PR to lock in the gain."
 fi

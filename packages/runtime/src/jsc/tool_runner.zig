@@ -1,6 +1,7 @@
 //! Unified Home JS/TS zig-js runtime runner embedded directly in `home` (#1095, #1096).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const _tool_runtime_mod = @import("tool_runtime");
 const tool_runtime = if (@hasDecl(_tool_runtime_mod, "tool_runtime")) _tool_runtime_mod.tool_runtime else _tool_runtime_mod;
@@ -393,6 +394,24 @@ fn configureScriptCache(ctx: *tool_runtime.opaques.JSContextRef) void {
     }
 }
 
+/// Receives the result of the evaluation when set, instead of the result going
+/// unused. Owned by the caller of `evaluateForText`.
+var g_result_text: ?[]u8 = null;
+var g_capture_result = false;
+/// The text a module completion returned: for a test file, the totals so far.
+var g_completion_text: ?[]u8 = null;
+
+/// Evaluates a driver with the complete host and returns its result as text.
+fn evaluateForText(allocator: std.mem.Allocator, source: []const u8, source_url: []const u8, argv: []const []const u8) ![]u8 {
+    g_capture_result = true;
+    defer g_capture_result = false;
+    const code = try runSource(allocator, source, source_url, argv, false, false, &.{}, true);
+    if (code != 0) std.process.exit(code);
+    const text = g_result_text orelse return error.MissingDriverResult;
+    g_result_text = null;
+    return text;
+}
+
 fn runSource(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -486,6 +505,46 @@ fn programPath(allocator: std.mem.Allocator) ![]const u8 {
     return allocator.dupe(u8, buffer[0..len]);
 }
 
+const bunfig_source = @embedFile("tool_bunfig.js");
+const test_plan_driver = bunfig_source ++ @embedFile("tool_test_plan.js");
+
+/// `-r`, `--require`, `--import` and `--preload`, in the order given.
+var g_preloads: std.ArrayListUnmanaged([]const u8) = .empty;
+var g_config_path: ?[]const u8 = null;
+var g_no_config = false;
+
+/// Starts the program named by argv[1]. The configuration is only evaluated
+/// when there is one, so that most programs start without that work.
+fn programDriver(allocator: std.mem.Allocator) ![]const u8 {
+    const configured = !g_no_config and (g_config_path != null or isRegularFile("bunfig.toml"));
+    if (!configured and g_preloads.items.len == 0) return allocator.dupe(u8, "Home.runProgram(() => Home.startModule(process.argv[1]));");
+    const input = try std.json.Stringify.valueAlloc(allocator, .{
+        .configPath = g_config_path orelse "",
+        .noConfig = g_no_config,
+    }, .{});
+    defer allocator.free(input);
+    const preloads = try std.json.Stringify.valueAlloc(allocator, g_preloads.items, .{});
+    defer allocator.free(preloads);
+    return std.fmt.allocPrint(allocator, "{s}\nHome.runProgram(() => Home.startProgram(process.argv[1], __homeBunfig.resolvePreloads([...__homeBunfig.load({s}).preloads, ...{s}])));\n", .{ bunfig_source, input, preloads });
+}
+
+/// Handles a preload or configuration flag. `next` supplies the value of a flag
+/// that is not joined with `=`.
+fn parsePreloadFlag(allocator: std.mem.Allocator, arg: []const u8, next: ?[]const u8) !enum { no, joined, separate } {
+    const flags = [_][]const u8{ "--preload", "--require", "--import", "-r" };
+    for (flags) |flag| {
+        if (std.mem.eql(u8, arg, flag)) {
+            try g_preloads.append(allocator, next orelse cliError("{s} requires a value", .{flag}));
+            return .separate;
+        }
+        if (arg.len > flag.len and std.mem.startsWith(u8, arg, flag) and arg[flag.len] == '=') {
+            try g_preloads.append(allocator, arg[flag.len + 1 ..]);
+            return .joined;
+        }
+    }
+    return .no;
+}
+
 /// Run a program file with the complete host, as `home <file>` does.
 fn runEntry(
     allocator: std.mem.Allocator,
@@ -510,7 +569,39 @@ fn runEntry(
     try argv.append(allocator, program);
     try argv.append(allocator, entry_path);
     try argv.appendSlice(allocator, args);
-    const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions, true);
+    const driver = try programDriver(allocator);
+    defer allocator.free(driver);
+    const code = try runSource(allocator, driver, "home:program", argv.items, false, true, conditions, true);
+    if (code != 0) std.process.exit(code);
+}
+
+/// `home run -`: the program comes from standard input, as the module `[stdin]`
+/// of the current directory.
+fn runStdin(allocator: std.mem.Allocator, args: []const []const u8, conditions: []const []const u8) !void {
+    var buffer: [64 * 1024]u8 = undefined;
+    var reader = std.Io.File.stdin().readerStreaming(g_io, &buffer);
+    const source = try reader.interface.allocRemaining(allocator, .limited(1024 * 1024 * 1024));
+    defer allocator.free(source);
+    const cwd = try std.process.currentPathAlloc(g_io, allocator);
+    defer allocator.free(cwd);
+    if (std.mem.trim(u8, source, " \t\r\n").len == 0) cliError("Module not found '{s}/[stdin]'", .{std.mem.trimEnd(u8, cwd, "/")});
+    try loadEnvironment(allocator, .program);
+
+    const path = try std.fs.path.join(allocator, &.{ cwd, "[stdin].ts" });
+    defer allocator.free(path);
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    const program = try programPath(allocator);
+    defer allocator.free(program);
+    try argv.append(allocator, program);
+    try argv.appendSlice(allocator, args);
+    const source_json = try std.json.Stringify.valueAlloc(allocator, source, .{});
+    defer allocator.free(source_json);
+    const path_json = try std.json.Stringify.valueAlloc(allocator, path, .{});
+    defer allocator.free(path_json);
+    const driver = try std.fmt.allocPrint(allocator, "Home.runProgram(() => Home.evalModule({s}, {s}));\n", .{ source_json, path_json });
+    defer allocator.free(driver);
+    const code = try runSource(allocator, driver, "home:program", argv.items, false, true, conditions, true);
     if (code != 0) std.process.exit(code);
 }
 
@@ -613,6 +704,7 @@ fn runScriptCommand(
             }
         }.is;
         const takes_value = is(flag, &.{ "--conditions", "--env-file", "--cwd", "--shell", "--tsconfig-override", "--config" }) or
+            (mode != .x and is(flag, &.{ "--preload", "--require", "--import", "-r" })) or
             (mode == .x and is(flag, &.{ "--package", "-p" })) or (mode != .x and is(flag, &.{"-c"}));
         const value: []const u8 = if (!takes_value) "" else if (eq) |at| arg[at + 1 ..] else blk: {
             i += 1;
@@ -627,7 +719,7 @@ fn runScriptCommand(
         } else if (is(flag, &.{"--env-file"})) {
             try g_env_files.append(allocator, value);
         } else if (is(flag, &.{"--cwd"})) {
-            const directory = try allocator.dupeZ(u8, value);
+            const directory = try allocator.dupeSentinel(u8, value, 0);
             defer allocator.free(directory);
             if (chdir(directory) != 0) cliError("could not change directory to \"{s}\"", .{value});
         } else if (is(flag, &.{"--shell"})) {
@@ -638,7 +730,9 @@ fn runScriptCommand(
             if (value.len == 0) cliError("--package requires a non-empty package name", .{});
             package = value;
         } else if (is(flag, &.{ "--config", "-c" })) {
-            // Read by the program itself.
+            g_config_path = value;
+        } else if (mode != .x and is(flag, &.{ "--preload", "--require", "--import", "-r" })) {
+            try g_preloads.append(allocator, value);
         } else if (is(flag, &.{ "--bun", "-b" })) {
             bun = true;
         } else if (is(flag, &.{"--silent"})) {
@@ -659,6 +753,9 @@ fn runScriptCommand(
     }
     const rest = args[@min(i, args.len)..];
 
+    if ((mode == .run or mode == .auto) and rest.len > 0 and std.mem.eql(u8, rest[0], "-")) {
+        return runStdin(allocator, rest, conditions.items);
+    }
     // A path, or a name with a program extension, runs in this process.
     if ((mode == .run or mode == .auto or mode == .node) and rest.len > 0) {
         const target = rest[0];
@@ -680,6 +777,8 @@ fn runScriptCommand(
     for (g_env_files.items) |file| try forward.appendSlice(allocator, &.{ "--env-file", file });
     if (g_no_env_file) try forward.append(allocator, "--no-env-file");
     if (g_tsconfig_override) |file| try forward.appendSlice(allocator, &.{ "--tsconfig-override", file });
+    if (g_config_path) |file| try forward.appendSlice(allocator, &.{ "--config", file });
+    for (g_preloads.items) |file| try forward.appendSlice(allocator, &.{ "--preload", file });
     const options = try std.json.Stringify.valueAlloc(allocator, .{
         .bun = bun,
         .silent = silent,
@@ -734,7 +833,15 @@ fn runSourceImpl(
     tool_runtime.tty.install(ctx, global);
     tool_runtime.buffer_native.install(ctx, global);
     tool_runtime.crypto.install(ctx, global);
-    tool_runtime.gzip.install(ctx, global);
+    // Windows application hosts keep the bounded std.compress codec: they do not
+    // link the compression libraries.
+    if (comptime builtin.os.tag == .windows)
+        tool_runtime.gzip.install(ctx, global)
+    else
+        tool_runtime.compression.install(ctx, global);
+    tool_runtime.digest.install(ctx, global);
+    tool_runtime.process_ids.install(ctx, global);
+    tool_runtime.hash.install(ctx, global);
     tool_runtime.glob.install(ctx, global);
     tool_runtime.markdown.install(ctx, global);
     tool_runtime.async_context.install(ctx, global);
@@ -781,6 +888,8 @@ fn runSourceImpl(
     defer if (app_host) |*h| h.deinit();
     if (app_host) |*h| {
         h.install(global, true);
+        h.loop_timers = &timers;
+        h.loop_handler = uncaught_handler;
         const post_hook = try tool_runtime.evaluate.evaluateUtf8Detailed(
             allocator,
             ctx,
@@ -808,12 +917,9 @@ fn runSourceImpl(
 
     const evaluation = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, source, source_url, 1);
     defer evaluation.deinit(allocator);
-    if (evaluation.exception != null) {
-        std.debug.print("home-tool ({s}): {s}\n", .{
-            build_options.js_engine,
-            evaluation.exception_message orelse "uncaught exception",
-        });
-        return 1;
+    if (evaluation.exception) |thrown| {
+        // Returns when a listener took the error.
+        if (!raise(ctx, uncaught_handler, thrown)) return failedExit(allocator, ctx);
     }
     if (evaluation.value) |value| tool_runtime.extern_fns.JSValueProtect(ctx, value);
     defer if (evaluation.value) |value| tool_runtime.extern_fns.JSValueUnprotect(ctx, value);
@@ -823,31 +929,40 @@ fn runSourceImpl(
         try timers.drain(uncaught_handler);
     if (drain_diag) |diagnostic| {
         defer allocator.free(diagnostic);
-        std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, diagnostic });
-        return 1;
+        std.debug.print("error: {s}\n", .{diagnostic});
+        return failedExit(allocator, ctx);
     }
     if (module_completion) {
         // JSEvaluateScript performs the backend's microtask checkpoint. Keep
         // the returned private completion closure alive while checking that
         // the entry actually fulfilled (including rejection with undefined).
-        const completion = evaluation.value orelse return error.MissingModuleCompletion;
+        const completion = evaluation.value orelse {
+            if (evaluation.exception != null) return naturalExit(allocator, ctx);
+            return error.MissingModuleCompletion;
+        };
         const function = tool_runtime.extern_fns.JSValueToObject(ctx, completion, null) orelse return error.InvalidModuleCompletion;
         if (!tool_runtime.extern_fns.JSObjectIsFunction(ctx, function)) return error.InvalidModuleCompletion;
         var exception: ?*tool_runtime.opaques.JSValue = null;
-        _ = tool_runtime.extern_fns.JSObjectCallAsFunction(ctx, function, null, 0, null, &exception);
+        g_completion_text = null;
+        const completed = tool_runtime.extern_fns.JSObjectCallAsFunction(ctx, function, null, 0, null, &exception);
+        if (exception == null) {
+            if (completed) |value| {
+                if (tool_runtime.extern_fns.JSValueIsString(ctx, value)) g_completion_text = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, value);
+            }
+        }
         if (exception) |thrown| {
-            const message = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, thrown);
-            defer allocator.free(message);
-            std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, message });
-            return 1;
+            if (!raise(ctx, uncaught_handler, thrown)) return failedExit(allocator, ctx);
         }
     }
     if (comptime build_options.use_zig_js) {
         if (try tool_runtime.rejections.checkpoint(allocator, ctx, uncaught_handler)) |diagnostic| {
             defer allocator.free(diagnostic);
-            std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, diagnostic });
-            return 1;
+            std.debug.print("error: {s}\n", .{diagnostic});
+            return failedExit(allocator, ctx);
         }
+    }
+    if (g_capture_result) {
+        if (evaluation.value) |value| g_result_text = try tool_runtime.evaluate.valueToUtf8(allocator, ctx, value);
     }
     if (print_result) {
         if (evaluation.value) |value| {
@@ -858,12 +973,67 @@ fn runSourceImpl(
             try stdout.writeStreamingAll(g_io, "\n");
         }
     }
-    var natural_exit = try tool_runtime.process.emitNaturalExit(allocator, ctx);
-    defer natural_exit.deinit(allocator);
-    if (natural_exit.exception_message) |message| {
-        std.debug.print("home-tool ({s}): {s}\n", .{ build_options.js_engine, message });
+    // Listeners may start new work, which puts off the end; then they are asked again.
+    while (if (app_host) |*h| !h.force_quiesce else true) {
+        const emit = try tool_runtime.evaluate.evaluateUtf8Detailed(
+            allocator,
+            ctx,
+            \\(() => {
+            \\  const { process } = globalThis;
+            \\  if (process._exiting || !process.listenerCount || process.listenerCount('beforeExit') === 0) return null;
+            \\  return () => { process.emit('beforeExit', Number(process.exitCode) || 0); };
+            \\})()
+        ,
+            "home:process-before-exit",
+            1,
+        );
+        defer emit.deinit(allocator);
+        const listener = tool_runtime.extern_fns.JSValueToObject(ctx, emit.value orelse break, null) orelse break;
+        if (!tool_runtime.extern_fns.JSObjectIsFunction(ctx, listener)) break;
+        tool_runtime.extern_fns.JSValueProtect(ctx, @ptrCast(listener));
+        defer tool_runtime.extern_fns.JSValueUnprotect(ctx, @ptrCast(listener));
+        const failure = try timers.invoke(listener, uncaught_handler) orelse
+            try timers.checkpoint(uncaught_handler) orelse
+            if (!(if (app_host) |*h| try h.hasWork(&timers, uncaught_handler) else timers.hasReferences()))
+                break
+            else if (app_host) |*h|
+                try h.runEventLoop(&timers, uncaught_handler)
+            else
+                try timers.drain(uncaught_handler);
+        if (failure) |diagnostic| {
+            defer allocator.free(diagnostic);
+            std.debug.print("error: {s}\n", .{diagnostic});
+            return failedExit(allocator, ctx);
+        }
     }
-    return natural_exit.exit_code;
+    return naturalExit(allocator, ctx);
+}
+
+fn naturalExit(allocator: std.mem.Allocator, ctx: *tool_runtime.opaques.JSContextRef) !u8 {
+    var end = try tool_runtime.process.emitNaturalExit(allocator, ctx);
+    defer end.deinit(allocator);
+    if (end.exception_message) |message| std.debug.print("error: {s}\n", .{message});
+    return end.exit_code;
+}
+
+/// Gives a value the program threw to its `uncaughtException` listeners. Without
+/// one the process reports it and ends. False when neither could happen.
+fn raise(ctx: *tool_runtime.opaques.JSContextRef, uncaught_handler: *tool_runtime.opaques.JSValue, thrown: *tool_runtime.opaques.JSValue) bool {
+    const api = tool_runtime.extern_fns;
+    api.JSValueProtect(ctx, thrown);
+    defer api.JSValueUnprotect(ctx, thrown);
+    const handler = api.JSValueToObject(ctx, uncaught_handler, null) orelse return false;
+    var failure: ?*tool_runtime.opaques.JSValue = null;
+    const arguments = [_]?*tool_runtime.opaques.JSValue{thrown};
+    _ = api.JSObjectCallAsFunction(ctx, handler, null, arguments.len, &arguments, &failure);
+    return failure == null;
+}
+
+/// An uncaught error ends the program with 1, which its `exit` listeners may still see to.
+fn failedExit(allocator: std.mem.Allocator, ctx: *tool_runtime.opaques.JSContextRef) !u8 {
+    const failed = try tool_runtime.evaluate.evaluateUtf8Detailed(allocator, ctx, "if (!process._exiting) process.exitCode = 1;", "home:process-failed", 1);
+    failed.deinit(allocator);
+    return naturalExit(allocator, ctx);
 }
 
 pub fn runUnifiedCli(init: std.process.Init) !void {
@@ -884,10 +1054,19 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try conditions.append(allocator, command["--conditions=".len..]);
         } else if (std.mem.eql(u8, command, "--no-config")) {
             top_no_config = true;
+            g_no_config = true;
         } else if (std.mem.eql(u8, command, "-c") or std.mem.eql(u8, command, "--config")) {
             top_config_path = iterator.next() orelse usage();
+            g_config_path = top_config_path;
         } else if (std.mem.startsWith(u8, command, "--config=")) {
             top_config_path = command["--config=".len..];
+            g_config_path = top_config_path;
+        } else if (std.mem.eql(u8, command, "--preload") or std.mem.eql(u8, command, "--require") or
+            std.mem.eql(u8, command, "--import") or std.mem.eql(u8, command, "-r"))
+        {
+            _ = try parsePreloadFlag(allocator, command, iterator.next());
+        } else if (try parsePreloadFlag(allocator, command, null) == .joined) {
+            // Recorded.
         } else if (parseCheckFlag(command, &check_cli)) {
             // Handled via check_cli.
         } else if (std.mem.eql(u8, command, "--tsconfig-override")) {
@@ -950,7 +1129,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             defer allocator.free(src_json);
             const path_json = try std.json.Stringify.valueAlloc(allocator, virtual_path, .{});
             defer allocator.free(path_json);
-            const driver = try std.fmt.allocPrint(allocator, "Home.evalModule({s}, {s});\n", .{ src_json, path_json });
+            const driver = try std.fmt.allocPrint(allocator, "Home.runProgram(() => Home.evalModule({s}, {s}));\n", .{ src_json, path_json });
             defer allocator.free(driver);
             const code = try runSource(allocator, driver, "home:tool-eval", eval_argv.items, false, true, conditions.items, !is_explicit_eval);
             if (code != 0) std.process.exit(code);
@@ -1255,6 +1434,7 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
                 \\    if (a === '--cwd' && i + 1 < args.length) { rootCwd = path.resolve(rootCwd, args[++i]); continue; }
                 \\    if (a.startsWith('--cwd=')) { rootCwd = path.resolve(rootCwd, a.slice(6)); continue; }
                 \\    if (a.startsWith('-')) continue;
+                \\    if (a === 'run' && i + 1 < args.length) continue;
                 \\    scriptName = a;
                 \\  }
                 \\  if (!scriptName) { console.error('error: missing script name for workspace --filter'); process.exitCode = 1; return; }
@@ -1394,329 +1574,39 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
             try argv.append(allocator, raw_run_args.items[arg_idx]);
         }
 
-        const code = try runSource(allocator, "Home.startModule(process.argv[1]);", entry_path, argv.items, false, true, conditions.items, false);
+        const code = try runSource(allocator, "Home.runProgram(() => Home.startModule(process.argv[1]));", "home:program", argv.items, false, true, conditions.items, false);
         if (code != 0) std.process.exit(code);
         return;
     }
 
     if (std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "t")) {
-        const cwd = try std.process.currentPathAlloc(g_io, allocator);
-        defer allocator.free(cwd);
-        var test_files: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer test_files.deinit(allocator);
-        var preloads: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer preloads.deinit(allocator);
-        var bail = false;
-        var only_failures = false;
-        var run_todo = false;
-        var pass_with_no_tests = false;
-        var no_config = top_no_config;
-        var config_path: ?[]const u8 = top_config_path;
-        var timeout_ms: u64 = 0;
-        var rerun_each: u32 = 1;
-        var name_pattern: ?[]const u8 = null;
-        var reporter: ?[]const u8 = null;
-        var reporter_outfile: ?[]const u8 = null;
-        var outcome_file: ?[]const u8 = null;
-
-        while (iterator.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--bail") or std.mem.eql(u8, arg, "-b")) {
-                bail = true;
-            } else if (std.mem.eql(u8, arg, "--only-failures")) {
-                only_failures = true;
-            } else if (std.mem.eql(u8, arg, "--todo")) {
-                run_todo = true;
-            } else if (std.mem.eql(u8, arg, "--pass-with-no-tests")) {
-                pass_with_no_tests = true;
-            } else if (std.mem.eql(u8, arg, "--no-config")) {
-                no_config = true;
-            } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
-                config_path = iterator.next();
-            } else if (std.mem.startsWith(u8, arg, "--config=")) {
-                config_path = arg["--config=".len..];
-            } else if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--test-name-pattern") or std.mem.eql(u8, arg, "--grep")) {
-                name_pattern = iterator.next();
-            } else if (std.mem.startsWith(u8, arg, "--test-name-pattern=")) {
-                name_pattern = arg["--test-name-pattern=".len..];
-            } else if (std.mem.startsWith(u8, arg, "--grep=")) {
-                name_pattern = arg["--grep=".len..];
-            } else if (std.mem.eql(u8, arg, "--timeout")) {
-                if (iterator.next()) |v| timeout_ms = std.fmt.parseInt(u64, v, 10) catch 0;
-            } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
-                timeout_ms = std.fmt.parseInt(u64, arg["--timeout=".len..], 10) catch 0;
-            } else if (std.mem.eql(u8, arg, "--rerun-each")) {
-                if (iterator.next()) |v| rerun_each = std.fmt.parseInt(u32, v, 10) catch 1;
-            } else if (std.mem.startsWith(u8, arg, "--rerun-each=")) {
-                rerun_each = std.fmt.parseInt(u32, arg["--rerun-each=".len..], 10) catch 1;
-            } else if (std.mem.eql(u8, arg, "--reporter")) {
-                reporter = iterator.next();
-            } else if (std.mem.startsWith(u8, arg, "--reporter=")) {
-                reporter = arg["--reporter=".len..];
-            } else if (std.mem.eql(u8, arg, "--reporter-outfile")) {
-                reporter_outfile = iterator.next();
-            } else if (std.mem.startsWith(u8, arg, "--reporter-outfile=")) {
-                reporter_outfile = arg["--reporter-outfile=".len..];
-            } else if (std.mem.eql(u8, arg, "--preload") or std.mem.eql(u8, arg, "-r")) {
-                if (iterator.next()) |v| try preloads.append(allocator, v);
-            } else if (std.mem.startsWith(u8, arg, "--preload=")) {
-                const v = arg["--preload=".len..];
-                if (v.len > 0) try preloads.append(allocator, v);
-            } else if (std.mem.startsWith(u8, arg, "-r=")) {
-                const v = arg["-r=".len..];
-                if (v.len > 0) try preloads.append(allocator, v);
-            } else if (std.mem.eql(u8, arg, "--outcome-file")) {
-                outcome_file = iterator.next();
-            } else if (std.mem.startsWith(u8, arg, "--outcome-file=")) {
-                outcome_file = arg["--outcome-file=".len..];
-            } else if (std.mem.startsWith(u8, arg, "-")) {
-                continue;
-            } else {
-                try test_files.append(allocator, arg);
-            }
-        }
-        // When flags such as `--preload` are given with no explicit path, match
-        // `bun test` by discovering test files under the current directory.
-        if (test_files.items.len == 0) {
-            try test_files.append(allocator, ".");
-        }
-        // Recursive native test file discovery when a directory target is passed (#703, #202)
-        var discovered: std.ArrayListUnmanaged([]u8) = .empty;
-        defer {
-            for (discovered.items) |p| allocator.free(p);
-            discovered.deinit(allocator);
-        }
-        for (test_files.items) |target| {
-            const resolved = try std.fs.path.resolve(allocator, &.{ cwd, target });
-            if (std.Io.Dir.cwd().openDir(g_io, resolved, .{ .iterate = true })) |dir_handle| {
-                var dir = dir_handle;
-                defer dir.close(g_io);
-                var walker = try dir.walk(allocator);
-                defer walker.deinit();
-                while (try walker.next(g_io)) |entry| {
-                    if (entry.kind != .file) continue;
-                    if (std.mem.indexOf(u8, entry.path, "node_modules") != null or std.mem.indexOf(u8, entry.path, ".git") != null) continue;
-                    const base = entry.basename;
-                    const is_test = std.mem.endsWith(u8, base, ".test.ts") or
-                        std.mem.endsWith(u8, base, ".test.tsx") or
-                        std.mem.endsWith(u8, base, ".test.js") or
-                        std.mem.endsWith(u8, base, ".test.jsx") or
-                        std.mem.endsWith(u8, base, ".test.mts") or
-                        std.mem.endsWith(u8, base, ".test.mjs") or
-                        std.mem.endsWith(u8, base, ".test.cts") or
-                        std.mem.endsWith(u8, base, ".test.cjs") or
-                        std.mem.endsWith(u8, base, ".spec.ts") or
-                        std.mem.endsWith(u8, base, ".spec.tsx") or
-                        std.mem.endsWith(u8, base, ".spec.js") or
-                        std.mem.endsWith(u8, base, ".spec.jsx") or
-                        std.mem.endsWith(u8, base, ".spec.mts") or
-                        std.mem.endsWith(u8, base, ".spec.mjs") or
-                        std.mem.endsWith(u8, base, ".spec.cts") or
-                        std.mem.endsWith(u8, base, ".spec.cjs");
-                    if (is_test) {
-                        const full = try std.fs.path.join(allocator, &.{ resolved, entry.path });
-                        try discovered.append(allocator, full);
-                    }
-                }
-                allocator.free(resolved);
-            } else |_| {
-                try discovered.append(allocator, resolved);
-            }
-        }
-        std.mem.sort([]u8, discovered.items, {}, struct {
-            fn lt(_: void, a: []u8, b: []u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lt);
-        if (discovered.items.len == 0) {
-            if (pass_with_no_tests) return;
-            usage();
-        }
-
-        // Build per-run JSON options passed to __home_tool_test_options (#876, #901, #722)
-        var opts_buf: std.ArrayList(u8) = .empty;
-        defer opts_buf.deinit(allocator);
-        try opts_buf.appendSlice(allocator, "globalThis.__home_tool_test_options = {");
-        try opts_buf.print(allocator, "bail:{s},onlyFailures:{s},todo:{s},passWithNoTests:{s},noConfig:{s},timeout:{d},rerunEach:{d}", .{
-            if (bail) "true" else "false",
-            if (only_failures) "true" else "false",
-            if (run_todo) "true" else "false",
-            if (pass_with_no_tests) "true" else "false",
-            if (no_config) "true" else "false",
-            timeout_ms,
-            rerun_each,
-        });
-        if (name_pattern) |pat| {
-            try opts_buf.appendSlice(allocator, ",testNamePattern:");
-            try opts_buf.append(allocator, '"');
-            for (pat) |ch| {
-                if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
-                try opts_buf.append(allocator, ch);
-            }
-            try opts_buf.append(allocator, '"');
-        }
-        if (reporter) |rep| {
-            try opts_buf.appendSlice(allocator, ",reporter:");
-            try opts_buf.append(allocator, '"');
-            try opts_buf.appendSlice(allocator, rep);
-            try opts_buf.append(allocator, '"');
-        }
-        if (reporter_outfile) |outf| {
-            try opts_buf.appendSlice(allocator, ",reporterOutfile:");
-            try opts_buf.append(allocator, '"');
-            for (outf) |ch| {
-                if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
-                try opts_buf.append(allocator, ch);
-            }
-            try opts_buf.append(allocator, '"');
-        }
-        if (outcome_file) |of| {
-            try opts_buf.appendSlice(allocator, ",outcomeFile:");
-            try opts_buf.append(allocator, '"');
-            for (of) |ch| {
-                if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
-                try opts_buf.append(allocator, ch);
-            }
-            try opts_buf.append(allocator, '"');
-        }
-        if (config_path) |cfgp| {
-            try opts_buf.appendSlice(allocator, ",configPath:");
-            try opts_buf.append(allocator, '"');
-            for (cfgp) |ch| {
-                if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
-                try opts_buf.append(allocator, ch);
-            }
-            try opts_buf.append(allocator, '"');
-        }
-        if (preloads.items.len > 0) {
-            try opts_buf.appendSlice(allocator, ",preloads:[");
-            for (preloads.items, 0..) |pre, idx| {
-                if (idx > 0) try opts_buf.append(allocator, ',');
-                var owned_pre: ?[]u8 = null;
-                defer if (owned_pre) |p| allocator.free(p);
-                const resolved_pre: []const u8 = if (std.mem.startsWith(u8, pre, ".") or std.mem.startsWith(u8, pre, "/")) blk: {
-                    const rp = try std.fs.path.resolve(allocator, &.{ cwd, pre });
-                    owned_pre = rp;
-                    break :blk rp;
-                } else blk: {
-                    // Check if a relative file exists in cwd; otherwise pass specifier through for node_modules resolution.
-                    const candidate = try std.fs.path.resolve(allocator, &.{ cwd, pre });
-                    if (std.Io.Dir.cwd().access(g_io, candidate, .{})) |_| {
-                        owned_pre = candidate;
-                        break :blk candidate;
-                    } else |_| {
-                        allocator.free(candidate);
-                        break :blk pre;
-                    }
-                };
-                try opts_buf.append(allocator, '"');
-                for (resolved_pre) |ch| {
-                    if (ch == '"' or ch == '\\') try opts_buf.append(allocator, '\\');
-                    try opts_buf.append(allocator, ch);
-                }
-                try opts_buf.append(allocator, '"');
-            }
-            try opts_buf.append(allocator, ']');
-        }
-        try opts_buf.appendSlice(allocator, "};\n");
-
-        const test_driver_body =
-            \\(() => {
-            \\  let settled = false;
-            \\  let failure = undefined;
-            \\  let hasFailure = false;
-            \\  const opts = globalThis.__home_tool_test_options || {};
-            \\  const discoverBunfig = globalThis.__home_tool_discover_bunfig_preloads;
-            \\  delete globalThis.__home_tool_discover_bunfig_preloads;
-            \\  const quiesceTestLoop = globalThis.__home_tool_quiesce_test_loop;
-            \\  delete globalThis.__home_tool_quiesce_test_loop;
-            \\  const runTests = globalThis.__home_tool_run_bun_tests;
-            \\  delete globalThis.__home_tool_run_bun_tests;
-            \\  const bunfigPreloads = typeof discoverBunfig === 'function' ? discoverBunfig(Boolean(opts.noConfig), opts.configPath || '') : [];
-            \\  const cliPreloads = Array.isArray(opts.preloads) ? opts.preloads : [];
-            \\  const allPreloads = [...bunfigPreloads, ...cliPreloads];
-            \\  let check = null;
-            \\  const startEntry = () => {
-            \\    check = Home.startModule(process.argv[1]);
-            \\    return Promise.resolve(check && check.promise).then(() => {
-            \\      if (typeof check === 'function') check();
-            \\    });
-            \\  };
-            \\  let ready;
-            \\  try {
-            \\    let chain = null;
-            \\    for (let i = 0; i < allPreloads.length; i++) {
-            \\      const spec = allPreloads[i];
-            \\      if (chain) {
-            \\        chain = chain.then(() => {
-            \\          const pc = Home.startModule(spec);
-            \\          return Promise.resolve(pc && pc.promise).then(() => {
-            \\            if (typeof pc === 'function') pc();
-            \\          });
-            \\        });
-            \\      } else {
-            \\        const pc = Home.startModule(spec);
-            \\        if (pc && pc.promise) {
-            \\          chain = Promise.resolve(pc.promise).then(() => {
-            \\            if (typeof pc === 'function') pc();
-            \\          });
-            \\        } else if (typeof pc === 'function') {
-            \\          pc();
-            \\        }
-            \\      }
-            \\    }
-            \\    ready = chain ? chain.then(startEntry) : startEntry();
-            \\  } catch (syncErr) {
-            \\    ready = Promise.reject(syncErr);
-            \\  }
-            \\  ready.then(() => runTests(opts)).then(stats => {
-            \\    settled = true;
-            \\    if (opts.reporter === 'junit' && typeof stats.formatJunitXml === 'function') {
-            \\      const xml = stats.formatJunitXml(process.argv[1]);
-            \\      if (opts.reporterOutfile) {
-            \\        require('node:fs').writeFileSync(opts.reporterOutfile, xml);
-            \\      } else {
-            \\        console.log(xml);
-            \\      }
-            \\    }
-            \\    const outFile = opts.outcomeFile || (process.env && process.env.HOME_TEST_OUTCOME_FILE);
-            \\    if (outFile) {
-            \\      const record = JSON.stringify({
-            \\        file: process.argv[1],
-            \\        pass: stats.pass,
-            \\        fail: stats.fail,
-            \\        skip: stats.skip,
-            \\        todo: stats.todo,
-            \\        filtered: stats.filtered || 0,
-            \\        durationMs: stats.durationMs || 0,
-            \\        cases: stats.cases || [],
-            \\      }) + '\n';
-            \\      require('node:fs').appendFileSync(outFile, record);
-            \\    }
-            \\    if (stats.fail > 0) {
-            \\      console.error(`FAIL ${process.argv[1]} (${stats.pass} pass, ${stats.fail} fail, ${stats.skip} skip)`);
-            \\      process.exitCode = 1;
-            \\    } else if (!opts.onlyFailures) {
-            \\      const filt = stats.filtered ? `, ${stats.filtered} filtered` : '';
-            \\      console.log(`PASS ${process.argv[1]} (${stats.pass} pass, ${stats.skip} skip, ${stats.todo} todo${filt})`);
-            \\    }
-            \\    const totalCases = (stats.pass || 0) + (stats.fail || 0) + (stats.skip || 0) + (stats.todo || 0);
-            \\    if (totalCases > 0 && typeof quiesceTestLoop === 'function') quiesceTestLoop();
-            \\  }, err => {
-            \\    settled = true;
-            \\    hasFailure = true;
-            \\    failure = err;
-            \\    if (typeof quiesceTestLoop === 'function') quiesceTestLoop();
-            \\  });
-            \\  return () => {
-            \\    if (hasFailure) throw failure;
-            \\    if (!settled) {
-            \\      if (typeof check === 'function') check();
-            \\      throw new Error('Test runner did not settle before exit');
-            \\    }
-            \\  };
-            \\})();
-        ;
-        try opts_buf.appendSlice(allocator, test_driver_body);
+        var test_args: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer test_args.deinit(allocator);
+        for (g_preloads.items) |file| try test_args.appendSlice(allocator, &.{ "--preload", file });
+        while (iterator.next()) |arg| try test_args.append(allocator, arg);
+        const plan_input = try std.json.Stringify.valueAlloc(allocator, .{
+            .args = test_args.items,
+            .configPath = top_config_path orelse "",
+            .noConfig = top_no_config,
+        }, .{});
+        defer allocator.free(plan_input);
+        const plan_text = try evaluateForText(allocator, test_plan_driver, "home:test-plan", &.{ "home", "home:test-plan", plan_input });
+        defer allocator.free(plan_text);
+        const Plan = struct {
+            files: []const struct { path: []const u8, about: []const u8 },
+            options: []const u8,
+            conditions: []const []const u8,
+            envFiles: []const []const u8,
+            noEnvFile: bool,
+            tsconfig: ?[]const u8,
+        };
+        const parsed_plan = try std.json.parseFromSlice(Plan, allocator, plan_text, .{});
+        defer parsed_plan.deinit();
+        const plan = parsed_plan.value;
+        try conditions.appendSlice(allocator, plan.conditions);
+        try g_env_files.appendSlice(allocator, plan.envFiles);
+        if (plan.noEnvFile) g_no_env_file = true;
+        if (plan.tsconfig) |file| g_tsconfig_override = file;
 
         // `bun test` defaults NODE_ENV before it reads the environment files.
         const node_env = std.c.getenv("NODE_ENV");
@@ -1729,16 +1619,37 @@ pub fn runUnifiedCli(init: std.process.Init) !void {
         g_test_default_utc = tz_env == null or std.mem.span(tz_env.?).len == 0;
         defer g_test_default_utc = false;
 
+        // Each file hands the totals so far on to the next.
+        const totals_of = struct {
+            bailed: bool,
+        };
+        var totals: []const u8 = try allocator.dupe(u8, "null");
+        defer allocator.free(totals);
         var any_failed = false;
-        for (discovered.items) |entry_path| {
-            const argv = [_][]const u8{ program, entry_path };
-            const code = try runSource(allocator, opts_buf.items, entry_path, &argv, false, true, conditions.items, true);
-            if (code != 0) {
-                any_failed = true;
-                if (bail) break;
-            }
+        for (plan.files) |file| {
+            const argv = [_][]const u8{ program, file.path };
+            const driver = try std.fmt.allocPrint(allocator, "const __homeTestInput = {{ options: {s}, totals: {s}, file: {s} }};\n{s}\n{s}", .{
+                plan.options, totals, file.about, @embedFile("tool_test_report.js"), @embedFile("tool_test_driver.js"),
+            });
+            defer allocator.free(driver);
+            const code = try runSource(allocator, driver, "home:test-file", &argv, false, true, conditions.items, true);
+            if (code != 0) any_failed = true;
+            // Without totals the file never got to its end, and has said why.
+            const updated = g_completion_text orelse continue;
+            g_completion_text = null;
+            allocator.free(totals);
+            totals = updated;
+            const parsed = try std.json.parseFromSlice(totals_of, allocator, totals, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            if (parsed.value.bailed) break;
         }
-        if (any_failed) std.process.exit(1);
+        const finish = try std.fmt.allocPrint(allocator, "{s}\nString(__homeTestReport.finish({s}, {s} || __homeTestReport.empty()));", .{
+            @embedFile("tool_test_report.js"), plan.options, totals,
+        });
+        defer allocator.free(finish);
+        const code_text = try evaluateForText(allocator, finish, "home:test-summary", &.{ "home", "home:test-summary" });
+        defer allocator.free(code_text);
+        if (any_failed or !std.mem.eql(u8, code_text, "0")) std.process.exit(1);
         return;
     }
 

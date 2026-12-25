@@ -10,6 +10,7 @@ Executes:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import concurrent.futures
 import json
 import os
@@ -20,6 +21,33 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+# A test that needs more than this is leaking, and would take the host with it.
+MEMORY_LIMIT_MB = 1536
+
+
+class RusageInfo(ctypes.Structure):
+    """struct rusage_info_v0; ri_phys_footprint also counts compressed pages, which rss leaves out."""
+
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
+        (name, ctypes.c_uint64)
+        for name in ("user", "system", "idle_wakeups", "interrupt_wakeups", "pageins", "wired", "resident", "footprint", "start", "exit")
+    ]
+
+
+def footprint_kb(pid: int, rss_kb: int) -> int:
+    if sys.platform != "darwin":
+        return rss_kb
+    info = RusageInfo()
+    libc = ctypes.CDLL(None)
+    return info.footprint // 1024 if libc.proc_pid_rusage(pid, 0, ctypes.byref(info)) == 0 else rss_kb
+
+
+def group_memory_mb(pgid: int) -> int:
+    listing = subprocess.run(["ps", "-axo", "pid=,pgid=,rss="], capture_output=True, text=True).stdout
+    rows = (line.split() for line in listing.splitlines())
+    return sum(footprint_kb(int(row[0]), int(row[2])) for row in rows if len(row) == 3 and row[1] == str(pgid)) // 1024
 
 
 def run_process_group(
@@ -37,20 +65,59 @@ def run_process_group(
         start_new_session=True,
     )
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, stdout, stderr
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.communicate()
-        return 124, "", f"TIMEOUT after {timeout}s"
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=min(0.3, max(0.01, deadline - time.monotonic())))
+                return proc.returncode, stdout, stderr
+            except subprocess.TimeoutExpired:
+                used = group_memory_mb(proc.pid)
+                if used > MEMORY_LIMIT_MB:
+                    reason = 125, f"used {used} MB, over the {MEMORY_LIMIT_MB} MB limit"
+                elif time.monotonic() >= deadline:
+                    reason = 124, f"TIMEOUT after {timeout}s"
+                else:
+                    continue
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            return reason[0], "", reason[1]
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def kill_leftovers(home_tool: Path, before: set[int]) -> list[str]:
+    """Kill processes of the runtime under test that outlived their test.
+
+    A test may start a detached child in its own session, which killing the
+    test's process group does not reach. Left alone it can grow without bound.
+    Only orphans running `home_tool` that did not exist before are considered.
+    """
+    leftovers = []
+    for pid, ppid, command in runtime_processes(home_tool):
+        if ppid != 1 or pid in before:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            continue
+        leftovers.append(command)
+    return leftovers
+
+
+def runtime_processes(home_tool: Path) -> list[tuple[int, int, str]]:
+    listing = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    found = []
+    for line in listing.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[2].split(" ", 1)[0] == str(home_tool):
+            found.append((int(parts[0]), int(parts[1]), parts[2]))
+    return found
 
 
 def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int = 30) -> tuple[str, int, str, float]:
@@ -61,15 +128,23 @@ def run_test_file(home_tool: Path, path: Path, mode: str = "test", timeout: int 
         env["NODE_TEST_DIR"] = tmpdir
         env["NODE_TEST_TMPDIR"] = tmpdir
         env["TEST_SERIAL_ID"] = str(os.getpid())
+        before = {pid for pid, _, _ in runtime_processes(home_tool)}
         rc, stdout, stderr = run_process_group(cmd, timeout=timeout, env=env)
         if rc == -9:
             # External host OOM guard SIGKILL during transient memory pressure;
             # retry once after a short pause without masking real test failures.
             time.sleep(1.0)
             rc, stdout, stderr = run_process_group(cmd, timeout=timeout, env=env)
+        leftovers = kill_leftovers(home_tool, before)
         dt = time.monotonic() - t0
+        if leftovers and rc == 0:
+            rc, stderr = 1, f"{stderr}\nleft a process running: {leftovers[0][:200]}"
         out = (stdout + "\n" + stderr).strip().splitlines()
         summary = out[-1] if out else ""
+        # The report ends with one count per line.
+        counts = re.findall(r"^ (\d+ (?:pass|fail|skip|todo|errors?))$", stderr, re.M)
+        if mode == "test" and counts:
+            summary = f"({', '.join(counts)})"
         return (str(path), rc, summary, dt)
 
 
@@ -157,6 +232,7 @@ def main() -> None:
         print(f"=== Curated upstream Bun & Node.js tests ({len(entries)} files) ===", flush=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             futs = []
+            missing = 0
             for entry in entries:
                 if isinstance(entry, str):
                     rel_path, mode = entry, "test"
@@ -164,9 +240,18 @@ def main() -> None:
                     rel_path, mode = entry["path"], entry.get("mode", "test")
                 full = repo_root / rel_path
                 if not full.is_file():
+                    total_files += 1
+                    missing += 1
                     failures.append(f"missing upstream test: {rel_path}")
+                    print(f"FAIL  {rel_path:65s} file is missing", flush=True)
                     continue
                 futs.append((rel_path, pool.submit(run_test_file, home_tool, full, mode, 20)))
+            if missing:
+                print(
+                    f"{missing} pinned test files are not in this checkout. "
+                    "If it is sparse, include packages/runtime/test/test/.",
+                    flush=True,
+                )
             for rel_path, fut in futs:
                 _, rc, msg, dt = fut.result()
                 total_files += 1

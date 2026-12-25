@@ -1351,13 +1351,29 @@ pub fn pow(base: f64, exponent: f64) f64 {
     return std.math.pow(f64, base, exponent);
 }
 
+/// The C library's `pow`, as Bun uses: `std.math.pow` can differ in the last digit.
 pub fn powf(base: anytype, exponent: anytype) @TypeOf(base) {
     const T = @TypeOf(base);
-    return std.math.pow(T, base, @as(T, @floatCast(exponent)));
+    const libc = struct {
+        extern "c" fn powf(f32, f32) f32;
+        extern "c" fn pow(f64, f64) f64;
+    };
+    const power = if (@typeInfo(@TypeOf(exponent)) == .int or @typeInfo(@TypeOf(exponent)) == .comptime_int) @as(T, @floatFromInt(exponent)) else @as(T, @floatCast(exponent));
+    return switch (T) {
+        f32 => libc.powf(base, power),
+        f64 => libc.pow(base, power),
+        else => @compileError("powf: unsupported type " ++ @typeName(T)),
+    };
 }
 
 pub fn clamp(value: anytype, lower: anytype, upper: anytype) @TypeOf(value) {
-    return std.math.clamp(value, @as(@TypeOf(value), @floatCast(lower)), @as(@TypeOf(value), @floatCast(upper)));
+    const T = @TypeOf(value);
+    const min: T = @floatCast(lower);
+    const max: T = @floatCast(upper);
+    // Not `std.math.clamp`: a NaN has to stay one, as in Bun.
+    if (value < min) return min;
+    if (value > max) return max;
+    return value;
 }
 
 pub const U32HashMapContext = struct {

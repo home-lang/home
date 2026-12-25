@@ -1,13 +1,8 @@
-// Copied from bun/src/css/rules/starting_style.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Imports rewritten: @import("../css_parser.zig") → @import("../css_parser_stub.zig").
-// `CssRuleList(R)` resolves via the stub. Body method calls trip
-// `@compileError` until css_parser ports.
-
 pub const css = @import("../css_parser.zig");
 const Printer = css.Printer;
 const PrintErr = css.PrintErr;
 const Location = css.css_rules.Location;
+const style = css.css_rules.style;
 const CssRuleList = css.CssRuleList;
 
 /// A [@starting-style](https://drafts.csswg.org/css-transitions-2/#defining-before-change-style-the-starting-style-rule) rule.
@@ -41,6 +36,8 @@ pub fn StartingStyleRule(comptime R: type) type {
     };
 }
 
+const std = @import("std");
+
 test "StartingStyleRule generic instantiates" {
     const Inst = StartingStyleRule(u8);
     const r = Inst{
@@ -59,5 +56,3 @@ test "StartingStyleRule.deepClone shallow copy" {
     const cloned = r.deepClone(std.testing.allocator);
     try std.testing.expectEqual(r.loc.line, cloned.loc.line);
 }
-
-const std = @import("std");

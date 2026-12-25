@@ -12,6 +12,8 @@ const Value = types.JSValue;
 const Object = types.JSObject;
 
 extern "c" fn ZJSValueGetBrand(?*Context, ?*Value) c_int;
+extern "c" fn ZJSReadableStreamIsDisturbed(?*Context, ?*Value) c_int;
+extern "c" fn ZJSWeakCollectionGetSize(?*Context, ?*Value) i64;
 extern "c" fn ZJSPromiseGetState(?*Context, ?*Value, ?*?*Value) c_int;
 extern "c" fn ZJSProxyGetDetails(?*Context, ?*Value, ?*?*Value, ?*?*Value) bool;
 extern "c" fn ZJSIteratorPreview(?*Context, ?*Value, ?*bool, api.ExceptionRef) ?*Value;
@@ -38,6 +40,18 @@ fn promiseState(ctx: ?*Context, _: ?*Object, _: ?*Object, count: usize, args: [*
     const state = ZJSPromiseGetState(c, argument(count, args, 0), &result);
     if (state < 0) return api.JSValueMakeUndefined(c);
     return pair(c, api.JSValueMakeNumber(c, @floatFromInt(state)), result, exception);
+}
+
+/// `(value) => 1 | 0 | -1`: whether a ReadableStream was read from or cancelled.
+fn streamDisturbed(ctx: ?*Context, _: ?*Object, _: ?*Object, count: usize, args: [*c]const ?*Value, _: api.ExceptionRef) callconv(.c) ?*Value {
+    const c = ctx orelse return null;
+    return api.JSValueMakeNumber(c, @floatFromInt(ZJSReadableStreamIsDisturbed(c, argument(count, args, 0))));
+}
+
+/// `(value) => number`: the entries of a WeakMap or WeakSet, or -1.
+fn weakSize(ctx: ?*Context, _: ?*Object, _: ?*Object, count: usize, args: [*c]const ?*Value, _: api.ExceptionRef) callconv(.c) ?*Value {
+    const c = ctx orelse return null;
+    return api.JSValueMakeNumber(c, @floatFromInt(ZJSWeakCollectionGetSize(c, argument(count, args, 0))));
 }
 
 /// `(value) => [target, handler] | undefined`, both null once revoked.
@@ -137,5 +151,7 @@ pub fn install(ctx: *Context, global: *types.JSGlobalObject) void {
     callback.registerCallback(ctx, global, "__home_tool_promise_state", promiseState);
     callback.registerCallback(ctx, global, "__home_tool_proxy_details", proxyDetails);
     callback.registerCallback(ctx, global, "__home_tool_iterator_preview", iteratorPreview);
+    callback.registerCallback(ctx, global, "__home_tool_stream_disturbed", streamDisturbed);
+    callback.registerCallback(ctx, global, "__home_tool_weak_size", weakSize);
     callback.registerCallback(ctx, global, "__home_tool_console_write", consoleWrite);
 }

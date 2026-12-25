@@ -22,8 +22,13 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
         minified_js.tool_tty ++ "\n;\n" ++
         minified_js.tool_streams ++ "\n;\n" ++
         minified_js.tool_zlib ++ "\n;\n" ++
+        minified_js.tool_digest ++ "\n;\n" ++
+        minified_js.tool_data_formats ++ "\n;\n" ++
+        minified_js.tool_api_extras ++ "\n;\n" ++
+        minified_js.tool_archive ++ "\n;\n" ++
         minified_js.tool_glob ++ "\n;\n" ++
         minified_js.tool_file ++ "\n;\n" ++
+        minified_js.tool_blob ++ "\n;\n" ++
         minified_js.tool_async_hooks ++ "\n;\n" ++
         minified_js.tool_performance ++ "\n;\n" ++
         minified_js.tool_markdown ++ "\n;\n" ++
@@ -48,9 +53,10 @@ fn installImpl(allocator: std.mem.Allocator, ctx: *opaques.JSContextRef, comptim
 
     if (include_compat) {
         const compat_bundle = core_prefix ++
-            (if (!is_app) minified_js.tool_bun_test ++ "\n;\n" else "") ++
+            (if (!is_app) minified_js.tool_test_runner ++ "\n;\n" ++ minified_js.tool_snapshots ++ "\n;\n" ++ minified_js.tool_text_diff ++ "\n;\n" ++ minified_js.tool_expect ++ "\n;\n" ++ minified_js.tool_bun_test ++ "\n;\n" else "") ++
             minified_js.tool_net_dgram ++ "\n;\n" ++
             minified_js.tool_http_wire ++ "\n;\n" ++
+            minified_js.tool_tls ++ "\n;\n" ++
             minified_js.tool_node_compat_ext ++ "\n;\n" ++
             minified_js.tool_builtins;
         _ = evalBuiltin(allocator, ctx, compat_bundle, "home:tool-builtins-compat-bundle");

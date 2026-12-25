@@ -18,10 +18,13 @@ globalThis.__home_tool_inspect_factory = function(createNodePort, createBunPort)
     };
   };
   const brandOf = take('__home_tool_value_brand');
+  const hasBrands = available;
   const promiseDetails = take('__home_tool_promise_state');
   const proxyDetails = take('__home_tool_proxy_details');
   const previewIterator = take('__home_tool_iterator_preview');
   const writeOutput = take('__home_tool_console_write');
+  const streamDisturbed = take('__home_tool_stream_disturbed');
+  const weakSize = take('__home_tool_weak_size');
 
   // ZJSValueBrand in zig-js/Extensions.h.
   const PROXY = 1, PROMISE = 2, DATE = 3, REGEXP = 4, ERROR = 5, MAP = 6, SET = 7, WEAK_MAP = 8, WEAK_SET = 9,
@@ -37,6 +40,16 @@ globalThis.__home_tool_inspect_factory = function(createNodePort, createBunPort)
   // no engine brand exists: a prototype, or a key's own shape, identifies them.
   const isInstance = (value, constructor) => typeof value === 'object' && value !== null &&
     typeof constructor === 'function' && isPrototypeOf(constructor.prototype, value);
+
+  // Other engines still tell buffers apart, through a getter that rejects anything else.
+  const lengthOf = (constructor) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(constructor.prototype, 'byteLength').get);
+  const bufferLength = lengthOf(ArrayBuffer);
+  const sharedLength = typeof SharedArrayBuffer === 'function' ? lengthOf(SharedArrayBuffer) : null;
+  const accepts = (length, value) => {
+    try { length(value); return true; } catch { return false; }
+  };
+  const isArrayBuffer = hasBrands ? (value) => brandOf(value) === ARRAY_BUFFER : (value) => accepts(bufferLength, value);
+  const isSharedArrayBuffer = hasBrands ? (value) => brandOf(value) === SHARED_ARRAY_BUFFER : (value) => sharedLength !== null && accepts(sharedLength, value);
 
   const types = {
     isExternal() { return false; },
@@ -60,12 +73,12 @@ globalThis.__home_tool_inspect_factory = function(createNodePort, createBunPort)
     isSetIterator(value) { return brandOf(value) === SET_ITERATOR; },
     isWeakMap(value) { return brandOf(value) === WEAK_MAP; },
     isWeakSet(value) { return brandOf(value) === WEAK_SET; },
-    isArrayBuffer(value) { return brandOf(value) === ARRAY_BUFFER; },
+    isArrayBuffer(value) { return isArrayBuffer(value); },
     isDataView(value) { return brandOf(value) === DATA_VIEW; },
-    isSharedArrayBuffer(value) { return brandOf(value) === SHARED_ARRAY_BUFFER; },
+    isSharedArrayBuffer(value) { return isSharedArrayBuffer(value); },
     isProxy(value) { return brandOf(value) === PROXY; },
     isModuleNamespaceObject(value) { return brandOf(value) === MODULE_NAMESPACE; },
-    isAnyArrayBuffer(value) { const brand = brandOf(value); return brand === ARRAY_BUFFER || brand === SHARED_ARRAY_BUFFER; },
+    isAnyArrayBuffer(value) { return isArrayBuffer(value) || isSharedArrayBuffer(value); },
     isCryptoKey(value) { return isInstance(value, globalThis.CryptoKey); },
     isEventTarget(value) { return isInstance(value, globalThis.EventTarget); },
     isKeyObject(value) { return typeof value === 'object' && value !== null && typeof value.asymmetricKeyType !== 'undefined'; },
@@ -90,9 +103,14 @@ globalThis.__home_tool_inspect_factory = function(createNodePort, createBunPort)
     return colors[fd] = enabled;
   }
 
+  /** Set once the parts they come from exist. */
+  const hooks = { fileRef: undefined, matcher: undefined, waitForPromise: undefined, stopWaiting: undefined };
   return {
     types,
     available,
+    hooks,
+    /** Whether a web stream was ever read from or cancelled. */
+    isDisturbed: stream => available && streamDisturbed(stream) === 1,
     create({ isatty, env, cwd, timerInfo, buffer, builtins }) {
       const shared = {
         types,
@@ -127,6 +145,8 @@ globalThis.__home_tool_inspect_factory = function(createNodePort, createBunPort)
         inspect: node.inspect,
         write: writeOutput,
         timerInfo,
+        fileRef: value => hooks.fileRef && hooks.fileRef(value),
+        matcherOf: value => hooks.matcher && hooks.matcher(value),
         // Modules run under an internal URL; name the file the user wrote.
         mapFrame(frame) {
           if (typeof frame.url !== 'string') return frame;
@@ -136,11 +156,20 @@ globalThis.__home_tool_inspect_factory = function(createNodePort, createBunPort)
           }
           return { ...frame, url };
         },
+        sourceLines(url, line, count) {
+          if (!url.startsWith('/') || line < 1) return undefined;
+          let text;
+          try { text = builtins.fs.readFileSync(url, 'utf8'); } catch { return undefined; }
+          const lines = text.split('\n');
+          return line > lines.length ? undefined : lines.slice(Math.max(line - count, 0), line);
+        },
       });
       return {
         node,
         bun,
         promiseState: shared.promiseState,
+        weakSize,
+        enableColors: shared.enableColors,
       };
     },
   };

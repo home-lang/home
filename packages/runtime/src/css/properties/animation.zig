@@ -4,12 +4,9 @@ const SmallList = css.SmallList;
 const Printer = css.Printer;
 const PrintErr = css.PrintErr;
 
-const LengthPercentage = css.css_values.length.LengthPercentage;
 const CustomIdent = css.css_values.ident.CustomIdent;
 const CSSString = css.css_values.string.CSSString;
 const CSSNumber = css.css_values.number.CSSNumber;
-const LengthPercentageOrAuto = css.css_values.length.LengthPercentageOrAuto;
-const Size2D = css.css_values.size.Size2D;
 const DashedIdent = css.css_values.ident.DashedIdent;
 const Time = css.css_values.time.Time;
 const EasingFunction = css.css_values.easing.EasingFunction;
@@ -41,28 +38,8 @@ pub const Animation = struct {
     /// The animation timeline.
     timeline: AnimationTimeline,
 
-    pub const PropertyFieldMap = .{
-        .name = css.PropertyIdTag.@"animation-name",
-        .duration = css.PropertyIdTag.@"animation-duration",
-        .timing_function = css.PropertyIdTag.@"animation-timing-function",
-        .iteration_count = css.PropertyIdTag.@"animation-iteration-count",
-        .direction = css.PropertyIdTag.@"animation-direction",
-        .play_state = css.PropertyIdTag.@"animation-play-state",
-        .delay = css.PropertyIdTag.@"animation-delay",
-        .fill_mode = css.PropertyIdTag.@"animation-fill-mode",
-        .timeline = css.PropertyIdTag.@"animation-timeline",
-    };
-
-    pub const VendorPrefixMap = .{
-        .name = true,
-        .duration = true,
-        .timing_function = true,
-        .iteration_count = true,
-        .direction = true,
-        .play_state = true,
-        .delay = true,
-        .fill_mode = true,
-    };
+    // The animation longhands other than `animation-name` stay unparsed, so there is no shorthand to
+    // longhand mapping yet.
 
     pub fn parse(input: *css.Parser) css.Result(@This()) {
         var name: ?AnimationName = null;
@@ -77,55 +54,55 @@ pub const Animation = struct {
 
         while (true) {
             if (duration == null) {
-                if (input.tryParse(Time.parse, .{})) |value| {
+                if (input.tryParse(Time.parse, .{}).asValue()) |value| {
                     duration = value;
                     continue;
                 }
             }
             if (timing_function == null) {
-                if (input.tryParse(EasingFunction.parse, .{})) |value| {
+                if (input.tryParse(EasingFunction.parse, .{}).asValue()) |value| {
                     timing_function = value;
                     continue;
                 }
             }
             if (delay == null) {
-                if (input.tryParse(Time.parse, .{})) |value| {
+                if (input.tryParse(Time.parse, .{}).asValue()) |value| {
                     delay = value;
                     continue;
                 }
             }
             if (iteration_count == null) {
-                if (input.tryParse(AnimationIterationCount.parse, .{})) |value| {
+                if (input.tryParse(AnimationIterationCount.parse, .{}).asValue()) |value| {
                     iteration_count = value;
                     continue;
                 }
             }
             if (direction == null) {
-                if (input.tryParse(AnimationDirection.parse, .{})) |value| {
+                if (input.tryParse(AnimationDirection.parse, .{}).asValue()) |value| {
                     direction = value;
                     continue;
                 }
             }
             if (fill_mode == null) {
-                if (input.tryParse(AnimationFillMode.parse, .{})) |value| {
+                if (input.tryParse(AnimationFillMode.parse, .{}).asValue()) |value| {
                     fill_mode = value;
                     continue;
                 }
             }
             if (play_state == null) {
-                if (input.tryParse(AnimationPlayState.parse, .{})) |value| {
+                if (input.tryParse(AnimationPlayState.parse, .{}).asValue()) |value| {
                     play_state = value;
                     continue;
                 }
             }
             if (name == null) {
-                if (input.tryParse(AnimationName.parse, .{})) |value| {
+                if (input.tryParse(AnimationName.parse, .{}).asValue()) |value| {
                     name = value;
                     continue;
                 }
             }
             if (timeline == null) {
-                if (input.tryParse(AnimationTimeline.parse, .{})) |value| {
+                if (input.tryParse(AnimationTimeline.parse, .{}).asValue()) |value| {
                     timeline = value;
                     continue;
                 }
@@ -135,80 +112,101 @@ pub const Animation = struct {
 
         return .{
             .result = Animation{
-                .name = name orelse AnimationName.none,
+                .name = name orelse .none,
                 .duration = duration orelse Time{ .seconds = 0.0 },
-                .timing_function = timing_function orelse EasingFunction.ease,
-                .iteration_count = iteration_count orelse AnimationIterationCount.number(1),
-                .direction = direction orelse AnimationDirection.normal,
-                .play_state = play_state orelse AnimationPlayState.running,
+                .timing_function = timing_function orelse .ease,
+                .iteration_count = iteration_count orelse .default(),
+                .direction = direction orelse .default(),
+                .play_state = play_state orelse .default(),
                 .delay = delay orelse Time{ .seconds = 0.0 },
-                .fill_mode = fill_mode orelse AnimationFillMode.none,
-                .timeline = timeline orelse AnimationTimeline.auto,
+                .fill_mode = fill_mode orelse .default(),
+                .timeline = timeline orelse .default(),
             },
         };
     }
 
     pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
-        switch (this.name) {
-            .none => {},
-            inline .ident, .string => |name| {
-                const name_str = if (this.name == .ident) name.v else name;
+        const name: ?[]const u8 = switch (this.name) {
+            .none => null,
+            .ident => |ident| ident.v,
+            .string => |string| string,
+        };
 
-                if (!this.duration.isZero() or !this.delay.isZero()) {
-                    try this.duration.toCss(dest);
-                    try dest.writeChar(' ');
-                }
+        // The components are printed even when the name is `none`: `animation: 2s` must keep its
+        // duration. A name spelled like a component's keyword forces that component to be shown.
+        var wrote_any = false;
 
-                if (!this.timing_function.isEase() or EasingFunction.isIdent(name_str)) {
-                    try this.timing_function.toCss(dest);
-                    try dest.writeChar(' ');
-                }
-
-                if (!this.delay.isZero()) {
-                    try this.delay.toCss(dest);
-                    try dest.writeChar(' ');
-                }
-
-                if (!this.iteration_count.eql(&AnimationIterationCount.default()) or bun.strings.eqlCaseInsensitiveASCII(name_str, "infinite")) {
-                    try this.iteration_count.toCss(dest);
-                    try dest.writeChar(' ');
-                }
-
-                if (!this.direction.eql(&AnimationDirection.default()) or css.parse_utility.parseString(
-                    dest.allocator,
-                    AnimationDirection,
-                    name_str,
-                    AnimationDirection.parse,
-                ).isOk()) {
-                    try this.direction.toCss(dest);
-                    try dest.writeChar(' ');
-                }
-
-                if (!this.fill_mode.eql(&AnimationFillMode.default()) or
-                    (!bun.strings.eqlCaseInsensitiveASCII(name_str, "none") and css.parse_utility.parseString(dest.allocator, AnimationFillMode, name_str, AnimationFillMode.parse).isOk()))
-                {
-                    try this.fill_mode.toCss(dest);
-                    try dest.writeChar(' ');
-                }
-
-                if (!this.play_state.eql(&AnimationPlayState.default()) or css.parse_utility.parseString(
-                    dest.allocator,
-                    AnimationPlayState,
-                    name_str,
-                    AnimationPlayState.parse,
-                ).isOk()) {
-                    try this.play_state.toCss(dest);
-                    try dest.writeChar(' ');
-                }
-            },
+        if (!this.duration.isZero() or !this.delay.isZero()) {
+            try separate(dest, &wrote_any);
+            try this.duration.toCss(dest);
         }
 
-        try this.name.toCss(dest);
+        if (!this.timing_function.isEase() or (name != null and EasingFunction.isIdent(name.?))) {
+            try separate(dest, &wrote_any);
+            try this.timing_function.toCss(dest);
+        }
 
-        if (!this.name.eql(&AnimationName.none) and !this.timeline.eql(&AnimationTimeline.default())) {
+        if (!this.delay.isZero()) {
+            try separate(dest, &wrote_any);
+            try this.delay.toCss(dest);
+        }
+
+        if (!this.iteration_count.eql(&AnimationIterationCount.default()) or
+            (name != null and bun.strings.eqlCaseInsensitiveASCIIICheckLength(name.?, "infinite")))
+        {
+            try separate(dest, &wrote_any);
+            try this.iteration_count.toCss(dest);
+        }
+
+        if (this.direction != AnimationDirection.default() or spells(AnimationDirection, dest, name)) {
+            try separate(dest, &wrote_any);
+            try this.direction.toCss(dest);
+        }
+
+        if (this.fill_mode != AnimationFillMode.default() or
+            (name != null and !bun.strings.eqlCaseInsensitiveASCIIICheckLength(name.?, "none") and
+                spells(AnimationFillMode, dest, name)))
+        {
+            try separate(dest, &wrote_any);
+            try this.fill_mode.toCss(dest);
+        }
+
+        if (this.play_state != AnimationPlayState.default() or spells(AnimationPlayState, dest, name)) {
+            try separate(dest, &wrote_any);
+            try this.play_state.toCss(dest);
+        }
+
+        // A `none` name is redundant once another component was written.
+        if (this.name != .none or !wrote_any) {
+            try separate(dest, &wrote_any);
+            try this.name.toCss(dest);
+        }
+
+        if (this.name != .none and !this.timeline.eql(&AnimationTimeline.default())) {
             try dest.writeChar(' ');
             try this.timeline.toCss(dest);
         }
+    }
+
+    fn separate(dest: *Printer, wrote_any: *bool) PrintErr!void {
+        if (wrote_any.*) try dest.writeChar(' ');
+        wrote_any.* = true;
+    }
+
+    fn spells(comptime T: type, dest: *Printer, name: ?[]const u8) bool {
+        return css.parse_utility.parseString(dest.allocator, T, name orelse return false, T.parse).isOk();
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+
+    pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
+        return css.implementEql(@This(), lhs, rhs);
+    }
+
+    pub fn hash(this: *const @This(), hasher: *std.hash.Wyhash) void {
+        return css.implementHash(@This(), this, hasher);
     }
 };
 
@@ -221,8 +219,20 @@ pub const AnimationName = union(enum) {
     /// A `<string>` name of a `@keyframes` rule.
     string: CSSString,
 
-    // ~toCssImpl
     const This = @This();
+
+    pub fn parse(input: *css.Parser) css.Result(This) {
+        if (input.tryParse(css.Parser.expectIdentMatching, .{"none"}).isOk()) return .{ .result = .none };
+        if (input.tryParse(css.Parser.expectString, .{}).asValue()) |string| return .{ .result = .{ .string = string } };
+        return switch (CustomIdent.parse(input)) {
+            .result => |ident| .{ .result = .{ .ident = ident } },
+            .err => |e| .{ .err = e },
+        };
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
 
     pub fn hash(this: *const @This(), hasher: *std.hash.Wyhash) void {
         return css.implementHash(@This(), this, hasher);
@@ -257,12 +267,7 @@ pub const AnimationName = union(enum) {
 
                 // CSS-wide keywords and `none` cannot remove quotes
                 if (bun.strings.eqlCaseInsensitiveASCIIICheckLength(s, "none") or
-                    bun.strings.eqlCaseInsensitiveASCIIICheckLength(s, "initial") or
-                    bun.strings.eqlCaseInsensitiveASCIIICheckLength(s, "inherit") or
-                    bun.strings.eqlCaseInsensitiveASCIIICheckLength(s, "unset") or
-                    bun.strings.eqlCaseInsensitiveASCIIICheckLength(s, "default") or
-                    bun.strings.eqlCaseInsensitiveASCIIICheckLength(s, "revert") or
-                    bun.strings.eqlCaseInsensitiveASCIIICheckLength(s, "revert-layer"))
+                    css.css_values.ident.isReservedCustomIdent(s))
                 {
                     css.serializer.serializeString(s, dest) catch return dest.addFmtError();
                     return;
@@ -286,6 +291,14 @@ pub const AnimationIterationCount = union(enum) {
 
     pub fn default() AnimationIterationCount {
         return .{ .number = 1.0 };
+    }
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+
+    pub fn hash(this: *const @This(), hasher: *std.hash.Wyhash) void {
+        return css.implementHash(@This(), this, hasher);
     }
 
     pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
@@ -358,23 +371,6 @@ pub const AnimationFillMode = enum {
     }
 };
 
-/// A value for the [animation-composition](https://drafts.csswg.org/css-animations-2/#animation-composition) property.
-pub const AnimationComposition = enum {
-    /// The result of compositing the effect value with the underlying value is simply the effect value.
-    replace,
-    /// The effect value is added to the underlying value.
-    add,
-    /// The effect value is accumulated onto the underlying value.
-    accumulate,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-};
-
 /// A value for the [animation-timeline](https://drafts.csswg.org/css-animations-2/#animation-timeline) property.
 pub const AnimationTimeline = union(enum) {
     /// The animation's timeline is a DocumentTimeline, more specifically the default document timeline.
@@ -383,13 +379,17 @@ pub const AnimationTimeline = union(enum) {
     none,
     /// A timeline referenced by name.
     dashed_ident: DashedIdent,
-    /// The scroll() function.
-    scroll: ScrollTimeline,
-    /// The view() function.
-    view: ViewTimeline,
 
     pub const parse = css.DeriveParse(@This()).parse;
     pub const toCss = css.DeriveToCss(@This()).toCss;
+
+    pub fn deepClone(this: *const @This(), allocator: std.mem.Allocator) @This() {
+        return css.implementDeepClone(@This(), this, allocator);
+    }
+
+    pub fn hash(this: *const @This(), hasher: *std.hash.Wyhash) void {
+        return css.implementHash(@This(), this, hasher);
+    }
 
     pub fn eql(lhs: *const @This(), rhs: *const @This()) bool {
         return css.implementEql(@This(), lhs, rhs);
@@ -398,117 +398,6 @@ pub const AnimationTimeline = union(enum) {
     pub fn default() AnimationTimeline {
         return .auto;
     }
-};
-
-/// The [scroll()](https://drafts.csswg.org/scroll-animations-1/#scroll-notation) function.
-pub const ScrollTimeline = struct {
-    /// Specifies which element to use as the scroll container.
-    scroller: Scroller,
-    /// Specifies which axis of the scroll container to use as the progress for the timeline.
-    axis: ScrollAxis,
-};
-
-/// The [view()](https://drafts.csswg.org/scroll-animations-1/#view-notation) function.
-pub const ViewTimeline = struct {
-    /// Specifies which axis of the scroll container to use as the progress for the timeline.
-    axis: ScrollAxis,
-    /// Provides an adjustment of the view progress visibility range.
-    inset: Size2D(LengthPercentageOrAuto),
-};
-
-/// A scroller, used in the `scroll()` function.
-pub const Scroller = enum {
-    /// Specifies to use the document viewport as the scroll container.
-    root,
-    /// Specifies to use the nearest ancestor scroll container.
-    nearest,
-    /// Specifies to use the element's own principal box as the scroll container.
-    self,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn default() Scroller {
-        return .nearest;
-    }
-};
-
-/// A scroll axis, used in the `scroll()` function.
-pub const ScrollAxis = enum {
-    /// Specifies to use the measure of progress along the block axis of the scroll container.
-    block,
-    /// Specifies to use the measure of progress along the inline axis of the scroll container.
-    @"inline",
-    /// Specifies to use the measure of progress along the horizontal axis of the scroll container.
-    x,
-    /// Specifies to use the measure of progress along the vertical axis of the scroll container.
-    y,
-
-    const css_impl = css.DefineEnumProperty(@This());
-    pub const eql = css_impl.eql;
-    pub const hash = css_impl.hash;
-    pub const parse = css_impl.parse;
-    pub const toCss = css_impl.toCss;
-    pub const deepClone = css_impl.deepClone;
-
-    pub fn default() ScrollAxis {
-        return .block;
-    }
-};
-
-/// A value for the animation-range shorthand property.
-pub const AnimationRange = struct {
-    /// The start of the animation's attachment range.
-    start: AnimationRangeStart,
-    /// The end of the animation's attachment range.
-    end: AnimationRangeEnd,
-};
-
-/// A value for the [animation-range-start](https://drafts.csswg.org/scroll-animations/#animation-range-start) property.
-pub const AnimationRangeStart = struct {
-    v: AnimationAttachmentRange,
-};
-
-/// A value for the [animation-range-end](https://drafts.csswg.org/scroll-animations/#animation-range-start) property.
-pub const AnimationRangeEnd = struct {
-    v: AnimationAttachmentRange,
-};
-
-/// A value for the [animation-range-start](https://drafts.csswg.org/scroll-animations/#animation-range-start)
-/// or [animation-range-end](https://drafts.csswg.org/scroll-animations/#animation-range-end) property.
-pub const AnimationAttachmentRange = union(enum) {
-    /// The start of the animation's attachment range is the start of its associated timeline.
-    normal,
-    /// The animation attachment range starts at the specified point on the timeline measuring from the start of the timeline.
-    length_percentage: LengthPercentage,
-    /// The animation attachment range starts at the specified point on the timeline measuring from the start of the specified named timeline range.
-    timeline_range: struct {
-        /// The name of the timeline range.
-        name: TimelineRangeName,
-        /// The offset from the start of the named timeline range.
-        offset: LengthPercentage,
-    },
-};
-
-/// A [view progress timeline range](https://drafts.csswg.org/scroll-animations/#view-timelines-ranges)
-pub const TimelineRangeName = enum {
-    /// Represents the full range of the view progress timeline.
-    cover,
-    /// Represents the range during which the principal box is either fully contained by,
-    /// or fully covers, its view progress visibility range within the scrollport.
-    contain,
-    /// Represents the range during which the principal box is entering the view progress visibility range.
-    entry,
-    /// Represents the range during which the principal box is exiting the view progress visibility range.
-    exit,
-    /// Represents the range during which the principal box crosses the end border edge.
-    entry_crossing,
-    /// Represents the range during which the principal box crosses the start border edge.
-    exit_crossing,
 };
 
 const bun = @import("bun");

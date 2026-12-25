@@ -1,12 +1,4 @@
-// Ported from bun/src/css/properties/shape.zig at pinned SHA
-// fd0b6f1a271fca0b8124b69f230b100f4d636af6.
-//
-// Wave-15 Tier-1 grinder copy. Pure-data leaf with `DefineEnumProperty`
-// + `todo_stuff.depth` reaching into the css_parser stub.
-//
-// Imports rewritten: @import("../css_parser.zig") → @import("../css_parser_stub.zig").
-
-pub const css = @import("../css_parser_stub.zig");
+pub const css = @import("../css_parser.zig");
 
 /// A [`<fill-rule>`](https://www.w3.org/TR/css-shapes-1/#typedef-fill-rule) used to
 /// determine the interior of a `polygon()` shape.

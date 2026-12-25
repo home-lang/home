@@ -1765,17 +1765,15 @@ fn jsxOptionPresent(source: []const u8, options: CompileOptions) bool {
     return sourceHasJsxCompilerOptionDirective(source);
 }
 
-fn hasJsxSyntax(source: []const u8) bool {
-    return std.mem.indexOf(u8, source, "<>") != null or
-        std.mem.indexOf(u8, source, "</") != null or
-        std.mem.indexOf(u8, source, "/>") != null;
+fn hasJsxFragment(hir: *const Hir) bool {
+    var node: NodeId = 0;
+    while (node < hir.nodeCount()) : (node += 1) {
+        if (hir.kindOf(node) == .jsx_fragment) return true;
+    }
+    return false;
 }
 
-fn hasJsxFragmentSyntax(source: []const u8) bool {
-    return std.mem.indexOf(u8, source, "<>") != null;
-}
-
-fn firstJsxNodePosition(hir: *const Hir) u32 {
+fn firstJsxNodePosition(hir: *const Hir) ?u32 {
     var first: ?u32 = null;
     var node: NodeId = 0;
     while (node < hir.nodeCount()) : (node += 1) {
@@ -1787,7 +1785,7 @@ fn firstJsxNodePosition(hir: *const Hir) u32 {
             else => {},
         }
     }
-    return first orelse 0;
+    return first;
 }
 
 fn jsxTransformEnabled(source: []const u8, options: CompileOptions) bool {
@@ -1896,8 +1894,9 @@ fn appendJsxDirectiveDiagnostics(
     source: []const u8,
     options: CompileOptions,
 ) CompileError!void {
-    if (!options.is_tsx or !hasJsxSyntax(source)) return;
-    const has_fragment = hasJsxFragmentSyntax(source);
+    if (!options.is_tsx) return;
+    const pos = firstJsxNodePosition(&c.hir) orelse return;
+    const has_fragment = hasJsxFragment(&c.hir);
     const has_jsx_frag_pragma = directiveValue(source, "jsxFrag") != null or directiveValue(source, "jsxfrag") != null;
     const jsx_mode = directiveValue(source, "jsx");
     const jsx_import_source = directiveValue(source, "jsxImportSource");
@@ -1930,7 +1929,6 @@ fn appendJsxDirectiveDiagnostics(
                 .{runtime},
             );
             defer gpa.free(msg);
-            const pos = firstJsxNodePosition(&c.hir);
             try appendDriverDiagnostic(gpa, c, pos, 2875, msg);
         }
     }
@@ -2424,15 +2422,25 @@ pub fn prepareSource(
 
     // ------ Lex ------
     var tsx_lex_source: ?[]u8 = null;
-    if (options.is_tsx and std.mem.indexOfScalar(u8, source, '\\') != null) {
-        tsx_lex_source = try sanitizeTsxLexSource(gpa, source);
-    }
     defer if (tsx_lex_source) |buf| gpa.free(buf);
-    const lex_source = tsx_lex_source orelse source;
-    var scanner = ts_lexer.Scanner.init(gpa, lex_source);
+    var scanner = ts_lexer.Scanner.init(gpa, source);
     if (options.is_tsx) scanner.setInJsxContext(true);
     defer scanner.deinit(gpa);
-    c.tokens = scanner.tokenize(gpa) catch |err| switch (err) {
+    var scanned = scanner.tokenize(gpa);
+    // Only malformed JSX is scanned again, by guessing where its text is,
+    // so that one mistake does not hide the rest of the file.
+    if (scanner.jsx_malformed) {
+        if (scanned) |*tokens| tokens.deinit(gpa) else |_| {}
+        scanned = error.UnexpectedCharacter;
+        if (std.mem.indexOfScalar(u8, source, '\\') != null) tsx_lex_source = try sanitizeTsxLexSource(gpa, source);
+        scanner.deinit(gpa);
+        scanner = ts_lexer.Scanner.init(gpa, tsx_lex_source orelse source);
+        scanner.setInJsxContext(true);
+        scanner.setJsxRecovery(true);
+        scanned = scanner.tokenize(gpa);
+    }
+    const jsx_recovery = scanner.jsx_recovery;
+    c.tokens = scanned catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             // Lex error — record diagnostics and return a fully
@@ -2444,7 +2452,7 @@ pub fn prepareSource(
             c.tokens = .empty;
             errdefer c.tokens.deinit(gpa);
             for (scanner.diagnostics.items) |d| {
-                if (options.is_tsx and scannerDiagnosticIsSuppressedInJsxText(d.message) and
+                if (jsx_recovery and scannerDiagnosticIsSuppressedInJsxText(d.message) and
                     isDiagnosticInsideJsxText(source, d.pos))
                 {
                     continue;
@@ -2490,7 +2498,7 @@ pub fn prepareSource(
 
     // Drain scanner diagnostics.
     for (scanner.diagnostics.items) |d| {
-        if (options.is_tsx and scannerDiagnosticIsSuppressedInJsxText(d.message) and
+        if (jsx_recovery and scannerDiagnosticIsSuppressedInJsxText(d.message) and
             isDiagnosticInsideJsxText(source, d.pos))
         {
             continue;

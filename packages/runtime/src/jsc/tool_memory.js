@@ -12,6 +12,7 @@ globalThis.__home_tool_memory_factory = function() {
   const heap = take('__home_tool_memory_heap');
   const snapshot = take('__home_tool_memory_snapshot');
   const collect = take('__home_tool_memory_collect');
+  const protectedTypes = take('__home_tool_memory_protected');
 
   const read = (native, syscall) => {
     const values = native();
@@ -88,6 +89,7 @@ globalThis.__home_tool_memory_factory = function() {
       heapCapacity: live,
       extraMemorySize: external,
       objectCount: cells,
+      protectedObjectTypeCounts: JSON.parse(read(protectedTypes, 'protected value counts')),
       protectedObjectCount: protectedValues,
       globalObjectCount: globals,
     };
@@ -96,6 +98,20 @@ globalThis.__home_tool_memory_factory = function() {
   // The heap size after a completed collection, as Bun.gc and bun:jsc return.
   function gc() {
     collect();
+    return readHeap().live;
+  }
+
+  // Bun's collectAsync: ask for a collection without waiting for it. Requests
+  // made before it runs share it, and it does not keep the process alive.
+  let requested = false;
+  function requestGC(setImmediate) {
+    if (!requested) {
+      requested = true;
+      setImmediate(() => {
+        requested = false;
+        collect();
+      }).unref();
+    }
     return readHeap().live;
   }
 
@@ -138,5 +154,5 @@ globalThis.__home_tool_memory_factory = function() {
     return { code_and_metadata_size: 0, bytecode_and_metadata_size: 0, external_script_source_size: 0, cpu_profiler_metadata_size: 0 };
   }
 
-  return { memoryUsage, resourceUsage, footprint, heapStats, heapSize: () => readHeap().live, gc, getHeapStatistics, getHeapSpaceStatistics, getHeapCodeStatistics, heapSnapshotText };
+  return { memoryUsage, resourceUsage, footprint, heapStats, heapSize: () => readHeap().live, gc, requestGC, getHeapStatistics, getHeapSpaceStatistics, getHeapCodeStatistics, heapSnapshotText };
 };

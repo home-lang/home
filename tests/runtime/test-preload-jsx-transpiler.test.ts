@@ -48,7 +48,7 @@ test('preload ran before test module import', () => {
         { encoding: 'utf8', cwd: dir },
       )
       expect(res.status).toBe(0)
-      expect(res.stdout).toContain('PASS')
+      expect(res.stderr).toContain(' 1 pass\n 0 fail\n')
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
@@ -58,6 +58,8 @@ test('preload ran before test module import', () => {
     const dir = makeTempDir('home-jsx-direct-')
     try {
       const jsxFile = path.join(dir, 'hello.jsx')
+      // The script brings its own React.createElement.
+      fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{ "compilerOptions": { "jsx": "react" } }')
       fs.writeFileSync(
         jsxFile,
         `const React = { createElement: (tag, props, ...children) => ({ tag, props, children }) };

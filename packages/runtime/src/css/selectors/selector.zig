@@ -791,14 +791,14 @@ pub const serialize = struct {
                 try dest.writeStr(":host");
                 if (selector) |*sel| {
                     try dest.writeChar('(');
-                    try serializeSelector(sel, dest, dest.context(), false);
+                    try serializeSelector(sel, dest, context, false);
                     try dest.writeChar(')');
                 }
                 return;
             },
             .slotted => |*selector| {
                 try dest.writeStr("::slotted(");
-                try serializeSelector(selector, dest, dest.context(), false);
+                try serializeSelector(selector, dest, context, false);
                 try dest.writeChar(')');
             },
             // .nth => |nth_data| {
@@ -1119,22 +1119,35 @@ pub const serialize = struct {
             .view_transition => try dest.writeStr("::view-transition"),
             .view_transition_group => |v| {
                 try dest.writeStr("::view-transition-group(");
-                try v.part_name.toCss(dest);
+                try v.part.toCss(dest);
                 try dest.writeChar(')');
             },
             .view_transition_image_pair => |v| {
                 try dest.writeStr("::view-transition-image-pair(");
-                try v.part_name.toCss(dest);
+                try v.part.toCss(dest);
                 try dest.writeChar(')');
             },
             .view_transition_old => |v| {
                 try dest.writeStr("::view-transition-old(");
-                try v.part_name.toCss(dest);
+                try v.part.toCss(dest);
                 try dest.writeChar(')');
             },
             .view_transition_new => |v| {
                 try dest.writeStr("::view-transition-new(");
-                try v.part_name.toCss(dest);
+                try v.part.toCss(dest);
+                try dest.writeChar(')');
+            },
+            .view_transition_group_children => |v| {
+                try dest.writeStr("::view-transition-group-children(");
+                try v.part.toCss(dest);
+                try dest.writeChar(')');
+            },
+            .details_content => try dest.writeStr("::details-content"),
+            .picker_icon => try dest.writeStr("::picker-icon"),
+            .checkmark => try dest.writeStr("::checkmark"),
+            .picker_function => |v| {
+                try dest.writeStr("::picker(");
+                try v.identifier.toCss(dest);
                 try dest.writeChar(')');
             },
             .custom => |val| {
@@ -1347,13 +1360,11 @@ pub const tocss_servo = struct {
             },
             .id => |s| {
                 try dest.writeChar('#');
-                const str = dest.lookupIdentOrRef(s);
-                try dest.writeStr(str);
+                try dest.writeIdentOrRef(s, dest.css_module != null);
             },
             .class => |s| {
                 try dest.writeChar('.');
-                const str = dest.lookupIdentOrRef(s);
-                try dest.writeStr(str);
+                try dest.writeIdentOrRef(s, dest.css_module != null);
             },
             .local_name => |local_name| {
                 try local_name.toCss(dest);

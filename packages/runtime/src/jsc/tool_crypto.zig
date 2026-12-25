@@ -101,7 +101,8 @@ fn randomBytes(
     const length = api.JSObjectGetTypedArrayByteLength(c, object, exception);
     if (length == 0) return api.JSValueMakeBoolean(c, true);
     const raw = api.JSObjectGetTypedArrayBytesPtr(c, object, exception) orelse return api.JSValueMakeBoolean(c, false);
-    const bytes: [*]u8 = @ptrCast(raw);
+    // The pointer is that of the buffer, not of the view on it.
+    const bytes = @as([*]u8, @ptrCast(raw)) + api.JSObjectGetTypedArrayByteOffset(c, object, exception);
     // Unlike Io.random, randomSecure never substitutes a weak seed when the
     // OS entropy source fails. No JS calls occur while the borrowed view is held.
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1657,7 +1658,7 @@ fn cryptoScrypt(
     const r_f = api.JSValueToNumber(c, args[4], exception);
     const p_f = api.JSValueToNumber(c, args[5], exception);
     const maxmem_f = if (count >= 7 and args[6] != null) api.JSValueToNumber(c, args[6], exception) else 32.0 * 1024.0 * 1024.0;
-    if (!(keylen_f >= 0 and keylen_f <= 16 * 1024 * 1024)) return api.JSValueMakeNull(c);
+    if (!(keylen_f >= 0 and keylen_f <= std.math.maxInt(i32))) return api.JSValueMakeNull(c);
     if (!(n_f >= 2 and r_f >= 1 and p_f >= 1 and maxmem_f >= 0)) return api.JSValueMakeNull(c);
     const keylen: usize = @intFromFloat(keylen_f);
     const n_val: u64 = @intFromFloat(n_f);

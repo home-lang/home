@@ -1,7 +1,3 @@
-// Copied from bun/src/css/properties/overflow.zig at upstream
-// SHA fd0b6f1a271fca0b8124b69f230b100f4d636af6. MIT — see ../../cli/LICENSE.bun.md.
-// Minimal real parser/printer surface for the generated properties table.
-
 pub const css = @import("../css_parser.zig");
 
 const Printer = css.Printer;
@@ -16,16 +12,19 @@ pub const Overflow = struct {
 
     pub fn parse(input: *css.Parser) css.Result(Overflow) {
         const x = switch (OverflowKeyword.parse(input)) {
-            .result => |value| value,
+            .result => |v| v,
             .err => |e| return .{ .err = e },
         };
-        const y = input.tryParse(OverflowKeyword.parse, .{}).unwrapOr(x);
-        return .{ .result = .{ .x = x, .y = y } };
+        const y = switch (input.tryParse(OverflowKeyword.parse, .{})) {
+            .result => |v| v,
+            else => x,
+        };
+        return .{ .result = Overflow{ .x = x, .y = y } };
     }
 
-    pub fn toCss(this: *const @This(), dest: *Printer) PrintErr!void {
+    pub fn toCss(this: *const Overflow, dest: *css.Printer) css.PrintErr!void {
         try this.x.toCss(dest);
-        if (this.x != this.y) {
+        if (this.y != this.x) {
             try dest.writeChar(' ');
             try this.y.toCss(dest);
         }
@@ -56,6 +55,7 @@ pub const OverflowKeyword = enum {
 
     const css_impl = css.DefineEnumProperty(@This());
     pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
     pub const parse = css_impl.parse;
     pub const toCss = css_impl.toCss;
     pub const deepClone = css_impl.deepClone;
@@ -70,10 +70,14 @@ pub const TextOverflow = enum {
 
     const css_impl = css.DefineEnumProperty(@This());
     pub const eql = css_impl.eql;
+    pub const hash = css_impl.hash;
     pub const parse = css_impl.parse;
     pub const toCss = css_impl.toCss;
     pub const deepClone = css_impl.deepClone;
 };
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 test "OverflowKeyword has expected tags" {
     const v: OverflowKeyword = .visible;
@@ -108,6 +112,3 @@ test "OverflowKeyword.deepClone preserves value" {
     const cloned = OverflowKeyword.deepClone(&v, std.testing.allocator);
     try std.testing.expectEqual(v, cloned);
 }
-
-const std = @import("std");
-const Allocator = std.mem.Allocator;

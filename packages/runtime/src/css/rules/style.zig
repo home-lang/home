@@ -28,30 +28,40 @@ pub fn StyleRule(comptime R: type) type {
         }
 
         pub fn toCss(this: *const This, dest: *Printer) PrintErr!void {
-            if (this.vendor_prefix.isEmpty()) {
-                try this.toCssBase(dest);
-            } else {
-                var first_rule = true;
-                inline for (css.VendorPrefix.FIELDS) |field| {
-                    if (@field(this.vendor_prefix, field)) {
-                        if (first_rule) {
-                            first_rule = false;
-                        } else {
-                            if (!dest.minify) {
-                                try dest.writeChar('\n'); // no indent
-                            }
-                            try dest.newline();
+            if (this.vendor_prefix.isEmpty()) return this.toCssBase(dest, true);
+
+            var first_rule = true;
+            var remaining = this.vendor_prefix;
+            inline for (css.VendorPrefix.FIELDS) |field| {
+                if (@field(this.vendor_prefix, field)) {
+                    @field(remaining, field) = false;
+                    if (!first_rule) {
+                        if (!dest.minify) {
+                            try dest.writeChar('\n'); // no indent
                         }
-                        const prefix = css.VendorPrefix.fromName(field);
-                        dest.vendor_prefix = prefix;
-                        try this.toCssBase(dest);
+                        try dest.newline();
                     }
+                    dest.vendor_prefix = css.VendorPrefix.fromName(field);
+                    const line = dest.line;
+                    const col = dest.col;
+                    const before = dest.bytesWritten();
+                    try this.toCssBase(dest, remaining.isEmpty());
+                    // Every pass after the first repeats the whole body, so nesting such
+                    // rules multiplies the output. Bound what the repeats may add.
+                    if (!first_rule) {
+                        dest.prefix_expansion_bytes +|= dest.bytesWritten() -| before;
+                        if (dest.prefix_expansion_bytes > expansion_budget.MAX_PREFIX_EXPANSION_BYTES) {
+                            return dest.newError(.maximum_vendor_prefix_expansion, null);
+                        }
+                    }
+                    // A pass prints nothing when all it has is nested rules that the last pass prints.
+                    if (dest.line != line or dest.col != col) first_rule = false;
                 }
-                dest.vendor_prefix = .{};
             }
+            dest.vendor_prefix = .{};
         }
 
-        fn toCssBase(this: *const This, dest: *Printer) PrintErr!void {
+        fn toCssBase(this: *const This, dest: *Printer, is_final_prefix_pass: bool) PrintErr!void {
             // If supported, or there are no targets, preserve nesting. Otherwise, write nested rules after parent.
             const supports_nesting = this.rules.v.items.len == 0 or
                 !css.Targets.shouldCompileSame(&dest.targets, .nesting);
@@ -131,8 +141,16 @@ pub fn StyleRule(comptime R: type) type {
                 try this.rules.toCss(dest);
                 try Helpers.end(dest, has_declarations);
             } else {
+                const saved_skip = dest.skip_prefixed_nested_rules;
+                defer dest.skip_prefixed_nested_rules = saved_skip;
+                const skip_prefixed_nested = saved_skip or !is_final_prefix_pass;
+                const has_nested_output = !skip_prefixed_nested or for (this.rules.v.items) |*rule| {
+                    if (rule.* != .ignored and !rule.isDeferredToFinalPrefixPass()) break true;
+                } else false;
+
                 try Helpers.end(dest, has_declarations);
-                try Helpers.newline(this, dest, supports_nesting, len);
+                if (has_nested_output) try Helpers.newline(this, dest, supports_nesting, len);
+                dest.skip_prefixed_nested_rules = skip_prefixed_nested;
                 try dest.withContext(&this.selectors, this, struct {
                     pub fn toCss(self: *const This, d: *Printer) PrintErr!void {
                         return self.rules.toCss(d);
@@ -222,12 +240,31 @@ pub fn StyleRule(comptime R: type) type {
             return this.selectors.v.isEmpty() or (this.declarations.isEmpty() and this.rules.v.items.len == 0);
         }
 
-        pub fn hashKey(_: *const @This()) u64 {
-            return 0;
+        /// Returns a hash of this rule for use when deduplicating.
+        /// Includes the selectors and properties.
+        pub fn hashKey(this: *const This) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            this.selectors.hash(&hasher);
+            this.declarations.hashPropertyIds(&hasher);
+            return hasher.final();
         }
 
-        pub fn isDuplicate(_: *const @This(), _: *const @This()) bool {
-            return false;
+        /// Returns whether this rule is a duplicate of another rule.
+        /// This means it has the same selectors and properties.
+        pub inline fn isDuplicate(this: *const This, other: *const This) bool {
+            return this.declarations.len() == other.declarations.len() and
+                this.selectors.eql(&other.selectors) and
+                brk: {
+                    var len = @min(this.declarations.declarations.items.len, other.declarations.declarations.items.len);
+                    for (this.declarations.declarations.items[0..len], other.declarations.declarations.items[0..len]) |*a, *b| {
+                        if (!a.propertyId().eql(&b.propertyId())) break :brk false;
+                    }
+                    len = @min(this.declarations.important_declarations.items.len, other.declarations.important_declarations.items.len);
+                    for (this.declarations.important_declarations.items[0..len], other.declarations.important_declarations.items[0..len]) |*a, *b| {
+                        if (!a.propertyId().eql(&b.propertyId())) break :brk false;
+                    }
+                    break :brk true;
+                };
         }
 
         pub fn updatePrefix(this: *This, context: *css.MinifyContext) void {

@@ -1,321 +1,30 @@
-// Full bun:test runner and Jest/Bun-compatible expect() matcher engine for `home-tool test`.
+// `bun:test`: tests, mocks and fake timers around the matchers of tool_expect.js.
 // Only activates when globalThis.__home_tool_test_mode === true so `home-tool run` preserves
 // the strict `{ mock, spyOn }` function-mocks profile contract verbatim.
-globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDeepStrictEqual, inspectValue) {
+globalThis.__home_tool_bun_test_factory = function(baseMocks, inspection) {
   'use strict';
+  const { types } = inspection;
 
-  const rootSuite = {
-    name: '',
-    tests: [],
-    suites: [],
-    beforeAll: [],
-    afterAll: [],
-    beforeEach: [],
-    afterEach: [],
-    only: false,
-    skip: false,
+  const runnerTimers = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, setImmediate: globalThis.setImmediate };
+  const runnerFactory = globalThis.__home_tool_test_runner_factory;
+  delete globalThis.__home_tool_test_runner_factory;
+  const snapshotsFactory = globalThis.__home_tool_snapshots_factory;
+  delete globalThis.__home_tool_snapshots_factory;
+  const diffFactory = globalThis.__home_tool_text_diff_factory;
+  delete globalThis.__home_tool_text_diff_factory;
+  const expectFactory = globalThis.__home_tool_expect_factory;
+  delete globalThis.__home_tool_expect_factory;
+  const environment = name => (globalThis.process && globalThis.process.env && globalThis.process.env[name]) || '';
+  const isCI = () => {
+    const value = environment('CI');
+    if (value !== '') return !/^(?:false|0)$/i.test(value);
+    return ['BUILD_ID', 'BUILD_NUMBER', 'CI_APP_ID', 'CI_BUILD_ID', 'CI_BUILD_NUMBER', 'CI_NAME', 'CONTINUOUS_INTEGRATION', 'GITHUB_ACTIONS', 'RUN_ID']
+      .some(name => environment(name) !== '');
   };
-  let currentSuite = rootSuite;
-  let hasOnly = false;
 
-  function addTest(name, fn, opts) {
-    const entry = {
-      name: String(name),
-      fn,
-      skip: Boolean(opts && opts.skip),
-      todo: Boolean(opts && opts.todo),
-      only: Boolean(opts && opts.only),
-      failing: Boolean(opts && opts.failing),
-    };
-    if (entry.only) hasOnly = true;
-    currentSuite.tests.push(entry);
-  }
-
-  function makeEach(registerFn) {
-    return function each(table) {
-      return function(name, body) {
-        if (!Array.isArray(table)) return;
-        for (let i = 0; i < table.length; i++) {
-          const row = table[i];
-          const args = Array.isArray(row) ? row : [row];
-          let idx = 0;
-          const title = String(name).replace(/%[sdfijop#]/g, m => m === '%#' ? String(i) : String(args[idx++]));
-          registerFn(title, () => body(...args));
-        }
-      };
-    };
-  }
-
-  function makeTestFn(defaults) {
-    function fn(name, body, _timeout) {
-      if (typeof body === 'object' && body !== null && typeof _timeout === 'function') {
-        const o = body;
-        addTest(name, _timeout, { ...(defaults || {}), skip: Boolean(o.skip), todo: Boolean(o.todo), only: Boolean(o.only) });
-        return;
-      }
-      if (typeof body !== 'function' && !(defaults && defaults.todo)) {
-        addTest(name, null, { ...(defaults || {}), todo: true });
-        return;
-      }
-      addTest(name, body, defaults || {});
-    }
-    const skipFn = function(name, body) { addTest(name, body, { ...(defaults || {}), skip: true }); };
-    const onlyFn = function(name, body) { addTest(name, body, { ...(defaults || {}), only: true }); };
-    const todoFn = function(name, body) { addTest(name, body, { ...(defaults || {}), todo: true }); };
-    const failingFn = function(name, body) { addTest(name, body, { ...(defaults || {}), failing: true }); };
-    skipFn.each = makeEach(skipFn);
-    onlyFn.each = makeEach(onlyFn);
-    todoFn.each = makeEach(todoFn);
-    failingFn.each = makeEach(failingFn);
-    fn.skip = skipFn;
-    fn.only = onlyFn;
-    fn.todo = todoFn;
-    fn.failing = failingFn;
-    fn.concurrent = fn;
-    fn.serial = fn;
-    fn.if = function(cond) { return cond ? fn : skipFn; };
-    fn.skipIf = function(cond) { return cond ? skipFn : fn; };
-    fn.todoIf = function(cond) { return cond ? todoFn : fn; };
-    fn.failingIf = function(cond) { return cond ? failingFn : fn; };
-    fn.each = makeEach(fn);
-    return fn;
-  }
-
-  const test = makeTestFn({});
-  const it = test;
-  const xtest = test.skip;
-  const xit = test.skip;
-  function setDefaultTimeout(_ms) {}
-
-  function makeDescribe(defaults) {
-    function desc(name, body) {
-      const suite = {
-        name: String(name),
-        tests: [],
-        suites: [],
-        beforeAll: [],
-        afterAll: [],
-        beforeEach: [],
-        afterEach: [],
-        only: Boolean(defaults && defaults.only),
-        skip: Boolean(defaults && defaults.skip),
-      };
-      if (suite.only) hasOnly = true;
-      currentSuite.suites.push(suite);
-      const prev = currentSuite;
-      currentSuite = suite;
-      try {
-        if (typeof body === 'function') body();
-      } finally {
-        currentSuite = prev;
-      }
-    }
-    const skipDesc = function(name, body) { makeDescribe({ ...(defaults || {}), skip: true })(name, body); };
-    const onlyDesc = function(name, body) { makeDescribe({ ...(defaults || {}), only: true })(name, body); };
-    skipDesc.each = makeEach(skipDesc);
-    onlyDesc.each = makeEach(onlyDesc);
-    desc.skip = skipDesc;
-    desc.only = onlyDesc;
-    desc.todo = function(name) { makeDescribe({ ...(defaults || {}), skip: true })(name, () => {}); };
-    desc.concurrent = desc;
-    desc.if = function(cond) { return cond ? desc : skipDesc; };
-    desc.skipIf = function(cond) { return cond ? skipDesc : desc; };
-    desc.todoIf = function(cond) { return cond ? desc.todo : desc; };
-    desc.each = makeEach(desc);
-    return desc;
-  }
-  const describe = makeDescribe({});
-  const xdescribe = describe.skip;
-
-  function beforeAll(fn) { currentSuite.beforeAll.push(fn); }
-  function afterAll(fn) { currentSuite.afterAll.push(fn); }
-  function beforeEach(fn) { currentSuite.beforeEach.push(fn); }
-  function afterEach(fn) { currentSuite.afterEach.push(fn); }
-
-  // ---- Asymmetric matchers ----
-  const ASYM = Symbol('home.asymmetricMatcher');
-  function asymmetric(check, label) {
-    return { [ASYM]: true, match: check, asymmetricMatch: check, label };
-  }
-
-  function isSpecialObject(v) {
-    return v instanceof Date || v instanceof RegExp || v instanceof Map || v instanceof Set ||
-      v instanceof Error || v instanceof ArrayBuffer || ArrayBuffer.isView(v) ||
-      (typeof URL === 'function' && v instanceof URL);
-  }
-
-  function matchEqual(actual, expected, strict, seen) {
-    if (expected && typeof expected === 'object' && expected[ASYM]) {
-      return expected.match(actual);
-    }
-    if (strict ? isDeepStrictEqual(actual, expected) : isDeepEqual(actual, expected)) return true;
-    if (actual && expected && typeof actual === 'object' && typeof expected === 'object') {
-      if (!seen) seen = new WeakMap();
-      let mapped = seen.get(actual);
-      if (mapped && mapped.has(expected)) return true;
-      if (!mapped) {
-        mapped = new WeakSet();
-        seen.set(actual, mapped);
-      }
-      mapped.add(expected);
-      if (Array.isArray(actual) && Array.isArray(expected)) {
-        if (actual.length !== expected.length) return false;
-        for (let i = 0; i < expected.length; i++) {
-          if (strict && ((i in actual) !== (i in expected))) return false;
-          if (!matchEqual(actual[i], expected[i], strict, seen)) return false;
-        }
-        return true;
-      }
-      if (!Array.isArray(actual) && !Array.isArray(expected) &&
-          !isSpecialObject(actual) && !isSpecialObject(expected)) {
-        if (strict) {
-          if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) return false;
-          const ak = Object.keys(actual), ek = Object.keys(expected);
-          if (ak.length !== ek.length) return false;
-          return ek.every(k => Object.prototype.hasOwnProperty.call(actual, k) && matchEqual(actual[k], expected[k], true, seen));
-        }
-        const ak = Object.keys(actual);
-        const ek = Object.keys(expected);
-        const allKeys = new Set([...ak, ...ek]);
-        for (const k of allKeys) {
-          const inA = Object.prototype.hasOwnProperty.call(actual, k);
-          const inE = Object.prototype.hasOwnProperty.call(expected, k);
-          if (inA && inE) {
-            if (!matchEqual(actual[k], expected[k], false, seen)) return false;
-          } else if (inA) {
-            if (actual[k] !== undefined) return false;
-          } else {
-            const ev = expected[k];
-            if (ev && typeof ev === 'object' && ev[ASYM]) {
-              if (!ev.match(undefined)) return false;
-            } else if (ev !== undefined) {
-              return false;
-            }
-          }
-        }
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function matchSubset(actual, subset) {
-    if (subset && typeof subset === 'object' && subset[ASYM]) return subset.match(actual);
-    if (subset === null || typeof subset !== 'object') return Object.is(actual, subset);
-    if (actual === null || typeof actual !== 'object') return false;
-    if (Array.isArray(subset)) {
-      if (!Array.isArray(actual) || actual.length !== subset.length) return false;
-      return subset.every((v, i) => matchSubset(actual[i], v));
-    }
-    for (const key of Object.keys(subset)) {
-      if (!(key in actual)) return false;
-      if (!matchSubset(actual[key], subset[key])) return false;
-    }
-    return true;
-  }
-
-  function getPath(obj, path) {
-    const parts = Array.isArray(path) ? path : String(path).split('.');
-    let cur = obj;
-    for (let i = 0; i < parts.length; i++) {
-      if (cur === null || cur === undefined) return { found: false, value: undefined };
-      const key = parts[i];
-      if (!(key in Object(cur))) return { found: false, value: undefined };
-      cur = cur[key];
-    }
-    return { found: true, value: cur };
-  }
-
-  function fmt(v) {
-    try { return inspectValue(v, { depth: 3 }); } catch { return String(v); }
-  }
-
-  // ---- Bun .snap v1 snapshot engine & bunfig.toml [test] preload loader ----
+  // ---- Bun .snap v1 snapshot engine ----
   let currentTestSnapBase = '';
   let currentTestFilePath = '';
-  const snapCounters = new Map();
-  const snapFileCache = new Map();
-
-  function formatSnapInner(val, depth, seen) {
-    if (val === null) return 'null';
-    if (val === undefined) return 'undefined';
-    const t = typeof val;
-    if (t === 'boolean' || t === 'number') return Object.is(val, -0) ? '-0' : String(val);
-    if (t === 'bigint') return `${val}n`;
-    if (t === 'symbol') return String(val);
-    if (t === 'function') return val.name ? `[Function: ${val.name}]` : '[Function]';
-    if (t === 'string') {
-      const normalized = val.replace(/\r\n/g, '\n');
-      return normalized.includes('\n') ? `\n"${normalized}"\n` : `"${normalized}"`;
-    }
-    if (val instanceof RegExp) return String(val);
-    if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
-    if (val instanceof Error) return val.message ? `[${val.name || 'Error'}: ${val.message}]` : `[${val.name || 'Error'}]`;
-    if (val && typeof val === 'object' && val[ASYM]) return val.label || 'Anything';
-    if (seen.has(val)) return '[Circular]';
-    seen.add(val);
-    const pad = '  '.repeat(depth + 1);
-    const closePad = '  '.repeat(depth);
-    try {
-      if (Array.isArray(val)) {
-        if (val.length === 0) return '[]';
-        let out = '[\n';
-        for (let i = 0; i < val.length; i++) {
-          const item = i in val ? formatSnapInner(val[i], depth + 1, seen) : '';
-          out += `${pad}${item},\n`;
-        }
-        return out + closePad + ']';
-      }
-      if (val instanceof Set) {
-        if (val.size === 0) return 'Set {}';
-        let out = '\nSet {\n';
-        for (const item of val) out += `${pad}${formatSnapInner(item, depth + 1, seen)},\n`;
-        return out + closePad + '}\n';
-      }
-      if (val instanceof Map) {
-        if (val.size === 0) return 'Map {}';
-        let out = '\nMap {\n';
-        for (const [k, v] of val.entries()) {
-          out += `${pad}${formatSnapInner(k, depth + 1, seen)} => ${formatSnapInner(v, depth + 1, seen)},\n`;
-        }
-        return out + closePad + '}\n';
-      }
-      const ctor = val.constructor;
-      const prefix = ctor && ctor.name && ctor.name !== 'Object' ? `${ctor.name} ` : '';
-      const keys = Object.keys(val).sort();
-      if (keys.length === 0) return `${prefix}{}`;
-      let out = `${prefix}{\n`;
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        out += `${pad}"${k}": ${formatSnapInner(val[k], depth + 1, seen)},\n`;
-      }
-      return out + closePad + '}';
-    } finally {
-      seen.delete(val);
-    }
-  }
-
-  function formatBunSnapshot(val) {
-    const inner = formatSnapInner(val, 0, new Set());
-    if (!inner.startsWith('\n') && inner.includes('\n')) return `\n${inner}\n`;
-    return inner;
-  }
-
-  function applyPropertyMatchers(val, matchers) {
-    if (!matchers || typeof matchers !== 'object' || !val || typeof val !== 'object') return val;
-    if (Array.isArray(val) && Array.isArray(matchers)) {
-      return val.map((el, idx) => idx < matchers.length ? applyPropertyMatchers(el, matchers[idx]) : el);
-    }
-    const clone = Object.assign({}, val);
-    for (const k of Object.keys(matchers)) {
-      const m = matchers[k];
-      if (m && typeof m === 'object' && m[ASYM]) clone[k] = m;
-      else if (m && typeof m === 'object' && clone[k] && typeof clone[k] === 'object') {
-        clone[k] = applyPropertyMatchers(clone[k], m);
-      }
-    }
-    return clone;
-  }
 
   function getFsAndPath() {
     const builtins = globalThis.__home_tool_builtins;
@@ -333,764 +42,142 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     return { fs: null, path: null };
   }
 
-  function loadSnapExports(testFile) {
-    const { fs, path } = getFsAndPath();
-    if (!fs || !path || !testFile) {
-      throw new Error('Snapshot runtime missing fs/path context');
+  /** The first caller outside the runtime, whose own frames never show. */
+  function callSite() {
+    for (const line of String(new Error().stack || '').split('\n').slice(1)) {
+      const found = /^at (?:.* \()?(\/.*?):(\d+):(\d+)\)?$/.exec(line.trim());
+      if (found) return { file: found[1], line: Number(found[2]), column: Number(found[3]) };
     }
-    const snapPath = path.join(path.dirname(testFile), '__snapshots__', `${path.basename(testFile)}.snap`);
-    if (snapFileCache.has(snapPath)) return { snapPath, exportsObj: snapFileCache.get(snapPath) };
-    if (!fs.existsSync(snapPath)) {
-      return { snapPath, exportsObj: null };
-    }
-    const raw = fs.readFileSync(snapPath, 'utf8');
-    const exportsObj = Object.create(null);
-    const loader = new Function('exports', raw);
-    loader(exportsObj);
-    snapFileCache.set(snapPath, exportsObj);
-    return { snapPath, exportsObj };
+    return null;
   }
+  let updateSnapshots = false;
+  const snapshots = snapshotsFactory({
+    types,
+    asymmetric: value => matching.shown(value),
+    isCI,
+    modules: getFsAndPath,
+    update: () => updateSnapshots,
+    testFile: () => currentTestFilePath,
+    diff: (expected, received) => texts.diff(expected, received),
+  });
 
-  function stripTomlComment(line) {
-    let inSingle = false;
-    let inDouble = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '\\' && inDouble) { i++; continue; }
-      if (ch === "'" && !inDouble) inSingle = !inSingle;
-      else if (ch === '"' && !inSingle) inDouble = !inDouble;
-      else if (ch === '#' && !inSingle && !inDouble) return line.slice(0, i);
-    }
-    return line;
-  }
+  // Taken now, because tests may fake the clock.
+  const clock = globalThis.performance;
+  const monotonic = clock.now.bind(clock);
 
-  function extractTomlStrings(src) {
-    const out = [];
-    let i = 0;
-    while (i < src.length) {
-      const ch = src[i];
-      if (ch === '"' || ch === "'") {
-        const quote = ch;
-        i++;
-        let buf = '';
-        while (i < src.length && src[i] !== quote) {
-          if (quote === '"' && src[i] === '\\' && i + 1 < src.length) {
-            const esc = src[++i];
-            if (esc === 'n') buf += '\n';
-            else if (esc === 'r') buf += '\r';
-            else if (esc === 't') buf += '\t';
-            else buf += esc;
-          } else {
-            buf += src[i];
-          }
-          i++;
-        }
-        i++; // closing quote
-        if (buf.length > 0) out.push(buf);
-      } else {
-        i++;
-      }
-    }
-    return out;
-  }
+  const { Buffer } = globalThis;
+  const colors = () => inspection.enableColors(2);
+  const isAgent = () => {
+    const agent = environment('AGENT');
+    if (agent !== '') return agent === '1';
+    return /^(?:1|true)$/.test(environment('CLAUDECODE')) || environment('REPL_ID') !== '';
+  };
+  const texts = diffFactory({
+    now: monotonic,
+    colors,
+    isAgent,
+    byteLength: text => Buffer.byteLength(text),
+    truncate(text, context) {
+      const bytes = Buffer.from(text);
+      return [bytes.subarray(0, context).toString(), bytes.length - 2 * context, bytes.subarray(bytes.length - context).toString()];
+    },
+  });
 
-  function discoverBunfigPreloads(noConfig, customConfigPath) {
-    if (noConfig) return [];
-    const { fs, path } = getFsAndPath();
-    const proc = globalThis.process;
-    if (!fs || !path || !proc || typeof proc.cwd !== 'function') return [];
-    const cwd = proc.cwd();
-    const bunfigPath = customConfigPath ? path.resolve(cwd, String(customConfigPath)) : path.join(cwd, 'bunfig.toml');
-    if (!fs.existsSync(bunfigPath)) return [];
-    let content;
-    try { content = fs.readFileSync(bunfigPath, 'utf8'); } catch { return []; }
-    const lines = content.split(/\r?\n/);
-    let section = '';
-    const rawSpecs = [];
-    for (let idx = 0; idx < lines.length; idx++) {
-      const clean = stripTomlComment(lines[idx]).trim();
-      if (!clean) continue;
-      if (clean.startsWith('[') && !clean.startsWith('[[')) {
-        const hm = /^\[\s*([^\]]+?)\s*\]$/.exec(clean);
-        if (hm) {
-          section = hm[1].trim();
-          continue;
-        }
-      }
-      let rhs = null;
-      if (section === 'test') {
-        const km = /^preload\s*=\s*(.*)$/.exec(clean);
-        if (km) rhs = km[1].trim();
-      } else if (section === '') {
-        const dm = /^test\.preload\s*=\s*(.*)$/.exec(clean);
-        if (dm) rhs = dm[1].trim();
-      }
-      if (rhs === null) continue;
-      if (rhs.startsWith('[')) {
-        let collected = rhs;
-        let depth = 0;
-        let inS = false, inD = false;
-        const countBrackets = (str) => {
-          for (let j = 0; j < str.length; j++) {
-            const c = str[j];
-            if (c === '\\' && inD) { j++; continue; }
-            if (c === "'" && !inD) inS = !inS;
-            else if (c === '"' && !inS) inD = !inD;
-            else if (!inS && !inD) {
-              if (c === '[') depth++;
-              else if (c === ']') depth--;
-            }
-          }
-        };
-        countBrackets(rhs);
-        while (depth > 0 && idx + 1 < lines.length) {
-          const nextClean = stripTomlComment(lines[++idx]);
-          collected += '\n' + nextClean;
-          countBrackets(nextClean);
-        }
-        for (const s of extractTomlStrings(collected)) rawSpecs.push(s);
-      } else {
-        for (const s of extractTomlStrings(rhs)) rawSpecs.push(s);
-      }
-    }
-    const resolved = [];
-    const homeObj = globalThis.Home;
-    for (const spec of rawSpecs) {
-      if (homeObj && typeof homeObj.resolveModule === 'function') {
-        try {
-          resolved.push(homeObj.resolveModule(spec, bunfigPath));
-          continue;
-        } catch {}
-      }
-      if (spec.startsWith('.') || spec.startsWith('/')) {
-        resolved.push(path.resolve(cwd, spec));
-      } else {
-        const localCand = path.resolve(cwd, spec);
-        resolved.push(fs.existsSync(localCand) ? localCand : spec);
-      }
-    }
-    return resolved;
-  }
-  globalThis.__home_tool_discover_bunfig_preloads = discoverBunfigPreloads;
-
-  function buildMatchers(actual, negated) {
-    function check(pass, msg) {
-      if (negated ? pass : !pass) {
-        const err = new Error(negated ? `Expected NOT: ${msg}` : msg);
-        err.name = 'ExpectError';
-        throw err;
-      }
-    }
-    const m = {
-      get not() { return buildMatchers(actual, !negated); },
-      get resolves() {
-        return new Proxy({}, {
-          get(_, prop) {
-            if (prop === 'not') {
-              return new Proxy({}, {
-                get(__, innerProp) {
-                  return async (...args) => {
-                    const resolved = await actual;
-                    return buildMatchers(resolved, !negated)[innerProp](...args);
-                  };
-                },
-              });
-            }
-            return async (...args) => {
-              const resolved = await actual;
-              return buildMatchers(resolved, negated)[prop](...args);
-            };
-          },
-        });
-      },
-      get rejects() {
-        return new Proxy({}, {
-          get(_, prop) {
-            if (prop === 'not') {
-              return new Proxy({}, {
-                get(__, innerProp) {
-                  return async (...args) => {
-                    let rejected = false, reason;
-                    try { await actual; } catch (e) { rejected = true; reason = e; }
-                    if (!rejected) throw new Error('Expected promise to reject, but it resolved');
-                    return buildMatchers(reason, !negated)[innerProp](...args);
-                  };
-                },
-              });
-            }
-            return async (...args) => {
-              let rejected = false, reason;
-              try { await actual; } catch (e) { rejected = true; reason = e; }
-              if (!rejected) {
-                if (prop === 'toThrow' && negated) return;
-                throw new Error('Expected promise to reject, but it resolved');
-              }
-              if (prop === 'toThrow' || prop === 'toThrowError') {
-                return buildMatchers(() => { throw reason; }, negated)[prop](...args);
-              }
-              return buildMatchers(reason, negated)[prop](...args);
-            };
-          },
-        });
-      },
-      toBe(expected) { check(Object.is(actual, expected), `Expected ${fmt(actual)} to be ${fmt(expected)}`); },
-      toEqual(expected) { check(matchEqual(actual, expected, false), `Expected ${fmt(actual)} to equal ${fmt(expected)}`); },
-      toStrictEqual(expected) { check(matchEqual(actual, expected, true), `Expected ${fmt(actual)} to strictly equal ${fmt(expected)}`); },
-      toBeDefined() { check(actual !== undefined, `Expected value to be defined, got undefined`); },
-      toBeUndefined() { check(actual === undefined, `Expected ${fmt(actual)} to be undefined`); },
-      toBeNull() { check(actual === null, `Expected ${fmt(actual)} to be null`); },
-      toBeNil() { check(actual === null || actual === undefined, `Expected ${fmt(actual)} to be null or undefined`); },
-      toBeTruthy() { check(Boolean(actual), `Expected ${fmt(actual)} to be truthy`); },
-      toBeFalsy() { check(!actual, `Expected ${fmt(actual)} to be falsy`); },
-      toBeNaN() { check(Number.isNaN(actual), `Expected ${fmt(actual)} to be NaN`); },
-      toBeTrue() { check(actual === true, `Expected ${fmt(actual)} to be true`); },
-      toBeFalse() { check(actual === false, `Expected ${fmt(actual)} to be false`); },
-      toBeGreaterThan(n) { check(actual > n, `Expected ${fmt(actual)} > ${fmt(n)}`); },
-      toBeGreaterThanOrEqual(n) { check(actual >= n, `Expected ${fmt(actual)} >= ${fmt(n)}`); },
-      toBeLessThan(n) { check(actual < n, `Expected ${fmt(actual)} < ${fmt(n)}`); },
-      toBeLessThanOrEqual(n) { check(actual <= n, `Expected ${fmt(actual)} <= ${fmt(n)}`); },
-      toBeCloseTo(n, digits = 2) {
-        const diff = Math.abs(actual - n);
-        const tol = Math.pow(10, -digits) / 2;
-        check(diff < tol, `Expected ${fmt(actual)} to be close to ${fmt(n)} (precision ${digits})`);
-      },
-      toContain(item) {
-        const ok = typeof actual === 'string' ? actual.includes(String(item))
-          : Array.isArray(actual) ? actual.includes(item)
-          : (actual && typeof actual.has === 'function') ? actual.has(item)
-          : (actual && Symbol.iterator in Object(actual)) ? Array.from(actual).includes(item)
-          : false;
-        check(ok, `Expected ${fmt(actual)} to contain ${fmt(item)}`);
-      },
-      toContainEqual(item) {
-        const arr = actual && Symbol.iterator in Object(actual) ? Array.from(actual) : [];
-        check(arr.some(el => matchEqual(el, item, false)), `Expected ${fmt(actual)} to contain equal ${fmt(item)}`);
-      },
-      toHaveLength(len) {
-        const got = actual != null ? (actual.length !== undefined ? actual.length : actual.size) : undefined;
-        check(got === len, `Expected length ${len}, got ${got}`);
-      },
-      toHaveProperty(path, val) {
-        const r = getPath(actual, path);
-        if (arguments.length >= 2) check(r.found && matchEqual(r.value, val, false), `Expected property ${fmt(path)} to equal ${fmt(val)}, got ${fmt(r.value)}`);
-        else check(r.found, `Expected object to have property ${fmt(path)}`);
-      },
-      toMatch(pattern) {
-        const ok = pattern instanceof RegExp ? pattern.test(String(actual)) : String(actual).includes(String(pattern));
-        check(ok, `Expected ${fmt(actual)} to match ${fmt(pattern)}`);
-      },
-      toMatchObject(subset) {
-        check(matchSubset(actual, subset), `Expected ${fmt(actual)} to match object ${fmt(subset)}`);
-      },
-      toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
-      toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
-      toInclude(substr) { check(typeof actual === 'string' && actual.includes(substr), `Expected ${fmt(actual)} to include ${fmt(substr)}`); },
-      toBeInstanceOf(ctor) { check(actual instanceof ctor, `Expected ${fmt(actual)} to be instance of ${ctor && ctor.name}`); },
-      toBeArray() { check(Array.isArray(actual), `Expected ${fmt(actual)} to be an array`); },
-      toBeString() { check(typeof actual === 'string', `Expected ${fmt(actual)} to be a string`); },
-      toBeNumber() { check(typeof actual === 'number' && !Number.isNaN(actual), `Expected ${fmt(actual)} to be a number`); },
-      toBeBoolean() { check(typeof actual === 'boolean', `Expected ${fmt(actual)} to be a boolean`); },
-      toBeFunction() { check(typeof actual === 'function', `Expected ${fmt(actual)} to be a function`); },
-      toBeObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual), `Expected ${fmt(actual)} to be an object`); },
-      toBeInteger() { check(Number.isInteger(actual), `Expected ${fmt(actual)} to be an integer`); },
-      toBeEmpty() {
-        const empty = typeof actual === 'string' || Array.isArray(actual) ? actual.length === 0
-          : actual instanceof Set || actual instanceof Map ? actual.size === 0
-          : actual && typeof actual === 'object' ? Object.keys(actual).length === 0 : false;
-        check(empty, `Expected ${fmt(actual)} to be empty`);
-      },
-      toBeEmptyObject() {
-        check(actual !== null && typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0, `Expected ${fmt(actual)} to be an empty object`);
-      },
-      toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
-      toThrow(expected) {
-        const matchThrown = (err) => {
-          if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
-          let ok = false;
-          const msg = err && err.message !== undefined ? String(err.message) : String(err);
-          if (typeof expected === 'string') ok = msg.includes(expected);
-          else if (expected instanceof RegExp) ok = expected.test(msg);
-          else if (typeof expected === 'function') ok = err instanceof expected;
-          else if (expected instanceof Error) ok = err === expected || (err instanceof expected.constructor && msg === expected.message);
-          check(ok, `Expected thrown error (${msg}) to match ${fmt(expected)}`);
-        };
-        let threw = false, err, ret;
-        try { ret = actual(); } catch (e) { threw = true; err = e; }
-        if (!threw && ret && typeof ret.then === 'function') {
-          const p = ret.then(
-            () => { check(false, 'Expected function to throw'); },
-            (e) => { matchThrown(e); },
-          );
-          pendingExpectations.push(p);
-          return p;
-        }
-        if (!threw) { check(false, 'Expected function to throw'); return; }
-        matchThrown(err);
-      },
-      toThrowError(expected) { return m.toThrow(expected); },
-      toThrowErrorMatchingInlineSnapshot(expected) {
-        let threw = false, err;
-        try { actual(); } catch (e) { threw = true; err = e; }
-        if (!threw) { check(false, 'Expected function to throw'); return; }
-        if (expected === undefined) { check(true, 'Expected function not to throw'); return; }
-        const msg = err && err.message !== undefined ? String(err.message) : String(err);
-        const normExp = normalizeInlineSnapshot(expected);
-        const quoted = JSON.stringify(msg);
-        check(msg === normExp || quoted === normExp || `\`${msg}\`` === normExp || `"${msg}"` === normExp, `Expected thrown error (${quoted}) to match inline snapshot (${normExp})`);
-      },
-      toHaveBeenCalled() { check(actual && actual.mock && actual.mock.calls.length > 0, 'Expected mock to have been called'); },
-      toBeCalled() { return m.toHaveBeenCalled(); },
-      toHaveBeenCalledTimes(n) {
-        const got = actual && actual.mock ? actual.mock.calls.length : -1;
-        check(got === n, `Expected mock to be called ${n} times, got ${got}`);
-      },
-      toBeCalledTimes(n) { return m.toHaveBeenCalledTimes(n); },
-      toHaveBeenCalledWith(...expectedArgs) {
-        const calls = actual && actual.mock ? actual.mock.calls : [];
-        check(calls.some(args => matchEqual(args, expectedArgs, false)), `Expected mock to have been called with ${fmt(expectedArgs)}`);
-      },
-      toBeCalledWith(...expectedArgs) { return m.toHaveBeenCalledWith(...expectedArgs); },
-      toHaveBeenLastCalledWith(...expectedArgs) {
-        const last = actual && actual.mock ? actual.mock.lastCall : undefined;
-        check(last !== undefined && matchEqual(last, expectedArgs, false), `Expected last call to match ${fmt(expectedArgs)}, got ${fmt(last)}`);
-      },
-      lastCalledWith(...expectedArgs) { return m.toHaveBeenLastCalledWith(...expectedArgs); },
-      toHaveBeenNthCalledWith(n, ...expectedArgs) {
-        const call = actual && actual.mock ? actual.mock.calls[n - 1] : undefined;
-        check(call !== undefined && matchEqual(call, expectedArgs, false), `Expected call #${n} to match ${fmt(expectedArgs)}, got ${fmt(call)}`);
-      },
-      nthCalledWith(n, ...expectedArgs) { return m.toHaveBeenNthCalledWith(n, ...expectedArgs); },
-      toHaveReturned() {
-        const res = actual && actual.mock ? actual.mock.results : [];
-        check(res.some(r => r.type === 'return'), 'Expected mock to have returned');
-      },
-      toReturn() { return m.toHaveReturned(); },
-      toHaveReturnedTimes(n) {
-        const res = actual && actual.mock ? actual.mock.results.filter(r => r.type === 'return').length : -1;
-        check(res === n, `Expected mock to have returned ${n} times, got ${res}`);
-      },
-      toReturnTimes(n) { return m.toHaveReturnedTimes(n); },
-      toHaveReturnedWith(val) {
-        if (!actual || !actual.mock) throw new Error('Expected value must be a mock function');
-        if (arguments.length === 0) throw new Error('toHaveReturnedWith requires an expected value');
-        const res = actual.mock.results || [];
-        check(res.some(r => r.type === 'return' && matchEqual(r.value, val, false)), `Expected mock to have returned ${fmt(val)}`);
-      },
-      toReturnWith(val) { return m.toHaveReturnedWith(val); },
-      toHaveLastReturnedWith(val) {
-        const res = actual && actual.mock ? actual.mock.results : [];
-        const last = res.length > 0 ? res[res.length - 1] : undefined;
-        check(last && last.type === 'return' && matchEqual(last.value, val, false), `Expected last return to match ${fmt(val)}`);
-      },
-      toHaveNthReturnedWith(n, val) {
-        const res = actual && actual.mock ? actual.mock.results : [];
-        const item = res[n - 1];
-        check(item && item.type === 'return' && matchEqual(item.value, val, false), `Expected return #${n} to match ${fmt(val)}`);
-      },
-      toBeOneOf(list) {
-        const arr = Array.isArray(list) ? list : Array.from(list || []);
-        check(arr.some(item => Object.is(actual, item) || matchEqual(actual, item, false)), `Expected ${fmt(actual)} to be one of ${fmt(arr)}`);
-      },
-      toBeDate() { check(actual instanceof Date, `Expected ${fmt(actual)} to be a Date`); },
-      toBeValidDate() { check(actual instanceof Date && !Number.isNaN(actual.getTime()), `Expected ${fmt(actual)} to be a valid Date`); },
-      toBeEmpty() {
-        const empty = actual == null ? false : typeof actual === 'string' || Array.isArray(actual) ? actual.length === 0 : (actual instanceof Set || actual instanceof Map) ? actual.size === 0 : typeof actual === 'object' ? Object.keys(actual).length === 0 : false;
-        check(empty, `Expected ${fmt(actual)} to be empty`);
-      },
-      toBeEmptyObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual) && Object.keys(actual).length === 0, `Expected ${fmt(actual)} to be empty object`); },
-      toBeArray() { check(Array.isArray(actual), `Expected ${fmt(actual)} to be an Array`); },
-      toBeArrayOfSize(n) { check(Array.isArray(actual) && actual.length === n, `Expected array of size ${n}, got ${Array.isArray(actual) ? actual.length : typeof actual}`); },
-      toBeObject() { check(actual !== null && typeof actual === 'object' && !Array.isArray(actual), `Expected ${fmt(actual)} to be an Object`); },
-      toBeString() { check(typeof actual === 'string', `Expected ${fmt(actual)} to be a string`); },
-      toBeNumber() { check(typeof actual === 'number' && !Number.isNaN(actual), `Expected ${fmt(actual)} to be a number`); },
-      toBeInteger() { check(Number.isInteger(actual), `Expected ${fmt(actual)} to be an integer`); },
-      toBePositive() { check(typeof actual === 'number' && actual > 0 && Number.isFinite(actual), `Expected ${fmt(actual)} to be positive`); },
-      toBeNegative() { check(typeof actual === 'number' && actual < 0 && Number.isFinite(actual), `Expected ${fmt(actual)} to be negative`); },
-      toBeEven() { check(typeof actual === 'number' && actual % 2 === 0, `Expected ${fmt(actual)} to be even`); },
-      toBeOdd() { check(typeof actual === 'number' && Math.abs(actual % 2) === 1, `Expected ${fmt(actual)} to be odd`); },
-      toBeBoolean() { check(typeof actual === 'boolean', `Expected ${fmt(actual)} to be a boolean`); },
-      toBeTrue() { check(actual === true, `Expected ${fmt(actual)} to be true`); },
-      toBeFalse() { check(actual === false, `Expected ${fmt(actual)} to be false`); },
-      toBeFunction() { check(typeof actual === 'function', `Expected ${fmt(actual)} to be a function`); },
-      toBeSymbol() { check(typeof actual === 'symbol', `Expected ${fmt(actual)} to be a symbol`); },
-      toBeNil() { check(actual === null || actual === undefined, `Expected ${fmt(actual)} to be null or undefined`); },
-      toBeTypeOf(expectedType) { check(typeof actual === expectedType, `Expected typeof ${fmt(actual)} to be ${expectedType}, got ${typeof actual}`); },
-      toInclude(sub) { check(typeof actual === 'string' && actual.includes(sub), `Expected ${fmt(actual)} to include ${fmt(sub)}`); },
-      toStartWith(prefix) { check(typeof actual === 'string' && actual.startsWith(prefix), `Expected ${fmt(actual)} to start with ${fmt(prefix)}`); },
-      toEndWith(suffix) { check(typeof actual === 'string' && actual.endsWith(suffix), `Expected ${fmt(actual)} to end with ${fmt(suffix)}`); },
-      toSatisfy(pred) { check(Boolean(pred(actual)), `Expected ${fmt(actual)} to satisfy predicate`); },
-      toMatchSnapshot(propOrHint, maybeHint) {
-        let propMatchers = null;
-        let hint = '';
-        if (typeof propOrHint === 'string') {
-          hint = propOrHint;
-        } else if (propOrHint && typeof propOrHint === 'object') {
-          propMatchers = propOrHint;
-          if (typeof maybeHint === 'string') hint = maybeHint;
-        }
-        if (propMatchers) {
-          check(matchSubset(actual, propMatchers), `Expected ${fmt(actual)} to match snapshot property matchers ${fmt(propMatchers)}`);
-        }
-        const testFile = currentTestFilePath || (globalThis.process && Array.isArray(globalThis.process.argv) ? globalThis.process.argv[1] : '');
-        const baseName = currentTestSnapBase || 'unknown';
-        const counterBase = hint ? `${baseName}: ${hint}` : baseName;
-        const count = (snapCounters.get(counterBase) || 0) + 1;
-        snapCounters.set(counterBase, count);
-        const snapKey = `${counterBase} ${count}`;
-        const { snapPath, exportsObj } = loadSnapExports(testFile);
-        if (!exportsObj) {
-          check(false, `Snapshot file not found: ${snapPath} (for "${snapKey}")`);
-          return;
-        }
-        if (!Object.prototype.hasOwnProperty.call(exportsObj, snapKey)) {
-          check(false, `Snapshot "${snapKey}" not found in ${snapPath}`);
-          return;
-        }
-        const expectedSnap = String(exportsObj[snapKey]).replace(/\r\n/g, '\n');
-        const effectiveVal = propMatchers ? applyPropertyMatchers(actual, propMatchers) : actual;
-        const actualSnap = formatBunSnapshot(effectiveVal);
-        const ok = actualSnap === expectedSnap;
-        check(ok, `Snapshot "${snapKey}" mismatch:\n  Expected: ${JSON.stringify(expectedSnap)}\n  Received: ${JSON.stringify(actualSnap)}`);
-      },
-      toThrowErrorMatchingSnapshot(hint) {
-        let threw = false, err;
-        try { actual(); } catch (e) { threw = true; err = e; }
-        if (!threw) { check(false, 'Expected function to throw'); return; }
-        const msg = err && err.message !== undefined ? String(err.message) : String(err);
-        return buildMatchers(msg, negated).toMatchSnapshot(hint);
-      },
-      toMatchInlineSnapshot(expected) {
-        if (expected === undefined) return;
-        const normExp = normalizeInlineSnapshot(expected);
-        const serialized = typeof actual === 'string' ? JSON.stringify(actual) : fmt(actual);
-        const rawQuoted = typeof actual === 'string' ? `"${actual}"` : serialized;
-        const ok = serialized === normExp || rawQuoted === normExp || (typeof actual === 'string' && actual === normExp);
-        check(ok, `Inline snapshot mismatch:\n  Expected: ${normExp}\n  Received: ${rawQuoted}`);
-      },
-    };
-    for (const [k, fn] of Object.entries(customMatchers)) {
-      m[k] = (...args) => {
-        const applyResult = (resolved) => {
-          if (resolved && typeof resolved === 'object') {
-            const ok = Boolean(resolved.pass);
-            if (negated ? ok : !ok) {
-              const msg = typeof resolved.message === 'function'
-                ? resolved.message()
-                : (negated ? `Expected NOT: Custom matcher ${k} failed` : `Custom matcher ${k} failed`);
-              const err = new Error(msg);
-              err.name = 'ExpectError';
-              throw err;
-            }
-          }
-        };
-        const matcherContext = {
-          isNot: negated,
-          equals: isDeepStrictEqual,
-          promise: '',
-          utils: {
-            matcherHint: (name) => name,
-            printExpected: fmt,
-            printReceived: fmt,
-          },
-        };
-        const res = fn.call(matcherContext, actual, ...args);
-        if (res && (typeof res === 'object' || typeof res === 'function') && typeof res.then === 'function') {
-          return Promise.resolve(res).then(applyResult);
-        }
-        applyResult(res);
-      };
-    }
-    return m;
-  }
-
-  const customMatchers = Object.create(null);
   let assertionCount = 0;
+  let countedAssertions = 0;
   let expectedAssertionCount = null;
   let requireAtLeastOneAssertion = false;
-  let pendingExpectations = [];
+  const matching = expectFactory({
+    types,
+    colors,
+    callSite,
+    diff: texts.diff,
+    show: value => inspection.inspect(value),
+    format: value => snapshots.format(value),
+    compareBytes: (a, b) => Buffer.compare(a, b) === 0,
+    promiseState: inspection.promiseState,
+    weakMapSize: value => inspection.weakSize(value),
+    snapshots: () => snapshots,
+    testName: () => currentTestSnapBase,
+    count() { assertionCount++; },
+    // Marks the rejection as handled, however long it takes.
+    waitFor(promise) { Promise.prototype.then.call(promise, () => {}, () => {}); inspection.hooks.waitForPromise?.(promise); },
+    isMissingFile(value) {
+      const { path } = inspection.hooks.fileRef?.(value) || {};
+      return typeof path === 'string' && !getFsAndPath().fs.existsSync(path);
+    },
+    expectAssertions(count) {
+      if (count === null) requireAtLeastOneAssertion = true;
+      else expectedAssertionCount = count;
+    },
+  });
+  const { expect } = matching;
+  inspection.hooks.matcher = value => matching.shown(value);
 
-  function normalizeInlineSnapshot(expected) {
-    let s = String(expected);
-    if (!s.includes('\n')) return s.trim();
-    const lines = s.split('\n');
-    if (lines.length > 0 && lines[0].trim() === '') lines.shift();
-    if (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
-    let minIndent = Infinity;
-    for (const line of lines) {
-      if (line.trim() === '') continue;
-      const m = /^(\s*)/.exec(line);
-      if (m && m[1].length < minIndent) minIndent = m[1].length;
-    }
-    if (minIndent > 0 && Number.isFinite(minIndent)) {
-      return lines.map(l => l.slice(minIndent)).join('\n');
-    }
-    return lines.join('\n');
+  // No line of the test is to blame for these.
+  function assertionError(message) {
+    const error = new Error(message);
+    error.name = 'AssertionError';
+    error.stack = `AssertionError: ${message}`;
+    return error;
   }
-
-  function expect(actual) {
-    assertionCount++;
-    return buildMatchers(actual, false);
-  }
-  expect.extend = function extend(matchers) {
-    if (matchers && typeof matchers === 'object') {
-      for (const [k, v] of Object.entries(matchers)) {
-        if (typeof v === 'function') {
-          customMatchers[k] = v;
-          if (!(k in expect)) {
-            expect[k] = (...expectedArgs) => asymmetric(
-              actual => {
-                const res = v.call({ isNot: false, equals: isDeepStrictEqual, utils: {} }, actual, ...expectedArgs);
-                return Boolean(res && res.pass);
-              },
-              k,
-            );
-          }
-        }
+  const runner = runnerFactory({
+    timers: runnerTimers,
+    isCI,
+    line() {
+      const at = callSite();
+      return at === null ? 0 : at.line;
+    },
+    now: monotonic,
+    /** How often `expect` ran since the last time this was asked. */
+    assertions() {
+      const count = countedAssertions + assertionCount;
+      countedAssertions = assertionCount = 0;
+      return count;
+    },
+    begin(name) {
+      countedAssertions += assertionCount;
+      assertionCount = 0;
+      expectedAssertionCount = null;
+      requireAtLeastOneAssertion = false;
+      currentTestSnapBase = name;
+    },
+    // Lets go of a matcher that blocks the test while waiting for a promise.
+    stopWaiting() { inspection.hooks.stopWaiting?.(); },
+    verify() {
+      if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
+        const plural = count => `${count} assertion${count === 1 ? '' : 's'}`;
+        throw assertionError(`expected ${plural(expectedAssertionCount)}, but test ended with ${plural(assertionCount)}`);
       }
-    }
-  };
-  expect.assertions = function assertions(n) { expectedAssertionCount = n; };
-  expect.hasAssertions = function hasAssertions() { requireAtLeastOneAssertion = true; };
-  expect.anything = () => asymmetric(v => v !== null && v !== undefined, 'Anything');
-  expect.any = ctor => asymmetric(v => {
-    if (ctor === String) return typeof v === 'string' || v instanceof String;
-    if (ctor === Number) return typeof v === 'number' || v instanceof Number;
-    if (ctor === Boolean) return typeof v === 'boolean' || v instanceof Boolean;
-    if (ctor === Function) return typeof v === 'function';
-    if (ctor === Object) return v !== null && typeof v === 'object';
-    if (ctor === Array) return Array.isArray(v);
-    if (ctor === Symbol) return typeof v === 'symbol';
-    if (ctor === BigInt) return typeof v === 'bigint';
-    return v instanceof ctor;
-  }, `Any<${ctor && ctor.name}>`);
-  expect.objectContaining = obj => asymmetric(v => matchSubset(v, obj), `ObjectContaining`);
-  expect.arrayContaining = arr => asymmetric(v => Array.isArray(v) && arr.every(item => v.some(el => matchEqual(el, item, false))), `ArrayContaining`);
-  expect.stringContaining = s => asymmetric(v => typeof v === 'string' && v.includes(s), `StringContaining(${s})`);
-  expect.stringMatching = p => asymmetric(v => typeof v === 'string' && (p instanceof RegExp ? p.test(v) : v.includes(p)), `StringMatching`);
-  expect.closeTo = (n, digits = 2) => asymmetric(v => typeof v === 'number' && Math.abs(v - n) < Math.pow(10, -digits) / 2, `CloseTo(${n})`);
-  expect.not = {
-    objectContaining: obj => asymmetric(v => !matchSubset(v, obj), 'NotObjectContaining'),
-    arrayContaining: arr => asymmetric(v => !(Array.isArray(v) && arr.every(item => v.some(el => matchEqual(el, item, false)))), 'NotArrayContaining'),
-    stringContaining: s => asymmetric(v => !(typeof v === 'string' && v.includes(s)), `NotStringContaining(${s})`),
-    stringMatching: p => asymmetric(v => !(typeof v === 'string' && (p instanceof RegExp ? p.test(v) : v.includes(p))), 'NotStringMatching'),
-  };
-  expect.unreachable = msg => {
-    if (msg instanceof Error) throw msg;
-    throw new Error(msg !== undefined ? String(msg) : 'reached unreachable code');
-  };
-
-  async function invokeHookOrTest(fn) {
-    if (fn.length >= 1) {
-      await new Promise((resolve, reject) => {
-        let settled = false;
-        const done = err => {
-          if (settled) return;
-          settled = true;
-          if (err) reject(err); else resolve();
-        };
-        try {
-          const ret = fn(done);
-          if (ret && typeof ret.then === 'function') ret.then(() => done(), done);
-        } catch (e) { done(e); }
-      });
-    } else {
-      await fn();
-    }
-  }
-
-  function escapeXml(str) {
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&apos;');
-  }
-
-  function formatJunitXml(filePath, stats) {
-    const total = stats.pass + stats.fail + stats.skip + stats.todo;
-    const totalTimeSec = ((stats.durationMs || 0) / 1000).toFixed(4);
-    let xml = '<?xml version="1.0" encoding="UTF-8"?>\n';
-    xml += `<testsuites name="home test" tests="${total}" failures="${stats.fail}" skipped="${stats.skip + stats.todo}" time="${totalTimeSec}">\n`;
-    xml += `  <testsuite name="${escapeXml(filePath)}" file="${escapeXml(filePath)}" tests="${total}" failures="${stats.fail}" skipped="${stats.skip + stats.todo}" time="${totalTimeSec}">\n`;
-    for (const c of stats.cases) {
-      const tSec = ((c.durationMs || 0) / 1000).toFixed(4);
-      xml += `    <testcase classname="${escapeXml(c.classname)}" name="${escapeXml(c.name)}" time="${tSec}"`;
-      if (c.status === 'pass') {
-        xml += ' />\n';
-      } else if (c.status === 'skip' || c.status === 'todo') {
-        xml += `>\n      <skipped message="${escapeXml(c.status)}" />\n    </testcase>\n`;
-      } else {
-        xml += `>\n      <failure message="${escapeXml(c.error || 'Assertion failed')}">${escapeXml(c.error || '')}</failure>\n    </testcase>\n`;
+      if (requireAtLeastOneAssertion && assertionCount === 0) {
+        throw assertionError('received 0 assertions, but expected at least one assertion to be called');
       }
-    }
-    xml += '  </testsuite>\n</testsuites>\n';
-    return xml;
-  }
+    },
+    end() { currentTestSnapBase = ''; },
+  });
+  const { test, describe, beforeAll, afterAll, beforeEach, afterEach, onTestFinished, setDefaultTimeout } = runner;
+  const it = test;
+  const xtest = test.skip;
+  const xit = test.skip;
+  const xdescribe = describe.skip;
 
-  async function runAllTests(runOpts) {
-    const opts = Object.assign({}, globalThis.__home_tool_test_options || {}, runOpts || {});
-    const nameRegex = opts.testNamePattern ? new RegExp(opts.testNamePattern) : null;
-    const bailLimit = opts.bail === true ? 1 : (typeof opts.bail === 'number' && opts.bail > 0 ? opts.bail : 0);
-    const timeoutMs = typeof opts.timeout === 'number' && opts.timeout > 0 ? opts.timeout : 0;
-    const rerunEach = typeof opts.rerunEach === 'number' && opts.rerunEach > 1 ? Math.floor(opts.rerunEach) : 1;
-    const runTodo = Boolean(opts.todo);
-
-    const runStart = Date.now();
-    const stats = { pass: 0, fail: 0, skip: 0, todo: 0, filtered: 0, bailed: false, durationMs: 0, failures: [], cases: [] };
-    currentTestFilePath = (globalThis.process && Array.isArray(globalThis.process.argv) && globalThis.process.argv[1]) || '';
-    snapCounters.clear();
-
-    function suiteHasOnly(s) {
-      return s.only || s.tests.some(t => t.only) || s.suites.some(suiteHasOnly);
-    }
-
-    async function invokeWithTimeout(fn) {
-      if (timeoutMs <= 0) return invokeHookOrTest(fn);
-      let timer;
-      try {
-        return await Promise.race([
-          invokeHookOrTest(fn),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => {
-              const err = new Error(`Test timed out after ${timeoutMs}ms`);
-              err.code = 'ERR_TEST_TIMEOUT';
-              reject(err);
-            }, timeoutMs);
-          }),
-        ]);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
-    }
-
-    async function runSuite(suite, prefix, snapPrefix, inheritedBeforeEach, inheritedAfterEach, parentOnly, parentSkip) {
-      if (stats.bailed) return;
-      const fullPrefix = suite.name ? (prefix ? `${prefix} > ${suite.name}` : suite.name) : prefix;
-      const fullSnapPrefix = suite.name ? (snapPrefix ? `${snapPrefix} ${suite.name}` : suite.name) : snapPrefix;
-      const effectiveSkip = parentSkip || suite.skip;
-      const effectiveOnly = parentOnly || suite.only;
-      if (hasOnly && !effectiveOnly && !suiteHasOnly(suite)) return;
-
-      const myBeforeEach = [...inheritedBeforeEach, ...suite.beforeEach];
-      const myAfterEach = [...suite.afterEach, ...inheritedAfterEach];
-
-      if (!effectiveSkip) {
-        for (const h of suite.beforeAll) await invokeHookOrTest(h);
-      }
-
-      try {
-        for (const t of suite.tests) {
-          if (stats.bailed) break;
-          const label = fullPrefix ? `${fullPrefix} > ${t.name}` : t.name;
-          if (nameRegex && !nameRegex.test(label)) {
-            stats.filtered++;
-            continue;
-          }
-          if (t.todo && !runTodo) {
-            stats.todo++;
-            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'todo', durationMs: 0 });
-            continue;
-          }
-          if (effectiveSkip || t.skip || (hasOnly && !effectiveOnly && !t.only)) {
-            stats.skip++;
-            stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'skip', durationMs: 0 });
-            continue;
-          }
-          for (let runIdx = 0; runIdx < rerunEach; runIdx++) {
-            if (stats.bailed) break;
-            const caseStart = Date.now();
-            try {
-              for (const h of myBeforeEach) await invokeHookOrTest(h);
-              assertionCount = 0;
-              expectedAssertionCount = null;
-              requireAtLeastOneAssertion = false;
-              pendingExpectations = [];
-              currentTestSnapBase = fullSnapPrefix ? `${fullSnapPrefix} ${t.name}` : t.name;
-              try {
-                if (typeof t.fn === 'function') await invokeWithTimeout(t.fn);
-                if (pendingExpectations.length > 0) {
-                  const pending = pendingExpectations.splice(0);
-                  await Promise.all(pending);
-                }
-                if (expectedAssertionCount !== null && assertionCount !== expectedAssertionCount) {
-                  throw new Error(`Expected ${expectedAssertionCount} assertions, got ${assertionCount}`);
-                }
-                if (requireAtLeastOneAssertion && assertionCount === 0) {
-                  throw new Error('Expected at least one assertion to be called');
-                }
-                if (t.failing) throw new Error('Expected failing test to fail, but it passed');
-              } finally {
-                currentTestSnapBase = '';
-                for (const h of myAfterEach) await invokeHookOrTest(h);
-              }
-              stats.pass++;
-              stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
-            } catch (err) {
-              if (t.failing) {
-                stats.pass++;
-                stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'pass', durationMs: Date.now() - caseStart });
-              } else {
-                stats.fail++;
-                const msg = err && err.stack ? err.stack : String(err);
-                stats.failures.push({ label, error: msg });
-                stats.cases.push({ classname: fullPrefix || 'root', name: t.name, status: 'fail', durationMs: Date.now() - caseStart, error: msg });
-                if (bailLimit > 0 && stats.fail >= bailLimit) stats.bailed = true;
-              console.error(`FAIL ${label}\n  ${msg}`);
-              }
-            }
-            if (typeof realTimers.setImmediate === 'function' && ((stats.pass + stats.fail) & 7) === 7) {
-              await new Promise(resolve => realTimers.setImmediate(resolve));
-            }
-          }
-        }
-
-        for (const child of suite.suites) {
-          if (stats.bailed) break;
-          await runSuite(child, fullPrefix, fullSnapPrefix, myBeforeEach, myAfterEach, effectiveOnly, effectiveSkip);
-        }
-      } finally {
-        if (!effectiveSkip) {
-          for (const h of suite.afterAll) await invokeHookOrTest(h);
-        }
-      }
-    }
-
-    await runSuite(rootSuite, '', '', [], [], false, false);
-    stats.durationMs = Date.now() - runStart;
-    stats.formatJunitXml = (filePath) => formatJunitXml(filePath, stats);
+  async function runAllTests(options, report) {
+    currentTestFilePath = process.argv[1] || '';
+    updateSnapshots = Boolean(options.updateSnapshots);
+    const stats = await runner.run(options, report);
+    const written = snapshots.finish();
+    for (const kind of Object.keys(written)) report.totals.snapshots[kind] += written[kind];
     return stats;
   }
-
-  const createdMocks = new Set();
-  const wrappedMock = function mock(impl) {
-    const fn = baseMocks.mock(impl);
-    createdMocks.add(fn);
-    return fn;
+  runAllTests.listen = report => {
+    runner.listen(report);
+    process.__homeUncaught.capture = runner.capture;
   };
-  if (typeof baseMocks.mock === 'function') {
-    for (const k of Object.getOwnPropertyNames(baseMocks.mock)) {
-      if (!(k in wrappedMock)) {
-        try { wrappedMock[k] = baseMocks.mock[k]; } catch {}
-      }
-    }
-  }
+
+  const wrappedMock = baseMocks.mock;
   function resolveMockCallerPath() {
-    const stack = String((new Error()).stack || '');
-    const lines = stack.split('\n');
-    for (let i = 1; i < lines.length; i++) {
-      const ln = lines[i];
-      if (ln.includes('home:tool-') || ln.includes('mockModule')) continue;
-      const fileUrlMatch = ln.match(/file:\/\/(\/[^\s:?#)]+)/);
-      if (fileUrlMatch && fileUrlMatch[1]) {
-        try { return decodeURIComponent(fileUrlMatch[1]); } catch { return fileUrlMatch[1]; }
-      }
-      const absPathMatch = ln.match(/\(?(\/[^\s:)]+):\d+:\d+\)?/);
-      if (absPathMatch && absPathMatch[1] && !absPathMatch[1].startsWith('/<')) {
-        return absPathMatch[1];
-      }
-    }
-    return (typeof process !== 'undefined' && process && Array.isArray(process.argv) && process.argv[1]) || '';
+    const at = callSite();
+    return at === null ? process.argv[1] || '' : at.file;
   }
 
   wrappedMock.module = function mockModule(specifier, factory) {
@@ -1099,17 +186,6 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     }
     return Home.mockModule(specifier, resolveMockCallerPath(), factory);
   };
-  wrappedMock.restore = function restore() {
-    for (const m of createdMocks) {
-      if (m && typeof m.mockRestore === 'function') m.mockRestore();
-    }
-  };
-  wrappedMock.clearAllMocks = function clearAllMocks() {
-    for (const m of createdMocks) {
-      if (m && typeof m.mockClear === 'function') m.mockClear();
-    }
-  };
-
   // ---- Fake Timers (jest.useFakeTimers / vi.useFakeTimers) ----
   let fakeTimersActive = false;
   let fakeNow = Date.now();
@@ -1181,13 +257,10 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
 
   const jestApi = {
     fn: wrappedMock,
+    mock: wrappedMock.module,
     spyOn: baseMocks.spyOn,
     clearAllMocks: wrappedMock.clearAllMocks,
-    resetAllMocks() {
-      for (const m of createdMocks) {
-        if (m && typeof m.mockReset === 'function') m.mockReset();
-      }
-    },
+    resetAllMocks: wrappedMock.resetAllMocks,
     restoreAllMocks: wrappedMock.restore,
     setTimeout: setDefaultTimeout,
     useFakeTimers(opts) {
@@ -1292,15 +365,18 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
   };
 
   // node:test compatibility adapter (active in test mode).
+  const onlyNodeTest = runner.testWith({ only: true });
   function nodeTest(name, optsOrFn, maybeFn) {
     let fn = typeof optsOrFn === 'function' ? optsOrFn : maybeFn;
     const opts = typeof optsOrFn === 'object' && optsOrFn !== null ? optsOrFn : {};
     if (typeof name === 'function') { fn = name; name = fn.name || 'anonymous'; }
-    if (opts.skip || opts.todo || typeof fn !== 'function') {
-      test.skip(String(name), () => {});
+    const chosen = opts.skip || typeof fn !== 'function' ? 'skip' : opts.todo ? 'todo' : null;
+    if (chosen !== null && !runner.isRunning()) {
+      test[chosen](String(name), () => {});
       return Promise.resolve();
     }
-    const runner = async () => {
+    if (chosen !== null) return Promise.resolve();
+    const body = async () => {
       const ctx = {
         name: String(name),
         skip() {},
@@ -1326,12 +402,15 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
         await fn(ctx);
       }
     };
-    if (opts.only) test.only(String(name), runner);
-    else test(String(name), runner);
+    // A test started by a running test belongs to it.
+    if (runner.isRunning()) return body();
+    // node:test has no default time limit.
+    const timeout = typeof opts.timeout === 'number' && Number.isFinite(opts.timeout) ? opts.timeout : 0;
+    (opts.only ? onlyNodeTest : test)(String(name), body, timeout);
     return Promise.resolve();
   }
   nodeTest.skip = test.skip;
-  nodeTest.only = test.only;
+  nodeTest.only = (name, options, fn) => nodeTest(name, { ...(typeof options === 'object' ? options : {}), only: true }, typeof options === 'function' ? options : fn);
   nodeTest.todo = test.todo;
   nodeTest.describe = describe;
   nodeTest.suite = describe;
@@ -1372,6 +451,7 @@ globalThis.__home_tool_bun_test_factory = function(baseMocks, isDeepEqual, isDee
     afterAll,
     beforeEach,
     afterEach,
+    onTestFinished,
     setDefaultTimeout,
     setSystemTime: jestApi.setSystemTime,
     __nodeTest: nodeTest,
