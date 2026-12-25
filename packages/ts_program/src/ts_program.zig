@@ -42,6 +42,11 @@ fn noLibEnabled(options: ts_driver.CompileOptions) bool {
 pub const FileId = u32;
 pub const export_origins = @import("export_origins.zig");
 pub const config_graph = @import("config_graph.zig");
+
+test {
+    _ = config_graph;
+}
+
 const class_declarations = @import("class_declarations.zig");
 const declaration_graph = @import("declaration_graph.zig");
 const checked_schema = @import("checked_schema.zig");
@@ -735,6 +740,10 @@ pub const File = struct {
     id: FileId,
     /// Resolved absolute (or program-canonical) path.
     path: []const u8,
+    /// DFS-winning casing spelling on case-insensitive filesystems when a
+    /// DFS-earlier import claimed this file under a different casing than its
+    /// originally added `path`. Owned by `Program`.
+    effective_path: ?[]u8 = null,
     /// Set by the public `add` entry point. Imported files do not become
     /// roots merely because closure discovery stores them in this Program.
     root_input: bool = false,
@@ -793,6 +802,10 @@ pub const File = struct {
         if (!self.present) return false;
         if (self.source_markers) |*markers| return markers.contains(marker);
         return std.mem.indexOf(u8, self.source, marker) != null;
+    }
+
+    pub fn emitPath(self: *const File) []const u8 {
+        return self.effective_path orelse self.path;
     }
 };
 
@@ -993,11 +1006,11 @@ pub const Program = struct {
             .gpa = gpa,
             .owners = source_owners.Registry.init(gpa),
             .files = .empty,
-            .file_name_context = .{ .case_sensitive = resolver.fs.use_case_sensitive_file_names },
+            .file_name_context = .{ .case_sensitive = resolver.fs.use_case_sensitive_file_names and resolver.config.use_case_sensitive_file_names },
             .by_path = .empty,
             .by_package_id = .empty,
             .deduplicate_packages = true,
-            .inclusions = inclusion_requests.Registry.init(.{ .case_sensitive = resolver.fs.use_case_sensitive_file_names }),
+            .inclusions = inclusion_requests.Registry.init(.{ .case_sensitive = resolver.fs.use_case_sensitive_file_names and resolver.config.use_case_sensitive_file_names }),
             .resolver = resolver,
             .sources = .empty,
         };
@@ -1009,6 +1022,7 @@ pub const Program = struct {
             self.dropCompilation(f);
             f.imports.deinit(self.gpa);
             f.include_edges.deinit(self.gpa);
+            if (f.effective_path) |ep| self.gpa.free(ep);
             self.gpa.free(f.path);
             self.gpa.destroy(f);
         }
@@ -1102,10 +1116,18 @@ pub const Program = struct {
         return self.addWithOrigin(path, source, false);
     }
 
-    fn addWithOrigin(self: *Program, path: []const u8, source: []const u8, root_input: bool) ProgramError!FileId {
+    fn stripUtf8Bom(source: []const u8) []const u8 {
+        if (source.len >= 3 and source[0] == 0xEF and source[1] == 0xBB and source[2] == 0xBF) {
+            return source[3..];
+        }
+        return source;
+    }
+
+    fn addWithOrigin(self: *Program, path: []const u8, raw_source: []const u8, root_input: bool) ProgramError!FileId {
+        const source = stripUtf8Bom(raw_source);
         if (self.by_path.getContext(path, self.file_name_context)) |id| {
             if (!self.files.items[id].present) {
-                _ = try self.updateSource(path, source);
+                _ = try self.updateSource(self.files.items[id].path, source);
             }
             if (root_input) self.files.items[id].root_input = true;
             return id;
@@ -1335,14 +1357,14 @@ pub const Program = struct {
                 };
                 for (self.files.items) |restored| {
                     if (!restored.present or !restored.restored_in_revision) continue;
-                    if (!std.mem.eql(u8, resolved.path, restored.path)) continue;
+                    if (!self.pathsMatchHostCase(resolved.path, restored.path)) continue;
                     affected[importer.id] = true;
                     break;
                 }
                 if (!affected[importer.id]) {
                     for (changed_paths) |path| {
                         if (self.by_path.getContext(path, self.file_name_context) != null) continue;
-                        if (!std.mem.eql(u8, resolved.path, path)) continue;
+                        if (!self.pathsMatchHostCase(resolved.path, path)) continue;
                         affected[importer.id] = true;
                         break;
                     }
@@ -1367,7 +1389,8 @@ pub const Program = struct {
     /// transitive importer is invalidated because its checked types may depend
     /// on the revised exports. Allocation completes before any published
     /// source or compilation state changes.
-    pub fn updateSource(self: *Program, path: []const u8, new_source: []const u8) ProgramError!?FileId {
+    pub fn updateSource(self: *Program, path: []const u8, raw_new_source: []const u8) ProgramError!?FileId {
+        const new_source = stripUtf8Bom(raw_new_source);
         const id = self.by_path.getContext(path, self.file_name_context) orelse return null;
         const canonical_id = self.canonicalFileId(id);
         const canonical = self.files.items[canonical_id];
@@ -1516,6 +1539,15 @@ pub const Program = struct {
             }
         }
         return id;
+    }
+
+    fn pathsMatchHostCase(self: *const Program, a: []const u8, b: []const u8) bool {
+        if (self.resolver.config.use_case_sensitive_file_names) return std.mem.eql(u8, a, b);
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+
+    fn canonicalPathLookup(self: *const Program, path: []const u8) ?FileId {
+        return self.by_path.getContext(path, self.file_name_context);
     }
 
     pub fn lookupPath(self: *const Program, path: []const u8) ?FileId {
@@ -2777,8 +2809,11 @@ pub const Program = struct {
         defer self.gpa.free(merged_program_umd_globals);
         const known_reference_paths = try self.knownReferencePaths(options.known_reference_paths);
         defer self.gpa.free(known_reference_paths);
+        const known_type_reference_names = try self.collectKnownTypeReferenceNames(options.known_type_reference_names);
+        defer freeStringSlice(self.gpa, known_type_reference_names);
         var shared_options = options;
         shared_options.ambient_global_namespace_roots = ambient_global_namespace_roots;
+        shared_options.program_has_jsx_intrinsic_elements = self.programHasJsxIntrinsicElements();
         shared_options.script_object_expandos = script_object_expandos;
         shared_options.program_global_var_names = program_global_var_names;
         shared_options.program_global_type_names = program_global_type_names;
@@ -2792,6 +2827,9 @@ pub const Program = struct {
         shared_options.program_commonjs_exports = program_commonjs_exports;
         shared_options.program_umd_globals = merged_program_umd_globals;
         shared_options.known_reference_paths = known_reference_paths;
+        shared_options.known_type_reference_names = known_type_reference_names;
+        shared_options.compiler_type_reference_names = &.{};
+        shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
 
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
@@ -2935,23 +2973,114 @@ pub const Program = struct {
         }
     }
 
+    fn collectKnownTypeReferenceNames(
+        self: *Program,
+        extra: []const []const u8,
+    ) ProgramError![]const []const u8 {
+        var out: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer freeStringSlice(self.gpa, out.items);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.gpa);
+
+        for (extra) |name| {
+            if (name.len == 0 or seen.contains(name)) continue;
+            const owned = try self.gpa.dupe(u8, name);
+            errdefer self.gpa.free(owned);
+            try out.append(self.gpa, owned);
+            try seen.put(self.gpa, owned, {});
+        }
+        if (self.no_resolve) return out.toOwnedSlice(self.gpa);
+        for (self.files.items) |f| {
+            if (!f.present or f.redirect_target != null) continue;
+            const c = f.compilation orelse continue;
+            for (c.references.items) |ref| {
+                if (ref.kind != .types or ref.name.len == 0 or seen.contains(ref.name)) continue;
+                const resolved = if (ref.resolution_mode) |mode|
+                    self.resolver.resolveTypeReferenceDirectiveWithMode(ref.name, f.path, switch (mode) {
+                        .import => .import,
+                        .require => .require,
+                    })
+                else
+                    self.resolver.resolveTypeReferenceDirective(ref.name, f.path);
+                _ = resolved catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                const owned = try self.gpa.dupe(u8, ref.name);
+                errdefer self.gpa.free(owned);
+                try out.append(self.gpa, owned);
+                try seen.put(self.gpa, owned, {});
+            }
+        }
+        return out.toOwnedSlice(self.gpa);
+    }
+
+    fn stripGlobalMissingCompilerTypeReferenceDiagnostics(self: *Program) void {
+        for (self.files.items) |f| {
+            const c = f.compilation orelse continue;
+            var write_idx: usize = 0;
+            var any_error = false;
+            for (c.diagnostics.items) |d| {
+                if (d.code == 2688 and d.is_global) {
+                    self.gpa.free(d.message);
+                    ts_driver.freeDiagnosticChain(self.gpa, d.chain);
+                    ts_driver.freeDiagnosticRelated(self.gpa, d.related);
+                    continue;
+                }
+                c.diagnostics.items[write_idx] = d;
+                write_idx += 1;
+                if (d.category == .error_) any_error = true;
+            }
+            c.diagnostics.items.len = write_idx;
+            c.has_errors = any_error;
+        }
+    }
+
+    fn compilerTypesContainingFile(
+        gpa: std.mem.Allocator,
+        cfg: ?*const tsconfig_mod.TsConfig,
+        files: []const *File,
+    ) error{OutOfMemory}![]u8 {
+        const anchor: []const u8 = if (cfg) |c|
+            compilerOptionContainingFile(c, files)
+        else if (files.len != 0)
+            files[0].path
+        else
+            "";
+        if (std.fs.path.dirname(anchor)) |dir| {
+            if (dir.len != 0) return std.fs.path.join(gpa, &.{ dir, "__inferred type names__.ts" });
+        }
+        return gpa.dupe(u8, "__inferred type names__.ts");
+    }
+
     fn appendMissingCompilerTypeReferenceDiagnostics(
         self: *Program,
         options: ts_driver.CompileOptions,
     ) ProgramError!void {
+        self.stripGlobalMissingCompilerTypeReferenceDiagnostics();
         if (options.compiler_type_reference_names.len == 0) return;
         var host: ?*ts_driver.Compilation = null;
-        var containing_file: []const u8 = "";
         for (self.files.items) |file| {
+            if (!file.present or file.redirect_target != null) continue;
             if (file.compilation) |compilation| {
                 host = compilation;
-                containing_file = file.path;
                 break;
             }
         }
         const compilation = host orelse return;
+        const containing_file = try compilerTypesContainingFile(self.gpa, options.pub_tsconfig, self.files.items);
+        defer self.gpa.free(containing_file);
+
         for (options.compiler_type_reference_names) |name| {
-            if (name.len == 0) continue;
+            if (name.len == 0 or std.mem.eql(u8, name, "*")) continue;
+            var known = false;
+            for (options.known_type_reference_names) |k| {
+                if (std.mem.eql(u8, k, name)) {
+                    known = true;
+                    break;
+                }
+            }
+            if (known) continue;
             _ = self.resolver.resolveTypeReferenceDirective(name, containing_file) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -2962,7 +3091,7 @@ pub const Program = struct {
                     );
                     var duplicate = false;
                     for (compilation.diagnostics.items) |diagnostic| {
-                        if (diagnostic.code == 2688 and std.mem.eql(u8, diagnostic.message, message)) {
+                        if (diagnostic.code == 2688 and diagnostic.is_global and std.mem.eql(u8, diagnostic.message, message)) {
                             duplicate = true;
                             break;
                         }
@@ -2971,17 +3100,46 @@ pub const Program = struct {
                         self.gpa.free(message);
                         continue;
                     }
-                    compilation.diagnostics.append(self.gpa, .{
+                    errdefer self.gpa.free(message);
+
+                    const child_msg = try std.fmt.allocPrint(
+                        self.gpa,
+                        "Entry point of type library '{s}' specified in compilerOptions",
+                        .{name},
+                    );
+                    const children = self.gpa.alloc(ts_driver.DiagnosticChainEntry, 1) catch |alloc_err| {
+                        self.gpa.free(child_msg);
+                        return alloc_err;
+                    };
+                    children[0] = .{ .message = child_msg };
+                    const top = self.gpa.alloc(ts_driver.DiagnosticChainEntry, 1) catch |alloc_err| {
+                        self.gpa.free(child_msg);
+                        self.gpa.free(children);
+                        return alloc_err;
+                    };
+                    const header = self.gpa.dupe(u8, "The file is in the program because:") catch |alloc_err| {
+                        self.gpa.free(top);
+                        self.gpa.free(child_msg);
+                        self.gpa.free(children);
+                        return alloc_err;
+                    };
+                    top[0] = .{
+                        .code = 1430,
+                        .message = header,
+                        .children = children,
+                    };
+                    errdefer ts_driver.freeDiagnosticChain(self.gpa, top);
+
+                    try compilation.diagnostics.append(self.gpa, .{
                         .phase = .bind,
+                        .is_syntactic = false,
                         .pos = 0,
                         .line = 1,
                         .code = 2688,
                         .is_global = true,
                         .message = message,
-                    }) catch |append_err| {
-                        self.gpa.free(message);
-                        return append_err;
-                    };
+                        .chain = top,
+                    });
                     compilation.has_errors = true;
                 },
             };
@@ -3043,8 +3201,11 @@ pub const Program = struct {
         defer self.gpa.free(merged_program_umd_globals);
         const known_reference_paths = try self.knownReferencePaths(options.known_reference_paths);
         defer self.gpa.free(known_reference_paths);
+        const known_type_reference_names = try self.collectKnownTypeReferenceNames(options.known_type_reference_names);
+        defer freeStringSlice(self.gpa, known_type_reference_names);
         var shared_options = options;
         shared_options.ambient_global_namespace_roots = ambient_global_namespace_roots;
+        shared_options.program_has_jsx_intrinsic_elements = self.programHasJsxIntrinsicElements();
         shared_options.script_object_expandos = script_object_expandos;
         shared_options.program_global_var_names = program_global_var_names;
         shared_options.program_global_type_names = program_global_type_names;
@@ -3058,6 +3219,9 @@ pub const Program = struct {
         shared_options.program_commonjs_exports = program_commonjs_exports;
         shared_options.program_umd_globals = merged_program_umd_globals;
         shared_options.known_reference_paths = known_reference_paths;
+        shared_options.known_type_reference_names = known_type_reference_names;
+        shared_options.compiler_type_reference_names = &.{};
+        shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
         for (provider_order) |file_index| {
@@ -3133,6 +3297,23 @@ pub const Program = struct {
             }
         }
         return try out.toOwnedSlice(self.gpa);
+    }
+
+    fn programHasJsxIntrinsicElements(self: *const Program) bool {
+        for (self.files.items) |f| {
+            if (!f.present or f.redirect_target != null) continue;
+            if (!f.sourceContains("namespace") and !f.sourceContains("module")) continue;
+            if (sourceDeclaresJsxIntrinsicElements(f.source)) return true;
+        }
+        return false;
+    }
+
+    fn sourceDeclaresJsxIntrinsicElements(source: []const u8) bool {
+        const has_jsx_ns = std.mem.indexOf(u8, source, "namespace JSX") != null or
+            std.mem.indexOf(u8, source, "module JSX") != null;
+        if (!has_jsx_ns) return false;
+        return std.mem.indexOf(u8, source, "interface IntrinsicElements") != null or
+            std.mem.indexOf(u8, source, "type IntrinsicElements") != null;
     }
 
     fn collectScriptObjectExpandos(self: *const Program, namespace_roots: []const []const u8) ProgramError![]const ts_driver.ScriptObjectExpando {
@@ -3988,6 +4169,7 @@ pub const Program = struct {
                         }
                     }
                     if (visible_overloads == null and
+                        !route.projection_only and
                         (std.mem.indexOf(u8, file.source, "@param") == null or
                             !(jsdoc_types.hasParameterWithoutReturn(self.gpa, compilation, owner_node) catch return error.OutOfMemory))) continue;
                 },
@@ -5373,8 +5555,11 @@ pub const Program = struct {
         defer self.gpa.free(merged_program_umd_globals);
         const known_reference_paths = try self.knownReferencePaths(options.known_reference_paths);
         defer self.gpa.free(known_reference_paths);
+        const known_type_reference_names = try self.collectKnownTypeReferenceNames(options.known_type_reference_names);
+        defer freeStringSlice(self.gpa, known_type_reference_names);
         var shared_options = options;
         shared_options.ambient_global_namespace_roots = ambient_global_namespace_roots;
+        shared_options.program_has_jsx_intrinsic_elements = self.programHasJsxIntrinsicElements();
         shared_options.script_object_expandos = script_object_expandos;
         shared_options.program_global_var_names = program_global_var_names;
         shared_options.program_global_type_names = program_global_type_names;
@@ -5388,6 +5573,9 @@ pub const Program = struct {
         shared_options.program_commonjs_exports = program_commonjs_exports;
         shared_options.program_umd_globals = merged_program_umd_globals;
         shared_options.known_reference_paths = known_reference_paths;
+        shared_options.known_type_reference_names = known_type_reference_names;
+        shared_options.compiler_type_reference_names = &.{};
+        shared_options.use_case_sensitive_file_names = self.resolver.config.use_case_sensitive_file_names;
         const provider_order = try self.globalProviderOrder(&globals, program_commonjs_exports);
         defer self.gpa.free(provider_order);
         if (provider_order.len >= 4) {
@@ -5662,37 +5850,310 @@ pub const Program = struct {
         }
     }
 
+    fn stripDiagnosticsByCode(self: *Program, code: u32) void {
+        for (self.files.items) |f| {
+            const c = f.compilation orelse continue;
+            var write_idx: usize = 0;
+            var removed_any = false;
+            for (c.diagnostics.items) |d| {
+                if (d.code == code) {
+                    self.gpa.free(d.message);
+                    ts_driver.freeDiagnosticChain(self.gpa, d.chain);
+                    ts_driver.freeDiagnosticRelated(self.gpa, d.related);
+                    removed_any = true;
+                    continue;
+                }
+                c.diagnostics.items[write_idx] = d;
+                write_idx += 1;
+            }
+            if (removed_any) {
+                c.diagnostics.items.len = write_idx;
+                var still_has_errors = false;
+                for (c.diagnostics.items) |d| {
+                    if (d.category == .error_) {
+                        still_has_errors = true;
+                        break;
+                    }
+                }
+                c.has_errors = still_has_errors;
+            }
+        }
+    }
+
+    fn sortFileDiagnostics(diags: []ts_driver.Diagnostic) void {
+        std.mem.sort(ts_driver.Diagnostic, diags, {}, struct {
+            fn lt(_: void, a: ts_driver.Diagnostic, b: ts_driver.Diagnostic) bool {
+                if (a.is_global != b.is_global) return a.is_global;
+                if (a.pos != b.pos) return a.pos < b.pos;
+                if (a.span_len != b.span_len) return a.span_len < b.span_len;
+                return a.code < b.code;
+            }
+        }.lt);
+    }
+
+    fn makeAbsoluteNormalizedPath(gpa: std.mem.Allocator, raw: []const u8) ProgramError![]u8 {
+        if (std.fs.path.isAbsolute(raw)) return normalizeProgramPath(gpa, raw);
+        const cwd = std.process.currentPathAlloc(std.Options.debug_io, gpa) catch return normalizeProgramPath(gpa, raw);
+        defer gpa.free(cwd);
+        const joined = try std.fs.path.join(gpa, &.{ cwd, raw });
+        defer gpa.free(joined);
+        return normalizeProgramPath(gpa, joined);
+    }
+
+    fn matchIncludePatternForRootDir(config_dir: []const u8, raw_pattern: []const u8, rel_path: []const u8) bool {
+        var pat = raw_pattern;
+        if (std.fs.path.isAbsolute(pat)) {
+            var base = config_dir;
+            while (base.len > 1 and (base[base.len - 1] == '/' or base[base.len - 1] == '\\')) {
+                base = base[0 .. base.len - 1];
+            }
+            if (std.mem.eql(u8, pat, base)) {
+                pat = "**/*";
+            } else if (pat.len > base.len and std.mem.eql(u8, pat[0..base.len], base) and (pat[base.len] == '/' or pat[base.len] == '\\')) {
+                pat = pat[base.len + 1 ..];
+            } else {
+                return false;
+            }
+        }
+        return tsconfig_mod.matchFileIncludeGlob(pat, rel_path);
+    }
+
+    fn rootIncludeReasonText(
+        gpa: std.mem.Allocator,
+        cfg: ?*const tsconfig_mod.TsConfig,
+        abs_cfg_path: []const u8,
+        config_dir: []const u8,
+        abs_file_path: []const u8,
+    ) ProgramError![]u8 {
+        const c = cfg orelse return try gpa.dupe(u8, "Root file specified for compilation");
+        if (c.file_path.len == 0) return try gpa.dupe(u8, "Root file specified for compilation");
+        if (c.files != null) {
+            return try std.fmt.allocPrint(gpa, "Part of 'files' list in {s}", .{std.fs.path.basename(c.file_path)});
+        }
+        const includes = c.include orelse return try gpa.dupe(u8, "Matched by default include pattern '**/*'");
+        const rel_path = std.fs.path.relativePosix(gpa, "/", config_dir, abs_file_path) catch null;
+        defer if (rel_path) |r| gpa.free(r);
+        if (rel_path) |rel| {
+            for (includes) |pat| {
+                if (matchIncludePatternForRootDir(config_dir, pat, rel)) {
+                    return try std.fmt.allocPrint(gpa, "Matched by include pattern '{s}' in '{s}'", .{ pat, abs_cfg_path });
+                }
+            }
+        }
+        if (includes.len > 0) {
+            return try std.fmt.allocPrint(gpa, "Matched by include pattern '{s}' in '{s}'", .{ includes[0], abs_cfg_path });
+        }
+        return try gpa.dupe(u8, "Root file specified for compilation");
+    }
+
+    fn formatReasonSpecifierText(source: []const u8, reason: IncludeReason) []const u8 {
+        if (reason.kind == .import and reason.specifier_text.len >= 2) {
+            const start: usize = reason.specifier_pos;
+            const end: usize = start + reason.specifier_text.len;
+            if (end <= source.len) {
+                const slice = source[start..end];
+                if ((slice[0] == '"' and slice[slice.len - 1] == '"') or
+                    (slice[0] == '\'' and slice[slice.len - 1] == '\''))
+                {
+                    return slice;
+                }
+            }
+        }
+        return reason.specifier_text;
+    }
+
+    fn formatIncludeReasonDetail(
+        gpa: std.mem.Allocator,
+        importer_source: []const u8,
+        importer_abs_path: []const u8,
+        reason: IncludeReason,
+    ) ProgramError![]u8 {
+        return switch (reason.kind) {
+            .import => try std.fmt.allocPrint(
+                gpa,
+                "Imported via {s} from file '{s}'",
+                .{ formatReasonSpecifierText(importer_source, reason), importer_abs_path },
+            ),
+            .reference_file => try std.fmt.allocPrint(
+                gpa,
+                "Referenced via '{s}' from file '{s}'",
+                .{ reason.specifier_text, importer_abs_path },
+            ),
+            else => try std.fmt.allocPrint(
+                gpa,
+                "Imported via {s} from file '{s}'",
+                .{ reason.specifier_text, importer_abs_path },
+            ),
+        };
+    }
+
     fn appendRootDirDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
-        const cfg = options.pub_tsconfig orelse return;
-        const root_raw = cfg.compiler_options.root_dir orelse return;
-        if (root_raw.len == 0 or cfg.file_path.len == 0) return;
-        const config_dir = std.fs.path.dirname(cfg.file_path) orelse return;
-        const root_dir = try self.resolveConfigRelativePath(config_dir, root_raw);
+        self.stripDiagnosticsByCode(6059);
+        const cfg = options.pub_tsconfig;
+        const root_raw = (if (cfg) |c| c.compiler_options.root_dir else null) orelse options.root_dir orelse return;
+        if (root_raw.len == 0) return;
+
+        var abs_cfg_path_owned: ?[]u8 = null;
+        defer if (abs_cfg_path_owned) |p| self.gpa.free(p);
+        var config_dir: []const u8 = "";
+        const root_dir = if (cfg != null and cfg.?.file_path.len > 0) blk: {
+            abs_cfg_path_owned = try makeAbsoluteNormalizedPath(self.gpa, cfg.?.file_path);
+            config_dir = std.fs.path.dirname(abs_cfg_path_owned.?) orelse "/";
+            break :blk try self.resolveConfigRelativePath(config_dir, root_raw);
+        } else try makeAbsoluteNormalizedPath(self.gpa, root_raw);
         defer self.gpa.free(root_dir);
+        const abs_cfg_path = abs_cfg_path_owned orelse "";
+
+        const RefEntry = struct {
+            reason: IncludeReason,
+            importer_abs: []u8,
+        };
 
         for (self.files.items) |f| {
-            if (f.redirect_target != null or f.is_declaration) continue;
+            if (!f.present or f.redirect_target != null or f.is_declaration) continue;
             const c = f.compilation orelse continue;
-            const file_path = try normalizeProgramPath(self.gpa, f.path);
+            const file_path = try makeAbsoluteNormalizedPath(self.gpa, f.path);
             defer self.gpa.free(file_path);
             if (pathHasDirPrefix(file_path, root_dir)) continue;
-            if (diagnosticExistsAt(c, 6059, 0)) continue;
+            var ref_entries: std.ArrayListUnmanaged(RefEntry) = .empty;
+            defer {
+                for (ref_entries.items) |entry| self.gpa.free(entry.importer_abs);
+                ref_entries.deinit(self.gpa);
+            }
+            const collectRef = struct {
+                fn push(prog: *Program, list: *std.ArrayListUnmanaged(RefEntry), r: IncludeReason) ProgramError!void {
+                    if (r.kind != .import and r.kind != .reference_file) return;
+                    if (r.importer >= prog.files.items.len) return;
+                    const imp = prog.files.items[r.importer];
+                    if (!imp.present or imp.compilation == null) return;
+                    for (list.items) |existing| {
+                        if (existing.reason.kind == r.kind and
+                            existing.reason.importer == r.importer and
+                            existing.reason.specifier_pos == r.specifier_pos and
+                            std.mem.eql(u8, existing.reason.specifier_text, r.specifier_text))
+                        {
+                            return;
+                        }
+                    }
+                    const imp_abs = try makeAbsoluteNormalizedPath(prog.gpa, imp.path);
+                    errdefer prog.gpa.free(imp_abs);
+                    try list.append(prog.gpa, .{ .reason = r, .importer_abs = imp_abs });
+                }
+            }.push;
+            if (f.include_reason) |r| try collectRef(self, &ref_entries, r);
+            for (self.inclusions.entries) |list| for (list.items) |entry| {
+                if (entry.target_id == f.id) try collectRef(self, &ref_entries, entry.reason);
+            };
+            std.mem.sort(RefEntry, ref_entries.items, {}, struct {
+                fn lt(_: void, a: RefEntry, b: RefEntry) bool {
+                    const ord = std.mem.order(u8, a.importer_abs, b.importer_abs);
+                    if (ord != .eq) return ord == .lt;
+                    return a.reason.specifier_pos < b.reason.specifier_pos;
+                }
+            }.lt);
+
+            const root_reason_text: ?[]u8 = if (f.root_input)
+                try rootIncludeReasonText(self.gpa, cfg, abs_cfg_path, config_dir, file_path)
+            else
+                null;
+            defer if (root_reason_text) |t| self.gpa.free(t);
             const msg = try std.fmt.allocPrint(
                 self.gpa,
                 "File '{s}' is not under 'rootDir' '{s}'. 'rootDir' is expected to contain all source files.",
                 .{ file_path, root_dir },
             );
             errdefer self.gpa.free(msg);
-            try c.diagnostics.append(self.gpa, .{
-                .phase = .parse,
-                .pos = 0,
-                .line = 0,
-                .span_len = 0,
-                .code = 6059,
-                .is_global = true,
-                .message = msg,
-            });
-            c.has_errors = true;
+            const need_chain = (root_reason_text != null) or (ref_entries.items.len > 1);
+            var chain: []const ts_driver.DiagnosticChainEntry = &.{};
+            errdefer ts_driver.freeDiagnosticChain(self.gpa, chain);
+            if (need_chain) {
+                const child_count = (if (root_reason_text != null) @as(usize, 1) else 0) + ref_entries.items.len;
+                const children = try self.gpa.alloc(ts_driver.DiagnosticChainEntry, child_count);
+                var filled: usize = 0;
+                errdefer {
+                    for (children[0..filled]) |ch| self.gpa.free(ch.message);
+                    self.gpa.free(children);
+                }
+                if (root_reason_text) |rt| {
+                    children[filled] = .{ .message = try self.gpa.dupe(u8, rt) };
+                    filled += 1;
+                }
+                for (ref_entries.items) |entry| {
+                    const imp = self.files.items[entry.reason.importer];
+                    children[filled] = .{
+                        .message = try formatIncludeReasonDetail(self.gpa, imp.source, entry.importer_abs, entry.reason),
+                    };
+                    filled += 1;
+                }
+                const top = try self.gpa.alloc(ts_driver.DiagnosticChainEntry, 1);
+                errdefer self.gpa.free(top);
+                top[0] = .{
+                    .message = try self.gpa.dupe(u8, "The file is in the program because:"),
+                    .children = children,
+                };
+                chain = top;
+            }
+
+            if (ref_entries.items.len > 0) {
+                const anchor = ref_entries.items[0].reason;
+                const importer = self.files.items[anchor.importer];
+                const target_comp = importer.compilation.?;
+
+                var related: []const ts_driver.RelatedInfo = &.{};
+                errdefer ts_driver.freeDiagnosticRelated(self.gpa, related);
+                if (ref_entries.items.len > 1) {
+                    const rel_buf = try self.gpa.alloc(ts_driver.RelatedInfo, ref_entries.items.len - 1);
+                    var rfilled: usize = 0;
+                    errdefer {
+                        for (rel_buf[0..rfilled]) |ri| {
+                            self.gpa.free(ri.message);
+                            if (ri.file) |rf| self.gpa.free(rf);
+                        }
+                        self.gpa.free(rel_buf);
+                    }
+                    for (ref_entries.items[1..]) |other| {
+                        const other_imp = self.files.items[other.reason.importer];
+                        const rmsg = other.reason.relatedDiagnosticMessage() orelse "File is included via import here.";
+                        rel_buf[rfilled] = .{
+                            .code = other.reason.relatedDiagnosticCode() orelse 1399,
+                            .message = try self.gpa.dupe(u8, rmsg),
+                            .pos = other.reason.specifier_pos,
+                            .span_len = other.reason.specifierSpanLen(),
+                            .file = try self.gpa.dupe(u8, other_imp.path),
+                        };
+                        rfilled += 1;
+                    }
+                    related = rel_buf;
+                }
+
+                try target_comp.diagnostics.append(self.gpa, .{
+                    .phase = .bind,
+                    .is_syntactic = false,
+                    .pos = anchor.specifier_pos,
+                    .line = lineNumberAtBytePos(importer.source, anchor.specifier_pos),
+                    .span_len = anchor.specifierSpanLen(),
+                    .code = 6059,
+                    .is_global = false,
+                    .message = msg,
+                    .chain = chain,
+                    .related = related,
+                });
+                target_comp.has_errors = true;
+                sortFileDiagnostics(target_comp.diagnostics.items);
+            } else {
+                try c.diagnostics.append(self.gpa, .{
+                    .phase = .bind,
+                    .is_syntactic = false,
+                    .pos = 0,
+                    .line = 0,
+                    .span_len = 0,
+                    .code = 6059,
+                    .is_global = true,
+                    .message = msg,
+                    .chain = chain,
+                });
+                c.has_errors = true;
+            }
         }
     }
 
@@ -5736,6 +6197,375 @@ pub const Program = struct {
         if (std.mem.eql(u8, path, trimmed_dir)) return true;
         if (!std.mem.startsWith(u8, path, trimmed_dir)) return false;
         return path.len > trimmed_dir.len and path[trimmed_dir.len] == '/';
+    }
+
+    const CasingEdgeKind = enum { import, reference_file };
+
+    const CasingEdge = struct {
+        importer_id: FileId,
+        target_id: FileId,
+        kind: CasingEdgeKind,
+        requested_path: []const u8,
+        specifier_text: []const u8,
+        pos: u32,
+        span_len: u32,
+    };
+
+    const PendingCasingDiag = struct {
+        importer_id: FileId,
+        target_id: FileId,
+        code: u32,
+        first_name: []const u8,
+        second_name: []const u8,
+        pos: u32,
+        span_len: u32,
+        is_global: bool = false,
+    };
+
+    const QuotedSpecifierSpan = struct {
+        pos: u32,
+        span_len: u32,
+    };
+
+    fn findQuotedSpecifierAtOrAfter(source: []const u8, start: usize, specifier: []const u8) ?QuotedSpecifierSpan {
+        if (specifier.len == 0 or start >= source.len) return null;
+        var pos = start;
+        while (pos < source.len) : (pos += 1) {
+            const q = source[pos];
+            if (q != '"' and q != '\'') continue;
+            const end_idx = pos + 1 + specifier.len;
+            if (end_idx < source.len and source[end_idx] == q and std.mem.eql(u8, source[pos + 1 .. end_idx], specifier)) {
+                return .{
+                    .pos = @intCast(@min(pos, std.math.maxInt(u32))),
+                    .span_len = @intCast(@min(specifier.len + 2, std.math.maxInt(u32))),
+                };
+            }
+        }
+        return null;
+    }
+
+    fn lineNumberAtBytePos(source: []const u8, pos: u32) u32 {
+        const limit = @min(@as(usize, pos), source.len);
+        var line: u32 = 1;
+        for (source[0..limit]) |ch| {
+            if (ch == '\n') line += 1;
+        }
+        return line;
+    }
+
+    fn stripFileNameCasingDiagnostics(self: *Program) void {
+        for (self.files.items) |f| {
+            if (f.effective_path) |ep| {
+                self.gpa.free(ep);
+                f.effective_path = null;
+            }
+            const c = f.compilation orelse continue;
+            var write_idx: usize = 0;
+            var any_error = false;
+            for (c.diagnostics.items) |d| {
+                if (d.code == 1149 or d.code == 1261) {
+                    self.gpa.free(d.message);
+                    ts_driver.freeDiagnosticChain(self.gpa, d.chain);
+                    ts_driver.freeDiagnosticRelated(self.gpa, d.related);
+                    continue;
+                }
+                c.diagnostics.items[write_idx] = d;
+                write_idx += 1;
+                if (d.category == .error_) any_error = true;
+            }
+            c.diagnostics.items.len = write_idx;
+            c.has_errors = any_error;
+        }
+    }
+
+    fn rootInclusionReasonText(arena: std.mem.Allocator, options: ts_driver.CompileOptions) error{OutOfMemory}![]const u8 {
+        if (options.pub_tsconfig) |cfg| {
+            if (cfg.files != null) {
+                return "Part of 'files' list in tsconfig.json";
+            }
+            if (cfg.include) |inc| {
+                const pattern = if (inc.len > 0) inc[0] else "**/*";
+                const cfg_path = if (cfg.file_path.len > 0) cfg.file_path else "tsconfig.json";
+                return std.fmt.allocPrint(arena, "Matched by include pattern '{s}' in '{s}'", .{ pattern, cfg_path });
+            }
+            if (cfg.file_path.len > 0) {
+                return std.fmt.allocPrint(arena, "Matched by default include pattern '**/*' in '{s}'", .{cfg.file_path});
+            }
+        }
+        return "Root file specified for compilation";
+    }
+
+    const CasingDfsContext = struct {
+        arena: std.mem.Allocator,
+        edges_by_file: []const []const CasingEdge,
+        claimed_name: []?[]const u8,
+        claimed_by_edge: []?CasingEdge,
+        visited: []bool,
+        reasons_by_file: []std.ArrayListUnmanaged([]const u8),
+        pending: *std.ArrayListUnmanaged(PendingCasingDiag),
+        force_consistent_casing: bool,
+        files: []const *File,
+
+        fn visit(self: *CasingDfsContext, id: FileId) error{OutOfMemory}!void {
+            if (self.visited[id]) return;
+            self.visited[id] = true;
+            const importer_name = self.claimed_name[id] orelse self.files[id].path;
+            for (self.edges_by_file[id]) |edge| {
+                const target = edge.target_id;
+                const reason = switch (edge.kind) {
+                    .import => try std.fmt.allocPrint(
+                        self.arena,
+                        "Imported via {s} from file '{s}'",
+                        .{ edge.specifier_text, importer_name },
+                    ),
+                    .reference_file => try std.fmt.allocPrint(
+                        self.arena,
+                        "Referenced via '{s}' from file '{s}'",
+                        .{ edge.specifier_text, importer_name },
+                    ),
+                };
+                try self.reasons_by_file[target].append(self.arena, reason);
+                if (self.claimed_name[target]) |existing_name| {
+                    if (self.force_consistent_casing and !std.mem.eql(u8, edge.requested_path, existing_name)) {
+                        try self.pending.append(self.arena, .{
+                            .importer_id = edge.importer_id,
+                            .target_id = target,
+                            .code = 1149,
+                            .first_name = edge.requested_path,
+                            .second_name = existing_name,
+                            .pos = edge.pos,
+                            .span_len = edge.span_len,
+                        });
+                    }
+                } else {
+                    self.claimed_name[target] = edge.requested_path;
+                    self.claimed_by_edge[target] = edge;
+                    try self.visit(target);
+                }
+            }
+        }
+    };
+
+    /// Mirror TypeScript's `forceConsistentCasingInFileNames` (TS1149 / TS1261)
+    /// and case-insensitive file-name precedence on case-insensitive hosts.
+    fn appendFileNameCasingDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
+        if (self.resolver.config.use_case_sensitive_file_names) return;
+        self.stripFileNameCasingDiagnostics();
+        const file_count = self.files.items.len;
+        if (file_count == 0) return;
+
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const edges_lists = try arena.alloc(std.ArrayListUnmanaged(CasingEdge), file_count);
+        for (edges_lists) |*list| list.* = .empty;
+
+        var specifiers: std.ArrayListUnmanaged(StaticModuleReference) = .empty;
+        defer specifiers.deinit(self.gpa);
+
+        for (self.files.items) |f| {
+            if (!f.present or f.redirect_target != null) continue;
+            const c = f.compilation orelse continue;
+            if (!self.no_resolve) {
+                for (c.references.items) |ref| {
+                    if (ref.kind != .path) continue;
+                    const candidate = self.joinReferencePath(f.path, ref.name) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    defer self.gpa.free(candidate);
+                    const raw_target = self.canonicalPathLookup(candidate) orelse continue;
+                    const target_id = self.canonicalFileId(raw_target);
+                    if (!self.files.items[target_id].present) continue;
+                    try edges_lists[f.id].append(arena, .{
+                        .importer_id = f.id,
+                        .target_id = target_id,
+                        .kind = .reference_file,
+                        .requested_path = try arena.dupe(u8, candidate),
+                        .specifier_text = try arena.dupe(u8, ref.name),
+                        .pos = ref.pos,
+                        .span_len = @intCast(@min(ref.name.len, std.math.maxInt(u32))),
+                    });
+                }
+                if (c.hir.kindOf(c.root) == .block_stmt) {
+                    specifiers.clearRetainingCapacity();
+                    try appendStaticModuleReferences(self.gpa, c, &specifiers);
+                    for (specifiers.items) |reference| {
+                        const module_name = reference.specifier;
+                        if (module_name.len == 0) continue;
+                        const res = self.resolver.resolve(module_name, f.path) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => continue,
+                        };
+                        const raw_target = self.canonicalPathLookup(res.path) orelse continue;
+                        const target_id = self.canonicalFileId(raw_target);
+                        if (!self.files.items[target_id].present) continue;
+                        const span: QuotedSpecifierSpan = if (reference.position) |p|
+                            .{
+                                .pos = p,
+                                .span_len = @intCast(@min(module_name.len + 2, std.math.maxInt(u32))),
+                            }
+                        else if (findQuotedSpecifierAtOrAfter(f.source, reference.order, module_name)) |found|
+                            found
+                        else
+                            .{
+                                .pos = reference.order,
+                                .span_len = @intCast(@min(module_name.len + 2, std.math.maxInt(u32))),
+                            };
+                        const raw_slice = if (span.pos < f.source.len and span.pos + span.span_len <= f.source.len and
+                            (f.source[span.pos] == '"' or f.source[span.pos] == '\''))
+                            f.source[span.pos .. span.pos + span.span_len]
+                        else
+                            try std.fmt.allocPrint(arena, "\"{s}\"", .{module_name});
+                        try edges_lists[f.id].append(arena, .{
+                            .importer_id = f.id,
+                            .target_id = target_id,
+                            .kind = .import,
+                            .requested_path = try arena.dupe(u8, res.path),
+                            .specifier_text = raw_slice,
+                            .pos = span.pos,
+                            .span_len = span.span_len,
+                        });
+                    }
+                }
+            }
+        }
+
+        const edges_slices = try arena.alloc([]const CasingEdge, file_count);
+        for (edges_lists, 0..) |list, i| edges_slices[i] = list.items;
+
+        const claimed_name = try arena.alloc(?[]const u8, file_count);
+        @memset(claimed_name, null);
+        const claimed_by_edge = try arena.alloc(?CasingEdge, file_count);
+        @memset(claimed_by_edge, null);
+        const visited = try arena.alloc(bool, file_count);
+        @memset(visited, false);
+        const reasons_by_file = try arena.alloc(std.ArrayListUnmanaged([]const u8), file_count);
+        for (reasons_by_file) |*list| list.* = .empty;
+        var pending: std.ArrayListUnmanaged(PendingCasingDiag) = .empty;
+
+        const root_reason = try rootInclusionReasonText(arena, options);
+        var dfs: CasingDfsContext = .{
+            .arena = arena,
+            .edges_by_file = edges_slices,
+            .claimed_name = claimed_name,
+            .claimed_by_edge = claimed_by_edge,
+            .visited = visited,
+            .reasons_by_file = reasons_by_file,
+            .pending = &pending,
+            .force_consistent_casing = options.force_consistent_casing_in_file_names,
+            .files = self.files.items,
+        };
+
+        for (self.files.items) |f| {
+            if (!f.present or f.redirect_target != null or !f.root_input) continue;
+            try reasons_by_file[f.id].append(arena, root_reason);
+            if (claimed_name[f.id]) |existing_name| {
+                if (options.force_consistent_casing_in_file_names and !std.mem.eql(u8, f.path, existing_name)) {
+                    if (claimed_by_edge[f.id]) |first_edge| {
+                        try pending.append(arena, .{
+                            .importer_id = first_edge.importer_id,
+                            .target_id = f.id,
+                            .code = 1261,
+                            .first_name = existing_name,
+                            .second_name = f.path,
+                            .pos = first_edge.pos,
+                            .span_len = first_edge.span_len,
+                        });
+                    } else {
+                        try pending.append(arena, .{
+                            .importer_id = f.id,
+                            .target_id = f.id,
+                            .code = 1261,
+                            .first_name = existing_name,
+                            .second_name = f.path,
+                            .pos = 0,
+                            .span_len = 0,
+                            .is_global = true,
+                        });
+                    }
+                }
+            } else {
+                claimed_name[f.id] = f.path;
+                claimed_by_edge[f.id] = null;
+                try dfs.visit(f.id);
+            }
+        }
+
+        for (self.files.items) |f| {
+            if (!f.present or f.redirect_target != null) continue;
+            if (claimed_name[f.id]) |winner| {
+                if (!std.mem.eql(u8, winner, f.path)) {
+                    f.effective_path = try self.gpa.dupe(u8, winner);
+                }
+            }
+        }
+
+        for (pending.items) |item| {
+            const importer = self.files.items[item.importer_id];
+            const c = importer.compilation orelse continue;
+            const msg = if (item.code == 1149)
+                try std.fmt.allocPrint(
+                    self.gpa,
+                    "File name '{s}' differs from already included file name '{s}' only in casing.",
+                    .{ item.first_name, item.second_name },
+                )
+            else
+                try std.fmt.allocPrint(
+                    self.gpa,
+                    "Already included file name '{s}' differs from file name '{s}' only in casing.",
+                    .{ item.first_name, item.second_name },
+                );
+            errdefer self.gpa.free(msg);
+
+            const reason_list = reasons_by_file[item.target_id].items;
+            var chain: []const ts_driver.DiagnosticChainEntry = &.{};
+            if (reason_list.len > 0) {
+                const children = try self.gpa.alloc(ts_driver.DiagnosticChainEntry, reason_list.len);
+                var filled: usize = 0;
+                errdefer {
+                    for (children[0..filled]) |entry| self.gpa.free(entry.message);
+                    self.gpa.free(children);
+                }
+                for (reason_list, 0..) |reason_text, idx| {
+                    children[idx] = .{
+                        .message = try self.gpa.dupe(u8, reason_text),
+                    };
+                    filled = idx + 1;
+                }
+                const top = self.gpa.alloc(ts_driver.DiagnosticChainEntry, 1) catch |err| {
+                    for (children[0..filled]) |entry| self.gpa.free(entry.message);
+                    self.gpa.free(children);
+                    return err;
+                };
+                const header = self.gpa.dupe(u8, "The file is in the program because:") catch |err| {
+                    self.gpa.free(top);
+                    for (children[0..filled]) |entry| self.gpa.free(entry.message);
+                    self.gpa.free(children);
+                    return err;
+                };
+                top[0] = .{
+                    .code = 1430,
+                    .message = header,
+                    .children = children,
+                };
+                chain = top;
+            }
+            errdefer ts_driver.freeDiagnosticChain(self.gpa, chain);
+
+            try c.diagnostics.append(self.gpa, .{
+                .phase = .bind,
+                .is_syntactic = false,
+                .pos = item.pos,
+                .line = if (item.is_global) 0 else lineNumberAtBytePos(importer.source, item.pos),
+                .span_len = item.span_len,
+                .code = item.code,
+                .is_global = item.is_global,
+                .message = msg,
+                .chain = chain,
+            });
+            c.has_errors = true;
+        }
     }
 
     /// Walk every compiled file's import declarations and resolve
@@ -6135,7 +6965,7 @@ pub const Program = struct {
         }
         const had_checked_sources = for (self.files.items) |f| {
             if (f.compilation) |c| {
-                if (c.check_state == .checked) break true;
+                if (c.check_state == .checked or c.check_state == .unchecked) break true;
             }
         } else false;
         for (self.files.items) |file| {
@@ -6220,6 +7050,7 @@ pub const Program = struct {
                             if (self.by_path.getContext(candidate, self.file_name_context)) |existing_id| {
                                 if (self.files.items[existing_id].present) {
                                     try self.appendIncludeEdge(f, existing_id, .reference_file);
+                                    try self.recordReferenceIncludeReason(existing_id, .reference_file, f.id, ref.name, "", ref.pos);
                                     depth_changed_in_round = depth_changed_in_round or
                                         self.setDiscoveredNodeModulesDepth(existing_id, f.node_modules_depth, false);
                                     continue;
@@ -6329,12 +7160,16 @@ pub const Program = struct {
                 defer self.gpa.free(specifier);
                 added += try self.loadCompilerInjectedImport(f, "tslib", specifier, .imported_helper, options);
             }
-            if (compilerOptionsUsesAutomaticJsxRuntime(options) and sourceHasJsxSyntax(f.source)) {
-                const runtime = try compilerOptionsJsxRuntimeModule(self.gpa, options);
-                defer self.gpa.free(runtime);
-                const specifier = try quotedSpecifier(self.gpa, runtime);
-                defer self.gpa.free(specifier);
-                added += try self.loadCompilerInjectedImport(f, runtime, specifier, .jsx_runtime_import, options);
+            if (sourceHasJsxSyntax(f.source)) {
+                const pragmas = ts_driver.parseJsxPragmas(f.source);
+                const effective_rt = ts_driver.effectiveJsxRuntime(options.emit.jsx_runtime, pragmas);
+                if (effective_rt == .automatic or effective_rt == .automatic_dev) {
+                    const runtime = try fileJsxRuntimeModule(self.gpa, options, pragmas, effective_rt);
+                    defer self.gpa.free(runtime);
+                    const specifier = try quotedSpecifier(self.gpa, runtime);
+                    defer self.gpa.free(specifier);
+                    added += try self.loadCompilerInjectedImport(f, runtime, specifier, .jsx_runtime_import, options);
+                }
             }
         }
         return added;
@@ -6364,16 +7199,16 @@ pub const Program = struct {
         return if (admission.added) 1 else 0;
     }
 
-    fn compilerOptionsUsesAutomaticJsxRuntime(options: ts_driver.CompileOptions) bool {
-        return options.emit.jsx_runtime == .automatic or options.emit.jsx_runtime == .automatic_dev;
-    }
-
-    fn compilerOptionsJsxRuntimeModule(gpa: std.mem.Allocator, options: ts_driver.CompileOptions) ProgramError![]u8 {
-        const import_source = if (options.pub_tsconfig) |cfg|
-            cfg.compiler_options.jsx_import_source orelse "react"
-        else
-            "react";
-        const suffix: []const u8 = if (options.emit.jsx_runtime == .automatic_dev) "jsx-dev-runtime" else "jsx-runtime";
+    fn fileJsxRuntimeModule(
+        gpa: std.mem.Allocator,
+        options: ts_driver.CompileOptions,
+        pragmas: ts_driver.JsxPragmas,
+        effective_rt: @TypeOf(options.emit.jsx_runtime),
+    ) ProgramError![]u8 {
+        const import_source = pragmas.jsx_import_source orelse
+            (if (options.pub_tsconfig) |cfg| cfg.compiler_options.jsx_import_source else null) orelse
+            options.emit.jsx_import_source;
+        const suffix: []const u8 = if (effective_rt == .automatic_dev) "jsx-dev-runtime" else "jsx-runtime";
         return std.fmt.allocPrint(gpa, "{s}/{s}", .{ import_source, suffix }) catch return error.OutOfMemory;
     }
 
@@ -6399,9 +7234,15 @@ pub const Program = struct {
         var added: usize = 0;
         const containing_file = compilerOptionContainingFile(cfg, self.files.items);
         if (cfg.compiler_options.types) |types| {
+            const types_containing_file = try compilerTypesContainingFile(self.gpa, cfg, self.files.items);
+            defer self.gpa.free(types_containing_file);
             for (types) |type_name| {
                 if (type_name.len == 0) continue;
-                const res = self.resolver.resolveTypeReferenceDirective(type_name, containing_file) catch |err| switch (err) {
+                if (std.mem.eql(u8, type_name, "*")) {
+                    if (!self.no_resolve) added += try self.loadImplicitTypeLibraries(cfg, containing_file, options);
+                    continue;
+                }
+                const res = self.resolver.resolveTypeReferenceDirective(type_name, types_containing_file) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => continue,
                 };
@@ -6505,9 +7346,18 @@ pub const Program = struct {
         seen: *std.StringHashMapUnmanaged(void),
     ) ProgramError!void {
         if (cfg.compiler_options.type_roots) |roots| {
-            for (roots) |root| {
-                if (root.len == 0) continue;
-                try self.collectTypeLibraryNamesFromRoot(root, names, seen);
+            const config_dir = if (cfg.file_path.len > 0) std.fs.path.dirname(cfg.file_path) else null;
+            for (roots) |raw_root| {
+                if (raw_root.len == 0) continue;
+                if (!std.fs.path.isAbsolute(raw_root)) {
+                    if (config_dir) |dir| {
+                        const resolved = try self.resolveConfigRelativePath(dir, raw_root);
+                        defer self.gpa.free(resolved);
+                        try self.collectTypeLibraryNamesFromRoot(resolved, names, seen);
+                        continue;
+                    }
+                }
+                try self.collectTypeLibraryNamesFromRoot(raw_root, names, seen);
             }
             return;
         }
@@ -6679,6 +7529,9 @@ pub const Program = struct {
         res: ts_resolver.Resolution,
         options: ts_driver.CompileOptions,
     ) ProgramError!ImportAdmission {
+        // A referenced source with no declaration output is a TS6305 at the
+        // importing edge, not another implementation file in this project.
+        if (res.missing_project_reference_output) return .{};
         if (std.mem.endsWith(u8, res.path, ".json") and !ts_driver.effectiveResolveJsonModule(options)) return .{};
         const is_js = isJsLikePath(res.path);
         if (is_js and !options.allow_js) return .{};
@@ -7015,6 +7868,7 @@ pub const Program = struct {
     }
 
     fn appendMissingImportedHelperDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
+        if (options.no_check) return;
         if (!options.emit.import_helpers) return;
         for (self.files.items) |f| {
             if (!f.present or f.redirect_target != null) continue;
@@ -7102,6 +7956,7 @@ pub const Program = struct {
     }
 
     fn appendMergedAmbientEnumMemberDuplicateDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
+        if (options.no_check) return;
         var storage = std.heap.ArenaAllocator.init(self.gpa);
         defer storage.deinit();
         const arena = storage.allocator();
@@ -7326,6 +8181,7 @@ pub const Program = struct {
     }
 
     fn appendAmbientClassNamespaceCollisionDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
+        if (options.no_check) return;
         var bindings: std.ArrayListUnmanaged(AmbientClassNamespaceMember) = .empty;
         defer {
             for (bindings.items) |binding| self.gpa.free(binding.class_path);
@@ -7378,6 +8234,7 @@ pub const Program = struct {
     }
 
     fn appendMergedAmbientModuleExportDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
+        if (options.no_check) return;
         var bindings: std.ArrayListUnmanaged(ProgramAmbientExportBinding) = .empty;
         defer bindings.deinit(self.gpa);
         for (self.files.items, 0..) |f, file_index| {
@@ -7479,6 +8336,7 @@ pub const Program = struct {
         try self.appendMergedAmbientModuleExportDiagnostics(options);
         try self.appendAmbientClassNamespaceCollisionDiagnostics(options);
         try self.appendMergedAmbientEnumMemberDuplicateDiagnostics(options);
+        try self.appendFileNameCasingDiagnostics(options);
     }
 
     const GlobalVarDeclaration = struct {
@@ -7546,6 +8404,7 @@ pub const Program = struct {
     }
 
     fn appendProgramGlobalDeclareVarDiagnostics(self: *Program, options: ts_driver.CompileOptions, globals: *const BoundGlobals) ProgramError!void {
+        if (options.no_check) return;
         var display_arena = std.heap.ArenaAllocator.init(self.gpa);
         defer display_arena.deinit();
         const library_files = try self.libraryFiles();
@@ -7605,6 +8464,7 @@ pub const Program = struct {
     }
 
     fn appendProgramGlobalInterfaceMemberDiagnostics(self: *Program, options: ts_driver.CompileOptions) ProgramError!void {
+        if (options.no_check) return;
         var members: std.ArrayListUnmanaged(ProgramGlobalInterfaceMember) = .empty;
         defer members.deinit(self.gpa);
 
@@ -12361,6 +13221,11 @@ fn evaluateModuleExportFacts(
         &compilation.interner,
         compilation.root,
     );
+    if (!facts.exported_type and facts.module_is_external and jsdoc_types.isJavaScriptPath(module_path)) {
+        if (jsdoc_types.hasTopLevelTypedef(traversal.gpa, compilation.source, name)) {
+            facts.exported_type = true;
+        }
+    }
     facts.call_only_function = moduleRootExportsCallOnlyFunction(
         &compilation.hir,
         &compilation.interner,
@@ -13908,6 +14773,8 @@ const SourceExportResolver = struct {
             .exported_type = facts.exported_type,
             .exported_value = facts.exported_value,
             .runtime_value = facts.exported_value,
+            .type_only_export = facts.type_only_pos != null,
+            .type_only_import = facts.type_only_import,
             .generic_function = facts.generic_function,
             .call_only_function = facts.call_only_function,
             .module_is_external = facts.module_is_external,
@@ -29367,5 +30234,943 @@ test "Program: imported generic declarations keep arrays, modifiers, infer and c
             total += expected.count;
         }
         try T.expectEqual(total, diagnostics.len);
+    }
+}
+
+test "project reference closure admits published declarations and never missing-output sources" {
+    const gpa = std.testing.allocator;
+    var fs = ts_resolver.VirtualFs.init(gpa);
+    defer fs.deinit();
+    try fs.addFile("/solution/lib/index.ts", "export const value: number = 1;");
+    const redirects = [_]ts_resolver.ProjectReferenceRedirect{.{ .source = "/solution/lib/index.ts", .output = "/solution/lib/dist/index.d.ts" }};
+    var resolver = ts_resolver.Resolver.init(gpa, fs.fs(), .{ .project_reference_redirects = &redirects });
+    defer resolver.deinit();
+    var program = Program.init(gpa, &resolver);
+    defer program.deinit();
+    _ = try program.add("/solution/app/index.ts", "import { value } from '../lib/index'; export const result = value;");
+    _ = try program.loadImportClosure(.{ .bind_only = true });
+    try std.testing.expect(program.lookupPath(redirects[0].source) == null);
+    try std.testing.expect(program.lookupPath(redirects[0].output) == null);
+    try fs.addFile(redirects[0].output, "export declare const value: number;");
+    resolver.invalidateCaches();
+    _ = try program.loadImportClosure(.{ .bind_only = true });
+    try std.testing.expect(program.lookupPath(redirects[0].source) == null);
+    const declaration = program.lookupPath(redirects[0].output) orelse return error.MissingDeclaration;
+    try std.testing.expect(program.fileById(declaration).is_declaration);
+}
+
+test "Program: noCheck compiles multiple sources without semantic owners or cross-file errors" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/one.ts", "declare var x: number; export const y: number = 'bad';");
+    _ = try program.add("/two.ts", "declare var x: string; const z: number = 'bad';");
+    try program.compileAll(.{ .no_check = true });
+    for (program.files.items) |file| {
+        const compilation = file.compilation.?;
+        try T.expectEqual(.unchecked, compilation.check_state);
+        try T.expect(!compilation.checked_types_ready);
+        try T.expectEqual(@as(usize, 0), compilation.diagnostics.items.len);
+        try T.expectEqual(.none, file.owner);
+    }
+}
+
+test "Program: add and updateSource strip leading UTF-8 BOM" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const id = try program.add("/bom.ts", "\xEF\xBB\xBFexport const v: number = 1;\n");
+    try T.expectEqualStrings("export const v: number = 1;\n", program.fileById(id).source);
+    _ = try program.updateSource("/bom.ts", "\xEF\xBB\xBFexport const v: number = 2;\n");
+    try T.expectEqualStrings("export const v: number = 2;\n", program.fileById(id).source);
+}
+
+test "Program: forceConsistentCasingInFileNames emits TS1261/TS1149, dedups when false, and recovers on watch edit" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    vfs.case_insensitive = true;
+    try vfs.addFile("/proj/src/a.ts", "import { x } from \"./Foo\";\nexport const a = x;\n");
+    try vfs.addFile("/proj/src/foo.ts", "export const x = 1;\n");
+    try vfs.addFile("/proj/src/z.ts", "import { x } from \"./FOO\";\nexport const z = x;\n");
+
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{
+        .strategy = .bundler,
+        .use_case_sensitive_file_names = false,
+    });
+    defer resolver.deinit();
+
+    // 1. Default (forceConsistentCasingInFileNames: true): a.ts gets TS1261, z.ts gets TS1149, foo.emitPath() is Foo.ts
+    {
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const a_id = try program.add("/proj/src/a.ts", "import { x } from \"./Foo\";\nexport const a = x;\n");
+        const foo_id = try program.add("/proj/src/foo.ts", "export const x = 1;\n");
+        const z_id = try program.add("/proj/src/z.ts", "import { x } from \"./FOO\";\nexport const z = x;\n");
+        _ = try program.loadImportClosure(.{ .no_lib = true, .force_consistent_casing_in_file_names = true });
+        try program.compileAll(.{ .no_lib = true, .force_consistent_casing_in_file_names = true });
+
+        try T.expectEqualStrings("/proj/src/Foo.ts", program.fileById(foo_id).emitPath());
+        var a_ts1261: usize = 0;
+        for (program.fileById(a_id).compilation.?.diagnostics.items) |d| {
+            if (d.code == 1261) a_ts1261 += 1;
+        }
+        var z_ts1149: usize = 0;
+        for (program.fileById(z_id).compilation.?.diagnostics.items) |d| {
+            if (d.code == 1149) z_ts1149 += 1;
+        }
+        try T.expectEqual(@as(usize, 1), a_ts1261);
+        try T.expectEqual(@as(usize, 1), z_ts1149);
+
+        // Watch edit fixing both imports clears TS1261 and TS1149 and restores emitPath() to foo.ts.
+        _ = try program.updateSource("/proj/src/a.ts", "import { x } from \"./foo\";\nexport const a = x;\n");
+        _ = try program.updateSource("/proj/src/z.ts", "import { x } from \"./foo\";\nexport const z = x;\n");
+        _ = try program.recompileChanged(
+            &.{ "/proj/src/a.ts", "/proj/src/z.ts" },
+            .{ .no_lib = true, .force_consistent_casing_in_file_names = true },
+        );
+        try T.expectEqualStrings("/proj/src/foo.ts", program.fileById(foo_id).emitPath());
+        for (program.files.items) |file| {
+            for (file.compilation.?.diagnostics.items) |d| {
+                try T.expect(d.code != 1149 and d.code != 1261);
+            }
+        }
+    }
+
+    // 2. forceConsistentCasingInFileNames: false suppresses TS1149/TS1261 while deduplicating case-insensitively
+    {
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        _ = try program.add("/proj/src/a.ts", "import { x } from \"./Foo\";\nexport const a = x;\n");
+        const foo_id = try program.add("/proj/src/foo.ts", "export const x = 1;\n");
+        _ = try program.loadImportClosure(.{ .no_lib = true, .force_consistent_casing_in_file_names = false });
+        try program.compileAll(.{ .no_lib = true, .force_consistent_casing_in_file_names = false });
+
+        try T.expectEqual(@as(usize, 2), program.files.items.len);
+        try T.expectEqualStrings("/proj/src/Foo.ts", program.fileById(foo_id).emitPath());
+        for (program.files.items) |file| {
+            for (file.compilation.?.diagnostics.items) |d| {
+                try T.expect(d.code != 1149 and d.code != 1261);
+            }
+        }
+    }
+}
+
+test "Program: relative typeRoots and explicit types resolve cleanly, skip node_modules for missing TS2688, and avoid duplicate TS2688" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/custom-types/myglobal/index.d.ts", "declare const MY_GLOBAL: number;\n");
+    try vfs.addFile("/proj/node_modules/@types/hidden/index.d.ts", "declare const HIDDEN: number;\n");
+    try vfs.addFile("/proj/src/app.ts", "export const n: number = MY_GLOBAL + 1;\n");
+
+    // 1. Relative typeRoots + types resolves cleanly with zero TS2688 across multiple files.
+    {
+        var cfg = try tsconfig_mod.parseString(
+            T.allocator,
+            arena.allocator(),
+            "{\"compilerOptions\":{\"typeRoots\":[\"./custom-types\"],\"types\":[\"myglobal\"]}}",
+        );
+        cfg.file_path = "/proj/tsconfig.json";
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{
+            .strategy = .bundler,
+            .config_file_path = cfg.file_path,
+            .type_roots = cfg.compiler_options.type_roots.?,
+        });
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        _ = try program.add("/proj/src/app.ts", "export const n: number = MY_GLOBAL + 1;\n");
+        var opts = ts_driver.optionsFromConfig(&cfg);
+        opts.no_lib = true;
+        opts.no_emit = true;
+        _ = try program.loadImportClosure(opts);
+        try program.compileAll(opts);
+        try T.expect(program.lookupPath("/proj/custom-types/myglobal/index.d.ts") != null);
+        for (program.files.items) |file| {
+            for (file.compilation.?.diagnostics.items) |d| {
+                try T.expect(d.code != 2688 and d.code != 2304);
+            }
+        }
+    }
+
+    // 2. Explicit typeRoots excludes node_modules/@types for compilerOptions.types -> single global TS2688 with chain.
+    {
+        var cfg = try tsconfig_mod.parseString(
+            T.allocator,
+            arena.allocator(),
+            "{\"compilerOptions\":{\"typeRoots\":[\"./custom-types\"],\"types\":[\"hidden\"]}}",
+        );
+        cfg.file_path = "/proj/tsconfig.json";
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{
+            .strategy = .bundler,
+            .config_file_path = cfg.file_path,
+            .type_roots = cfg.compiler_options.type_roots.?,
+        });
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        _ = try program.add("/proj/src/app.ts", "export const x = 1;\n");
+        _ = try program.add("/proj/src/other.ts", "export const y = 2;\n");
+        var opts = ts_driver.optionsFromConfig(&cfg);
+        opts.no_lib = true;
+        opts.no_emit = true;
+        _ = try program.loadImportClosure(opts);
+        try program.compileAll(opts);
+        var ts2688_count: usize = 0;
+        for (program.files.items) |file| {
+            for (file.compilation.?.diagnostics.items) |d| {
+                if (d.code == 2688) {
+                    ts2688_count += 1;
+                    try T.expect(d.is_global);
+                    try T.expect(d.chain.len == 1);
+                }
+            }
+        }
+        try T.expectEqual(@as(usize, 1), ts2688_count);
+    }
+
+    // 3. Triple-slash reference types resolves from custom typeRoots without false TS2688.
+    {
+        var cfg = try tsconfig_mod.parseString(
+            T.allocator,
+            arena.allocator(),
+            "{\"compilerOptions\":{\"typeRoots\":[\"./custom-types\"],\"types\":[]}}",
+        );
+        cfg.file_path = "/proj/tsconfig.json";
+        var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{
+            .strategy = .bundler,
+            .config_file_path = cfg.file_path,
+            .type_roots = cfg.compiler_options.type_roots.?,
+        });
+        defer resolver.deinit();
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        _ = try program.add("/proj/src/ref.ts", "/// <reference types=\"myglobal\" />\nexport const n: number = MY_GLOBAL + 1;\n");
+        var opts = ts_driver.optionsFromConfig(&cfg);
+        opts.no_lib = true;
+        opts.no_emit = true;
+        _ = try program.loadImportClosure(opts);
+        try program.compileAll(opts);
+        for (program.files.items) |file| {
+            for (file.compilation.?.diagnostics.items) |d| {
+                try T.expect(d.code != 2688 and d.code != 2304);
+            }
+        }
+    }
+}
+
+test "Program: TS6059 anchors at import site, chains multi-importers, and records root reason" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var cfg = try tsconfig_mod.parseString(
+        T.allocator,
+        arena.allocator(),
+        "{\"compilerOptions\":{\"rootDir\":\"src\",\"moduleResolution\":\"bundler\"},\"include\":[\"src/**/*\"]}",
+    );
+    cfg.file_path = "/proj/tsconfig.json";
+
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/shared/util.ts", "export const u: number = 42;\n");
+    try vfs.addFile("/proj/src/a.ts", "import { u } from \"../shared/util\";\nexport const a = u;\n");
+    try vfs.addFile("/proj/src/b.ts", "import { u } from \"../shared/util\";\nexport const b = u;\n");
+
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler });
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+
+    const a_id = try program.add("/proj/src/a.ts", "import { u } from \"../shared/util\";\nexport const a = u;\n");
+    const b_id = try program.add("/proj/src/b.ts", "import { u } from \"../shared/util\";\nexport const b = u;\n");
+    var opts = ts_driver.optionsFromConfig(&cfg);
+    opts.no_lib = true;
+    opts.no_emit = true;
+    _ = try program.loadImportClosure(opts);
+    try program.compileAll(opts);
+
+    // Anchored at first importer (src/a.ts) with 2-entry reason chain and related anchor on src/b.ts.
+    var saw_anchored = false;
+    for (program.fileById(a_id).compilation.?.diagnostics.items) |d| {
+        if (d.code == 6059) {
+            saw_anchored = true;
+            try T.expect(!d.is_global);
+            try T.expectEqual(@as(u32, 18), d.pos);
+            try T.expectEqual(@as(u32, 16), d.span_len);
+            try T.expectEqual(@as(usize, 1), d.chain.len);
+            try T.expectEqualStrings("The file is in the program because:", d.chain[0].message);
+            try T.expectEqual(@as(usize, 2), d.chain[0].children.len);
+            try T.expectEqual(@as(usize, 1), d.related.len);
+            try T.expectEqualStrings("/proj/src/b.ts", d.related[0].file.?);
+        }
+    }
+    try T.expect(saw_anchored);
+    for (program.fileById(b_id).compilation.?.diagnostics.items) |d| {
+        try T.expect(d.code != 6059);
+    }
+}
+
+test "Program: checked JS @typedef functions and exported @typedef types flow into TS importers" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const lib_js =
+        \\/** @typedef {{ id: number, name: string }} User */
+        \\/** @typedef {"ok" | "err"} Status */
+        \\/** @param {User} u
+        \\ * @returns {string} */
+        \\export function fmt(u) { return u.name + u.id; }
+        \\/** @param {Status} s
+        \\ * @returns {boolean} */
+        \\export function isOk(s) { return s === "ok"; }
+    ;
+    const app_ts =
+        \\import { fmt, isOk, type Status } from "./lib.js";
+        \\export const ok: string = fmt({ id: 1, name: "a" });
+        \\export const badUser: string = fmt({ id: "oops", name: "a" });
+        \\export const st: Status = "ok";
+        \\export const badStatus: boolean = isOk("nope");
+    ;
+    try vfs.addFile("/proj/lib.js", lib_js);
+    try vfs.addFile("/proj/app.ts", app_ts);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler });
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/proj/lib.js", lib_js);
+    const app_id = try program.add("/proj/app.ts", app_ts);
+    const opts: ts_driver.CompileOptions = .{
+        .strict = true,
+        .allow_js = true,
+        .check_js = true,
+        .no_lib = true,
+        .no_emit = true,
+    };
+    try program.compileAll(opts);
+    var saw_2322 = false;
+    var saw_2345 = false;
+    for (program.fileById(app_id).compilation.?.diagnostics.items) |d| {
+        try T.expect(d.code != 2305);
+        if (d.code == 2322) saw_2322 = true;
+        if (d.code == 2345) saw_2345 = true;
+    }
+    try T.expect(saw_2322);
+    try T.expect(saw_2345);
+}
+
+test "Program: verbatimModuleSyntax and isolatedModules check default type imports and re-exports" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const def_ts = "export default interface Def { k: string }\nexport interface Foo { a: number }\nexport class Box { v = 1; }\n";
+    const barrel_ts = "export type { Box } from './def.js';\n";
+    const bad_verbatim =
+        \\import Def, { Foo } from './def.js';
+        \\export { Foo } from './def.js';
+        \\export { Box } from './barrel.js';
+        \\export const d: Def = { k: 'ok' };
+    ;
+    const bad_isolated =
+        \\import { Foo } from './def.js';
+        \\export { Foo };
+        \\export { Foo as DirectFoo } from './def.js';
+        \\export const enum E { A = 1 }
+    ;
+    try vfs.addFile("/proj/def.ts", def_ts);
+    try vfs.addFile("/proj/barrel.ts", barrel_ts);
+    try vfs.addFile("/proj/verbatim.ts", bad_verbatim);
+    try vfs.addFile("/proj/isolated.ts", bad_isolated);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler });
+    defer resolver.deinit();
+
+    // 1. verbatimModuleSyntax: TS1484 (default + named), TS1205 (direct type re-export), TS1448 (class via export type barrel)
+    {
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        var source_exports = SourceExportResolver{
+            .resolver = &resolver,
+            .program = &program,
+            .arena = std.heap.ArenaAllocator.init(T.allocator),
+        };
+        defer source_exports.arena.deinit();
+        _ = try program.add("/proj/def.ts", def_ts);
+        _ = try program.add("/proj/barrel.ts", barrel_ts);
+        const v_id = try program.add("/proj/verbatim.ts", bad_verbatim);
+        const opts: ts_driver.CompileOptions = .{
+            .strict = true,
+            .verbatim_module_syntax = true,
+            .no_lib = true,
+            .no_emit = true,
+            .external_resolver = .{ .ptr = &source_exports, .vtable = &SourceExportResolver.vtable },
+        };
+        try program.compileAll(opts);
+        const comp = program.fileById(v_id).compilation.?;
+        var ts1484: usize = 0;
+        var ts1205: usize = 0;
+        var ts1448: usize = 0;
+        for (comp.diagnostics.items) |d| {
+            if (d.code == 1484) ts1484 += 1;
+            if (d.code == 1205) ts1205 += 1;
+            if (d.code == 1448) ts1448 += 1;
+        }
+        try T.expectEqual(@as(usize, 2), ts1484);
+        try T.expectEqual(@as(usize, 1), ts1205);
+        try T.expectEqual(@as(usize, 1), ts1448);
+    }
+
+    // 2. isolatedModules: TS1205 on local + direct type re-exports, zero TS1205 on `export const enum`
+    {
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        var source_exports = SourceExportResolver{
+            .resolver = &resolver,
+            .program = &program,
+            .arena = std.heap.ArenaAllocator.init(T.allocator),
+        };
+        defer source_exports.arena.deinit();
+        _ = try program.add("/proj/def.ts", def_ts);
+        const i_id = try program.add("/proj/isolated.ts", bad_isolated);
+        const opts: ts_driver.CompileOptions = .{
+            .strict = true,
+            .isolated_modules = true,
+            .no_lib = true,
+            .no_emit = true,
+            .external_resolver = .{ .ptr = &source_exports, .vtable = &SourceExportResolver.vtable },
+        };
+        try program.compileAll(opts);
+        const comp = program.fileById(i_id).compilation.?;
+        var ts1205: usize = 0;
+        for (comp.diagnostics.items) |d| {
+            if (d.code == 1205) {
+                ts1205 += 1;
+                try T.expect(std.mem.indexOf(u8, d.message, "'isolatedModules'") != null);
+            }
+        }
+        try T.expectEqual(@as(usize, 2), ts1205);
+    }
+}
+
+test "Program: noUnusedLocals and noUnusedParameters check module locals, import type, destructuring, and parameter properties" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const dep_ts = "export const a = 1;\nexport const b = 2;\nexport interface T { x: number }\nexport interface U { y: number }\n";
+    const main_ts =
+        \\import { a, b, type U } from './dep.js';
+        \\import type { T } from './dep.js';
+        \\const topUnused = 1;
+        \\const _topUnder = 2;
+        \\class UnusedClass {}
+        \\type UnusedType = string;
+        \\interface UnusedIface { k: number }
+        \\enum UnusedEnum { A = 1 }
+        \\export function f(used: number, unusedParam: string, _okParam: boolean): number {
+        \\    const [d1, d2] = [1, 2];
+        \\    const innerUnused = 10;
+        \\    return a + used;
+        \\}
+        \\export class Box {
+        \\    constructor(private unusedProp: number, public pubProp: number, unusedArg: string, _okArg: boolean) {}
+        \\}
+    ;
+    try vfs.addFile("/proj/dep.ts", dep_ts);
+    try vfs.addFile("/proj/main.ts", main_ts);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler });
+    defer resolver.deinit();
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    _ = try program.add("/proj/dep.ts", dep_ts);
+    const main_id = try program.add("/proj/main.ts", main_ts);
+    const opts: ts_driver.CompileOptions = .{
+        .strict = true,
+        .no_lib = true,
+        .no_emit = true,
+        .strict_overrides = .{
+            .no_unused_locals = true,
+            .no_unused_parameters = true,
+        },
+    };
+    try program.compileAll(opts);
+    const comp = program.fileById(main_id).compilation.?;
+    var ts6133: usize = 0;
+    var ts6138: usize = 0;
+    var ts6196: usize = 0;
+    var ts6198: usize = 0;
+    for (comp.diagnostics.items) |d| {
+        if (d.code == 6133) {
+            ts6133 += 1;
+            try T.expect(std.mem.indexOf(u8, d.message, "'pubProp'") == null);
+            try T.expect(std.mem.indexOf(u8, d.message, "'_okParam'") == null);
+            try T.expect(std.mem.indexOf(u8, d.message, "'_okArg'") == null);
+        }
+        if (d.code == 6138) ts6138 += 1;
+        if (d.code == 6196) ts6196 += 1;
+        if (d.code == 6198) ts6198 += 1;
+    }
+    // 6133: b, U, topUnused, _topUnder, unusedParam, innerUnused, unusedArg = 7
+    try T.expectEqual(@as(usize, 7), ts6133);
+    // 6138: unusedProp = 1
+    try T.expectEqual(@as(usize, 1), ts6138);
+    // 6196: T, UnusedClass, UnusedType, UnusedIface, UnusedEnum = 5
+    try T.expectEqual(@as(usize, 5), ts6196);
+    // 6198: [d1, d2] = 1
+    try T.expectEqual(@as(usize, 1), ts6198);
+}
+
+test "Program: noImplicitReturns, noFallthroughCasesInSwitch, allowUnreachableCode, and allowUnusedLabels" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const main_ts =
+        \\export function maybeUndef(x: number): number | undefined {
+        \\    if (x > 0) return x;
+        \\}
+        \\export function unannotated(x: number) {
+        \\    if (x > 0) return 1;
+        \\}
+        \\export const arrowMaybe = (x: number): number | undefined => {
+        \\    if (x > 0) return x;
+        \\};
+        \\export function switchFall(x: number): number {
+        \\    let r = 0;
+        \\    switch (x) {
+        \\        case 1:
+        \\            r = 1;
+        \\        case 2:
+        \\            r = 2;
+        \\            break;
+        \\        default:
+        \\            r = 3;
+        \\    }
+        \\    return r;
+        \\}
+        \\export function unreachable(): number {
+        \\    for (let i = 0; i < 2; i++) {
+        \\        break;
+        \\        const dead = i;
+        \\        void dead;
+        \\    }
+        \\    return 1;
+        \\    const afterRet = 2;
+        \\    return afterRet;
+        \\}
+        \\export function labels(): number {
+        \\    deadLbl: {
+        \\        const a = 1;
+        \\        void a;
+        \\    }
+        \\    liveLbl: for (let i = 0; i < 2; i++) {
+        \\        if (i === 1) break liveLbl;
+        \\    }
+        \\    return 0;
+        \\}
+    ;
+    try vfs.addFile("/proj/main.ts", main_ts);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler });
+    defer resolver.deinit();
+
+    // All 4 enabled
+    {
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const main_id = try program.add("/proj/main.ts", main_ts);
+        try program.compileAll(.{
+            .strict = true,
+            .no_lib = true,
+            .no_emit = true,
+            .strict_overrides = .{
+                .no_implicit_returns = true,
+                .no_fallthrough_cases_in_switch = true,
+                .allow_unreachable_code = false,
+                .allow_unused_labels = false,
+            },
+        });
+        const comp = program.fileById(main_id).compilation.?;
+        var c7027: usize = 0;
+        var c7028: usize = 0;
+        var c7029: usize = 0;
+        var c7030: usize = 0;
+        var c2366: usize = 0;
+        for (comp.diagnostics.items) |d| {
+            if (d.code == 7027) c7027 += 1;
+            if (d.code == 7028) c7028 += 1;
+            if (d.code == 7029) c7029 += 1;
+            if (d.code == 7030) c7030 += 1;
+            if (d.code == 2366) c2366 += 1;
+        }
+        try T.expectEqual(@as(usize, 0), c2366);
+        try T.expectEqual(@as(usize, 3), c7030);
+        try T.expectEqual(@as(usize, 1), c7029);
+        try T.expectEqual(@as(usize, 2), c7027);
+        try T.expectEqual(@as(usize, 1), c7028);
+    }
+
+    // All 4 disabled / default: zero errors
+    {
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const main_id = try program.add("/proj/main.ts", main_ts);
+        try program.compileAll(.{
+            .strict = true,
+            .no_lib = true,
+            .no_emit = true,
+        });
+        const comp = program.fileById(main_id).compilation.?;
+        for (comp.diagnostics.items) |d| {
+            try T.expectEqual(@as(u32, 2318), d.code);
+        }
+    }
+}
+
+test "Program: strict surface flags TS4111, TS2322, TS2375, TS2379, TS2412, TS4112-TS4115, TS18046" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const main_ts =
+        \\interface Settings {
+        \\    known: string;
+        \\    [key: string]: string;
+        \\}
+        \\interface Cfg {
+        \\    host?: string;
+        \\    port?: number | undefined;
+        \\}
+        \\function takeCfg(c: Cfg): string { return c.host ?? ""; }
+        \\export function testStrict(s: Settings, arr: string[]): string {
+        \\    const a = s.unknownProp;
+        \\    const first: string = arr[0];
+        \\    const o1: Cfg = { host: undefined };
+        \\    const o2: Cfg = { port: undefined };
+        \\    o2.host = undefined;
+        \\    const callRes = takeCfg({ host: undefined });
+        \\    try {
+        \\        return a + first + (o1.host ?? "") + callRes;
+        \\    } catch (e) {
+        \\        return e.message;
+        \\    }
+        \\}
+        \\class Base {
+        \\    x: number = 1;
+        \\    greet(): string { return "hi"; }
+        \\}
+        \\export class Sub extends Base {
+        \\    constructor(public x: number) { super(); }
+        \\    greet(): string { return "hello"; }
+        \\    override extra(): string { return "no"; }
+        \\}
+        \\export class Standalone {
+        \\    override orphan(): void {}
+        \\}
+    ;
+    try vfs.addFile("/proj/main.ts", main_ts);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler });
+    defer resolver.deinit();
+
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const main_id = try program.add("/proj/main.ts", main_ts);
+    try program.compileAll(.{
+        .strict = true,
+        .no_lib = true,
+        .no_emit = true,
+        .strict_overrides = .{
+            .no_property_access_from_index_signature = true,
+            .no_unchecked_indexed_access = true,
+            .exact_optional_property_types = true,
+            .no_implicit_override = true,
+            .use_unknown_in_catch_variables = true,
+        },
+    });
+    const comp = program.fileById(main_id).compilation.?;
+    var c4111: usize = 0;
+    var c2322: usize = 0;
+    var c2375: usize = 0;
+    var c2379: usize = 0;
+    var c2412: usize = 0;
+    var c4112: usize = 0;
+    var c4113: usize = 0;
+    var c4114: usize = 0;
+    var c4115: usize = 0;
+    var c18046: usize = 0;
+    for (comp.diagnostics.items) |d| {
+        if (d.code == 4111) c4111 += 1;
+        if (d.code == 2322) c2322 += 1;
+        if (d.code == 2375) c2375 += 1;
+        if (d.code == 2379) {
+            c2379 += 1;
+            // Ensure no duplicate leaf message in the TS2379 elaboration chain.
+            if (d.chain.len > 0 and d.chain[0].children.len > 0) {
+                try T.expectEqual(@as(usize, 0), d.chain[0].children[0].children.len);
+            }
+        }
+        if (d.code == 2412) {
+            c2412 += 1;
+            // TS2412 must anchor at `o2.host` (not `.host`).
+            try T.expectEqualStrings("o2.host", main_ts[d.pos..][0..7]);
+        }
+        if (d.code == 4112) c4112 += 1;
+        if (d.code == 4113) c4113 += 1;
+        if (d.code == 4114) c4114 += 1;
+        if (d.code == 4115) c4115 += 1;
+        if (d.code == 18046) c18046 += 1;
+    }
+    try T.expectEqual(@as(usize, 1), c4111);
+    try T.expectEqual(@as(usize, 1), c2322);
+    try T.expectEqual(@as(usize, 1), c2375);
+    try T.expectEqual(@as(usize, 1), c2379);
+    try T.expectEqual(@as(usize, 1), c2412);
+    try T.expectEqual(@as(usize, 1), c4112);
+    try T.expectEqual(@as(usize, 1), c4113);
+    try T.expectEqual(@as(usize, 1), c4114);
+    try T.expectEqual(@as(usize, 1), c4115);
+    try T.expectEqual(@as(usize, 1), c18046);
+}
+
+test "Program: strictBindCallApply typed bind return, strictPropertyInitialization, noImplicitThis, strictFunctionTypes" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    const main_ts =
+        \\function add3(a: number, b: string, c: boolean): string { return `${a}:${b}:${c}`; }
+        \\function withThis(this: { id: number }, x: number): number { return this.id + x; }
+        \\export class User {
+        \\    name: string;
+        \\    ok: number = 1;
+        \\    definite!: string;
+        \\}
+        \\export function implicitThis(x: number) { return this.val + x; }
+        \\class Animal { name = "a"; }
+        \\class Dog extends Animal { bark() { return "woof"; } }
+        \\type FnHandler = (a: Animal) => string;
+        \\interface MethodHandler { handle(a: Animal): void; }
+        \\export function checkAll(): string {
+        \\    const b0 = add3.bind(undefined);
+        \\    const r0 = b0("bad", "ok", true);
+        \\    const b1 = add3.bind(undefined, 1);
+        \\    const r1 = b1(2, true);
+        \\    const b2 = add3.bind(undefined, 1, "x");
+        \\    const r2 = b2("notbool");
+        \\    const badThisBind = withThis.bind({ id: "nope" });
+        \\    const okThisBind = withThis.bind({ id: 5 });
+        \\    const badBoundArg = okThisBind("str");
+        \\    const fn: FnHandler = (d: Dog) => d.bark();
+        \\    const m: MethodHandler = { handle(d: Dog) { d.bark(); } };
+        \\    void fn;
+        \\    void m;
+        \\    return r0 + r1 + r2 + badThisBind(1) + badBoundArg;
+        \\}
+    ;
+    try vfs.addFile("/proj/main.ts", main_ts);
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{ .strategy = .bundler });
+    defer resolver.deinit();
+
+    {
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const main_id = try program.add("/proj/main.ts", main_ts);
+        try program.compileAll(.{
+            .strict = true,
+            .no_lib = true,
+            .no_emit = true,
+        });
+        const comp = program.fileById(main_id).compilation.?;
+        var c2564: usize = 0;
+        var c2683: usize = 0;
+        var c2345: usize = 0;
+        var c2769: usize = 0;
+        var c2322: usize = 0;
+        for (comp.diagnostics.items) |d| {
+            if (d.code == 2564) c2564 += 1;
+            if (d.code == 2683) c2683 += 1;
+            if (d.code == 2345) c2345 += 1;
+            if (d.code == 2769) c2769 += 1;
+            if (d.code == 2322) {
+                c2322 += 1;
+                try T.expect(std.mem.indexOf(u8, d.message, "Type '(d: Dog) => string' is not assignable to type 'FnHandler'.") != null);
+            }
+        }
+        try T.expectEqual(@as(usize, 1), c2564);
+        try T.expectEqual(@as(usize, 1), c2683);
+        // 2345: b0("bad"...), b1(2,...), b2("notbool"), okThisBind("str") = 4
+        try T.expectEqual(@as(usize, 4), c2345);
+        // 2769: withThis.bind({ id: "nope" }) = 1
+        try T.expectEqual(@as(usize, 1), c2769);
+        // 2322: FnHandler = (d: Dog) => d.bark() = 1 (MethodHandler stays bivariant = 0)
+        try T.expectEqual(@as(usize, 1), c2322);
+    }
+
+    // Disabling noImplicitThis under strict: true must suppress TS2683.
+    {
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const main_id = try program.add("/proj/main.ts", main_ts);
+        try program.compileAll(.{
+            .strict = true,
+            .no_lib = true,
+            .no_emit = true,
+            .strict_overrides = .{ .no_implicit_this = false },
+        });
+        const comp = program.fileById(main_id).compilation.?;
+        for (comp.diagnostics.items) |d| {
+            try T.expect(d.code != 2683);
+        }
+    }
+}
+
+test "Program: isolatedDeclarations parameter defaults and trivial literal getters" {
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+
+    const source =
+        \\export function okDefaults(a = "hi", b = 42, c = -1, d = true, e = null): void {}
+        \\export function badDefault(x = 1 + 2): number { return x; }
+        \\export class Box {
+        \\    get lit() { return "ok"; }
+        \\    get neg() { return -1; }
+        \\    get nonTrivial() { return 1 + 2; }
+        \\}
+    ;
+    var program = Program.init(T.allocator, &resolver);
+    defer program.deinit();
+    const fid = try program.add("/proj/index.ts", source);
+    try program.compileAll(.{
+        .strict = true,
+        .declaration_emit = true,
+        .strict_overrides = .{ .isolated_declarations = true },
+        .no_lib = true,
+        .no_emit = true,
+    });
+    const comp = program.fileById(fid).compilation.?;
+    var c9009: usize = 0;
+    var c9011: usize = 0;
+    for (comp.diagnostics.items) |d| {
+        if (d.code == 9009) {
+            c9009 += 1;
+            try T.expect(std.mem.startsWith(u8, source[d.pos..], "nonTrivial"));
+        }
+        if (d.code == 9011) {
+            c9011 += 1;
+            try T.expect(std.mem.startsWith(u8, source[d.pos..], "1 + 2"));
+        }
+    }
+    try T.expectEqual(@as(usize, 1), c9009);
+    try T.expectEqual(@as(usize, 1), c9011);
+}
+
+test "Program: lib ES2020 vs ES2022 TS2550, no-default-lib no TS2726, and noResolve no TS6053" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+
+    const source =
+        \\/// <reference no-default-lib="true"/>
+        \\export const x = [1, 2].at(-1);
+        \\export const y = Object.hasOwn({ a: 1 }, "a");
+    ;
+    // Under lib: ["ES2020"], Array.at and Object.hasOwn report TS2550 (and no TS2726).
+    {
+        var cfg = try tsconfig_mod.parseString(
+            T.allocator,
+            arena.allocator(),
+            "{\"compilerOptions\":{\"target\":\"ES2020\",\"lib\":[\"ES2020\"],\"strict\":true}}",
+        );
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const fid = try program.add("/proj/index.ts", source);
+        try program.compileAll(.{ .pub_tsconfig = &cfg, .no_emit = true });
+        const comp = program.fileById(fid).compilation.?;
+        var c2550: usize = 0;
+        for (comp.diagnostics.items) |d| {
+            try T.expect(d.code != 2726);
+            if (d.code == 2550) c2550 += 1;
+        }
+        try T.expectEqual(@as(usize, 2), c2550);
+    }
+    // Under lib: ["ES2022"], both Array.at and Object.hasOwn succeed cleanly.
+    {
+        var cfg = try tsconfig_mod.parseString(
+            T.allocator,
+            arena.allocator(),
+            "{\"compilerOptions\":{\"target\":\"ES2020\",\"lib\":[\"ES2022\"],\"strict\":true}}",
+        );
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const fid = try program.add("/proj/index.ts", source);
+        try program.compileAll(.{ .pub_tsconfig = &cfg, .no_emit = true });
+        const comp = program.fileById(fid).compilation.?;
+        for (comp.diagnostics.items) |d| {
+            try T.expect(d.code != 2550);
+            try T.expect(d.code != 2726);
+        }
+    }
+}
+
+test "Program: erasableSyntaxOnly TS1294 and allowImportingTsExtensions TS5097 on re-exports" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    var vfs = ts_resolver.VirtualFs.init(T.allocator);
+    defer vfs.deinit();
+    try vfs.addFile("/proj/dep.ts", "export const x = 1;\nexport type T = number;\n");
+    var resolver = ts_resolver.Resolver.init(T.allocator, vfs.fs(), .{});
+    defer resolver.deinit();
+
+    // 1. erasableSyntaxOnly reports TS1294 on enum, const enum, runtime namespace,
+    // parameter property, angle-bracket assertion, import=, and export= (not ambient/type-only).
+    {
+        var cfg = try tsconfig_mod.parseString(
+            T.allocator,
+            arena.allocator(),
+            "{\"compilerOptions\":{\"target\":\"ES2022\",\"module\":\"CommonJS\",\"strict\":true,\"erasableSyntaxOnly\":true,\"noEmit\":true}}",
+        );
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        const main_src =
+            \\import dep = require("./dep");
+            \\enum Color { Red }
+            \\const enum Dir { Up = 1 }
+            \\declare enum AmbEnum { X = 1 }
+            \\namespace RuntimeNs { export const v = 1; }
+            \\namespace TypeOnlyNs { export interface I { a: number; } }
+            \\class C { constructor(public a: number, b: number) { void b; } }
+            \\const c1 = <number>1;
+            \\const c2 = 1 as number;
+            \\export { dep, Color, Dir, RuntimeNs, C, c1, c2 };
+        ;
+        const fid = try program.add("/proj/main.ts", main_src);
+        try program.compileAll(.{ .pub_tsconfig = &cfg, .no_emit = true });
+        const comp = program.fileById(fid).compilation.?;
+        var c1294: usize = 0;
+        var c1202: usize = 0;
+        for (comp.diagnostics.items) |d| {
+            if (d.code == 1294) c1294 += 1;
+            if (d.code == 1202) c1202 += 1;
+        }
+        try T.expectEqual(@as(usize, 6), c1294);
+        try T.expectEqual(@as(usize, 0), c1202);
+    }
+
+    // 2. Re-export of .ts triggers TS5097 when allowImportingTsExtensions is off, clean when on.
+    {
+        var cfg_off = try tsconfig_mod.parseString(
+            T.allocator,
+            arena.allocator(),
+            "{\"compilerOptions\":{\"target\":\"ES2022\",\"module\":\"ESNext\",\"moduleResolution\":\"Bundler\",\"strict\":true,\"noEmit\":true}}",
+        );
+        var program = Program.init(T.allocator, &resolver);
+        defer program.deinit();
+        _ = try program.add("/proj/dep.ts", "export const x = 1;\nexport type T = number;\n");
+        const fid = try program.add("/proj/reexport.ts", "export type { T } from \"./dep.ts\";\nexport { x } from \"./dep.ts\";\nexport * from \"./dep.ts\";\n");
+        try program.compileAll(.{ .pub_tsconfig = &cfg_off, .no_emit = true });
+        const comp = program.fileById(fid).compilation.?;
+        var c5097: usize = 0;
+        for (comp.diagnostics.items) |d| {
+            if (d.code == 5097) c5097 += 1;
+        }
+        try T.expectEqual(@as(usize, 2), c5097);
     }
 }

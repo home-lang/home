@@ -105,6 +105,13 @@ pub const Builder = struct {
     global_namespace_types: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(Key)) = .empty,
     global_namespace_type_keys: std.AutoHashMapUnmanaged(Key, []const u8) = .empty,
     ambient_class_types: std.StringHashMapUnmanaged(AmbientClassType) = .empty,
+    jsdoc_typedefs: std.ArrayListUnmanaged(JsDocTypedefEntry) = .empty,
+
+    pub const JsDocTypedefEntry = struct {
+        source: usize,
+        name: []const u8,
+        declaration: *const schema.Declaration,
+    };
 
     const AmbientClassType = struct {
         class: ?Key = null,
@@ -976,7 +983,7 @@ pub const Builder = struct {
             if (overload_declarations) |declarations|
                 break :blk try self.functionOverloadType(context, declarations);
             if (jsdoc_types.isJavaScriptPath(source.path)) {
-                if (try jsdoc_types.functionSignature(self.gpa, c, key.node, try self.contextParameterNames(context))) |signature| {
+                if (try jsdoc_types.functionSignature(self.gpa, c, key.node, try self.contextParameterAndTypedefNames(context))) |signature| {
                     defer signature.deinit(self.gpa);
                     break :blk try self.jsdocFunctionType(signature, context);
                 }
@@ -987,9 +994,9 @@ pub const Builder = struct {
             if (try self.sourceUniqueSymbolDeclaration(key.source, key.node)) |unique_t| break :blk unique_t;
             if (try self.checkedUniqueSymbolExpression(c, c.hir.typeOf(key.node))) |unique_t| break :blk unique_t;
             if (variable.type_annotation == 0 and jsdoc_types.isJavaScriptPath(source.path)) {
-                if (try jsdoc_types.declarationType(self.gpa, c, key.node)) |type_expression| {
+                if (try jsdoc_types.declarationTypeWithParameters(self.gpa, c, key.node, try self.sourceTypedefNames(key.source))) |type_expression| {
                     defer type_expression.deinit(self.gpa);
-                    break :blk try self.jsdocType(type_expression);
+                    break :blk try self.jsdocTypeInContext(type_expression, context);
                 }
                 if (kind == .const_decl) {
                     if (jsdoc_types.widenedInitializerPrimitive(c, variable.init)) |primitive|
@@ -1232,11 +1239,27 @@ pub const Builder = struct {
         return self.expression(.{ .intersection = try signatures.toOwnedSlice(self.arena) });
     }
 
+    fn expressionHasLiteralTypes(expr: *const schema.Expression, depth: u8) bool {
+        if (depth > 8) return false;
+        return switch (expr.*) {
+            .string, .number, .bigint, .boolean, .unique_symbol => true,
+            .union_type, .intersection => |parts| blk: {
+                for (parts) |part| if (expressionHasLiteralTypes(part, depth + 1)) break :blk true;
+                break :blk false;
+            },
+            .reference => |ref| if (ref.declaration.body) |body| expressionHasLiteralTypes(body, depth + 1) else false,
+            else => false,
+        };
+    }
+
     fn jsdocFunctionType(self: *Builder, signature: jsdoc_types.FunctionSignature, context: Context) !*const schema.Expression {
         const parameters = try self.arena.alloc(schema.Element, signature.parameters.len);
+        var has_literal_types = false;
         for (signature.parameters, parameters) |parameter, *result| {
+            const param_type = try self.jsdocTypeInContext(parameter.type_expression, context);
+            has_literal_types = has_literal_types or expressionHasLiteralTypes(param_type, 0);
             result.* = .{
-                .type = try self.jsdocTypeInContext(parameter.type_expression, context),
+                .type = param_type,
                 .optional = parameter.optional,
                 .rest = parameter.rest,
             };
@@ -1244,10 +1267,60 @@ pub const Builder = struct {
         return self.expression(.{ .function = .{
             .parameters = parameters,
             .result = try self.jsdocTypeInContext(signature.result, context),
+            .has_literal_types = has_literal_types,
         } });
     }
 
-    fn jsdocType(self: *Builder, type_expression: jsdoc_types.TypeExpression) !*const schema.Expression {
+    pub fn registerJsDocTypedef(self: *Builder, source: usize, name: []const u8, decl: *const schema.Declaration) !void {
+        try self.jsdoc_typedefs.append(self.arena, .{
+            .source = source,
+            .name = name,
+            .declaration = decl,
+        });
+    }
+
+    fn jsdocTypedefDeclaration(self: *const Builder, source: usize, name: []const u8) ?*const schema.Declaration {
+        for (self.jsdoc_typedefs.items) |entry| {
+            if (entry.source == source and std.mem.eql(u8, entry.name, name)) return entry.declaration;
+        }
+        return null;
+    }
+
+    fn sourceTypedefNames(self: *Builder, source: usize) ![]const []const u8 {
+        var count: usize = 0;
+        for (self.jsdoc_typedefs.items) |entry| {
+            if (entry.source == source) count += 1;
+        }
+        if (count == 0) return &.{};
+        const names = try self.arena.alloc([]const u8, count);
+        var i: usize = 0;
+        for (self.jsdoc_typedefs.items) |entry| {
+            if (entry.source == source) {
+                names[i] = entry.name;
+                i += 1;
+            }
+        }
+        return names;
+    }
+
+    fn contextParameterAndTypedefNames(self: *Builder, context: Context) ![]const []const u8 {
+        var td_count: usize = 0;
+        for (self.jsdoc_typedefs.items) |entry| {
+            if (entry.source == context.source) td_count += 1;
+        }
+        const names = try self.arena.alloc([]const u8, context.declaration.parameters.len + td_count);
+        for (context.declaration.parameters, 0..) |parameter, i| names[i] = parameter.name;
+        var i: usize = context.declaration.parameters.len;
+        for (self.jsdoc_typedefs.items) |entry| {
+            if (entry.source == context.source) {
+                names[i] = entry.name;
+                i += 1;
+            }
+        }
+        return names;
+    }
+
+    pub fn jsdocType(self: *Builder, type_expression: jsdoc_types.TypeExpression) !*const schema.Expression {
         return self.jsdocTypeInContext(type_expression, null);
     }
 
@@ -1262,6 +1335,9 @@ pub const Builder = struct {
                     for (ctx.declaration.parameters) |*parameter| {
                         if (std.mem.eql(u8, parameter.name, name))
                             break :blk try self.expression(.{ .parameter = parameter });
+                    }
+                    if (self.jsdocTypedefDeclaration(ctx.source, name)) |typedef_decl| {
+                        break :blk try self.expression(.{ .reference = .{ .declaration = typedef_decl, .arguments = &.{} } });
                     }
                 }
                 break :blk try self.expression(.unsupported);

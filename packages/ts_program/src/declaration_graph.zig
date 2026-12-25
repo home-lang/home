@@ -1354,6 +1354,52 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
             if (by_path.get(target.path)) |target_index| try importers[target_index].append(arena, index);
         }
     }
+    // Register top-level JSDoc `@typedef` declarations inside JavaScript modules
+    // before building exported function/value schemas so `@param {Alias}` /
+    // `@type {Alias}` references keep their exact alias identity across files.
+    const PendingJsDocTypedef = struct {
+        source_index: usize,
+        name: []const u8,
+        declaration: *const driver.ProgramClassSchema.Declaration,
+        is_supported: bool,
+    };
+    var pending_jsdoc_typedefs: std.ArrayListUnmanaged(PendingJsDocTypedef) = .empty;
+    for (sources, 0..) |source, source_index| {
+        if (!jsdoc_types.isJavaScriptPath(source.path)) continue;
+        const c = source.compilation;
+        if (c.root == hir.none_node_id or c.hir.kindOf(c.root) != .block_stmt) continue;
+        var is_module = false;
+        for (hir.blockStmts(&c.hir, c.root)) |stmt| {
+            const k = c.hir.kindOf(stmt);
+            if (k == .import_decl or k == .export_decl) {
+                is_module = true;
+                break;
+            }
+        }
+        if (!is_module) continue;
+        const typedefs = try jsdoc_types.topLevelTypedefs(gpa, c.source);
+        defer jsdoc_types.deinitTypedefs(gpa, typedefs);
+        for (typedefs) |td| {
+            if (!td.type_expression.transferable()) continue;
+            const body = try builder.jsdocType(td.type_expression);
+            const declaration = try arena.create(driver.ProgramClassSchema.Declaration);
+            declaration.* = .{
+                .path = source.path,
+                .position = td.position,
+                .name = td.name,
+                .is_type_alias = true,
+                .body = body,
+            };
+            const is_supported = try driver.ProgramClassSchema.Schema.declarationSupported(declaration, gpa);
+            try builder.registerJsDocTypedef(source_index, td.name, declaration);
+            try pending_jsdoc_typedefs.append(arena, .{
+                .source_index = source_index,
+                .name = td.name,
+                .declaration = declaration,
+                .is_supported = is_supported,
+            });
+        }
+    }
     var cursor: usize = 0;
     while (cursor < pending.items.len) : (cursor += 1) {
         const binding = pending.items[cursor];
@@ -1441,6 +1487,36 @@ pub fn collect(gpa: std.mem.Allocator, resolver: *resolver_mod.Resolver, sources
     // `types` grows while nested declarations are appended, so retain a
     // stable snapshot of the proven top-level routes instead of iterating a
     // slice that an ArrayList reallocation could invalidate.
+    // Top-level JSDoc `@typedef` declarations inside JavaScript modules are
+    // implicitly exported in TypeScript's type space (`import { type Foo } from "./lib.js"`).
+    for (pending_jsdoc_typedefs.items) |td| {
+        const source = sources[td.source_index];
+        var already_exported = false;
+        for (types.items) |existing| {
+            if (existing.namespace_path.len == 0 and
+                std.mem.eql(u8, existing.target_path, source.path) and
+                std.mem.eql(u8, existing.export_name, td.name))
+            {
+                already_exported = true;
+                break;
+            }
+        }
+        if (already_exported) continue;
+        try types.append(arena, .{
+            .target_path = source.path,
+            .export_name = td.name,
+            .declaration = td.declaration,
+            .projection_only = !td.is_supported,
+        });
+        for (importers[td.source_index].items) |reexporter| {
+            try types.append(arena, .{
+                .target_path = sources[reexporter].path,
+                .export_name = td.name,
+                .declaration = td.declaration,
+                .projection_only = !td.is_supported,
+            });
+        }
+    }
     const routed_types = try arena.dupe(driver.ProgramExportedType, types.items);
     for (sources, 0..) |source, source_index| {
         const c = source.compilation;

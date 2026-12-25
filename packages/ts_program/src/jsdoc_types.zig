@@ -1140,8 +1140,235 @@ test "JSDoc leading body traverses complete default declaration modifiers" {
     }
 }
 
+pub const TypedefDecl = struct {
+    name: []const u8,
+    type_expression: TypeExpression,
+    position: u32,
+};
+
+pub fn deinitTypedefs(gpa: std.mem.Allocator, typedefs: []TypedefDecl) void {
+    for (typedefs) |td| td.type_expression.deinit(gpa);
+    gpa.free(typedefs);
+}
+
+fn parsePropertyTagLine(line: []const u8) ?struct { name: []const u8, type_text: []const u8, optional: bool } {
+    var s = std.mem.trimStart(u8, line, " \t");
+    if (s.len > 0 and s[0] == '*') {
+        s = std.mem.trimStart(u8, s[1..], " \t");
+    }
+    var rest: []const u8 = "";
+    if (std.mem.startsWith(u8, s, "@property") and (s.len == 9 or std.ascii.isWhitespace(s[9]) or s[9] == '{')) {
+        rest = std.mem.trimStart(u8, s[9..], " \t");
+    } else if (std.mem.startsWith(u8, s, "@prop") and (s.len == 5 or std.ascii.isWhitespace(s[5]) or s[5] == '{')) {
+        rest = std.mem.trimStart(u8, s[5..], " \t");
+    } else {
+        return null;
+    }
+    var type_text: []const u8 = "";
+    var optional = false;
+    if (rest.len > 0 and rest[0] == '{') {
+        var depth: usize = 0;
+        var close: ?usize = null;
+        for (rest, 0..) |ch, idx| {
+            if (ch == '{') {
+                depth += 1;
+            } else if (ch == '}') {
+                depth -= 1;
+                if (depth == 0) {
+                    close = idx;
+                    break;
+                }
+            }
+        }
+        const cidx = close orelse return null;
+        type_text = std.mem.trim(u8, rest[1..cidx], " \t");
+        if (type_text.len > 0 and type_text[type_text.len - 1] == '=') {
+            optional = true;
+            type_text = std.mem.trimEnd(u8, type_text[0 .. type_text.len - 1], " \t");
+        }
+        rest = std.mem.trimStart(u8, rest[cidx + 1 ..], " \t");
+    }
+    if (rest.len == 0) return null;
+    var name_text: []const u8 = "";
+    if (rest[0] == '[') {
+        optional = true;
+        const close_b = std.mem.indexOfScalar(u8, rest[1..], ']') orelse return null;
+        const inner = std.mem.trim(u8, rest[1 .. 1 + close_b], " \t");
+        const eq = std.mem.indexOfScalar(u8, inner, '=');
+        name_text = std.mem.trim(u8, if (eq) |e| inner[0..e] else inner, " \t");
+    } else {
+        var end: usize = 0;
+        while (end < rest.len and isIdentChar(rest[end])) : (end += 1) {}
+        name_text = rest[0..end];
+    }
+    if (!identifierName(name_text)) return null;
+    return .{ .name = name_text, .type_text = type_text, .optional = optional };
+}
+
+fn parseTypedefFromBlock(gpa: std.mem.Allocator, body: []const u8, position: u32) !?TypedefDecl {
+    if (std.mem.indexOf(u8, body, "@typedef") == null) return null;
+    const tags = try jsdoc.parse(gpa, body);
+    defer gpa.free(tags);
+    var td_name: []const u8 = "";
+    var td_type_text: []const u8 = "";
+    for (tags) |tag| {
+        if (tag.kind == .typedef_tag) {
+            if (identifierName(tag.name)) {
+                td_name = tag.name;
+                td_type_text = std.mem.trim(u8, tag.type_text, " \t\r\n");
+                break;
+            }
+        }
+    }
+    if (td_name.len == 0) return null;
+
+    var props: std.ArrayListUnmanaged(ObjectMember) = .empty;
+    errdefer {
+        for (props.items) |m| m.type_expression.deinit(gpa);
+        props.deinit(gpa);
+    }
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |line| {
+        if (parsePropertyTagLine(line)) |prop| {
+            const prop_type: TypeExpression = if (prop.type_text.len > 0)
+                (try parseTypeExpressionWithParameters(gpa, prop.type_text, &.{})) orelse TypeExpression{ .base = .unsupported }
+            else
+                TypeExpression{ .base = .{ .primitive = .any } };
+            try props.append(gpa, .{
+                .name = prop.name,
+                .type_expression = prop_type,
+                .optional = prop.optional,
+            });
+        }
+    }
+    if (props.items.len > 0) {
+        return .{
+            .name = td_name,
+            .type_expression = .{ .base = .{ .object_type = try props.toOwnedSlice(gpa) } },
+            .position = position,
+        };
+    }
+    props.deinit(gpa);
+    if (td_type_text.len == 0) return null;
+    const expr = (try parseTypeExpressionWithParameters(gpa, td_type_text, &.{})) orelse TypeExpression{ .base = .unsupported };
+    return .{
+        .name = td_name,
+        .type_expression = expr,
+        .position = position,
+    };
+}
+
+/// Extract top-level JSDoc `@typedef` declarations from a JavaScript source.
+/// Scans `/** ... */` blocks at brace depth 0 outside strings and line comments.
+pub fn topLevelTypedefs(gpa: std.mem.Allocator, source: []const u8) ![]TypedefDecl {
+    var out: std.ArrayListUnmanaged(TypedefDecl) = .empty;
+    errdefer {
+        for (out.items) |td| td.type_expression.deinit(gpa);
+        out.deinit(gpa);
+    }
+    if (std.mem.indexOf(u8, source, "@typedef") == null) return out.toOwnedSlice(gpa);
+    var i: usize = 0;
+    var brace_depth: usize = 0;
+    var quote: u8 = 0;
+    var escaped = false;
+    while (i < source.len) {
+        const ch = source[i];
+        if (quote != 0) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if (ch == '/' and i + 1 < source.len and source[i + 1] == '/') {
+            i += 2;
+            while (i < source.len and source[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (ch == '/' and i + 1 < source.len and source[i + 1] == '*') {
+            const start = i;
+            const is_jsdoc = i + 2 < source.len and source[i + 2] == '*' and (i + 3 >= source.len or source[i + 3] != '/');
+            i += 2;
+            while (i + 1 < source.len and !(source[i] == '*' and source[i + 1] == '/')) : (i += 1) {}
+            if (i + 1 >= source.len) break;
+            const end = i;
+            i += 2;
+            if (is_jsdoc and brace_depth == 0) {
+                const body = source[start + 3 .. end];
+                if (try parseTypedefFromBlock(gpa, body, @intCast(start))) |td| {
+                    var duplicate = false;
+                    for (out.items) |existing| {
+                        if (std.mem.eql(u8, existing.name, td.name)) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (duplicate) {
+                        td.type_expression.deinit(gpa);
+                    } else {
+                        try out.append(gpa, td);
+                    }
+                }
+            }
+            continue;
+        }
+        if (ch == '\'' or ch == '"' or ch == '`') {
+            quote = ch;
+            i += 1;
+            continue;
+        }
+        if (ch == '{') {
+            brace_depth += 1;
+        } else if (ch == '}' and brace_depth > 0) {
+            brace_depth -= 1;
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+pub fn hasTopLevelTypedef(gpa: std.mem.Allocator, source: []const u8, name: []const u8) bool {
+    if (name.len == 0 or std.mem.indexOf(u8, source, "@typedef") == null) return false;
+    const typedefs = topLevelTypedefs(gpa, source) catch return false;
+    defer deinitTypedefs(gpa, typedefs);
+    for (typedefs) |td| {
+        if (std.mem.eql(u8, td.name, name)) return true;
+    }
+    return false;
+}
+
 test "JSDoc overload tag detection ignores prose mentions" {
     try std.testing.expect(bodyHasOverloadTag("\n * @template T\n * @overload\n * @param {T} x\n "));
     try std.testing.expect(!bodyHasOverloadTag("\n * Call an @overload signature\n * @template T\n "));
     try std.testing.expect(!bodyHasOverloadTag("\n * @overloaded helper\n "));
+}
+
+test "JSDoc topLevelTypedefs extracts inline object, union, and @property typedefs" {
+    const src =
+        \\/** @typedef {{ id: number, name: string }} User */
+        \\/**
+        \\ * @typedef {object} Point
+        \\ * @property {number} x
+        \\ * @property {number} [y]
+        \\ */
+        \\/** @typedef {"ok" | "err"} Status */
+        \\export function f() { /** @typedef {string} LocalOnly */ return 1; }
+    ;
+    const tds = try topLevelTypedefs(std.testing.allocator, src);
+    defer deinitTypedefs(std.testing.allocator, tds);
+    try std.testing.expectEqual(@as(usize, 3), tds.len);
+    try std.testing.expectEqualStrings("User", tds[0].name);
+    try std.testing.expect(tds[0].type_expression.transferable());
+    try std.testing.expectEqualStrings("Point", tds[1].name);
+    try std.testing.expectEqual(@as(usize, 2), tds[1].type_expression.base.object_type.len);
+    try std.testing.expect(!tds[1].type_expression.base.object_type[0].optional);
+    try std.testing.expect(tds[1].type_expression.base.object_type[1].optional);
+    try std.testing.expectEqualStrings("Status", tds[2].name);
+    try std.testing.expect(tds[2].type_expression.transferable());
+    try std.testing.expect(hasTopLevelTypedef(std.testing.allocator, src, "Status"));
+    try std.testing.expect(!hasTopLevelTypedef(std.testing.allocator, src, "LocalOnly"));
 }
