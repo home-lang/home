@@ -2212,3 +2212,38 @@ test "parser: switch arrow break/continue, C-style varargs, and type alias struc
     try testing.expectEqual(@as(usize, 3), program.statements[2].FnDecl.params.len);
     try testing.expect(program.statements[2].FnDecl.params[2].is_variadic);
 }
+
+test "parser: compound assignment deep-clones lvalue without double-free, let self, and @va_* builtins" {
+    const source =
+        \\struct Bucket {
+        \\    count: u32
+        \\}
+        \\struct Table {
+        \\    items: [4]Bucket
+        \\}
+        \\fn update(t: *Table, idx: u32, ap: @va_list): i32 {
+        \\    let self = idx
+        \\    t.items[self + 1].count -= 1
+        \\    t.items[0].count += 2
+        \\    let n = @va_arg(ap, i32)
+        \\    @va_end(ap)
+        \\    return n
+        \\}
+        \\export fn log_msg(fmt: *const u8, ...): i32 {
+        \\    let ap = @va_start()
+        \\    return @va_arg(ap, i32)
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, source);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    try testing.expectEqual(@as(usize, 4), program.statements.len);
+}

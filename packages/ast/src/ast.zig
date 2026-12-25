@@ -1377,6 +1377,11 @@ pub const ReflectExpr = struct {
         Pow, // @pow(base, exp) - power
         Exp, // @exp(value) - exponential
         Log, // @log(value) - natural log
+        // C-style variadic builtins
+        VaStart, // @va_start() | @va_start(ap)
+        VaArg, // @va_arg(ap, T)
+        VaEnd, // @va_end(ap)
+        VaCopy, // @va_copy(dst, src)
     };
 
     pub fn init(

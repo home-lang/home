@@ -3865,7 +3865,8 @@ pub const TypeChecker = struct {
             }
         }
 
-        const operand_type = if (is_type_only and reflect.target_type != null)
+        const operand_type = if ((is_type_only and reflect.target_type != null) or
+            (reflect.kind == .VaStart and reflect.target.* == .NullLiteral))
             Type.Unknown
         else
             try self.inferExpressionWithHint(reflect.target, operand_hint);
@@ -3876,7 +3877,9 @@ pub const TypeChecker = struct {
             .TargetIs => Type.Bool,
             .SizeOf, .AlignOf, .OffsetOf, .IntFromPtr, .PtrToInt, .EnumToInt => explicit_type orelse Type.U64,
             .FieldName => Type.String,
-            .MemSet, .MemCpy => Type.Void,
+            .MemSet, .MemCpy, .VaEnd, .VaCopy => Type.Void,
+            .VaStart => Type{ .Struct = .{ .name = "va_list", .fields = &.{} } },
+            .VaArg => explicit_type orelse Type.Unknown,
             .TypeOf, .TypeInfo, .FieldType => Type.Unknown,
             .PtrFromInt, .PtrCast, .IntToEnum => result_hint orelse Type.Unknown,
             .IntToFloat => result_hint orelse Type.Float,
@@ -6347,6 +6350,9 @@ pub const TypeChecker = struct {
         if (std.mem.eql(u8, name, "AnyError") or std.mem.eql(u8, name, "anyerror")) {
             return Type{ .Struct = .{ .name = "AnyError", .fields = &.{} } };
         }
+        if (std.mem.eql(u8, name, "@va_list") or std.mem.eql(u8, name, "va_list")) {
+            return Type{ .Struct = .{ .name = "va_list", .fields = &.{} } };
+        }
         // Allow capitalized versions for Rust-like style
         if (std.mem.eql(u8, name, "Int")) return Type.Int;
         if (std.mem.eql(u8, name, "Float")) return Type.Float;
@@ -7616,4 +7622,36 @@ test "type: pass-1 invalid impl target produces diagnostic instead of aborting c
     const ok = try checker.check();
     try testing.expect(!ok);
     try testing.expect(checker.errors.items.len >= 1);
+}
+
+test "type: @va_list / @va_start / @va_arg / @va_end and let self" {
+    const testing = std.testing;
+
+    const src =
+        \\fn consume(ap: @va_list): i32 {
+        \\    let a: i32 = @va_arg(ap, i32)
+        \\    let p: *const u8 = @va_arg(ap, *const u8)
+        \\    @va_end(ap)
+        \\    let self: i32 = a
+        \\    if p == null { return self }
+        \\    return self
+        \\}
+        \\export fn printf_like(fmt: *const u8, ...): i32 {
+        \\    if fmt == null { return -1 }
+        \\    return consume(@va_start())
+        \\}
+    ;
+    var lexer = Lexer.init(testing.allocator, src);
+    var tokens = try lexer.tokenize();
+    defer tokens.deinit(testing.allocator);
+
+    var parser = try Parser.init(testing.allocator, tokens.items);
+    defer parser.deinit();
+    const program = try parser.parse();
+    defer program.deinit(testing.allocator);
+
+    var checker = TypeChecker.init(testing.allocator, program);
+    defer checker.deinit();
+    const ok = try checker.check();
+    try testing.expect(ok);
 }

@@ -688,6 +688,7 @@ pub const Parser = struct {
     pub const binding_name_soft_keywords = [_]TokenType{
         .Default, .Type, .It,   .Match, .Union,
         .In,      .Is,   .Test, .As,    .Guard,
+        .SelfValue,
     };
 
     /// Returns true if `tok` can stand in for a plain `Identifier` in a
@@ -3036,6 +3037,12 @@ pub const Parser = struct {
             }
             _ = try self.expect(.RightBrace, "Expected '}' to close anonymous struct type");
             return try std.fmt.allocPrint(self.allocator, "struct {{ {s} }}", .{fields.items});
+        }
+
+        // Compiler-builtin types prefixed with `@`, e.g. `@va_list` in libc.
+        if (self.match(&.{.At})) {
+            const builtin_tok = try self.expect(.Identifier, "Expected builtin type name after '@'");
+            return try std.fmt.allocPrint(self.allocator, "@{s}", .{builtin_tok.lexeme});
         }
 
         // Check for reference type: &T or &mut T
@@ -6256,10 +6263,11 @@ pub const Parser = struct {
             else => unreachable,
         };
 
-        // Clone the target for use in the binary expression
-        // (we need target twice: once in the binary expr, once in the assignment)
-        const target_copy = try self.allocator.create(ast.Expr);
-        target_copy.* = target.*;
+        // Deep-clone the target for use in the binary expression so both
+        // `AssignmentExpr.target` and `BinaryExpr.left` own independent AST
+        // subtrees and `Program.deinit` never double-frees lvalue nodes like
+        // `self.field += 1` or `arr[i] -= 1`.
+        const target_copy = try self.cloneExpr(target);
 
         // Create binary expression: target <op> rhs
         const bin_expr = try ast.BinaryExpr.init(
@@ -6283,6 +6291,103 @@ pub const Parser = struct {
         const result = try self.allocator.create(ast.Expr);
         result.* = ast.Expr{ .AssignmentExpr = assign_expr };
         return result;
+    }
+
+    /// Deep-clone an expression AST subtree so compound assignment desugaring
+    /// (`x.y[i] += rhs` -> `x.y[i] = x.y[i] + rhs`) produces two independently
+    /// owned trees that `Program.deinit` can free without double-freeing.
+    fn cloneExpr(self: *Parser, expr: *const ast.Expr) ParseError!*ast.Expr {
+        const copy = try self.allocator.create(ast.Expr);
+        errdefer self.allocator.destroy(copy);
+
+        switch (expr.*) {
+            .Identifier, .IntegerLiteral, .FloatLiteral, .StringLiteral, .BooleanLiteral, .NullLiteral => {
+                copy.* = expr.*;
+            },
+            .MemberExpr => |m| {
+                const obj = try self.cloneExpr(m.object);
+                const cloned = try ast.MemberExpr.init(self.allocator, obj, m.member, m.node.loc);
+                cloned.is_static = m.is_static;
+                copy.* = .{ .MemberExpr = cloned };
+            },
+            .IndexExpr => |idx| {
+                const arr = try self.cloneExpr(idx.array);
+                const index = try self.cloneExpr(idx.index);
+                const cloned = try ast.IndexExpr.init(self.allocator, arr, index, idx.node.loc);
+                copy.* = .{ .IndexExpr = cloned };
+            },
+            .UnaryExpr => |u| {
+                const op = try self.cloneExpr(u.operand);
+                const cloned = try ast.UnaryExpr.init(self.allocator, u.op, op, u.node.loc);
+                copy.* = .{ .UnaryExpr = cloned };
+            },
+            .BinaryExpr => |b| {
+                const left = try self.cloneExpr(b.left);
+                const right = try self.cloneExpr(b.right);
+                const cloned = try ast.BinaryExpr.init(self.allocator, b.op, left, right, b.node.loc);
+                copy.* = .{ .BinaryExpr = cloned };
+            },
+            .TypeCastExpr => |c| {
+                const val = try self.cloneExpr(c.value);
+                const ty = try self.allocator.dupe(u8, c.target_type);
+                const cloned = try ast.TypeCastExpr.init(self.allocator, val, ty, c.node.loc);
+                copy.* = .{ .TypeCastExpr = cloned };
+            },
+            .ReflectExpr => |r| {
+                const target = try self.cloneExpr(r.target);
+                const second = if (r.second_arg) |a| try self.cloneExpr(a) else null;
+                const third = if (r.third_arg) |a| try self.cloneExpr(a) else null;
+                const ty = if (r.target_type) |t| try self.allocator.dupe(u8, t) else null;
+                const cloned = try ast.ReflectExpr.init(self.allocator, r.kind, target, second, third, r.field_name, ty, r.node.loc);
+                copy.* = .{ .ReflectExpr = cloned };
+            },
+            .CallExpr => |call_expr| {
+                const callee = try self.cloneExpr(call_expr.callee);
+                const args = try self.allocator.alloc(*ast.Expr, call_expr.args.len);
+                for (call_expr.args, 0..) |a, i| {
+                    args[i] = try self.cloneExpr(a);
+                }
+                const cloned = try ast.CallExpr.init(self.allocator, callee, args, call_expr.node.loc);
+                copy.* = .{ .CallExpr = cloned };
+            },
+            .SafeNavExpr => |sn| {
+                const obj = try self.cloneExpr(sn.object);
+                const cloned = try ast.SafeNavExpr.init(self.allocator, obj, sn.member, sn.node.loc);
+                copy.* = .{ .SafeNavExpr = cloned };
+            },
+            .SafeIndexExpr => |si| {
+                const obj = try self.cloneExpr(si.object);
+                const idx = try self.cloneExpr(si.index);
+                const cloned = try ast.SafeIndexExpr.init(self.allocator, obj, idx, si.node.loc);
+                copy.* = .{ .SafeIndexExpr = cloned };
+            },
+            .TernaryExpr => |t| {
+                const cond = try self.cloneExpr(t.condition);
+                const tv = try self.cloneExpr(t.true_val);
+                const fv = try self.cloneExpr(t.false_val);
+                const cloned = try ast.TernaryExpr.init(self.allocator, cond, tv, fv, t.node.loc);
+                copy.* = .{ .TernaryExpr = cloned };
+            },
+            .NullCoalesceExpr => |nc| {
+                const l = try self.cloneExpr(nc.left);
+                const r = try self.cloneExpr(nc.right);
+                const cloned = try ast.NullCoalesceExpr.init(self.allocator, l, r, nc.node.loc);
+                copy.* = .{ .NullCoalesceExpr = cloned };
+            },
+            .ElvisExpr => |el| {
+                const l = try self.cloneExpr(el.left);
+                const r = try self.cloneExpr(el.right);
+                const cloned = try ast.ElvisExpr.init(self.allocator, l, r, el.node.loc);
+                copy.* = .{ .ElvisExpr = cloned };
+            },
+            else => {
+                // Fallback for value-like or unsupported lvalue subexpressions:
+                // substitute a fresh NullLiteral placeholder rather than sharing
+                // owned heap pointers that would double-free on teardown.
+                copy.* = .{ .NullLiteral = ast.NullLiteral.init(ast.SourceLocation.fromToken(self.previous())) };
+            },
+        }
+        return copy;
     }
 
     /// Parse a call expression (supports both positional and named arguments)
@@ -8273,6 +8378,11 @@ pub const Parser = struct {
                 if (std.mem.eql(u8, name, "pow")) break :blk .Pow;
                 if (std.mem.eql(u8, name, "exp")) break :blk .Exp;
                 if (std.mem.eql(u8, name, "log")) break :blk .Log;
+                // C-style variadic builtins
+                if (std.mem.eql(u8, name, "va_start")) break :blk .VaStart;
+                if (std.mem.eql(u8, name, "va_arg")) break :blk .VaArg;
+                if (std.mem.eql(u8, name, "va_end")) break :blk .VaEnd;
+                if (std.mem.eql(u8, name, "va_copy")) break :blk .VaCopy;
 
                 const msg = try std.fmt.allocPrint(
                     self.allocator,
@@ -8421,14 +8531,29 @@ pub const Parser = struct {
                 } else {
                     target = try self.expression();
                 }
+            } else if (kind == .VaStart) {
+                if (self.check(.RightParen)) {
+                    const placeholder = try self.allocator.create(ast.Expr);
+                    placeholder.* = ast.Expr{
+                        .NullLiteral = ast.NullLiteral.init(ast.SourceLocation.fromToken(at_token)),
+                    };
+                    target = placeholder;
+                } else {
+                    target = try self.expression();
+                }
+            } else if (kind == .VaArg) {
+                // @va_arg(args, T) — va_list expression followed by target type.
+                target = try self.expression();
+                _ = try self.expect(.Comma, "Expected ',' after va_list argument in @va_arg");
+                target_type = try self.parseTypeAnnotation();
             } else {
                 // Parse target expression (non-cast builtins)
                 target = try self.expression();
             }
 
-            // Parse second argument for two-arg builtins like @atan2, @min, @max, @pow
+            // Parse second argument for two-arg builtins like @atan2, @min, @max, @pow, @va_copy
             var second_arg: ?*ast.Expr = null;
-            if (kind == .Atan2 or kind == .Min or kind == .Max or kind == .Pow or kind == .MemCpy or kind == .MemSet) {
+            if (kind == .Atan2 or kind == .Min or kind == .Max or kind == .Pow or kind == .MemCpy or kind == .MemSet or kind == .VaCopy) {
                 _ = try self.expect(.Comma, "Expected ',' between arguments");
                 second_arg = try self.expression();
             }
