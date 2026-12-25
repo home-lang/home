@@ -626,6 +626,69 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\  redosRx.test("aaaaaaaaaaaaaaaaaaaab") ? 1 : 0,
         \\  emailRx.ignoreCase ? 1 : 0,
         \\  mlRx.flags);
+        \\
+        \\// Wave 5 parity: mutable module globals across functions, compile-time typeof,
+        \\// Object.keys/values/assign, recursive JSON.stringify(obj), object spread, in, for..in,
+        \\// ES2023 immutable arrays, findLast/reduceRight, Set/Map insertion-order iteration,
+        \\// regex search/replace, Number.toFixed/toString(radix), String.fromCharCode, ARM64 masks!
+        \\let gCounter = 0;
+        \\const gPrefix = "k_";
+        \\const gMap = new Map<string, number>();
+        \\function bumpGlobal(v: number): number {
+        \\  gCounter++;
+        \\  gMap.set(gPrefix + gCounter, v);
+        \\  return gCounter;
+        \\}
+        \\function shadowGlobal(gCounter: number): number {
+        \\  return gCounter * 10;
+        \\}
+        \\const gh1 = bumpGlobal(111);
+        \\const gh2 = bumpGlobal(222);
+        \\gCounter += 5;
+        \\console.log("w5_glob", gh1, gh2, gCounter, shadowGlobal(3), gMap.get("k_1"), gMap.get("k_2"), Array.from(gMap.keys()).join(","), Array.from(gMap.values()).join(","));
+        \\console.log("w5_typeof", typeof 42, typeof "hi", typeof true, typeof null, typeof undefined, typeof [1], typeof new Map(), typeof /abc/, typeof ((x: number) => x));
+        \\
+        \\const baseObj = { a: 10, b: 20 };
+        \\const tag = "home";
+        \\const extObj = { ...baseObj, b: 99, tag, nested: { ok: true, nums: [1, 2] } };
+        \\const assignDst = { a: 1, b: 2, c: 3 };
+        \\Object.assign(assignDst, baseObj);
+        \\let inKeys = "";
+        \\for (const k in extObj) inKeys += k + ":";
+        \\console.log("w5_obj", Object.keys(extObj).join(","), Object.values(baseObj).join(","), assignDst.a, assignDst.b, assignDst.c, "tag" in extObj ? 1 : 0, "nope" in extObj ? 1 : 0, 1 in [10, 20] ? 1 : 0, 5 in [10, 20] ? 1 : 0, inKeys);
+        \\console.log("w5_json_obj", JSON.stringify(extObj));
+        \\
+        \\const imm = [3, 1, 4, 1, 5, 9];
+        \\const immRev = imm.toReversed();
+        \\const immAsc = imm.toSorted((a: number, b: number) => a - b);
+        \\const immSpl = imm.toSpliced(1, 3);
+        \\const immWth = imm.with(-1, 99);
+        \\const flVal = imm.findLast((v: number) => v % 2 === 1);
+        \\const flIdx = imm.findLastIndex((v: number) => v % 2 === 1);
+        \\const rrVal = [1, 2, 3].reduceRight((acc: number, v: number) => acc * 10 + v, 0);
+        \\const uniqSet = new Set([5, 2, 5, 8, 2]);
+        \\let setSum = 0;
+        \\for (const sv of uniqSet) setSum = setSum * 10 + sv;
+        \\const strSet = new Set(["beta", "alpha", "beta"]);
+        \\console.log("w5_es2023", imm.join(","), immRev.join(","), immAsc.join(","), immSpl.join(","), immWth.join(","), flVal, flIdx, rrVal, setSum, Array.from(uniqSet).join(","), [...strSet].join("|"), Array.of(7, 8, 9).join(","), Array.from("abc").join("-"));
+        \\
+        \\console.log("w5_std",
+        \\  String.fromCharCode(72, 105, 33),
+        \\  "ab".concat("cd", "ef"),
+        \\  "foo_123_bar".search(/\d+/),
+        \\  "foo".search(/\d+/),
+        \\  "a12b345c".replace(/\d+/, "#"),
+        \\  "a12b345c".replace(/\d+/g, "#"),
+        \\  "a12b345c".replaceAll(/\d+/g, "X"),
+        \\  (3.14159).toFixed(2),
+        \\  (255).toString(16),
+        \\  (-42).toString(2),
+        \\  Math.acosh(1),
+        \\  Math.asinh(0),
+        \\  Math.atanh(0),
+        \\  Number.EPSILON > 0 ? 1 : 0);
+        \\const optN = 255;
+        \\console.log("w5_opt", Math.pow(7, 2), Math.pow(NaN, 0), Math.imul(6, 7), optN & -8, 12 | 3, 15 ^ 7, (1024 >> 2) >> 3);
     ;
 
     const helper_path = dir ++ "/helper.ts";

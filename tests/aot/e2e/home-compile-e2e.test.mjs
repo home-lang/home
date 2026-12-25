@@ -544,3 +544,51 @@ console.log("w4_rx", emailRx.test("Chris@Home.org") ? 1 : 0, emailRx.test("bad@a
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Wave 5 features (module globals, typeof, Object utilities, JSON.stringify(obj), ES2023 arrays, Set/Map iter, regex search/replace, toFixed/radix)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-wave5-'))
+  try {
+    const src = `let gCounter = 0;
+const gMap = new Map<string, number>();
+function bumpGlobal(v: number): number {
+  gCounter++;
+  gMap.set("k_" + gCounter, v);
+  return gCounter;
+}
+bumpGlobal(111);
+bumpGlobal(222);
+
+const baseObj = { a: 10, b: 20 };
+const tag = "home";
+const extObj = { ...baseObj, b: 99, tag, nested: { ok: true, nums: [1, 2] } };
+const assignDst = { a: 1, b: 2, c: 3 };
+Object.assign(assignDst, baseObj);
+let inKeys = "";
+for (const k in extObj) inKeys += k + ":";
+
+const imm = [3, 1, 4, 1, 5, 9];
+const uniqSet = new Set([5, 2, 5, 8, 2]);
+let setSum = 0;
+for (const sv of uniqSet) setSum = setSum * 10 + sv;
+
+console.log("w5_glob", gCounter, gMap.get("k_1"), gMap.get("k_2"), Array.from(gMap.keys()).join(","), Array.from(gMap.values()).join(","));
+console.log("w5_typeof", typeof 42, typeof "hi", typeof null, typeof undefined, typeof /abc/);
+console.log("w5_obj", Object.keys(extObj).join(","), Object.values(baseObj).join(","), assignDst.a, assignDst.b, assignDst.c, "tag" in extObj ? 1 : 0, inKeys);
+console.log("w5_json", JSON.stringify(extObj));
+console.log("w5_arr", imm.join(","), imm.toReversed().join(","), imm.toSorted((a: number, b: number) => a - b).join(","), imm.toSpliced(1, 3).join(","), imm.with(-1, 99).join(","), imm.findLast((v: number) => v % 2 === 1), imm.findLastIndex((v: number) => v % 2 === 1), [1, 2, 3].reduceRight((acc: number, v: number) => acc * 10 + v, 0), setSum);
+console.log("w5_std", String.fromCharCode(72, 105, 33), "ab".concat("cd"), "foo_123_bar".search(/\\d+/), "a12b345c".replace(/\\d+/g, "#"), (3.14159).toFixed(2), (255).toString(16), (-42).toString(2), Math.pow(7, 2), 255 & -8);
+`
+    const tsFile = join(dir, 'wave5.ts')
+    const outBin = join(dir, 'wave5_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'Wave 5 AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
