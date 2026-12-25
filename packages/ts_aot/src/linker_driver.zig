@@ -76,10 +76,10 @@ pub const CachedObjectResult = struct {
     }
 };
 
-/// Compute deterministic SHA-256 cache key for a module object.
+/// Compute deterministic SHA-256 cache key for a module or multi-file program object.
 pub fn computeModuleHash(target: TargetTriple, level: opt_mod.OptLevel, source_bytes: []const u8) [64]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("home-aot-v12\x00");
+    hasher.update("home-aot-v13\x00");
     hasher.update(target.zigTriple());
     hasher.update("\x00");
     hasher.update(@tagName(level));
@@ -96,7 +96,7 @@ pub fn computeModuleHash(target: TargetTriple, level: opt_mod.OptLevel, source_b
     return out;
 }
 
-/// Emit or restore a content-hashed `.o`/`.obj` file for `mod_ir`.
+/// Emit or restore a content-hashed `.o`/`.obj` file for `mod_ir` (atomic tmp+rename write).
 pub fn emitCachedObject(
     allocator: std.mem.Allocator,
     io: Io,
@@ -118,44 +118,53 @@ pub fn emitCachedObject(
         return .{ .obj_path = obj_path, .content_hash = hash, .cache_hit = true };
     } else |_| {}
 
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{s}", .{ obj_path, hash[16..24] });
+    defer allocator.free(tmp_path);
+    errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
     switch (opts.target) {
         .aarch64_macos => {
             var be = arm64_be.Arm64SsaBackend.init(allocator, .macho);
             defer be.deinit();
-            var r = try be.emitModuleObject(io, mod_ir, obj_path, source_file);
+            var r = try be.emitModuleObject(io, mod_ir, tmp_path, source_file);
             r.deinit(allocator);
         },
         .aarch64_linux => {
             var be = arm64_be.Arm64SsaBackend.init(allocator, .elf);
             defer be.deinit();
-            var r = try be.emitModuleObject(io, mod_ir, obj_path, source_file);
+            var r = try be.emitModuleObject(io, mod_ir, tmp_path, source_file);
             r.deinit(allocator);
         },
         .aarch64_windows => {
             var be = arm64_be.Arm64SsaBackend.init(allocator, .coff);
             defer be.deinit();
-            var r = try be.emitModuleObject(io, mod_ir, obj_path, source_file);
+            var r = try be.emitModuleObject(io, mod_ir, tmp_path, source_file);
             r.deinit(allocator);
         },
         .x86_64_linux => {
             var be = x64_be.X64SsaBackend.init(allocator, .sysv, .elf);
             defer be.deinit();
-            var r = try be.emitModuleObject(io, mod_ir, obj_path, source_file);
+            var r = try be.emitModuleObject(io, mod_ir, tmp_path, source_file);
             r.deinit(allocator);
         },
         .x86_64_macos => {
             var be = x64_be.X64SsaBackend.init(allocator, .sysv, .macho);
             defer be.deinit();
-            var r = try be.emitModuleObject(io, mod_ir, obj_path, source_file);
+            var r = try be.emitModuleObject(io, mod_ir, tmp_path, source_file);
             r.deinit(allocator);
         },
         .x86_64_windows => {
             var be = x64_be.X64SsaBackend.init(allocator, .win64, .coff);
             defer be.deinit();
-            var r = try be.emitModuleObject(io, mod_ir, obj_path, source_file);
+            var r = try be.emitModuleObject(io, mod_ir, tmp_path, source_file);
             r.deinit(allocator);
         },
     }
+
+    Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), obj_path, io) catch {
+        // Fallback if another concurrent process populated `obj_path` simultaneously.
+        Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    };
 
     return .{ .obj_path = obj_path, .content_hash = hash, .cache_hit = false };
 }

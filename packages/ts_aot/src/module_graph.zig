@@ -166,31 +166,70 @@ pub const ModuleGraph = struct {
     ) !void {
         if (mod.kind == .json) return;
 
-        // Lightweight lexical scan for `import ... from "..."`, `export ... from "..."`,
-        // `require("...")`, and top-level `await` so both ESM & CJS graphs resolve accurately.
+        // Comment- & string-aware lexical scan for `import ... from "..."`, side-effect `import "..."`,
+        // `export ... from "..."`, `require("...")`, dynamic `import(...)`, and top-level `await`.
         const src = mod.source;
         var i: usize = 0;
-        while (i < src.len) : (i += 1) {
-            if (matchKeywordAt(src, i, "from")) {
-                var j = i + 4;
-                while (j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\n' or src[j] == '\r')) : (j += 1) {}
-                if (j < src.len and (src[j] == '"' or src[j] == '\'')) {
-                    if (readQuoted(src, j)) |q| {
-                        try self.recordSpecifier(mod, q.text, false, pending_specs, collect_pending);
-                        i = q.end;
+        var brace_depth: usize = 0;
+        while (i < src.len) {
+            // Skip line comments `// ...`
+            if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
+                i += 2;
+                while (i < src.len and src[i] != '\n') : (i += 1) {}
+                continue;
+            }
+            // Skip block comments `/* ... */`
+            if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+                i = @min(i + 2, src.len);
+                continue;
+            }
+            // Skip string/template literals so `"from 'x'"` or `"require('fs')"` never trigger false edges
+            if (src[i] == '"' or src[i] == '\'' or src[i] == '`') {
+                const quote = src[i];
+                i += 1;
+                while (i < src.len) : (i += 1) {
+                    if (src[i] == '\\') {
+                        i += 1;
                         continue;
                     }
+                    if (src[i] == quote) {
+                        i += 1;
+                        break;
+                    }
                 }
-            } else if (matchKeywordAt(src, i, "require")) {
-                var j = i + 7;
-                while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
-                if (j < src.len and src[j] == '(') {
+                continue;
+            }
+            if (src[i] == '{') {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if (src[i] == '}') {
+                if (brace_depth > 0) brace_depth -= 1;
+                i += 1;
+                continue;
+            }
+
+            if (matchKeywordAt(src, i, "import")) {
+                var j = i + 6;
+                while (j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\n' or src[j] == '\r')) : (j += 1) {}
+                if (j < src.len and (src[j] == '"' or src[j] == '\'')) {
+                    // Side-effect import: `import "./polyfill";`
+                    if (readQuoted(src, j)) |q| {
+                        try self.recordSpecifier(mod, q.text, false, pending_specs, collect_pending);
+                        i = q.end + 1;
+                        continue;
+                    }
+                } else if (j < src.len and src[j] == '(') {
+                    // Dynamic `import(...)`
                     j += 1;
                     while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
                     if (j < src.len and (src[j] == '"' or src[j] == '\'')) {
                         if (readQuoted(src, j)) |q| {
-                            try self.recordSpecifier(mod, q.text, false, pending_specs, collect_pending);
-                            i = q.end;
+                            try self.recordSpecifier(mod, q.text, true, pending_specs, collect_pending);
+                            i = q.end + 1;
                             continue;
                         }
                     } else {
@@ -201,9 +240,48 @@ pub const ModuleGraph = struct {
                         });
                     }
                 }
-            } else if (matchKeywordAt(src, i, "await")) {
+                i += 6;
+                continue;
+            } else if (matchKeywordAt(src, i, "from")) {
+                var j = i + 4;
+                while (j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\n' or src[j] == '\r')) : (j += 1) {}
+                if (j < src.len and (src[j] == '"' or src[j] == '\'')) {
+                    if (readQuoted(src, j)) |q| {
+                        try self.recordSpecifier(mod, q.text, false, pending_specs, collect_pending);
+                        i = q.end + 1;
+                        continue;
+                    }
+                }
+                i += 4;
+                continue;
+            } else if (matchKeywordAt(src, i, "require")) {
+                var j = i + 7;
+                while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
+                if (j < src.len and src[j] == '(') {
+                    j += 1;
+                    while (j < src.len and (src[j] == ' ' or src[j] == '\t')) : (j += 1) {}
+                    if (j < src.len and (src[j] == '"' or src[j] == '\'')) {
+                        if (readQuoted(src, j)) |q| {
+                            try self.recordSpecifier(mod, q.text, false, pending_specs, collect_pending);
+                            i = q.end + 1;
+                            continue;
+                        }
+                    } else {
+                        self.has_dynamic_require = true;
+                        try mod.imports.append(self.allocator, .{
+                            .specifier = try self.allocator.dupe(u8, "<dynamic>"),
+                            .is_dynamic = true,
+                        });
+                    }
+                }
+                i += 7;
+                continue;
+            } else if (brace_depth == 0 and matchKeywordAt(src, i, "await")) {
                 mod.has_top_level_await = true;
+                i += 5;
+                continue;
             }
+            i += 1;
         }
 
         // Record exports from HIR top-level statements.
@@ -445,9 +523,21 @@ fn normalizePath(allocator: std.mem.Allocator, p: []const u8) ![]u8 {
 
 fn resolveModulePath(allocator: std.mem.Allocator, io: Io, base_dir: []const u8, spec: []const u8) !?[]u8 {
     if (!std.mem.startsWith(u8, spec, "./") and !std.mem.startsWith(u8, spec, "../") and !std.mem.startsWith(u8, spec, "/")) {
-        // Attempt local node_modules resolution.
-        const nm = try std.fs.path.resolve(allocator, &.{ base_dir, "node_modules", spec, "index.js" });
-        if (Io.Dir.cwd().access(io, nm, .{})) |_| return nm else |_| allocator.free(nm);
+        // Walk parent directories for `node_modules/<spec>` resolution!
+        var cur_dir: []const u8 = base_dir;
+        const nm_exts = [_][]const u8{ "/index.ts", "/index.js", "/index.mjs", "/index.cjs", ".ts", ".js" };
+        var depth: usize = 0;
+        while (depth < 16) : (depth += 1) {
+            for (nm_exts) |ext| {
+                const nm = try std.fs.path.resolve(allocator, &.{ cur_dir, "node_modules", spec });
+                defer allocator.free(nm);
+                const cand = try std.fmt.allocPrint(allocator, "{s}{s}", .{ nm, ext });
+                if (Io.Dir.cwd().access(io, cand, .{})) |_| return cand else |_| allocator.free(cand);
+            }
+            const parent = std.fs.path.dirname(cur_dir) orelse break;
+            if (std.mem.eql(u8, parent, cur_dir)) break;
+            cur_dir = parent;
+        }
         return null;
     }
 
@@ -515,4 +605,21 @@ test "ModuleGraph resolves multi-file ESM + CJS + node: builtins, detects cycles
     try testing.expect(!graph.builtins_used.has(.sqlite));
     // Tree-shaking detects `unusedDeadHelper` and `liveCounter` as dead exports.
     try testing.expect(graph.dead_exports_pruned >= 2);
+
+    // Comment/string-aware scanner MUST ignore commented/quoted imports, require(), and await inside functions!
+    var clean = try ModuleGraph.loadFromMemory(
+        allocator,
+        "comments.ts",
+        \\// import { foo } from "node:sqlite";
+        \\/* require("node:crypto") */
+        \\const msg = "from 'node:zlib' require('node:http')";
+        \\async function helper() { return await 1; }
+        \\export const x = msg.length;
+    );
+    defer clean.deinit();
+    try testing.expect(!clean.builtins_used.has(.sqlite));
+    try testing.expect(!clean.builtins_used.has(.crypto));
+    try testing.expect(!clean.builtins_used.has(.zlib));
+    try testing.expect(!clean.builtins_used.has(.http));
+    try testing.expect(!clean.modules.items[0].has_top_level_await);
 }

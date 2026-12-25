@@ -63,6 +63,55 @@ pub const TrimPlan = struct {
     }
 };
 
+fn isIdentChar(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '$';
+}
+
+/// Comment- and string-aware identifier-boundary scanner so `// fetch()`, `"Intl."`, or
+/// `prefetch()` never trigger false subsystem retention in `--trim`.
+fn sourceMentionsIdent(src: []const u8, ident: []const u8, require_suffix: ?u8) bool {
+    var i: usize = 0;
+    while (i < src.len) {
+        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            i += 2;
+            while (i < src.len and src[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+            i = @min(i + 2, src.len);
+            continue;
+        }
+        if (src[i] == '"' or src[i] == '\'' or src[i] == '`') {
+            const q = src[i];
+            i += 1;
+            while (i < src.len) : (i += 1) {
+                if (src[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (src[i] == q) {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (i + ident.len <= src.len and std.mem.eql(u8, src[i .. i + ident.len], ident)) {
+            const left_ok = (i == 0 or (!isIdentChar(src[i - 1]) and src[i - 1] != '.'));
+            const after = i + ident.len;
+            const right_ok = if (require_suffix) |suf|
+                (after < src.len and src[after] == suf)
+            else
+                (after == src.len or !isIdentChar(src[after]));
+            if (left_ok and right_ok) return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
 /// Compute the whole-program `TrimPlan` from analyzed graph, sema, and CLI policy.
 pub fn computeTrimPlan(
     graph: *const mg.ModuleGraph,
@@ -81,19 +130,19 @@ pub fn computeTrimPlan(
         .auto, .aggressive => graph.builtins_used,
     };
 
-    // Scan module sources for global Web/Bun APIs (`fetch`, `Intl`, `WebAssembly`, `Temporal`, `Bun.serve`, etc.).
+    // Comment/string-aware global Web/Bun API detection (`fetch`, `Intl`, `WebAssembly`, `Temporal`, etc.).
     for (graph.modules.items) |mod| {
-        if (std.mem.indexOf(u8, mod.source, "fetch(") != null) {
+        if (sourceMentionsIdent(mod.source, "fetch", '(')) {
             mask.enable(.fetch);
             mask.enable(.http);
             mask.enable(.tls);
         }
-        if (std.mem.indexOf(u8, mod.source, "WebSocket") != null) mask.enable(.websocket);
-        if (std.mem.indexOf(u8, mod.source, "Intl.") != null) mask.enable(.intl);
-        if (std.mem.indexOf(u8, mod.source, "Temporal.") != null) mask.enable(.temporal);
-        if (std.mem.indexOf(u8, mod.source, "WebAssembly") != null) mask.enable(.wasm);
-        if (std.mem.indexOf(u8, mod.source, "RegExp") != null) mask.enable(.regex);
-        if (std.mem.indexOf(u8, mod.source, "setTimeout") != null or std.mem.indexOf(u8, mod.source, "setInterval") != null) {
+        if (sourceMentionsIdent(mod.source, "WebSocket", null)) mask.enable(.websocket);
+        if (sourceMentionsIdent(mod.source, "Intl", '.')) mask.enable(.intl);
+        if (sourceMentionsIdent(mod.source, "Temporal", '.')) mask.enable(.temporal);
+        if (sourceMentionsIdent(mod.source, "WebAssembly", null)) mask.enable(.wasm);
+        if (sourceMentionsIdent(mod.source, "RegExp", null)) mask.enable(.regex);
+        if (sourceMentionsIdent(mod.source, "setTimeout", '(') or sourceMentionsIdent(mod.source, "setInterval", '(')) {
             mask.enable(.timers);
         }
     }
@@ -166,4 +215,19 @@ test "computeTrimPlan strips unused subsystems, enforces --no-eval, honors --kee
     var bad_sema = try sema_mod.ProgramSema.analyze(testing.allocator, &bad_graph);
     defer bad_sema.deinit();
     try testing.expectError(error.EvalForbiddenByNoEval, computeTrimPlan(&bad_graph, &bad_sema, .auto, .disabled, &.{}));
+
+    // Word-boundary + comment-aware scanner MUST NOT falsely retain fetch/intl for `prefetch()` or comments!
+    var comment_graph = try mg.ModuleGraph.loadFromMemory(
+        testing.allocator,
+        "prefetch.ts",
+        \\// fetch("https://example.com") Intl.DateTimeFormat
+        \\function prefetch(x: number): number { return x + 1; }
+        \\console.log(prefetch(41));
+    );
+    defer comment_graph.deinit();
+    var comment_sema = try sema_mod.ProgramSema.analyze(testing.allocator, &comment_graph);
+    defer comment_sema.deinit();
+    const cplan = try computeTrimPlan(&comment_graph, &comment_sema, .auto, .disabled, &.{});
+    try testing.expect(!cplan.mask.has(.fetch));
+    try testing.expect(!cplan.mask.has(.intl));
 }

@@ -234,8 +234,18 @@ fn compileImpl(io: Io, args: *const AotCompileArgs) !void {
         break :blk macos_bin_owned.?;
     } else out_path;
 
-    const entry_src = if (graph.modules.items.len > 0) graph.modules.items[0].source else "";
-    var cached = try ts_aot.linker_driver.emitCachedObject(c_alloc, io, &mod_ir, entry_src, entrypoint, link_opts);
+    // Hash ALL reachable modules in topological `init_order` so editing any imported dependency
+    // immediately invalidates the `.home-cache/aot/` object cache!
+    var combined_src: std.ArrayListUnmanaged(u8) = .empty;
+    defer combined_src.deinit(c_alloc);
+    for (graph.init_order.items) |mid| {
+        const m = &graph.modules.items[mid];
+        try combined_src.appendSlice(c_alloc, m.path);
+        try combined_src.append(c_alloc, 0);
+        try combined_src.appendSlice(c_alloc, m.source);
+        try combined_src.append(c_alloc, 0);
+    }
+    var cached = try ts_aot.linker_driver.emitCachedObject(c_alloc, io, &mod_ir, combined_src.items, entrypoint, link_opts);
     defer cached.deinit(c_alloc);
     try ts_aot.linker_driver.linkExecutable(c_alloc, io, &.{cached.obj_path}, effective_out, link_opts);
 
