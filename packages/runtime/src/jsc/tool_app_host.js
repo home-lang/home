@@ -1258,6 +1258,7 @@
         bodyBytes: null,
         bodyFormData: null,
         bodyBlob: null,
+        implicitContentType: '',
       };
       responseState.set(this, s);
 
@@ -1274,13 +1275,16 @@
         s.bodyStream = body;
       } else if (typeof body === 'string') {
         s.bodyBytes = encodeUtf8(body);
-        if (!s.headers.has('content-type')) s.headers.set('content-type', 'text/plain;charset=UTF-8');
+        s.implicitContentType = 'text/plain;charset=utf-8';
       } else if (body instanceof Uint8Array) {
         s.bodyBytes = body;
+        s.implicitContentType = 'application/octet-stream';
       } else if (ArrayBuffer.isView(body)) {
         s.bodyBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        s.implicitContentType = 'application/octet-stream';
       } else if (body instanceof ArrayBuffer) {
         s.bodyBytes = new Uint8Array(body);
+        s.implicitContentType = 'application/octet-stream';
       } else if (isBlobLike(body)) {
         if (body._bytes instanceof Uint8Array) {
           s.bodyBytes = body._bytes;
@@ -1288,11 +1292,13 @@
           s.bodyBlob = body;
         }
         if (!s.headers.has('content-type') && body.type) s.headers.set('content-type', body.type);
+        else if (!body.type) s.implicitContentType = 'text/plain;charset=utf-8';
       } else if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
         s.bodyBytes = encodeUtf8(body.toString());
         if (!s.headers.has('content-type')) s.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
       } else {
         s.bodyBytes = encodeUtf8(String(body));
+        s.implicitContentType = 'text/plain;charset=utf-8';
       }
     }
     get status() { return getRespState(this).status; }
@@ -1357,8 +1363,9 @@
     async text() { return decodeUtf8(await this._consumeBytes()); }
     async json() { return JSON.parse(await this.text()); }
     async blob() {
+      const s = getRespState(this);
       const b = await this._consumeBytes();
-      return new globalThis.Blob([b], { type: this.headers.get('content-type') || '' });
+      return new globalThis.Blob([b], { type: s.headers.get('content-type') || s.implicitContentType || '' });
     }
     async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
     clone() {
@@ -1379,6 +1386,7 @@
       });
       const rs = getRespState(r);
       rs.homeFilePath = s.homeFilePath;
+      rs.implicitContentType = s.implicitContentType;
       if (s.bodyFormData) {
         rs.bodyBytes = null;
         rs.bodyFormData = { entries: s.bodyFormData.entries.slice(), boundary: s.bodyFormData.boundary };
@@ -1756,6 +1764,11 @@
               pendingBodyAsync = async () => new Uint8Array(await blob.arrayBuffer());
             }
             pendingFormData = null;
+          } else if (typeof URLSearchParams === 'function' && init.body instanceof URLSearchParams) {
+            if (!reqHeaders.has('content-type')) reqHeaders.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+            reqBody = encodeUtf8(init.body.toString());
+            pendingFormData = null;
+            pendingBodyAsync = null;
           } else if (typeof init.body === 'object' && (typeof init.body.getReader === 'function' || typeof init.body[Symbol.asyncIterator] === 'function')) {
             const stream = init.body;
             pendingBodyAsync = async () => drainStreamToBytes(stream);
@@ -2007,9 +2020,14 @@
           return;
         }
         const status = Number(resp.status) || 200;
-        const hdrJson = JSON.stringify(headersToPairs(resp.headers));
-
         const rs = responseState.get(resp);
+        const hdrPairs = headersToPairs(resp.headers);
+        const hasCt = hdrPairs.some(p => p[0].toLowerCase() === 'content-type');
+        if (!hasCt && rs && rs.implicitContentType) {
+          hdrPairs.push(['content-type', rs.implicitContentType]);
+        }
+        const hdrJson = JSON.stringify(hdrPairs);
+
         const filePath = rs ? rs.homeFilePath : resp.__homeFilePath;
         const bodyStream = rs ? rs.bodyStream : resp._bodyStream;
         const bodyBytes = rs ? rs.bodyBytes : resp._bodyBytes;

@@ -1956,6 +1956,153 @@
     }
     globalThis.Event = Event;
   }
+  // Bun-compatible MIME charset normalization for Blob/File and FormData/string
+  // body parity on native Request/Response (#1153).
+  const BUN_MIME_CHARSET = {
+    'text/plain': 'text/plain;charset=utf-8',
+    'text/html': 'text/html;charset=utf-8',
+    'text/css': 'text/css;charset=utf-8',
+    'text/javascript': 'text/javascript;charset=utf-8',
+    'application/javascript': 'text/javascript;charset=utf-8',
+    'application/json': 'application/json;charset=utf-8',
+    'application/x-www-form-urlencoded': 'application/x-www-form-urlencoded;charset=UTF-8',
+  };
+  function normalizeBunBlobType(rawType) {
+    if (typeof rawType !== 'string' || rawType.length === 0) return rawType;
+    const trimmed = rawType.trim().toLowerCase();
+    return BUN_MIME_CHARSET[trimmed] || rawType;
+  }
+  if (typeof globalThis.Blob === 'function') {
+    const NativeBlob = globalThis.Blob;
+    const Blob = function Blob(parts, options) {
+      if (!new.target) throw new TypeError("Class constructor Blob cannot be invoked without 'new'");
+      let opts = options;
+      if (options && typeof options === 'object' && typeof options.type === 'string') {
+        const norm = normalizeBunBlobType(options.type);
+        if (norm !== options.type) opts = Object.assign({}, options, { type: norm });
+      }
+      const inst = opts === undefined
+        ? (parts === undefined ? new NativeBlob() : new NativeBlob(parts))
+        : new NativeBlob(parts, opts);
+      if (new.target !== Blob && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+        Object.setPrototypeOf(inst, new.target.prototype);
+      }
+      return inst;
+    };
+    Blob.prototype = NativeBlob.prototype;
+    Object.defineProperty(Blob.prototype, 'constructor', { value: Blob, writable: true, enumerable: false, configurable: true });
+    globalThis.Blob = Blob;
+  }
+  if (typeof globalThis.File === 'function') {
+    const NativeFile = globalThis.File;
+    const File = function File(bits, name, options) {
+      if (!new.target) throw new TypeError("Class constructor File cannot be invoked without 'new'");
+      let opts = options;
+      if (options && typeof options === 'object' && typeof options.type === 'string') {
+        const norm = normalizeBunBlobType(options.type);
+        if (norm !== options.type) opts = Object.assign({}, options, { type: norm });
+      }
+      const inst = opts === undefined ? new NativeFile(bits, name) : new NativeFile(bits, name, opts);
+      if (new.target !== File && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+        Object.setPrototypeOf(inst, new.target.prototype);
+      }
+      return inst;
+    };
+    File.prototype = NativeFile.prototype;
+    Object.defineProperty(File.prototype, 'constructor', { value: File, writable: true, enumerable: false, configurable: true });
+    globalThis.File = File;
+  }
+  function serializeSimpleFormDataSync(fd) {
+    const boundary = '----HomeFormBoundary' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const chunks = [];
+    for (const [key, val] of fd.entries()) {
+      const escName = String(key).replace(/["\r\n]/g, '_');
+      if (val && typeof val === 'object' && typeof val.name === 'string') {
+        const escFile = String(val.name).replace(/["\r\n]/g, '_');
+        const ct = val.type || 'application/octet-stream';
+        chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="${escName}"; filename="${escFile}"\r\nContent-Type: ${ct}\r\n\r\n\r\n`);
+      } else {
+        chunks.push(`--${boundary}\r\nContent-Disposition: form-data; name="${escName}"\r\n\r\n${String(val)}\r\n`);
+      }
+    }
+    chunks.push(`--${boundary}--\r\n`);
+    return { body: chunks.join(''), contentType: `multipart/form-data; boundary=${boundary}` };
+  }
+  function hasExplicitContentType(init) {
+    if (!init || !init.headers) return false;
+    const h = init.headers;
+    if (typeof h.has === 'function') return h.has('content-type');
+    if (Array.isArray(h)) return h.some(pair => Array.isArray(pair) && String(pair[0]).toLowerCase() === 'content-type');
+    if (typeof h === 'object') return Object.keys(h).some(k => k.toLowerCase() === 'content-type');
+    return false;
+  }
+  if (typeof globalThis.Response === 'function') {
+    const NativeResponse = globalThis.Response;
+    const Response = function Response(body, init) {
+      if (!new.target) throw new TypeError("Class constructor Response cannot be invoked without 'new'");
+      let effBody = body;
+      let effInit = init;
+      const explicitCt = hasExplicitContentType(init);
+      if (typeof globalThis.FormData === 'function' && body instanceof globalThis.FormData) {
+        const ser = serializeSimpleFormDataSync(body);
+        effBody = ser.body;
+        const headers = new globalThis.Headers(init && init.headers);
+        if (!headers.has('content-type')) headers.set('content-type', ser.contentType);
+        effInit = Object.assign({}, init, { headers });
+      }
+      const inst = effInit === undefined
+        ? (effBody === undefined ? new NativeResponse() : new NativeResponse(effBody))
+        : new NativeResponse(effBody, effInit);
+      if (typeof body === 'string' && !explicitCt && inst.headers && typeof inst.headers.delete === 'function') {
+        try { inst.headers.delete('content-type'); } catch {}
+      }
+      if (new.target !== Response && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+        Object.setPrototypeOf(inst, new.target.prototype);
+      }
+      return inst;
+    };
+    Response.prototype = NativeResponse.prototype;
+    Object.defineProperty(Response.prototype, 'constructor', { value: Response, writable: true, enumerable: false, configurable: true });
+    for (const staticKey of ['json', 'redirect', 'error']) {
+      if (typeof NativeResponse[staticKey] === 'function') Response[staticKey] = NativeResponse[staticKey];
+    }
+    const origBlob = NativeResponse.prototype.blob;
+    if (typeof origBlob === 'function') {
+      NativeResponse.prototype.blob = async function blob() {
+        const b = await origBlob.call(this);
+        if (b && (!b.type || b.type === '') && (!this.headers || !this.headers.get('content-type'))) {
+          return new globalThis.Blob([await b.arrayBuffer()], { type: 'text/plain;charset=utf-8' });
+        }
+        return b;
+      };
+    }
+    globalThis.Response = Response;
+  }
+  if (typeof globalThis.Request === 'function') {
+    const NativeRequest = globalThis.Request;
+    const Request = function Request(input, init) {
+      if (!new.target) throw new TypeError("Class constructor Request cannot be invoked without 'new'");
+      let effInit = init;
+      const explicitCt = hasExplicitContentType(init);
+      if (init && typeof init === 'object' && typeof globalThis.FormData === 'function' && init.body instanceof globalThis.FormData) {
+        const ser = serializeSimpleFormDataSync(init.body);
+        const headers = new globalThis.Headers(init.headers);
+        if (!headers.has('content-type')) headers.set('content-type', ser.contentType);
+        effInit = Object.assign({}, init, { body: ser.body, headers });
+      }
+      const inst = effInit === undefined ? new NativeRequest(input) : new NativeRequest(input, effInit);
+      if (init && typeof init.body === 'string' && !explicitCt && inst.headers && typeof inst.headers.delete === 'function') {
+        try { inst.headers.delete('content-type'); } catch {}
+      }
+      if (new.target !== Request && new.target.prototype && Object.getPrototypeOf(inst) !== new.target.prototype) {
+        Object.setPrototypeOf(inst, new.target.prototype);
+      }
+      return inst;
+    };
+    Request.prototype = NativeRequest.prototype;
+    Object.defineProperty(Request.prototype, 'constructor', { value: Request, writable: true, enumerable: false, configurable: true });
+    globalThis.Request = Request;
+  }
   Object.defineProperty(bunApi, 'env', { value: process.env, enumerable: true });
   Object.defineProperty(bunApi, 'argv', { value: process.argv, writable: true, enumerable: true, configurable: false });
   const inspectFactory = globalThis.__home_tool_inspect_factory;
