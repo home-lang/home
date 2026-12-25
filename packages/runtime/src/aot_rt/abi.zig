@@ -800,6 +800,18 @@ pub export fn __home_rt_str_eq(a: ?*const SimpleStr, b: ?*const SimpleStr) callc
     return if (std.mem.eql(u8, sa, sb)) 1 else 0;
 }
 
+/// Lexicographical UTF-8 comparison for AOT `SimpleStr` values (`<`, `<=`, `>`, `>=`, `localeCompare`).
+pub export fn __home_rt_str_cmp(a: ?*const SimpleStr, b: ?*const SimpleStr) callconv(.c) i64 {
+    if (a == b) return 0;
+    const sa = if (a) |p| p.slice() else "";
+    const sb = if (b) |p| p.slice() else "";
+    return switch (std.mem.order(u8, sa, sb)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+
 pub export fn __home_rt_str_char_code_at(s: ?*const SimpleStr, idx: i64) callconv(.c) i64 {
     const str = s orelse return -1;
     if (idx < 0 or @as(u64, @intCast(idx)) >= str.len) return -1;
@@ -1619,6 +1631,9 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     const s1 = __home_rt_str_from_lit("hello world", 11);
     const s2 = __home_rt_str_concat_simple(__home_rt_str_from_lit("hello ", 6), __home_rt_str_from_lit("world", 5));
     try testing.expectEqual(@as(i64, 1), __home_rt_str_eq(s1, s2));
+    try testing.expectEqual(@as(i64, -1), __home_rt_str_cmp(__home_rt_str_from_lit("apple", 5), __home_rt_str_from_lit("banana", 6)));
+    try testing.expectEqual(@as(i64, 0), __home_rt_str_cmp(s1, s2));
+    try testing.expectEqual(@as(i64, 1), __home_rt_str_cmp(__home_rt_str_from_lit("zeta", 4), __home_rt_str_from_lit("alpha", 5)));
     try testing.expectEqual(@as(i64, 'h'), __home_rt_str_char_code_at(s1, 0));
     try testing.expectEqual(@as(i64, 6), __home_rt_str_index_of(s1, __home_rt_str_from_lit("world", 5)));
     const sliced = __home_rt_str_slice(s1, 6, 11);
