@@ -1086,89 +1086,111 @@
     return new Uint8Array(0);
   }
 
-  class HomeRequest {
+  const requestState = new WeakMap();
+  function getReqState(req) {
+    const s = requestState.get(req);
+    if (!s) throw new TypeError('Invalid Request receiver');
+    return s;
+  }
+
+  class Request {
     constructor(input, init) {
-      this._bodyBytes = null;
-      this._bodyStream = null;
-      this._bodyFormData = null;
-      this._bodyBlob = null;
+      const s = {
+        url: '',
+        method: 'GET',
+        headers: null,
+        signal: null,
+        bodyUsed: false,
+        bodyBytes: null,
+        bodyStream: null,
+        bodyFormData: null,
+        bodyBlob: null,
+      };
+      requestState.set(this, s);
       const assignBody = (body) => {
         if (body === null || body === undefined) {
           return;
         }
         if (isFormDataObj(body)) {
           const boundary = makeFormDataBoundary();
-          this._bodyFormData = { entries: snapshotFormDataEntries(body), boundary };
-          if (!this.headers.has('content-type')) this.headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
+          s.bodyFormData = { entries: snapshotFormDataEntries(body), boundary };
+          if (!s.headers.has('content-type')) s.headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
         } else if (isBlobLike(body)) {
           if (body._bytes instanceof Uint8Array) {
-            this._bodyBytes = body._bytes;
+            s.bodyBytes = body._bytes;
           } else {
-            this._bodyBlob = body;
+            s.bodyBlob = body;
           }
-          if (!this.headers.has('content-type') && body.type) this.headers.set('content-type', body.type);
+          if (!s.headers.has('content-type') && body.type) s.headers.set('content-type', body.type);
         } else if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
-          this._bodyBytes = encodeUtf8(body.toString());
-          if (!this.headers.has('content-type')) this.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+          s.bodyBytes = encodeUtf8(body.toString());
+          if (!s.headers.has('content-type')) s.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
         } else if (typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
-          this._bodyStream = body;
+          s.bodyStream = body;
         } else {
-          this._bodyBytes = toUint8(body);
+          s.bodyBytes = toUint8(body);
         }
       };
-      if (input instanceof HomeRequest) {
-        this.url = input.url;
-        this.method = (init && init.method ? String(init.method) : input.method).toUpperCase();
-        this.headers = new HeadersCtor((init && init.headers) || input.headers);
+      if (input instanceof Request) {
+        const is = getReqState(input);
+        s.url = is.url;
+        s.method = (init && init.method ? String(init.method) : is.method).toUpperCase();
+        s.headers = new HeadersCtor((init && init.headers) || is.headers);
         if (init && init.body !== undefined) {
           assignBody(init.body);
         } else {
-          this._bodyBytes = input._bodyBytes;
-          this._bodyStream = input._bodyStream || null;
-          this._bodyFormData = input._bodyFormData ? { entries: input._bodyFormData.entries.slice(), boundary: input._bodyFormData.boundary } : null;
-          this._bodyBlob = input._bodyBlob || null;
+          s.bodyBytes = is.bodyBytes;
+          s.bodyStream = is.bodyStream || null;
+          s.bodyFormData = is.bodyFormData ? { entries: is.bodyFormData.entries.slice(), boundary: is.bodyFormData.boundary } : null;
+          s.bodyBlob = is.bodyBlob || null;
         }
-        this.signal = (init && init.signal) || input.signal || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
+        s.signal = (init && init.signal) || is.signal || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       } else {
-        this.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
-        this.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
-        this.headers = new HeadersCtor(init && init.headers);
+        s.url = typeof input === 'string' ? input : (input && input.href ? String(input.href) : String(input));
+        s.method = (init && init.method ? String(init.method) : 'GET').toUpperCase();
+        s.headers = new HeadersCtor(init && init.headers);
         if (init && init.body !== undefined && init.body !== null) {
           assignBody(init.body);
         }
-        this.signal = (init && init.signal) || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
+        s.signal = (init && init.signal) || (typeof globalThis.AbortController === 'function' ? new globalThis.AbortController().signal : null);
       }
-      this.bodyUsed = false;
     }
+    get url() { return getReqState(this).url; }
+    get method() { return getReqState(this).method; }
+    get headers() { return getReqState(this).headers; }
+    get signal() { return getReqState(this).signal; }
+    get bodyUsed() { return getReqState(this).bodyUsed; }
     get body() {
-      if (this._bodyStream) return this._bodyStream;
-      if (this._bodyFormData) {
-        const fdInfo = this._bodyFormData;
-        this._bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
-        return this._bodyStream;
+      const s = getReqState(this);
+      if (s.bodyStream) return s.bodyStream;
+      if (s.bodyFormData) {
+        const fdInfo = s.bodyFormData;
+        s.bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
+        return s.bodyStream;
       }
-      if (this._bodyBlob) {
-        const blob = this._bodyBlob;
-        this._bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
-        return this._bodyStream;
+      if (s.bodyBlob) {
+        const blob = s.bodyBlob;
+        s.bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
+        return s.bodyStream;
       }
-      if (this._bodyBytes) {
-        this._bodyStream = makeByteStream(this._bodyBytes);
-        return this._bodyStream;
+      if (s.bodyBytes) {
+        s.bodyStream = makeByteStream(s.bodyBytes);
+        return s.bodyStream;
       }
       return null;
     }
     async _consumeBytes() {
-      if (this.bodyUsed) throw new TypeError('Body already used');
-      this.bodyUsed = true;
-      if (this._bodyStream) return drainStreamToBytes(this._bodyStream);
-      if (this._bodyFormData) {
-        return (await serializeFormDataEntriesAsync(this._bodyFormData.entries, this._bodyFormData.boundary)).bytes;
+      const s = getReqState(this);
+      if (s.bodyUsed) throw new TypeError('Body already used');
+      s.bodyUsed = true;
+      if (s.bodyStream) return drainStreamToBytes(s.bodyStream);
+      if (s.bodyFormData) {
+        return (await serializeFormDataEntriesAsync(s.bodyFormData.entries, s.bodyFormData.boundary)).bytes;
       }
-      if (this._bodyBlob) {
-        return new Uint8Array(await this._bodyBlob.arrayBuffer());
+      if (s.bodyBlob) {
+        return new Uint8Array(await s.bodyBlob.arrayBuffer());
       }
-      return (this._bodyBytes || new Uint8Array(0)).slice();
+      return (s.bodyBytes || new Uint8Array(0)).slice();
     }
     async arrayBuffer() {
       const b = await this._consumeBytes();
@@ -1180,130 +1202,152 @@
     async blob() { return new globalThis.Blob([await this.bytes()], { type: this.headers.get('content-type') || '' }); }
     async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
     clone() {
-      if (this.bodyUsed) throw new TypeError('Request body has already been used');
-      if (this._bodyStream) {
-        const [b1, b2] = teeStream(this._bodyStream);
-        this._bodyStream = b1;
-        return new HomeRequest(this.url, {
-          method: this.method,
-          headers: this.headers,
+      const s = getReqState(this);
+      if (s.bodyUsed) throw new TypeError('Request body has already been used');
+      if (s.bodyStream) {
+        const [b1, b2] = teeStream(s.bodyStream);
+        s.bodyStream = b1;
+        return new Request(s.url, {
+          method: s.method,
+          headers: s.headers,
           body: b2,
-          signal: this.signal,
+          signal: s.signal,
         });
       }
-      const r = new HomeRequest(this.url, {
-        method: this.method,
-        headers: this.headers,
-        body: this._bodyBytes ? this._bodyBytes.slice() : null,
-        signal: this.signal,
+      const r = new Request(s.url, {
+        method: s.method,
+        headers: s.headers,
+        body: s.bodyBytes ? s.bodyBytes.slice() : null,
+        signal: s.signal,
       });
-      if (this._bodyFormData) {
-        r._bodyFormData = { entries: this._bodyFormData.entries.slice(), boundary: this._bodyFormData.boundary };
+      const rs = getReqState(r);
+      if (s.bodyFormData) {
+        rs.bodyFormData = { entries: s.bodyFormData.entries.slice(), boundary: s.bodyFormData.boundary };
       }
-      if (this._bodyBlob) {
-        r._bodyBlob = this._bodyBlob;
+      if (s.bodyBlob) {
+        rs.bodyBlob = s.bodyBlob;
       }
       return r;
     }
   }
-  // Always install HomeRequest so FormData, native Blob/File, and ReadableStream bodies work seamlessly
-  globalThis.Request = HomeRequest;
+  const HomeRequest = Request;
+  // Always install Request so FormData, native Blob/File, and ReadableStream bodies work seamlessly
+  globalThis.Request = Request;
 
-  class HomeResponse {
+  const responseState = new WeakMap();
+  function getRespState(resp) {
+    const s = responseState.get(resp);
+    if (!s) throw new TypeError('Invalid Response receiver');
+    return s;
+  }
+
+  class Response {
     constructor(body, init) {
       const opts = init || {};
-      this.status = opts.status !== undefined ? Number(opts.status) : 200;
-      this.statusText = opts.statusText !== undefined ? String(opts.statusText) : '';
-      this.headers = new HeadersCtor(opts.headers);
-      this.url = opts.url || '';
-      this.redirected = Boolean(opts.redirected);
-      this.type = 'default';
-      this.bodyUsed = false;
-      this.__homeFilePath = null;
-      this._bodyFileTemp = null;
-      this._bodyStream = null;
-      this._bodyBytes = null;
-      this._bodyFormData = null;
-      this._bodyBlob = null;
+      const s = {
+        status: opts.status !== undefined ? Number(opts.status) : 200,
+        statusText: opts.statusText !== undefined ? String(opts.statusText) : '',
+        headers: new HeadersCtor(opts.headers),
+        url: opts.url || '',
+        redirected: Boolean(opts.redirected),
+        type: 'default',
+        bodyUsed: false,
+        homeFilePath: null,
+        bodyFileTemp: null,
+        bodyStream: null,
+        bodyBytes: null,
+        bodyFormData: null,
+        bodyBlob: null,
+      };
+      responseState.set(this, s);
 
       if (body === null || body === undefined) {
-        this._bodyBytes = new Uint8Array(0);
+        s.bodyBytes = new Uint8Array(0);
       } else if (typeof body === 'object' && typeof body.__homeFilePath === 'string') {
-        this.__homeFilePath = body.__homeFilePath;
-        if (!this.headers.has('content-type') && body.type) this.headers.set('content-type', body.type);
+        s.homeFilePath = body.__homeFilePath;
+        if (!s.headers.has('content-type') && body.type) s.headers.set('content-type', body.type);
       } else if (isFormDataObj(body)) {
         const boundary = makeFormDataBoundary();
-        this._bodyFormData = { entries: snapshotFormDataEntries(body), boundary };
-        if (!this.headers.has('content-type')) this.headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
+        s.bodyFormData = { entries: snapshotFormDataEntries(body), boundary };
+        if (!s.headers.has('content-type')) s.headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
       } else if (typeof body === 'object' && (typeof body.getReader === 'function' || typeof body[Symbol.asyncIterator] === 'function')) {
-        this._bodyStream = body;
+        s.bodyStream = body;
       } else if (typeof body === 'string') {
-        this._bodyBytes = encodeUtf8(body);
-        if (!this.headers.has('content-type')) this.headers.set('content-type', 'text/plain;charset=UTF-8');
+        s.bodyBytes = encodeUtf8(body);
+        if (!s.headers.has('content-type')) s.headers.set('content-type', 'text/plain;charset=UTF-8');
       } else if (body instanceof Uint8Array) {
-        this._bodyBytes = body;
+        s.bodyBytes = body;
       } else if (ArrayBuffer.isView(body)) {
-        this._bodyBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        s.bodyBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
       } else if (body instanceof ArrayBuffer) {
-        this._bodyBytes = new Uint8Array(body);
+        s.bodyBytes = new Uint8Array(body);
       } else if (isBlobLike(body)) {
         if (body._bytes instanceof Uint8Array) {
-          this._bodyBytes = body._bytes;
+          s.bodyBytes = body._bytes;
         } else {
-          this._bodyBlob = body;
+          s.bodyBlob = body;
         }
-        if (!this.headers.has('content-type') && body.type) this.headers.set('content-type', body.type);
+        if (!s.headers.has('content-type') && body.type) s.headers.set('content-type', body.type);
       } else if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
-        this._bodyBytes = encodeUtf8(body.toString());
-        if (!this.headers.has('content-type')) this.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+        s.bodyBytes = encodeUtf8(body.toString());
+        if (!s.headers.has('content-type')) s.headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
       } else {
-        this._bodyBytes = encodeUtf8(String(body));
+        s.bodyBytes = encodeUtf8(String(body));
       }
     }
-    get ok() { return this.status >= 200 && this.status < 300; }
+    get status() { return getRespState(this).status; }
+    get statusText() { return getRespState(this).statusText; }
+    get headers() { return getRespState(this).headers; }
+    get url() { return getRespState(this).url; }
+    get redirected() { return getRespState(this).redirected; }
+    get type() { return getRespState(this).type; }
+    get bodyUsed() { return getRespState(this).bodyUsed; }
+    get ok() { const st = getRespState(this).status; return st >= 200 && st < 300; }
     get body() {
-      if (this._bodyStream) return this._bodyStream;
-      if (this._bodyFormData) {
-        const fdInfo = this._bodyFormData;
-        this._bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
-        return this._bodyStream;
+      const s = getRespState(this);
+      if (s.bodyStream) return s.bodyStream;
+      if (s.bodyFormData) {
+        const fdInfo = s.bodyFormData;
+        s.bodyStream = makeAsyncBytesStream(async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes);
+        return s.bodyStream;
       }
-      if (this._bodyBlob) {
-        const blob = this._bodyBlob;
-        this._bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
-        return this._bodyStream;
+      if (s.bodyBlob) {
+        const blob = s.bodyBlob;
+        s.bodyStream = makeAsyncBytesStream(async () => new Uint8Array(await blob.arrayBuffer()));
+        return s.bodyStream;
       }
-      if (this._bodyFileTemp) {
-        this._bodyStream = makeFileBackingStream(this._bodyFileTemp, true);
-        return this._bodyStream;
+      if (s.bodyFileTemp) {
+        s.bodyStream = makeFileBackingStream(s.bodyFileTemp, true);
+        return s.bodyStream;
       }
-      if (this.__homeFilePath) {
-        this._bodyStream = makeFileBackingStream(this.__homeFilePath, false);
-        return this._bodyStream;
+      if (s.homeFilePath) {
+        s.bodyStream = makeFileBackingStream(s.homeFilePath, false);
+        return s.bodyStream;
       }
-      return makeByteStream(this._bodyBytes);
+      return makeByteStream(s.bodyBytes);
     }
     async _consumeBytes() {
-      if (this.bodyUsed) throw new TypeError('Body already used');
-      this.bodyUsed = true;
-      if (this._bodyStream) return drainStreamToBytes(this._bodyStream);
-      if (this._bodyFormData) {
-        return (await serializeFormDataEntriesAsync(this._bodyFormData.entries, this._bodyFormData.boundary)).bytes;
+      const s = getRespState(this);
+      if (s.bodyUsed) throw new TypeError('Body already used');
+      s.bodyUsed = true;
+      if (s.bodyStream) return drainStreamToBytes(s.bodyStream);
+      if (s.bodyFormData) {
+        return (await serializeFormDataEntriesAsync(s.bodyFormData.entries, s.bodyFormData.boundary)).bytes;
       }
-      if (this._bodyBlob) {
-        return new Uint8Array(await this._bodyBlob.arrayBuffer());
+      if (s.bodyBlob) {
+        return new Uint8Array(await s.bodyBlob.arrayBuffer());
       }
-      if (this._bodyFileTemp) {
-        const fp = this._bodyFileTemp;
-        this._bodyFileTemp = null;
+      if (s.bodyFileTemp) {
+        const fp = s.bodyFileTemp;
+        s.bodyFileTemp = null;
         try {
           return readFileZeroCopy(fp);
         } finally {
           try { fs.unlinkSync(fp); } catch {}
         }
       }
-      if (this.__homeFilePath) return readFileZeroCopy(this.__homeFilePath);
-      return this._bodyBytes || new Uint8Array(0);
+      if (s.homeFilePath) return readFileZeroCopy(s.homeFilePath);
+      return s.bodyBytes || new Uint8Array(0);
     }
     async bytes() { return this._consumeBytes(); }
     async arrayBuffer() {
@@ -1318,28 +1362,30 @@
     }
     async formData() { return parseFormDataBytes(await this.bytes(), this.headers.get('content-type') || ''); }
     clone() {
-      if (this.bodyUsed) throw new TypeError('Response body has already been used');
-      let clonedBody = this._bodyBytes ? this._bodyBytes.slice() : null;
-      if (this._bodyStream) {
-        const [b1, b2] = teeStream(this._bodyStream);
-        this._bodyStream = b1;
+      const s = getRespState(this);
+      if (s.bodyUsed) throw new TypeError('Response body has already been used');
+      let clonedBody = s.bodyBytes ? s.bodyBytes.slice() : null;
+      if (s.bodyStream) {
+        const [b1, b2] = teeStream(s.bodyStream);
+        s.bodyStream = b1;
         clonedBody = b2;
       }
-      const r = new HomeResponse(clonedBody, {
-        status: this.status,
-        statusText: this.statusText,
-        headers: this.headers,
-        url: this.url,
-        redirected: this.redirected,
+      const r = new Response(clonedBody, {
+        status: s.status,
+        statusText: s.statusText,
+        headers: s.headers,
+        url: s.url,
+        redirected: s.redirected,
       });
-      r.__homeFilePath = this.__homeFilePath;
-      if (this._bodyFormData) {
-        r._bodyBytes = null;
-        r._bodyFormData = { entries: this._bodyFormData.entries.slice(), boundary: this._bodyFormData.boundary };
+      const rs = getRespState(r);
+      rs.homeFilePath = s.homeFilePath;
+      if (s.bodyFormData) {
+        rs.bodyBytes = null;
+        rs.bodyFormData = { entries: s.bodyFormData.entries.slice(), boundary: s.bodyFormData.boundary };
       }
-      if (this._bodyBlob) {
-        r._bodyBytes = null;
-        r._bodyBlob = this._bodyBlob;
+      if (s.bodyBlob) {
+        rs.bodyBytes = null;
+        rs.bodyBlob = s.bodyBlob;
       }
       return r;
     }
@@ -1348,19 +1394,20 @@
       const h = new HeadersCtor(opts.headers);
       if (!h.has('content-type')) h.set('content-type', 'application/json; charset=utf-8');
       opts.headers = h;
-      return new HomeResponse(JSON.stringify(data), opts);
+      return new Response(JSON.stringify(data), opts);
     }
     static redirect(url, status) {
-      return new HomeResponse(null, { status: status || 302, headers: { location: String(url) } });
+      return new Response(null, { status: status || 302, headers: { location: String(url) } });
     }
     static error() {
-      const r = new HomeResponse(null, { status: 0 });
-      r.type = 'error';
+      const r = new Response(null, { status: 0 });
+      getRespState(r).type = 'error';
       return r;
     }
   }
-  // Always install HomeResponse so Bun.file() and ReadableStream bodies work seamlessly
-  globalThis.Response = HomeResponse;
+  const HomeResponse = Response;
+  // Always install Response so Bun.file() and ReadableStream bodies work seamlessly
+  globalThis.Response = Response;
 
   // -------------------------------------------------------------------------
   // Zero-copy File Reading / Writing helpers
@@ -1667,17 +1714,22 @@
         url = input.url;
         if (input.method) method = String(input.method).toUpperCase();
         if (input.headers) reqHeaders = new HeadersCtor(input.headers);
-        if (input._bodyFormData) {
-          const fdInfo = input._bodyFormData;
+        const rs = requestState.get(input);
+        const bodyFormData = rs ? rs.bodyFormData : input._bodyFormData;
+        const bodyBlob = rs ? rs.bodyBlob : input._bodyBlob;
+        const bodyStream = rs ? rs.bodyStream : input._bodyStream;
+        const bodyBytes = rs ? rs.bodyBytes : input._bodyBytes;
+        if (bodyFormData) {
+          const fdInfo = bodyFormData;
           pendingBodyAsync = async () => (await serializeFormDataEntriesAsync(fdInfo.entries, fdInfo.boundary)).bytes;
-        } else if (input._bodyBlob) {
-          const blob = input._bodyBlob;
+        } else if (bodyBlob) {
+          const blob = bodyBlob;
           pendingBodyAsync = async () => new Uint8Array(await blob.arrayBuffer());
-        } else if (input._bodyStream) {
-          const stream = input._bodyStream;
+        } else if (bodyStream) {
+          const stream = bodyStream;
           pendingBodyAsync = async () => drainStreamToBytes(stream);
-        } else if (input._bodyBytes) {
-          reqBody = input._bodyBytes;
+        } else if (bodyBytes) {
+          reqBody = bodyBytes;
         }
         if (input.signal) signal = input.signal;
         if (input.redirect) redirect = String(input.redirect).toLowerCase();
@@ -1957,20 +2009,25 @@
         const status = Number(resp.status) || 200;
         const hdrJson = JSON.stringify(headersToPairs(resp.headers));
 
-        if (typeof resp.__homeFilePath === 'string' && resp.__homeFilePath.length > 0) {
-          httpFinish(reqId, status, hdrJson, null, resp.__homeFilePath);
+        const rs = responseState.get(resp);
+        const filePath = rs ? rs.homeFilePath : resp.__homeFilePath;
+        const bodyStream = rs ? rs.bodyStream : resp._bodyStream;
+        const bodyBytes = rs ? rs.bodyBytes : resp._bodyBytes;
+
+        if (typeof filePath === 'string' && filePath.length > 0) {
+          httpFinish(reqId, status, hdrJson, null, filePath);
           return;
         }
-        if (resp._bodyStream) {
-          if (typeof httpStreamStart === 'function' && typeof resp._bodyStream.getReader === 'function') {
+        if (bodyStream) {
+          if (typeof httpStreamStart === 'function' && typeof bodyStream.getReader === 'function') {
             if (!httpStreamStart(reqId, status, hdrJson)) {
               reqAbort.abort();
-              if (typeof resp._bodyStream.cancel === 'function') {
-                try { Promise.resolve(resp._bodyStream.cancel()).catch(() => {}); } catch {}
+              if (typeof bodyStream.cancel === 'function') {
+                try { Promise.resolve(bodyStream.cancel()).catch(() => {}); } catch {}
               }
               return;
             }
-            const reader = resp._bodyStream.getReader();
+            const reader = bodyStream.getReader();
             let streamDone = false;
             const streamEntry = {
               reqId,
@@ -2012,14 +2069,14 @@
             pump();
             return;
           }
-          drainStreamToBytes(resp._bodyStream).then(
+          drainStreamToBytes(bodyStream).then(
             bytes => httpFinish(reqId, status, hdrJson, bytes, null),
             () => httpFinish(reqId, 500, '[["content-type","text/plain"]]', encodeUtf8('Stream Error'), null)
           );
           return;
         }
-        if (resp._bodyBytes instanceof Uint8Array) {
-          httpFinish(reqId, status, hdrJson, resp._bodyBytes, null);
+        if (bodyBytes instanceof Uint8Array) {
+          httpFinish(reqId, status, hdrJson, bodyBytes, null);
           return;
         }
         if (typeof resp.bytes === 'function') {
@@ -2284,8 +2341,9 @@
             url: res.url || f.url || '',
           });
           if (res.bodyFile) {
-            resp._bodyBytes = null;
-            resp._bodyFileTemp = res.bodyFile;
+            const rs = getRespState(resp);
+            rs.bodyBytes = null;
+            rs.bodyFileTemp = res.bodyFile;
           }
           if (globalThis.performance && typeof globalThis.performance.markResourceTiming === 'function') {
             const endTime = globalThis.performance.now();
@@ -3409,35 +3467,75 @@
       return String(target);
     }
 
-    // Full app-runtime Bun.file(path): zero-copy, unlimited size, tagged for Bun.serve streaming
+    // Full app-runtime Bun.file(path): zero-copy, unlimited size, Blob subclass tagged for Bun.serve streaming
+    const bunFileState = new WeakMap();
+    function BunFile(filePath, mime) {
+      bunFileState.set(this, { path: filePath, type: mime });
+    }
+    if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+      Object.setPrototypeOf(BunFile.prototype, globalThis.Blob.prototype);
+    }
+    Object.defineProperties(BunFile.prototype, {
+      __homeFilePath: {
+        get() { const s = bunFileState.get(this); return s ? s.path : undefined; },
+        enumerable: false,
+        configurable: true,
+      },
+      name: {
+        get() { const s = bunFileState.get(this); return s ? s.path : ''; },
+        enumerable: true,
+        configurable: true,
+      },
+      type: {
+        get() { const s = bunFileState.get(this); return s ? s.type : ''; },
+        set(v) { const s = bunFileState.get(this); if (s) s.type = String(v); },
+        enumerable: true,
+        configurable: true,
+      },
+      size: {
+        get() {
+          const s = bunFileState.get(this);
+          if (!s) return 0;
+          try { return fs.statSync(s.path).size; } catch { return 0; }
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      lastModified: {
+        get() {
+          const s = bunFileState.get(this);
+          if (!s) return 0;
+          try { return Math.trunc(fs.statSync(s.path).mtimeMs); } catch { return 0; }
+        },
+        enumerable: true,
+        configurable: true,
+      },
+    });
+    BunFile.prototype.exists = async function exists() {
+      const s = bunFileState.get(this);
+      if (!s) return false;
+      try { return fs.statSync(s.path).isFile(); } catch { return false; }
+    };
+    BunFile.prototype.bytes = async function bytes() {
+      return readFileZeroCopy(bunFileState.get(this).path);
+    };
+    BunFile.prototype.arrayBuffer = async function arrayBuffer() {
+      const b = readFileZeroCopy(bunFileState.get(this).path);
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    };
+    BunFile.prototype.text = async function text() {
+      const s = decodeUtf8(readFileZeroCopy(bunFileState.get(this).path));
+      return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
+    };
+    BunFile.prototype.json = async function json() {
+      return JSON.parse(await this.text());
+    };
+    BunFile.prototype.stream = function stream() {
+      return makeFileBackingStream(bunFileState.get(this).path, false);
+    };
     bunApi.file = function bunFile(targetPath) {
       const p = normalizeBunFilePath(targetPath);
-      const mime = mimeForPath(p);
-      return {
-        __homeFilePath: p,
-        name: p,
-        type: mime,
-        get size() {
-          try { return fs.statSync(p).size; } catch { return 0; }
-        },
-        get lastModified() {
-          try { return Math.trunc(fs.statSync(p).mtimeMs); } catch { return 0; }
-        },
-        async exists() {
-          try { return fs.statSync(p).isFile(); } catch { return false; }
-        },
-        async bytes() { return readFileZeroCopy(p); },
-        async arrayBuffer() {
-          const b = readFileZeroCopy(p);
-          return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
-        },
-        async text() {
-          const s = decodeUtf8(readFileZeroCopy(p));
-          return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
-        },
-        async json() { return JSON.parse(await this.text()); },
-        stream() { return makeFileBackingStream(p, false); },
-      };
+      return new BunFile(p, mimeForPath(p));
     };
 
     bunApi.write = async function bunWrite(dest, data) {

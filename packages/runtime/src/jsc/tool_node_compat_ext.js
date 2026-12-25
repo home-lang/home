@@ -3087,6 +3087,12 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       'utf-16le': 'utf-16le', 'utf-16': 'utf-16le', 'ucs-2': 'utf-16le', 'unicode': 'utf-16le', 'unicodefeff': 'utf-16le', 'iso-10646-ucs-2': 'utf-16le',
       'utf-16be': 'utf-16be', 'unicodefffe': 'utf-16be',
     };
+    const tdState = new WeakMap();
+    function getTdState(td) {
+      const s = tdState.get(td);
+      if (!s) throw new TypeError('Invalid TextDecoder receiver');
+      return s;
+    }
     globalThis.TextDecoder = class TextDecoder {
       constructor(label = 'utf-8', options = {}) {
         const key = String(label).trim().toLowerCase();
@@ -3094,17 +3100,23 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (!canonical) {
           throw new RangeError('The encoding label provided is invalid.');
         }
-        this.encoding = canonical;
-        this.fatal = Boolean(options && options.fatal);
-        this.ignoreBOM = Boolean(options && options.ignoreBOM);
-        this._bomSeen = false;
-        this._native = canonical === 'utf-8' ? new NativeTextDecoder('utf-8', options) : null;
+        tdState.set(this, {
+          encoding: canonical,
+          fatal: Boolean(options && options.fatal),
+          ignoreBOM: Boolean(options && options.ignoreBOM),
+          bomSeen: false,
+          native: canonical === 'utf-8' ? new NativeTextDecoder('utf-8', options) : null,
+        });
       }
+      get encoding() { return getTdState(this).encoding; }
+      get fatal() { return getTdState(this).fatal; }
+      get ignoreBOM() { return getTdState(this).ignoreBOM; }
       decode(input, options) {
-        if (this._native) {
+        const s = getTdState(this);
+        if (s.native) {
           return options === undefined
-            ? nativeDecode.call(this._native, input)
-            : nativeDecode.call(this._native, input, options);
+            ? nativeDecode.call(s.native, input)
+            : nativeDecode.call(s.native, input, options);
         }
         if (input === undefined || input === null) return '';
         let u8;
@@ -3112,7 +3124,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         else if (ArrayBuffer.isView(input)) u8 = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
         else if (input instanceof ArrayBuffer) u8 = new Uint8Array(input);
         else throw new TypeError('The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.');
-        if (this.encoding === 'windows-1252') {
+        if (s.encoding === 'windows-1252') {
           let out = '';
           for (let i = 0; i < u8.byteLength; i++) {
             const b = u8[i];
@@ -3121,11 +3133,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
           return out;
         }
         // UTF-16LE / UTF-16BE
-        const le = this.encoding === 'utf-16le';
+        const le = s.encoding === 'utf-16le';
         let start = 0;
-        if (!this.ignoreBOM && !this._bomSeen && u8.byteLength >= 2) {
+        if (!s.ignoreBOM && !s.bomSeen && u8.byteLength >= 2) {
           const bom = le ? (u8[0] | (u8[1] << 8)) : ((u8[0] << 8) | u8[1]);
-          if (bom === 0xFEFF) { start = 2; this._bomSeen = true; }
+          if (bom === 0xFEFF) { start = 2; s.bomSeen = true; }
         }
         let out = '';
         for (let i = start; i + 1 < u8.byteLength; i += 2) {
@@ -3156,7 +3168,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof globalThis.Bun.file === 'function') {
       const origBunFile = globalThis.Bun.file;
       function makeSlicedBlob(fileObj, start, end, type) {
-        return {
+        const sliced = {
           get size() {
             const total = fileObj.size || 0;
             const s = start < 0 ? Math.max(total + start, 0) : Math.min(start || 0, total);
@@ -3198,6 +3210,10 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             });
           },
         };
+        if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+          Object.setPrototypeOf(sliced, globalThis.Blob.prototype);
+        }
+        return sliced;
       }
       function normalizeCompatFilePath(target) {
         if (typeof target === 'string') return target;
@@ -3277,11 +3293,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             },
             async stat() { return fsApi.fstatSync(fd); },
           };
+          if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype) {
+            Object.setPrototypeOf(fdFile, globalThis.Blob.prototype);
+          }
           return fdFile;
         }
         const normalizedPath = normalizeCompatFilePath(path);
         const f = origBunFile(normalizedPath, opts);
         if (f && typeof f === 'object') {
+          if (typeof globalThis.Blob === 'function' && globalThis.Blob.prototype && !(f instanceof globalThis.Blob)) {
+            const existingProto = Object.getPrototypeOf(f);
+            if (!existingProto || existingProto === Object.prototype) {
+              Object.setPrototypeOf(f, globalThis.Blob.prototype);
+            } else {
+              Object.setPrototypeOf(existingProto, globalThis.Blob.prototype);
+            }
+          }
           if (opts && typeof opts === 'object' && typeof opts.type === 'string') {
             try { Object.defineProperty(f, 'type', { value: opts.type, configurable: true, enumerable: true, writable: true }); } catch {}
           } else if (typeof f.type === 'string' && f.type.includes('; charset=')) {
@@ -11140,16 +11167,20 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // independent monitorEventLoopDelay histograms, and unified ResourceTiming (#869, #873)
   if (globalThis.performance) {
     const perf = globalThis.performance;
+    const perfProto = Object.getPrototypeOf(perf) || perf;
     const nativeMonotonicNs = globalThis.__home_tool_monotonic_nanos;
     const nativeRusageMs = globalThis.__home_tool_rusage_ms;
-    if (!Array.isArray(perf._entries)) perf._entries = [];
+    let perfEntries = [];
+    let resourceTimingBufferSize = 250;
+    let resourceTimingBufferFullHandler = null;
     const origNow = typeof perf.now === 'function' ? perf.now.bind(perf) : () => Date.now();
     // Non-constructor wrapper so `new performance.now()` throws TypeError
     const nonCtorNow = { now() { return origNow(); } }.now;
     perf.now = nonCtorNow;
     if (typeof perf.timeOrigin !== 'number' || !Number.isFinite(perf.timeOrigin) || Math.abs(perf.timeOrigin + perf.now() - Date.now()) > 5000) {
+      const originVal = Date.now() - perf.now();
       try {
-        Object.defineProperty(perf, 'timeOrigin', { value: Date.now() - perf.now(), configurable: true, enumerable: true });
+        Object.defineProperty(perfProto, 'timeOrigin', { get() { return originVal; }, configurable: true, enumerable: true });
       } catch {}
     }
 
@@ -11279,7 +11310,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         } else if (typeof options.type === 'string') {
           this._types.add(options.type);
           if (options.buffered) {
-            const existing = perf._entries.filter(e => e.entryType === options.type);
+            const existing = perfEntries.filter(e => e.entryType === options.type);
             if (existing.length > 0) {
               this._queue.push(...existing);
               if (!this._scheduled) {
@@ -11312,20 +11343,24 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     PerformanceObserver.supportedEntryTypes = Object.freeze(['mark', 'measure', 'resource', 'function', 'http', 'http2', 'net', 'dns', 'gc']);
     globalThis.PerformanceObserver = PerformanceObserver;
 
-    perf._resourceTimingBufferSize = 250;
-    perf.clearResourceTimings = function clearResourceTimings() {
-      perf._entries = perf._entries.filter(e => e.entryType !== 'resource');
+    perfProto.clearResourceTimings = function clearResourceTimings() {
+      perfEntries = perfEntries.filter(e => e.entryType !== 'resource');
     };
-    perf.setResourceTimingBufferSize = function setResourceTimingBufferSize(maxSize) {
+    perfProto.setResourceTimingBufferSize = function setResourceTimingBufferSize(maxSize) {
       // WebIDL unsigned long conversion (ToUint32) (#873)
       const n = Number(maxSize);
-      perf._resourceTimingBufferSize = Number.isFinite(n) && n > 0 ? (n >>> 0) : 0;
+      resourceTimingBufferSize = Number.isFinite(n) && n > 0 ? (n >>> 0) : 0;
     };
-    if (!('onresourcetimingbufferfull' in perf)) {
-      perf.onresourcetimingbufferfull = null;
+    if (!('onresourcetimingbufferfull' in perfProto)) {
+      Object.defineProperty(perfProto, 'onresourcetimingbufferfull', {
+        get() { return resourceTimingBufferFullHandler; },
+        set(fn) { resourceTimingBufferFullHandler = typeof fn === 'function' ? fn : null; },
+        configurable: true,
+        enumerable: true,
+      });
     }
 
-    perf.markResourceTiming = function markResourceTiming(timingInfo, requestedUrl, initiatorType, _global, _cacheMode, bodyInfo, responseStatus) {
+    perfProto.markResourceTiming = function markResourceTiming(timingInfo, requestedUrl, initiatorType, _global, _cacheMode, bodyInfo, responseStatus) {
       const ti = timingInfo && typeof timingInfo === 'object' ? timingInfo : {};
       const bi = bodyInfo && typeof bodyInfo === 'object' ? bodyInfo : {};
       const startTime = typeof ti.startTime === 'number' ? ti.startTime : perf.now();
@@ -11344,17 +11379,17 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         transferSize: Number(bi.encodedBodySize) || 0,
         responseStatus: Number(responseStatus) || 0,
       });
-      const currentResources = perf._entries.reduce((acc, e) => acc + (e.entryType === 'resource' ? 1 : 0), 0);
-      if (currentResources < perf._resourceTimingBufferSize) {
-        perf._entries.push(entry);
-      } else if (typeof perf.onresourcetimingbufferfull === 'function') {
-        try { perf.onresourcetimingbufferfull({ type: 'resourcetimingbufferfull', target: perf }); } catch {}
+      const currentResources = perfEntries.reduce((acc, e) => acc + (e.entryType === 'resource' ? 1 : 0), 0);
+      if (currentResources < resourceTimingBufferSize) {
+        perfEntries.push(entry);
+      } else if (typeof resourceTimingBufferFullHandler === 'function') {
+        try { resourceTimingBufferFullHandler({ type: 'resourcetimingbufferfull', target: perf }); } catch {}
       }
       notifyPerfObservers(entry);
       return entry;
     };
 
-    perf.mark = function mark(name, options) {
+    perfProto.mark = function mark(name, options) {
       const startTime = (options && typeof options.startTime === 'number') ? options.startTime : perf.now();
       const entry = {
         name: String(name),
@@ -11365,18 +11400,18 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, detail: this.detail }; },
       };
       Object.setPrototypeOf(entry, (globalThis.PerformanceMark || PerfEntryBase).prototype);
-      perf._entries.push(entry);
+      perfEntries.push(entry);
       notifyPerfObservers(entry);
       return entry;
     };
-    perf.measure = function measure(name, startOrOptions, endMark) {
+    perfProto.measure = function measure(name, startOrOptions, endMark) {
       let startTime = 0;
       let endTime = perf.now();
       let detail = null;
       const findMarkTime = (markName) => {
-        for (let i = perf._entries.length - 1; i >= 0; i--) {
-          if (perf._entries[i].entryType === 'mark' && perf._entries[i].name === markName) {
-            return perf._entries[i].startTime;
+        for (let i = perfEntries.length - 1; i >= 0; i--) {
+          if (perfEntries[i].entryType === 'mark' && perfEntries[i].name === markName) {
+            return perfEntries[i].startTime;
           }
         }
         return 0;
@@ -11393,11 +11428,11 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
         if (typeof endMark === 'string') endTime = findMarkTime(endMark);
       }
       const entry = new PerformanceMeasure(name, startTime, endTime - startTime, detail);
-      perf._entries.push(entry);
+      perfEntries.push(entry);
       notifyPerfObservers(entry);
       return entry;
     };
-    perf.timerify = function timerify(fn, _options) {
+    perfProto.timerify = function timerify(fn, _options) {
       if (typeof fn !== 'function') {
         throw nodeErr('ERR_INVALID_ARG_TYPE', 'The "fn" argument must be of type function.', TypeError);
       }
@@ -11416,7 +11451,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
             toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; },
           };
           Object.setPrototypeOf(entry, PerfEntryBase.prototype);
-          perf._entries.push(entry);
+          perfEntries.push(entry);
           notifyPerfObservers(entry);
         }
       };
@@ -11424,7 +11459,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       Object.defineProperty(wrapped, 'length', { value: fn.length, configurable: true });
       return wrapped;
     };
-    perf.eventLoopUtilization = function eventLoopUtilization(u1, u2) {
+    perfProto.eventLoopUtilization = function eventLoopUtilization(u1, u2) {
       const wallMs = Math.max(0, perf.now());
       const ru = typeof nativeRusageMs === 'function' ? nativeRusageMs() : null;
       const activeMs = ru ? Math.min(wallMs, Math.max(0, ru.totalMs)) : 0;
@@ -11439,21 +11474,21 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       const sum = idleMs + activeMs;
       return { idle: idleMs, active: activeMs, utilization: sum > 0 ? activeMs / sum : 0 };
     };
-    perf._recordEntry = function _recordEntry(entry) {
-      perf._entries.push(entry);
+    perfProto._recordEntry = function _recordEntry(entry) {
+      perfEntries.push(entry);
       notifyPerfObservers(entry);
       return entry;
     };
-    perf.getEntries = function getEntries() { return perf._entries.slice(); };
-    perf.getEntriesByType = function getEntriesByType(type) { return perf._entries.filter(e => e.entryType === String(type)); };
-    perf.getEntriesByName = function getEntriesByName(name, type) {
-      return perf._entries.filter(e => e.name === String(name) && (type === undefined || e.entryType === String(type)));
+    perfProto.getEntries = function getEntries() { return perfEntries.slice(); };
+    perfProto.getEntriesByType = function getEntriesByType(type) { return perfEntries.filter(e => e.entryType === String(type)); };
+    perfProto.getEntriesByName = function getEntriesByName(name, type) {
+      return perfEntries.filter(e => e.name === String(name) && (type === undefined || e.entryType === String(type)));
     };
-    perf.clearMarks = function clearMarks(name) {
-      perf._entries = perf._entries.filter(e => e.entryType !== 'mark' || (name !== undefined && e.name !== String(name)));
+    perfProto.clearMarks = function clearMarks(name) {
+      perfEntries = perfEntries.filter(e => e.entryType !== 'mark' || (name !== undefined && e.name !== String(name)));
     };
-    perf.clearMeasures = function clearMeasures(name) {
-      perf._entries = perf._entries.filter(e => e.entryType !== 'measure' || (name !== undefined && e.name !== String(name)));
+    perfProto.clearMeasures = function clearMeasures(name) {
+      perfEntries = perfEntries.filter(e => e.entryType !== 'measure' || (name !== undefined && e.name !== String(name)));
     };
 
     // #869: Independent EventLoopDelayMonitor histograms backed by native monotonic nanoseconds
