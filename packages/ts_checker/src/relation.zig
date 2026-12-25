@@ -4040,7 +4040,7 @@ pub const Engine = struct {
 
     /// tsc's getErasedSignature: every type parameter of the signature
     /// becomes `any`.
-    fn eraseSignatureTypeParameters(self: *Engine, signature: TypeId) anyerror!TypeId {
+    pub fn eraseSignatureTypeParameters(self: *Engine, signature: TypeId) anyerror!TypeId {
         const binders = self.signatureTypeParameters(signature);
         if (binders.len == 0 or binders.len > 16) return signature;
         var pairs: [16]TpPair = undefined;

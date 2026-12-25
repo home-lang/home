@@ -74886,6 +74886,7 @@ pub const Checker = struct {
                 // where the derived interface's narrower `()` return
                 // is intentional and tsc emits nothing.
                 if (self.syntheticSignatureMemberName(pm.name)) continue;
+                if (try self.overloadSetMemberRelated(stable_child_members, stable_parent_members, pm)) continue;
                 for (stable_child_members) |cm| {
                     if (cm.name != pm.name) continue;
                     const cm_flags = self.interner.pool.flagsOf(cm.type);
@@ -74923,7 +74924,7 @@ pub const Checker = struct {
                     {
                         break;
                     }
-                    const contextual_generic_relation = try self.contextualGenericHeritageSignatureAssignable(cm.type, pm.type);
+                    const contextual_generic_relation = try self.contextualGenericHeritageSignatureAssignable(cm, pm);
                     const strict_property_signature_mismatch = contextual_generic_relation == null and
                         !cm.is_method and
                         !pm.is_method and
@@ -75578,19 +75579,68 @@ pub const Checker = struct {
         return self.engine.isIdenticalTo(left.type, right.type) catch false;
     }
 
+    /// tsc's signaturesRelatedTo: when either side of a method pair is an
+    /// overload set, each target signature needs one related source signature,
+    /// in any position, compared with type parameters erased. Overloads are
+    /// separate members sharing a name, so a member-by-member walk alone would
+    /// only ever consult the first one.
+    fn overloadSetMemberRelated(
+        self: *Checker,
+        child_members: []const types.ObjectMember,
+        parent_members: []const types.ObjectMember,
+        parent: types.ObjectMember,
+    ) CheckError!bool {
+        if (!self.interner.isSignature(parent.type)) return false;
+        var child_count: usize = 0;
+        for (child_members) |member| {
+            if (member.name != parent.name) continue;
+            if (!self.interner.isSignature(member.type)) return false;
+            child_count += 1;
+        }
+        if (child_count == 0) return false;
+        var parent_count: usize = 0;
+        for (parent_members) |member| {
+            if (member.name == parent.name) parent_count += 1;
+        }
+        if (child_count == 1 and parent_count == 1) return false;
+        var erased_parent = parent;
+        erased_parent.type = self.engine.eraseSignatureTypeParameters(parent.type) catch return error.OutOfMemory;
+        for (child_members) |member| {
+            if (member.name != parent.name) continue;
+            var erased_child = member;
+            erased_child.type = self.engine.eraseSignatureTypeParameters(member.type) catch return error.OutOfMemory;
+            if (try self.heritageMemberRelated(erased_child, erased_parent)) return true;
+        }
+        return false;
+    }
+
+    fn heritageMemberRelated(self: *Checker, child: types.ObjectMember, parent: types.ObjectMember) CheckError!bool {
+        return self.engine.isMemberAssignableTo(child, parent) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidTypeGraph => false,
+            else => unreachable,
+        };
+    }
+
     fn contextualGenericHeritageSignatureAssignable(
         self: *Checker,
-        source_t: TypeId,
-        target_t: TypeId,
+        child: types.ObjectMember,
+        parent: types.ObjectMember,
     ) CheckError!?bool {
-        if (!self.interner.isSignature(source_t) or !self.interner.isSignature(target_t)) return null;
-        const source_params = self.generic_signature_params.get(source_t) orelse return null;
-        if (self.generic_signature_params.get(target_t)) |target_params| {
+        if (!self.interner.isSignature(child.type) or !self.interner.isSignature(parent.type)) return null;
+        const source_params = self.generic_signature_params.get(child.type) orelse return null;
+        if (self.generic_signature_params.get(parent.type)) |target_params| {
             if (source_params.len != target_params.len) return null;
-            return try self.genericSignaturesAlphaAssignable(source_t, target_t, false, true, false);
+            return try self.genericSignaturesAlphaAssignable(child.type, parent.type, false, true, false);
         }
-        const instantiated = try self.instantiateGenericSignatureInContextOf(source_t, target_t);
-        return try self.contextualFunctionSignatureAssignable(instantiated, target_t);
+        const instantiated = try self.instantiateGenericSignatureInContextOf(child.type, parent.type);
+        if (try self.contextualFunctionSignatureAssignable(instantiated, parent.type)) return true;
+        // Method parameters stay bivariant under strictFunctionTypes, so a
+        // constrained parameter may narrow the one it overrides.
+        if (!parent.is_method) return false;
+        var instantiated_child = child;
+        instantiated_child.type = instantiated;
+        return try self.heritageMemberRelated(instantiated_child, parent);
     }
 
     fn strictHeritagePropertySignatureMismatch(
@@ -322580,4 +322630,32 @@ test "checker: configured noLib validates required globals across program provid
     provided.checker.setStrictFlags(.{ .strict_bind_call_apply = true });
     try provided.checker.checkSourceFile(provided.root);
     try T.expectEqual(@as(usize, 0), checkerCountCode(provided, TsCodes.cannot_find_global_type));
+}
+
+test "checker: an overload set may extend an inherited method in any order" {
+    const s = try newSetup(
+        \\interface Options { capture?: boolean }
+        \\interface Event { type: string }
+        \\type Listener = ((event: Event) => void) | { handleEvent(event: Event): void };
+        \\interface Target { listen(type: string, callback: Listener | null, options?: Options | boolean): void }
+        \\interface Events { abort: Event }
+        \\interface Signal extends Target {
+        \\    listen<K extends keyof Events>(type: K, listener: (this: Signal, event: Events[K]) => any, options?: boolean | Options): void;
+        \\    listen(type: string, listener: Listener, options?: boolean | Options): void;
+        \\}
+        \\interface Narrowed extends Target {
+        \\    listen<K extends "abort">(type: K, callback: Listener | null): void;
+        \\}
+        \\interface Two { f(c: string): void; f(c: number): void }
+        \\interface Three extends Two { f(c: boolean): void; f(c: string): void; f(c: number): void }
+        \\interface Wrong extends Two { f(c: boolean): void }
+        \\interface ErasedGeneric extends Two { f<K extends boolean>(c: K): void }
+    );
+    defer destroySetup(s);
+    s.checker.setStrictFlags(.{ .strict_null_checks = true, .no_implicit_any = true, .strict_function_types = true });
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 1), s.checker.diagnostics.items.len);
+    const wrong = s.checker.diagnostics.items[0];
+    try T.expectEqual(TsCodes.interface_incorrectly_extends, wrong.code);
+    try T.expect(std.mem.startsWith(u8, wrong.message, "Interface 'Wrong' incorrectly extends interface 'Two'."));
 }
