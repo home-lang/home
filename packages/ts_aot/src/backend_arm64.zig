@@ -252,6 +252,11 @@ pub const Arm64SsaBackend = struct {
         }
     };
 
+    fn isInstCallLike(inst: ir.Inst) bool {
+        if (inst.op == .set_packed_elem and inst.shape_id == 1) return false;
+        return isCallLike(inst.op);
+    }
+
     fn isCallLike(op: ir.Opcode) bool {
         return switch (op) {
             .call_static,
@@ -434,7 +439,7 @@ pub const Arm64SsaBackend = struct {
                 def_block[iid] = bid;
                 def_pos[iid] = pos;
                 last_use_pos[iid] = pos;
-                if (isCallLike(inst.op)) {
+                if (isInstCallLike(inst)) {
                     has_calls = true;
                     try call_positions.append(self.allocator, pos);
                 }
@@ -507,7 +512,7 @@ pub const Arm64SsaBackend = struct {
                             const mid = blk.insts.items[k];
                             if (mid == cand_id) break;
                             const mi = f.insts.items[mid];
-                            if (!mi.dead and (mi.op == .store_local or isCallLike(mi.op))) {
+                            if (!mi.dead and (mi.op == .store_local or isInstCallLike(mi))) {
                                 clean = false;
                                 break;
                             }
@@ -2080,6 +2085,20 @@ pub const Arm64SsaBackend = struct {
                 if (plan.locs[inst.id] == .none) return;
                 const ra = try self.loadValToReg(plan, inst.a, .x16);
                 const ri = try self.loadValToReg(plan, inst.b, .x8);
+                if (inst.shape_id == 1) {
+                    // Bounds-check eliminated by counted-loop BCE (`0 <= ri < arr.len` proven): 2 insns, 0 branches!
+                    try self.asm_buf.ldrRegMem(.x17, ra, 0);
+                    if (inst.ty == .f64_t) {
+                        const dst_d = destFpReg(plan, inst.id, FP_TMP_A);
+                        try self.emitRaw32(0xFC607800 | (@as(u32, @intFromEnum(ri)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | @as(u32, dst_d));
+                        try self.storeFpRegToVal(plan, inst.id, dst_d);
+                    } else {
+                        const dst = destReg(plan, inst.id, .x16);
+                        try self.emitRaw32(0xF8607800 | (@as(u32, @intFromEnum(ri)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x17)) << 5) | @as(u32, @intFromEnum(dst)));
+                        try self.storeRegToVal(plan, inst.id, dst);
+                    }
+                    return;
+                }
                 // Inline bounds-checked load (ZERO call overhead!):
                 //   ldr x17, [ra, #8]        ; len
                 //   cmp ri, x17
@@ -2108,6 +2127,16 @@ pub const Arm64SsaBackend = struct {
                 }
             },
             .set_packed_elem => {
+                if (inst.shape_id == 1) {
+                    // Bounds-check eliminated by counted-loop BCE (`0 <= rb < arr.len` proven): 2 insns, 0 branches, 0 calls!
+                    // `x16`, `x17`, `x8` are scratch temps never assigned by regalloc, so `ldr x16, [ra, #0]` never clobbers `rb` or `rc`.
+                    const ra = try self.loadValToReg(plan, inst.a, .x16);
+                    const rb = try self.loadValToReg(plan, inst.b, .x17);
+                    const rc = try self.loadValToReg(plan, inst.c, .x8);
+                    try self.asm_buf.ldrRegMem(.x16, ra, 0);
+                    try self.emitRaw32(0xF8207800 | (@as(u32, @intFromEnum(rb)) << 16) | (@as(u32, @intFromEnum(arm64.Assembler.Register.x16)) << 5) | @as(u32, @intFromEnum(rc)));
+                    return;
+                }
                 // Inline fast path when `idx < len` (zero call overhead!)
                 const ra = try self.loadValToReg(plan, inst.a, .x0);
                 const rb = try self.loadValToReg(plan, inst.b, .x1);
