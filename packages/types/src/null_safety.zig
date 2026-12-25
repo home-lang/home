@@ -75,8 +75,8 @@ pub const NullSafetyTracker = struct {
     allocator: std.mem.Allocator,
     /// Nullability state of variables
     var_nullability: std.StringHashMap(Nullability),
-    /// Null-checked variables (in current scope)
-    checked_vars: std.StringHashMap(bool),
+    /// Null-checked variables mapped to the scope depth where the check holds
+    checked_vars: std.StringHashMap(usize),
     /// Function signatures with nullability
     functions: std.StringHashMap(FunctionSignature),
     /// Parameter slices allocated and owned by this tracker (e.g. builtins)
@@ -92,7 +92,7 @@ pub const NullSafetyTracker = struct {
         return .{
             .allocator = allocator,
             .var_nullability = std.StringHashMap(Nullability).init(allocator),
-            .checked_vars = std.StringHashMap(bool).init(allocator),
+            .checked_vars = std.StringHashMap(usize).init(allocator),
             .functions = std.StringHashMap(FunctionSignature).init(allocator),
             .owned_param_slices = std.ArrayList([]Nullability).empty,
             .errors = std.ArrayList(NullSafetyError).empty,
@@ -205,9 +205,9 @@ pub const NullSafetyTracker = struct {
         try self.setNullability(target_var, source_nullability);
     }
 
-    /// Record that a variable was null-checked
+    /// Record that a variable was null-checked in the current scope
     pub fn recordNullCheck(self: *NullSafetyTracker, var_name: []const u8) !void {
-        try self.checked_vars.put(var_name, true);
+        try self.checked_vars.put(var_name, self.scope_depth);
 
         // Update nullability to non-null in this scope
         try self.setNullability(var_name, .NonNull);
@@ -223,14 +223,28 @@ pub const NullSafetyTracker = struct {
         self.scope_depth += 1;
     }
 
-    /// Exit current scope
+    /// Exit current scope and expire null checks introduced at this depth
     pub fn exitScope(self: *NullSafetyTracker) void {
-        if (self.scope_depth > 0) {
-            self.scope_depth -= 1;
-            // Clear null checks when exiting scope
-            if (self.scope_depth == 0) {
-                self.clearNullChecks();
+        if (self.scope_depth == 0) return;
+        const exiting_depth = self.scope_depth;
+        self.scope_depth -= 1;
+
+        var expired = std.ArrayList([]const u8).empty;
+        defer expired.deinit(self.allocator);
+        var it = self.checked_vars.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* >= exiting_depth) {
+                expired.append(self.allocator, entry.key_ptr.*) catch break;
             }
+        }
+        for (expired.items) |name| {
+            _ = self.checked_vars.remove(name);
+            if (self.var_nullability.getPtr(name)) |n| {
+                if (n.* == .NonNull) n.* = .Nullable;
+            }
+        }
+        if (self.scope_depth == 0) {
+            self.clearNullChecks();
         }
     }
 
@@ -248,9 +262,9 @@ pub const NullSafetyTracker = struct {
             return NullableType.nullable(Type.Int);
         };
 
-        // Check argument count
+        // Check argument count (preserve declared return nullability on arity mismatch)
         if (args.len != func.param_nullability.len) {
-            return NullableType.nonNull(Type.Int); // Error handled elsewhere
+            return NullableType.init(func.return_type, func.return_nullability);
         }
 
         // Check each parameter
@@ -328,10 +342,12 @@ pub const NullSafetyTracker = struct {
     }
 
     fn addError(self: *NullSafetyTracker, err: NullSafetyError) !void {
+        errdefer self.allocator.free(err.message);
         try self.errors.append(self.allocator, err);
     }
 
     fn addWarning(self: *NullSafetyTracker, warning: NullSafetyWarning) !void {
+        errdefer self.allocator.free(warning.message);
         try self.warnings.append(self.allocator, warning);
     }
 

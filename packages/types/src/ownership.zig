@@ -153,13 +153,18 @@ pub const OwnershipTracker = struct {
         self.current_scope -= 1;
     }
 
+    fn recordError(self: *OwnershipTracker, msg: []const u8, loc: ast.SourceLocation) !void {
+        errdefer self.allocator.free(msg);
+        try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+    }
+
     /// Check if a variable can be used (not moved)
     pub fn checkUse(self: *OwnershipTracker, name: []const u8, loc: ast.SourceLocation) !void {
         const info = self.variables.get(name) orelse return;
 
         if (info.state == .Moved) {
             const msg = try std.fmt.allocPrint(self.allocator, "Use of moved value '{s}'", .{name});
-            try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+            try self.recordError(msg, loc);
             return error.UseAfterMove;
         }
     }
@@ -186,7 +191,7 @@ pub const OwnershipTracker = struct {
                 "Use of moved value '{s}' (previously moved at line {d})",
                 .{ name, info.location.line },
             );
-            try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+            try self.recordError(msg, loc);
             return error.UseAfterMove;
         }
 
@@ -199,7 +204,7 @@ pub const OwnershipTracker = struct {
                 "Cannot move '{s}' because it is borrowed {s} at line {d}",
                 .{ name, borrow_kind, first_borrow.location.line },
             );
-            try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+            try self.recordError(msg, loc);
             return error.MutBorrowWhileBorrowed;
         }
 
@@ -214,31 +219,42 @@ pub const OwnershipTracker = struct {
     /// Primitive types and small value types are Copy (not movable).
     /// Heap-allocated and compound types are movable and subject to ownership rules.
     fn isMovable(self: *OwnershipTracker, typ: Type) bool {
-        _ = self;
         return switch (typ) {
             // Primitive scalar types are implicitly Copy — assigning them copies
             // the bits, so there is no ownership transfer.
-            .Int, .I8, .I16, .I32, .I64,
-            .U8, .U16, .U32, .U64,
+            .Int, .I8, .I16, .I32, .I64, .I128,
+            .U8, .U16, .U32, .U64, .U128,
             .Float, .F32, .F64,
-            .Bool, .Void,
+            .Bool, .Void, .Never,
             => false,
 
             // References are Copy (the pointer value is copied).
             .Reference, .MutableReference => false,
 
-            // Heap-owning types: String, Array, Map, structs, and Result types
+            // Heap-owning types: String, Array, Map, structs, unions, futures, and Result types
             // transfer ownership on assignment.
-            .String, .Array, .Map, .Struct, .Result => true,
+            .String, .Array, .Map, .Struct, .Union, .Future, .Result => true,
 
-            // Tuples are movable if they could contain non-Copy fields.
-            .Tuple => true,
+            // Tuples are movable iff any element type is movable.
+            .Tuple => |tup| blk: {
+                for (tup.element_types) |elem| {
+                    if (self.isMovable(elem)) break :blk true;
+                }
+                break :blk false;
+            },
 
-            // Optional wraps another type — movable if the inner type is.
-            .Optional => true,
+            // Optional wraps another type — movable iff the inner type is.
+            .Optional => |inner| self.isMovable(inner.*),
 
-            // Enums without data are Copy; with data they are movable.
-            .Enum => true,
+            // Enums without movable payload data are Copy; with movable data they move.
+            .Enum => |e| blk: {
+                for (e.variants) |v| {
+                    if (v.data_type) |dt| {
+                        if (self.isMovable(dt)) break :blk true;
+                    }
+                }
+                break :blk false;
+            },
 
             // Generic / unresolved types — conservatively treat as movable so
             // ownership violations surface early rather than being silently missed.
@@ -283,7 +299,7 @@ pub const OwnershipTracker = struct {
                             "Cannot borrow '{s}' as immutable while it is mutably borrowed at line {d}",
                             .{ name, b.location.line },
                         );
-                        try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+                        try self.recordError(msg, loc);
                         return error.BorrowWhileMutablyBorrowed;
                     }
                 }
@@ -294,7 +310,7 @@ pub const OwnershipTracker = struct {
                     "Cannot borrow moved value '{s}' (moved at line {d})",
                     .{ name, info.location.line },
                 );
-                try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+                try self.recordError(msg, loc);
                 return error.UseAfterMove;
             },
         }
@@ -316,13 +332,13 @@ pub const OwnershipTracker = struct {
             },
             .Borrowed => {
                 // Report the first conflicting immutable borrow
-                const first_borrow = info.borrows.items[0];
+                const borrow_line: usize = if (info.borrows.items.len > 0) info.borrows.items[0].location.line else info.location.line;
                 const msg = try std.fmt.allocPrint(
                     self.allocator,
                     "Cannot borrow '{s}' as mutable while it is borrowed at line {d}",
-                    .{ name, first_borrow.location.line },
+                    .{ name, borrow_line },
                 );
-                try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+                try self.recordError(msg, loc);
                 return error.MutBorrowWhileBorrowed;
             },
             .MutBorrowed => {
@@ -334,7 +350,7 @@ pub const OwnershipTracker = struct {
                             "Cannot borrow '{s}' as mutable more than once (first mutable borrow at line {d})",
                             .{ name, b.location.line },
                         );
-                        try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+                        try self.recordError(msg, loc);
                         return error.MultipleMutableBorrows;
                     }
                 }
@@ -345,7 +361,7 @@ pub const OwnershipTracker = struct {
                     "Cannot borrow moved value '{s}' (moved at line {d})",
                     .{ name, info.location.line },
                 );
-                try self.errors.append(self.allocator, .{ .message = msg, .loc = loc });
+                try self.recordError(msg, loc);
                 return error.UseAfterMove;
             },
         }

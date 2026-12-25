@@ -32,39 +32,43 @@ pub const TypeInterner = struct {
     }
 
     /// Intern a type, returning canonical pointer.
-    /// Verifies structural equality on hash hit to handle collisions.
+    /// Open-addresses on hash collisions so distinct types never evict each other.
     pub fn intern(self: *TypeInterner, ty: Type) !*Type {
         var hash_val = hashType(&ty);
 
-        if (self.types.get(hash_val)) |existing| {
-            // Verify the existing type structurally matches to guard
-            // against hash collisions returning wrong canonical type.
+        while (self.types.get(hash_val)) |existing| {
             if (existing.equals(ty)) {
                 return existing;
             }
-            // Hash collision — probe with a secondary hash to avoid
-            // evicting the existing entry.
-            hash_val ^= hash_val >> 16;
-            hash_val *%= 0x9E3779B97F4A7C15;
-            if (self.types.get(hash_val)) |existing2| {
-                if (existing2.equals(ty)) {
-                    return existing2;
-                }
-            }
+            hash_val = mixHash(hash_val);
         }
 
         const interned = try self.allocator.create(Type);
+        errdefer self.allocator.destroy(interned);
         interned.* = ty;
-        try self.types.put(hash_val, interned);
         try self.all_types.append(self.allocator, interned);
+        errdefer _ = self.all_types.pop();
+        try self.types.put(hash_val, interned);
         return interned;
     }
 
-    /// Hash a type for interning
+    fn mixHash(h: u64) u64 {
+        var x = h ^ (h >> 30);
+        x *%= 0xbf58476d1ce4e5b9;
+        x ^= x >> 27;
+        x *%= 0x94d049bb133111eb;
+        return x ^ (x >> 31) ^ 0x9E3779B97F4A7C15;
+    }
+
+    /// Hash a type for interning across all Type variants
     fn hashType(ty: *const Type) u64 {
         var hasher = std.hash.Wyhash.init(0);
 
         switch (ty.*) {
+            .TypeVar => |tv| {
+                hasher.update("TypeVar");
+                hasher.update(std.mem.asBytes(&tv.id));
+            },
             .Int => hasher.update("Int"),
             .I8 => hasher.update("I8"),
             .I16 => hasher.update("I16"),
@@ -88,13 +92,44 @@ pub const TypeInterner = struct {
                 hasher.update("Array");
                 hasher.update(std.mem.asBytes(&hashType(arr.element_type)));
             },
+            .Map => |m| {
+                hasher.update("Map");
+                hasher.update(std.mem.asBytes(&hashType(m.key_type)));
+                hasher.update(std.mem.asBytes(&hashType(m.value_type)));
+            },
+            .Function => |f| {
+                hasher.update("Function");
+                for (f.params) |p| {
+                    hasher.update(std.mem.asBytes(&hashType(&p)));
+                }
+                hasher.update(std.mem.asBytes(&hashType(f.return_type)));
+            },
             .Optional => |opt| {
                 hasher.update("Optional");
                 hasher.update(std.mem.asBytes(&hashType(opt)));
             },
+            .Future => |fut| {
+                hasher.update("Future");
+                hasher.update(std.mem.asBytes(&hashType(fut)));
+            },
+            .Result => |res| {
+                hasher.update("Result");
+                hasher.update(std.mem.asBytes(&hashType(res.ok_type)));
+                hasher.update(std.mem.asBytes(&hashType(res.err_type)));
+            },
+            .Tuple => |tup| {
+                hasher.update("Tuple");
+                for (tup.element_types) |et| {
+                    hasher.update(std.mem.asBytes(&hashType(&et)));
+                }
+            },
             .Reference => |ref| {
                 hasher.update("Reference");
                 hasher.update(std.mem.asBytes(&hashType(ref)));
+            },
+            .MutableReference => |mref| {
+                hasher.update("MutableReference");
+                hasher.update(std.mem.asBytes(&hashType(mref)));
             },
             .Struct => |s| {
                 hasher.update("Struct");
@@ -104,7 +139,21 @@ pub const TypeInterner = struct {
                 hasher.update("Enum");
                 hasher.update(e.name);
             },
-            else => hasher.update("Other"),
+            .Union => |u| {
+                hasher.update("Union");
+                hasher.update(u.name);
+            },
+            .Generic => |g| {
+                hasher.update("Generic");
+                hasher.update(g.name);
+            },
+            .Keyof => |k| {
+                hasher.update("Keyof");
+                hasher.update(std.mem.asBytes(&hashType(k)));
+            },
+            else => {
+                hasher.update(@tagName(ty.*));
+            },
         }
 
         return hasher.final();

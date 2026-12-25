@@ -86,14 +86,17 @@ pub const PhysicalAddress = packed struct {
     }
 
     pub fn alignDown(self: PhysicalAddress, alignment: u64) PhysicalAddress {
+        if (alignment == 0) return self;
         return .{ .value = self.value & ~(alignment - 1) };
     }
 
     pub fn alignUp(self: PhysicalAddress, alignment: u64) PhysicalAddress {
-        return .{ .value = (self.value + alignment - 1) & ~(alignment - 1) };
+        if (alignment == 0) return self;
+        return .{ .value = (self.value + (alignment - 1)) & ~(alignment - 1) };
     }
 
     pub fn isAligned(self: PhysicalAddress, alignment: u64) bool {
+        if (alignment == 0) return false;
         return (self.value & (alignment - 1)) == 0;
     }
 
@@ -130,11 +133,13 @@ pub const VirtualAddress = packed struct {
     }
 
     pub fn alignDown(self: VirtualAddress, alignment: u64) VirtualAddress {
+        if (alignment == 0) return self;
         return .{ .value = self.value & ~(alignment - 1) };
     }
 
     pub fn alignUp(self: VirtualAddress, alignment: u64) VirtualAddress {
-        return .{ .value = (self.value + alignment - 1) & ~(alignment - 1) };
+        if (alignment == 0) return self;
+        return .{ .value = (self.value + (alignment - 1)) & ~(alignment - 1) };
     }
 
     pub fn format(
@@ -167,9 +172,13 @@ pub fn PhysicalPtr(comptime T: type) type {
         }
 
         pub fn offset(self: @This(), n: isize) @This() {
-            const stride = @sizeOf(T);
-            const byte_offset = @as(i64, n) * @as(i64, stride);
-            return .{ .address = PhysicalAddress.init(@intCast(@as(i64, @intCast(self.address.value)) + byte_offset)) };
+            const stride: u64 = @sizeOf(T);
+            const delta: u64 = @as(u64, @abs(n)) * stride;
+            const next_addr: u64 = if (n >= 0)
+                self.address.value + delta
+            else
+                self.address.value - delta;
+            return .{ .address = PhysicalAddress.init(next_addr) };
         }
     };
 }
@@ -202,27 +211,15 @@ pub fn Volatile(comptime T: type) type {
         }
 
         pub fn setBits(self: @This(), mask: T) void {
-            self.modify(struct {
-                fn set(val: T) T {
-                    return val | mask;
-                }
-            }.set);
+            self.write(self.read() | mask);
         }
 
         pub fn clearBits(self: @This(), mask: T) void {
-            self.modify(struct {
-                fn clear(val: T) T {
-                    return val & ~mask;
-                }
-            }.clear);
+            self.write(self.read() & ~mask);
         }
 
         pub fn toggleBits(self: @This(), mask: T) void {
-            self.modify(struct {
-                fn toggle(val: T) T {
-                    return val ^ mask;
-                }
-            }.toggle);
+            self.write(self.read() ^ mask);
         }
     };
 }
@@ -338,19 +335,25 @@ pub fn DmaBuffer(comptime T: type) type {
 
 /// Bit field for register manipulation
 pub fn BitField(comptime T: type, comptime shift: comptime_int, comptime width: comptime_int) type {
-    const mask = (@as(T, 1) << width) - 1;
+    if (width <= 0 or shift < 0 or shift + width > @bitSizeOf(T)) {
+        @compileError("BitField shift/width out of range for target type");
+    }
+    const field_mask: T = if (width == @bitSizeOf(T))
+        ~@as(T, 0)
+    else
+        (@as(T, 1) << width) - 1;
 
     return struct {
         pub fn get(value: T) T {
-            return (value >> shift) & mask;
+            return (value >> shift) & field_mask;
         }
 
         pub fn set(value: T, field_value: T) T {
-            return (value & ~(mask << shift)) | ((field_value & mask) << shift);
+            return (value & ~(field_mask << shift)) | ((field_value & field_mask) << shift);
         }
 
         pub fn mask() T {
-            return mask << shift;
+            return field_mask << shift;
         }
     };
 }
@@ -413,7 +416,7 @@ test "physical vs virtual addresses" {
 
 test "aligned types" {
     const PageBuffer = PageAligned([4096]u8);
-    var buffer = PageBuffer.init([_]u8{0} ** 4096);
+    var buffer = PageBuffer.init(@splat(0));
 
     try Basics.testing.expectEqual(@as(usize, 4096), PageBuffer.getAlignment());
     try Basics.testing.expectEqual(@as(usize, 0), @intFromPtr(buffer.getPtr()) % 4096);
@@ -436,6 +439,7 @@ test "type-safe handles" {
     const thread_handle = ThreadHandle.init(456);
 
     try Basics.testing.expect(proc_handle.isValid());
+    try Basics.testing.expect(thread_handle.isValid());
     try Basics.testing.expectEqual(@as(u32, 123), proc_handle.toRaw());
 
     // These are different types, cannot be mixed
