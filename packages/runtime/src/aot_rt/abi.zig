@@ -2175,6 +2175,28 @@ pub export fn __home_rt_json_parse_arr_i64(s_opt: ?*const SimpleStr) callconv(.c
     return out;
 }
 
+pub export fn __home_rt_json_parse_arr_f64(s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
+    const out = __home_rt_packed_arr_new(8) orelse return null;
+    const s = if (s_opt) |p| p.slice() else return out;
+    var pos: usize = 0;
+    jsonSkipWs(s, &pos);
+    if (pos >= s.len or s[pos] != '[') return out;
+    pos += 1;
+    while (pos < s.len) {
+        jsonSkipWs(s, &pos);
+        if (pos >= s.len or s[pos] == ']') break;
+        const start = pos;
+        while (pos < s.len and s[pos] != ',' and s[pos] != ']' and s[pos] != ' ' and s[pos] != '\t' and s[pos] != '\n' and s[pos] != '\r') pos += 1;
+        if (pos > start) {
+            const fv = std.fmt.parseFloat(f64, s[start..pos]) catch 0.0;
+            _ = __home_rt_packed_arr_push(out, @bitCast(fv));
+        }
+        jsonSkipWs(s, &pos);
+        if (pos < s.len and s[pos] == ',') pos += 1;
+    }
+    return out;
+}
+
 pub export fn __home_rt_json_parse_arr_str(s_opt: ?*const SimpleStr) callconv(.c) ?*PackedArray {
     const out = __home_rt_packed_arr_new(8) orelse return null;
     const s = if (s_opt) |p| p.slice() else return out;
@@ -2755,6 +2777,47 @@ pub export fn __home_rt_regex_match(
     return out;
 }
 
+pub export fn __home_rt_regex_split(
+    bc_opt: ?*const SimpleStr,
+    flags_bits: i64,
+    input_opt: ?*const SimpleStr,
+    max_items: i64,
+) callconv(.c) ?*PackedArray {
+    const out = __home_rt_packed_arr_new(4) orelse return null;
+    const bc = (bc_opt orelse return out).slice();
+    const input = if (input_opt) |p| p.slice() else "";
+    if (max_items == 0) return out;
+    const icase = (flags_bits & 1) != 0;
+    const multiline = (flags_bits & 2) != 0;
+    const dot_all = (flags_bits & 4) != 0;
+    const lim: usize = if (max_items > 0) @intCast(max_items) else std.math.maxInt(usize);
+    var prev: usize = 0;
+    var pos: usize = 0;
+    while (pos <= input.len and out.len < lim) {
+        if (rxMatchAt(bc, input, pos, icase, multiline, dot_all)) |end_p| {
+            if (end_p == pos and (pos == prev or pos == input.len)) {
+                pos += 1;
+                continue;
+            }
+            const seg = input[prev..pos];
+            if (__home_rt_str_from_lit(if (seg.len > 0) seg.ptr else "".ptr, seg.len)) |sp| {
+                _ = __home_rt_packed_arr_push(out, @intFromPtr(sp));
+            }
+            prev = end_p;
+            pos = if (end_p > pos) end_p else pos + 1;
+        } else {
+            pos += 1;
+        }
+    }
+    if (out.len < lim) {
+        const tail = input[prev..];
+        if (__home_rt_str_from_lit(if (tail.len > 0) tail.ptr else "".ptr, tail.len)) |sp| {
+            _ = __home_rt_packed_arr_push(out, @intFromPtr(sp));
+        }
+    }
+    return out;
+}
+
 /// Runtime-free module-level mutable global slots (shared across `main()`, `__mod_init_*`, and all functions/methods).
 var g_module_globals: [1024]u64 = @splat(0);
 
@@ -3056,4 +3119,7 @@ test "libhome-aot-rt ABI: objects, IC, arrays, strings, operators, exceptions, p
     try testing.expectEqualStrings("10,7,7", __home_rt_packed_arr_join(jp_arr, null, 0).?.slice());
     _ = __home_rt_packed_arr_copy_within(jp_arr, 1, 0, 2);
     try testing.expectEqualStrings("10,10,7", __home_rt_packed_arr_join(jp_arr, null, 0).?.slice());
+    const jp_farr = __home_rt_json_parse_arr_f64(__home_rt_str_from_lit("[1.5, -2.25]", 12)).?;
+    try testing.expectEqual(@as(u64, 2), jp_farr.len);
+    try testing.expectEqual(@as(f64, -2.25), @as(f64, @bitCast(jp_farr.data.?[1])));
 }

@@ -3601,9 +3601,16 @@ const FnBuilder = struct {
                                 if (trimmed.len > 0 and trimmed[0] == '[') {
                                     const inner = std.mem.trimStart(u8, trimmed[1..], " \t\n\r");
                                     const is_str_arr = inner.len > 0 and inner[0] == '"';
+                                    const is_flt_arr = !is_str_arr and (std.mem.indexOfAny(u8, trimmed, ".eE") != null);
                                     const sp = try self.f.emitCallArgs(&.{sv});
-                                    const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol(if (is_str_arr) "__home_rt_json_parse_arr_str" else "__home_rt_json_parse_arr_i64"), .args_start = sp.start, .args_len = sp.len });
-                                    try self.array_elem_types.put(res, if (is_str_arr) .js_string_t else .i64_t);
+                                    const parse_sym = if (is_str_arr)
+                                        "__home_rt_json_parse_arr_str"
+                                    else if (is_flt_arr)
+                                        "__home_rt_json_parse_arr_f64"
+                                    else
+                                        "__home_rt_json_parse_arr_i64";
+                                    const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol(parse_sym), .args_start = sp.start, .args_len = sp.len });
+                                    try self.array_elem_types.put(res, if (is_str_arr) .js_string_t else if (is_flt_arr) .f64_t else .i64_t);
                                     return res;
                                 }
                                 if (std.mem.eql(u8, trimmed, "true") or std.mem.eql(u8, trimmed, "false")) {
@@ -4204,8 +4211,29 @@ const FnBuilder = struct {
                             return self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_string_t, .symbol = try self.f.internSymbol("__home_rt_str_replace"), .args_start = sp.start, .args_len = sp.len });
                         }
                         if (std.mem.eql(u8, mname, "split") and lowered_args.items.len >= 1) {
-                            const sp = try self.f.emitCallArgs(&.{ recv, lowered_args.items[0] });
-                            const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_str_split"), .args_start = sp.start, .args_len = sp.len });
+                            const sep_v = lowered_args.items[0];
+                            if (self.regex_ids.get(sep_v)) |rx_id| {
+                                const rx = &self.const_pool.regexes.items[rx_id];
+                                var flags_bits: i64 = 0;
+                                if (rx.flags.ignore_case) flags_bits |= 1;
+                                if (rx.flags.multiline) flags_bits |= 2;
+                                if (rx.flags.dot_all) flags_bits |= 4;
+                                const fb_v = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = flags_bits });
+                                const lim_v = if (lowered_args.items.len >= 2)
+                                    lowered_args.items[1]
+                                else
+                                    try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = -1 });
+                                const sp = try self.f.emitCallArgs(&.{ sep_v, fb_v, recv, lim_v });
+                                const res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_regex_split"), .args_start = sp.start, .args_len = sp.len });
+                                try self.array_elem_types.put(res, .js_string_t);
+                                return res;
+                            }
+                            const sp = try self.f.emitCallArgs(&.{ recv, sep_v });
+                            var res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .call_static, .ty = .js_array_t, .symbol = try self.f.internSymbol("__home_rt_str_split"), .args_start = sp.start, .args_len = sp.len });
+                            if (lowered_args.items.len >= 2) {
+                                const z0 = try self.f.emit(self.cur_block, .{ .id = 0, .op = .const_i64, .ty = .i64_t, .imm_i64 = 0 });
+                                res = try self.f.emit(self.cur_block, .{ .id = 0, .op = .packed_array_slice, .ty = .js_array_t, .a = res, .b = z0, .c = lowered_args.items[1] });
+                            }
                             try self.array_elem_types.put(res, .js_string_t);
                             return res;
                         }
