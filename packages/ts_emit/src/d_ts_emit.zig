@@ -2680,13 +2680,72 @@ pub const Emitter = struct {
             },
             .tuple_type => {
                 const elems = hir_mod.tupleTypeElements(self.hir, node);
+                const labels = hir_mod.tupleTypeLabels(self.hir, node);
+                const multiline = elems.len > 0 and self.tupleSpansLines(span);
                 try self.write("[");
+                if (multiline) self.depth += 1;
                 for (elems, 0..) |e, i| {
-                    if (i > 0) try self.write(", ");
-                    try self.emitTypeNode(e);
+                    if (i > 0) try self.write(if (multiline) "," else ", ");
+                    if (multiline) {
+                        try self.write(self.options.newline);
+                        try self.indent();
+                    }
+                    const label = if (i < labels.len) self.interner.get(labels[i]) else "";
+                    if (label.len > 0) try self.emitNamedTupleMember(label, e) else try self.emitTypeNode(e);
+                }
+                if (multiline) {
+                    self.depth -= 1;
+                    try self.write(self.options.newline);
+                    try self.indent();
                 }
                 try self.write("]");
             },
+            .optional_type => {
+                try self.emitTypeNode(hir_mod.optionalTypeOf(self.hir, node).operand);
+                try self.write("?");
+            },
+            .rest_type => {
+                try self.write("...");
+                try self.emitTypeNode(hir_mod.restTypeOf(self.hir, node).operand);
+            },
+            .readonly_type => {
+                try self.write("readonly ");
+                try self.emitTypeNode(hir_mod.readonlyTypeOf(self.hir, node).operand);
+            },
+            .infer_type => {
+                const inf = hir_mod.inferTypeOf(self.hir, node);
+                try self.write("infer ");
+                try self.write(self.interner.get(inf.name));
+                if (inf.constraint != hir_mod.none_node_id) {
+                    try self.write(" extends ");
+                    try self.emitTypeNode(inf.constraint);
+                }
+            },
+            .type_predicate_type => {
+                const p = hir_mod.typePredicateOf(self.hir, node);
+                if (p.is_asserts) try self.write("asserts ");
+                try self.write(self.interner.get(p.param_name));
+                if (p.target_type != hir_mod.none_node_id) {
+                    try self.write(" is ");
+                    try self.emitTypeNode(p.target_type);
+                }
+            },
+            .template_literal_type => {
+                const texts = hir_mod.templateLiteralTypeTexts(self.hir, node);
+                const types = hir_mod.templateLiteralTypeTypes(self.hir, node);
+                try self.write("`");
+                for (texts, 0..) |text, i| {
+                    // The parser stores the raw source text, escapes included.
+                    try self.write(self.interner.get(hir_mod.literalStringOf(self.hir, text).value));
+                    if (i < types.len) {
+                        try self.write("${");
+                        try self.emitTypeNode(types[i]);
+                        try self.write("}");
+                    }
+                }
+                try self.write("`");
+            },
+            .mapped_type => try self.emitMappedType(node),
             .keyof_type => {
                 const k = hir_mod.keyofTypeOf(self.hir, node);
                 try self.write("keyof ");
@@ -2767,6 +2826,7 @@ pub const Emitter = struct {
             },
             .fn_type, .constructor_type => {
                 const ft = hir_mod.fnTypeOf(self.hir, node);
+                if (ft.is_abstract_constructor) try self.write("abstract ");
                 if (ft.is_constructor) try self.write("new ");
                 try self.emitTypeParameters(self.hir.childSlice(ft.type_params_start, ft.type_params_len));
                 try self.write("(");
@@ -2785,9 +2845,90 @@ pub const Emitter = struct {
                     try self.write("void");
                 }
             },
-            else => try self.write("unknown"),
+            // Never publish `unknown` for a type the source spells out.
+            else => try self.write(self.sourceSlice(span) orelse "unknown"),
         }
         try self.mapAt(span.end);
+    }
+
+    fn sourceSlice(self: *const Emitter, span: hir_mod.Span) ?[]const u8 {
+        const src = self.source orelse return null;
+        if (span.start >= span.end or span.end > src.len) return null;
+        return src[span.start..span.end];
+    }
+
+    /// TypeScript prints a tuple on one line only when the source has it on
+    /// one line, counting the whitespace before its `[`.
+    fn tupleSpansLines(self: *const Emitter, span: hir_mod.Span) bool {
+        const src = self.source orelse return false;
+        if (span.end > src.len) return false;
+        var start: usize = span.start;
+        while (start > 0 and std.ascii.isWhitespace(src[start - 1])) start -= 1;
+        return std.mem.indexOfAny(u8, src[start..span.end], "\r\n") != null;
+    }
+
+    /// `label: T`, `label?: T` or `...label: T`.
+    fn emitNamedTupleMember(self: *Emitter, label: []const u8, element: NodeId) anyerror!void {
+        var operand = element;
+        if (self.hir.kindOf(operand) == .rest_type) {
+            try self.write("...");
+            operand = hir_mod.restTypeOf(self.hir, operand).operand;
+        }
+        try self.write(label);
+        if (self.hir.kindOf(operand) == .optional_type) {
+            try self.write("?");
+            operand = hir_mod.optionalTypeOf(self.hir, operand).operand;
+        }
+        try self.write(": ");
+        try self.emitTypeNode(operand);
+    }
+
+    fn emitMappedType(self: *Emitter, node: NodeId) anyerror!void {
+        const m = hir_mod.mappedTypeOf(self.hir, node);
+        const span = self.hir.spanOf(node);
+        const key_span = self.hir.spanOf(m.type_param);
+        const multiline = self.options.multiline_object_types;
+        try self.write("{");
+        self.depth += 1;
+        if (multiline) {
+            try self.write(self.options.newline);
+            try self.indent();
+        } else try self.write(" ");
+        // HIR does not tell `+readonly` and `+?` from `readonly` and `?`.
+        if (m.readonly != 0) {
+            const sign = if (m.readonly == 2) "-" else if (self.findCharInSource(span.start, key_span.start, '+') != null) "+" else "";
+            try self.write(sign);
+            try self.write("readonly ");
+        }
+        try self.write("[");
+        try self.mapAt(key_span.start);
+        try self.write(self.interner.get(hir_mod.typeParameterOf(self.hir, m.type_param).name));
+        try self.write(" in ");
+        try self.emitTypeNode(m.constraint);
+        var after_key = self.hir.spanOf(m.constraint).end;
+        if (m.remap != hir_mod.none_node_id) {
+            try self.write(" as ");
+            try self.emitTypeNode(m.remap);
+            after_key = self.hir.spanOf(m.remap).end;
+        }
+        try self.write("]");
+        const value_start = if (m.value != hir_mod.none_node_id) self.hir.spanOf(m.value).start else span.end;
+        if (m.optional != 0) {
+            const sign = if (m.optional == 2) "-" else if (self.findCharInSource(after_key, value_start, '+') != null) "+" else "";
+            try self.write(sign);
+            try self.write("?");
+        }
+        try self.write(": ");
+        // A mapped type without a template means `any`. TypeScript prints
+        // nothing here, which leaves a declaration that does not parse.
+        if (m.value != hir_mod.none_node_id) try self.emitTypeNode(m.value) else try self.write("any");
+        try self.write(";");
+        self.depth -= 1;
+        if (multiline) {
+            try self.write(self.options.newline);
+            try self.indent();
+        } else try self.write(" ");
+        try self.write("}");
     }
 
     /// `extends` clause expression — emit as a type reference.
@@ -3612,6 +3753,77 @@ test "d.ts: written type parentheses survive declaration emission" {
         \\export type Keys<T> = keyof (T | string);
         \\export type Nested = ((string | number));
         \\export type Chosen<T> = (T extends string ? 1 : 2) extends 1 ? "y" : "n";
+        \\
+    );
+}
+
+test "d.ts: mapped types keep their modifiers and key remapping" {
+    try expectEmitUnchanged(
+        \\export type M<T> = {
+        \\    readonly [K in keyof T]?: T[K];
+        \\};
+        \\export type Strip<T> = {
+        \\    -readonly [K in keyof T]-?: T[K];
+        \\};
+        \\export type Add<T> = {
+        \\    +readonly [K in keyof T]+?: T[K];
+        \\};
+        \\export type Getters<T> = {
+        \\    [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K];
+        \\};
+        \\export type Outer = {
+        \\    [K in "a" | "b"]: {
+        \\        [J in "c"]: K;
+        \\    };
+        \\};
+        \\
+    );
+}
+
+test "d.ts: template literal types are printed" {
+    try expectEmitUnchanged(
+        \\export type T1 = `a${string}`;
+        \\export type T2 = `plain`;
+        \\export type T3<A extends string> = `x${`y${A}`}z`;
+        \\export type T4 = `a\n\`${number}\${`;
+        \\
+    );
+}
+
+test "d.ts: type predicates are printed" {
+    try expectEmitUnchanged(
+        \\export declare function isS(x: unknown): x is string;
+        \\export declare function assertS(x: unknown): asserts x is string;
+        \\export declare function assertAny(x: unknown): asserts x;
+        \\export declare class C {
+        \\    isC(): this is C;
+        \\    assertC(): asserts this;
+        \\}
+        \\export type Guard = (x: unknown) => x is string;
+        \\
+    );
+}
+
+test "d.ts: infer types are printed" {
+    try expectEmitUnchanged(
+        \\export type Item<T> = T extends (infer U)[] ? U : never;
+        \\export type Call<T> = T extends (...args: infer A) => infer R ? [A, R] : never;
+        \\export type Head<T> = T extends [infer H extends string, ...infer R] ? H : never;
+        \\export type Split<S extends string> = S extends `${infer H}.${infer R}` ? [H, ...Split<R>] : [S];
+        \\export type Ctor<T> = T extends abstract new (...args: infer P) => any ? P : never;
+        \\
+    );
+}
+
+test "d.ts: readonly types and tuple elements are printed" {
+    try expectEmitUnchanged(
+        \\export type R = readonly string[];
+        \\export type Named = readonly [a: string, b?: number, ...c: boolean[]];
+        \\export type Plain = [string, number?, ...boolean[]];
+        \\export type Lines = [
+        \\    a: string,
+        \\    b: number
+        \\];
         \\
     );
 }
