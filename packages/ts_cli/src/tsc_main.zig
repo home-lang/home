@@ -450,7 +450,7 @@ fn loadBuildGraphs(gpa: std.mem.Allocator, arena: std.mem.Allocator, roots: []co
 
 fn resolveBuildGraphConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, path: []const u8, parsed: tsconfig_mod.TsConfig, dependencies: *std.ArrayListUnmanaged([]const u8)) !tsconfig_mod.TsConfig {
     if (parsed.extends.len == 0) return parsed;
-    var fs = ResolverRealFs.init(gpa);
+    const fs = try ResolverRealFs.init(gpa);
     defer fs.deinit();
     const resolved = try ts_program.config_graph.resolve(gpa, arena, fs.fs(), path);
     try dependencies.appendSlice(arena, resolved.dependencies);
@@ -1385,7 +1385,7 @@ test "solution watch retains owned project diagnostics and releases failed alloc
 // survive until the upstream project recovers, even before its first build.
 fn trackBlockedSolutionInputs(gpa: std.mem.Allocator, arena: std.mem.Allocator, state: *ProjectBuildState, path: []const u8) !void {
     try state.track(path);
-    var fs = ResolverRealFs.init(gpa);
+    const fs = try ResolverRealFs.init(gpa);
     defer fs.deinit();
     const resolved = try ts_program.config_graph.resolve(gpa, arena, fs.fs(), path);
     for (resolved.dependencies) |dependency| try state.track(dependency);
@@ -1402,7 +1402,7 @@ fn trackBlockedSolutionInputs(gpa: std.mem.Allocator, arena: std.mem.Allocator, 
         try ts_cli.appendProjectFilePaths(gpa, directory, roots, &files, &owned);
     } else {
         var exclusions: [2][]const u8 = undefined;
-        try expandProjectGlobs(gpa, directory, effectiveIncludePatterns(cfg), cfg.effectiveExcludePatterns(&exclusions), tsconfig_mod.effectiveAllowJs(cfg.compiler_options), &files, &owned);
+        try expandProjectGlobs(gpa, directory, effectiveIncludePatterns(cfg), cfg.effectiveExcludePatterns(&exclusions), tsconfig_mod.effectiveAllowJs(cfg.compiler_options), &files, &owned, null);
     }
     for (files.items) |file| try state.track(file);
 }
@@ -1740,7 +1740,7 @@ fn collectSolutionReferenceRedirects(gpa: std.mem.Allocator, arena: std.mem.Allo
     for (cfg.references) |reference| try roots.append(arena, try resolveConfigPath(arena, cfg_dir, reference));
     if (roots.items.len == 0) return .{};
     const graph = try loadBuildGraphs(gpa, arena, roots.items, true, null);
-    var fs = ResolverRealFs.init(gpa);
+    const fs = try ResolverRealFs.init(gpa);
     defer fs.deinit();
     for (graph.paths) |path| {
         if (std.mem.eql(u8, path, cfg_abs)) continue;
@@ -1753,7 +1753,7 @@ fn collectSolutionReferenceRedirects(gpa: std.mem.Allocator, arena: std.mem.Allo
             try ts_cli.appendProjectFilePaths(arena, directory, names, &files, &owned);
         } else {
             var excludes: [2][]const u8 = undefined;
-            try expandProjectGlobs(arena, directory, effectiveIncludePatterns(reference), reference.effectiveExcludePatterns(&excludes), tsconfig_mod.effectiveAllowJs(reference.compiler_options), &files, &owned);
+            try expandProjectGlobs(arena, directory, effectiveIncludePatterns(reference), reference.effectiveExcludePatterns(&excludes), tsconfig_mod.effectiveAllowJs(reference.compiler_options), &files, &owned, null);
         }
         const ref_co = reference.compiler_options;
         const ref_base_url: []const u8 = if (ref_co.base_url) |base_url| blk: {
@@ -1800,7 +1800,7 @@ fn collectTransitiveNoEmitReferenceDiagnostics(
 ) !void {
     if (seen.contains(abs_cfg_path)) return;
     try seen.put(arena, abs_cfg_path, {});
-    var fs = ResolverRealFs.init(gpa);
+    const fs = try ResolverRealFs.init(gpa);
     defer fs.deinit();
     const directory = std.fs.path.dirname(abs_cfg_path) orelse ".";
     const child_configs = try arena.alloc(?tsconfig_mod.TsConfig, cfg.references.len);
@@ -1871,7 +1871,7 @@ fn appendProjectReferenceDiagnostics(
         for (extra.items) |d| if (d.owns_message) gpa.free(d.message);
         extra.deinit(gpa);
     }
-    var fs = ResolverRealFs.init(gpa);
+    const fs = try ResolverRealFs.init(gpa);
     defer fs.deinit();
     const abs_dir = std.fs.path.dirname(abs_cfg_path) orelse ".";
     const parent_bi = if (want_buildinfo and has_inputs)
@@ -2025,7 +2025,7 @@ fn buildOneProjectTracked(
                 return .errors_outputs_skipped;
             };
             if (resolved.config) |effective| cfg = effective;
-        } else cfg = resolveConfigExtends(gpa, arena, cfg, config_path) catch return .errors_outputs_skipped;
+        } else cfg = resolveConfigExtends(gpa, arena, cfg, config_path, false) catch return .errors_outputs_skipped;
     } else {
         expandConfigDirForFile(arena, &cfg) catch return .errors_outputs_skipped;
     }
@@ -2062,6 +2062,7 @@ fn buildOneProjectTracked(
                 tsconfig_mod.effectiveAllowJs(cfg.compiler_options),
                 &input_files,
                 &owned,
+                null,
             ) catch return .errors_outputs_skipped;
         }
     } else {
@@ -2210,7 +2211,7 @@ fn buildOneProjectTracked(
             if (verbose) {
                 buildStatusMessage(6406, "Project '{s}' is out of date because buildinfo file '{s}' indicates there is change in compilerOptions\n", .{ config_path, buildinfo_path });
             }
-        } else if (projectBuildInfoRootMismatch(gpa, arena, config_path, cfg, root_selection.file_names)) |mismatch| {
+        } else if (projectBuildInfoRootMismatch(gpa, arena, config_path, cfg, input_files.items)) |mismatch| {
             if (verbose) {
                 buildStatusMessage(6412, "Project '{s}' is out of date because buildinfo file '{s}' indicates that file '{s}' was root file of compilation but not any more.\n", .{ config_path, mismatch.buildinfo_path, mismatch.root_path });
             }
@@ -2277,7 +2278,7 @@ fn buildOneProjectTracked(
             return .errors_outputs_skipped;
         };
         defer gpa.free(src);
-        _ = program.add(root.file_name, src) catch return .errors_outputs_skipped;
+        _ = program.add(path, src) catch return .errors_outputs_skipped;
     }
     const io_read_ns = elapsedNanos(io_read_start_ns);
 
@@ -2424,7 +2425,7 @@ fn buildOneProjectTracked(
         }
         const no_emit_write_ns = elapsedNanos(no_emit_write_start_ns);
         if (cfg.compiler_options.explain_files == true) {
-            printExplainFiles(gpa, resolver_fs.fs(), &program, input_files.items, rootInclusionForConfig(cfg, false), cfg.compiler_options.module, &diagnostic_paths, resolver_config.project_reference_redirects) catch return .errors_outputs_skipped;
+            printExplainFiles(gpa, resolver_fs.fs(), &program, rootInclusionForConfig(cfg, false), cfg.compiler_options.module, &diagnostic_paths, resolver_config.project_reference_redirects) catch return .errors_outputs_skipped;
         } else if (cfg.compiler_options.list_files == true) {
             printProgramFileList(gpa, &program, diagnostic_paths.directory);
         }
@@ -2487,7 +2488,7 @@ fn buildOneProjectTracked(
     }
     const emit_ns = elapsedNanos(emit_start_ns);
     if (cfg.compiler_options.explain_files == true) {
-        printExplainFiles(gpa, resolver_fs.fs(), &program, input_files.items, rootInclusionForConfig(cfg, false), cfg.compiler_options.module, &diagnostic_paths, resolver_config.project_reference_redirects);
+        printExplainFiles(gpa, resolver_fs.fs(), &program, rootInclusionForConfig(cfg, false), cfg.compiler_options.module, &diagnostic_paths, resolver_config.project_reference_redirects) catch return .errors_outputs_skipped;
     } else if (cfg.compiler_options.list_files == true) {
         printProgramFileList(gpa, &program, diagnostic_paths.directory);
     }
@@ -2593,11 +2594,11 @@ fn projectHasNewDeclarationRoots(gpa: std.mem.Allocator, path: []const u8, progr
 // an old declaration at the previous declarationDir is not a current input.
 fn changedSolutionReference(gpa: std.mem.Allocator, arena: std.mem.Allocator, cfg: tsconfig_mod.TsConfig, roots: []const []const u8, info: ts_emit.tsbuildinfo.BuildInfo) !?[]const u8 {
     if (cfg.references.len == 0) return null;
-    var config = resolverConfigFromConfig(arena, cfg, null);
+    var config = try resolverConfigFromConfig(arena, cfg, null);
     const ref_meta = try collectSolutionReferenceRedirects(gpa, arena, cfg);
     config.project_reference_redirects = ref_meta.redirects;
     config.project_reference_configs = ref_meta.configs;
-    var fs = ResolverRealFs.init(gpa);
+    const fs = try ResolverRealFs.init(gpa);
     defer fs.deinit();
     var resolver = ts_resolver.Resolver.init(gpa, fs.fs(), config);
     defer resolver.deinit();
@@ -2650,7 +2651,7 @@ fn inspectSolutionBuild(gpa: std.mem.Allocator, arena: std.mem.Allocator, config
         return .{ .kind = .missing_config, .project = config_path, .detail = config_path };
     }
     var result = SolutionBuildStatus{ .kind = .unreadable, .project = config_path, .detail = config_path };
-    var fs = ResolverRealFs.init(gpa);
+    const fs = try ResolverRealFs.init(gpa);
     defer fs.deinit();
     const resolution = try ts_program.config_graph.resolve(gpa, arena, fs.fs(), config_path);
     var cfg = resolution.config orelse return result;
@@ -2662,7 +2663,7 @@ fn inspectSolutionBuild(gpa: std.mem.Allocator, arena: std.mem.Allocator, config
         try ts_cli.appendProjectFilePaths(arena, directory, names, &roots, &owned);
         if (cfg.include) |inc_list| {
             var exclusions: [2][]const u8 = undefined;
-            try expandProjectGlobs(arena, directory, inc_list, cfg.effectiveExcludePatterns(&exclusions), tsconfig_mod.effectiveAllowJs(cfg.compiler_options), &roots, &owned);
+            try expandProjectGlobs(arena, directory, inc_list, cfg.effectiveExcludePatterns(&exclusions), tsconfig_mod.effectiveAllowJs(cfg.compiler_options), &roots, &owned, null);
         }
     } else {
         var exclusions: [2][]const u8 = undefined;
@@ -3291,7 +3292,7 @@ fn resolverConfigFromConfig(
             resolver_config.base_url = base_url;
         } else {
             const project_dir = std.fs.path.dirname(cfg.file_path) orelse ".";
-            resolver_config.base_url = std.fs.path.resolve(arena, &.{ project_dir, base_url }) catch base_url;
+            resolver_config.base_url = try std.fs.path.resolve(arena, &.{ project_dir, base_url });
         }
     }
     if (cfg.paths_base_path) |paths_base| {
@@ -3318,18 +3319,14 @@ fn resolverConfigFromConfig(
             resolver_config.type_roots = type_roots;
         } else {
             const project_dir = std.fs.path.dirname(cfg.file_path) orelse ".";
-            const resolved_roots = arena.alloc([]const u8, type_roots.len) catch null;
-            if (resolved_roots) |out_roots| {
-                for (type_roots, 0..) |root, idx| {
-                    out_roots[idx] = if (root.len == 0 or std.fs.path.isAbsolute(root))
-                        root
-                    else
-                        std.fs.path.resolve(arena, &.{ project_dir, root }) catch root;
-                }
-                resolver_config.type_roots = out_roots;
-            } else {
-                resolver_config.type_roots = type_roots;
+            const out_roots = try arena.alloc([]const u8, type_roots.len);
+            for (type_roots, 0..) |root, idx| {
+                out_roots[idx] = if (root.len == 0 or std.fs.path.isAbsolute(root))
+                    root
+                else
+                    try std.fs.path.resolve(arena, &.{ project_dir, root });
             }
+            resolver_config.type_roots = out_roots;
         }
     }
     if (co.module_suffixes) |suffixes| resolver_config.module_suffixes = suffixes;
@@ -4277,7 +4274,7 @@ fn incrementalProgramCanSkip(gpa: std.mem.Allocator, arena: std.mem.Allocator, p
         if (config_mtime > info_mtime) return false;
     }
     if (build_mode and cfg.extends.len != 0) {
-        var fs = ResolverRealFs.init(gpa);
+        const fs = ResolverRealFs.init(gpa) catch return false;
         defer fs.deinit();
         // Project mode may retain the CLI's relative config spelling. The
         // graph resolver requires an absolute path; missing lookup candidates
@@ -4558,7 +4555,7 @@ fn appendProjectCleanOutputs(
     var cfg = tsconfig_mod.parseString(gpa, arena, cfg_src) catch return;
     cfg.file_path = config_path;
     if (cfg.extends.len != 0) {
-        cfg = try resolveConfigExtends(gpa, arena, cfg, config_path);
+        cfg = try resolveConfigExtends(gpa, arena, cfg, config_path, false);
     } else {
         try expandConfigDirForFile(arena, &cfg);
     }
@@ -4584,6 +4581,7 @@ fn appendProjectCleanOutputs(
                 tsconfig_mod.effectiveAllowJs(cfg.compiler_options),
                 &input_files,
                 &owned,
+                null,
             );
         }
     } else {
@@ -4799,21 +4797,23 @@ fn appendConfigInputFiles(
     const project_dir = std.fs.path.dirname(config.file_path) orelse ".";
     if (config.files) |files| {
         try ts_cli.appendProjectFilePaths(gpa, project_dir, files, inputs, owned);
-        if (inputs.items.len > 0) return .{ .kind = .files, .config = config };
+        if (config.include == null) return .{ .kind = .files, .config = config };
     }
+    const had_explicit_files = inputs.items.len > 0;
     {
         var exclude_storage: [2][]const u8 = undefined;
         try expandProjectGlobs(
             gpa,
             project_dir,
-            effectiveIncludePatterns(config),
+            if (config.include) |inc| inc else effectiveIncludePatterns(config),
             config.effectiveExcludePatterns(&exclude_storage),
             tsconfig_mod.effectiveAllowJs(config.compiler_options),
             inputs,
             owned,
-            include_indices,
+            if (had_explicit_files) null else include_indices,
         );
     }
+    if (had_explicit_files) return .{ .kind = .files, .config = config };
     if (config.include != null) return .{
         .kind = .include,
         .config = config,
@@ -5219,47 +5219,54 @@ fn sourceFileDisplayOrder(gpa: std.mem.Allocator, program: *const ts_program.Pro
 /// the compilation, mirroring tsc's `ExplainFiles`. Root (input) files use
 /// the provenance-derived reason; transitively-added files use their recorded
 /// import/reference reason.
-fn printIncludeReasonLine(gpa: std.mem.Allocator, program: *const ts_program.Program, ir: ts_program.IncludeReason) error{OutOfMemory}!void {
+fn printIncludeReasonLine(gpa: std.mem.Allocator, program: *const ts_program.Program, ir: ts_program.IncludeReason, paths: *DiagnosticPaths) error{OutOfMemory}!void {
     switch (ir.kind) {
         .import => {
-            try printImportIncludeReasonLine(gpa, program, ir);
+            try printImportIncludeReasonLine(gpa, program, ir, paths);
         },
         .imported_helper => {
-            const importer_path = program.files.items[ir.importer].path;
+            const imp_file = program.files.items[ir.importer];
+            const importer_path = paths.display(imp_file.path) catch imp_file.path;
+            const spec_quoted = try formatImportSpecifierQuoted(gpa, imp_file.source, ir.specifier_text);
+            defer gpa.free(spec_quoted);
             const msg = if (ir.package_id.len != 0)
                 std.fmt.allocPrint(
                     gpa,
                     "  Imported via {s} from file '{s}' with packageId '{s}' to import 'importHelpers' as specified in compilerOptions",
-                    .{ ir.specifier_text, importer_path, ir.package_id },
+                    .{ spec_quoted, importer_path, ir.package_id },
                 ) catch |err| return err
             else
                 std.fmt.allocPrint(
                     gpa,
                     "  Imported via {s} from file '{s}' to import 'importHelpers' as specified in compilerOptions",
-                    .{ ir.specifier_text, importer_path },
+                    .{ spec_quoted, importer_path },
                 ) catch |err| return err;
             defer gpa.free(msg);
             printStdout("{s}\n", .{msg});
         },
         .jsx_runtime_import => {
-            const importer_path = program.files.items[ir.importer].path;
+            const imp_file = program.files.items[ir.importer];
+            const importer_path = paths.display(imp_file.path) catch imp_file.path;
+            const spec_quoted = try formatImportSpecifierQuoted(gpa, imp_file.source, ir.specifier_text);
+            defer gpa.free(spec_quoted);
             const msg = if (ir.package_id.len != 0)
                 std.fmt.allocPrint(
                     gpa,
                     "  Imported via {s} from file '{s}' with packageId '{s}' to import 'jsx' and 'jsxs' factory functions",
-                    .{ ir.specifier_text, importer_path, ir.package_id },
+                    .{ spec_quoted, importer_path, ir.package_id },
                 ) catch |err| return err
             else
                 std.fmt.allocPrint(
                     gpa,
                     "  Imported via {s} from file '{s}' to import 'jsx' and 'jsxs' factory functions",
-                    .{ ir.specifier_text, importer_path },
+                    .{ spec_quoted, importer_path },
                 ) catch |err| return err;
             defer gpa.free(msg);
             printStdout("{s}\n", .{msg});
         },
         .reference_file => {
-            const referencing_path = program.files.items[ir.importer].path;
+            const ref_file = program.files.items[ir.importer];
+            const referencing_path = paths.display(ref_file.path) catch ref_file.path;
             const msg = std.fmt.allocPrint(
                 gpa,
                 "  Referenced via '{s}' from file '{s}'",
@@ -5269,7 +5276,8 @@ fn printIncludeReasonLine(gpa: std.mem.Allocator, program: *const ts_program.Pro
             printStdout("{s}\n", .{msg});
         },
         .type_reference => {
-            const referencing_path = program.files.items[ir.importer].path;
+            const ref_file = program.files.items[ir.importer];
+            const referencing_path = paths.display(ref_file.path) catch ref_file.path;
             const msg = if (ir.package_id.len != 0)
                 std.fmt.allocPrint(
                     gpa,
@@ -5286,7 +5294,8 @@ fn printIncludeReasonLine(gpa: std.mem.Allocator, program: *const ts_program.Pro
             printStdout("{s}\n", .{msg});
         },
         .lib_reference => {
-            const referencing_path = program.files.items[ir.importer].path;
+            const ref_file = program.files.items[ir.importer];
+            const referencing_path = paths.display(ref_file.path) catch ref_file.path;
             const msg = std.fmt.allocPrint(
                 gpa,
                 "  Library referenced via '{s}' from file '{s}'",
@@ -5456,8 +5465,25 @@ fn printExplainFiles(
         const raw_display = explainFileDisplayPath(f);
         const rel_display = paths.display(raw_display) catch raw_display;
         printStdout("{s}\n", .{rel_display});
-        const is_root = f.root_input or pathInList(roots, f.path);
+        const is_root = f.root_input;
         const reasons = inclusions.forTarget(file_id);
+        if (is_root) {
+            if (root.code == code_include_pattern) {
+                // "Matched by include pattern '{0}' in '{1}'."
+                const cfg_display = paths.display(root.config_path) catch std.fs.path.basename(root.config_path);
+                const spec = matchingRootIncludeSpec(root, f.path);
+                const msg = std.fmt.allocPrint(gpa, "  Matched by include pattern '{s}' in '{s}'", .{ spec, cfg_display }) catch |err| return err;
+                defer gpa.free(msg);
+                printStdout("{s}\n", .{msg});
+            } else {
+                const code = switch (root.code) {
+                    code_files_list => code_files_list,
+                    code_default_include => code_default_include,
+                    else => code_root_specified,
+                };
+                printStdout("  {s}\n", .{(ts_diagnostics.codes.lookup(code) orelse unreachable).message});
+            }
+        }
         for (reasons) |id| {
             const reason = program.inclusions.get(id).?.reason;
             if (reason.kind != .root) try printIncludeReasonLine(gpa, program, reason, paths);
@@ -5466,29 +5492,6 @@ fn printExplainFiles(
             if (reasons.len == 0) printStdout("  {s}\n", .{(ts_diagnostics.codes.lookup(code_root_specified) orelse unreachable).message});
             printProjectReferenceOutputExplain(f, paths, redirects);
             printRedirectExplain(program, f, paths);
-            printNodeFormatExplain(gpa, fs, f, module, paths);
-            continue;
-        }
-        if (root.code == code_include_pattern) {
-            // "Matched by include pattern '{0}' in '{1}'."
-            const cfg_display = paths.display(root.config_path) catch std.fs.path.basename(root.config_path);
-            const spec = matchingRootIncludeSpec(root, f.path);
-            const msg = std.fmt.allocPrint(gpa, "  Matched by include pattern '{s}' in '{s}'", .{ spec, cfg_display }) catch |err| return err;
-            defer gpa.free(msg);
-            printStdout("{s}\n", .{msg});
-        } else {
-            const code = switch (root.code) {
-                code_files_list => code_files_list,
-                code_default_include => code_default_include,
-                else => code_root_specified,
-            };
-            printStdout("  {s}\n", .{(ts_diagnostics.codes.lookup(code) orelse unreachable).message});
-        }
-        // A root file can also be imported by another file in the program;
-        // TypeScript prints the root inclusion reason first, followed by
-        // the import reason.
-        if (f.include_reason) |reason| {
-            if (reason.kind == .import) printImportIncludeReasonLine(gpa, program, reason, paths);
         }
         printNodeFormatExplain(gpa, fs, f, module, paths);
     }
@@ -5606,13 +5609,12 @@ fn printCompositeProjectFileListDiagnostics(
     use_color: bool,
     paths: *DiagnosticPaths,
 ) CompositeProjectFileListSummary {
-    return printCompositeProjectFileListDiagnosticsTracked(gpa, program, roots, config_path, use_pretty, use_color, paths, null);
+    return printCompositeProjectFileListDiagnosticsTracked(gpa, program, config_path, use_pretty, use_color, paths, null);
 }
 
 fn printCompositeProjectFileListDiagnosticsTracked(
     gpa: std.mem.Allocator,
     program: *const ts_program.Program,
-    roots: []const []const u8,
     config_path: []const u8,
     use_pretty: bool,
     use_color: bool,
@@ -5633,7 +5635,7 @@ fn printCompositeProjectFileListDiagnosticsTracked(
         defer chain_arena.deinit();
         const ca = chain_arena.allocator();
         var chain_slice: []const ts_diagnostics.ChainEntry = &.{};
-        if (f.include_reason != null and f.additional_include_reasons.items.len > 0) {
+        if (f.include_reason != null) {
             var reason_lines: std.ArrayListUnmanaged(ts_diagnostics.ChainEntry) = .empty;
             const appendReason = struct {
                 fn run(
@@ -5659,11 +5661,16 @@ fn printCompositeProjectFileListDiagnosticsTracked(
                         .reference_file => try std.fmt.allocPrint(alloc, "Referenced via '{s}' from file '{s}'", .{ r.specifier_text, imp_abs }),
                         else => return,
                     };
+                    for (list.items) |existing| {
+                        if (std.mem.eql(u8, existing.message, line)) return;
+                    }
                     try list.append(alloc, .{ .message = line });
                 }
             }.run;
             if (f.include_reason) |r| appendReason(ca, program, paths, &reason_lines, r) catch {};
-            for (f.additional_include_reasons.items) |r| appendReason(ca, program, paths, &reason_lines, r) catch {};
+            for (program.inclusions.entries) |list| for (list.items) |entry| {
+                if (entry.target_id == f.id) appendReason(ca, program, paths, &reason_lines, entry.reason) catch {};
+            };
             if (reason_lines.items.len > 1) {
                 const top = ca.alloc(ts_diagnostics.ChainEntry, 1) catch null;
                 if (top) |t| {
@@ -6079,10 +6086,6 @@ pub const LspProject = struct {
         self.config_source_owned = next_source_owned;
         self.config = next_config;
         staged = false;
-        const resolver_config: ts_resolver.Config = if (self.config) |config|
-            try resolverConfigFromConfig(self.config_arena.allocator(), config, null)
-        else
-            .{ .use_case_sensitive_file_names = hostUseCaseSensitiveFileNames() };
         self.resolver = ts_resolver.Resolver.init(self.gpa, self.fs.fs(), resolver_config);
         self.resolver.watch_failed_lookup_capture = true;
         self.program = ts_program.Program.init(self.gpa, &self.resolver);
@@ -6296,7 +6299,9 @@ fn resolveConfigExtends(
     arena: std.mem.Allocator,
     cfg: tsconfig_mod.TsConfig,
     path: []const u8,
-) (error{OutOfMemory} || ts_resolver.native_file_names.Error)!tsconfig_mod.TsConfig {
+    silent_stdout: bool,
+) (error{ OutOfMemory, ConfigExtendsFailed } || ts_resolver.native_file_names.Error)!tsconfig_mod.TsConfig {
+    _ = silent_stdout;
     return resolveConfigExtendsTracked(gpa, arena, cfg, path, null, null);
 }
 
@@ -6313,8 +6318,11 @@ fn resolveConfigExtendsTracked(
     const absolute = if (std.fs.path.isAbsolute(path))
         path
     else blk: {
-        const cwd = std.process.currentPathAlloc(fs_impl.threaded.io(), arena) catch return cfg;
-        break :blk std.fs.path.resolvePosix(arena, &.{ cwd, path }) catch return error.OutOfMemory;
+        const cwd = std.process.currentPathAlloc(fs_impl.threaded.io(), arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return cfg,
+        };
+        break :blk try std.fs.path.resolvePosix(arena, &.{ cwd, path });
     };
     const resolution = try ts_program.config_graph.resolve(gpa, arena, fs_impl.fs(), absolute);
     if (watcher) |config_watcher| config_watcher.trackMany(resolution.dependencies) catch {};
@@ -7240,9 +7248,6 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         return;
     }
 
-    // `tsc -b` / `tsc --build` (build mode) must be the FIRST argument.
-    const is_build_mode = argv.items.len > 0 and
-        (std.mem.eql(u8, argv.items[0], "-b") or std.mem.eql(u8, argv.items[0], "--build"));
     var opts: ts_cli.Options = undefined;
     var opts_files_owned = false;
     if (is_build_mode) {
@@ -7775,9 +7780,9 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
                 }
                 if (!is_container and !suppress_project_buildinfo_write and (c.compiler_options.incremental == true or c.compiler_options.composite == true) and abs_cfg_path.len != 0) {
                     const emit_dts_empty = (c.compiler_options.declaration orelse false) or (c.compiler_options.composite orelse false);
-                    var empty_fs = ResolverRealFs.init(gpa);
+                    const empty_fs = try ResolverRealFs.init(gpa);
                     defer empty_fs.deinit();
-                    var empty_resolver = ts_resolver.Resolver.init(gpa, empty_fs.fs(), resolverConfigFromConfig(cfg_arena.allocator(), c, opts.out_dir));
+                    var empty_resolver = ts_resolver.Resolver.init(gpa, empty_fs.fs(), try resolverConfigFromConfig(cfg_arena.allocator(), c, opts.out_dir));
                     defer empty_resolver.deinit();
                     var empty_program = ts_program.Program.init(gpa, &empty_resolver);
                     defer empty_program.deinit();
@@ -8307,7 +8312,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     // are set) and stops before emit.
     if (opts.list_files_only) {
         if (explain_files) {
-            try printExplainFiles(gpa, resolver_fs.fs(), &program, input_files.items, explain_root, explain_module, &diagnostic_paths, resolver_config.project_reference_redirects);
+            try printExplainFiles(gpa, resolver_fs.fs(), &program, explain_root, explain_module, &diagnostic_paths, resolver_config.project_reference_redirects);
         } else {
             printProgramFileList(gpa, &program, diagnostic_paths.directory);
         }
@@ -8412,7 +8417,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
     // tsc lists program files (or explains them when `--explainFiles` is set)
     // after emit and TSFILE lines. `--explainFiles` supersedes `--listFiles`.
     if (explain_files) {
-        try printExplainFiles(gpa, resolver_fs.fs(), &program, input_files.items, explain_root, explain_module, &diagnostic_paths, resolver_config.project_reference_redirects);
+        try printExplainFiles(gpa, resolver_fs.fs(), &program, explain_root, explain_module, &diagnostic_paths, resolver_config.project_reference_redirects);
     } else if (list_files) {
         printProgramFileList(gpa, &program, diagnostic_paths.directory);
     }
@@ -8664,7 +8669,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
             defer revision_arena.deinit();
             const revision_root_cfg: tsconfig_mod.TsConfig = if (loaded_cfg) |cfg| cfg else blk: {
                 var synthetic = try tsconfig_mod.parseString(gpa, revision_arena.allocator(), "{}");
-                ts_cli.applyConfigOverrides(&synthetic, opts);
+                try ts_cli.applyConfigOverrides(revision_arena.allocator(), &synthetic, opts);
                 break :blk synthetic;
             };
             const revision_root = try programOutputRoot(revision_arena.allocator(), revision_root_cfg, &program);
@@ -8695,7 +8700,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
             }
             const watch_emit_ns = elapsedNanos(watch_emit_start_ns);
             if (explain_files) {
-                printExplainFiles(gpa, resolver_fs.fs(), &program, input_files.items, explain_root, explain_module, &diagnostic_paths, resolver_config.project_reference_redirects);
+                try printExplainFiles(gpa, resolver_fs.fs(), &program, explain_root, explain_module, &diagnostic_paths, resolver_config.project_reference_redirects);
             } else if (list_files) {
                 printProgramFileList(gpa, &program, diagnostic_paths.directory);
             }
@@ -8751,7 +8756,7 @@ fn runCompilation(environ: *const std.process.Environ.Map, args: []const [:0]con
         const status = if (reported_command_line_errors)
             ts_cli.ExitCode.config_error
         else
-            ts_cli.diagnosticsExitCode(dts_emit_skipped or output_collision_count != 0 or suppress_project_buildinfo_write or (no_emit_on_error and (!compile_opts.no_emit or (if (loaded_cfg) |cfg| (opts.incremental != null or opts.inline_source_map != null or opts.inline_sources != null or opts.source_root != null or opts.map_root != null or (cfg.compiler_options.no_check != null and (cfg.compiler_options.composite == true or cfg.compiler_options.incremental == true))) else false))));
+            ts_cli.diagnosticsExitCode((compile_opts.no_emit and program.files.items.len > 0) or no_emit_on_error or dts_emit_skipped or output_collision_count != 0 or suppress_project_buildinfo_write);
         std.process.exit(@backingInt(status));
     }
     // In non-debug one-shot CLI runs, let the OS reclaim process memory in O(1)
@@ -9923,8 +9928,6 @@ fn emitProgramOutputs(
                     const map_path = sm_map_path_owned.?;
                     writeEmittedOutput(gpa, map_path, map_bytes, false, source_policy, &reported_unchanged);
                 }
-            } else {
-                emit_skipped = true;
             }
         }
         if (emit_dts and !is_json_input) {
@@ -9984,7 +9987,7 @@ fn emitProgramOutputs(
         }
     }
 
-    return emit_skipped;
+    return outputs_generated;
 }
 
 fn mapPhaseToCode(phase: ts_driver.Diagnostic.Phase) u32 {
@@ -10468,7 +10471,10 @@ fn expandProjectGlobs(
         }
         const seed = try gpa.dupe(u8, seed_slice);
         std.mem.replaceScalar(u8, seed, '\\', '/');
-        try stack.append(gpa, seed);
+        stack.append(gpa, seed) catch |err| {
+            gpa.free(seed);
+            return err;
+        };
     }
 
     while (stack.items.len > 0) {
@@ -10480,13 +10486,19 @@ fn expandProjectGlobs(
             try std.fmt.allocPrint(gpa, "{s}/{s}", .{ project_dir, rel });
         defer gpa.free(subdir_path);
         if (cwd.realPathFileAlloc(io, subdir_path, gpa)) |real_dir| {
-            const gop = try visited_real_dirs.getOrPut(gpa, real_dir);
+            const gop = visited_real_dirs.getOrPut(gpa, real_dir) catch |err| {
+                gpa.free(real_dir);
+                return err;
+            };
             if (gop.found_existing) {
                 gpa.free(real_dir);
                 continue;
             }
             gop.value_ptr.* = real_dir;
-        } else |_| {}
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
         var sub = cwd.openDir(io, subdir_path, .{ .iterate = true }) catch continue;
         defer sub.close(io);
 
@@ -15575,7 +15587,14 @@ fn testLspConstructionAllocations(relative: bool, with_paths: bool) !void {
     defer allocator.free(cwd);
     const relative_config_path = try std.fs.path.relativeAlloc(allocator, cwd, null, cwd, config_path);
     defer allocator.free(relative_config_path);
-    try std.testing.checkAllAllocationFailures(allocator, Lifecycle.run, .{ if (relative) relative_config_path else config_path, entry_path, with_paths });
+    // Zig 0.17's global testing SafeAllocator uses a persistent bump-bucket
+    // whose growingResizeBucket outcome varies across iterations of
+    // checkAllAllocationFailures when ArenaAllocator attempts in-place growth.
+    // Use a fresh DebugAllocator so resize behavior is deterministic while
+    // keeping full leak detection and exhaustive allocation-failure coverage.
+    var check_gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.debug.assert(check_gpa.deinit() == .ok);
+    try std.testing.checkAllAllocationFailures(check_gpa.allocator(), Lifecycle.run, .{ if (relative) relative_config_path else config_path, entry_path, with_paths });
 }
 
 test "LspProject: construction retains config and roots across allocation failures" {
@@ -15829,8 +15848,10 @@ test "tsc_main: multi-file incremental build info retains errors, pending emit, 
     const bi_path = (try projectBuildInfoFilePath(arena.allocator(), "/proj/tsconfig.json", cfg)).?;
     try std.testing.expectEqualStrings("/proj/cache/custom.tsbuildinfo", bi_path);
 
-    // 1. Errored / withheld declaration run retains real semantic diagnostics + pending emit + emitSignatures + errors:true
-    const bytes_err = try buildInfoBytesForProgram(allocator, &program, cfg, true, true, true);
+    // 1. Errored / withheld composite declaration run retains real semantic diagnostics + pending emit + emitSignatures + errors:true
+    var composite_cfg = cfg;
+    composite_cfg.compiler_options.composite = true;
+    const bytes_err = try buildInfoBytesForProgram(allocator, &program, composite_cfg, true, true, true, null, true);
     defer allocator.free(bytes_err);
     var parsed_err = try ts_emit.tsbuildinfo.read(allocator, bytes_err);
     defer parsed_err.deinit(allocator);
@@ -15848,7 +15869,7 @@ test "tsc_main: multi-file incremental build info retains errors, pending emit, 
     _ = try clean_program.add("/proj/ok.ts", "export const ok: number = 1;\n");
     _ = try clean_program.add("/proj/bad.ts", "export const bad: number = 2;\n");
     try clean_program.compileAll(compile_opts);
-    const bytes_clean = try buildInfoBytesForProgram(allocator, &clean_program, cfg, false, false, true);
+    const bytes_clean = try buildInfoBytesForProgram(allocator, &clean_program, cfg, false, false, true, null, true);
     defer allocator.free(bytes_clean);
     var parsed_clean = try ts_emit.tsbuildinfo.read(allocator, bytes_clean);
     defer parsed_clean.deinit(allocator);
@@ -15986,7 +16007,7 @@ test "tsc_main: resolverConfigFromConfig wires moduleSuffixes, customConditions,
         \\  }
         \\}
     );
-    const rc = resolverConfigFromConfig(arena.allocator(), cfg, null);
+    const rc = try resolverConfigFromConfig(arena.allocator(), cfg, null);
     try std.testing.expectEqual(@as(usize, 2), rc.module_suffixes.len);
     try std.testing.expectEqualStrings(".ios", rc.module_suffixes[0]);
     try std.testing.expectEqualStrings("", rc.module_suffixes[1]);
@@ -15997,7 +16018,7 @@ test "tsc_main: resolverConfigFromConfig wires moduleSuffixes, customConditions,
     try std.testing.expect(!rc.preserve_symlinks);
 
     const sym_cfg = try tsconfig_mod.parseString(std.testing.allocator, arena.allocator(), "{\"compilerOptions\":{\"preserveSymlinks\":true}}");
-    try std.testing.expect(resolverConfigFromConfig(arena.allocator(), sym_cfg, null).preserve_symlinks);
+    try std.testing.expect((try resolverConfigFromConfig(arena.allocator(), sym_cfg, null)).preserve_symlinks);
 }
 
 test "tsc_main: named build info follows outDir and explicit rootDir" {

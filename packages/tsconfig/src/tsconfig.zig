@@ -1156,9 +1156,9 @@ pub const TsConfig = struct {
                     if (found) copy.owns_message = false;
                     try located.append(gpa, copy);
                     found = true;
-                    // Native 7 reports the first matching conflict key;
-                    // classic 5 reports both. Keep the native CLI policy.
-                    if (source_map_conflict) break;
+                    // Native 7 reports the first matching dependency or conflict
+                    // key in source order. Keep the native CLI policy.
+                    break;
                 }
                 if (found) continue;
                 var fallback = diagnostic;

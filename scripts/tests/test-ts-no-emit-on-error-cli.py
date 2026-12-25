@@ -29,7 +29,7 @@ CASES = {
     # Native 7 and classic 5.7 differ on noEmit's error status. The shared
     # noEmitOnError contract here is that neither writes an output file.
     "no-emit": ({"noEmitOnError": True, "noEmit": True},
-                {"main.ts": BAD}, [], {"home": 2, "native": 1, "classic": 2}, []),
+                {"main.ts": BAD}, [], {"home": 1, "native": 1, "classic": 2}, []),
 }
 
 

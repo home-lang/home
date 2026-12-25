@@ -215,8 +215,6 @@ pub const Options = struct {
     react_namespace: ?[]const u8 = null,
     /// `--moduleDetection`.
     module_detection: ?[]const u8 = null,
-    /// `--lib` (comma-separated list, preserved for `--init`).
-    lib: ?[]const u8 = null,
     /// `--types` (comma-separated list, preserved for `--init` and compilation).
     types: ?[]const u8 = null,
     /// `--typeRoots` (comma-separated list of type root directories).
@@ -256,10 +254,6 @@ pub const Options = struct {
     /// emit a `.d.ts.map` (or `.d.hm.map`) alongside each `.d.ts` /
     /// `.d.hm`. Implies `--declaration` at emit time.
     declaration_map: ?bool = null,
-    /// `--incremental` / `-i`. `null` means defer to tsconfig.
-    incremental: ?bool = null,
-    /// `--tsBuildInfoFile=PATH`. `null` means defer to tsconfig.
-    ts_buildinfo_file: ?[]const u8 = null,
     /// Home-only checker controls. Optional values allow tsconfig settings to
     /// survive when the corresponding CLI flag was not supplied.
     home_options: tsconfig_mod.HomeOptions = .{},
@@ -1086,7 +1080,11 @@ pub fn parseArgsCtx(gpa: std.mem.Allocator, args: []const []const u8, ctx: *Pars
 fn parseStrictOptionOverride(args: []const []const u8, index: *usize, opts: *Options) bool {
     inline for (tsconfig_mod.strict_option_fields) |option| {
         if (optionIs(args[index.*], "--" ++ option.name)) {
-            @field(opts.strict_overrides, option.field) = parseOptionalBooleanArg(args, index);
+            const value = parseOptionalBooleanArg(args, index);
+            @field(opts.strict_overrides, option.field) = value;
+            if (@hasField(Options, option.field)) {
+                @field(opts, option.field) = value;
+            }
             return true;
         }
     }
@@ -3022,7 +3020,7 @@ test "parseArgs: --preserveWatchOutput overrides tsconfig" {
         try T.expectEqual(@as(?bool, true), opts.preserve_watch_output);
         try T.expectEqual(@as(usize, 1), opts.files.len);
         var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
-        applyConfigOverrides(&cfg, opts);
+        try applyConfigOverrides(arena.allocator(), &cfg, opts);
         try T.expectEqual(@as(?bool, true), cfg.compiler_options.preserve_watch_output);
     }
     {
@@ -3030,7 +3028,7 @@ test "parseArgs: --preserveWatchOutput overrides tsconfig" {
         defer T.allocator.free(opts.files);
         try T.expectEqual(@as(?bool, false), opts.preserve_watch_output);
         var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"preserveWatchOutput\":true}}");
-        applyConfigOverrides(&cfg, opts);
+        try applyConfigOverrides(arena.allocator(), &cfg, opts);
         try T.expectEqual(@as(?bool, false), cfg.compiler_options.preserve_watch_output);
     }
 }
@@ -4007,7 +4005,7 @@ test "noCheck CLI overrides inherited true without changing other compiler optio
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"noCheck\":true,\"strict\":true,\"noEmitOnError\":true}}");
-    applyConfigOverrides(&cfg, .{ .no_check = false });
+    try applyConfigOverrides(arena.allocator(), &cfg, .{ .no_check = false });
     var direct = ts_driver.optionsFromConfig(&cfg);
     try T.expect(!direct.no_check);
     applyCompileOptions(&direct, .{ .no_check = true });
@@ -4039,7 +4037,7 @@ test "incremental overrides change persistence without changing inherited valida
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"incremental\":true,\"strict\":true,\"noEmitOnError\":true}}");
-    applyConfigOverrides(&cfg, .{ .incremental = false, .ts_buildinfo_file = "state.tsbuildinfo" });
+    try applyConfigOverrides(arena.allocator(), &cfg, .{ .incremental = false, .ts_buildinfo_file = "state.tsbuildinfo" });
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.incremental);
     try T.expectEqualStrings("state.tsbuildinfo", cfg.compiler_options.ts_buildinfo_file.?);
     (BuildCompilerOverrides{ .incremental = true }).apply(&cfg);
@@ -4058,7 +4056,7 @@ test "inline source map overrides retain false, last occurrence and inherited pr
         try T.expectEqual(@as(?bool, enabled), opts.inline_source_map);
         try T.expectEqualSlices([]const u8, &.{"index.ts"}, opts.files);
         var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"inlineSourceMap\":true,\"sourceMap\":false}}");
-        applyConfigOverrides(&cfg, opts);
+        try applyConfigOverrides(arena.allocator(), &cfg, opts);
         try T.expectEqual(@as(?bool, enabled), cfg.compiler_options.inline_source_map);
         try T.expectEqual(@as(?bool, false), cfg.compiler_options.source_map);
         var build = try parseBuildArgs(T.allocator, &.{ "--inlineSourceMap", "false", "--inlineSourceMap", value, "lib", "--watch" });
@@ -4084,7 +4082,7 @@ test "CLI: source map companion overrides preserve borrowed strings, false and e
     try T.expectEqualStrings("https://example.test/maps", opts.map_root.?);
     try T.expectEqualSlices([]const u8, &.{"index.ts"}, opts.files);
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"sourceRoot\":\"base\",\"mapRoot\":\"base\",\"inlineSources\":true}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqualStrings("base", cfg.compiler_options.source_root.?);
     try T.expectEqualStrings(opts.map_root.?, cfg.compiler_options.map_root.?);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.inline_sources);
@@ -4165,7 +4163,7 @@ test "CLI: strictness sub-flags, rootDir, removeComments, and listEmittedFiles r
     try T.expectEqualStrings("src", opts.root_dir.?);
 
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"strict\":true,\"listEmittedFiles\":false}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.strict);
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.no_implicit_any);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.strict_null_checks);
@@ -4215,7 +4213,7 @@ test "CLI: --newLine parses case-insensitively and overrides config and emit new
     try T.expectEqualStrings("CRLF", opts.new_line.?);
 
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"newLine\":\"lf\"}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?tsconfig_mod.NewLine, .crlf), cfg.compiler_options.new_line);
 
     var compile_opts: ts_driver.CompileOptions = .{};
@@ -4233,7 +4231,7 @@ test "CLI: --emitBOM and --stripInternal parse and override tsconfig" {
     try T.expectEqual(@as(?bool, true), opts.strip_internal);
 
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"emitBOM\":false,\"stripInternal\":false}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.emit_bom);
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.strip_internal);
 }
@@ -4248,7 +4246,7 @@ test "CLI: --listFiles false and --listEmittedFiles false override tsconfig true
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"listFiles\":true,\"listEmittedFiles\":true}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.list_files);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.list_emitted_files);
 }
@@ -4262,7 +4260,7 @@ test "CLI: --explainFiles false overrides tsconfig and -b --explainFiles populat
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"explainFiles\":true}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.explain_files);
 
     const b_argv = [_][]const u8{ "-b", "--explainFiles" };
@@ -4281,7 +4279,7 @@ test "CLI: --rewriteRelativeImportExtensions and --noEmitHelpers override config
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"rewriteRelativeImportExtensions\":true,\"noEmitHelpers\":false}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.rewrite_relative_import_extensions);
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.no_emit_helpers);
 
@@ -4320,7 +4318,7 @@ test "CLI: --diagnostics and --extendedDiagnostics parse, override config, and s
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"diagnostics\":false,\"extendedDiagnostics\":true}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.diagnostics);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.extended_diagnostics);
 
@@ -4351,7 +4349,7 @@ test "CLI: --generateTrace parses in ordinary and -b modes and overrides tsconfi
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"generateTrace\":\"cfg/trace\"}}");
     try T.expectEqualStrings("cfg/trace", cfg.compiler_options.generate_trace.?);
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqualStrings("out/trace", cfg.compiler_options.generate_trace.?);
 
     const b_argv = [_][]const u8{ "--generateTrace", "build/trace" };
@@ -4391,7 +4389,7 @@ test "CLI: moduleSuffixes, customConditions, resolvePackageJsonExports/Imports p
         arena.allocator(),
         "{\"compilerOptions\":{\"moduleSuffixes\":[\".web\"],\"customConditions\":[\"old\"],\"resolvePackageJsonExports\":true,\"resolvePackageJsonImports\":true}}",
     );
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try applyConfigListOverrides(arena.allocator(), &cfg, opts);
 
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.resolve_package_json_exports);
@@ -4422,7 +4420,7 @@ test "CLI: allowArbitraryExtensions, noUncheckedSideEffectImports, and preserveS
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.allow_arbitrary_extensions);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.no_unchecked_side_effect_imports);
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.preserve_symlinks);
@@ -4440,7 +4438,7 @@ test "CLI: --moduleDetection validates enum values and overrides config and comp
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{\"compilerOptions\":{\"moduleDetection\":\"legacy\"}}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqualStrings("force", cfg.compiler_options.module_detection.?);
     var compile_opts = ts_driver.optionsFromConfig(&cfg);
     applyCompileOptions(&compile_opts, opts);
@@ -4466,7 +4464,7 @@ test "CLI: --forceConsistentCasingInFileNames overrides config and compile optio
         arena.allocator(),
         "{\"compilerOptions\":{\"forceConsistentCasingInFileNames\":true}}",
     );
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqual(@as(?bool, false), cfg.compiler_options.force_consistent_casing_in_file_names);
 
     var compile_opts = ts_driver.optionsFromConfig(&cfg);
@@ -4526,7 +4524,7 @@ test "CLI: --outFile parses and propagates into config compilerOptions.out_file"
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     var cfg = try tsconfig_mod.parseString(T.allocator, arena.allocator(), "{}");
-    applyConfigOverrides(&cfg, opts);
+    try applyConfigOverrides(arena.allocator(), &cfg, opts);
     try T.expectEqualStrings("dist/bundle.js", cfg.compiler_options.out_file.?);
     try T.expectEqual(@as(?bool, true), cfg.compiler_options.down_level_iteration);
     try T.expectEqualStrings(".", cfg.compiler_options.base_url.?);
