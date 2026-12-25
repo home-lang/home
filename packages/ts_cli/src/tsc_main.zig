@@ -17176,3 +17176,17 @@ test "tsc_main: a type-only import stays restricted through export default" {
         .codes = &.{1361},
     });
 }
+
+test "tsc_main: an imported type merges with a local value of the same name" {
+    try expectProjectCodes(.{ .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", .files = &.{
+        .{ "/proj/a.ts", "interface A {}\nexport type { A };" },
+        .{ "/proj/b.ts", "import { A } from './a';\nconst A = 0;\nexport { A };" },
+        .{ "/proj/c.ts", "import { A } from './b';\nA;" },
+    }, .codes = &.{} });
+    // An empty namespace adds no value, so the restriction stays.
+    try expectProjectCodes(.{ .options = "\"module\":\"esnext\",\"moduleResolution\":\"bundler\"", .files = &.{
+        .{ "/proj/a.ts", "const A = {};\nexport type { A };" },
+        .{ "/proj/b.ts", "import { A } from './a';\nnamespace A {}\nexport { A };" },
+        .{ "/proj/c.ts", "import { A } from './b';\nA;" },
+    }, .codes = &.{1362} });
+}

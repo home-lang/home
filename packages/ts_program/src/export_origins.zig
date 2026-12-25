@@ -696,6 +696,25 @@ pub const Query = struct {
                     });
                 },
             }
+            // An imported type merges with a local value of the same name:
+            // `import { A } from "./types"; const A = 0; export { A };`.
+            const scope = boundScope(c, state.scope).?;
+            inline for (.{ .{ "values", "value" }, .{ "namespaces", "namespace" } }) |fields| {
+                if (@field(scope, fields[0]).get(name)) |symbol| for (symbol.decls.items) |decl| switch (c.hir.kindOf(decl)) {
+                    .var_decl, .let_decl, .const_decl, .fn_decl, .class_decl, .enum_decl, .namespace_decl => {
+                        // `namespace A {}` alone has no runtime value.
+                        if (std.mem.eql(u8, fields[1], "value") and c.hir.kindOf(decl) == .namespace_decl and
+                            !@import("ts_program.zig").namespaceBodyHasRuntimeValue(&c.hir, decl)) continue;
+                        const origin: Origin = .{ .path = state.path, .position = c.hir.spanOf(decl).start, .kind = .declaration };
+                        if (std.mem.eql(u8, fields[1], "value") and !state.values)
+                            self.result.include("type_only_value", origin)
+                        else
+                            self.result.include(fields[1], origin);
+                        break;
+                    },
+                    else => {},
+                };
+            }
             return;
         }
         var found_local = false;

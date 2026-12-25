@@ -14287,7 +14287,7 @@ fn declCreatesRuntimeValue(hir: *const hir_mod_ns.Hir, node: hir_mod_ns.NodeId) 
     };
 }
 
-fn namespaceBodyHasRuntimeValue(hir: *const hir_mod_ns.Hir, node: hir_mod_ns.NodeId) bool {
+pub fn namespaceBodyHasRuntimeValue(hir: *const hir_mod_ns.Hir, node: hir_mod_ns.NodeId) bool {
     if (hir.kindOf(node) != .namespace_decl and hir.kindOf(node) != .module_decl) return false;
     for (hir_mod_ns.namespaceBody(hir, node)) |raw| {
         const stmt = if (hir.kindOf(raw) == .export_decl) hir_mod_ns.exportOf(hir, raw).decl else raw;
