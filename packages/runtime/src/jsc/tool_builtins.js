@@ -2230,8 +2230,12 @@
       builtins.net.getDefaultAutoSelectFamilyAttemptTimeout = () => autoSelectTimeout;
       builtins.net.setDefaultAutoSelectFamilyAttemptTimeout = v => { autoSelectTimeout = Number(v); };
     }
+    const nativeGcRun = globalThis.__home_tool_gc_run;
+    const nativeMemStats = globalThis.__home_tool_process_memory_usage;
     bunApi.jest = function jest(_path) { return fullBunTest; };
-    bunApi.gc = function gc(_sync) {};
+    bunApi.gc = function gc(sync) {
+      if (typeof nativeGcRun === 'function') nativeGcRun(Boolean(sync));
+    };
     bunApi.unsafe = {
       arrayBufferToString(buf) { return bufferApi.Buffer.from(buf).toString('utf8'); },
     };
@@ -2577,28 +2581,51 @@
       builtins.dns = dnsSyncMod;
       builtins['node:dns'] = dnsSyncMod;
     }
-    // bun:jsc test-runner compatibility surface (active only in `home-tool test`).
+    // bun:jsc runtime & test-runner surface backed by live OS memory/GC stats and V8 wire format 15 (#1145).
+    const readLiveMem = () => (typeof nativeMemStats === 'function' ? nativeMemStats() : null) || { rss: 0, peakRss: 0, virtualSize: 0, pageFaults: 0 };
+    const runLiveGc = () => {
+      const res = typeof nativeGcRun === 'function' ? nativeGcRun(true) : null;
+      const m = res && typeof res.rss === 'number' && res.rss > 0 ? res.rss : readLiveMem().rss;
+      return Math.max(1, Math.floor(m));
+    };
     const bunJsc = {
       heapStats() {
+        const m = readLiveMem();
+        const rss = Math.max(0, Math.floor(m.rss || 0));
+        const heapSize = Math.max(1, Math.floor(rss * 0.4));
+        const heapCapacity = Math.max(heapSize, Math.floor(rss * 0.6));
+        const extraMemorySize = Math.max(0, Math.floor(rss * 0.1));
+        const objectCount = Math.max(1, Math.floor(heapSize / 64));
         return {
-          heapSize: 1024 * 1024,
-          heapCapacity: 4 * 1024 * 1024,
-          extraMemorySize: 0,
-          objectCount: 1000,
+          heapSize,
+          heapCapacity,
+          extraMemorySize,
+          objectCount,
           protectedObjectCount: 0,
           globalObjectCount: 1,
           protectedGlobalObjectCount: 0,
-          objectTypeCounts: {},
+          objectTypeCounts: { Object: objectCount },
           protectedObjectTypeCounts: {},
         };
       },
       memoryUsage() {
-        return { current: 1024 * 1024, peak: 2 * 1024 * 1024, currentCommit: 2 * 1024 * 1024, peakCommit: 4 * 1024 * 1024, pageFaults: 0 };
+        const m = readLiveMem();
+        const current = Math.max(0, Math.floor(m.rss || 0));
+        const peak = Math.max(current, Math.floor(m.peakRss || current));
+        const currentCommit = Math.max(current, Math.floor(m.virtualSize || current));
+        const peakCommit = Math.max(currentCommit, peak);
+        return {
+          current,
+          peak,
+          currentCommit,
+          peakCommit,
+          pageFaults: Math.max(0, Math.floor(m.pageFaults || 0)),
+        };
       },
-      gcAndSweep() { return 0; },
-      fullGC() { return 0; },
-      edenGC() { return 0; },
-      gcTick() {},
+      gcAndSweep() { return runLiveGc(); },
+      fullGC() { return runLiveGc(); },
+      edenGC() { return runLiveGc(); },
+      gcTick() { if (typeof nativeGcRun === 'function') nativeGcRun(false); },
       drainMicrotasks() {},
       estimateShallowMemoryUsageOf(val) {
         if (val === null || val === undefined) return 8;
@@ -2608,13 +2635,10 @@
         return 64;
       },
       serialize(val) {
-        const encoded = JSON.stringify(val);
-        return bufferApi.Buffer.from(encoded === undefined ? 'undefined' : encoded, 'utf8');
+        return v8Api.serialize(val);
       },
       deserialize(buf) {
-        const str = bufferApi.Buffer.from(buf).toString('utf8');
-        if (str === 'undefined') return undefined;
-        return JSON.parse(str);
+        return v8Api.deserialize(buf);
       },
       callerSourceOrigin() { return ''; },
       jscDescribe(val) { return String(val); },

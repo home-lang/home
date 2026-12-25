@@ -4002,18 +4002,37 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
       },
     };
   }
-  if (globalThis.process && typeof globalThis.process.memoryUsage !== 'function') {
-    const memoryUsage = function memoryUsage() {
-      return { rss: 32 * 1024 * 1024, heapTotal: 8 * 1024 * 1024, heapUsed: 4 * 1024 * 1024, external: 1024 * 1024, arrayBuffers: 512 * 1024 };
+  const nativeProcMemory = globalThis.__home_tool_process_memory_usage;
+  const nativeProcResource = globalThis.__home_tool_process_resource_usage;
+  if (globalThis.process) {
+    const readMem = function memoryUsage() {
+      const m = typeof nativeProcMemory === 'function' ? nativeProcMemory() : null;
+      const rss = m && typeof m.rss === 'number' && m.rss > 0 ? Math.floor(m.rss) : 0;
+      const heapTotal = rss > 0 ? Math.max(262144, Math.floor(rss * 0.6)) : 0;
+      const heapUsed = rss > 0 ? Math.max(131072, Math.floor(rss * 0.4)) : 0;
+      const external = rss > 0 ? Math.max(0, Math.floor(rss * 0.1)) : 0;
+      const arrayBuffers = rss > 0 ? Math.max(0, Math.floor(rss * 0.05)) : 0;
+      return { rss, heapTotal, heapUsed, external, arrayBuffers };
     };
-    memoryUsage.rss = function rss() { return 32 * 1024 * 1024; };
-    globalThis.process.memoryUsage = memoryUsage;
-  } else if (globalThis.process && typeof globalThis.process.memoryUsage === 'function' && typeof globalThis.process.memoryUsage.rss !== 'function') {
-    globalThis.process.memoryUsage.rss = function rss() { return globalThis.process.memoryUsage().rss || 32 * 1024 * 1024; };
-  }
-  if (globalThis.process && typeof globalThis.process.cpuUsage !== 'function') {
+    readMem.rss = function rss() {
+      const m = typeof nativeProcMemory === 'function' ? nativeProcMemory() : null;
+      return m && typeof m.rss === 'number' && m.rss > 0 ? Math.floor(m.rss) : readMem().rss;
+    };
+    globalThis.process.memoryUsage = readMem;
+    globalThis.process.resourceUsage = function resourceUsage() {
+      const r = typeof nativeProcResource === 'function' ? nativeProcResource() : null;
+      if (r && typeof r === 'object') return r;
+      return {
+        userCPUTime: 0, systemCPUTime: 0, maxRSS: 0, sharedMemorySize: 0,
+        unsharedDataSize: 0, unsharedStackSize: 0, minorPageFault: 0, majorPageFault: 0,
+        swappedOut: 0, fsRead: 0, fsWrite: 0, ipcSent: 0, ipcReceived: 0, signalsCount: 0,
+        voluntaryContextSwitches: 0, involuntaryContextSwitches: 0,
+      };
+    };
     globalThis.process.cpuUsage = function cpuUsage(prev) {
-      const u = 1000, s = 500;
+      const r = typeof nativeProcResource === 'function' ? nativeProcResource() : null;
+      const u = r && typeof r.userCPUTime === 'number' ? Math.floor(r.userCPUTime) : 0;
+      const s = r && typeof r.systemCPUTime === 'number' ? Math.floor(r.systemCPUTime) : 0;
       return prev ? { user: Math.max(0, u - (prev.user || 0)), system: Math.max(0, s - (prev.system || 0)) } : { user: u, system: s };
     };
   }

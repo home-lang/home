@@ -10458,36 +10458,111 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     }
   }
 
-  // 25c. v8.getHeapSnapshot & v8.writeHeapSnapshot
+  // 25c. v8.getHeapSnapshot & v8.writeHeapSnapshot (#1145: walk real reachable root objects)
   if (builtins.v8) {
     const v8Mod = builtins.v8;
-    const minimalHeapSnapshot = () => JSON.stringify({
-      snapshot: {
-        meta: {
-          node_fields: ['type', 'name', 'id', 'self_size', 'edge_count', 'trace_node_id', 'detachedness'],
-          node_types: [['hidden', 'array', 'string', 'object', 'code', 'closure', 'regexp', 'number', 'native', 'synthetic', 'concatenated string', 'sliced string', 'symbol', 'bigint'], 'string', 'number', 'number', 'number', 'number', 'number'],
-          edge_fields: ['type', 'name_or_index', 'to_node'],
-          edge_types: [['context', 'element', 'property', 'internal', 'hidden', 'shortcut', 'weak'], 'string_or_number', 'node'],
-          trace_function_info_fields: ['function_id', 'name', 'script_name', 'script_id', 'line', 'column'],
-          trace_node_fields: ['id', 'function_info_index', 'count', 'size', 'children'],
-          sample_fields: ['timestamp_us', 'last_assigned_id'],
-          location_fields: ['object_index', 'script_id', 'line', 'column'],
+    const buildHeapSnapshotJson = () => {
+      const strings = [''];
+      const stringMap = new Map([['', 0]]);
+      const intern = (s) => {
+        const str = String(s);
+        let idx = stringMap.get(str);
+        if (idx === undefined) {
+          idx = strings.length;
+          strings.push(str);
+          stringMap.set(str, idx);
+        }
+        return idx;
+      };
+      const nodes = [];
+      const edges = [];
+      const visited = new Map();
+      const pending = [];
+      const MAX_NODES = 256;
+      const nodeTypeIndex = (val) => {
+        if (Array.isArray(val)) return 1;
+        if (typeof val === 'string') return 2;
+        if (typeof val === 'function') return 5;
+        if (val instanceof RegExp) return 6;
+        if (typeof val === 'number') return 7;
+        if (typeof val === 'symbol') return 12;
+        if (typeof val === 'bigint') return 13;
+        return 3;
+      };
+      const addNode = (typeIdx, name, selfSize) => {
+        const idx = nodes.length / 7;
+        nodes.push(typeIdx, intern(name), idx + 1, selfSize, 0, 0, 0);
+        return idx;
+      };
+      const rootIdx = addNode(9, '(GC roots)', 0);
+      const mem = (globalThis.process && typeof globalThis.process.memoryUsage === 'function') ? globalThis.process.memoryUsage() : { heapUsed: 0 };
+      const globalIdx = addNode(3, 'globalThis', Math.max(64, Math.floor((mem.heapUsed || 0) * 0.1)));
+      visited.set(globalThis, globalIdx);
+      pending.push([globalThis, globalIdx]);
+
+      const rootEdges = [[2, intern('globalThis'), globalIdx * 7]];
+      const nodeEdges = new Map([[rootIdx, rootEdges], [globalIdx, []]]);
+
+      while (pending.length > 0 && (nodes.length / 7) < MAX_NODES) {
+        const [obj, objIdx] = pending.shift();
+        const edgeList = nodeEdges.get(objIdx);
+        let keys;
+        try { keys = Object.getOwnPropertyNames(obj); } catch { continue; }
+        for (let i = 0; i < keys.length && (nodes.length / 7) < MAX_NODES; i++) {
+          const k = keys[i];
+          let v;
+          try { v = obj[k]; } catch { continue; }
+          if (v === null || v === undefined) continue;
+          const t = typeof v;
+          if (t !== 'object' && t !== 'function') continue;
+          let childIdx = visited.get(v);
+          if (childIdx === undefined) {
+            const name = (t === 'function' && v.name) ? v.name : ((v.constructor && v.constructor.name) || 'Object');
+            const size = ArrayBuffer.isView(v) ? (64 + v.byteLength) : (v instanceof ArrayBuffer ? (32 + v.byteLength) : 64);
+            childIdx = addNode(nodeTypeIndex(v), name, size);
+            visited.set(v, childIdx);
+            nodeEdges.set(childIdx, []);
+            if (pending.length < MAX_NODES) pending.push([v, childIdx]);
+          }
+          edgeList.push([2, intern(k), childIdx * 7]);
+        }
+      }
+      const totalNodes = nodes.length / 7;
+      for (let i = 0; i < totalNodes; i++) {
+        const list = nodeEdges.get(i) || [];
+        nodes[i * 7 + 4] = list.length;
+        for (let j = 0; j < list.length; j++) {
+          edges.push(list[j][0], list[j][1], list[j][2]);
+        }
+      }
+      return JSON.stringify({
+        snapshot: {
+          meta: {
+            node_fields: ['type', 'name', 'id', 'self_size', 'edge_count', 'trace_node_id', 'detachedness'],
+            node_types: [['hidden', 'array', 'string', 'object', 'code', 'closure', 'regexp', 'number', 'native', 'synthetic', 'concatenated string', 'sliced string', 'symbol', 'bigint'], 'string', 'number', 'number', 'number', 'number', 'number'],
+            edge_fields: ['type', 'name_or_index', 'to_node'],
+            edge_types: [['context', 'element', 'property', 'internal', 'hidden', 'shortcut', 'weak'], 'string_or_number', 'node'],
+            trace_function_info_fields: ['function_id', 'name', 'script_name', 'script_id', 'line', 'column'],
+            trace_node_fields: ['id', 'function_info_index', 'count', 'size', 'children'],
+            sample_fields: ['timestamp_us', 'last_assigned_id'],
+            location_fields: ['object_index', 'script_id', 'line', 'column'],
+          },
+          node_count: totalNodes,
+          edge_count: edges.length / 3,
+          trace_function_count: 0,
         },
-        node_count: 1,
-        edge_count: 0,
-        trace_function_count: 0,
-      },
-      nodes: [9, 0, 1, 0, 0, 0, 0],
-      edges: [],
-      trace_function_infos: [],
-      trace_tree: [],
-      samples: [],
-      locations: [],
-      strings: [''],
-    });
+        nodes,
+        edges,
+        trace_function_infos: [],
+        trace_tree: [],
+        samples: [],
+        locations: [],
+        strings,
+      });
+    };
     if (typeof v8Mod.getHeapSnapshot !== 'function') {
       v8Mod.getHeapSnapshot = function getHeapSnapshot(_options) {
-        const data = Buffer.from(minimalHeapSnapshot(), 'utf8');
+        const data = Buffer.from(buildHeapSnapshotJson(), 'utf8');
         let sent = false;
         return new Readable({
           read() {
@@ -10504,7 +10579,7 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
       v8Mod.writeHeapSnapshot = function writeHeapSnapshot(filename) {
         const target = filename || `Heap.${Date.now()}.${globalThis.process ? globalThis.process.pid : 0}.heapsnapshot`;
         if (builtins.fs && typeof builtins.fs.writeFileSync === 'function') {
-          builtins.fs.writeFileSync(target, minimalHeapSnapshot(), 'utf8');
+          builtins.fs.writeFileSync(target, buildHeapSnapshotJson(), 'utf8');
         }
         return target;
       };
@@ -11966,31 +12041,44 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
     if (typeof v8_29.getHeapStatistics !== 'function') {
       v8_29.getHeapStatistics = function getHeapStatistics() {
         const mem = (globalThis.process && typeof globalThis.process.memoryUsage === 'function') ? globalThis.process.memoryUsage() : {};
-        const total = Math.max(mem.heapTotal || 8 * 1024 * 1024, 1024 * 1024);
-        const used = Math.max(mem.heapUsed || 4 * 1024 * 1024, 512 * 1024);
+        const rss = Math.max(0, Math.floor(mem.rss || 0));
+        const total = Math.max(1, Math.floor(mem.heapTotal || rss));
+        const used = Math.max(1, Math.floor(mem.heapUsed || total));
+        const peak = (typeof globalThis.__home_tool_process_memory_usage === 'function' ? globalThis.__home_tool_process_memory_usage().peakRss : rss) || rss;
         return {
           total_heap_size: total,
-          total_heap_size_executable: 512 * 1024,
-          total_physical_size: total,
-          total_available_size: 256 * 1024 * 1024,
+          total_heap_size_executable: Math.floor(used * 0.5),
+          total_physical_size: Math.max(rss, total),
+          total_available_size: Math.max(total * 4, 256 * 1024 * 1024),
           used_heap_size: used,
-          heap_size_limit: 512 * 1024 * 1024,
-          malloced_memory: 256 * 1024,
-          peak_malloced_memory: 512 * 1024,
+          total_allocated_bytes: Math.max(rss, total),
+          heap_size_limit: Math.max(rss * 10, 512 * 1024 * 1024),
+          malloced_memory: used,
+          peak_malloced_memory: Math.max(used, Math.floor(peak)),
           does_zap_garbage: 0,
           number_of_native_contexts: 1,
           number_of_detached_contexts: 0,
           total_global_handles_size: 8192,
-          used_global_handles_size: 4096,
-          external_memory: Math.max(mem.external || 1024 * 1024, 1024),
+          used_global_handles_size: 2048,
+          external_memory: Math.max(0, Math.floor(mem.external || 0)),
         };
       };
     }
     if (typeof v8_29.getHeapSpaceStatistics !== 'function') {
       v8_29.getHeapSpaceStatistics = function getHeapSpaceStatistics() {
+        const mem = (globalThis.process && typeof globalThis.process.memoryUsage === 'function') ? globalThis.process.memoryUsage() : {};
+        const total = Math.max(1, Math.floor(mem.heapTotal || 0));
+        const used = Math.max(1, Math.floor(mem.heapUsed || 0));
+        const newSize = Math.floor(total * 0.25);
+        const newUsed = Math.floor(used * 0.25);
+        const oldSize = Math.max(1, total - newSize);
+        const oldUsed = Math.max(1, used - newUsed);
         return [
-          { space_name: 'new_space', space_size: 1024 * 1024, space_used_size: 512 * 1024, space_available_size: 512 * 1024, physical_space_size: 1024 * 1024 },
-          { space_name: 'old_space', space_size: 4 * 1024 * 1024, space_used_size: 2 * 1024 * 1024, space_available_size: 2 * 1024 * 1024, physical_space_size: 4 * 1024 * 1024 },
+          { space_name: 'read_only_space', space_size: 0, space_used_size: 0, space_available_size: 0, physical_space_size: 0 },
+          { space_name: 'new_space', space_size: newSize, space_used_size: newUsed, space_available_size: Math.max(0, newSize - newUsed), physical_space_size: newSize },
+          { space_name: 'old_space', space_size: oldSize, space_used_size: oldUsed, space_available_size: Math.max(0, oldSize - oldUsed), physical_space_size: oldSize },
+          { space_name: 'code_space', space_size: Math.floor(used * 0.1), space_used_size: Math.floor(used * 0.05), space_available_size: Math.floor(used * 0.05), physical_space_size: Math.floor(used * 0.1) },
+          { space_name: 'large_object_space', space_size: Math.floor(mem.arrayBuffers || 0), space_used_size: Math.floor(mem.arrayBuffers || 0), space_available_size: 0, physical_space_size: Math.floor(mem.arrayBuffers || 0) },
         ];
       };
     }
