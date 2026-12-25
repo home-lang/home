@@ -1,0 +1,526 @@
+{
+  "matrix": {
+    "basic/no-outdir-skips-overwrite#0": {
+      "classic_emitted": [
+        "src/main.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {},
+      "classic_node_check": null,
+      "native_emitted": [
+        "src/main.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {},
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "basic/outdir-multiline-json#0": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "dist/data.json": "{\n    \"name\": \"demo\",\n    \"version\": 2,\n    \"enabled\": true,\n    \"empty\": null,\n    \"items\": [\n        1,\n        \"two\",\n        {\n            \"nested\": false\n        }\n    ]\n}\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "dist/data.json": "{\n    \"name\": \"demo\",\n    \"version\": 2,\n    \"enabled\": true,\n    \"empty\": null,\n    \"items\": [\n        1,\n        \"two\",\n        {\n            \"nested\": false\n        }\n    ]\n}\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "basic/unimported-json-skipped#0": {
+      "classic_emitted": [
+        "dist/main.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {},
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/main.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {},
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-clean-json#0": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "lib/dist/config.json": "{ \"port\": 8080 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "lib/dist/config.json": "{ \"port\": 8080 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-clean-json#1": {
+      "classic_emitted": [],
+      "classic_exit": 0,
+      "classic_json_files": {},
+      "classic_node_check": null,
+      "native_emitted": [],
+      "native_exit": 0,
+      "native_json_files": {},
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-composite-json#0": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "lib/dist/config.json": "{ \"port\": 8080 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "lib/dist/config.json": "{ \"port\": 8080 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-composite-json#1": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "lib/dist/config.json": "{ \"port\": 8080 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "lib/dist/config.json": "{ \"port\": 8080 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "emit/bom-and-crlf#0": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "dist/data.json": "\ufeff{ \"k\": 1, \"arr\": [1, 2] }\r\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "dist/data.json": "\ufeff{ \"k\": 1, \"arr\": [1, 2] }\r\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "emit/declaration-and-sourcemaps#0": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.d.ts",
+        "dist/main.d.ts.map",
+        "dist/main.js",
+        "dist/main.js.map"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 1, \"label\": \"ok\" }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.d.ts",
+        "dist/main.d.ts.map",
+        "dist/main.js",
+        "dist/main.js.map"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 1, \"label\": \"ok\" }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "emit/emit-declaration-only#0": {
+      "classic_emitted": [
+        "dist/main.d.ts"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {},
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/main.d.ts"
+      ],
+      "native_exit": 0,
+      "native_json_files": {},
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "incremental/cold-edit-warm#0": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 1 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 1 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "incremental/cold-edit-warm#1": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 99 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 99 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "incremental/cold-edit-warm#2": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 99 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 99 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "runtime/nodenext-cjs-and-esm-with-attr#0": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js",
+        "dist/mod.mjs"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 7 }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"cjs\":7,\"esm\":7}"
+      },
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js",
+        "dist/mod.mjs"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 7 }\n"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"cjs\":7,\"esm\":7}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "runtime/nodenext-esm-missing-attr-ts1543#0": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_exit": 2,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 11 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_exit": 2,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 11 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "runtime/nodenext-type-module-with-attr#0": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_exit": 0,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 11 }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":11}"
+      },
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_exit": 0,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 11 }\n"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":11}"
+      },
+      "sdk_agrees_exactly": true
+    }
+  },
+  "watch": {
+    "watch/nodenext-esm-json-attr#edit_json": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_has_errors": false,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 88 }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":88}"
+      },
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_has_errors": false,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 88 }\n"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":88}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/nodenext-esm-json-attr#initial": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_has_errors": false,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 5 }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":5}"
+      },
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_has_errors": false,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 5 }\n"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":5}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/ordinary-json-edit#edit_json": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_has_errors": false,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 42 }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":42}"
+      },
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_has_errors": false,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 42 }\n"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":42}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/ordinary-json-edit#initial": {
+      "classic_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "classic_has_errors": false,
+      "classic_json_files": {
+        "dist/data.json": "{ \"k\": 1 }\n"
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":1}"
+      },
+      "native_emitted": [
+        "dist/data.json",
+        "dist/main.js"
+      ],
+      "native_has_errors": false,
+      "native_json_files": {
+        "dist/data.json": "{ \"k\": 1 }\n"
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k\":1}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-json#edit_json": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "classic_has_errors": false,
+      "classic_json_files": {
+        "lib/dist/config.json": "{ \"port\": 9090 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "native_has_errors": false,
+      "native_json_files": {
+        "lib/dist/config.json": "{ \"port\": 9090 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-json#initial": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "classic_has_errors": false,
+      "classic_json_files": {
+        "lib/dist/config.json": "{ \"port\": 8080 }\n"
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "lib/dist/config.json",
+        "lib/dist/index.d.ts",
+        "lib/dist/index.js"
+      ],
+      "native_has_errors": false,
+      "native_json_files": {
+        "lib/dist/config.json": "{ \"port\": 8080 }\n"
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    }
+  }
+}

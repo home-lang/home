@@ -1,0 +1,1438 @@
+{
+  "matrix": {
+    "automatic/cjs-scoped-and-spread-fallback#0": {
+      "classic_emitted": [
+        "dist/cjs.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/cjs.js": {
+          "cjs_requires": [
+            "@emotion/react",
+            "@emotion/react/jsx-runtime"
+          ],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"f\":{\"op\":\"jsxs\",\"pkg\":\"@emotion/react\",\"type\":\"__FRAG:@emotion/react__\",\"props\":{\"children\":[{\"op\":\"jsx\",\"pkg\":\"@emotion/react\",\"type\":\"div\",\"props\":{\"children\":\"a\"},\"key\":null},{\"op\":\"jsx\",\"pkg\":\"@emotion/react\",\"type\":\"div\",\"props\":{\"children\":\"b\"},\"key\":null}]},\"key\":null},\"s\":{\"op\":\"createElement\",\"pkg\":\"@emotion/react\",\"type\":\"div\",\"props\":{\"id\":9,\"key\":\"k\"},\"children\":[{\"op\":\"jsx\",\"pkg\":\"@emotion/react\",\"type\":\"span\",\"props\":{\"children\":\"ok\"},\"key\":null}]}}"
+      },
+      "native_emitted": [
+        "dist/cjs.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/cjs.js": {
+          "cjs_requires": [
+            "@emotion/react",
+            "@emotion/react/jsx-runtime"
+          ],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"f\":{\"op\":\"jsxs\",\"pkg\":\"@emotion/react\",\"type\":\"__FRAG:@emotion/react__\",\"props\":{\"children\":[{\"op\":\"jsx\",\"pkg\":\"@emotion/react\",\"type\":\"div\",\"props\":{\"children\":\"a\"},\"key\":null},{\"op\":\"jsx\",\"pkg\":\"@emotion/react\",\"type\":\"div\",\"props\":{\"children\":\"b\"},\"key\":null}]},\"key\":null},\"s\":{\"op\":\"createElement\",\"pkg\":\"@emotion/react\",\"type\":\"div\",\"props\":{\"id\":9,\"key\":\"k\"},\"children\":[{\"op\":\"jsx\",\"pkg\":\"@emotion/react\",\"type\":\"span\",\"props\":{\"children\":\"ok\"},\"key\":null}]}}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "automatic/esm-fragments-and-jsxs#0": {
+      "classic_emitted": [
+        "dist/frag.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/frag.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "Fragment as _Fragment",
+              "jsx as _jsx",
+              "jsxs as _jsxs"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"f0\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"__FRAG:react__\",\"props\":{},\"key\":null},\"f1\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"__FRAG:react__\",\"props\":{\"children\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"a\"},\"key\":null}},\"key\":null},\"f2\":{\"op\":\"jsxs\",\"pkg\":\"react\",\"type\":\"__FRAG:react__\",\"props\":{\"children\":[{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"a\"},\"key\":null},{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"b\"},\"key\":null}]},\"key\":null}}"
+      },
+      "native_emitted": [
+        "dist/frag.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/frag.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "Fragment as _Fragment",
+              "jsx as _jsx",
+              "jsxs as _jsxs"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"f0\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"__FRAG:react__\",\"props\":{},\"key\":null},\"f1\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"__FRAG:react__\",\"props\":{\"children\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"a\"},\"key\":null}},\"key\":null},\"f2\":{\"op\":\"jsxs\",\"pkg\":\"react\",\"type\":\"__FRAG:react__\",\"props\":{\"children\":[{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"a\"},\"key\":null},{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"b\"},\"key\":null}]},\"key\":null}}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "automatic/esm-key-lifting-and-spread-fallback#0": {
+      "classic_emitted": [
+        "dist/keys.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/keys.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact": [
+              "createElement as _createElement"
+            ],
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k1\":{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"id\":\"x\"},\"key\":\"k1\"},\"k2\":{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"a\":1,\"children\":\"hi\"},\"key\":\"k2\"},\"k3\":{\"op\":\"createElement\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"b\":2,\"key\":\"k3\"},\"children\":[{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"span\",\"props\":{\"children\":\"1\"},\"key\":null},{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"span\",\"props\":{\"children\":\"2\"},\"key\":null}]}}"
+      },
+      "native_emitted": [
+        "dist/keys.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/keys.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact": [
+              "createElement as _createElement"
+            ],
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"k1\":{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"id\":\"x\"},\"key\":\"k1\"},\"k2\":{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"a\":1,\"children\":\"hi\"},\"key\":\"k2\"},\"k3\":{\"op\":\"createElement\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"b\":2,\"key\":\"k3\"},\"children\":[{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"span\",\"props\":{\"children\":\"1\"},\"key\":null},{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"span\",\"props\":{\"children\":\"2\"},\"key\":null}]}}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "automatic/esm-minimal-helpers-and-props#0": {
+      "classic_emitted": [
+        "dist/app.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"empty\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{},\"key\":null},\"attrs\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-x\":\"1\",\"aria-label\":\"hi\",\"disabled\":true},\"key\":null}}"
+      },
+      "native_emitted": [
+        "dist/app.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"empty\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{},\"key\":null},\"attrs\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-x\":\"1\",\"aria-label\":\"hi\",\"disabled\":true},\"key\":null}}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "automatic/nodenext-dual-cjs-and-esm#0": {
+      "classic_emitted": [
+        "dist/cjs.js",
+        "dist/esm/mod.js",
+        "dist/esm/package.json"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/cjs.js": {
+          "cjs_requires": [
+            "react/jsx-runtime"
+          ],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true
+        },
+        "dist/esm/mod.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"c\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-kind\":\"cjs\",\"children\":\"hello\"},\"key\":null},\"e\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-kind\":\"esm\",\"children\":\"world\"},\"key\":null}}"
+      },
+      "native_emitted": [
+        "dist/cjs.js",
+        "dist/esm/mod.js",
+        "dist/esm/package.json"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/cjs.js": {
+          "cjs_requires": [
+            "react/jsx-runtime"
+          ],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true
+        },
+        "dist/esm/mod.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"c\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-kind\":\"cjs\",\"children\":\"hello\"},\"key\":null},\"e\":{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-kind\":\"esm\",\"children\":\"world\"},\"key\":null}}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "automatic/react-jsxdev-esm-and-cjs#0": {
+      "classic_emitted": [
+        "dist/cjs.js",
+        "dist/esm/dev.js",
+        "dist/esm/package.json"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/cjs.js": {
+          "cjs_requires": [
+            "react/jsx-dev-runtime"
+          ],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_jsx_filename": true,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true
+        },
+        "dist/esm/dev.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react": [
+              "createElement as _createElement"
+            ],
+            "react/jsx-dev-runtime": [
+              "Fragment as _Fragment",
+              "jsxDEV as _jsxDEV"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": true,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"c\":{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"id\":\"c\",\"children\":\"hi\"},\"key\":null,\"isStatic\":false,\"hasFile\":true,\"line\":1,\"hasCol\":true},\"e1\":{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"children\":\"one\"},\"key\":\"k1\",\"isStatic\":false,\"hasFile\":true,\"line\":1,\"hasCol\":true},\"e2\":{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"__FRAG:react__\",\"props\":{\"children\":[{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"a\"},\"key\":null,\"isStatic\":false,\"hasFile\":true,\"line\":2,\"hasCol\":true},{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"b\"},\"key\":null,\"isStatic\":false,\"hasFile\":true,\"line\":2,\"hasCol\":true}]},\"key\":null,\"isStatic\":true,\"hasFile\":true,\"line\":2,\"hasCol\":true},\"e3\":{\"op\":\"createElement\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"x\":1,\"key\":\"k2\"},\"children\":[\"spread\"]}}"
+      },
+      "native_emitted": [
+        "dist/cjs.js",
+        "dist/esm/dev.js",
+        "dist/esm/package.json"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/cjs.js": {
+          "cjs_requires": [
+            "react/jsx-dev-runtime"
+          ],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_jsx_filename": true,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true
+        },
+        "dist/esm/dev.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react": [
+              "createElement as _createElement"
+            ],
+            "react/jsx-dev-runtime": [
+              "Fragment as _Fragment",
+              "jsxDEV as _jsxDEV"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": true,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"c\":{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"id\":\"c\",\"children\":\"hi\"},\"key\":null,\"isStatic\":false,\"hasFile\":true,\"line\":1,\"hasCol\":true},\"e1\":{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"children\":\"one\"},\"key\":\"k1\",\"isStatic\":false,\"hasFile\":true,\"line\":1,\"hasCol\":true},\"e2\":{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"__FRAG:react__\",\"props\":{\"children\":[{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"a\"},\"key\":null,\"isStatic\":false,\"hasFile\":true,\"line\":2,\"hasCol\":true},{\"op\":\"jsxDEV\",\"pkg\":\"react\",\"type\":\"span\",\"props\":{\"children\":\"b\"},\"key\":null,\"isStatic\":false,\"hasFile\":true,\"line\":2,\"hasCol\":true}]},\"key\":null,\"isStatic\":true,\"hasFile\":true,\"line\":2,\"hasCol\":true},\"e3\":{\"op\":\"createElement\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"x\":1,\"key\":\"k2\"},\"children\":[\"spread\"]}}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-composite-jsx#0": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "ui/dist/Button.d.ts",
+        "ui/dist/Button.js",
+        "ui/dist/Button.js.map"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "ui/dist/Button.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"button\",\"props\":{\"data-role\":\"btn\",\"children\":\"Go\"},\"key\":null}"
+      },
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "ui/dist/Button.d.ts",
+        "ui/dist/Button.js",
+        "ui/dist/Button.js.map"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "app/dist/main.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "ui/dist/Button.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"button\",\"props\":{\"data-role\":\"btn\",\"children\":\"Go\"},\"key\":null}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "build/solution-composite-jsx#1": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "ui/dist/Button.d.ts",
+        "ui/dist/Button.js",
+        "ui/dist/Button.js.map"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "ui/dist/Button.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"button\",\"props\":{\"data-role\":\"btn\",\"children\":\"Go\"},\"key\":null}"
+      },
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "ui/dist/Button.d.ts",
+        "ui/dist/Button.js",
+        "ui/dist/Button.js.map"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "app/dist/main.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "ui/dist/Button.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"button\",\"props\":{\"data-role\":\"btn\",\"children\":\"Go\"},\"key\":null}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/pragma-edit-incremental#0": {
+      "classic_emitted": [
+        "dist/app.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"id\":\"v1\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "native_emitted": [
+        "dist/app.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"id\":\"v1\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/pragma-edit-incremental#1": {
+      "classic_emitted": [
+        "dist/app.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"id\":\"v2\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "native_emitted": [
+        "dist/app.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"id\":\"v2\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "incremental/pragma-edit-incremental#2": {
+      "classic_emitted": [
+        "dist/app.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"id\":\"v2\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "native_emitted": [
+        "dist/app.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"id\":\"v2\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "modes/preserve-and-no-jsx-tsx#0": {
+      "classic_emitted": [
+        "dist/plain.jsx",
+        "dist/view.jsx"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/plain.jsx": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/view.jsx": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": true,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/plain.jsx",
+        "dist/view.jsx"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/plain.jsx": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/view.jsx": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": true,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "modes/preserve-and-no-jsx-tsx#1": {
+      "classic_emitted": [
+        "dist/plain.js",
+        "dist/plain.jsx",
+        "dist/view.js",
+        "dist/view.jsx"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/plain.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/plain.jsx": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/view.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": true,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/view.jsx": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": true,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": null,
+      "native_emitted": [
+        "dist/plain.js",
+        "dist/plain.jsx",
+        "dist/view.js",
+        "dist/view.jsx"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/plain.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/plain.jsx": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/view.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": true,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/view.jsx": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": true,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": null,
+      "sdk_agrees_exactly": true
+    },
+    "pragmas/jsx-and-jsxfrag-multiline#0": {
+      "classic_emitted": [
+        "dist/app.js",
+        "dist/h.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/h.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"h\":true,\"tag\":\"__CUSTOM_FRAG__\",\"props\":null,\"children\":[{\"h\":true,\"tag\":\"div\",\"props\":{\"data-v\":\"1\"},\"children\":[\"ok\"]}]}"
+      },
+      "native_emitted": [
+        "dist/app.js",
+        "dist/h.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/h.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"h\":true,\"tag\":\"__CUSTOM_FRAG__\",\"props\":null,\"children\":[{\"h\":true,\"tag\":\"div\",\"props\":{\"data-v\":\"1\"},\"children\":[\"ok\"]}]}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "pragmas/runtime-automatic-and-import-source#0": {
+      "classic_emitted": [
+        "dist/auto.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/auto.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"id\":\"p\",\"children\":\"preact\"},\"key\":null}"
+      },
+      "native_emitted": [
+        "dist/auto.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/auto.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"id\":\"p\",\"children\":\"preact\"},\"key\":null}"
+      },
+      "sdk_agrees_exactly": true
+    },
+    "pragmas/runtime-classic-override#0": {
+      "classic_emitted": [
+        "dist/classic.js",
+        "dist/h.js"
+      ],
+      "classic_exit": 0,
+      "classic_js_info": {
+        "dist/classic.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/h.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"classic\":true,\"tag\":\"__CLASSIC_FRAG__\",\"props\":null,\"children\":[{\"classic\":true,\"tag\":\"span\",\"props\":null,\"children\":[]}]}"
+      },
+      "native_emitted": [
+        "dist/classic.js",
+        "dist/h.js"
+      ],
+      "native_exit": 0,
+      "native_js_info": {
+        "dist/classic.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "dist/h.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"classic\":true,\"tag\":\"__CLASSIC_FRAG__\",\"props\":null,\"children\":[{\"classic\":true,\"tag\":\"span\",\"props\":null,\"children\":[]}]}"
+      },
+      "sdk_agrees_exactly": true
+    }
+  },
+  "watch": {
+    "watch/nodenext-cjs-to-esm-jsx#flip_to_module": {
+      "classic_emitted": [
+        "dist/app.js"
+      ],
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-mode\":\"1\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/app.js"
+      ],
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-mode\":\"1\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/nodenext-cjs-to-esm-jsx#initial": {
+      "classic_emitted": [
+        "dist/app.js"
+      ],
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [
+            "react/jsx-runtime"
+          ],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-mode\":\"1\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/app.js"
+      ],
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [
+            "react/jsx-runtime"
+          ],
+          "esm_imports": {},
+          "has_esm_import": false,
+          "has_esmodule_marker": true,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": true
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"data-mode\":\"1\",\"children\":\"hi\"},\"key\":null}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/ordinary-jsx-pragma-flip#initial": {
+      "classic_emitted": [
+        "dist/app.js"
+      ],
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"id\":\"1\",\"children\":\"ok\"},\"key\":null}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/app.js"
+      ],
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "react/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"react\",\"type\":\"div\",\"props\":{\"id\":\"1\",\"children\":\"ok\"},\"key\":null}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/ordinary-jsx-pragma-flip#pragma_and_spread": {
+      "classic_emitted": [
+        "dist/app.js"
+      ],
+      "classic_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact": [
+              "createElement as _createElement"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"createElement\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"a\":1,\"key\":\"k\"},\"children\":[\"ok\"]}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "dist/app.js"
+      ],
+      "native_js_info": {
+        "dist/app.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact": [
+              "createElement as _createElement"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"createElement\",\"pkg\":\"preact\",\"type\":\"div\",\"props\":{\"a\":1,\"key\":\"k\"},\"children\":[\"ok\"]}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-jsx#add_second_child": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "ui/dist/Button.d.ts",
+        "ui/dist/Button.js",
+        "ui/dist/Button.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "ui/dist/Button.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx",
+              "jsxs as _jsxs"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsxs\",\"pkg\":\"preact\",\"type\":\"button\",\"props\":{\"data-role\":\"btn\",\"children\":[{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"span\",\"props\":{\"children\":\"*\"},\"key\":null},{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"span\",\"props\":{\"children\":\"Go\"},\"key\":null}]},\"key\":null}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "ui/dist/Button.d.ts",
+        "ui/dist/Button.js",
+        "ui/dist/Button.js.map"
+      ],
+      "native_js_info": {
+        "app/dist/main.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "ui/dist/Button.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx",
+              "jsxs as _jsxs"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsxs\",\"pkg\":\"preact\",\"type\":\"button\",\"props\":{\"data-role\":\"btn\",\"children\":[{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"span\",\"props\":{\"children\":\"*\"},\"key\":null},{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"span\",\"props\":{\"children\":\"Go\"},\"key\":null}]},\"key\":null}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    },
+    "watch/solution-build-jsx#initial": {
+      "classic_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "ui/dist/Button.d.ts",
+        "ui/dist/Button.js",
+        "ui/dist/Button.js.map"
+      ],
+      "classic_js_info": {
+        "app/dist/main.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "ui/dist/Button.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false
+        }
+      },
+      "classic_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"button\",\"props\":{\"data-role\":\"btn\",\"children\":\"Go\"},\"key\":null}"
+      },
+      "classic_watched": true,
+      "native_emitted": [
+        "app/dist/main.d.ts",
+        "app/dist/main.js",
+        "ui/dist/Button.d.ts",
+        "ui/dist/Button.js",
+        "ui/dist/Button.js.map"
+      ],
+      "native_js_info": {
+        "app/dist/main.js": {
+          "cjs_requires": [],
+          "esm_imports": {},
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": false,
+          "has_use_strict_first": false
+        },
+        "ui/dist/Button.js": {
+          "cjs_requires": [],
+          "esm_imports": {
+            "preact/jsx-runtime": [
+              "jsx as _jsx"
+            ]
+          },
+          "has_esm_import": true,
+          "has_esmodule_marker": false,
+          "has_jsx_filename": false,
+          "has_raw_jsx": false,
+          "has_source_map_url": true,
+          "has_use_strict_first": false
+        }
+      },
+      "native_node_check": {
+        "exit": 0,
+        "stderr": "",
+        "stdout": "{\"op\":\"jsx\",\"pkg\":\"preact\",\"type\":\"button\",\"props\":{\"data-role\":\"btn\",\"children\":\"Go\"},\"key\":null}"
+      },
+      "native_watched": true,
+      "sdk_agrees_exactly": true
+    }
+  }
+}
