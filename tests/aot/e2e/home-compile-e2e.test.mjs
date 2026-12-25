@@ -476,3 +476,71 @@ console.log("w3_more", "a-b-a".replaceAll("a", "Z"), "7".padStart(3, "0"), parse
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('home compile AOT matches Node.js on Wave 4 features (TS casts, string cmp, ||= &&= ??=, string[] split/sort/splice, Map/Set, JSON.stringify, Math.random, and /regex/.test())', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'home-compile-wave4-'))
+  try {
+    const src = `class HitCounter {
+  hits = 0;
+  bump(v: number): number {
+    this.hits++;
+    return v;
+  }
+}
+const rawVal: unknown = 123;
+const unwrapped = ((rawVal as number)! satisfies number) + 7;
+const hc = new HitCounter();
+let la = 0;
+la ||= hc.bump(10);
+la ||= hc.bump(99);
+let lb = 5;
+lb &&= hc.bump(20);
+let lc = 0;
+lc &&= hc.bump(77);
+let ld = 42;
+ld ??= hc.bump(88);
+
+const words = "cherry,apple,banana,apple".split(",");
+const firstIdx = words.indexOf("apple");
+const lastIdx = words.lastIndexOf("apple");
+words.sort();
+const upperWords = words.map((w: string) => w.toUpperCase());
+const spWords = words.splice(1, 2);
+
+const nums = [40, 5, 100, -3, 12];
+nums.sort((a: number, b: number) => a - b);
+const spNums = nums.splice(1, 2);
+
+const m = new Map<string, number>();
+m.set("one", 10).set("two", 20).set("three", 30);
+const delOk = m.delete("two") ? 1 : 0;
+const s = new Set<number>();
+s.add(100);
+s.add(200);
+s.add(100);
+
+const rnd = Math.random();
+const emailRx = /^[a-z0-9._-]+@[a-z0-9.-]+\\.[a-z]{2,4}$/i;
+const wordRx = /\\b(cat|dog|fox)\\s+\\d+\\b/;
+const redosRx = /^(a+)+b$/;
+
+console.log("w4_ts", unwrapped, "apple" < "banana" ? 1 : 0, "apple".localeCompare("banana") < 0 ? 1 : 0, la, lb, lc, ld, hc.hits);
+console.log("w4_arr", firstIdx, lastIdx, upperWords.join("|"), spWords.join(","), words.join(","), nums.join(","), spNums.join(","));
+console.log("w4_map", m.get("one"), m.get("three"), m.size, delOk, m.has("two") ? 1 : 0, s.size, s.has(200) ? 1 : 0);
+console.log("w4_json", JSON.stringify(42), JSON.stringify(true), JSON.stringify(NaN), JSON.stringify("a\\n\\"b\\""), JSON.stringify(words), rnd >= 0 && rnd < 1 ? 1 : 0);
+console.log("w4_rx", emailRx.test("Chris@Home.org") ? 1 : 0, emailRx.test("bad@a.c") ? 1 : 0, wordRx.test("the fox 99") ? 1 : 0, redosRx.test("aaaaaaaaaaaaaaaaaaaa") ? 1 : 0, emailRx.flags);
+`
+    const tsFile = join(dir, 'wave4.ts')
+    const outBin = join(dir, 'wave4_aot')
+    writeFileSync(tsFile, src)
+
+    const nodeOut = runCmd(process.execPath, [tsFile], dir)
+    assert.equal(nodeOut.status, 0, nodeOut.stderr)
+
+    const { run } = compileAndRunAot(tsFile, outBin, ['--no-eval'])
+    assert.equal(run.stdout, nodeOut.stdout, 'Wave 4 AOT output must match Node.js byte-for-byte')
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

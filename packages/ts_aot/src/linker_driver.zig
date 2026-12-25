@@ -547,6 +547,85 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
         \\console.log("w3_num", parseInt("  0xffpx"), parseInt("101010", 2), parseFloat(" -3.25abc"), Number.parseInt("42"), Math.atan2(0, 1), Math.asin(0), Math.acos(1), Math.atan(0), Math.sinh(0), Math.cosh(0), Math.tanh(0));
         \\const bigN = 8192;
         \\console.log("w3_misc", Date.now() > 1700000000000 ? 1 : 0, performance.now() >= 0 ? 1 : 0, bigN === 8192 ? 1 : 0, bigN < 65536 ? 1 : 0);
+        \\
+        \\// Wave 4 parity: TS as/satisfies/! unwrapping, string lexicographical < <= > >= & localeCompare,
+        \\// ||= &&= ??= short-circuiting, packed string[], str.split, sort (default + comparator), splice,
+        \\// Map & Set, RFC-8259 JSON.stringify, Math.random, and build-time Thompson NFA /regex/.test()!
+        \\const rawVal: unknown = 123;
+        \\const unwrapped = ((rawVal as number)! satisfies number) + 7;
+        \\console.log("w4_ts", unwrapped, "apple" < "banana" ? 1 : 0, "banana" > "apple" ? 1 : 0, "abc" <= "abc" ? 1 : 0, "zeta" >= "alpha" ? 1 : 0, "apple".localeCompare("banana") < 0 ? 1 : 0, "same".localeCompare("same"));
+        \\
+        \\class HitCounter {
+        \\  hits = 0;
+        \\  bump(v: number): number {
+        \\    this.hits++;
+        \\    return v;
+        \\  }
+        \\}
+        \\const hc = new HitCounter();
+        \\let la = 0;
+        \\la ||= hc.bump(10);
+        \\la ||= hc.bump(99);
+        \\let lb = 5;
+        \\lb &&= hc.bump(20);
+        \\let lc = 0;
+        \\lc &&= hc.bump(77);
+        \\let ld = 42;
+        \\ld ??= hc.bump(88);
+        \\console.log("w4_logassign", la, lb, lc, ld, hc.hits);
+        \\
+        \\const words = "cherry,apple,banana,apple".split(",");
+        \\const firstIdx = words.indexOf("apple");
+        \\const lastIdx = words.lastIndexOf("apple");
+        \\const hasBan = words.includes("banana") ? 1 : 0;
+        \\words.sort();
+        \\const upperWords = words.map((w: string) => w.toUpperCase());
+        \\const splicedWords = words.splice(1, 2);
+        \\console.log("w4_strarr", firstIdx, lastIdx, hasBan, upperWords.join("|"), splicedWords.join(","), words.join(","));
+        \\
+        \\const numsAsc = [40, 5, 100, -3, 12];
+        \\numsAsc.sort((a: number, b: number) => a - b);
+        \\const numsDesc = [40, 5, 100, -3, 12];
+        \\numsDesc.sort((a: number, b: number) => b - a);
+        \\const numsAbs = [-10, 3, -1, 7, -5];
+        \\numsAbs.sort((a: number, b: number) => Math.abs(a) - Math.abs(b));
+        \\const spNum = numsAsc.splice(1, 2);
+        \\console.log("w4_sort", numsAsc.join(","), spNum.join(","), numsDesc.join(","), numsAbs.join(","));
+        \\
+        \\const m = new Map<string, number>();
+        \\m.set("one", 10).set("two", 20).set("three", 30);
+        \\const mDel = m.delete("two") ? 1 : 0;
+        \\const mHas1 = m.has("one") ? 1 : 0;
+        \\const mHas2 = m.has("two") ? 1 : 0;
+        \\const s = new Set<number>();
+        \\s.add(100);
+        \\s.add(200);
+        \\s.add(100);
+        \\console.log("w4_mapset", m.get("one"), m.get("three"), m.size, mDel, mHas1, mHas2, s.size, s.has(200) ? 1 : 0, s.has(999) ? 1 : 0);
+        \\m.clear();
+        \\console.log("w4_mapclr", m.size);
+        \\
+        \\const rnd = Math.random();
+        \\console.log("w4_json", JSON.stringify(42), JSON.stringify(true), JSON.stringify(NaN), JSON.stringify(Infinity), JSON.stringify("a\n\"b\"\\c"), JSON.stringify([1, 2, 3]), JSON.stringify(words), rnd >= 0 && rnd < 1 ? 1 : 0);
+        \\
+        \\const emailRx = /^[a-z0-9._-]+@[a-z0-9.-]+\.[a-z]{2,4}$/i;
+        \\const wordRx = /\b(cat|dog|fox)\s+\d+\b/;
+        \\const mlRx = /^beta$/m;
+        \\const dotRx = /^a.+b$/s;
+        \\const dynRx = new RegExp("^tool_\\d\\d$", "i");
+        \\const redosRx = /^(a+)+b$/;
+        \\console.log("w4_regex",
+        \\  emailRx.test("Chris.Dev_1@Home-Lang.org") ? 1 : 0,
+        \\  emailRx.test("bad@a.c") ? 1 : 0,
+        \\  wordRx.test("the fox  99 jumps") ? 1 : 0,
+        \\  wordRx.test("the fox99 jumps") ? 1 : 0,
+        \\  mlRx.test("alpha\nbeta\ngamma") ? 1 : 0,
+        \\  dotRx.test("a\nb") ? 1 : 0,
+        \\  dynRx.test("TOOL_42") ? 1 : 0,
+        \\  redosRx.test("aaaaaaaaaaaaaaaaaaaa") ? 1 : 0,
+        \\  redosRx.test("aaaaaaaaaaaaaaaaaaaab") ? 1 : 0,
+        \\  emailRx.ignoreCase ? 1 : 0,
+        \\  mlRx.flags);
     ;
 
     const helper_path = dir ++ "/helper.ts";
@@ -607,4 +686,64 @@ test "end-to-end AOT pipeline differential parity vs Node.js across fusion, NaN,
 
     // Byte-for-byte stdout differential parity against Node.js!
     try testing.expectEqualStrings(node_run.stdout, aot_run.stdout);
+}
+
+test "AOT end-to-end compile-time TypeScript enum folding (numeric, negative, and string enums)" {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    const dir = "/tmp/home_aot_enum_test";
+    Io.Dir.cwd().createDirPath(io, dir) catch {};
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const src =
+        \\enum Status {
+        \\  Pending,
+        \\  Active = 10,
+        \\  Done,
+        \\  Failed = -1,
+        \\}
+        \\enum Dir {
+        \\  Up = "UP",
+        \\  Down = "DOWN",
+        \\}
+        \\const redosRx = /^(a+)+b$/;
+        \\console.log(Status.Pending, Status.Active, Status.Done, Status.Failed, Dir.Up, Dir.Down, Status.Done + Status.Active, redosRx.test("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ? 1 : 0, redosRx.test("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab") ? 1 : 0);
+    ;
+    const entry_path = dir ++ "/enum_entry.ts";
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = entry_path, .data = src });
+
+    const mg = @import("module_graph.zig");
+    const sema_mod = @import("sema.zig");
+    const cp_mod = @import("const_pool.zig");
+    const lower_mod = @import("lower.zig");
+
+    var graph = try mg.ModuleGraph.loadFromEntry(alloc, io, entry_path);
+    defer graph.deinit();
+    var sema = try sema_mod.ProgramSema.analyze(alloc, &graph);
+    defer sema.deinit();
+    var pool = cp_mod.ConstPool.init(alloc);
+    defer pool.deinit();
+    var mod_ir = try lower_mod.LowerContext.lowerGraph(alloc, &graph, &sema, &pool);
+    defer mod_ir.deinit();
+    _ = try opt_mod.optimizeModule(alloc, &mod_ir, .O2);
+    try mod_ir.verify();
+
+    const opts = LinkOptions{
+        .cache_dir = dir ++ "/cache",
+        .runtime_archive = "zig-out/lib/libhome-aot-rt.a",
+    };
+    var cached = try emitCachedObject(alloc, io, &mod_ir, src, entry_path, opts);
+    defer cached.deinit(alloc);
+
+    const exe_out = dir ++ "/enum_bin";
+    try linkExecutable(alloc, io, &.{cached.obj_path}, exe_out, opts);
+
+    const aot_run = try std.process.run(alloc, io, .{ .argv = &.{exe_out} });
+    defer alloc.free(aot_run.stdout);
+    defer alloc.free(aot_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, aot_run.term);
+    try testing.expectEqualStrings("0 10 11 -1 UP DOWN 21 0 1\n", aot_run.stdout);
 }
