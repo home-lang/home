@@ -77,12 +77,17 @@ pub const Emitter = struct {
     import_uses: std.StringHashMapUnmanaged(void) = .empty,
     type_names: std.AutoHashMapUnmanaged(ts_checker.TypeId, []const u8) = .empty,
     kept_locals: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    /// Members of namespace bodies that belong in the output.
+    kept_namespace_members: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
     local_const_enums: std.StringHashMapUnmanaged(js_emit.ConstEnumTable) = .empty,
     collect_import_uses: bool = false,
     filter_imports: bool = false,
     filter_locals: bool = false,
     preserve_imports: bool = false,
     in_export_default: bool = false,
+    /// Set in a namespace body that prints without `export` modifiers.
+    strip_namespace_exports: bool = false,
+    in_ambient_namespace: bool = false,
     current_fn_jsdoc: ?[]const u8 = null,
 
     pub fn init(
@@ -130,6 +135,7 @@ pub const Emitter = struct {
         self.import_uses.deinit(self.gpa);
         self.type_names.deinit(self.gpa);
         self.kept_locals.deinit(self.gpa);
+        self.kept_namespace_members.deinit(self.gpa);
         js_emit.deinitConstEnumMap(self.gpa, &self.local_const_enums);
         for (self.diagnostics.items) |d| self.gpa.free(d.message);
         self.diagnostics.deinit(self.gpa);
@@ -392,7 +398,12 @@ pub const Emitter = struct {
             else => return null,
         };
         if (name_node == hir_mod.none_node_id or self.hir.kindOf(name_node) != .identifier) return null;
-        return self.interner.get(hir_mod.identifierOf(self.hir, name_node).name);
+        const name = self.interner.get(hir_mod.identifierOf(self.hir, name_node).name);
+        // `namespace A.B` declares `A`.
+        if (self.hir.kindOf(node) == .namespace_decl and !hir_mod.namespaceOf(self.hir, node).is_string_named) {
+            return name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+        }
+        return name;
     }
 
     pub fn emitSourceFile(self: *Emitter, root: NodeId) !void {
@@ -406,11 +417,13 @@ pub const Emitter = struct {
         try self.populateTypeNames(stmts);
         var has_import = false;
         var has_export = self.options.force_module_emit;
+        var has_namespace = false;
         for (stmts) |node| {
+            has_namespace = has_namespace or self.hir.kindOf(node) == .namespace_decl;
             has_import = has_import or self.hir.kindOf(node) == .import_decl;
             has_export = has_export or self.hir.kindOf(node) == .export_decl;
         }
-        if (has_export and !self.collect_import_uses) {
+        if ((has_export or has_namespace) and !self.collect_import_uses) {
             // Visit the exported declaration surface (and transitively any
             // referenced local declarations) through the same HIR emitter so
             // unused imports and unreferenced non-exported module locals are
@@ -425,14 +438,15 @@ pub const Emitter = struct {
             try js_emit.collectConstEnums(self.gpa, self.hir, self.interner, root, &collector.local_const_enums, self.options.external_const_enums, false);
             try collector.populateTypeNames(stmts);
             for (stmts) |node| {
-                if (self.hir.kindOf(node) != .export_decl) continue;
+                // Without a module marker every top-level declaration is public.
+                if (self.hir.kindOf(node) != .export_decl and (has_export or self.declaredNameOf(node) == null)) continue;
                 if (self.options.strip_internal and self.isInternalDecl(node)) continue;
                 try collector.emitDeclaration(node);
             }
             var visited_locals: std.AutoHashMapUnmanaged(NodeId, void) = .empty;
             defer visited_locals.deinit(self.gpa);
             var changed = true;
-            while (changed) {
+            while (has_export and changed) {
                 changed = false;
                 for (stmts) |node| {
                     const k = self.hir.kindOf(node);
@@ -445,14 +459,19 @@ pub const Emitter = struct {
                     changed = true;
                 }
             }
-            self.import_uses.deinit(self.gpa);
-            self.import_uses = collector.import_uses;
-            collector.import_uses = .empty;
-            self.kept_locals.deinit(self.gpa);
-            self.kept_locals = visited_locals;
-            visited_locals = .empty;
-            self.filter_imports = has_import and !collector.preserve_imports;
-            self.filter_locals = true;
+            self.kept_namespace_members.deinit(self.gpa);
+            self.kept_namespace_members = collector.kept_namespace_members;
+            collector.kept_namespace_members = .empty;
+            if (has_export) {
+                self.import_uses.deinit(self.gpa);
+                self.import_uses = collector.import_uses;
+                collector.import_uses = .empty;
+                self.kept_locals.deinit(self.gpa);
+                self.kept_locals = visited_locals;
+                visited_locals = .empty;
+                self.filter_imports = has_import and !collector.preserve_imports;
+                self.filter_locals = true;
+            }
         }
         var first = true;
         var emitted_local = false;
@@ -1641,7 +1660,7 @@ pub const Emitter = struct {
                     }
                     if (op.is_static) try self.emitMappedModifierBefore(m, "static");
                     if (op.is_readonly) try self.emitMappedModifierBefore(m, "readonly");
-                    try self.emitIdentifier(op.key);
+                    if (op.is_computed) try self.emitReference(op.key) else try self.emitIdentifier(op.key);
                     if (op.is_optional and op.visibility != .private) try self.write("?");
                     if (op.visibility == .private) {
                         // TypeScript omits types and initializers for private fields in .d.ts.
@@ -1780,7 +1799,13 @@ pub const Emitter = struct {
             }
         }
         try self.mapAt(name_span.start);
-        try self.write(self.interner.get(m.name));
+        // The parser spells a `[key]` with a unique symbol as `[computed:key]`.
+        const computed_prefix = "[computed:";
+        const member_name = self.interner.get(m.name);
+        if (std.mem.startsWith(u8, member_name, computed_prefix)) {
+            try self.noteImportUse(member_name[computed_prefix.len .. member_name.len - 1]);
+        }
+        try self.write(member_name);
         try self.mapAt(name_span.end);
         if (m.is_optional) {
             try self.write("?");
@@ -1825,10 +1850,19 @@ pub const Emitter = struct {
             try self.mapAt(enum_span.end);
             return;
         }
-        const const_table: ?*const js_emit.ConstEnumTable = if (e.is_const and self.hir.kindOf(e.name) == .identifier)
+        // The shared table holds the module's own `const enum`s only.
+        var own_table: js_emit.ConstEnumTable = .{};
+        defer own_table.deinit(self.gpa);
+        const shared_table = if (e.is_const and self.namespace_depth == 0 and self.hir.kindOf(e.name) == .identifier)
             self.local_const_enums.getPtr(self.interner.get(hir_mod.identifierOf(self.hir, e.name).name))
         else
             null;
+        if (shared_table == null) {
+            try js_emit.populateEnumTable(self.gpa, self.hir, self.interner, node, &own_table, &self.local_const_enums, self.options.external_const_enums);
+        }
+        const values: *const js_emit.ConstEnumTable = shared_table orelse &own_table;
+        // A member of an ambient enum has no known value unless it is written.
+        const has_auto_values = e.is_const or !(self.in_ambient_namespace or self.isDeclaredAmbient(node));
         self.depth += 1;
         for (members, 0..) |m, idx| {
             try self.write(self.options.newline);
@@ -1853,30 +1887,27 @@ pub const Emitter = struct {
                 } else {
                     try self.emitIdentifier(op.key);
                 }
-                if (const_table) |tbl| {
-                    const key_name: ?[]const u8 = switch (self.hir.kindOf(op.key)) {
-                        .identifier => self.interner.get(hir_mod.identifierOf(self.hir, op.key).name),
-                        .literal_string => self.interner.get(hir_mod.literalStringOf(self.hir, op.key).value),
-                        else => null,
-                    };
-                    if (key_name) |kn| {
-                        if (tbl.get(kn)) |val| {
-                            try self.write(" = ");
-                            switch (val) {
-                                .number => |n| {
-                                    var nbuf: [64]u8 = undefined;
-                                    try self.write(js_emit.formatConstEnumNumber(&nbuf, n));
-                                },
-                                .string => |s| {
-                                    var sbuf: std.ArrayListUnmanaged(u8) = .empty;
-                                    defer sbuf.deinit(self.gpa);
-                                    try appendEscapedDoubleQuoted(&sbuf, self.gpa, s);
-                                    try self.write(sbuf.items);
-                                },
-                            }
-                            try self.mapAt(if (op.value != hir_mod.none_node_id) self.hir.spanOf(op.value).end else key_span.end);
-                        }
+                const key_name: ?[]const u8 = switch (self.hir.kindOf(op.key)) {
+                    .identifier => self.interner.get(hir_mod.identifierOf(self.hir, op.key).name),
+                    .literal_string => self.interner.get(hir_mod.literalStringOf(self.hir, op.key).value),
+                    else => null,
+                };
+                const value = if (op.value != hir_mod.none_node_id or has_auto_values) values.get(key_name orelse "") else null;
+                if (value) |val| {
+                    try self.write(" = ");
+                    switch (val) {
+                        .number => |n| {
+                            var nbuf: [64]u8 = undefined;
+                            try self.write(js_emit.formatConstEnumNumber(&nbuf, n));
+                        },
+                        .string => |s| {
+                            var sbuf: std.ArrayListUnmanaged(u8) = .empty;
+                            defer sbuf.deinit(self.gpa);
+                            try appendEscapedDoubleQuoted(&sbuf, self.gpa, s);
+                            try self.write(sbuf.items);
+                        },
                     }
+                    try self.mapAt(if (op.value != hir_mod.none_node_id) self.hir.spanOf(op.value).end else key_span.end);
                 } else if (op.value != hir_mod.none_node_id) {
                     _ = try self.emitSimpleLiteralInitializer(op.value);
                     try self.mapAt(self.hir.spanOf(op.value).end);
@@ -1891,7 +1922,16 @@ pub const Emitter = struct {
         try self.mapAt(enum_span.end);
     }
 
-    fn emitNamespace(self: *Emitter, node: NodeId) !void {
+    /// Whether `declare` is among the modifiers written before `node`.
+    fn isDeclaredAmbient(self: *const Emitter, node: NodeId) bool {
+        const src = self.source orelse return false;
+        const end = @min(@as(usize, self.hir.spanOf(node).start), src.len);
+        var words = std.mem.tokenizeAny(u8, src[walkBackModifiers(src, end)..end], " \t\r\n");
+        while (words.next()) |word| if (std.mem.eql(u8, word, "declare")) return true;
+        return false;
+    }
+
+    fn emitNamespace(self: *Emitter, node: NodeId) anyerror!void {
         if (self.collect_import_uses) self.preserve_imports = true;
         const n = hir_mod.namespaceOf(self.hir, node);
         const ns_span = self.hir.spanOf(node);
@@ -1900,24 +1940,154 @@ pub const Emitter = struct {
         if (n.raw_name) |raw| try self.write(self.interner.get(raw)) else try self.emitIdentifier(n.name);
         try self.write(" {");
         const body = hir_mod.namespaceBody(self.hir, node);
-        if (body.len == 0) {
-            try self.write("}");
-            try self.mapAt(ns_span.end);
-            return;
-        }
+        // `global { }` has no keyword before its name.
+        const is_global = n.name != hir_mod.none_node_id and self.hir.spanOf(n.name).start == ns_span.start;
+        const is_ambient = n.is_ambient or is_global;
+        const saved_ambient = self.in_ambient_namespace;
+        defer self.in_ambient_namespace = saved_ambient;
+        self.in_ambient_namespace = is_ambient;
         self.depth += 1;
         self.namespace_depth += 1;
         defer self.namespace_depth -= 1;
-        for (body) |s| {
-            if (!self.shouldEmit(s)) continue;
+        const saved_strip = self.strip_namespace_exports;
+        defer self.strip_namespace_exports = saved_strip;
+        self.strip_namespace_exports = false;
+        if (self.collect_import_uses) {
+            try self.collectNamespaceMembers(body, is_ambient);
+            self.depth -= 1;
+            return;
+        }
+        // The collector chose this body's members, imports included.
+        const saved_filter = self.filter_imports;
+        defer self.filter_imports = saved_filter;
+        self.filter_imports = false;
+
+        // In an ambient body everything is exported unless it has a scope
+        // marker (`export {}`), so `export` is printed only when a member that
+        // is not exported needs telling apart, and then a marker is added.
+        var has_marker = false;
+        var needs_marker = false;
+        for (body, 0..) |s, i| {
+            if (!self.kept_namespace_members.contains(s)) continue;
+            if (self.hir.kindOf(s) == .export_decl) {
+                const ex = hir_mod.exportOf(self.hir, s);
+                if (ex.is_export_equals or ex.decl == hir_mod.none_node_id or
+                    (ex.is_default and self.declaredNameOf(ex.decl) == null)) has_marker = true;
+            } else if (!is_ambient and self.hir.kindOf(s) != .import_decl and !self.isExportedDeclaratorTail(body, i)) {
+                needs_marker = true;
+            }
+        }
+        self.strip_namespace_exports = !is_global and !has_marker and !needs_marker;
+
+        var emitted = false;
+        for (body, 0..) |s, i| {
+            if (!self.kept_namespace_members.contains(s)) continue;
+            emitted = true;
             try self.write(self.options.newline);
-            try self.emitDeclaration(s);
+            if (!self.strip_namespace_exports and self.isExportedDeclaratorTail(body, i)) {
+                try self.indent();
+                try self.write("export ");
+                try self.emitDeclarationInline(s);
+            } else try self.emitDeclaration(s);
+        }
+        if (needs_marker and !has_marker) {
+            try self.write(self.options.newline);
+            try self.indent();
+            try self.write("export {};");
         }
         self.depth -= 1;
-        try self.write(self.options.newline);
-        try self.indent();
+        if (emitted) {
+            try self.write(self.options.newline);
+            try self.indent();
+        } else try self.write(" ");
         try self.write("}");
         try self.mapAt(ns_span.end);
+    }
+
+    /// Record which members of a namespace body belong in the output: the
+    /// exported ones, and those an exported one reaches. In an ambient body
+    /// every declaration is exported. Names the body does not declare are
+    /// passed on to the enclosing scope.
+    fn collectNamespaceMembers(self: *Emitter, body: []const NodeId, is_ambient: bool) anyerror!void {
+        var enclosing_uses = self.import_uses;
+        self.import_uses = .empty;
+        defer {
+            self.import_uses.deinit(self.gpa);
+            self.import_uses = enclosing_uses;
+        }
+        for (body, 0..) |s, i| {
+            const exported = switch (self.hir.kindOf(s)) {
+                .export_decl => true,
+                // Only an alias (`import X = Y`) is dropped when unused.
+                .import_decl => hir_mod.importOf(self.hir, s).is_export or
+                    hir_mod.importOf(self.hir, s).import_equals == hir_mod.none_node_id,
+                else => is_ambient or self.isExportedDeclaratorTail(body, i),
+            };
+            if (exported) try self.collectNamespaceMember(s);
+        }
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (body) |s| {
+                if (self.kept_namespace_members.contains(s)) continue;
+                const name = self.memberNameOf(s) orelse continue;
+                if (!self.import_uses.contains(name)) continue;
+                try self.collectNamespaceMember(s);
+                changed = changed or self.kept_namespace_members.contains(s);
+            }
+        }
+        for (body) |s| {
+            if (self.memberNameOf(s)) |name| _ = self.import_uses.remove(name);
+        }
+        var names = self.import_uses.keyIterator();
+        while (names.next()) |name| try enclosing_uses.put(self.gpa, name.*, {});
+    }
+
+    fn collectNamespaceMember(self: *Emitter, node: NodeId) !void {
+        switch (self.hir.kindOf(node)) {
+            .import_decl => {},
+            else => if (!self.shouldEmit(node)) return,
+        }
+        try self.kept_namespace_members.put(self.gpa, node, {});
+        try self.emitDeclaration(node);
+    }
+
+    /// The name a namespace member declares, seen through `export`.
+    fn memberNameOf(self: *const Emitter, node: NodeId) ?[]const u8 {
+        switch (self.hir.kindOf(node)) {
+            .export_decl => {
+                const decl = hir_mod.exportOf(self.hir, node).decl;
+                return if (decl == hir_mod.none_node_id) null else self.declaredNameOf(decl);
+            },
+            .import_decl => {
+                const binding = hir_mod.importOf(self.hir, node).default_binding;
+                if (binding == hir_mod.none_node_id or self.hir.kindOf(binding) != .identifier) return null;
+                return self.interner.get(hir_mod.identifierOf(self.hir, binding).name);
+            },
+            else => return self.declaredNameOf(node),
+        }
+    }
+
+    /// The parser lists `b` of `export const a = 1, b = 2` as a separate
+    /// statement after the export. It has no keyword before its name.
+    fn isExportedDeclaratorTail(self: *const Emitter, body: []const NodeId, index: usize) bool {
+        var i = index;
+        while (i > 0) : (i -= 1) {
+            switch (self.hir.kindOf(body[i])) {
+                .var_decl, .let_decl, .const_decl => {},
+                else => return false,
+            }
+            const name = hir_mod.varDeclOf(self.hir, body[i]).name;
+            if (name == hir_mod.none_node_id or self.hir.spanOf(name).start != self.hir.spanOf(body[i]).start) return false;
+            if (self.hir.kindOf(body[i - 1]) != .export_decl) continue;
+            const decl = hir_mod.exportOf(self.hir, body[i - 1]).decl;
+            if (decl == hir_mod.none_node_id) return false;
+            return switch (self.hir.kindOf(decl)) {
+                .var_decl, .let_decl, .const_decl => true,
+                else => false,
+            };
+        }
+        return false;
     }
 
     fn emitVarDecl(self: *Emitter, node: NodeId) !void {
@@ -2325,6 +2495,17 @@ pub const Emitter = struct {
     fn emitImport(self: *Emitter, node: NodeId) !void {
         const imp = hir_mod.importOf(self.hir, node);
         const node_span = self.hir.spanOf(node);
+        if (imp.import_equals != hir_mod.none_node_id) {
+            if (imp.is_export) try self.write("export ");
+            try self.write("import ");
+            if (imp.is_type_only) try self.write("type ");
+            try self.emitIdentifier(imp.default_binding);
+            try self.write(" = ");
+            try self.emitTypeNode(imp.import_equals);
+            try self.write(";");
+            try self.mapAt(node_span.end);
+            return;
+        }
         try self.write("import ");
         var after_clause: u32 = node_span.start + 6;
         if (imp.is_type_only) {
@@ -2462,6 +2643,9 @@ pub const Emitter = struct {
                 return;
             }
         }
+        if (self.strip_namespace_exports and ex.decl != hir_mod.none_node_id and !ex.is_default) {
+            return self.emitDeclarationInline(ex.decl);
+        }
         try self.write("export");
         if (ex.decl != hir_mod.none_node_id and !ex.is_default) {
             const dk = self.hir.kindOf(ex.decl);
@@ -2520,7 +2704,7 @@ pub const Emitter = struct {
         const named = hir_mod.exportNamed(self.hir, node);
         const open_brace = self.findCharInSource(after_export, node_span.end, '{');
         if (open_brace) |ob| try self.mapAt(ob);
-        try self.write("{ ");
+        try self.write(if (named.len == 0) "{" else "{ ");
         for (named, 0..) |spec, i| {
             if (i > 0) try self.write(", ");
             if (self.hir.kindOf(spec) != .import_specifier) continue;
@@ -2541,7 +2725,7 @@ pub const Emitter = struct {
                 try self.mapAt(spec_span.end);
             }
         }
-        try self.write(" }");
+        try self.write(if (named.len == 0) "}" else " }");
         var after_brace: u32 = if (open_brace) |ob| ob + 1 else after_export;
         if (named.len > 0) {
             after_brace = self.hir.spanOf(named[named.len - 1]).end;
@@ -2577,7 +2761,7 @@ pub const Emitter = struct {
             .enum_decl => try self.emitEnum(node),
             .namespace_decl => try self.emitNamespace(node),
             .var_decl, .let_decl, .const_decl => try self.emitVarDecl(node),
-            .identifier => try self.emitIdentifier(node),
+            .identifier => try self.emitReference(node),
             else => {},
         }
     }
@@ -2586,10 +2770,17 @@ pub const Emitter = struct {
         if (self.hir.kindOf(node) != .identifier) return;
         const span = self.hir.spanOf(node);
         const id = hir_mod.identifierOf(self.hir, node);
-        try self.noteImportUse(self.interner.get(id.name));
         try self.mapAt(span.start);
         try self.write(self.interner.get(id.name));
         try self.mapAt(span.end);
+    }
+
+    /// Emit an identifier that refers to a declaration, which keeps that
+    /// declaration in the output.
+    fn emitReference(self: *Emitter, node: NodeId) !void {
+        if (self.hir.kindOf(node) != .identifier) return;
+        try self.noteImportUse(self.interner.get(hir_mod.identifierOf(self.hir, node).name));
+        try self.emitIdentifier(node);
     }
 
     /// Emit an HIR type node back as TypeScript syntax.
@@ -2649,8 +2840,8 @@ pub const Emitter = struct {
                     try self.write(")");
                     if (r.import_qualified) try self.write(".");
                 }
-                for (qualifier) |q| {
-                    try self.emitIdentifier(q);
+                for (qualifier, 0..) |q, i| {
+                    if (i == 0 and r.import_module == null) try self.emitReference(q) else try self.emitIdentifier(q);
                     try self.write(".");
                 }
                 if (r.import_module == null or r.import_qualified) {
@@ -2776,7 +2967,7 @@ pub const Emitter = struct {
                     .type_ref => try self.emitTypeNode(t.operand),
                     // `typeof f<string>`
                     .call_expr => {
-                        try self.emitIdentifier(hir_mod.callOf(self.hir, t.operand).callee);
+                        try self.emitReference(hir_mod.callOf(self.hir, t.operand).callee);
                         try self.write("<");
                         for (hir_mod.callTypeArgs(self.hir, t.operand), 0..) |arg, i| {
                             if (i > 0) try self.write(", ");
@@ -2784,7 +2975,7 @@ pub const Emitter = struct {
                         }
                         try self.write(">");
                     },
-                    else => try self.emitIdentifier(t.operand),
+                    else => try self.emitReference(t.operand),
                 }
             },
             .indexed_access_type => {
@@ -2995,7 +3186,7 @@ pub const Emitter = struct {
     /// `extends` clause expression — emit as a type reference.
     fn emitExpressionAsRef(self: *Emitter, node: NodeId) anyerror!void {
         switch (self.hir.kindOf(node)) {
-            .identifier => try self.emitIdentifier(node),
+            .identifier => try self.emitReference(node),
             .type_ref => try self.emitTypeNode(node),
             .member_access => {
                 const m = hir_mod.memberOf(self.hir, node);
@@ -3135,7 +3326,8 @@ test "d.ts: enum declaration" {
     const out = try emitTest("enum Color { Red, Green, Blue }");
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "declare enum Color") != null);
-    try T.expect(std.mem.indexOf(u8, out, "Red,") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Red = 0,") != null);
+    try T.expect(std.mem.indexOf(u8, out, "Blue = 2\n") != null);
 }
 
 test "d.ts: imports passed through" {
@@ -3255,7 +3447,7 @@ test "d.ts: object type literal in annotation" {
 }
 
 test "d.ts: namespace declaration" {
-    const out = try emitTest("namespace Math { let pi: number = 3.14; }");
+    const out = try emitTest("namespace Math { export let pi: number = 3.14; }");
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "declare namespace Math") != null);
     try T.expect(std.mem.indexOf(u8, out, "let pi: number;") != null);
@@ -3288,14 +3480,66 @@ test "d.ts: exported nested namespaces retain declarations without repeated ambi
     const out = try emitTest("export namespace Outer{export namespace Inner{export interface Item<T=string>{value:T}export function take(value:string):string{return value;}export class Guard{}export const tag:string='ok';export enum Kind{One}}}");
     defer T.allocator.free(out);
     try T.expect(std.mem.indexOf(u8, out, "export declare namespace Outer") != null);
-    try T.expect(std.mem.indexOf(u8, out, "export namespace Inner") != null);
+    try T.expect(std.mem.indexOf(u8, out, "\n  namespace Inner") != null);
     try T.expect(std.mem.indexOf(u8, out, "interface Item<T = string>") != null);
-    try T.expect(std.mem.indexOf(u8, out, "export function take(value: string): string;") != null);
-    try T.expect(std.mem.indexOf(u8, out, "export class Guard") != null);
-    try T.expect(std.mem.indexOf(u8, out, "export const tag: string;") != null);
-    try T.expect(std.mem.indexOf(u8, out, "export enum Kind") != null);
+    try T.expect(std.mem.indexOf(u8, out, "\n    function take(value: string): string;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "\n    class Guard") != null);
+    try T.expect(std.mem.indexOf(u8, out, "\n    const tag: string;") != null);
+    try T.expect(std.mem.indexOf(u8, out, "\n    enum Kind") != null);
     try T.expect(std.mem.indexOf(u8, out, "declare function") == null);
     try T.expect(std.mem.indexOf(u8, out, "declare class") == null);
+}
+
+test "d.ts: namespaces keep the non-exported members their exports reach" {
+    // Expected text checked against TypeScript 5.9.3, apart from the indent width.
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "export namespace N { interface Q { z: 1 } export type R = Q; export const v: Q = { z: 1 }; }",
+            .expected = "export declare namespace N {\n  interface Q {\n    z: 1;\n  }\n  export type R = Q;\n  export const v: Q;\n  export {};\n}\n",
+        },
+        .{
+            .source = "namespace N { type A = B; type B = 1; class C { x: number; } enum E { One } interface U { u: 1 } export type R = A; export let c: C; export let e: E; }",
+            .expected = "declare namespace N {\n  type A = B;\n  type B = 1;\n  class C {\n    x: number;\n  }\n  enum E {\n    One = 0\n  }\n  export type R = A;\n  export let c: C;\n  export let e: E;\n  export {};\n}\n",
+        },
+        .{
+            .source = "export namespace N { namespace M { export interface I { a: 1 } interface H { h: 1 } } export type R = M.I; }",
+            .expected = "export declare namespace N {\n  namespace M {\n    interface I {\n      a: 1;\n    }\n  }\n  export type R = M.I;\n  export {};\n}\n",
+        },
+        .{
+            .source = "interface Q { top: 1 } interface P { p: 1 } export namespace N { interface Q { z: 1 } export type R = Q; export type S = P; }",
+            .expected = "interface P {\n  p: 1;\n}\nexport declare namespace N {\n  interface Q {\n    z: 1;\n  }\n  export type R = Q;\n  export type S = P;\n  export {};\n}\nexport {};\n",
+        },
+    }) |fixture| {
+        const output = try emitTest(fixture.source);
+        defer T.allocator.free(output);
+        try T.expectEqualStrings(fixture.expected, output);
+    }
+}
+
+test "d.ts: namespaces print export modifiers only next to non-exported members" {
+    // Expected text checked against TypeScript 5.9.3, apart from the indent width.
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{
+            .source = "export namespace N { interface U { V: 1 } export interface W { U: 1 } export type R = 1; }",
+            .expected = "export declare namespace N {\n  interface W {\n    U: 1;\n  }\n  type R = 1;\n}\n",
+        },
+        .{
+            .source = "export namespace N { interface U { u: 1 } const x = 1; }",
+            .expected = "export declare namespace N { }\n",
+        },
+        .{
+            .source = "export declare namespace N { interface U { u: 1 } export type R = 1; }",
+            .expected = "export declare namespace N {\n  interface U {\n    u: 1;\n  }\n  type R = 1;\n}\n",
+        },
+        .{
+            .source = "export declare namespace N { interface U { u: 1 } export type R = 1; export {}; }",
+            .expected = "export declare namespace N {\n  interface U {\n    u: 1;\n  }\n  export type R = 1;\n  export {};\n}\n",
+        },
+    }) |fixture| {
+        const output = try emitTest(fixture.source);
+        defer T.allocator.free(output);
+        try T.expectEqualStrings(fixture.expected, output);
+    }
 }
 
 test "d.ts: imports follow explicit declaration types and reexports rather than initializers" {
