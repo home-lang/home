@@ -2,6 +2,7 @@ const std = @import("std");
 const auth_mod = @import("auth.zig");
 const dependency_resolver_mod = @import("dependency_resolver.zig");
 const lockfile_mod = @import("lockfile.zig");
+pub const pack = @import("pack.zig");
 const progress_mod = @import("progress.zig");
 const scripts_mod = @import("scripts.zig");
 const tree_mod = @import("tree.zig");

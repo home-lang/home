@@ -2338,6 +2338,48 @@ fn execPantryCommand(allocator: std.mem.Allocator, pantry_subcommand: []const u8
     try spawnInteractive(argv.items);
 }
 
+/// `home pack` / `home pm pack` for builds without the native JSC runtime.
+fn packCommand(allocator: std.mem.Allocator, environ: *const std.process.Environ.Map, args: []const [:0]const u8) !void {
+    const pack = pkg_manager_mod.pack;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out_buffer: [4096]u8 = undefined;
+    var err_buffer: [1024]u8 = undefined;
+    const stdout = Io.File.stdout();
+    var out = stdout.writer(g_io, &out_buffer);
+    var err = Io.File.stderr().writer(g_io, &err_buffer);
+
+    const flags = try arena.alloc([]const u8, args.len);
+    for (args, flags) |arg, *flag| flag.* = arg;
+    var options = pack.parseArgs(".", flags, &err.interface) catch |e| switch (e) {
+        error.InvalidArgument => {
+            try err.interface.flush();
+            std.process.exit(1);
+        },
+        else => return e,
+    };
+    if (options.help) {
+        try out.interface.writeAll(pack.usage);
+        return out.interface.flush();
+    }
+    options.color = environ.get("NO_COLOR") == null and (stdout.supportsAnsiEscapeCodes(g_io) catch false);
+
+    var packer: pack.Packer = .{
+        .arena = arena,
+        .io = g_io,
+        .environ = environ,
+        .options = options,
+        .out = &out.interface,
+        .err = &err.interface,
+    };
+    packer.run() catch |e| switch (e) {
+        error.Reported => std.process.exit(packer.exit_code),
+        else => return e,
+    };
+}
+
 fn failJavaScriptCoreDisabled(command: []const u8) noreturn {
     std.debug.print("{s}Error:{s} `home {s}` requires a JSC-enabled build (build with -Denable_jsc=true)\n", .{
         Color.Red.code(),
@@ -7230,7 +7272,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, command, "publish")) {
                 try execPantryCommand(allocator, "publish", args[2..]);
             } else {
-                failJavaScriptCoreDisabled(command);
+                try packCommand(allocator, init.environ_map, args[2..]);
             }
         }
         return;
@@ -7266,6 +7308,9 @@ pub fn main(init: std.process.Init) !void {
     // ports. Commands with standalone ports stay above this shared dispatcher.
     if (std.mem.eql(u8, command, "pm")) {
         if (comptime !build_options.enable_jsc) {
+            if (args.len > 2 and std.mem.eql(u8, args[2], "pack")) {
+                return packCommand(allocator, init.environ_map, args[3..]);
+            }
             failJavaScriptCoreDisabled("pm");
         }
         if (args.len < 3) {
