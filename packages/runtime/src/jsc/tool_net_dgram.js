@@ -1404,14 +1404,90 @@ globalThis.__home_tool_install_net_dgram = function(builtins) {
     builtins['node:cluster'] = clusterMod;
   }
 
-  // Augment node:dns with setServers/getServers
-  if (builtins.dns && typeof builtins.dns.setServers !== 'function') {
-    let dnsServers = ['127.0.0.1'];
-    builtins.dns.getServers = () => dnsServers.slice();
-    builtins.dns.setServers = (servers) => {
-      if (!Array.isArray(servers)) throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be an instance of Array.', TypeError);
-      dnsServers = servers.map(String);
+  // Augment node:net with SocketAddress (#1154)
+  if (builtins.net && typeof builtins.net.SocketAddress !== 'function') {
+    class SocketAddress {
+      constructor(options = {}) {
+        const opts = (options && typeof options === 'object') ? options : {};
+        const family = opts.family !== undefined ? String(opts.family).toLowerCase() : 'ipv4';
+        if (family !== 'ipv4' && family !== 'ipv6') {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `Invalid SocketAddress family: ${family}`, TypeError);
+        }
+        const address = opts.address !== undefined ? String(opts.address) : (family === 'ipv6' ? '::' : '127.0.0.1');
+        if ((family === 'ipv4' && !builtins.net.isIPv4(address)) || (family === 'ipv6' && !builtins.net.isIPv6(address))) {
+          throw makeNodeError('ERR_INVALID_ADDRESS', `Invalid ${family} address: ${address}`, Error);
+        }
+        const port = opts.port !== undefined ? Number(opts.port) : 0;
+        if (!Number.isInteger(port) || port < 0 || port > 65535) {
+          throw makeNodeError('ERR_SOCKET_BAD_PORT', `Invalid port: ${port}`, RangeError);
+        }
+        const flowlabel = opts.flowlabel !== undefined ? Number(opts.flowlabel) : 0;
+        if (!Number.isInteger(flowlabel) || flowlabel < 0 || flowlabel > 0xfffff) {
+          throw makeNodeError('ERR_INVALID_ARG_VALUE', `Invalid flowlabel: ${flowlabel}`, RangeError);
+        }
+        Object.defineProperties(this, {
+          address: { value: address, enumerable: true, configurable: true },
+          family: { value: family, enumerable: true, configurable: true },
+          flowlabel: { value: flowlabel, enumerable: true, configurable: true },
+          port: { value: port, enumerable: true, configurable: true },
+        });
+      }
+      static parse(input) {
+        if (typeof input !== 'string') return undefined;
+        const s = input.trim();
+        let address = s;
+        let port = 0;
+        let family = 'ipv4';
+        if (s.startsWith('[')) {
+          const close = s.indexOf(']');
+          if (close === -1) return undefined;
+          address = s.slice(1, close);
+          family = 'ipv6';
+          if (s[close + 1] === ':') port = Number(s.slice(close + 2));
+        } else {
+          const firstColon = s.indexOf(':');
+          const lastColon = s.lastIndexOf(':');
+          if (firstColon !== -1 && firstColon === lastColon) {
+            address = s.slice(0, firstColon);
+            port = Number(s.slice(firstColon + 1));
+          } else if (firstColon !== -1) {
+            family = 'ipv6';
+          }
+        }
+        try { return new SocketAddress({ address, family, port }); }
+        catch { return undefined; }
+      }
+    }
+    builtins.net.SocketAddress = SocketAddress;
+    if (builtins['node:net']) builtins['node:net'].SocketAddress = SocketAddress;
+  }
+
+  // Augment node:dns with setServers/getServers and constants
+  if (builtins.dns) {
+    if (typeof builtins.dns.setServers !== 'function') {
+      let dnsServers = ['127.0.0.1'];
+      builtins.dns.getServers = () => dnsServers.slice();
+      builtins.dns.setServers = (servers) => {
+        if (!Array.isArray(servers)) throw makeNodeError('ERR_INVALID_ARG_TYPE', 'The "servers" argument must be an instance of Array.', TypeError);
+        dnsServers = servers.map(String);
+      };
+    }
+    const dnsConst = {
+      ADDRCONFIG: 1024, V4MAPPED: 2048, ALL: 256,
+      NODATA: 'ENODATA', FORMERR: 'EFORMERR', SERVFAIL: 'ESERVFAIL',
+      NOTFOUND: 'ENOTFOUND', NOTIMP: 'ENOTIMP', REFUSED: 'EREFUSED',
+      BADQUERY: 'EBADQUERY', BADNAME: 'EBADNAME', BADFAMILY: 'EBADFAMILY',
+      BADRESP: 'EBADRESP', CONNREFUSED: 'ECONNREFUSED', TIMEOUT: 'ETIMEOUT',
+      EOF: 'EOF', FILE: 'EFILE', NOMEM: 'ENOMEM', DESTRUCTION: 'EDESTRUCTION',
+      BADSTR: 'EBADSTR', BADFLAGS: 'EBADFLAGS', NONAME: 'ENONAME',
+      BADHINTS: 'EBADHINTS', NOTINITIALIZED: 'ENOTINITIALIZED',
+      LOADIPHLPAPI: 'ELOADIPHLPAPI', ADDRGETNETWORKPARAMS: 'EADDRGETNETWORKPARAMS',
+      CANCELLED: 'ECANCELLED',
     };
+    for (const [k, v] of Object.entries(dnsConst)) {
+      if (builtins.dns[k] === undefined) builtins.dns[k] = v;
+      if (builtins['node:dns'] && builtins['node:dns'][k] === undefined) builtins['node:dns'][k] = v;
+    }
   }
 
   // ---- Bun.listen / Bun.connect / Bun.udpSocket ----

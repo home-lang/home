@@ -5167,6 +5167,172 @@ globalThis.__home_tool_node_extras_factory = function(deps) {
     if (!('disconnect' in process)) {
       Object.defineProperty(process, 'disconnect', { value: undefined, writable: true, enumerable: true, configurable: true });
     }
+    if (!('isBun' in process)) {
+      Object.defineProperty(process, 'isBun', { value: true, writable: false, enumerable: true, configurable: true });
+    }
+    if (!('title' in process)) {
+      let procTitle = (process.argv && process.argv[0]) || 'home';
+      Object.defineProperty(process, 'title', {
+        get() { return procTitle; },
+        set(v) { procTitle = String(v); },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (typeof process.reallyExit !== 'function') {
+      process.reallyExit = function reallyExit(code) { process.exit(code); };
+    }
+    if (typeof process.loadEnvFile !== 'function') {
+      process.loadEnvFile = function loadEnvFile(envPath) {
+        const fsMod = builtins['node:fs'] || builtins.fs;
+        const target = envPath === undefined ? '.env' : String(envPath);
+        const content = fsMod.readFileSync(target, 'utf8');
+        const lines = content.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          let line = lines[i].trim();
+          if (!line || line.startsWith('#')) continue;
+          if (line.startsWith('export ')) line = line.slice(7).trim();
+          const eq = line.indexOf('=');
+          if (eq <= 0) continue;
+          const key = line.slice(0, eq).trim();
+          if (!key || Object.prototype.hasOwnProperty.call(process.env, key)) continue;
+          let val = line.slice(eq + 1).trim();
+          if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+            const q = val[0];
+            val = val.slice(1, -1);
+            if (q === '"') val = val.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+          } else {
+            const hash = val.indexOf(' #');
+            if (hash !== -1) val = val.slice(0, hash).trim();
+          }
+          process.env[key] = val;
+        }
+      };
+    }
+  }
+
+  // ---- globalThis.self, ByteLengthQueuingStrategy, CountQueuingStrategy ----
+  if (typeof globalThis.self === 'undefined') {
+    Object.defineProperty(globalThis, 'self', { value: globalThis, writable: true, enumerable: true, configurable: true });
+  }
+  if (typeof globalThis.ByteLengthQueuingStrategy !== 'function') {
+    globalThis.ByteLengthQueuingStrategy = class ByteLengthQueuingStrategy {
+      constructor(init) {
+        if (!init || typeof init !== 'object' || !('highWaterMark' in init)) {
+          throw new TypeError('ByteLengthQueuingStrategy requires { highWaterMark }');
+        }
+        this.highWaterMark = Number(init.highWaterMark);
+      }
+      size(chunk) {
+        return chunk ? chunk.byteLength : undefined;
+      }
+    };
+  }
+  if (typeof globalThis.CountQueuingStrategy !== 'function') {
+    globalThis.CountQueuingStrategy = class CountQueuingStrategy {
+      constructor(init) {
+        if (!init || typeof init !== 'object' || !('highWaterMark' in init)) {
+          throw new TypeError('CountQueuingStrategy requires { highWaterMark }');
+        }
+        this.highWaterMark = Number(init.highWaterMark);
+      }
+      size() { return 1; }
+    };
+  }
+
+  // ---- util.convertProcessSignalToExitCode, util._extend, util.is* ----
+  const SIGNAL_EXIT_NUMS = {
+    SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6, SIGBUS: 7,
+    SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13,
+    SIGALRM: 14, SIGTERM: 15, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20,
+  };
+  if (typeof utilApi.convertProcessSignalToExitCode !== 'function') {
+    utilApi.convertProcessSignalToExitCode = function convertProcessSignalToExitCode(signal) {
+      const n = SIGNAL_EXIT_NUMS[String(signal)];
+      if (!n) throw new TypeError(`Unknown signal: ${signal}`);
+      return 128 + n;
+    };
+  }
+  if (typeof utilApi._extend !== 'function') {
+    utilApi._extend = function _extend(origin, add) {
+      if (!add || typeof add !== 'object') return origin;
+      const keys = Object.keys(add);
+      for (let i = 0; i < keys.length; i++) origin[keys[i]] = add[keys[i]];
+      return origin;
+    };
+  }
+  const utilChecks = {
+    isArray: Array.isArray,
+    isBoolean: (v) => typeof v === 'boolean',
+    isBuffer: Buffer.isBuffer,
+    isDate: (v) => v instanceof Date,
+    isError: (v) => v instanceof Error,
+    isFunction: (v) => typeof v === 'function',
+    isNull: (v) => v === null,
+    isNullOrUndefined: (v) => v === null || v === undefined,
+    isNumber: (v) => typeof v === 'number',
+    isObject: (v) => v !== null && typeof v === 'object',
+    isPrimitive: (v) => v === null || (typeof v !== 'object' && typeof v !== 'function'),
+    isRegExp: (v) => v instanceof RegExp,
+    isString: (v) => typeof v === 'string',
+    isSymbol: (v) => typeof v === 'symbol',
+    isUndefined: (v) => v === undefined,
+  };
+  for (const [k, fn] of Object.entries(utilChecks)) {
+    if (typeof utilApi[k] !== 'function') utilApi[k] = fn;
+  }
+
+  // ---- crypto.generateKeySync / generateKey / randomFill / getCiphers / getCurves ----
+  if (typeof cryptoApi.generateKeySync !== 'function') {
+    cryptoApi.generateKeySync = function generateKeySync(type, options) {
+      if (!options || typeof options !== 'object') argError('ERR_INVALID_ARG_TYPE', 'options must be an object');
+      const bits = Number(options.length);
+      if (type === 'aes') {
+        if (bits !== 128 && bits !== 192 && bits !== 256) argError('ERR_INVALID_ARG_VALUE', 'AES key length must be 128, 192, or 256', true);
+      } else if (type === 'hmac') {
+        if (!Number.isInteger(bits) || bits < 8 || bits > 0x7fffffff || (bits % 8) !== 0) argError('ERR_INVALID_ARG_VALUE', 'Invalid HMAC key length', true);
+      } else {
+        argError('ERR_INVALID_ARG_VALUE', `Unsupported key type: ${type}`, true);
+      }
+      return cryptoApi.createSecretKey(cryptoApi.randomBytes(bits / 8));
+    };
+  }
+  if (typeof cryptoApi.generateKey !== 'function') {
+    cryptoApi.generateKey = function generateKey(type, options, callback) {
+      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'callback must be a function');
+      queueMicrotask(() => {
+        try { callback(null, cryptoApi.generateKeySync(type, options)); }
+        catch (err) { callback(err); }
+      });
+    };
+  }
+  if (typeof cryptoApi.randomFill !== 'function') {
+    cryptoApi.randomFill = function randomFill(buf, offset, size, callback) {
+      if (typeof offset === 'function') { callback = offset; offset = 0; size = buf.byteLength; }
+      else if (typeof size === 'function') { callback = size; size = buf.byteLength - offset; }
+      if (typeof callback !== 'function') argError('ERR_INVALID_ARG_TYPE', 'callback must be a function');
+      queueMicrotask(() => {
+        try { callback(null, cryptoApi.randomFillSync(buf, offset, size)); }
+        catch (err) { callback(err); }
+      });
+    };
+  }
+  if (typeof cryptoApi.getCiphers !== 'function') {
+    cryptoApi.getCiphers = function getCiphers() {
+      return ['aes-128-cbc', 'aes-192-cbc', 'aes-256-cbc', 'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr', 'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-poly1305'];
+    };
+  }
+  if (typeof cryptoApi.getCurves !== 'function') {
+    cryptoApi.getCurves = function getCurves() {
+      return ['prime256v1', 'secp256k1', 'secp384r1', 'secp521r1'];
+    };
+  }
+
+  // ---- http WebSocket/CloseEvent/MessageEvent re-exports ----
+  if (builtins.http) {
+    if (!builtins.http.WebSocket && typeof globalThis.WebSocket === 'function') builtins.http.WebSocket = globalThis.WebSocket;
+    if (!builtins.http.CloseEvent && typeof globalThis.CloseEvent === 'function') builtins.http.CloseEvent = globalThis.CloseEvent;
+    if (!builtins.http.MessageEvent && typeof globalThis.MessageEvent === 'function') builtins.http.MessageEvent = globalThis.MessageEvent;
   }
 
   return { isDeepStrictEqual, isDeepEqual, inspectValue, format, formatWithOptions };

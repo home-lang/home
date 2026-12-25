@@ -9443,6 +9443,22 @@ globalThis.__home_tool_install_compat_ext = function(builtins) {
   // 23e. node:dns Resolver, lookupService, defaultResultOrder, & Bun.dns
   if (builtins.dns) {
     const dnsMod = builtins.dns;
+    const dnsConst = {
+      ADDRCONFIG: 1024, V4MAPPED: 2048, ALL: 256,
+      NODATA: 'ENODATA', FORMERR: 'EFORMERR', SERVFAIL: 'ESERVFAIL',
+      NOTFOUND: 'ENOTFOUND', NOTIMP: 'ENOTIMP', REFUSED: 'EREFUSED',
+      BADQUERY: 'EBADQUERY', BADNAME: 'EBADNAME', BADFAMILY: 'EBADFAMILY',
+      BADRESP: 'EBADRESP', CONNREFUSED: 'ECONNREFUSED', TIMEOUT: 'ETIMEOUT',
+      EOF: 'EOF', FILE: 'EFILE', NOMEM: 'ENOMEM', DESTRUCTION: 'EDESTRUCTION',
+      BADSTR: 'EBADSTR', BADFLAGS: 'EBADFLAGS', NONAME: 'ENONAME',
+      BADHINTS: 'EBADHINTS', NOTINITIALIZED: 'ENOTINITIALIZED',
+      LOADIPHLPAPI: 'ELOADIPHLPAPI', ADDRGETNETWORKPARAMS: 'EADDRGETNETWORKPARAMS',
+      CANCELLED: 'ECANCELLED',
+    };
+    for (const [k, v] of Object.entries(dnsConst)) {
+      if (dnsMod[k] === undefined) dnsMod[k] = v;
+      if (builtins['node:dns'] && builtins['node:dns'][k] === undefined) builtins['node:dns'][k] = v;
+    }
     const dnsPromises = dnsMod.promises || (dnsMod.promises = {});
     const origDnsLookup = dnsMod.lookup;
     const origDnsPromisesLookup = dnsPromises.lookup;
