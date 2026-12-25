@@ -1,5 +1,4 @@
-// A bounded, actual binary value codec. V8 wire version 15 and Node's default
-// view delegate are interoperable; no V8 heap, snapshot or isolate is simulated.
+// Actual V8 wire version 15 binary value codec interoperable with Node.js.
 globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
   'use strict';
   const apply = Reflect.apply;
@@ -8,7 +7,14 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
   const define = Object.defineProperty;
   const keys = Object.keys;
   const own = Object.hasOwn;
+  const objToString = Object.prototype.toString;
+  const NativeObject = Object;
   const NativeMap = Map, NativeSet = Set, NativeDate = Date, NativeArray = Array;
+  const NativeRegExp = RegExp, NativeArrayBuffer = ArrayBuffer;
+  const NativeBoolean = Boolean, NativeNumber = Number, NativeString = String;
+  const NativeError = Error, NativeEvalError = EvalError, NativeRangeError = RangeError;
+  const NativeReferenceError = ReferenceError, NativeSyntaxError = SyntaxError;
+  const NativeTypeError = TypeError, NativeURIError = URIError;
   const mapHas = Map.prototype.has, mapGet = Map.prototype.get, mapSet = Map.prototype.set;
   const setAdd = Set.prototype.add;
   const arrayFrom = Array.from, isArray = Array.isArray;
@@ -23,6 +29,7 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
   const lengthOf = get(typed, 'byteLength').get;
   const rawLength = get(ArrayBuffer.prototype, 'byteLength').get;
   const resizable = get(ArrayBuffer.prototype, 'resizable');
+  const maxByteLength = get(ArrayBuffer.prototype, 'maxByteLength');
   const dataLength = get(View.prototype, 'byteLength').get;
   const dataBuffer = get(View.prototype, 'buffer').get;
   const dataOffset = get(View.prototype, 'byteOffset').get;
@@ -31,19 +38,39 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
   const mapEntries = Map.prototype.entries;
   const setValues = Set.prototype.values;
   const dateTime = Date.prototype.getTime;
-  const limit = 16 * 1024 * 1024;
-  const entryLimit = 100000;
-  const depthLimit = 256;
+  const regExpSource = get(RegExp.prototype, 'source').get;
+  const regExpFlags = get(RegExp.prototype, 'flags').get;
+  const boolValue = Boolean.prototype.valueOf;
+  const numValue = Number.prototype.valueOf;
+  const strValue = String.prototype.valueOf;
+  const bigValue = BigInt.prototype.valueOf;
+  const maxWireSize = 0x7fffffff;
   const viewNames = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'BigInt64Array', 'BigUint64Array'];
   const viewTypes = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, DataView, Buffer, BigInt64Array, BigUint64Array];
+  const errorSubtypes = [
+    [NativeEvalError, 69],
+    [NativeRangeError, 82],
+    [NativeReferenceError, 70],
+    [NativeSyntaxError, 83],
+    [NativeTypeError, 84],
+    [NativeURIError, 85],
+  ];
+  const errorSubtypeCtors = {
+    69: NativeEvalError,
+    82: NativeRangeError,
+    70: NativeReferenceError,
+    83: NativeSyntaxError,
+    84: NativeTypeError,
+    85: NativeURIError,
+  };
   function unsupported(message) {
-    const error = new Error(`Home v8 serialization: ${message}`);
+    const error = new NativeError(`Home v8 serialization: ${message}`);
     error.code = 'ERR_HOME_UNSUPPORTED';
     throw error;
   }
-  function malformed() { throw new Error('Unable to deserialize cloned data'); }
+  function malformed() { throw new NativeError('Unable to deserialize cloned data'); }
   function bound(size) {
-    if (!Number.isSafeInteger(size) || size < 0 || size > limit) unsupported('wire size exceeds the 16 MiB profile');
+    if (!Number.isSafeInteger(size) || size < 0 || size > maxWireSize) malformed();
     return size;
   }
   function intrinsic(fn, value) {
@@ -58,14 +85,50 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     const length = data ? data.value : apply(lengthOf, value, []);
     return { bytes: new Bytes(buffer, offset, length), name: data ? 'DataView' : apply(tagOf, value, []) };
   }
+  function encodeRegExpFlags(flags) {
+    let bits = 0;
+    for (let i = 0; i < flags.length; ++i) {
+      const ch = flags.charCodeAt(i);
+      if (ch === 103) bits |= 1;        // g
+      else if (ch === 105) bits |= 2;   // i
+      else if (ch === 109) bits |= 4;   // m
+      else if (ch === 121) bits |= 8;   // y
+      else if (ch === 117) bits |= 16;  // u
+      else if (ch === 115) bits |= 32;  // s
+      else if (ch === 100) bits |= 128; // d
+      else if (ch === 118) bits |= 256; // v
+    }
+    return bits;
+  }
+  function decodeRegExpFlags(bits) {
+    let flags = '';
+    if (bits & 128) flags += 'd';
+    if (bits & 1) flags += 'g';
+    if (bits & 2) flags += 'i';
+    if (bits & 4) flags += 'm';
+    if (bits & 32) flags += 's';
+    if (bits & 16) flags += 'u';
+    if (bits & 256) flags += 'v';
+    if (bits & 8) flags += 'y';
+    return flags;
+  }
+  function isErrorValue(v) {
+    if (v instanceof NativeError) return true;
+    if (typeof NativeError.isError === 'function') {
+      try { if (NativeError.isError(v)) return true; } catch {}
+    }
+    return apply(objToString, v, []) === '[object Error]';
+  }
   function serialize(value) {
-    let bytes = new Bytes(128), used = 0, entries = 0;
+    let bytes = new Bytes(128), used = 0;
     const refs = new NativeMap();
     function reserve(count) {
       const size = bound(used + count);
       if (size <= bytes.length) return;
-      const next = new Bytes(Math.min(limit, Math.max(size, bytes.length * 2)));
-      next.set(bytes); bytes = next;
+      const nextLen = Math.min(maxWireSize, Math.max(size, bytes.length * 2));
+      const next = new Bytes(nextLen);
+      next.set(bytes.subarray(0, used));
+      bytes = next;
     }
     function byte(n) { reserve(1); bytes[used++] = n; }
     function uint(n) {
@@ -76,9 +139,8 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     function string(s) {
       let wide = false;
       for (let i = 0; i < s.length; ++i) if (s.charCodeAt(i) > 255) { wide = true; break; }
-      bound(s.length * (wide ? 2 : 1));
+      const size = bound(s.length * (wide ? 2 : 1));
       // V8 requires the raw UTF-16 payload to start at an even offset.
-      const size = s.length * (wide ? 2 : 1);
       let width = 1, n = size;
       while (n >= 128) { ++width; n = Math.floor(n / 128); }
       if (wide && (used + 1 + width) % 2) byte(0);
@@ -88,22 +150,20 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     function bigint(n) {
       const negative = n < 0n; if (negative) n = -n;
       const parts = [];
-      while (n) { if (parts.length >= 512) unsupported('bigint exceeds 4096 bits'); parts.push(Number(n & 255n)); n >>= 8n; }
+      while (n) { parts.push(Number(n & 255n)); n >>= 8n; }
       while (parts.length % 8) parts.push(0);
       uint(parts.length * 2 + (negative ? 1 : 0)); raw(new Bytes(parts));
     }
-    function count() { if (++entries > entryLimit) unsupported('container entry count exceeds 100000'); }
-    function properties(object, depth) {
+    function properties(object) {
       let written = 0;
       for (const key of keys(object)) {
         // Snapshot the keys, but a prior getter may delete a later own key.
         if (!own(object, key)) continue;
-        count(); const v = object[key]; string(key); write(v, depth + 1); ++written;
+        const v = object[key]; string(key); write(v); ++written;
       }
       return written;
     }
-    function write(v, depth) {
-      if (depth > depthLimit) unsupported('nesting exceeds 256');
+    function write(v) {
       if (v === undefined) { byte(95); return; }
       if (v === null) { byte(48); return; }
       if (typeof v === 'boolean') { byte(v ? 84 : 70); return; }
@@ -118,7 +178,6 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
       if (typeof isProxy === 'function' && isProxy(v)) unsupported('proxies cannot be cloned');
       if (typeof isPromise === 'function' && isPromise(v)) unsupported('promises cannot be cloned');
       if (apply(mapHas, refs, [v])) { byte(94); uint(apply(mapGet, refs, [v])); return; }
-      if (apply(mapSize, refs, []) >= entryLimit) unsupported('object count exceeds 100000');
       apply(mapSet, refs, [v, apply(mapSize, refs, [])]);
       const view = viewBytes(v);
       if (view) {
@@ -128,47 +187,87 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
       }
       const buffer = intrinsic(rawLength, v);
       if (buffer) {
-        if (resizable && apply(resizable.get, v, [])) unsupported('resizable ArrayBuffers are not implemented');
+        if (resizable && apply(resizable.get, v, [])) {
+          const maxLen = maxByteLength ? apply(maxByteLength.get, v, []) : buffer.value;
+          byte(126); uint(bound(buffer.value)); uint(bound(maxLen)); raw(new Bytes(v)); return;
+        }
         byte(66); uint(bound(buffer.value)); raw(new Bytes(v)); return;
       }
       const date = intrinsic(dateTime, v);
       if (date) { byte(68); double(date.value); return; }
+      if (v !== NativeRegExp.prototype) {
+        const re = intrinsic(regExpSource, v);
+        if (re) {
+          byte(82); string(re.value); uint(encodeRegExpFlags(apply(regExpFlags, v, []))); return;
+        }
+      }
+      const boxedBool = intrinsic(boolValue, v);
+      if (boxedBool) { byte(boxedBool.value ? 121 : 120); return; }
+      const boxedNum = intrinsic(numValue, v);
+      if (boxedNum) { byte(110); double(boxedNum.value); return; }
+      const boxedStr = intrinsic(strValue, v);
+      if (boxedStr) { byte(115); string(boxedStr.value); return; }
+      const boxedBig = intrinsic(bigValue, v);
+      if (boxedBig) { byte(122); bigint(boxedBig.value); return; }
+      if (isErrorValue(v)) {
+        byte(114);
+        for (let i = 0; i < errorSubtypes.length; ++i) {
+          if (v instanceof errorSubtypes[i][0]) { byte(errorSubtypes[i][1]); break; }
+        }
+        if (own(v, 'message') && typeof v.message === 'string') { byte(109); string(v.message); }
+        const stk = v.stack;
+        if (typeof stk === 'string') { byte(115); string(stk); }
+        if (own(v, 'cause')) { byte(99); write(v.cause); }
+        byte(46);
+        return;
+      }
       const map = intrinsic(mapSize, v);
       if (map) {
-        if (map.value > entryLimit - entries) unsupported('container entry count exceeds 100000');
         // V8 snapshots entries before serializing getters in their values.
         const snapshot = arrayFrom(apply(mapEntries, v, []));
-        byte(59); for (const pair of snapshot) { count(); write(pair[0], depth + 1); write(pair[1], depth + 1); }
+        byte(59); for (const pair of snapshot) { write(pair[0]); write(pair[1]); }
         byte(58); uint(snapshot.length * 2); return;
       }
       const set = intrinsic(setSize, v);
       if (set) {
-        if (set.value > entryLimit - entries) unsupported('container entry count exceeds 100000');
         const snapshot = arrayFrom(apply(setValues, v, []));
-        byte(39); for (const item of snapshot) { count(); write(item, depth + 1); }
+        byte(39); for (const item of snapshot) { write(item); }
         byte(44); uint(snapshot.length); return;
       }
       // Basic system JSC has no trap-free proxy inspection. Refuse ordinary
       // containers there rather than running proxy traps or claiming a clone.
       if (typeof isProxy !== 'function') unsupported('ordinary containers require native proxy brand inspection');
       if (intrinsic(WeakMap.prototype.has, v) || intrinsic(WeakSet.prototype.has, v)) unsupported('weak collections cannot be cloned');
-      const proto = prototype(v);
-      if (!isArray(v) && proto !== Object.prototype && proto !== null) unsupported('only plain objects and supported native value brands are implemented');
       if (isArray(v)) {
         const length = v.length;
-        if (length > entryLimit) unsupported('array length exceeds 100000');
-        byte(97); uint(length); const written = properties(v, depth); byte(64); uint(written); uint(length);
+        if (length > 64 && own(v, '0') && own(v, String(length - 1))) {
+          byte(65); uint(length);
+          for (let i = 0; i < length; ++i) {
+            if (own(v, i)) write(v[i]);
+            else byte(45);
+          }
+          let extra = 0;
+          for (const key of keys(v)) {
+            if (!own(v, key)) continue;
+            const idx = Number(key);
+            if (Number.isInteger(idx) && idx >= 0 && idx < length && String(idx) === key) continue;
+            string(key); write(v[key]); ++extra;
+          }
+          byte(36); uint(extra); uint(length);
+        } else {
+          byte(97); uint(length); const written = properties(v); byte(64); uint(written); uint(length);
+        }
       }
-      else { byte(111); const written = properties(v, depth); byte(123); uint(written); }
+      else { byte(111); const written = properties(v); byte(123); uint(written); }
     }
-    byte(255); uint(15); write(value, 0);
+    byte(255); uint(15); write(value);
     return apply(bufferFrom, Buffer, [bytes.subarray(0, used)]);
   }
   function deserialize(input) {
     const view = viewBytes(input);
-    if (!view) { const error = new TypeError('deserialize requires a Buffer, TypedArray or DataView'); error.code = 'ERR_INVALID_ARG_TYPE'; throw error; }
+    if (!view) { const error = new NativeTypeError('deserialize requires a Buffer, TypedArray or DataView'); error.code = 'ERR_INVALID_ARG_TYPE'; throw error; }
     const bytes = view.bytes; bound(bytes.length);
-    let at = 0, entries = 0;
+    let at = 0;
     const refs = [];
     function need(size) { if (!Number.isSafeInteger(size) || size < 0 || size > bytes.length - at) malformed(); }
     function byte() { need(1); return bytes[at++]; }
@@ -181,8 +280,7 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     function raw(size) { need(size); const data = bytes.slice(at, at + size); at += size; return data; }
     function tag() { let n = byte(); while (n === 0) n = byte(); return n; }
     function peek() { const saved = at, n = tag(); at = saved; return n; }
-    function count() { if (++entries > entryLimit) unsupported('container entry count exceeds 100000'); }
-    function ref(value) { if (refs.length >= entryLimit) unsupported('object count exceeds 100000'); refs.push(value); return value; }
+    function ref(value) { refs.push(value); return value; }
     function string(size, wide) {
       need(size); if (wide && size % 2) malformed();
       const pieces = [];
@@ -195,22 +293,20 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
     }
     function bigint() {
       const flags = uint(), size = flags >>> 1; need(size);
-      if (size > 512) unsupported('bigint exceeds 4096 bits');
       let n = 0n;
       for (let i = size - 1; i >= 0; --i) n = (n << 8n) | BigInt(bytes[at + i]);
       at += size; return flags & 1 ? -n : n;
     }
-    function property(object, depth) {
-      count(); const key = read(depth + 1);
+    function property(object) {
+      const key = read();
       if (typeof key !== 'string' && typeof key !== 'number') malformed();
       if (isArray(object) && key === 'length') malformed();
       const index = Number(key);
       if (isArray(object) && Number.isInteger(index) && index >= 0 && index < 0xffffffff && String(index) === String(key) && index >= object.length) malformed();
-      const value = read(depth + 1);
+      const value = read();
       define(object, key, { value, writable: true, enumerable: true, configurable: true });
     }
-    function read(depth) {
-      if (depth > depthLimit) unsupported('nesting exceeds 256');
+    function read() {
       const t = tag();
       if (t === 95) return undefined;
       if (t === 48) return null;
@@ -223,6 +319,55 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
       if (t === 94) { const id = uint(); if (id >= refs.length) malformed(); return refs[id]; }
       if (t === 68) return ref(new NativeDate(double()));
       if (t === 66) return ref(raw(uint()).buffer);
+      if (t === 126) {
+        const byteLen = uint(), maxLen = uint();
+        if (maxLen < byteLen) malformed();
+        const data = raw(byteLen);
+        let ab;
+        try { ab = new NativeArrayBuffer(byteLen, { maxByteLength: maxLen }); }
+        catch { ab = new NativeArrayBuffer(byteLen); }
+        new Bytes(ab).set(data);
+        return ref(ab);
+      }
+      if (t === 82) {
+        const source = read();
+        if (typeof source !== 'string') malformed();
+        const flags = decodeRegExpFlags(uint());
+        return ref(new NativeRegExp(source, flags));
+      }
+      if (t === 121 || t === 120) return ref(new NativeBoolean(t === 121));
+      if (t === 110) return ref(new NativeNumber(double()));
+      if (t === 115) {
+        const s = read();
+        if (typeof s !== 'string') malformed();
+        return ref(new NativeString(s));
+      }
+      if (t === 122) return ref(NativeObject(bigint()));
+      if (t === 114) {
+        let Ctor = NativeError;
+        const first = peek();
+        if (own(errorSubtypeCtors, first)) { tag(); Ctor = errorSubtypeCtors[first]; }
+        const err = ref(new Ctor());
+        while (true) {
+          const sub = tag();
+          if (sub === 46) break;
+          if (sub === 109) {
+            const msg = read();
+            if (typeof msg !== 'string') malformed();
+            define(err, 'message', { value: msg, writable: true, enumerable: false, configurable: true });
+          } else if (sub === 115) {
+            const stk = read();
+            if (typeof stk !== 'string') malformed();
+            define(err, 'stack', { value: stk, writable: true, enumerable: false, configurable: true });
+          } else if (sub === 99) {
+            const cause = read();
+            define(err, 'cause', { value: cause, writable: true, enumerable: false, configurable: true });
+          } else {
+            malformed();
+          }
+        }
+        return err;
+      }
       if (t === 92) {
         const type = uint(), size = uint(), ctor = viewTypes[type];
         if (!ctor) unsupported('unsupported host view tag');
@@ -232,25 +377,24 @@ globalThis.__home_tool_v8_factory = function(Buffer, isProxy, isPromise) {
       }
       if (t === 111 || t === 97 || t === 65) {
         const length = t === 111 ? 0 : uint();
-        if (length > entryLimit) unsupported('array length exceeds 100000');
         const object = ref(t === 111 ? {} : new NativeArray(length));
-        if (t === 65) for (let i = 0; i < length; ++i) { count(); if (peek() === 45) { tag(); continue; } object[i] = read(depth + 1); }
+        if (t === 65) for (let i = 0; i < length; ++i) { if (peek() === 45) { tag(); continue; } object[i] = read(); }
         let properties = 0; const end = t === 111 ? 123 : t === 97 ? 64 : 36;
-        while (peek() !== end) { property(object, depth); ++properties; }
+        while (peek() !== end) { property(object); ++properties; }
         tag(); if (uint() !== properties) malformed();
         if (t !== 111 && (uint() !== length || object.length !== length)) malformed();
         return object;
       }
       if (t === 59 || t === 39) {
         const map = t === 59, object = ref(map ? new NativeMap() : new NativeSet()); let size = 0;
-        while (peek() !== (map ? 58 : 44)) { count(); const key = read(depth + 1); if (map) apply(mapSet, object, [key, read(depth + 1)]); else apply(setAdd, object, [key]); size += map ? 2 : 1; }
+        while (peek() !== (map ? 58 : 44)) { const key = read(); if (map) apply(mapSet, object, [key, read()]); else apply(setAdd, object, [key]); size += map ? 2 : 1; }
         tag(); if (uint() !== size) malformed(); return object;
       }
       unsupported(`wire tag ${t} is not implemented`);
     }
     if (byte() !== 255) malformed();
     if (uint() !== 15) unsupported('only V8 wire version 15 is implemented');
-    return read(0);
+    return read();
   }
   return { serialize, deserialize };
 };
