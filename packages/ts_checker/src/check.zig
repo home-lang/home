@@ -33418,10 +33418,8 @@ pub const Checker = struct {
         // members of an abstract class, so don't blanket-suppress
         // every member just because the class is abstract ÃÂ¢ÃÂÃÂ limit to
         // the per-member `abstract` modifier (carried by `fn_decl`
-        // above; for fields, fall back to a line-level keyword scan
-        // since `object_property` has no dedicated flag).
-        if (self.objectPropertyLineHasAbstract(parent) or
-            self.classMemberSourceHasModifierBeforeKey(parent, op.key, "abstract")) return true;
+        // above and by `object_property` for fields).
+        if (op.is_abstract) return true;
         // Per-field `declare` modifier: `declare [name]: T;` inside a
         // concrete class. The computed expression isn't evaluated at
         // runtime because the field is ambient-only.
@@ -33505,21 +33503,6 @@ pub const Checker = struct {
         // may not have materialized into this local scope.
         if (self.sourceHasLexicalValueDeclarationText(id.name)) return false;
         _ = name_str;
-        return true;
-    }
-
-    fn objectPropertyLineHasAbstract(self: *Checker, prop_node: NodeId) bool {
-        const src = self.source orelse return false;
-        const span = self.hir.spanOf(prop_node);
-        if (span.start >= src.len) return false;
-        var line_start: usize = span.start;
-        while (line_start > 0 and src[line_start - 1] != '\n') : (line_start -= 1) {}
-        var i = line_start;
-        while (i < src.len and (src[i] == ' ' or src[i] == '\t')) : (i += 1) {}
-        const word = "abstract";
-        if (i + word.len > src.len) return false;
-        if (!std.mem.eql(u8, src[i .. i + word.len], word)) return false;
-        if (i + word.len < src.len and isJsDocIdentChar(src[i + word.len])) return false;
         return true;
     }
 
@@ -44092,6 +44075,15 @@ pub const Checker = struct {
     }
 
     fn classMemberSourceHasModifierBeforeKey(self: *Checker, member_node: NodeId, key_node: NodeId, keyword: []const u8) bool {
+        // The parser records these modifiers on each field. The text scan
+        // starts at the line, so it also sees a modifier that belongs to the
+        // class or to an earlier member on the same line.
+        if (self.hir.kindOf(member_node) == .object_property) {
+            const property = hir_mod.objectPropertyOf(self.hir, member_node);
+            if (std.mem.eql(u8, keyword, "abstract")) return property.is_abstract;
+            if (std.mem.eql(u8, keyword, "declare")) return property.is_declare;
+            if (std.mem.eql(u8, keyword, "static")) return property.is_static;
+        }
         return self.classMemberModifierPosBeforeKey(member_node, key_node, keyword) != null;
     }
 
@@ -47403,7 +47395,7 @@ pub const Checker = struct {
                 const op = hir_mod.objectPropertyOf(self.hir, m);
                 if (op.is_static or op.type_annotation == hir_mod.none_node_id or op.value != hir_mod.none_node_id) continue;
                 if (self.classFieldHasOptionalToken(m) or self.classFieldHasDefiniteAssertion(m)) continue;
-                if (self.classMemberSourceHasLeadingKeyword(m, "abstract")) continue;
+                if (op.is_abstract) continue;
                 if (self.classMemberSourceHasModifierBeforeKey(m, op.key, "declare")) continue;
                 if (!self.strictPropertyInitializationChecksField(m, op.key, op.is_computed)) continue;
                 const field_t = try self.lowererLowerWithTypeParams(op.type_annotation);
@@ -48544,7 +48536,7 @@ pub const Checker = struct {
                             op.value == hir_mod.none_node_id and
                             !self.classFieldHasDefiniteAssertion(m) and
                             !self.classFieldHasOptionalToken(m) and
-                            !self.classMemberSourceHasLeadingKeyword(m, "abstract") and
+                            !op.is_abstract and
                             !self.classMemberSourceHasModifierBeforeKey(m, op.key, "declare") and
                             !self.classNodeIsInsideAmbientDeclaredModule(node) and
                             !self.classHasLeadingDeclare(node) and
@@ -48766,7 +48758,7 @@ pub const Checker = struct {
                     // Class fields count as concrete implementations
                     // for the purpose of satisfying inherited abstract
                     // members (v0 has no syntax for abstract fields).
-                    const is_abstract_property = self.classMemberSourceHasModifierBeforeKey(m, op.key, "abstract");
+                    const is_abstract_property = op.is_abstract;
                     const is_auto_accessor = self.classMemberSourceHasLeadingKeyword(m, "accessor");
                     const is_declared_property = self.classMemberSourceHasModifierBeforeKey(m, op.key, "declare");
                     const has_invalid_stage3_decorator = self.classMemberHasLeadingDecorator(node, m) and
@@ -268925,6 +268917,26 @@ test "checker: abstract property initializer and accessor implementation report 
     }
     try T.expect(prop_found);
     try T.expect(accessor_found);
+}
+
+test "checker: TS1267 reads abstract from the field's own modifiers" {
+    const s = try newSetup(
+        \\export abstract class C { protected readonly p = 1; static s = 'q'; get g(): number { return 1; } private x = 2; abstract m(): void }
+        \\abstract class D { abstract a: string; b = 1; protected abstract c = 2; }
+        \\abstract class E {
+        \\  protected d = 1;
+        \\  abstract e = 2;
+        \\  abstract readonly f: string;
+        \\}
+    );
+    defer destroySetup(s);
+    try s.checker.checkSourceFile(s.root);
+    try T.expectEqual(@as(usize, 2), checkerCountCode(s, TsCodes.abstract_property_initializer));
+    for (s.checker.diagnostics.items) |d| {
+        if (d.code != TsCodes.abstract_property_initializer) continue;
+        try T.expect(std.mem.startsWith(u8, d.message, "Property 'c'") or std.mem.startsWith(u8, d.message, "Property 'e'"));
+    }
+    try T.expectEqual(@as(usize, 0), checkerCountCode(s, TsCodes.property_not_initialized));
 }
 
 test "checker: TS2715 rejects abstract property and accessor access in constructors" {
